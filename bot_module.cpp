@@ -1714,7 +1714,7 @@ class BotModule : public CPPModule
         }
     }
 
-    void login(const bots::PoolEntry& entry_)
+    void login(const bots::PoolEntry& entry_, const bool arriving = false)
     {
         const auto* entry = &entry_;
 
@@ -1743,8 +1743,10 @@ class BotModule : public CPPModule
         bot.session->blowfish.status  = BLOWFISH_WAITING;
 
         bots::loadDiary(bot);
-        if (!enterZone(bot))
+        if (!enterZone(bot, arriving))
         {
+            // Failed zone-in. A handoff that did not finish arriving drops the session here (that cascade
+            // is wanted) and releaseBot clears the claim (handoff_zone is already 0).
             db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
             bots::releaseBot(bot.charId);
             return;
@@ -1777,7 +1779,8 @@ class BotModule : public CPPModule
     }
 
     // Loads the character and runs the client's zone-in, for the first login and for every zone change.
-    auto enterZone(bots::Bot& bot) -> bool
+    // arriving is the claimArrival login: the handoff left the session row, so it is updated in place.
+    auto enterZone(bots::Bot& bot, const bool arriving = false) -> bool
     {
         auto PChar = charutils::LoadChar(bot.charId);
         if (PChar == nullptr)
@@ -1815,13 +1818,39 @@ class BotModule : public CPPModule
                 byte = xirand::GetRandomNumber<uint8>(255);
             }
 
-            db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
-            if (!db::preparedStmt("INSERT INTO accounts_sessions (accid, charid, session_key, server_addr, server_port, client_addr, client_port) "
-                                  "VALUES (?, ?, ?, ?, ?, 0, ?)",
-                                  bot.accId, bot.charId, key, PZone->GetIP(), PZone->GetPort(), bot.session->client_ipp.getPort()))
+            // Normal logins have no session (logout and clearStaleState delete it) and still replace one.
+            // An arrival already has the row from handoff. Deleting it would cascade accounts_parties.
+            if (arriving)
             {
-                ShowErrorFmt("bots: could not create a session for {}", bot.name);
-                return false;
+                const auto existing = db::preparedStmt("SELECT charid FROM accounts_sessions WHERE charid = ? LIMIT 1", bot.charId);
+                const bool kept     = existing && existing->rowsCount() != 0;
+                if (kept)
+                {
+                    if (!db::preparedStmt("UPDATE accounts_sessions SET session_key = ?, server_addr = ?, server_port = ?, client_addr = 0, client_port = ? WHERE charid = ?",
+                                          key, PZone->GetIP(), PZone->GetPort(), bot.session->client_ipp.getPort(), bot.charId))
+                    {
+                        ShowErrorFmt("bots: could not create a session for {}", bot.name);
+                        return false;
+                    }
+                }
+                else if (!db::preparedStmt("INSERT INTO accounts_sessions (accid, charid, session_key, server_addr, server_port, client_addr, client_port) "
+                                          "VALUES (?, ?, ?, ?, ?, 0, ?)",
+                                          bot.accId, bot.charId, key, PZone->GetIP(), PZone->GetPort(), bot.session->client_ipp.getPort()))
+                {
+                    ShowErrorFmt("bots: could not create a session for {}", bot.name);
+                    return false;
+                }
+            }
+            else
+            {
+                db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
+                if (!db::preparedStmt("INSERT INTO accounts_sessions (accid, charid, session_key, server_addr, server_port, client_addr, client_port) "
+                                      "VALUES (?, ?, ?, ?, ?, 0, ?)",
+                                      bot.accId, bot.charId, key, PZone->GetIP(), PZone->GetPort(), bot.session->client_ipp.getPort()))
+                {
+                    ShowErrorFmt("bots: could not create a session for {}", bot.name);
+                    return false;
+                }
             }
         }
 
@@ -1860,8 +1889,9 @@ class BotModule : public CPPModule
         return true;
     }
 
-    // The destination map logs this bot back in. The party row stays: status is not Shutdown, so
-    // removeCharFromZone does not drop it, and destroying the character only pops the in-memory member.
+    // The destination map logs this bot back in. The session row stays, pointed at that map, so the
+    // accounts_parties cascade does not fire. Status is not Shutdown, so removeCharFromZone does not
+    // drop the party either, and destroying the character only pops the in-memory member.
     auto handoff(bots::Bot& bot, const xi::ZoneId zone, const position_t& pos) -> bool
     {
         auto* PChar = bot.entity();
@@ -1870,7 +1900,7 @@ class BotModule : public CPPModule
             return false;
         }
 
-        // Published only after this process has dropped the session, so the other map cannot log them in twice.
+        // Published only after this process has dropped the character, so the other map cannot load them twice.
         const auto toPort = bots::zonePort(zone);
         if (toPort == 0 || toPort == bots::mapPort())
         {
@@ -1934,12 +1964,18 @@ class BotModule : public CPPModule
         }
 
         bots::noteLastSeen(bot);
-        db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
+        // Destroy first, while the session still names this map, so the destructor's party reload lands here.
+        // Then retarget the row. A delete would cascade accounts_parties before the other map can reload it.
         bot.session->PChar.reset();
+
+        const auto ipp = IPP(zoneutils::GetZoneIPP(zone));
+        db::preparedStmt("UPDATE accounts_sessions SET server_addr = ?, server_port = ? WHERE charid = ?",
+                         ipp.getIP(), ipp.getPort(), bot.charId);
 
         if (!bots::noteHandoff(bot.charId, zone, toPort))
         {
-            // Already gone from this map. Drop the claim so the destination can log them in from the saved position.
+            // Not published. Drop the session (that cascade is wanted) and the claim.
+            db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
             ShowErrorFmt("bots: could not hand {} to map {} (zone {})", bot.name, toPort, static_cast<uint16>(zone));
             bots::releaseBot(bot.charId);
             return true;
@@ -1971,7 +2007,7 @@ class BotModule : public CPPModule
                 .accId  = arrival.accId,
                 .job    = arrival.job,
                 .level  = arrival.level,
-            });
+            }, true);
             if (const auto bot = std::ranges::find_if(online_, [&](const bots::Bot& candidate) { return candidate.charId == arrival.charId; });
                 bot != online_.end())
             {

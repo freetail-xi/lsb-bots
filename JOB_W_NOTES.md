@@ -75,3 +75,36 @@ Two `xi_map` processes, each with its own non-zero `zoneport` (the same port on 
 - Pre-upgrade party rows (`owner_port` 0, no session) are deleted on a split start. Party rows for a bot who still has a session, or whose `owner_port` is the other process, are not.
 - `GetChar` / `GetCharByName` return null for a character on another process. Invites, chat, and orders already ignore that null. Recruiting only walks `online_`, so it never invites a bot loaded on the other map.
 - `autoCamp`'s new null return only happens when the leader has no zone. The call site is the bot itself while it is being ticked; with a zone loaded, the camp decision is the same as before.
+
+## W2
+
+`accounts_parties.charid` references `accounts_sessions.charid` with `ON DELETE CASCADE`. `handoff` deleted that session, and the arrival `enterZone` deleted it again, so `ReloadParty`'s inner join had nothing to load. The party row now stays for a handoff that arrives. A normal login still deletes and inserts. One map process never takes the new branches.
+
+**`bot_module.cpp` `handoff`**
+
+- 1892-1894. The session row is kept and pointed at the destination. `removeCharFromZone` still does not see `Shutdown`, so it is not what was removing the party.
+- 1903. The handoff is still published only after this process has destroyed the character, so the other map cannot load a second copy.
+- 1966-1969. `PChar.reset()` runs before the session address changes. The destructor sends its party reload while the row still names this map, then `PopMember` only drops the in-memory member.
+- 1971-1973. Replaces the `DELETE`. `IPP(zoneutils::GetZoneIPP(zone))` is the destination `zone_settings` address, the same IPP `SendToZone` zones to. `server_addr` and `server_port` are updated in place, which is what a real zone-out writes on the session (`map_networking.cpp` on the zone-out packet; `updateSession` then refreshes the address on the 0x00A). No delete, so the cascade does not run. `server_port` becomes the destination port, so a source restart's `clearStaleState` (which deletes sessions for its own port) does not remove an in-flight handoff.
+- 1975-1981. `noteHandoff` failed, so the row was not published. The session is deleted (the cascade is wanted; this is the old "already gone" outcome), `releaseBot` sets `owner_port` back to 0, and `handoff_zone` was never set.
+
+**`bot_module.cpp` arrival login**
+
+- 1717, 1746. `login` takes `arriving`. Only `pollHandoffs` passes true (2010), after `claimArrival`. Every other `login` and the same-process `enterZone` (pending zone, not `BLOWFISH_WAITING`) leave it false.
+- 1748-1751. `enterZone` failed. The session delete was already here. For an arrival, `claimArrival` has already set `handoff_zone` to 0 and `owner_port` to this port, so this delete is the wanted cascade and `releaseBot` sets `owner_port` to 0. Covers load failure, a zone this process does not run, a session write that failed, and a character that never got a zone.
+- 1782-1783, 1821-1842. On an arrival, `loggingIn` does not delete. A `SELECT` sees the row `handoff` left, and the `UPDATE` writes a new `session_key`, this zone's `GetIP()` / `GetPort()`, `client_addr` 0, and the bot's `client_port`. That is the old insert's columns, written onto the existing row, so the cascade never fires. `ReloadParty` (inner join of `accounts_sessions` to `accounts_parties`) then runs from the login packet's zone-in and `PushMember`s them. No invite. If the row is already gone, the same `INSERT` as a normal login runs and there is nothing to cascade.
+- 1844-1853. `arriving` is false. This is the previous `DELETE` then `INSERT`, same statement text. A normal login still has no session (`logout` deletes it, `clearStaleState` already ran), and a stray one is still replaced.
+
+**`bot_pool.cpp` `expireHandoffs`**
+
+- 532-536. The expiry update is unchanged (`owner_port` 0, `handoff_zone` 0, `handoff_at` 0, `handoff_from` 0) and still logs only when `rowsAffected() > 0`. The session delete is inside that branch, so only the process that won the row drops it, and an arrival that already cleared `handoff_zone` is not deleted out from under its login. The cascade here is wanted: nobody took the handoff. `bots.h` 363 says so.
+
+**Single-process.** `split_` is false, so `handoff` is not called, `expireHandoffs` returns immediately, and `listArrivals` is empty. `arriving` stays false, so `enterZone` runs the old delete and insert and does not issue the arrival `SELECT`. No new write on that path.
+
+### Test step 3 (Walk across)
+
+Party a bot and zone them to a zone the other process runs (a border they can walk, or a homepoint / outpost in the other set). Within a few seconds the source logs `handed to map <other port> (zone <z>)` and the destination logs `arrived from map <source port> (zone <z>)`. The bot is in that zone on the destination, once.
+
+They are in that same party on the destination with no re-invite. Before the zone, note `partyid` from `SELECT charid, partyid FROM accounts_parties WHERE charid = <bot>`. After the arrival log, the same query returns that `partyid`. `accounts_sessions` for that `charid` is one row and `server_port` is the destination. In game the destination party list shows the bot, and nobody sent a new invite. A member who stayed on the source still shares that `partyid`.
+
+A handoff left more than 60 seconds still logs `handoff expired (zone <z>); back in the pool`. That bot then has no `accounts_sessions` row and no `accounts_parties` row, `owner_port` 0, `handoff_zone` 0. An arrival whose `enterZone` fails (destination log has no `logged in` for them after `arrived`) likewise has no session, `owner_port` 0, and `handoff_zone` 0.

@@ -531,6 +531,8 @@ void expireHandoffs()
                                               charId, cutoff);
         if (updated && updated->rowsAffected() > 0)
         {
+            // The handoff kept the session so the party row would survive the crossing. Nobody took it.
+            db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", charId);
             ShowInfoFmt("bots: {} handoff expired (zone {}); back in the pool", name, zone);
         }
     }

@@ -360,7 +360,7 @@ void releaseBot(uint32 charId);                  // owner_port back to 0; no-op 
 auto noteHandoff(uint32 charId, xi::ZoneId zone, uint16 toPort) -> bool;
 void queueHandoff(uint32 charId, xi::ZoneId zone, const position_t& pos);
 auto takeHandoffs() -> std::vector<Handoff>;
-void expireHandoffs();                           // 60s with nobody picking the row up: back to the pool
+void expireHandoffs();                           // 60s with nobody picking the row up: session deleted, back to the pool
 auto listArrivals() -> std::vector<Arrival>;
 auto claimArrival(uint32 charId, xi::ZoneId zone) -> bool;
 auto countRealPlayers() -> uint32;
