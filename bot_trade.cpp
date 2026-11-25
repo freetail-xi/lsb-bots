@@ -1,0 +1,1670 @@
+//
+// Fishing and crafting for a bot that is not in a party.
+//
+//   Both are trips, like gathering: start, one step per think, stop with a reason, then a rest.
+//   The bot sends the same client packets a player would. It does not call StartFishing or
+//   startSynth itself. The minigame result is a guess a person could make, and it misses.
+//
+
+#include "bots.h"
+
+#include "common/database.h"
+#include "common/logging.h"
+#include "common/macros.h"
+#include "common/settings.h"
+#include "common/utils.h"
+#include "common/xirand.h"
+
+#include "data/enums/item_flag.h"
+#include "data/enums/skill_type.h"
+
+#include "map/entities/char_entity.h"
+#include "map/enums/chat_message_type.h"
+#include "map/items.h"
+#include "map/items/craft_state.h"
+#include "map/items/item_weapon.h"
+#include "map/packet_system.h"
+#include "map/packets/c2s/0x01a_action.h"
+#include "map/packets/c2s/0x050_equip_set.h"
+#include "map/packets/c2s/0x096_combine_ask.h"
+#include "map/status_effect_container.h"
+#include "map/universal_container.h"
+#include "map/utils/charutils.h"
+#include "map/utils/fishingutils.h"
+#include "map/packets/c2s/0x110_fishing_2.h"
+#include "map/utils/itemutils.h"
+#include "map/utils/zoneutils.h"
+#include "map/zone.h"
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace bots
+{
+
+namespace
+{
+
+constexpr float kStandNear = 4.0f;
+constexpr auto  kTradeRest = std::chrono::minutes(10); // same rest gathering takes
+constexpr auto  kTradeTrip = std::chrono::minutes(15);
+constexpr uint8 kFishFree  = 3;
+constexpr uint8 kCraft0    = static_cast<uint8>(xi::SkillType::Woodworking);
+
+constexpr uint8 kFishWalk  = 0;
+constexpr uint8 kFishBite  = 1;
+constexpr uint8 kFishFight = 2;
+constexpr uint8 kFishPause = 3;
+
+constexpr uint8 kCraftWalk  = 0;
+constexpr uint8 kCraftWork  = 1;
+constexpr uint8 kCraftPause = 2;
+
+// Home job picks the main craft. The rows the job names are WAR and PLD smithing, WHM and BLM
+// alchemy or clothcraft, RNG woodworking, THF goldsmithing. The other jobs follow that.
+// alt is the other craft a bit of the name may pick instead. Cooking is never a job's craft:
+// another bit of the name adds it as a second craft, on any job ("cooks anywhere").
+struct CraftJob
+{
+    xi::Job       job;
+    xi::SkillType main;
+    xi::SkillType alt;
+};
+
+constexpr CraftJob kCraftJobs[] = {
+    { xi::Job::WAR, xi::SkillType::Smithing, xi::SkillType::None },
+    { xi::Job::MNK, xi::SkillType::Bonecraft, xi::SkillType::None },
+    { xi::Job::WHM, xi::SkillType::Alchemy, xi::SkillType::Clothcraft },
+    { xi::Job::BLM, xi::SkillType::Alchemy, xi::SkillType::Clothcraft },
+    { xi::Job::RDM, xi::SkillType::Alchemy, xi::SkillType::Clothcraft },
+    { xi::Job::THF, xi::SkillType::Goldsmithing, xi::SkillType::None },
+    { xi::Job::PLD, xi::SkillType::Smithing, xi::SkillType::None },
+    { xi::Job::DRK, xi::SkillType::Smithing, xi::SkillType::None },
+    { xi::Job::BST, xi::SkillType::Leathercraft, xi::SkillType::None },
+    { xi::Job::BRD, xi::SkillType::Clothcraft, xi::SkillType::None },
+    { xi::Job::RNG, xi::SkillType::Woodworking, xi::SkillType::None },
+    { xi::Job::SAM, xi::SkillType::Smithing, xi::SkillType::None },
+    { xi::Job::NIN, xi::SkillType::Goldsmithing, xi::SkillType::None },
+    { xi::Job::DRG, xi::SkillType::Smithing, xi::SkillType::None },
+    { xi::Job::SMN, xi::SkillType::Alchemy, xi::SkillType::Clothcraft },
+    { xi::Job::BLU, xi::SkillType::Alchemy, xi::SkillType::None },
+    { xi::Job::COR, xi::SkillType::Woodworking, xi::SkillType::None },
+    { xi::Job::PUP, xi::SkillType::Smithing, xi::SkillType::None },
+    { xi::Job::DNC, xi::SkillType::Clothcraft, xi::SkillType::None },
+    { xi::Job::SCH, xi::SkillType::Alchemy, xi::SkillType::Clothcraft },
+    { xi::Job::GEO, xi::SkillType::Alchemy, xi::SkillType::Clothcraft },
+    { xi::Job::RUN, xi::SkillType::Smithing, xi::SkillType::None },
+};
+
+// Guild NPC positions from this server's zone data (data/zones/*/npcs.yaml), not from SQL.
+// npc_list is gone. Smithing is Mevreauche for San d'Oria and Ghemp for everyone else.
+struct Guild
+{
+    xi::SkillType craft;
+    xi::ZoneId    zone;
+    float         x;
+    float         y;
+    float         z;
+    bool          sandoria; // only this nation's smiths stand here
+    const char*   where;    // used when that zone is not loaded yet
+};
+
+constexpr Guild kGuilds[] = {
+    { xi::SkillType::Woodworking, static_cast<xi::ZoneId>(231), -138.163f, 11.999f, 250.949f, false, "Northern San d'Oria" }, // Cheupirudaux
+    { xi::SkillType::Smithing, static_cast<xi::ZoneId>(231), -193.584f, 11.000f, 148.655f, true, "Northern San d'Oria" },    // Mevreauche
+    { xi::SkillType::Smithing, static_cast<xi::ZoneId>(237), -112.882f, 2.000f, 27.810f, false, "Metalworks" },             // Ghemp
+    { xi::SkillType::Goldsmithing, static_cast<xi::ZoneId>(235), -190.605f, -6.814f, -59.432f, false, "Bastok Markets" },   // Reinberta
+    { xi::SkillType::Clothcraft, static_cast<xi::ZoneId>(241), -38.243f, -1.250f, -120.954f, false, "Windurst Woods" },     // Ponono
+    { xi::SkillType::Leathercraft, static_cast<xi::ZoneId>(230), -178.882f, -1.000f, 9.891f, false, "Southern San d'Oria" }, // Faulpie
+    { xi::SkillType::Bonecraft, static_cast<xi::ZoneId>(241), -6.175f, -5.249f, -144.667f, false, "Windurst Woods" },       // Peshi Yohnts
+    { xi::SkillType::Alchemy, static_cast<xi::ZoneId>(234), 126.768f, 2.017f, -0.234f, false, "Bastok Mines" },             // Abd-al-Raziq
+    { xi::SkillType::Cooking, static_cast<xi::ZoneId>(238), -124.012f, -1.999f, 59.998f, false, "Windurst Waters" },        // Piketo-Puketo
+};
+
+// Cities, and the field zones a party standing in one would reach first. The same list as
+// neighborZones in bot_ai.cpp. It lives in that file's anonymous namespace, so it is copied here.
+auto neighborZones(const xi::ZoneId here) -> std::vector<xi::ZoneId>
+{
+    struct Row
+    {
+        uint16 zone;
+        uint16 near[4];
+    };
+    static constexpr Row rows[] = {
+        { 230, { 100, 101, 102, 140 } }, { 231, { 100, 101, 102, 140 } }, { 232, { 100, 101, 102, 140 } }, { 233, { 100, 101, 102, 140 } },
+        { 234, { 106, 107, 108, 172 } }, { 235, { 106, 107, 108, 172 } }, { 236, { 106, 107, 108, 109 } }, { 237, { 106, 107, 108, 172 } },
+        { 238, { 115, 116, 117, 145 } }, { 239, { 115, 116, 117, 192 } }, { 240, { 115, 116, 117, 118 } }, { 241, { 115, 116, 117, 145 } },
+        { 242, { 115, 116, 117, 192 } }, { 243, { 105, 110, 120, 119 } }, { 244, { 105, 110, 120, 119 } }, { 245, { 110, 105, 120, 119 } },
+        { 246, { 120, 110, 105, 119 } },
+    };
+    std::vector<xi::ZoneId> zones;
+    const auto              id = static_cast<uint16>(here);
+    for (const auto& row : rows)
+    {
+        if (row.zone == id)
+        {
+            for (const auto zoneId : row.near)
+            {
+                zones.push_back(static_cast<xi::ZoneId>(zoneId));
+            }
+            break;
+        }
+    }
+    return zones;
+}
+
+struct Area
+{
+    xi::ZoneId                 zone{};
+    uint8                      areaId{};
+    uint8                      kind{}; // 0 whole zone, 1 cylinder, 2 polygon. Same as fishing_area.bound_type.
+    uint8                      radius{};
+    uint8                      height{};
+    areavector_t               center{};
+    std::vector<areavector_t>  bounds;
+    std::string                area;
+    std::string                zoneName;
+};
+
+struct Recipe
+{
+    uint16 crystal{};
+    uint16 result{};
+    uint16 ingredient[8]{};
+    uint8  skill[8]{}; // Wood..Cook, skill ids 49..56
+    uint32 keyItem{};
+};
+
+std::vector<Area>                gAreas;
+std::unordered_set<uint16>       gRods;
+std::unordered_set<uint16>       gBaits;
+std::unordered_set<uint16>       gFish;
+std::unordered_map<uint16, uint32> gPrice;
+std::vector<Recipe>              gRecipes;
+
+auto itemName(const uint16 id) -> std::string
+{
+    if (const auto* PItem = xi::items::lookup(id); PItem != nullptr)
+    {
+        return prettyName(PItem->getName());
+    }
+    return fmt::format("item {}", id);
+}
+
+auto zoneLabel(const xi::ZoneId zone) -> std::string
+{
+    if (auto* PZone = zoneutils::GetZone(zone); PZone != nullptr)
+    {
+        return prettyName(PZone->getName());
+    }
+    return fmt::format("zone {}", static_cast<uint16>(zone));
+}
+
+auto nameHash(const std::string& name) -> uint32
+{
+    // FNV-1a. std::hash is not stable across runs, and the craft has to stay put.
+    uint32 hash = 2166136261u;
+    for (const unsigned char c : name)
+    {
+        hash ^= c;
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+auto craftName(const uint8 skill) -> const char*
+{
+    switch (static_cast<xi::SkillType>(skill))
+    {
+        case xi::SkillType::Woodworking:
+            return "woodworking";
+        case xi::SkillType::Smithing:
+            return "smithing";
+        case xi::SkillType::Goldsmithing:
+            return "goldsmithing";
+        case xi::SkillType::Clothcraft:
+            return "clothcraft";
+        case xi::SkillType::Leathercraft:
+            return "leathercraft";
+        case xi::SkillType::Bonecraft:
+            return "bonecraft";
+        case xi::SkillType::Alchemy:
+            return "alchemy";
+        case xi::SkillType::Cooking:
+            return "cooking";
+        default:
+            return "crafting";
+    }
+}
+
+auto craftsFor(const Bot& bot) -> std::pair<xi::SkillType, xi::SkillType>
+{
+    const auto    hash = nameHash(bot.name);
+    xi::SkillType main = xi::SkillType::Cooking;
+    xi::SkillType alt  = xi::SkillType::None;
+    for (const auto& row : kCraftJobs)
+    {
+        if (row.job == static_cast<xi::Job>(bot.job))
+        {
+            main = row.main;
+            alt  = row.alt;
+            break;
+        }
+    }
+    if (alt != xi::SkillType::None && (hash & 1u) != 0)
+    {
+        main = alt;
+    }
+    xi::SkillType second = xi::SkillType::None;
+    if ((hash & 2u) != 0 && main != xi::SkillType::Cooking)
+    {
+        second = xi::SkillType::Cooking;
+    }
+    return { main, second };
+}
+
+auto guildFor(const xi::SkillType craft, const xi::Nation nation) -> const Guild*
+{
+    const Guild* fallback = nullptr;
+    for (const auto& guild : kGuilds)
+    {
+        if (guild.craft != craft)
+        {
+            continue;
+        }
+        if (guild.sandoria)
+        {
+            if (nation == xi::Nation::Sandoria)
+            {
+                return &guild;
+            }
+            continue;
+        }
+        fallback = &guild;
+    }
+    return fallback;
+}
+
+auto isCrystal(const uint16 id) -> bool
+{
+    switch (static_cast<ITEMID>(id))
+    {
+        case ITEMID::FIRE_CRYSTAL:
+        case ITEMID::ICE_CRYSTAL:
+        case ITEMID::WIND_CRYSTAL:
+        case ITEMID::EARTH_CRYSTAL:
+        case ITEMID::LIGHTNING_CRYSTAL:
+        case ITEMID::WATER_CRYSTAL:
+        case ITEMID::LIGHT_CRYSTAL:
+        case ITEMID::DARK_CRYSTAL:
+        case ITEMID::DARK_CLUSTER:
+        case ITEMID::INFERNO_CRYSTAL:
+        case ITEMID::GLACIER_CRYSTAL:
+        case ITEMID::CYCLONE_CRYSTAL:
+        case ITEMID::TERRA_CRYSTAL:
+        case ITEMID::PLASMA_CRYSTAL:
+        case ITEMID::TORRENT_CRYSTAL:
+        case ITEMID::AURORA_CRYSTAL:
+        case ITEMID::TWILIGHT_CRYSTAL:
+        case ITEMID::PYRE_CRYSTAL:
+        case ITEMID::FROST_CRYSTAL:
+        case ITEMID::VORTEX_CRYSTAL:
+        case ITEMID::GEO_CRYSTAL:
+        case ITEMID::BOLT_CRYSTAL:
+        case ITEMID::FLUID_CRYSTAL:
+        case ITEMID::GLIMMER_CRYSTAL:
+        case ITEMID::SHADOW_CRYSTAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+auto freeSlots(CCharEntity* PChar) -> int
+{
+    auto* PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    return PBag != nullptr ? static_cast<int>(PBag->GetFreeSlotsCount()) : -1;
+}
+
+// Inventory only. getItemCount sums every container, which would let a mog safe "pay" for a synth.
+auto held(CCharEntity* PChar, const uint16 itemId) -> uint32
+{
+    auto* PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    if (PBag == nullptr || itemId == 0)
+    {
+        return 0;
+    }
+    uint32 count = 0;
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && PItem->getID() == itemId)
+        {
+            count += PItem->getQuantity();
+        }
+    }
+    return count;
+}
+
+auto priceOf(const uint16 itemId) -> uint32
+{
+    // BaseSell 0 is a thing a vendor will not buy. Treat it as expensive so a priced ingredient wins.
+    const auto it = gPrice.find(itemId);
+    if (it == gPrice.end() || it->second == 0)
+    {
+        return 0xFFFFFFFFu;
+    }
+    return it->second;
+}
+
+auto levelOf(const CCharEntity* PChar, const uint8 craft) -> int
+{
+    return static_cast<int>(PChar->RealSkills.skill[craft] / 10);
+}
+
+// The craft's own column, and only when no other craft column is higher. -1 when this craft is not the main one.
+auto mainCap(const Recipe& recipe, const uint8 craft) -> int
+{
+    const int index = static_cast<int>(craft) - static_cast<int>(kCraft0);
+    if (index < 0 || index > 7)
+    {
+        return -1;
+    }
+    const int mine = recipe.skill[index];
+    if (mine <= 0)
+    {
+        return -1;
+    }
+    for (const int other : recipe.skill)
+    {
+        if (other > mine)
+        {
+            return -1;
+        }
+    }
+    return mine;
+}
+
+auto inBand(const Recipe& recipe, const uint8 craft, const int level) -> bool
+{
+    const int cap = mainCap(recipe, craft);
+    return cap >= level && cap <= level + 10;
+}
+
+auto canMake(CCharEntity* PChar, const Recipe& recipe) -> bool
+{
+    if (!isCrystal(recipe.crystal) || held(PChar, recipe.crystal) < 1)
+    {
+        return false;
+    }
+    if (recipe.keyItem != 0 && !charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(recipe.keyItem)))
+    {
+        return false;
+    }
+    if (const auto* PResult = xi::items::lookup(recipe.result);
+        PResult != nullptr && PResult->hasFlag(xi::ItemFlag::Rare) && charutils::HasItem(PChar, recipe.result))
+    {
+        return false;
+    }
+    uint16 needId = 0;
+    uint8  need   = 0;
+    for (const auto itemId : recipe.ingredient)
+    {
+        if (itemId == 0)
+        {
+            continue;
+        }
+        if (itemId != needId)
+        {
+            if (needId != 0 && held(PChar, needId) < need)
+            {
+                return false;
+            }
+            needId = itemId;
+            need   = 1;
+        }
+        else
+        {
+            ++need;
+        }
+    }
+    return needId == 0 || held(PChar, needId) >= need;
+}
+
+// One missing ingredient of this recipe, the cheapest. 0 when the recipe is not short an item.
+auto gapOf(CCharEntity* PChar, const Recipe& recipe) -> uint16
+{
+    uint16 best     = 0;
+    uint32 bestCost = 0xFFFFFFFFu;
+    auto   consider = [&](const uint16 itemId, const uint32 need)
+    {
+        if (itemId == 0 || need == 0 || held(PChar, itemId) >= need)
+        {
+            return;
+        }
+        const auto cost = priceOf(itemId);
+        if (best == 0 || cost < bestCost || (cost == bestCost && itemId < best))
+        {
+            best     = itemId;
+            bestCost = cost;
+        }
+    };
+
+    consider(recipe.crystal, 1);
+    uint16 needId = 0;
+    uint8  need   = 0;
+    for (const auto itemId : recipe.ingredient)
+    {
+        if (itemId == 0)
+        {
+            continue;
+        }
+        if (itemId != needId)
+        {
+            consider(needId, need);
+            needId = itemId;
+            need   = 1;
+        }
+        else
+        {
+            ++need;
+        }
+    }
+    consider(needId, need);
+    return best;
+}
+
+auto playerTalking(const Bot& bot) -> bool
+{
+    for (const auto& line : bot.heard)
+    {
+        if (line.kind != MESSAGE_SAY && line.kind != MESSAGE_NS_SAY && line.kind != MESSAGE_TELL)
+        {
+            continue;
+        }
+        if (line.from.empty() || lowerCase(line.from) == lowerCase(bot.name))
+        {
+            continue;
+        }
+        const auto* PSpeaker = zoneutils::GetCharByName(line.from);
+        if (PSpeaker != nullptr && !isPoolChar(PSpeaker->id))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void standUp(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    // Fish and synth are both refused while sitting or /healing. The sit packet is what a client sends.
+    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing) &&
+        PChar->animation != xi::Animation::Healing)
+    {
+        PChar->StatusEffectContainer->DelStatusEffectSilent(xi::StatusEffect::Healing);
+    }
+    const auto anim = PChar->animation;
+    if (bot.sitting || anim == xi::Animation::Sit || anim == xi::Animation::Healing ||
+        (anim >= xi::Animation::Sitchair0 && anim <= xi::Animation::Sitchair10))
+    {
+        setSitting(bot, packets, false);
+    }
+}
+
+auto busy(const Bot& bot, CCharEntity* PChar) -> bool
+{
+    return bot.citizen || bot.withPlayer || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->PAI == nullptr ||
+           PChar->PAI->IsEngaged() || PChar->inMogHouse() ||
+           (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing));
+}
+
+auto firstWhole(const xi::ZoneId zone) -> int
+{
+    int id = -1;
+    for (const auto& area : gAreas)
+    {
+        if (area.zone == zone && area.kind == 0)
+        {
+            id = id < 0 ? area.areaId : std::min(id, static_cast<int>(area.areaId));
+        }
+    }
+    return id;
+}
+
+// A later sub-area never wins once GetFishingArea has already returned a whole-zone row.
+auto serverWouldUse(const Area& area) -> bool
+{
+    if (area.kind == 0)
+    {
+        return true;
+    }
+    const int whole = firstWhole(area.zone);
+    return whole < 0 || static_cast<int>(area.areaId) < whole;
+}
+
+auto insideArea(const Area& area, const position_t& pos) -> bool
+{
+    const areavector_t point{ pos.x, pos.y, pos.z };
+    if (area.kind == 1)
+    {
+        return fishingutils::isInsideCylinder(area.center, point, area.radius, area.height);
+    }
+    if (area.kind == 2 && area.bounds.size() >= 3)
+    {
+        std::vector<areavector_t> copy = area.bounds;
+        return fishingutils::isInsidePoly(copy.data(), static_cast<int>(copy.size()), point, area.center.y, area.height);
+    }
+    return false;
+}
+
+auto edgePoint(const Area& area) -> std::optional<position_t>
+{
+    if (!serverWouldUse(area) || area.kind == 0)
+    {
+        return std::nullopt;
+    }
+
+    auto at = [&](const float x, const float z) -> std::optional<position_t>
+    {
+        position_t pos{};
+        pos.x        = x;
+        pos.y        = area.center.y;
+        pos.z        = z;
+        pos.rotation = xirand::GetRandomNumber<uint8>(255);
+        if (!insideArea(area, pos))
+        {
+            return std::nullopt;
+        }
+        return pos;
+    };
+
+    if (area.kind == 1)
+    {
+        const float reach = area.radius < 4 ? 0.0f : static_cast<float>(area.radius) - 3.0f;
+        const float angle = xirand::GetRandomNumber(0.0f, 6.2831855f);
+        if (auto pos = at(area.center.x + std::cos(angle) * reach, area.center.z + std::sin(angle) * reach))
+        {
+            return pos;
+        }
+        return at(area.center.x, area.center.z);
+    }
+
+    if (area.bounds.size() < 3)
+    {
+        return std::nullopt;
+    }
+    float sx = 0.0f;
+    float sz = 0.0f;
+    for (const auto& bound : area.bounds)
+    {
+        sx += bound.x;
+        sz += bound.z;
+    }
+    sx /= static_cast<float>(area.bounds.size());
+    sz /= static_cast<float>(area.bounds.size());
+    if (auto pos = at(sx, sz))
+    {
+        return pos;
+    }
+    for (const auto& bound : area.bounds)
+    {
+        if (auto pos = at(sx + (bound.x - sx) * 0.45f, sz + (bound.z - sz) * 0.45f))
+        {
+            return pos;
+        }
+    }
+    return std::nullopt;
+}
+
+struct Stand
+{
+    xi::ZoneId  zone{};
+    std::string zoneName;
+    std::string area;
+    position_t  spot{};
+    position_t  look{};
+    bool        lookAt{};
+    bool        travel{};
+};
+
+auto campIn(const xi::ZoneId zone, const uint8 level) -> std::optional<position_t>
+{
+    std::vector<position_t> spots;
+    for (const auto& camp : findCamps(level))
+    {
+        if (camp.zone == zone)
+        {
+            spots.push_back(camp.pos);
+        }
+    }
+    if (spots.empty())
+    {
+        return std::nullopt;
+    }
+    return spots[xirand::GetRandomNumber(spots.size())];
+}
+
+auto pickWater(CCharEntity* PChar) -> std::optional<Stand>
+{
+    const auto here = PChar->getZone();
+    const auto near = neighborZones(here);
+
+    std::vector<Stand> edgeHere;
+    std::vector<Stand> zoneHere;
+    std::vector<Stand> edgeAway;
+    std::vector<Stand> zoneAway;
+
+    auto addWhole = [&](const Area& area, std::vector<Stand>& into, const bool travel)
+    {
+        if (area.kind != 0 || !serverWouldUse(area))
+        {
+            return;
+        }
+        position_t spot = PChar->loc.p;
+        if (travel)
+        {
+            // A whole-zone row has no shore. A camp in that zone is a real place; 0,0,0 is not.
+            const auto camp = campIn(area.zone, PChar->GetMLevel());
+            if (!camp)
+            {
+                return;
+            }
+            spot = *camp;
+        }
+        into.push_back(Stand{ area.zone, area.zoneName, area.area, spot, {}, false, travel });
+    };
+
+    for (const auto& area : gAreas)
+    {
+        const bool home = area.zone == here;
+        const bool away = !home && std::ranges::find(near, area.zone) != near.end();
+        if (!home && !away)
+        {
+            continue;
+        }
+        if (area.kind == 0)
+        {
+            addWhole(area, home ? zoneHere : zoneAway, !home);
+            continue;
+        }
+        if (auto spot = edgePoint(area))
+        {
+            position_t look{};
+            look.x = area.center.x;
+            look.y = area.center.y;
+            look.z = area.center.z;
+            (home ? edgeHere : edgeAway).push_back(Stand{ area.zone, area.zoneName, area.area, *spot, look, true, !home });
+        }
+    }
+
+    const std::vector<Stand>* picked = nullptr;
+    if (!edgeHere.empty())
+    {
+        picked = &edgeHere;
+    }
+    else if (!zoneHere.empty())
+    {
+        picked = &zoneHere;
+    }
+    else if (!edgeAway.empty())
+    {
+        picked = &edgeAway;
+    }
+    else if (!zoneAway.empty())
+    {
+        picked = &zoneAway;
+    }
+    if (picked == nullptr)
+    {
+        return std::nullopt;
+    }
+    return (*picked)[xirand::GetRandomNumber(picked->size())];
+}
+
+auto usableRod(CItem* PItem, const uint8 level) -> bool
+{
+    auto* PWeapon = dynamic_cast<CItemWeapon*>(PItem);
+    if (PWeapon == nullptr || PWeapon->getSkillType() != xi::SkillType::Fishing || !gRods.contains(PWeapon->getID()))
+    {
+        return false;
+    }
+    return PWeapon->getReqLvl() <= level;
+}
+
+auto usableBait(CItem* PItem, const uint8 level) -> bool
+{
+    auto* PWeapon = dynamic_cast<CItemWeapon*>(PItem);
+    if (PWeapon == nullptr || PWeapon->getSkillType() != xi::SkillType::Fishing || !gBaits.contains(PWeapon->getID()))
+    {
+        return false;
+    }
+    return PWeapon->getReqLvl() <= level;
+}
+
+auto gearSlot(CCharEntity* PChar, const bool rod) -> uint8
+{
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr)
+    {
+        return ERROR_SLOTID;
+    }
+    const auto level = PChar->GetMLevel();
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        auto* PItem = PBag->GetItem(slot);
+        if (PItem == nullptr)
+        {
+            continue;
+        }
+        if (rod ? usableRod(PItem, level) : usableBait(PItem, level))
+        {
+            return slot;
+        }
+    }
+    return ERROR_SLOTID;
+}
+
+void sendEquip(Bot& bot, PacketSystem& packets, const uint8 slot, const SLOTTYPE equip)
+{
+    auto  packet = makePacket<GP_CLI_COMMAND_EQUIP_SET>();
+    auto* gear   = packet->as<GP_CLI_COMMAND_EQUIP_SET>();
+    gear->PropertyItemIndex = slot;
+    gear->EquipKind         = static_cast<uint8>(equip);
+    gear->Category          = static_cast<uint8>(LOC_INVENTORY);
+    send(bot, packets, *packet);
+}
+
+auto equipFishing(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
+{
+    const auto level = PChar->GetMLevel();
+    if (!usableRod(PChar->getEquip(SLOT_RANGED), level))
+    {
+        const auto slot = gearSlot(PChar, true);
+        if (slot == ERROR_SLOTID)
+        {
+            return false;
+        }
+        sendEquip(bot, packets, slot, SLOT_RANGED);
+    }
+    if (!usableBait(PChar->getEquip(SLOT_AMMO), level))
+    {
+        const auto slot = gearSlot(PChar, false);
+        if (slot == ERROR_SLOTID)
+        {
+            return false;
+        }
+        sendEquip(bot, packets, slot, SLOT_AMMO);
+    }
+    return usableRod(PChar->getEquip(SLOT_RANGED), level) && usableBait(PChar->getEquip(SLOT_AMMO), level);
+}
+
+void sendFish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const GP_CLI_COMMAND_FISHING_2_MODE mode, const int32 para, const int32 para2)
+{
+    auto  packet = makePacket<GP_CLI_COMMAND_FISHING_2>();
+    auto* fish   = packet->as<GP_CLI_COMMAND_FISHING_2>();
+    fish->UniqueNo = PChar->id;
+    fish->ActIndex = PChar->targid;
+    fish->mode     = static_cast<int8_t>(mode);
+    fish->para     = para;
+    fish->para2    = para2;
+    send(bot, packets, *packet);
+}
+
+void sendCast(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    auto  packet     = makePacket<GP_CLI_COMMAND_ACTION>();
+    auto* action     = packet->as<GP_CLI_COMMAND_ACTION>();
+    action->UniqueNo = PChar->id;
+    action->ActIndex = PChar->targid;
+    action->ActionID = GP_CLI_COMMAND_ACTION_ACTIONID::Fish;
+    send(bot, packets, *packet);
+}
+
+// Give up, then release. Release alone while a fish is hooked is the same give-up, but the client
+// sends the end packet first and the token has to be clear before the release.
+void releaseLine(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (!PChar->isFishing())
+    {
+        return;
+    }
+    if (PChar->fishingToken != 0)
+    {
+        sendFish(bot, packets, PChar, GP_CLI_COMMAND_FISHING_2_MODE::RequestEndMiniGame, 200, 0);
+    }
+    if (PChar->isFishing())
+    {
+        sendFish(bot, packets, PChar, GP_CLI_COMMAND_FISHING_2_MODE::RequestRelease, 0, 0);
+    }
+}
+
+void noteCatch(const Bot& bot, CCharEntity* PChar)
+{
+    if (PChar->hookedFish == nullptr)
+    {
+        return;
+    }
+    const auto kind = PChar->hookedFish->successtype;
+    const auto id   = static_cast<uint16>(PChar->hookedFish->catchid);
+    if (kind == FISHINGSUCCESSTYPE_CATCHSMALL || kind == FISHINGSUCCESSTYPE_CATCHLARGE || kind == FISHINGSUCCESSTYPE_CATCHITEM ||
+        kind == FISHINGSUCCESSTYPE_CATCHLEGEND || kind == FISHINGSUCCESSTYPE_CATCHSMALL_CUSTOM || kind == FISHINGSUCCESSTYPE_CATCHLARGE_CUSTOM)
+    {
+        const auto name = id == static_cast<uint16>(ITEMID::GIL) ? std::string("gil") : itemName(id);
+        ShowInfoFmt("bots: {} caught {}", bot.name, name);
+    }
+    else if (kind == FISHINGSUCCESSTYPE_CATCHMOB || kind == FISHINGSUCCESSTYPE_CATCHMOB_CUSTOM)
+    {
+        ShowInfoFmt("bots: {} caught a monster", bot.name);
+    }
+    else if (kind == FISHINGSUCCESSTYPE_CATCHCHEST)
+    {
+        ShowInfoFmt("bots: {} caught a chest", bot.name);
+    }
+}
+
+// Skill against the fish's level. Clamped so it is never a sure thing and never hopeless.
+auto reelFor(CCharEntity* PChar, fishresponse_t* PFish, int32& para, int32& para2) -> int
+{
+    const int skill = fishingutils::GetFishingSkill(PChar);
+    const int fish  = PFish->catchlevel;
+    int       chance = 50 + (skill - fish) * 4;
+    chance           = std::clamp(chance, 8, 92);
+    const bool success = xirand::GetRandomNumber<uint32>(100) < static_cast<uint32>(chance);
+    if (success)
+    {
+        // para 0..4 is a catch. ReelCheck can still snap the line or the rod after that.
+        para  = 0;
+        para2 = static_cast<int32>(PFish->special);
+    }
+    else if (skill + 5 < fish)
+    {
+        para  = 10; // 5..20: lost, low skill
+        para2 = 0;
+    }
+    else
+    {
+        para  = 50; // 21..100: the line breaks
+        para2 = 0;
+    }
+
+    int seconds = PFish->timelimit;
+    seconds     = std::clamp(seconds, 4, 40);
+    if (success)
+    {
+        return std::max(4, seconds / 2) + static_cast<int>(xirand::GetRandomNumber(0, std::max(1, seconds - seconds / 2)));
+    }
+    return 3 + static_cast<int>(xirand::GetRandomNumber(0, std::max(1, seconds / 2 - 2)));
+}
+
+auto beginCast(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    auto& trip = *bot.fishing;
+    if (trip.casts >= trip.castLimit)
+    {
+        stopFishing(bot, packets, tick, fmt::format("{} casts", trip.castLimit));
+        return false;
+    }
+    if (freeSlots(PChar) < kFishFree)
+    {
+        stopFishing(bot, packets, tick, "fewer than 3 free slots");
+        return false;
+    }
+    standUp(bot, packets, PChar);
+    if (PChar->animation != xi::Animation::None)
+    {
+        return true; // still sitting or mid-action; the 15 minutes still applies
+    }
+    if (!equipFishing(bot, packets, PChar))
+    {
+        const bool broke = trip.broke;
+        const bool rod   = usableRod(PChar->getEquip(SLOT_RANGED), PChar->GetMLevel());
+        stopFishing(bot, packets, tick, broke ? "rod broken" : rod ? "no bait" : "no rod");
+        return false;
+    }
+
+    sendCast(bot, packets, PChar);
+    if (PChar->animation != xi::Animation::NewFishingStart)
+    {
+        stopFishing(bot, packets, tick, "cannot fish");
+        return false;
+    }
+
+    ++trip.casts;
+    trip.phase = kFishBite;
+    // hookDelay is earth seconds. The check is refused earlier than hookDelay - 2, so wait the whole delay plus a moment.
+    const int react = 1 + static_cast<int>(xirand::GetRandomNumber(0, 3));
+    trip.next       = tick + std::chrono::seconds(std::max<int>(1, PChar->hookDelay) + react);
+    return true;
+}
+
+struct SynthPick
+{
+    bool   ok{};
+    uint8  craft{};
+    Recipe recipe{};
+    uint16 missing{};
+};
+
+auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType second) -> SynthPick
+{
+    SynthPick pick;
+    uint32    missCost = 0xFFFFFFFFu;
+    auto      consider = [&](const xi::SkillType craft)
+    {
+        if (craft == xi::SkillType::None)
+        {
+            return;
+        }
+        const auto craftId = static_cast<uint8>(craft);
+        const int  level   = levelOf(PChar, craftId);
+        std::vector<const Recipe*> ready;
+        int                        bestCap = -1;
+        for (const auto& recipe : gRecipes)
+        {
+            if (!inBand(recipe, craftId, level))
+            {
+                continue;
+            }
+            if (canMake(PChar, recipe))
+            {
+                const int cap = mainCap(recipe, craftId);
+                if (cap > bestCap)
+                {
+                    bestCap = cap;
+                    ready.clear();
+                }
+                if (cap == bestCap)
+                {
+                    ready.push_back(&recipe);
+                }
+            }
+            else if (!pick.ok)
+            {
+                const auto gap = gapOf(PChar, recipe);
+                if (gap != 0)
+                {
+                    const auto cost = priceOf(gap);
+                    if (pick.missing == 0 || cost < missCost || (cost == missCost && gap < pick.missing))
+                    {
+                        pick.missing = gap;
+                        missCost     = cost;
+                    }
+                }
+            }
+        }
+        if (!ready.empty())
+        {
+            pick.ok      = true;
+            pick.craft   = craftId;
+            pick.recipe  = *ready[xirand::GetRandomNumber(ready.size())];
+            pick.missing = 0;
+        }
+    };
+
+    consider(main);
+    if (!pick.ok)
+    {
+        consider(second);
+    }
+    return pick;
+}
+
+auto assignSlots(CCharEntity* PChar, const Recipe& recipe, uint8& crystalSlot, uint8* itemSlots, uint8& itemCount) -> bool
+{
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr)
+    {
+        return false;
+    }
+    std::vector<uint32> used(static_cast<size_t>(PBag->GetSize()) + 1, 0);
+    auto                take = [&](const uint16 itemId) -> int
+    {
+        for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+        {
+            const auto* PItem = PBag->GetItem(slot);
+            if (PItem == nullptr || PItem->getID() != itemId || PItem->isBusy())
+            {
+                continue;
+            }
+            if (used[slot] >= PItem->getQuantity())
+            {
+                continue;
+            }
+            ++used[slot];
+            return slot;
+        }
+        return -1;
+    };
+
+    const int crystal = take(recipe.crystal);
+    if (crystal < 0)
+    {
+        return false;
+    }
+    crystalSlot = static_cast<uint8>(crystal);
+    itemCount   = 0;
+    for (const auto itemId : recipe.ingredient)
+    {
+        if (itemId == 0)
+        {
+            continue;
+        }
+        const int slot = take(itemId);
+        if (slot < 0 || itemCount >= 8)
+        {
+            return false;
+        }
+        itemSlots[itemCount++] = static_cast<uint8>(slot);
+    }
+    return itemCount > 0;
+}
+
+void sendSynth(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Recipe& recipe, const uint8 crystalSlot, const uint8* itemSlots, const uint8 itemCount)
+{
+    auto  packet = makePacket<GP_CLI_COMMAND_COMBINE_ASK>();
+    auto* ask    = packet->as<GP_CLI_COMMAND_COMBINE_ASK>();
+    ask->Crystal    = recipe.crystal;
+    ask->CrystalIdx = crystalSlot;
+    ask->Items      = itemCount;
+    uint8 at = 0;
+    for (const auto itemId : recipe.ingredient)
+    {
+        if (itemId == 0)
+        {
+            continue;
+        }
+        ask->ItemNo[at]  = itemId;
+        ask->TableNo[at] = itemSlots[at];
+        ++at;
+    }
+    send(bot, packets, *packet);
+}
+
+void finishSynth(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!bot.crafting || bot.crafting->phase != kCraftWork || PChar->animation == xi::Animation::Synth)
+    {
+        return;
+    }
+    auto&      trip    = *bot.crafting;
+    const auto outcome = PChar->craftState().result();
+    const char* word   = "break";
+    std::string item;
+    if (outcome == SynthesisOutcome::NQ || outcome == SynthesisOutcome::HQ1 || outcome == SynthesisOutcome::HQ2 || outcome == SynthesisOutcome::HQ3)
+    {
+        word = outcome == SynthesisOutcome::NQ ? "NQ" : "HQ";
+        if (const auto id = PChar->craftState().resultTier(outcome).itemId; id != 0)
+        {
+            item = itemName(id);
+        }
+    }
+    if (item.empty())
+    {
+        ShowInfoFmt("bots: {} synth {}", bot.name, word);
+    }
+    else
+    {
+        ShowInfoFmt("bots: {} synth {} {}", bot.name, word, item);
+    }
+
+    const auto now = PChar->RealSkills.skill[trip.craft];
+    if (now > trip.skillBefore)
+    {
+        ShowInfoFmt("bots: {} {} skill up to {:.1f}", bot.name, craftName(trip.craft), now / 10.0);
+    }
+    ++trip.done;
+    trip.phase = kCraftPause;
+    trip.next  = tick + std::chrono::seconds(xirand::GetRandomNumber(3, 7));
+}
+
+auto rememberGap(Bot& bot, const uint16 itemId) -> void
+{
+    if (itemId == 0)
+    {
+        return;
+    }
+    bot.needItem = itemId;
+    ShowInfoFmt("bots: {} needs {} ({}) to craft", bot.name, itemName(itemId), itemId);
+}
+
+} // namespace
+
+void loadTradeData()
+{
+    gAreas.clear();
+    gRods.clear();
+    gBaits.clear();
+    gFish.clear();
+    gPrice.clear();
+    gRecipes.clear();
+
+    const auto areas = db::preparedStmt("SELECT fa.zoneid, fa.areaid, fa.name AS area_name, fa.bound_type, fa.bound_height, "
+                                        "fa.bound_radius, fa.bounds, fa.center_x, fa.center_y, fa.center_z, fz.name AS zone_name "
+                                        "FROM fishing_area fa "
+                                        "LEFT JOIN fishing_zone fz ON fz.zoneid = fa.zoneid");
+    if (!areas)
+    {
+        ShowWarningFmt("bots: fishing areas did not load");
+    }
+    FOR_DB_MULTIPLE_RESULTS(areas)
+    {
+        Area area;
+        area.zone   = areas->get<xi::ZoneId>("zoneid");
+        area.areaId = areas->get<uint8>("areaid");
+        area.kind   = areas->get<uint8>("bound_type");
+        area.height = areas->get<uint8>("bound_height");
+        // The server stores the radius as uint8, so a larger column is truncated the same way.
+        area.radius    = areas->get<uint8>("bound_radius");
+        area.center.x  = areas->get<float>("center_x");
+        area.center.y  = areas->get<float>("center_y");
+        area.center.z  = areas->get<float>("center_z");
+        area.area      = areas->get<std::string>("area_name");
+        area.zoneName  = areas->isNull("zone_name") ? zoneLabel(area.zone) : prettyName(areas->get<std::string>("zone_name"));
+
+        if (!areas->isNull("bounds"))
+        {
+            areavector_t temp[32]{};
+            db::extractFromBlob(areas, "bounds", temp);
+            size_t used = 0;
+            for (size_t i = 0; i < 32; ++i)
+            {
+                if (temp[i].x != 0.0f || temp[i].y != 0.0f || temp[i].z != 0.0f)
+                {
+                    used = i + 1;
+                }
+            }
+            area.bounds.assign(temp, temp + used);
+        }
+        gAreas.push_back(std::move(area));
+    }
+
+    const auto rods = db::preparedStmt("SELECT rodid FROM fishing_rod");
+    if (!rods)
+    {
+        ShowWarningFmt("bots: fishing rods did not load");
+    }
+    FOR_DB_MULTIPLE_RESULTS(rods)
+    {
+        gRods.insert(rods->get<uint16>("rodid"));
+    }
+
+    const auto baits = db::preparedStmt("SELECT baitid FROM fishing_bait");
+    if (!baits)
+    {
+        ShowWarningFmt("bots: fishing bait did not load");
+    }
+    FOR_DB_MULTIPLE_RESULTS(baits)
+    {
+        gBaits.insert(baits->get<uint16>("baitid"));
+    }
+
+    const auto fish = db::preparedStmt("SELECT fishid FROM fishing_fish WHERE disabled = 0");
+    if (!fish)
+    {
+        ShowWarningFmt("bots: fishing fish did not load");
+    }
+    FOR_DB_MULTIPLE_RESULTS(fish)
+    {
+        gFish.insert(fish->get<uint16>("fishid"));
+    }
+
+    const auto prices = db::preparedStmt("SELECT itemid, BaseSell FROM item_basic");
+    if (!prices)
+    {
+        ShowWarningFmt("bots: item prices did not load");
+    }
+    FOR_DB_MULTIPLE_RESULTS(prices)
+    {
+        gPrice[prices->get<uint16>("itemid")] = prices->get<uint32>("BaseSell");
+    }
+
+    // content_tag marks expansions past the 75 era. An empty tag is a recipe this server will accept.
+    const auto recipes = db::preparedStmt("SELECT Wood, Smith, Gold, Cloth, Leather, Bone, Alchemy, Cook, Crystal, "
+                                          "Ingredient1, Ingredient2, Ingredient3, Ingredient4, Ingredient5, Ingredient6, "
+                                          "Ingredient7, Ingredient8, Result, KeyItem "
+                                          "FROM synth_recipes "
+                                          "WHERE Desynth = 0 AND (content_tag IS NULL OR content_tag = '')");
+    if (!recipes)
+    {
+        ShowWarningFmt("bots: synth recipes did not load");
+    }
+    FOR_DB_MULTIPLE_RESULTS(recipes)
+    {
+        Recipe recipe;
+        recipe.skill[0] = recipes->get<uint8>("Wood");
+        recipe.skill[1] = recipes->get<uint8>("Smith");
+        recipe.skill[2] = recipes->get<uint8>("Gold");
+        recipe.skill[3] = recipes->get<uint8>("Cloth");
+        recipe.skill[4] = recipes->get<uint8>("Leather");
+        recipe.skill[5] = recipes->get<uint8>("Bone");
+        recipe.skill[6] = recipes->get<uint8>("Alchemy");
+        recipe.skill[7] = recipes->get<uint8>("Cook");
+        recipe.crystal  = recipes->get<uint16>("Crystal");
+        recipe.ingredient[0] = recipes->get<uint16>("Ingredient1");
+        recipe.ingredient[1] = recipes->get<uint16>("Ingredient2");
+        recipe.ingredient[2] = recipes->get<uint16>("Ingredient3");
+        recipe.ingredient[3] = recipes->get<uint16>("Ingredient4");
+        recipe.ingredient[4] = recipes->get<uint16>("Ingredient5");
+        recipe.ingredient[5] = recipes->get<uint16>("Ingredient6");
+        recipe.ingredient[6] = recipes->get<uint16>("Ingredient7");
+        recipe.ingredient[7] = recipes->get<uint16>("Ingredient8");
+        recipe.result  = recipes->get<uint16>("Result");
+        recipe.keyItem = recipes->get<uint32>("KeyItem");
+        if (recipe.crystal == 0)
+        {
+            continue;
+        }
+        gRecipes.push_back(recipe);
+    }
+
+    ShowInfoFmt("bots: trade data: {} fishing areas, {} rods, {} baits, {} fish, {} recipes", gAreas.size(), gRods.size(), gBaits.size(), gFish.size(),
+                gRecipes.size());
+}
+
+auto tradeKept(const uint16 itemId) -> bool
+{
+    return gRods.contains(itemId) || gBaits.contains(itemId) || gFish.contains(itemId);
+}
+
+void stopFishing(Bot& bot, PacketSystem& packets, const timer::time_point tick, const std::string_view reason)
+{
+    if (!bot.fishing)
+    {
+        return;
+    }
+    if (auto* PChar = bot.entity(); PChar != nullptr)
+    {
+        releaseLine(bot, packets, PChar);
+    }
+    ShowInfoFmt("bots: {} stops fishing: {}", bot.name, reason);
+    bot.fishing.reset();
+    bot.nextFish = tick + kTradeRest;
+}
+
+auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (busy(bot, PChar) || bot.gather || bot.fishing || bot.crafting || tick < bot.nextFish)
+    {
+        return false;
+    }
+    if (freeSlots(PChar) < kFishFree)
+    {
+        return false;
+    }
+    const auto water = pickWater(PChar);
+    if (!water)
+    {
+        return false;
+    }
+    const auto chance = settings::get<uint32>("bots.FISH_CHANCE");
+    if (xirand::GetRandomNumber<uint32>(100) >= chance)
+    {
+        return false;
+    }
+    if (gearSlot(PChar, true) == ERROR_SLOTID || gearSlot(PChar, false) == ERROR_SLOTID)
+    {
+        ShowInfoFmt("bots: {} has no usable rod or bait", bot.name);
+        bot.nextFish = tick + kTradeRest;
+        return false;
+    }
+
+    FishTrip trip;
+    trip.zone      = water->zone;
+    trip.zoneName  = water->zoneName.empty() ? zoneLabel(water->zone) : water->zoneName;
+    trip.area      = water->area;
+    trip.spot      = water->spot;
+    trip.look      = water->look;
+    trip.lookAt    = water->lookAt;
+    trip.castLimit = xirand::GetRandomNumber<uint8>(10, 21);
+    trip.phase     = kFishWalk;
+    trip.until     = tick + kTradeTrip;
+    if (!water->travel && distance(PChar->loc.p, trip.spot) <= kStandNear)
+    {
+        trip.phase = kFishPause;
+        trip.next  = tick;
+    }
+
+    bot.preySpot.reset();
+    bot.preyDrySince = {};
+    bot.fishing      = std::move(trip);
+    ShowInfoFmt("bots: {} goes fishing at {} ({})", bot.name, bot.fishing->zoneName, bot.fishing->area);
+    return true;
+}
+
+auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>&, const timer::time_point tick) -> bool
+{
+    if (!bot.fishing)
+    {
+        return false;
+    }
+    if (playerTalking(bot))
+    {
+        stopFishing(bot, packets, tick, "a player talking");
+        return false;
+    }
+    if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        stopFishing(bot, packets, tick, "attacked");
+        return false;
+    }
+    if (tick >= bot.fishing->until)
+    {
+        stopFishing(bot, packets, tick, "15 minutes");
+        return false;
+    }
+    if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
+    {
+        return true;
+    }
+    if (PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
+    {
+        return true;
+    }
+
+    auto& trip = *bot.fishing;
+    if (PChar->getZone() != trip.zone)
+    {
+        if (PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+        {
+            travel(PChar, trip.zone, trip.spot);
+        }
+        return true;
+    }
+
+    if (trip.phase == kFishWalk || (trip.phase == kFishPause && tick >= trip.next))
+    {
+        if (distance(PChar->loc.p, trip.spot) > kStandNear)
+        {
+            walkTo(PChar, trip.spot, kStandNear, tick);
+            trip.phase = kFishWalk;
+            return true;
+        }
+        PChar->PAI->PathFind->Clear();
+        if (trip.lookAt)
+        {
+            PChar->PAI->PathFind->LookAt(trip.look);
+        }
+        return beginCast(bot, packets, PChar, tick);
+    }
+
+    if (tick < trip.next)
+    {
+        return true;
+    }
+
+    if (trip.phase == kFishBite)
+    {
+        sendFish(bot, packets, PChar, GP_CLI_COMMAND_FISHING_2_MODE::RequestCheckHook, 0, 0);
+        if (PChar->animation == xi::Animation::NewFishingFish && PChar->hookedFish != nullptr && PChar->hookedFish->hooked)
+        {
+            const int wait = reelFor(PChar, PChar->hookedFish, trip.reelPara, trip.reelPara2);
+            trip.phase     = kFishFight;
+            trip.next      = tick + std::chrono::seconds(wait);
+            return true;
+        }
+        if (PChar->isFishing())
+        {
+            sendFish(bot, packets, PChar, GP_CLI_COMMAND_FISHING_2_MODE::RequestRelease, 0, 0);
+        }
+        trip.phase = kFishPause;
+        trip.next  = tick + std::chrono::seconds(xirand::GetRandomNumber(6, 10));
+        return true;
+    }
+
+    if (trip.phase == kFishFight)
+    {
+        sendFish(bot, packets, PChar, GP_CLI_COMMAND_FISHING_2_MODE::RequestEndMiniGame, trip.reelPara, trip.reelPara2);
+        if ((PChar->hookedFish != nullptr && PChar->hookedFish->successtype == FISHINGSUCCESSTYPE_RODBREAK) ||
+            PChar->animation == xi::Animation::NewFishingRodBreak)
+        {
+            trip.broke = true;
+        }
+        else
+        {
+            noteCatch(bot, PChar);
+        }
+        if (PChar->isFishing())
+        {
+            sendFish(bot, packets, PChar, GP_CLI_COMMAND_FISHING_2_MODE::RequestRelease, 0, 0);
+        }
+        if (trip.broke)
+        {
+            stopFishing(bot, packets, tick, "rod broken");
+            return false;
+        }
+        if (freeSlots(PChar) < kFishFree)
+        {
+            stopFishing(bot, packets, tick, "fewer than 3 free slots");
+            return false;
+        }
+        if (gearSlot(PChar, false) == ERROR_SLOTID)
+        {
+            stopFishing(bot, packets, tick, "no bait");
+            return false;
+        }
+        trip.phase = kFishPause;
+        trip.next  = tick + std::chrono::seconds(xirand::GetRandomNumber(6, 10));
+    }
+    return true;
+}
+
+void stopCrafting(Bot& bot, const timer::time_point tick, const std::string_view reason)
+{
+    if (!bot.crafting)
+    {
+        return;
+    }
+    if (auto* PChar = bot.entity(); PChar != nullptr)
+    {
+        finishSynth(bot, PChar, tick);
+    }
+    ShowInfoFmt("bots: {} stops crafting: {}", bot.name, reason);
+    bot.crafting.reset();
+    bot.nextCraft = tick + kTradeRest;
+}
+
+auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (busy(bot, PChar) || bot.gather || bot.fishing || bot.crafting || tick < bot.nextCraft)
+    {
+        return false;
+    }
+    const auto chance = settings::get<uint32>("bots.CRAFT_CHANCE");
+    if (xirand::GetRandomNumber<uint32>(100) >= chance)
+    {
+        return false;
+    }
+
+    const auto [main, second] = craftsFor(bot);
+    const auto picked         = pickSynth(PChar, main, second);
+    if (!picked.ok)
+    {
+        if (picked.missing != 0)
+        {
+            rememberGap(bot, picked.missing);
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} has nothing to craft in the skill band", bot.name);
+        }
+        bot.nextCraft = tick + kTradeRest;
+        return false;
+    }
+    if (freeSlots(PChar) < 1)
+    {
+        ShowInfoFmt("bots: {} cannot craft: inventory full", bot.name);
+        bot.nextCraft = tick + kTradeRest;
+        return false;
+    }
+
+    const auto* PGuild = guildFor(static_cast<xi::SkillType>(picked.craft), PChar->profile.nation);
+    CraftTrip   trip;
+    trip.craft = picked.craft;
+    trip.limit = xirand::GetRandomNumber<uint8>(5, 13);
+    trip.until = tick + kTradeTrip;
+    trip.phase = kCraftWalk;
+    if (PGuild != nullptr)
+    {
+        trip.zone     = PGuild->zone;
+        trip.anchor.x = PGuild->x;
+        trip.anchor.y = PGuild->y;
+        trip.anchor.z = PGuild->z;
+    }
+    else if ((static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0)
+    {
+        trip.zone   = PChar->getZone();
+        trip.anchor = PChar->loc.p;
+        trip.spot   = PChar->loc.p;
+        trip.placed = true;
+    }
+    else
+    {
+        ShowInfoFmt("bots: {} has no guild zone for {}", bot.name, craftName(picked.craft));
+        bot.nextCraft = tick + kTradeRest;
+        return false;
+    }
+
+    if (PChar->getZone() == trip.zone)
+    {
+        trip.spot   = spotNear(trip.zone, trip.anchor, 1.5f, 3.5f);
+        trip.placed = true;
+    }
+
+    bot.needItem = 0;
+    bot.preySpot.reset();
+    bot.preyDrySince = {};
+    bot.crafting     = std::move(trip);
+    const char* where = PGuild != nullptr ? PGuild->where : nullptr;
+    if (auto* PZone = zoneutils::GetZone(bot.crafting->zone); PZone != nullptr)
+    {
+        ShowInfoFmt("bots: {} goes crafting ({}) in {}", bot.name, craftName(picked.craft), prettyName(PZone->getName()));
+    }
+    else
+    {
+        ShowInfoFmt("bots: {} goes crafting ({}) in {}", bot.name, craftName(picked.craft), where != nullptr ? where : "a town");
+    }
+    return true;
+}
+
+auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>&, const timer::time_point tick) -> bool
+{
+    if (!bot.crafting)
+    {
+        return false;
+    }
+    if (playerTalking(bot))
+    {
+        stopCrafting(bot, tick, "a player talking");
+        return false;
+    }
+    if (tick >= bot.crafting->until)
+    {
+        stopCrafting(bot, tick, "15 minutes");
+        return false;
+    }
+    if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
+    {
+        return true;
+    }
+    if (PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
+    {
+        return true;
+    }
+
+    auto& trip = *bot.crafting;
+    if (PChar->getZone() != trip.zone)
+    {
+        if (PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+        {
+            travel(PChar, trip.zone, trip.placed ? trip.spot : trip.anchor);
+        }
+        return true;
+    }
+    if (!trip.placed)
+    {
+        trip.spot   = spotNear(trip.zone, trip.anchor, 1.5f, 3.5f);
+        trip.placed = true;
+    }
+    if (distance(PChar->loc.p, trip.spot) > kStandNear)
+    {
+        walkTo(PChar, trip.spot, kStandNear, tick);
+        return true;
+    }
+    PChar->PAI->PathFind->Clear();
+    PChar->PAI->PathFind->LookAt(trip.anchor);
+
+    if (trip.phase == kCraftWork)
+    {
+        if (PChar->animation == xi::Animation::Synth)
+        {
+            return true;
+        }
+        finishSynth(bot, PChar, tick);
+        if (!bot.crafting)
+        {
+            return false;
+        }
+        if (trip.done >= trip.limit)
+        {
+            stopCrafting(bot, tick, fmt::format("{} synths", trip.done));
+            return false;
+        }
+    }
+    if (trip.phase == kCraftPause && tick < trip.next)
+    {
+        return true;
+    }
+    if (PChar->m_LastSynthTime + std::chrono::seconds(15) > timer::now())
+    {
+        trip.phase = kCraftPause;
+        trip.next  = PChar->m_LastSynthTime + std::chrono::seconds(16);
+        return true;
+    }
+    if (PChar->UContainer != nullptr && PChar->UContainer->GetType() != UCONTAINER_EMPTY)
+    {
+        return true;
+    }
+    if (freeSlots(PChar) < 1)
+    {
+        stopCrafting(bot, tick, "inventory full");
+        return false;
+    }
+
+    // Stay on the craft this trip started. A second craft is only a reason to have started.
+    const auto picked = pickSynth(PChar, static_cast<xi::SkillType>(trip.craft), xi::SkillType::None);
+    if (!picked.ok)
+    {
+        rememberGap(bot, picked.missing);
+        stopCrafting(bot, tick, "no materials");
+        return false;
+    }
+
+    uint8 crystalSlot = 0;
+    uint8 itemSlots[8]{};
+    uint8 itemCount = 0;
+    if (!assignSlots(PChar, picked.recipe, crystalSlot, itemSlots, itemCount))
+    {
+        rememberGap(bot, gapOf(PChar, picked.recipe));
+        stopCrafting(bot, tick, "no materials");
+        return false;
+    }
+
+    standUp(bot, packets, PChar);
+    if (PChar->animation != xi::Animation::None)
+    {
+        return true;
+    }
+    trip.skillBefore = PChar->RealSkills.skill[trip.craft];
+    sendSynth(bot, packets, PChar, picked.recipe, crystalSlot, itemSlots, itemCount);
+    if (PChar->animation != xi::Animation::Synth)
+    {
+        stopCrafting(bot, tick, "cannot synthesize");
+        return false;
+    }
+    trip.phase = kCraftWork;
+    return true;
+}
+
+} // namespace bots

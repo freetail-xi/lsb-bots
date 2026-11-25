@@ -197,6 +197,42 @@ struct Gather
     bool              waiting{}; // a trade is out; the next event is this gather
 };
 
+// A fishing trip. Empty on the bot when it is not on one.
+// phase: 0 walking to the water, 1 waiting on the bite, 2 the minigame, 3 between casts.
+struct FishTrip
+{
+    xi::ZoneId        zone{};
+    std::string       zoneName;
+    std::string       area;
+    position_t        spot{};
+    position_t        look{}; // the water, when the area has a real center
+    bool              lookAt{};
+    uint8             casts{};
+    uint8             castLimit{};
+    uint8             phase{};
+    int32             reelPara{};  // the minigame stamina the client would report
+    int32             reelPara2{}; // the fish's special, and only on a success
+    bool              broke{};
+    timer::time_point until{};
+    timer::time_point next{};
+};
+
+// A crafting trip. phase: 0 walking to the guild, 1 a synth in flight, 2 between synths.
+struct CraftTrip
+{
+    uint8             craft{}; // xi::SkillType of the craft this trip is working
+    xi::ZoneId        zone{};
+    position_t        anchor{}; // the guild NPC; the stand point waits until that zone is loaded
+    position_t        spot{};
+    bool              placed{};
+    uint8             done{};
+    uint8             limit{};
+    uint8             phase{};
+    uint16            skillBefore{}; // tenths, so a skill-up is visible when the synth ends
+    timer::time_point until{};
+    timer::time_point next{};
+};
+
 struct Bot
 {
     uint32                      charId{};
@@ -266,6 +302,11 @@ struct Bot
     std::deque<DiaryLine>       diary;           // oldest first, capped at 8; the bot_pool.diary column
     std::optional<Gather>       gather;          // a HELM trip; empty when not gathering
     timer::time_point           nextGather{};    // no new trip before this
+    std::optional<FishTrip>     fishing;         // a fishing trip; empty when not fishing
+    timer::time_point           nextFish{};      // no new trip before this
+    std::optional<CraftTrip>    crafting;        // a crafting trip; empty when not crafting
+    timer::time_point           nextCraft{};     // no new trip before this
+    uint16                      needItem{};      // cheapest ingredient it could not craft without; 0 when it has no such gap
     xi::ZoneId                  joinedFrom{};    // zone it accepted a party invite in, for the join log
     uint32                      notedParty{};    // party id already logged as a join; 0 when it has no party
 
@@ -358,6 +399,16 @@ void disengage(Bot& bot, PacketSystem& packets);
 void emote(Bot& bot, PacketSystem& packets, xi::Emote emote, const CBaseEntity* PTarget = nullptr);
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
 void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick);
+
+// bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
+void loadTradeData();
+auto startFishing(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& botIds, timer::time_point tick) -> bool;
+void stopFishing(Bot& bot, PacketSystem& packets, timer::time_point tick, std::string_view reason);
+auto startCrafting(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& botIds, timer::time_point tick) -> bool;
+void stopCrafting(Bot& bot, timer::time_point tick, std::string_view reason);
+auto tradeKept(uint16 itemId) -> bool; // a rod, bait, or fish the bag purge should not throw away
 
 // bot_citizen.cpp — pool bots who live in one city. CITIZENS 0 leaves every hook dormant.
 auto citizenIds(const std::vector<PoolEntry>& pool) -> std::set<uint32>; // lowest char ids, at most CITIZENS

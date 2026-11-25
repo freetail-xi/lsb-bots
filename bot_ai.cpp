@@ -2956,6 +2956,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             stopGather(bot, tick, "joined a party");
         }
+        if (bot.fishing)
+        {
+            stopFishing(bot, packets, tick, "party invite");
+        }
+        if (bot.crafting)
+        {
+            stopCrafting(bot, tick, "party invite");
+        }
     }
 
     if (bot.citizen)
@@ -2968,6 +2976,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr)
     {
+        if (bot.fishing)
+        {
+            stopFishing(bot, packets, tick, "party invite");
+        }
+        if (bot.crafting)
+        {
+            stopCrafting(bot, tick, "party invite");
+        }
         acceptInvite(bot, packets);
     }
     else if (joinRequest && (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar))
@@ -3151,6 +3167,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             citizenPause(bot);
         }
+        // A line left in the water, or a synth left counting, would sit there until a player came back.
+        if (bot.fishing)
+        {
+            stopFishing(bot, packets, tick, "idle");
+        }
+        if (bot.crafting)
+        {
+            stopCrafting(bot, tick, "idle");
+        }
         if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
         {
             PChar->PAI->PathFind->Clear();
@@ -3261,6 +3286,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         if (bot.gather)
         {
             stopGather(bot, tick, "attacked");
+        }
+        if (bot.fishing)
+        {
+            stopFishing(bot, packets, tick, "attacked");
         }
         bot.foughtAt = tick;
 
@@ -3427,6 +3456,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
         // GATHERING false: the flag is read and both branches are skipped, and hunt, seek, and wander are unchanged.
         const bool gatheringOn = settings::get<bool>("bots.GATHERING");
+        if (bot.fishing && onFishingTrip(bot, packets, PChar, botIds, tick))
+        {
+            return;
+        }
+        if (bot.crafting && onCraftingTrip(bot, packets, PChar, botIds, tick))
+        {
+            return;
+        }
         if (gatheringOn && bot.gather && onGatherTrip(bot, packets, PChar, tick))
         {
             return;
@@ -3442,9 +3479,21 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 return;
             }
             // Nothing to hunt (this is where seekPrey runs). One roll per hunt look, and only if a point is close.
-            if (looked && gatheringOn && !bot.gather && startGather(bot, PChar, tick) && onGatherTrip(bot, packets, PChar, tick))
+            // Fishing and crafting are the same look, and only for a bot with no party. A party leader stays at camp.
+            if (looked && PChar->PParty == nullptr && !bot.fishing && !bot.crafting)
             {
-                return;
+                if (gatheringOn && !bot.gather && startGather(bot, PChar, tick) && onGatherTrip(bot, packets, PChar, tick))
+                {
+                    return;
+                }
+                if (!bot.gather && startFishing(bot, PChar, tick) && onFishingTrip(bot, packets, PChar, botIds, tick))
+                {
+                    return;
+                }
+                if (!bot.gather && !bot.fishing && startCrafting(bot, PChar, tick) && onCraftingTrip(bot, packets, PChar, botIds, tick))
+                {
+                    return;
+                }
             }
             // Nothing within 30 yalms: after a minute, walk to another camp. A player's party never gets here.
             if (seekPrey(bot, PChar, tick))
