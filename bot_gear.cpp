@@ -530,6 +530,11 @@ void prepare(Bot& bot, sol::state& lua)
     }
     for (uint8 slot = 0; slot < plan.size(); ++slot)
     {
+        // A fishing trip put a rod and bait in these slots. Swapping them back here would delete the rod.
+        if (bot.fishing && (slot == SLOT_RANGED || slot == SLOT_AMMO))
+        {
+            continue;
+        }
         if (plan[slot] == 0)
         {
             // Clear disallowed GM gear and shields already equipped by a MNK.
@@ -545,10 +550,14 @@ void prepare(Bot& bot, sol::state& lua)
             continue;
         }
 
+        // The old item is deleted once the new one is on. A rod or bait is kept; it is the bot's fishing gear.
+        const auto* PWorn = PChar->getEquip(static_cast<SLOTTYPE>(slot));
+        const bool  keep  = PWorn != nullptr && tradeKept(PWorn->getID());
+        const auto  drop  = keep ? std::string() : fmt::format("if old ~= 0 and p:getEquipID({}) == {} then p:delItem(old, 1) end ", slot, plan[slot]);
         script += fmt::format("do local old = p:getEquipID({0}); if old ~= {1} then "
                               "if not p:hasItem({1}) then p:addItem({{ id = {1}, quantity = {2}, silent = true }}) end; p:equipItem({1}, nil, {0}); "
-                              "if old ~= 0 and p:getEquipID({0}) == {1} then p:delItem(old, 1) end end end\n",
-                              slot, plan[slot], slot == SLOT_AMMO ? stackOf(plan[slot]) : 1);
+                              "{3}end end\n",
+                              slot, plan[slot], slot == SLOT_AMMO ? stackOf(plan[slot]) : 1, drop);
     }
 
     if (const auto result = lua.safe_script(script, sol::script_pass_on_error); !result.valid())
@@ -591,20 +600,21 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     std::string script;
 
     // Loot piles up until nothing fits, ammunition and medicine included; bots have no use for it.
-    // A gathering trip keeps its tool and yield; the purge comes back once the trip is over.
-    if (auto* PBag = PChar->getStorage(LOC_INVENTORY); PBag != nullptr && !bot.gather && PBag->GetFreeSlotsCount() < kBagSpare)
+    // A gathering, fishing, or crafting trip keeps its yield; the purge comes back once the trip is over.
+    // Fish, rods, and bait stay after that too. The catch is the point of the trip.
+    if (auto* PBag = PChar->getStorage(LOC_INVENTORY); PBag != nullptr && !bot.gather && !bot.fishing && !bot.crafting && PBag->GetFreeSlotsCount() < kBagSpare)
     {
         static const std::set<uint16> kKept = { kEchoDrops, kSilentOil, kPrismPowder, kAutomatonOil, static_cast<uint16>(ITEMID::SHIHEI) };
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
-            if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()))
+            if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) && !tradeKept(PItem->getID()))
             {
                 script += fmt::format("p:delItem({}, {})\n", PItem->getID(), PItem->getQuantity());
             }
         }
     }
 
-    if (bot.ammoId != 0 && PChar->getEquip(SLOT_AMMO) == nullptr)
+    if (!bot.fishing && bot.ammoId != 0 && PChar->getEquip(SLOT_AMMO) == nullptr)
     {
         script += fmt::format("if not p:hasItem({0}) then p:addItem({{ id = {0}, quantity = {1}, silent = true }}) end\np:equipItem({0}, nil, {2})\n",
                               bot.ammoId, stackOf(bot.ammoId), static_cast<uint8>(SLOT_AMMO));
