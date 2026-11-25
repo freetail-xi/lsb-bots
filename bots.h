@@ -320,14 +320,14 @@ struct Bot
     timer::time_point           nextFish{};      // no new trip before this
     std::optional<CraftTrip>    crafting;        // a crafting trip; empty when not crafting
     timer::time_point           nextCraft{};     // no new trip before this
-    uint16                      needItem{};      // cheapest ingredient it could not craft without; 0 when it has no such gap
+    std::string                 tripReason;      // why the fish or craft trip last stopped; the activity log uses the same words
     Activity                    activity{};      // the free-bot activity, kept until it ends
     timer::time_point           activityUntil{}; // solo, farm, and seeking end by this time
     timer::time_point           nextActivity{};  // no new pick before this; unset until the first stagger
     timer::time_point           activityMove{};  // solo and farm: earliest walk to another spot
     std::optional<Place>        activitySpot{};  // where the current activity is going
     uint16                      activityCamp{ 0xFFFF }; // kCamps index while soloing a table camp; 0xFFFF otherwise
-    uint16                      wantedItem{};    // a material to farm; Z2 sets it from a craft it could not make. 0 picks an ingredient
+    uint16                      wantedItem{};    // a material to farm. A craft that could not be made stores the cheapest missing ingredient here. 0 picks one
     uint16                      farmItem{};      // the item this farm is collecting
     uint8                       farmGoal{};      // stop the farm once the bot holds this many (6-12)
     xi::ZoneId                  joinedFrom{};    // zone it accepted a party invite in, for the join log

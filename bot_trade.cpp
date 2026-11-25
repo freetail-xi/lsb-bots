@@ -1125,7 +1125,7 @@ auto rememberGap(Bot& bot, const uint16 itemId) -> void
     {
         return;
     }
-    bot.needItem = itemId;
+    bot.wantedItem = itemId;
     ShowInfoFmt("bots: {} needs {} ({}) to craft", bot.name, itemName(itemId), itemId);
 }
 
@@ -1279,6 +1279,7 @@ void stopFishing(Bot& bot, PacketSystem& packets, const timer::time_point tick, 
         releaseLine(bot, packets, PChar);
     }
     ShowInfoFmt("bots: {} stops fishing: {}", bot.name, reason);
+    bot.tripReason.assign(reason);
     bot.fishing.reset();
     bot.nextFish = tick + kTradeRest;
 }
@@ -1298,10 +1299,14 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     {
         return false;
     }
-    const auto chance = settings::get<uint32>("bots.FISH_CHANCE");
-    if (xirand::GetRandomNumber<uint32>(100) >= chance)
+    // The hunt-look roll. ACTIVITIES picks the trip itself, so this chance is not a second gate.
+    if (!settings::get<bool>("bots.ACTIVITIES"))
     {
-        return false;
+        const auto chance = settings::get<uint32>("bots.FISH_CHANCE");
+        if (xirand::GetRandomNumber<uint32>(100) >= chance)
+        {
+            return false;
+        }
     }
     if (gearSlot(PChar, true) == ERROR_SLOTID || gearSlot(PChar, false) == ERROR_SLOTID)
     {
@@ -1461,6 +1466,7 @@ void stopCrafting(Bot& bot, const timer::time_point tick, const std::string_view
         finishSynth(bot, PChar, tick);
     }
     ShowInfoFmt("bots: {} stops crafting: {}", bot.name, reason);
+    bot.tripReason.assign(reason);
     bot.crafting.reset();
     bot.nextCraft = tick + kTradeRest;
 }
@@ -1471,10 +1477,14 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     {
         return false;
     }
-    const auto chance = settings::get<uint32>("bots.CRAFT_CHANCE");
-    if (xirand::GetRandomNumber<uint32>(100) >= chance)
+    // Same as fishing: the picker is the only caller while ACTIVITIES is on.
+    if (!settings::get<bool>("bots.ACTIVITIES"))
     {
-        return false;
+        const auto chance = settings::get<uint32>("bots.CRAFT_CHANCE");
+        if (xirand::GetRandomNumber<uint32>(100) >= chance)
+        {
+            return false;
+        }
     }
 
     const auto [main, second] = craftsFor(bot);
@@ -1532,7 +1542,7 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
         trip.placed = true;
     }
 
-    bot.needItem = 0;
+    bot.wantedItem = 0;
     bot.preySpot.reset();
     bot.preyDrySince = {};
     bot.crafting     = std::move(trip);

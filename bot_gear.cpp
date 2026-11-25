@@ -777,7 +777,8 @@ auto canChangeJob(Bot& bot) -> bool
         return false;
     }
     auto* PChar = bot.entity();
-    if (PChar == nullptr || PChar->loc.zone == nullptr || bot.citizen || bot.gather)
+    // A fish, craft, gather, or other activity is a trip. The roll waits until the bot is idle, so it lands before the next pick.
+    if (PChar == nullptr || PChar->loc.zone == nullptr || bot.citizen || bot.gather || bot.fishing || bot.crafting || bot.activity != Activity::None)
     {
         return false;
     }

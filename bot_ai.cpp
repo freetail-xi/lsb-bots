@@ -2259,7 +2259,7 @@ auto nameHash(const std::string& name) -> uint32
 }
 
 // Built-in shares of a free bot's next activity. Seeking stays about a third so a party can still fill.
-// Fish and craft are real choices; the Z2 stubs return false and that weight is rolled again.
+// Fish and craft start Z2's trips. FISH_CHANCE and CRAFT_CHANCE stay on the old hunt look, and only while ACTIVITIES is off.
 // ACTIVITY_WEIGHTS in settings replaces any key it sets, before the level and bag adjustments below.
 struct ActivityWeights
 {
@@ -3583,46 +3583,28 @@ void runSeeking(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     wander(bot, packets, PChar, tick);
 }
 
-auto startFishing(Bot& /*bot*/, CCharEntity* /*PChar*/, const timer::time_point /*tick*/) -> bool
-{
-    // Z2: startFishing
-    return false;
-}
-
-auto onFishing(Bot& /*bot*/, PacketSystem& /*packets*/, CCharEntity* /*PChar*/, const timer::time_point /*tick*/) -> bool
-{
-    // Z2: startFishing
-    return false;
-}
-
-auto startCrafting(Bot& /*bot*/, CCharEntity* /*PChar*/, const timer::time_point /*tick*/) -> bool
-{
-    // Z2: startCrafting
-    return false;
-}
-
-auto onCrafting(Bot& /*bot*/, PacketSystem& /*packets*/, CCharEntity* /*PChar*/, const timer::time_point /*tick*/) -> bool
-{
-    // Z2: startCrafting
-    return false;
-}
-
 auto startSolo(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     const int  level = static_cast<int>(PChar->GetMLevel());
     const auto gaps  = soloGaps(PChar->GetMJob());
-    if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF))
+    // A job JC just started is under SOLO_BELOW and belongs in a starting area. The table's lowest row is 6-15,
+    // and those mobs are a party's. A level-1 job is not sent there.
+    const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    if (soloBelow == 0 || static_cast<uint32>(level) >= soloBelow)
     {
-        bot.preySpot.reset();
-        bot.preyDrySince = {};
-        bot.activityCamp = camp->index;
-        bot.activitySpot = camp->place;
-        beginActivity(bot, PChar, Activity::Solo, "camp under level", tick + kActivityFor);
-        return true;
-    }
-    if (level >= 10)
-    {
-        return false;
+        if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF))
+        {
+            bot.preySpot.reset();
+            bot.preyDrySince = {};
+            bot.activityCamp = camp->index;
+            bot.activitySpot = camp->place;
+            beginActivity(bot, PChar, Activity::Solo, "camp under level", tick + kActivityFor);
+            return true;
+        }
+        if (level >= 10)
+        {
+            return false;
+        }
     }
     bot.activityCamp = 0xFFFF;
     bot.preySpot.reset();
@@ -3733,17 +3715,21 @@ auto startChosen(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Acti
         case Activity::Farm:    return startFarm(bot, PChar, tick);
         case Activity::Gather:  return startGathering(bot, PChar, tick);
         case Activity::Fish:
-            if (!startFishing(bot, PChar, tick))
+            if (!startFishing(bot, PChar, tick) || !bot.fishing)
             {
                 return false;
             }
+            bot.tripReason.clear();
+            bot.activitySpot = Place{ bot.fishing->zone, bot.fishing->spot };
             beginActivity(bot, PChar, Activity::Fish, "fishing", tick + kActivityFor);
             return true;
         case Activity::Craft:
-            if (!startCrafting(bot, PChar, tick))
+            if (!startCrafting(bot, PChar, tick) || !bot.crafting)
             {
                 return false;
             }
+            bot.tripReason.clear();
+            bot.activitySpot = Place{ bot.crafting->zone, bot.crafting->placed ? bot.crafting->spot : bot.crafting->anchor };
             beginActivity(bot, PChar, Activity::Craft, "crafting", tick + kActivityFor);
             return true;
         case Activity::Seeking: return startSeeking(bot, PChar, tick);
@@ -3752,7 +3738,7 @@ auto startChosen(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Acti
     return false;
 }
 
-void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& botIds, const timer::time_point tick)
 {
     switch (bot.activity)
     {
@@ -3766,15 +3752,15 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
             runGather(bot, packets, PChar, tick);
             return;
         case Activity::Fish:
-            if (!onFishing(bot, packets, PChar, tick))
+            if (!onFishingTrip(bot, packets, PChar, botIds, tick) && bot.activity == Activity::Fish)
             {
-                stopActivity(bot, tick, "done");
+                stopActivity(bot, tick, bot.tripReason.empty() ? "done" : bot.tripReason.c_str());
             }
             return;
         case Activity::Craft:
-            if (!onCrafting(bot, packets, PChar, tick))
+            if (!onCraftingTrip(bot, packets, PChar, botIds, tick) && bot.activity == Activity::Craft)
             {
-                stopActivity(bot, tick, "done");
+                stopActivity(bot, tick, bot.tripReason.empty() ? "done" : bot.tripReason.c_str());
             }
             return;
         case Activity::Seeking:
@@ -4396,6 +4382,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             stopGather(bot, tick, "died");
         }
+        if (bot.fishing)
+        {
+            stopFishing(bot, packets, tick, "died");
+        }
+        if (bot.crafting)
+        {
+            stopCrafting(bot, tick, "died");
+        }
         if (bot.activity != Activity::None)
         {
             stopActivity(bot, tick, "died");
@@ -4899,6 +4893,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             stopCrafting(bot, tick, "idle");
         }
+        if (bot.activity == Activity::Fish || bot.activity == Activity::Craft)
+        {
+            stopActivity(bot, tick, "idle");
+        }
         if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
         {
             PChar->PAI->PathFind->Clear();
@@ -5017,6 +5015,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         if (bot.fishing)
         {
             stopFishing(bot, packets, tick, "attacked");
+            if (bot.activity == Activity::Fish)
+            {
+                stopActivity(bot, tick, "attacked");
+            }
         }
         bot.foughtAt = tick;
 
@@ -5184,7 +5186,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // ACTIVITIES: a free bot keeps one activity. The hunt, in-view gather, and seek below are today's path.
         if (activityOwns(bot, PChar))
         {
-            runActivity(bot, packets, PChar, tick);
+            runActivity(bot, packets, PChar, botIds, tick);
             return;
         }
 
@@ -5220,13 +5222,17 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 {
                     return;
                 }
-                if (!bot.gather && startFishing(bot, PChar, tick) && onFishingTrip(bot, packets, PChar, botIds, tick))
+                // One owner. The picker starts these while ACTIVITIES is on; this roll is Z2's, and only while it is off.
+                if (!activitiesOn())
                 {
-                    return;
-                }
-                if (!bot.gather && !bot.fishing && startCrafting(bot, PChar, tick) && onCraftingTrip(bot, packets, PChar, botIds, tick))
-                {
-                    return;
+                    if (!bot.gather && startFishing(bot, PChar, tick) && onFishingTrip(bot, packets, PChar, botIds, tick))
+                    {
+                        return;
+                    }
+                    if (!bot.gather && !bot.fishing && startCrafting(bot, PChar, tick) && onCraftingTrip(bot, packets, PChar, botIds, tick))
+                    {
+                        return;
+                    }
                 }
             }
             // Nothing within 30 yalms: after a minute, walk to another camp. A player's party never gets here.
