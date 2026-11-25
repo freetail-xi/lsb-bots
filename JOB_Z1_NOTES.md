@@ -112,3 +112,26 @@ These were not checked against a running `..\freetail-server` or a live database
 - Character status during a normal fight was not re-checked. The picker requires `Status::Normal`. Combat still runs from `focusTarget` on the existing fight path while the activity stays set.
 - Links were not given a new check. Solo and farm use the same skip `huntTarget` uses (dead, not spawned, engaged, claimed, not Normal, `leaveForPlayers`). `pullable` is only the party pull window and is not used here.
 - The M1RV map was not built or run, and the SQL was not executed.
+
+## Z1b
+
+Farm lookups no longer read `mob_droplist`, `mob_groups`, or `mob_spawn_points`. On this server those tables only hold instanced zones, so an open field such as Valkurm Dunes was never a candidate. The loot is on the live mob (`dropList()`). `bots.h` is unchanged.
+
+`bot_ai.cpp`
+
+- `farmIndex` at `bot_ai.cpp:2722`. Built the first time a pick asks which ingredients drop or where an item is farmed, then again only when `g_PZoneList.size()` changes. A farm tick calls `farmSpawns` at `bot_ai.cpp:2809`, which compares that count and does not walk the zones again.
+- Zones: non-null entries of `g_PZoneList` that `fieldZone` accepts (outdoors or dungeon, not instanced, not `afterEra`) at `bot_ai.cpp:2737`. A lazy-loaded zone that has not been loaded is not in the list, so it has no mobs and is not a candidate.
+- Mobs: `m_Type == Normal` and no master, the NM and fished filters `campMob` uses, and `dropList()` not null (`bot_ai.cpp:2745`). A despawned mob stays in the index at `m_SpawnPoint`. `m_maxLevel == 0` and a point still at 0,0 are left out; a region mob's point is 0,0 until `Spawn()` picks one.
+- Drops: each item in `Items`, and each item in a group's `Items`, with a non-zero rate (`farmDrop` at `bot_ai.cpp:2715`). A group whose `GroupRate` is 0 is skipped. Steal is stored with rate 0. Despoil is not a kill drop, so that type is left out, the same as Z1's `dropType IN (0, 1)`. The row is the zone, the packet name (the script name when the packet name is empty), `m_minLevel`, `m_maxLevel`, and `m_SpawnPoint`.
+- Craft ingredients: `craftRows` at `bot_ai.cpp:2823` still reads `synth_recipes`, one literal query per skill (Wood through Cook) because a column name cannot be a bound parameter. `craftItems` at `bot_ai.cpp:2865` keeps the ingredient ids that are in the index. The `mob_droplist` join and the always-empty fallback query are gone. A failed recipe query is not cached. The filtered list is rebuilt when the zone count changes.
+- Where to stand is unchanged: `spawnFits` at `bot_ai.cpp:2925` (max level at least bot+lo, min level at most bot+hi, max level at most bot+hi+3) and `pickFarmPlace` at `bot_ai.cpp:2930` (this zone, then a neighbor, then any other loaded field; an empty camp preferred). `pickFarmPlace` and `runFarm` read the index through `farmSpawns`. `runFarm` still matches the recorded name with `matchesToken`.
+
+### Farm test (Valkurm Dunes)
+
+Valkurm Dunes has to be loaded. An unloaded lazy zone is not a candidate.
+
+Use a level 15 bot whose highest craft is Leathercraft, which uses Lizard Skin (item 852), over level 10, with room in the bag. Set `farm = 1000` and the other five weights to 0, then reload settings. The ingredient is still a random dropping ingredient of that craft, up to 8 tries. When the log is `bots: <name> takes up farm (item 852) at Valkurm Dunes`, the spot is a Hill Lizard and the hunt targets `Hill_Lizard`.
+
+Hill Lizards in Valkurm are level 15-17, inside the solo window (a normal job wants mob level bot-3..bot+1, and max level at most 3 above that; BST, RDM, NIN, BLU, and SMN want bot-1..bot+2). From San d'Oria, Windurst, Jeuno, or Valkurm itself, that is the zone a level 15 bot picks for Lizard Skin. Three other loaded families also fit the window and lose a tie on zone id: Konschtat Mist Lizards (11-12, zone 108), Fort Ghelsba Sentry Lizards (11-14, zone 141), and Yughott Riding Lizards (12-15, zone 142). A bot standing in Bastok has Konschtat as a neighbor, so that bot goes to the Mist Lizards instead. A bot already in Fort Ghelsba or Yughott stays there.
+
+The map was not built or run for this change. The Hill Lizard levels are from `data/zones/valkurm_dunes/mobs.yaml`.

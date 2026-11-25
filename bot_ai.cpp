@@ -45,7 +45,9 @@
 #include "map/party.h"
 #include "map/spell.h"
 #include "map/status_effect_container.h"
+#include "map/map_engine.h"
 #include "map/utils/charutils.h"
+#include "map/utils/itemutils.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
 
@@ -2692,90 +2694,6 @@ auto craftIndex(CCharEntity* PChar, const Bot& bot) -> int
     return best;
 }
 
-// One compile-time query per craft column. A column name cannot be a bound parameter, and preparedStmt
-// only accepts a query whose text is a literal.
-auto craftDropQuery(const int index) -> db::detail::SelectedQuery
-{
-    switch (index)
-    {
-        case 0:
-            return db::selected("SELECT DISTINCT d.itemId AS itemId FROM synth_recipes r "
-                                "JOIN mob_droplist d ON d.itemId IN (r.Ingredient1, r.Ingredient2, r.Ingredient3, r.Ingredient4, "
-                                "r.Ingredient5, r.Ingredient6, r.Ingredient7, r.Ingredient8) "
-                                "WHERE r.Wood > 0 AND d.itemId > 0 AND d.itemRate > 0 AND d.dropType IN (0, 1)");
-        case 1:
-            return db::selected("SELECT DISTINCT d.itemId AS itemId FROM synth_recipes r "
-                                "JOIN mob_droplist d ON d.itemId IN (r.Ingredient1, r.Ingredient2, r.Ingredient3, r.Ingredient4, "
-                                "r.Ingredient5, r.Ingredient6, r.Ingredient7, r.Ingredient8) "
-                                "WHERE r.Smith > 0 AND d.itemId > 0 AND d.itemRate > 0 AND d.dropType IN (0, 1)");
-        case 2:
-            return db::selected("SELECT DISTINCT d.itemId AS itemId FROM synth_recipes r "
-                                "JOIN mob_droplist d ON d.itemId IN (r.Ingredient1, r.Ingredient2, r.Ingredient3, r.Ingredient4, "
-                                "r.Ingredient5, r.Ingredient6, r.Ingredient7, r.Ingredient8) "
-                                "WHERE r.Gold > 0 AND d.itemId > 0 AND d.itemRate > 0 AND d.dropType IN (0, 1)");
-        case 3:
-            return db::selected("SELECT DISTINCT d.itemId AS itemId FROM synth_recipes r "
-                                "JOIN mob_droplist d ON d.itemId IN (r.Ingredient1, r.Ingredient2, r.Ingredient3, r.Ingredient4, "
-                                "r.Ingredient5, r.Ingredient6, r.Ingredient7, r.Ingredient8) "
-                                "WHERE r.Cloth > 0 AND d.itemId > 0 AND d.itemRate > 0 AND d.dropType IN (0, 1)");
-        case 4:
-            return db::selected("SELECT DISTINCT d.itemId AS itemId FROM synth_recipes r "
-                                "JOIN mob_droplist d ON d.itemId IN (r.Ingredient1, r.Ingredient2, r.Ingredient3, r.Ingredient4, "
-                                "r.Ingredient5, r.Ingredient6, r.Ingredient7, r.Ingredient8) "
-                                "WHERE r.Leather > 0 AND d.itemId > 0 AND d.itemRate > 0 AND d.dropType IN (0, 1)");
-        case 5:
-            return db::selected("SELECT DISTINCT d.itemId AS itemId FROM synth_recipes r "
-                                "JOIN mob_droplist d ON d.itemId IN (r.Ingredient1, r.Ingredient2, r.Ingredient3, r.Ingredient4, "
-                                "r.Ingredient5, r.Ingredient6, r.Ingredient7, r.Ingredient8) "
-                                "WHERE r.Bone > 0 AND d.itemId > 0 AND d.itemRate > 0 AND d.dropType IN (0, 1)");
-        case 6:
-            return db::selected("SELECT DISTINCT d.itemId AS itemId FROM synth_recipes r "
-                                "JOIN mob_droplist d ON d.itemId IN (r.Ingredient1, r.Ingredient2, r.Ingredient3, r.Ingredient4, "
-                                "r.Ingredient5, r.Ingredient6, r.Ingredient7, r.Ingredient8) "
-                                "WHERE r.Alchemy > 0 AND d.itemId > 0 AND d.itemRate > 0 AND d.dropType IN (0, 1)");
-        case 7:
-            return db::selected("SELECT DISTINCT d.itemId AS itemId FROM synth_recipes r "
-                                "JOIN mob_droplist d ON d.itemId IN (r.Ingredient1, r.Ingredient2, r.Ingredient3, r.Ingredient4, "
-                                "r.Ingredient5, r.Ingredient6, r.Ingredient7, r.Ingredient8) "
-                                "WHERE r.Cook > 0 AND d.itemId > 0 AND d.itemRate > 0 AND d.dropType IN (0, 1)");
-        default:
-            return db::selected("SELECT d.itemId AS itemId FROM mob_droplist d WHERE d.itemId = 0 AND d.itemId <> 0");
-    }
-}
-
-// Ingredients of one craft that mob_droplist actually gives out. Queried once per craft, not per tick.
-auto craftItems(const int index) -> const std::vector<uint16>&
-{
-    static std::array<std::vector<uint16>, 8> cache{};
-    static std::array<bool, 8>                loaded{};
-    static const std::vector<uint16>          none;
-    if (index < 0 || index >= static_cast<int>(cache.size()))
-    {
-        return none;
-    }
-    const auto slot = static_cast<std::size_t>(index);
-    if (loaded[slot])
-    {
-        return cache[slot];
-    }
-    const auto rset = db::preparedStmt(craftDropQuery(index));
-    if (!rset)
-    {
-        return cache[slot];
-    }
-    std::vector<uint16> ids;
-    while (rset->next())
-    {
-        if (!rset->isNull("itemId"))
-        {
-            ids.push_back(rset->get<uint16>("itemId"));
-        }
-    }
-    loaded[slot] = true;
-    cache[slot]  = std::move(ids);
-    return cache[slot];
-}
-
 struct FarmSpawn
 {
     xi::ZoneId  zone{};
@@ -2785,49 +2703,223 @@ struct FarmSpawn
     std::string name;
 };
 
-// mob_droplist.dropId = mob_groups.dropid, and the spawn's group is that group's groupid in the same zone.
-// The zone is (mobid >> 12) & 0xFFF, the same split instance_loader uses. Cached per item.
+// item id -> the loaded normal mobs that drop it. Open-world loot is on the mob, not in mob_droplist.
+struct FarmIndex
+{
+    bool                                     ready{ false };
+    std::size_t                              zones{ 0 };
+    std::map<uint16, std::vector<FarmSpawn>> byItem;
+};
+
+// A kill drop. Steal is stored with a rate of 0. Despoil is not what a farm is killing for.
+auto farmDrop(const DropItem_t& item) -> bool
+{
+    return item.ItemID != 0 && item.DropRate != 0 && (item.DropType == DROP_NORMAL || item.DropType == DROP_GROUPED);
+}
+
+// Built on the first farm lookup, then again only when g_PZoneList's size changes. A later tick just compares that count.
+// A zone lazy-loading has not loaded is not in the list, so it has no mobs and is not a candidate.
+auto farmIndex() -> const FarmIndex&
+{
+    static FarmIndex index;
+    const auto       zones = g_PZoneList.size();
+    if (index.ready && index.zones == zones)
+    {
+        return index;
+    }
+
+    index.byItem.clear();
+    index.zones = zones;
+    index.ready = true;
+
+    for (auto& [zoneId, PZone] : g_PZoneList)
+    {
+        if (PZone == nullptr || !fieldZone(zoneId))
+        {
+            continue;
+        }
+        PZone->ForEachMob(
+            [&](CMobEntity* PMob)
+            {
+                // campMob's NM and fished filters: Normal, and not somebody's pet. Dead mobs stay, at m_SpawnPoint.
+                if (PMob == nullptr || PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr)
+                {
+                    return;
+                }
+                const auto* drops = PMob->dropList();
+                if (drops == nullptr)
+                {
+                    return;
+                }
+                // A region mob's point stays 0,0 until Spawn() picks one. That is not a place to stand.
+                if (PMob->m_maxLevel == 0 || (PMob->m_SpawnPoint.x == 0.0f && PMob->m_SpawnPoint.z == 0.0f))
+                {
+                    return;
+                }
+                std::string name = PMob->packetName.empty() ? PMob->getName() : PMob->packetName;
+                if (name.empty())
+                {
+                    return;
+                }
+
+                std::vector<uint16> items;
+                auto                add = [&](const DropItem_t& item)
+                {
+                    if (!farmDrop(item) || std::ranges::find(items, item.ItemID) != items.end())
+                    {
+                        return;
+                    }
+                    items.push_back(item.ItemID);
+                };
+                for (const auto& item : drops->Items)
+                {
+                    add(item);
+                }
+                for (const auto& group : drops->Groups)
+                {
+                    if (group.GroupRate == 0)
+                    {
+                        continue;
+                    }
+                    for (const auto& item : group.Items)
+                    {
+                        add(item);
+                    }
+                }
+                if (items.empty())
+                {
+                    return;
+                }
+
+                FarmSpawn spot;
+                spot.zone     = zoneId;
+                spot.minLevel = PMob->m_minLevel;
+                spot.maxLevel = PMob->m_maxLevel;
+                spot.pos      = PMob->m_SpawnPoint;
+                spot.name     = std::move(name);
+                for (const auto itemId : items)
+                {
+                    index.byItem[itemId].push_back(spot);
+                }
+            });
+    }
+    return index;
+}
+
 auto farmSpawns(const uint16 itemId) -> const std::vector<FarmSpawn>&
 {
-    static std::map<uint16, std::vector<FarmSpawn>> cache;
-    static const std::vector<FarmSpawn>             none;
-    if (const auto it = cache.find(itemId); it != cache.end())
-    {
-        return it->second;
-    }
-    const auto rset = db::preparedStmt("SELECT g.zoneid AS zoneid, g.name AS mobname, s.minLevel AS minLevel, s.maxLevel AS maxLevel, "
-                                       "s.pos_x AS pos_x, s.pos_y AS pos_y, s.pos_z AS pos_z "
-                                       "FROM mob_droplist d "
-                                       "JOIN mob_groups g ON g.dropid = d.dropId "
-                                       "JOIN mob_spawn_points s ON s.groupid = g.groupid AND ((s.mobid >> 12) & 0xFFF) = g.zoneid "
-                                       "WHERE d.itemId = ? AND d.itemRate > 0 AND d.dropType IN (0, 1)",
-                                       itemId);
-    if (!rset)
+    static const std::vector<FarmSpawn> none;
+    const auto&                         index = farmIndex();
+    const auto                          it    = index.byItem.find(itemId);
+    if (it == index.byItem.end())
     {
         return none;
     }
-    std::vector<FarmSpawn> spots;
-    while (rset->next())
+    return it->second;
+}
+
+// One compile-time query per craft column. A column name cannot be a bound parameter, and preparedStmt
+// only accepts a query whose text is a literal. These are the ingredients. The live-mob index says which ones drop.
+auto craftRows(const int index) -> std::unique_ptr<db::ResultSet>
+{
+    switch (index)
     {
-        if (rset->isNull("mobname") || rset->isNull("zoneid"))
-        {
-            continue;
-        }
-        FarmSpawn spot;
-        spot.zone     = static_cast<xi::ZoneId>(rset->get<uint16>("zoneid"));
-        spot.minLevel = rset->get<uint8>("minLevel");
-        spot.maxLevel = rset->get<uint8>("maxLevel");
-        spot.pos.x    = rset->get<float>("pos_x");
-        spot.pos.y    = rset->get<float>("pos_y");
-        spot.pos.z    = rset->get<float>("pos_z");
-        spot.name     = rset->get<std::string>("mobname");
-        if (spot.maxLevel == 0 || (spot.pos.x == 0.0f && spot.pos.z == 0.0f) || afterEra(static_cast<uint16>(spot.zone)))
-        {
-            continue;
-        }
-        spots.push_back(std::move(spot));
+        case 0:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Wood > 0"));
+        case 1:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Smith > 0"));
+        case 2:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Gold > 0"));
+        case 3:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Cloth > 0"));
+        case 4:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Leather > 0"));
+        case 5:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Bone > 0"));
+        case 6:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Alchemy > 0"));
+        case 7:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Cook > 0"));
+        default:
+            return {};
     }
-    return cache.emplace(itemId, std::move(spots)).first->second;
+}
+
+// Ingredients of one craft that a loaded mob drops. The recipe query is cached per craft. The drop filter follows the index.
+auto craftItems(const int index) -> const std::vector<uint16>&
+{
+    static std::array<std::vector<uint16>, 8> raw{};
+    static std::array<bool, 8>                rawLoaded{};
+    static std::array<std::vector<uint16>, 8> dropping{};
+    static std::array<std::size_t, 8>         droppingZones{};
+    static std::array<bool, 8>                droppingReady{};
+    static const std::vector<uint16>          none;
+    if (index < 0 || index >= static_cast<int>(raw.size()))
+    {
+        return none;
+    }
+    const auto slot = static_cast<std::size_t>(index);
+    if (!rawLoaded[slot])
+    {
+        const auto rset = craftRows(index);
+        if (!rset)
+        {
+            return none;
+        }
+        std::vector<uint16> ids;
+        while (rset->next())
+        {
+            for (const char* column : { "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8" })
+            {
+                if (rset->isNull(column))
+                {
+                    continue;
+                }
+                if (const auto id = rset->get<uint16>(column); id != 0)
+                {
+                    ids.push_back(id);
+                }
+            }
+        }
+        std::ranges::sort(ids);
+        ids.erase(std::ranges::unique(ids).begin(), ids.end());
+        raw[slot]       = std::move(ids);
+        rawLoaded[slot] = true;
+    }
+
+    const auto& mobs = farmIndex();
+    if (droppingReady[slot] && droppingZones[slot] == mobs.zones)
+    {
+        return dropping[slot];
+    }
+    std::vector<uint16> ids;
+    for (const auto id : raw[slot])
+    {
+        if (mobs.byItem.find(id) != mobs.byItem.end())
+        {
+            ids.push_back(id);
+        }
+    }
+    dropping[slot]      = std::move(ids);
+    droppingZones[slot] = mobs.zones;
+    droppingReady[slot] = true;
+    return dropping[slot];
 }
 
 auto spawnFits(const FarmSpawn& spot, const int lo, const int hi) -> bool
