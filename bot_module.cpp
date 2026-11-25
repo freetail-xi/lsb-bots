@@ -183,7 +183,7 @@ auto rolesOf(const std::vector<bots::Bot*>& group) -> Roles
 }
 
 // Tank, then a healer from 15 up, then one support, then damage. Best of that slot: tank score, healer rank, puller rank.
-auto pickRole(const Roles& roles, const std::vector<bots::Bot*>& candidates) -> bots::Bot*
+auto pickRole(const Roles& roles, const std::vector<bots::Bot*>& candidates, const int center, const int lo, const int hi) -> bots::Bot*
 {
     const bool wantHealer = roles.highest >= kHealerLevel && !roles.healer;
     enum class Slot : uint8
@@ -274,6 +274,38 @@ auto pickRole(const Roles& roles, const std::vector<bots::Bot*>& candidates) -> 
             {
                 return best;
             }
+            // Nobody here is that role. A bot in town may change to a job it already has, if that level fits the band.
+            if (settings::get<bool>("bots.JOB_CHANGE"))
+            {
+                bots::Bot* bestChange = nullptr;
+                uint8      changeJob  = 0;
+                int        bestRank   = -1;
+                int        bestLevel  = -1;
+                const auto role       = slot == Slot::Tank ? static_cast<uint8>(0) : slot == Slot::Healer ? static_cast<uint8>(1) : static_cast<uint8>(2);
+                for (auto* candidate : candidates)
+                {
+                    const auto job = bots::partyJob(*candidate, role, center, lo, hi);
+                    if (job == 0 || candidate->entity() == nullptr)
+                    {
+                        continue;
+                    }
+                    const auto level = static_cast<int>(candidate->entity()->jobs.job[job]);
+                    const int  rank  = slot == Slot::Healer ? healerRank(static_cast<xi::Job>(job))
+                                       : slot == Slot::Tank ? tankScore(static_cast<xi::Job>(job))
+                                                            : 0;
+                    if (bestChange == nullptr || rank > bestRank || (rank == bestRank && level > bestLevel))
+                    {
+                        bestChange = candidate;
+                        changeJob  = job;
+                        bestRank   = rank;
+                        bestLevel  = level;
+                    }
+                }
+                if (bestChange != nullptr && bots::takeJob(*bestChange, changeJob, "party"))
+                {
+                    return bestChange;
+                }
+            }
         }
         else
         {
@@ -307,7 +339,18 @@ auto fillParty(const std::vector<bots::Bot*>& pool) -> std::vector<bots::Bot*>
     }
     while (group.size() < 6)
     {
-        auto* next = pickRole(rolesOf(group), rest);
+        int lo = center;
+        int hi = center;
+        for (const auto* member : group)
+        {
+            if (member->entity() == nullptr)
+            {
+                continue;
+            }
+            lo = std::min(lo, static_cast<int>(member->entity()->GetMLevel()));
+            hi = std::max(hi, static_cast<int>(member->entity()->GetMLevel()));
+        }
+        auto* next = pickRole(rolesOf(group), rest, center, lo, hi);
         if (next == nullptr)
         {
             break;
@@ -745,9 +788,32 @@ class BotModule : public CPPModule
                     bots::noteEvent(bot, fmt::format("logged in at {}", bots::prettyName(PChar->loc.zone->getName())));
                 }
 
-                if (PChar->GetMLevel() != bot.preparedLevel && !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr)
+                bots::reviewJob(bot);
+                if ((PChar->GetMLevel() != bot.preparedLevel || bot.regear) && !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr)
                 {
                     timed("prepare", [&] { bots::prepare(bot, lua); });
+                }
+                if (bot.regear)
+                {
+                    if (const auto pooled = std::ranges::find(pool_, bot.charId, &bots::PoolEntry::charId); pooled != pool_.end())
+                    {
+                        pooled->level = PChar->GetMLevel();
+                    }
+                    bot.regear = false;
+                }
+                if (bot.toStarter)
+                {
+                    bot.toStarter = false;
+                    if (soloBelow > 0 && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal &&
+                        static_cast<uint32>(PChar->GetMLevel()) < soloBelow && !bots::inStartingArea(PChar->getZone()))
+                    {
+                        const auto nation = static_cast<uint8>(PChar->profile.nation);
+                        if (const auto place = bots::soloPlace(PChar->GetMLevel(), nation))
+                        {
+                            ShowInfoFmt("bots: {} goes to {} to level (level {})", bot.name, zoneText(place->zone), static_cast<int>(PChar->GetMLevel()));
+                            bots::travel(PChar, place->zone, place->pos);
+                        }
+                    }
                 }
                 timed("restock", [&] { bots::restock(bot, lua, now); });
                 timed("linkshell", [&] { bots::linkshellUpkeep(bot, lua, now); });
@@ -1196,12 +1262,12 @@ class BotModule : public CPPModule
             {
                 auto banded = nearLeader(&*bot, same, rec->center, lo, hi);
                 std::erase(banded, &*bot);
-                pick = pickRole(folded, banded);
+                pick = pickRole(folded, banded, static_cast<int>(rec->center), lo, hi);
                 if (pick == nullptr)
                 {
                     auto away = nearLeader(&*bot, far, rec->center, lo, hi);
                     std::erase(away, &*bot);
-                    pick = pickRole(folded, away);
+                    pick = pickRole(folded, away, static_cast<int>(rec->center), lo, hi);
                 }
             }
             if (pick != nullptr)

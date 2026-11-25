@@ -27,6 +27,13 @@ xi.settings.bots =
     SOLO_BELOW           = 10, -- Bots below this level solo in a starting area and are not put in bot-only parties. 0 turns this off
     SOLO_ACTIVE          = true, -- Those soloing bots hunt even when no real player is in their zone. false keeps them idle until one is, as before
 
+    -- Job changes. false leaves every bot on its pool job, with today's subjob (the level copied from the main).
+    JOB_CHANGE             = true, -- Bots change jobs and level other jobs. false is today's behaviour
+    JOB_CHANGE_MINUTES     = 120,  -- Minutes of play between changes. 0 does not wait
+    JOB_LEVEL_SUB_CHANCE   = 30,   -- Percent. On a login or a town stop, chance to level the support job when it is under half the home job
+    JOB_LEVEL_EXTRA_CHANCE = 15,   -- Percent. On a login or a town stop, chance to play an extra job
+    JOB_NEVER_CHANGE_SHARE = 25,   -- Percent of bots who never leave their home job. They still take their support job as a sub once they are 18
+
     -- Gathering at a HELM point (harvesting, logging, mining, excavation). false leaves every bot behaving as before.
     GATHERING            = false, -- Solo bots may gather at a visible point in the zone. false changes nothing
     GATHER_CHANCE        = 15,    -- Percent. Each time a solo bot has nothing to hunt, the chance it gathers instead if a point is within 80 yalms

@@ -831,10 +831,14 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
     // Tuned on Qwen3-8B with ~/bg3mods/scratch/lsb-bots/chat-tune.py: a short prompt, no example lines (they get copied),
     // who-said-what spelled out, and the subjob stated (it made one up otherwise). On Qwen3-14B (model-compare.py) even
     // listed abbreviations got copied: "np" opened most lines until the list went.
-    const auto sub = PChar->GetSJob() != xi::Job::NONE && PChar->GetSLevel() > 0
-                         ? fmt::format("{} subjob level {}", static_cast<std::size_t>(PChar->GetSJob()) < jobs.size() ? jobs[static_cast<std::size_t>(PChar->GetSJob())] : "?",
-                                       PChar->GetSLevel())
-                         : fmt::format("no subjob yet (they come at level {})", settings::get<uint8>("main.SUBJOB_QUEST_LEVEL"));
+    auto sub = PChar->GetSJob() != xi::Job::NONE && PChar->GetSLevel() > 0
+                   ? fmt::format("{} subjob level {}", static_cast<std::size_t>(PChar->GetSJob()) < jobs.size() ? jobs[static_cast<std::size_t>(PChar->GetSJob())] : "?",
+                                 PChar->GetSLevel())
+                   : fmt::format("no subjob yet (they come at level {})", settings::get<uint8>("main.SUBJOB_QUEST_LEVEL"));
+    if (const auto also = otherLevelledJobs(PChar); !also.empty())
+    {
+        sub += ", " + also;
+    }
     const auto inviteLine = sentInvite ? "If someone wants to party, you've already sent them an invite."
                                         : "If someone wants to party, you have not sent an invite.";
     auto prompt = fmt::format("You're {0}, playing Final Fantasy XI on a small private server: {1} {2} level {3}, {11}, from {9}.\n"

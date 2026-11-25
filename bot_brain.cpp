@@ -626,8 +626,16 @@ auto roster(CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::string
     {
         const bool isBot = std::ranges::any_of(bots, [&](const Bot* bot) { return bot->charId == PMember->id; });
         const auto* kind = isBot ? "bot" : PMember->objtype == TYPE_TRUST ? "trust (fights on its own, takes no orders)" : "real player";
-        out += fmt::format("- {}: {}, {} {}{}.", memberName(PMember), kind, jobName(PMember->GetMJob()), PMember->GetMLevel(),
-                           PMember == PSpeaker->PParty->GetLeader() ? ", the leader" : "");
+        std::string also;
+        if (isBot)
+        {
+            if (const auto* PJobs = dynamic_cast<CCharEntity*>(PMember))
+            {
+                also = otherLevelledJobs(PJobs);
+            }
+        }
+        out += fmt::format("- {}: {}, {} {}{}{}.", memberName(PMember), kind, jobName(PMember->GetMJob()), PMember->GetMLevel(),
+                           also.empty() ? std::string{} : ", " + also, PMember == PSpeaker->PParty->GetLeader() ? ", the leader" : "");
         out += PMember->isDead() ? " Dead." : fmt::format(" HP {}%{}.", PMember->GetHPP(), PMember->GetMaxMP() > 0 ? fmt::format(", MP {}%", PMember->GetMPP()) : "");
 
         if (auto* PChar = dynamic_cast<CCharEntity*>(PMember); isBot && PChar != nullptr)

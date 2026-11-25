@@ -220,21 +220,39 @@ auto loadPool() -> std::vector<PoolEntry>
 
     std::vector<PoolEntry> pool;
 
-    const auto rset = db::preparedStmt("SELECT b.name, b.charid, b.accid, b.diary, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl FROM bot_pool b "
-                                       "JOIN chars c ON c.charid = b.charid "
-                                       "JOIN char_stats s ON s.charid = b.charid "
-                                       "WHERE b.enabled = 1");
-    FOR_DB_MULTIPLE_RESULTS(rset)
+    // JOB_CHANGE: the pool row's job is the home job, and the level is the job they are on now.
+    // GREATEST(mlvl, pool level) would hide a level-1 extra job behind the home level and skip the starting areas.
+    const auto readPool = [&](auto& rset)
     {
-        const auto charId = rset->get<uint32>("charid");
-        diaryStored[charId] = rset->isNull("diary") ? std::string{} : rset->get<std::string>("diary");
-        pool.push_back(PoolEntry{
-            .name   = rset->get<std::string>("name"),
-            .charId = charId,
-            .accId  = rset->get<uint32>("accid"),
-            .job    = rset->get<uint8>("mjob"),
-            .level  = rset->get<uint8>("mlvl"),
-        });
+        FOR_DB_MULTIPLE_RESULTS(rset)
+        {
+            const auto charId = rset->get<uint32>("charid");
+            diaryStored[charId] = rset->isNull("diary") ? std::string{} : rset->get<std::string>("diary");
+            pool.push_back(PoolEntry{
+                .name   = rset->get<std::string>("name"),
+                .charId = charId,
+                .accId  = rset->get<uint32>("accid"),
+                .job    = rset->get<uint8>("mjob"),
+                .level  = rset->get<uint8>("mlvl"),
+            });
+        }
+    };
+    if (settings::get<bool>("bots.JOB_CHANGE"))
+    {
+        auto rset = db::preparedStmt(db::selected(db::Query(
+            "SELECT b.name, b.charid, b.accid, b.diary, b.job AS mjob, IF(s.mlvl > 0, s.mlvl, b.level) AS mlvl FROM bot_pool b "
+            "JOIN chars c ON c.charid = b.charid "
+            "JOIN char_stats s ON s.charid = b.charid "
+            "WHERE b.enabled = 1")));
+        readPool(rset);
+    }
+    else
+    {
+        auto rset = db::preparedStmt("SELECT b.name, b.charid, b.accid, b.diary, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl FROM bot_pool b "
+                                     "JOIN chars c ON c.charid = b.charid "
+                                     "JOIN char_stats s ON s.charid = b.charid "
+                                     "WHERE b.enabled = 1");
+        readPool(rset);
     }
 
     return pool;
