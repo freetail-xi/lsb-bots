@@ -11,20 +11,44 @@
 #include "common/database.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/xirand.h"
+
+#include "data/enums/key_item.h"
 
 #include "map/ability.h"
+#include "map/ai/ai_container.h"
+#include "map/ai/states/item_state.h"
+#include "map/ai/states/magic_state.h"
 #include "map/blue_spell.h"
 #include "map/entities/char_entity.h"
 #include "map/items.h"
 #include "map/items/item_equipment.h"
 #include "map/items/item_weapon.h"
+#include "map/job_points.h"
+#include "map/latent_effect_container.h"
+#include "map/lua/luautils.h"
+#include "map/packets/char_status.h"
+#include "map/packets/char_sync.h"
+#include "map/packets/s2c/0x01b_job_info.h"
+#include "map/packets/s2c/0x061_clistatus.h"
+#include "map/packets/s2c/0x062_clistatus2.h"
+#include "map/packets/s2c/0x063_miscdata_merits.h"
+#include "map/packets/s2c/0x063_miscdata_monstrosity.h"
+#include "map/packets/s2c/0x0ac_command_data.h"
+#include "map/packets/s2c/0x119_abil_recast.h"
+#include "map/recast_container.h"
 #include "map/spell.h"
+#include "map/status_effect_container.h"
 #include "map/utils/battleutils.h"
 #include "map/utils/blueutils.h"
 #include "map/utils/charutils.h"
 #include "map/utils/itemutils.h"
+#include "map/utils/puppetutils.h"
+#include "map/utils/petutils.h"
+#include "map/zone.h"
 
 #include <array>
+#include <cctype>
 #include <set>
 #include <vector>
 
@@ -454,8 +478,14 @@ auto defaultSubJob(const xi::Job job) -> xi::Job
 }
 
 // From the subjob quest level on, a subjob at half the main level; bot_pool.subjob overrides the pairing.
+// JOB_CHANGE keeps each job's own level instead, and reviewJob sets the sub.
 auto subJobScript(const Bot& bot, CCharEntity* PChar) -> std::string
 {
+    if (settings::get<bool>("bots.JOB_CHANGE"))
+    {
+        return {};
+    }
+
     const auto unlockLevel = settings::get<uint8>("main.SUBJOB_QUEST_LEVEL");
     if (PChar->GetMLevel() < unlockLevel)
     {
@@ -474,6 +504,534 @@ auto subJobScript(const Bot& bot, CCharEntity* PChar) -> std::string
 
     // The sub job's own level is set to the main level; the game runs it at half that.
     return fmt::format("p:unlockJob(0)\nif p:getSubJob() ~= {0} then p:changesJob({0}) end\np:setsLevel({1})\n", static_cast<uint8>(sub), PChar->GetMLevel());
+}
+
+// Classic subjobs, then the extra-job weights. Parties run short of healers, tanks and bards, so those weigh more.
+// A race that favours a job doubles its extra-job weight and, three times in four, tips the support pick toward it.
+// Hume has no favourite. About one changer in five (hash / 100 % 5 == 0) gets two extras; the rest get one.
+// JOB_NEVER_CHANGE_SHARE is the percent who get none and never leave the home job.
+// Tanks: WAR and NIN. Melee: WAR, THF, NIN, SAM. Mages: RDM, or WHM and BLM. RDM: WHM, BLM, NIN. BRD: WHM.
+constexpr std::array<std::pair<uint8, uint8>, 22> kExtraWeights = { {
+    { static_cast<uint8>(xi::Job::WHM), 8 }, { static_cast<uint8>(xi::Job::RDM), 8 }, { static_cast<uint8>(xi::Job::PLD), 8 },
+    { static_cast<uint8>(xi::Job::BRD), 6 }, { static_cast<uint8>(xi::Job::NIN), 6 }, { static_cast<uint8>(xi::Job::WAR), 2 },
+    { static_cast<uint8>(xi::Job::BLM), 2 }, { static_cast<uint8>(xi::Job::THF), 2 }, { static_cast<uint8>(xi::Job::SAM), 2 },
+    { static_cast<uint8>(xi::Job::MNK), 1 }, { static_cast<uint8>(xi::Job::DRK), 1 }, { static_cast<uint8>(xi::Job::BST), 1 },
+    { static_cast<uint8>(xi::Job::RNG), 1 }, { static_cast<uint8>(xi::Job::DRG), 1 }, { static_cast<uint8>(xi::Job::SMN), 1 },
+    { static_cast<uint8>(xi::Job::BLU), 1 }, { static_cast<uint8>(xi::Job::COR), 1 }, { static_cast<uint8>(xi::Job::PUP), 1 },
+    { static_cast<uint8>(xi::Job::DNC), 1 }, { static_cast<uint8>(xi::Job::SCH), 1 }, { static_cast<uint8>(xi::Job::GEO), 1 },
+    { static_cast<uint8>(xi::Job::RUN), 1 },
+} };
+
+struct SupportOptions
+{
+    uint8 job[3]{};
+    uint8 count{};
+};
+
+auto supportRow(const xi::Job a, const xi::Job b = xi::Job::NONE, const xi::Job c = xi::Job::NONE) -> SupportOptions
+{
+    SupportOptions out;
+    out.job[out.count++] = static_cast<uint8>(a);
+    if (b != xi::Job::NONE)
+    {
+        out.job[out.count++] = static_cast<uint8>(b);
+    }
+    if (c != xi::Job::NONE)
+    {
+        out.job[out.count++] = static_cast<uint8>(c);
+    }
+    return out;
+}
+
+auto supportOptions(const uint8 home) -> SupportOptions
+{
+    switch (static_cast<xi::Job>(home))
+    {
+        case xi::Job::WAR: return supportRow(xi::Job::NIN, xi::Job::SAM, xi::Job::THF);
+        case xi::Job::MNK: return supportRow(xi::Job::WAR, xi::Job::NIN, xi::Job::THF);
+        case xi::Job::WHM: return supportRow(xi::Job::BLM, xi::Job::RDM);
+        case xi::Job::BLM: return supportRow(xi::Job::RDM, xi::Job::WHM);
+        case xi::Job::RDM: return supportRow(xi::Job::WHM, xi::Job::BLM, xi::Job::NIN);
+        case xi::Job::THF: return supportRow(xi::Job::NIN, xi::Job::WAR);
+        case xi::Job::PLD: return supportRow(xi::Job::WAR, xi::Job::NIN);
+        case xi::Job::DRK: return supportRow(xi::Job::SAM, xi::Job::WAR);
+        case xi::Job::BST: return supportRow(xi::Job::NIN, xi::Job::WAR);
+        case xi::Job::BRD: return supportRow(xi::Job::WHM);
+        case xi::Job::RNG: return supportRow(xi::Job::NIN, xi::Job::SAM, xi::Job::WAR);
+        case xi::Job::SAM: return supportRow(xi::Job::WAR, xi::Job::THF, xi::Job::NIN);
+        case xi::Job::NIN: return supportRow(xi::Job::WAR, xi::Job::THF);
+        case xi::Job::DRG: return supportRow(xi::Job::SAM, xi::Job::WAR);
+        case xi::Job::SMN: return supportRow(xi::Job::RDM, xi::Job::WHM);
+        case xi::Job::BLU: return supportRow(xi::Job::NIN, xi::Job::WAR);
+        case xi::Job::COR: return supportRow(xi::Job::NIN, xi::Job::WHM);
+        case xi::Job::PUP: return supportRow(xi::Job::WAR, xi::Job::WHM);
+        case xi::Job::DNC: return supportRow(xi::Job::NIN, xi::Job::WAR);
+        case xi::Job::SCH: return supportRow(xi::Job::RDM, xi::Job::WHM);
+        case xi::Job::GEO: return supportRow(xi::Job::WHM, xi::Job::RDM);
+        case xi::Job::RUN: return supportRow(xi::Job::WAR, xi::Job::SAM);
+        default: return supportRow(xi::Job::WAR);
+    }
+}
+
+// Elvaan like knights and white magic, Tarutaru mages, Mithra scouts, Galka front-liners.
+auto raceFavors(const uint8 race, const uint8 job) -> bool
+{
+    const auto id = static_cast<xi::Job>(job);
+    switch (race)
+    {
+        case 3:
+        case 4: return id == xi::Job::WAR || id == xi::Job::PLD || id == xi::Job::DRG || id == xi::Job::WHM || id == xi::Job::RDM;
+        case 5:
+        case 6: return id == xi::Job::BLM || id == xi::Job::WHM || id == xi::Job::RDM || id == xi::Job::SMN;
+        case 7: return id == xi::Job::THF || id == xi::Job::NIN || id == xi::Job::RNG || id == xi::Job::WAR;
+        case 8: return id == xi::Job::WAR || id == xi::Job::MNK || id == xi::Job::DRK || id == xi::Job::SAM;
+        default: return false;
+    }
+}
+
+auto jobAbbr(const uint8 job) -> const char*
+{
+    static constexpr std::array<const char*, 23> names = {
+        "", "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD", "DRK", "BST", "BRD", "RNG",
+        "SAM", "NIN", "DRG", "SMN", "BLU", "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
+    };
+    return job < names.size() && names[job][0] != '\0' ? names[job] : "??";
+}
+
+auto jobTag(const xi::Job job, const uint8 level) -> std::string
+{
+    if (job == xi::Job::NONE)
+    {
+        return "none";
+    }
+    return fmt::format("{}{}", jobAbbr(static_cast<uint8>(job)), level);
+}
+
+auto storedLevel(const CCharEntity* PChar, const uint8 job) -> uint8
+{
+    if (job == 0 || job >= MAX_JOBTYPE)
+    {
+        return 0;
+    }
+    return PChar->jobs.job[job];
+}
+
+auto nameHash(const Bot& bot, const uint8 race, const uint8 home) -> uint32
+{
+    uint32 hash = 2166136261u;
+    for (const char ch : bot.name)
+    {
+        hash ^= static_cast<uint8>(std::tolower(static_cast<unsigned char>(ch)));
+        hash *= 16777619u;
+    }
+    hash ^= static_cast<uint32>(race) + 0x9E3779B9u + (hash << 6) + (hash >> 2);
+    hash ^= static_cast<uint32>(home) + 0x9E3779B9u + (hash << 6) + (hash >> 2);
+    return hash;
+}
+
+auto pickSupport(const uint32 hash, const uint8 home, const uint8 race) -> uint8
+{
+    const auto options = supportOptions(home);
+    if (options.count == 0)
+    {
+        return static_cast<uint8>(xi::Job::WAR);
+    }
+    if ((hash % 4) != 0)
+    {
+        for (uint8 i = 0; i < options.count; ++i)
+        {
+            if (raceFavors(race, options.job[i]))
+            {
+                return options.job[i];
+            }
+        }
+    }
+    return options.job[hash % options.count];
+}
+
+// `hash` advances so a second extra is not the same draw.
+auto pickWeighted(uint32& hash, const uint8 home, const uint8 support, const uint8 race, const uint8 skip) -> uint8
+{
+    struct Choice
+    {
+        uint8  job{};
+        uint16 weight{};
+    };
+    std::array<Choice, kExtraWeights.size()> choices{};
+    std::size_t                              count = 0;
+    uint32                                   total = 0;
+    for (const auto& row : kExtraWeights)
+    {
+        if (row.first == home || row.first == support || row.first == skip || row.first == 0)
+        {
+            continue;
+        }
+        auto weight = static_cast<uint16>(row.second);
+        if (raceFavors(race, row.first))
+        {
+            weight = static_cast<uint16>(weight * 2);
+        }
+        choices[count++] = { row.first, weight };
+        total += weight;
+    }
+    if (count == 0 || total == 0)
+    {
+        return 0;
+    }
+    auto cursor = hash % total;
+    hash        = hash * 16777619u + 1;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        if (cursor < choices[i].weight)
+        {
+            return choices[i].job;
+        }
+        cursor -= choices[i].weight;
+    }
+    return choices[count - 1].job;
+}
+
+void ensurePlan(Bot& bot, CCharEntity* PChar)
+{
+    auto share = settings::get<uint32>("bots.JOB_NEVER_CHANGE_SHARE");
+    if (share > 100)
+    {
+        share = 100;
+    }
+    const auto home = bot.job != 0 ? bot.job : static_cast<uint8>(PChar->GetMJob());
+    if (bot.plan.ready && bot.plan.share == static_cast<uint8>(share) && bot.plan.home == home)
+    {
+        return;
+    }
+
+    auto hash = nameHash(bot, PChar->look.race, home);
+    uint8 support = 0;
+    // A pool row that names a subjob keeps it. Otherwise the table above.
+    if (const auto rset = db::preparedStmt("SELECT subjob FROM bot_pool WHERE charid = ?", bot.charId); rset && rset->next() && !rset->isNull("subjob"))
+    {
+        const auto column = rset->get<uint8>("subjob");
+        if (column != 0 && column != home && column < MAX_JOBTYPE && static_cast<xi::Job>(column) != xi::Job::MON)
+        {
+            support = column;
+        }
+    }
+    if (support == 0)
+    {
+        support = pickSupport(hash, home, PChar->look.race);
+    }
+
+    JobPlan plan;
+    plan.home        = home;
+    plan.support     = support;
+    plan.share       = static_cast<uint8>(share);
+    plan.neverChange = (hash % 100) < share;
+    plan.ready       = true;
+    if (!plan.neverChange)
+    {
+        const bool two = ((hash / 100) % 5) == 0;
+        plan.extra[0]  = pickWeighted(hash, home, support, PChar->look.race, 0);
+        plan.count     = plan.extra[0] != 0 ? 1 : 0;
+        if (two && plan.count == 1)
+        {
+            plan.extra[1] = pickWeighted(hash, home, support, PChar->look.race, plan.extra[0]);
+            if (plan.extra[1] != 0)
+            {
+                plan.count = 2;
+            }
+        }
+    }
+    bot.plan = plan;
+}
+
+// A city (the three nations and Jeuno, so a bot's home city), a mog house, or any zone whose moogle can change jobs.
+auto inTownOrHome(const CCharEntity* PChar) -> bool
+{
+    if (PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if ((static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0 || PChar->inMogHouse())
+    {
+        return true;
+    }
+    return PChar->loc.zone->CanUseMisc(xi::ZoneMisc::Mogmenu);
+}
+
+auto jobChangeReady(CCharEntity* PChar) -> bool
+{
+    const auto minutes = settings::get<uint32>("bots.JOB_CHANGE_MINUTES");
+    if (minutes == 0)
+    {
+        return true;
+    }
+    const auto played = static_cast<int32>(timer::count_seconds(PChar->GetPlayTime(true)));
+    const auto at     = PChar->getCharVar("bot-job-play");
+    return at <= 0 || played >= at + static_cast<int32>(minutes) * 60;
+}
+
+// In a town or its home city, alone, out of combat, and not on a gather or citizen routine.
+auto canChangeJob(Bot& bot) -> bool
+{
+    if (!settings::get<bool>("bots.JOB_CHANGE"))
+    {
+        return false;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->loc.zone == nullptr || bot.citizen || bot.gather)
+    {
+        return false;
+    }
+    if (PChar->PParty != nullptr || PChar->isInEvent() || PChar->m_PMonstrosity != nullptr)
+    {
+        return false;
+    }
+    if (PChar->isDead() || PChar->status != xi::Status::Normal)
+    {
+        return false;
+    }
+    if (PChar->PAI != nullptr && (PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr))
+    {
+        return false;
+    }
+    if (!inTownOrHome(PChar) || !jobChangeReady(PChar))
+    {
+        return false;
+    }
+    return true;
+}
+
+auto healerRankOf(const xi::Job job) -> int
+{
+    return job == xi::Job::WHM ? 2 : job == xi::Job::RDM || job == xi::Job::SCH ? 1 : 0;
+}
+
+auto tankRankOf(const xi::Job job) -> int
+{
+    switch (job)
+    {
+        case xi::Job::PLD: return 3;
+        case xi::Job::NIN:
+        case xi::Job::RUN: return 2;
+        case xi::Job::WAR: return 1;
+        default: return 0;
+    }
+}
+
+auto fillsRole(const uint8 role, const xi::Job job) -> bool
+{
+    if (role == 0)
+    {
+        return isTank(job);
+    }
+    if (role == 1)
+    {
+        return healerRankOf(job) > 0;
+    }
+    if (role == 2)
+    {
+        return job == xi::Job::RDM || job == xi::Job::BRD || job == xi::Job::COR || job == xi::Job::GEO;
+    }
+    return false;
+}
+
+auto roleRank(const uint8 role, const xi::Job job) -> int
+{
+    if (role == 0)
+    {
+        return tankRankOf(job);
+    }
+    if (role == 1)
+    {
+        return healerRankOf(job);
+    }
+    return 0;
+}
+
+// A new job is stored at 1 so the mog-house change has a level to load. SaveCharJob writes char_jobs.
+void ensureLevel(CCharEntity* PChar, const xi::Job job)
+{
+    const auto id = static_cast<uint8>(job);
+    if (id == 0 || id >= MAX_JOBTYPE)
+    {
+        return;
+    }
+    PChar->jobs.unlocked |= (1u << id);
+    if (PChar->jobs.job[id] == 0)
+    {
+        PChar->jobs.job[id] = 1;
+    }
+    charutils::SaveCharJob(PChar, job);
+}
+
+// The support job, once the main is high enough for a sub. Levelling the support itself uses the home job as the sub.
+auto supportFor(const CCharEntity* PChar, const JobPlan& plan, const uint8 mainJob) -> uint8
+{
+    if (storedLevel(PChar, mainJob) < settings::get<uint8>("main.SUBJOB_QUEST_LEVEL"))
+    {
+        return 0;
+    }
+    auto sub = plan.support;
+    if (sub == mainJob)
+    {
+        sub = plan.home;
+    }
+    if (sub == 0 || sub == mainJob || sub >= MAX_JOBTYPE)
+    {
+        return 0;
+    }
+    return sub;
+}
+
+// GP_CLI_COMMAND_MYROOM_JOB::process (src/map/packets/c2s/0x100_myroom_job.cpp). Gear is put back by prepare() after this.
+void mirrorJobChange(CCharEntity* PChar, const uint8 mainIndex, const uint8 subIndex)
+{
+    if (PChar->PPet != nullptr && PChar->PPet->objtype == TYPE_MOB)
+    {
+        petutils::DespawnPet(PChar);
+    }
+
+    const xi::Job prevMainJob    = PChar->GetMJob();
+    const xi::Job prevSubJob     = PChar->GetSJob();
+    const bool    hadBlueMage    = prevMainJob == xi::Job::BLU || prevSubJob == xi::Job::BLU;
+    const bool    changingMainJob = mainIndex > 0;
+
+    charutils::SaveJobChangeGear(PChar);
+
+    if (changingMainJob)
+    {
+        PChar->resetPetZoningInfo();
+
+        charutils::RemoveAllEquipment(PChar);
+        PChar->SetMJob(mainIndex);
+
+        if (PChar->GetSJob() == PChar->GetMJob())
+        {
+            PChar->SetSJob(static_cast<uint8>(prevMainJob));
+        }
+
+        PChar->SetMLevel(PChar->jobs.job[static_cast<uint8>(PChar->GetMJob())]);
+        PChar->SetSLevel(PChar->jobs.job[static_cast<uint8>(PChar->GetSJob())]);
+
+        puppetutils::LoadAutomaton(PChar);
+
+        const bool canUseMeritMode = PChar->jobs.job[static_cast<uint8>(PChar->GetMJob())] >= 75 && charutils::hasKeyItem(PChar, xi::KeyItem::LimitBreaker);
+        if (!canUseMeritMode && PChar->MeritMode)
+        {
+            if (db::preparedStmt("UPDATE char_exp SET mode = ? WHERE charid = ? LIMIT 1", 0, PChar->id))
+            {
+                PChar->MeritMode = false;
+            }
+        }
+    }
+
+    const bool changingSubJob    = subIndex > 0;
+    const bool subJobMatchesMain = subIndex == static_cast<uint8>(PChar->GetMJob());
+
+    if (changingSubJob && !subJobMatchesMain)
+    {
+        PChar->resetPetZoningInfo();
+
+        PChar->SetSJob(subIndex);
+        PChar->SetSLevel(PChar->jobs.job[static_cast<uint8>(PChar->GetSJob())]);
+
+        puppetutils::LoadAutomaton(PChar);
+
+        xi::DamageType subType = xi::DamageType::None;
+        if (auto* weapon = dynamic_cast<CItemWeapon*>(PChar->m_Weapons[SLOT_SUB]))
+        {
+            subType = weapon->getDmgType();
+        }
+
+        if (subType > xi::DamageType::None && subType < xi::DamageType::HandToHand)
+        {
+            charutils::UnequipItem(PChar, SLOT_SUB);
+        }
+    }
+
+    const bool hasBlueMage = PChar->GetMJob() == xi::Job::BLU || PChar->GetSJob() == xi::Job::BLU;
+    if (hasBlueMage && !hadBlueMage)
+    {
+        blueutils::LoadSetSpells(PChar);
+    }
+    else if (hasBlueMage)
+    {
+        blueutils::ValidateBlueSpells(PChar);
+    }
+    else if (hadBlueMage)
+    {
+        blueutils::UnequipAllBlueSpells(PChar);
+    }
+
+    charutils::SetStyleLock(PChar, false);
+    luautils::CheckForGearSet(PChar);
+
+    jobpointutils::RefreshGiftMods(PChar);
+    charutils::BuildingCharSkillsTable(PChar);
+    charutils::CalculateStats(PChar);
+    charutils::BuildingCharTraitsTable(PChar);
+    PChar->PRecastContainer->ChangeJob();
+    charutils::BuildingCharAbilityTable(PChar);
+    charutils::BuildingCharWeaponSkills(PChar);
+
+    if (changingMainJob)
+    {
+        charutils::LoadJobChangeGear(PChar);
+    }
+
+    if (auto* PTeleport = PChar->StatusEffectContainer->GetStatusEffect(xi::StatusEffect::Teleport))
+    {
+        PTeleport->SetPower(0);
+    }
+
+    PChar->StatusEffectContainer->DelStatusEffectsByFlag(xi::StatusEffectFlag::Dispelable | xi::StatusEffectFlag::Roll | xi::StatusEffectFlag::OnJobchange);
+
+    if (PChar->PAI != nullptr && (PChar->PAI->IsCurrentState<CMagicState>() || PChar->PAI->IsCurrentState<CItemState>()))
+    {
+        PChar->PAI->InterruptStates();
+    }
+
+    // clang-format off
+    PChar->ForParty([](CBattleEntity* PMember)
+    {
+        static_cast<CCharEntity*>(PMember)->PLatentEffectContainer->CheckLatentsPartyJobs();
+    });
+    // clang-format on
+
+    PChar->UpdateHealth();
+
+    PChar->health.hp = PChar->GetMaxHP();
+    PChar->health.mp = PChar->GetMaxMP();
+    PChar->updatemask |= UPDATE_HP;
+
+    charutils::SaveCharStats(PChar);
+    charutils::SaveCharJob(PChar, PChar->GetMJob());
+    if (PChar->GetSJob() != xi::Job::NONE)
+    {
+        charutils::SaveCharJob(PChar, PChar->GetSJob());
+    }
+
+    PChar->pushPacket<GP_SERV_COMMAND_JOB_INFO>(PChar);
+    PChar->pushPacket<CCharStatusPacket>(PChar);
+    PChar->pushPacket<GP_SERV_COMMAND_CLISTATUS>(PChar);
+    PChar->pushPacket<GP_SERV_COMMAND_CLISTATUS2>(PChar);
+    PChar->pushPacket<GP_SERV_COMMAND_ABIL_RECAST>(PChar);
+    PChar->pushPacket<GP_SERV_COMMAND_COMMAND_DATA>(PChar);
+    charutils::SendExtendedJobPackets(PChar);
+    PChar->pushPacket<GP_SERV_COMMAND_MISCDATA::MERITS>(PChar);
+    PChar->pushPacket<GP_SERV_COMMAND_MISCDATA::MONSTROSITY1>(PChar);
+    PChar->pushPacket<GP_SERV_COMMAND_MISCDATA::MONSTROSITY2>(PChar);
+    PChar->pushPacket<CCharSyncPacket>(PChar);
+}
+
+void markJobChange(Bot& bot, CCharEntity* PChar)
+{
+    const auto played = static_cast<int32>(timer::count_seconds(PChar->GetPlayTime(true)));
+    PChar->setCharVar("bot-job-play", played);
+    charutils::SavePlayTime(PChar);
+    bot.regear = true;
+    const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    bot.toStarter        = soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow && PChar->loc.zone != nullptr &&
+                    !inStartingArea(PChar->getZone());
 }
 
 } // namespace
@@ -636,6 +1194,224 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         const sol::error err = result;
         ShowErrorFmt("bots: restocking {} failed: {}", bot.name, err.what());
     }
+}
+
+auto otherLevelledJobs(const CCharEntity* PChar) -> std::string
+{
+    if (PChar == nullptr)
+    {
+        return {};
+    }
+    std::string out;
+    const auto  main = static_cast<uint8>(PChar->GetMJob());
+    const auto  sub  = static_cast<uint8>(PChar->GetSJob());
+    for (uint8 id = 1; id < MAX_JOBTYPE; ++id)
+    {
+        if (id == main || id == sub || static_cast<xi::Job>(id) == xi::Job::MON)
+        {
+            continue;
+        }
+        const auto level = PChar->jobs.job[id];
+        if (level == 0)
+        {
+            continue;
+        }
+        if (!out.empty())
+        {
+            out += ", ";
+        }
+        else
+        {
+            out = "also ";
+        }
+        out += fmt::format("{} {}", jobAbbr(id), level);
+    }
+    return out;
+}
+
+auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
+{
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || job == 0 || job >= MAX_JOBTYPE || static_cast<xi::Job>(job) == xi::Job::MON || !canChangeJob(bot))
+    {
+        return false;
+    }
+
+    ensurePlan(bot, PChar);
+    if (bot.plan.neverChange && job != bot.plan.home)
+    {
+        return false;
+    }
+
+    const auto wantSub = supportFor(PChar, bot.plan, job);
+    const bool mainDiff = static_cast<uint8>(PChar->GetMJob()) != job;
+    const bool subDiff  = wantSub != 0 && static_cast<uint8>(PChar->GetSJob()) != wantSub;
+    if (!mainDiff && !subDiff)
+    {
+        return false;
+    }
+
+    const auto oldMain      = PChar->GetMJob();
+    const auto oldMainLevel = PChar->GetMLevel();
+    const auto oldSub       = PChar->GetSJob();
+    const auto oldSubLevel  = oldSub == xi::Job::NONE ? static_cast<uint8>(0) : storedLevel(PChar, static_cast<uint8>(oldSub));
+
+    ensureLevel(PChar, static_cast<xi::Job>(job));
+    if (wantSub != 0)
+    {
+        ensureLevel(PChar, static_cast<xi::Job>(wantSub));
+    }
+
+    // A sub-only change passes main index 0, the same as a client that left the main job alone.
+    mirrorJobChange(PChar, mainDiff ? job : static_cast<uint8>(0), wantSub);
+
+    const auto newSub      = PChar->GetSJob();
+    const auto newSubLevel = newSub == xi::Job::NONE ? static_cast<uint8>(0) : storedLevel(PChar, static_cast<uint8>(newSub));
+    ShowInfoFmt("bots: {} changes job {}/{} -> {}/{} ({})", bot.name, jobTag(oldMain, oldMainLevel), jobTag(oldSub, oldSubLevel),
+                jobTag(PChar->GetMJob(), PChar->GetMLevel()), jobTag(newSub, newSubLevel), reason != nullptr ? reason : "job");
+
+    markJobChange(bot, PChar);
+    return true;
+}
+
+auto partyJob(Bot& bot, const uint8 role, const int center, const int lo, const int hi) -> uint8
+{
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || role > 2 || !canChangeJob(bot))
+    {
+        return 0;
+    }
+    ensurePlan(bot, PChar);
+    if (bot.plan.neverChange)
+    {
+        return 0;
+    }
+
+    const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    const auto current   = static_cast<uint8>(PChar->GetMJob());
+    uint8      bestJob   = 0;
+    int        bestRank  = -1;
+    int        bestLevel = -1;
+    for (uint8 id = 1; id < MAX_JOBTYPE; ++id)
+    {
+        if (id == current || static_cast<xi::Job>(id) == xi::Job::MON)
+        {
+            continue;
+        }
+        const auto level = static_cast<int>(storedLevel(PChar, id));
+        if (level <= 0 || (soloBelow > 0 && static_cast<uint32>(level) < soloBelow))
+        {
+            continue;
+        }
+        const auto job = static_cast<xi::Job>(id);
+        if (!fillsRole(role, job) || !fitsBand(center, lo, hi, level))
+        {
+            continue;
+        }
+        const auto rank = roleRank(role, job);
+        if (bestJob == 0 || rank > bestRank || (rank == bestRank && level > bestLevel))
+        {
+            bestJob   = id;
+            bestRank  = rank;
+            bestLevel = level;
+        }
+    }
+    return bestJob;
+}
+
+void reviewJob(Bot& bot)
+{
+    if (!settings::get<bool>("bots.JOB_CHANGE"))
+    {
+        return;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->status != xi::Status::Normal)
+    {
+        return;
+    }
+
+    const bool town  = inTownOrHome(PChar);
+    const bool first = !bot.jobSeenLogin;
+    if (first)
+    {
+        bot.jobSeenLogin = true;
+    }
+    if (!town)
+    {
+        bot.jobRolledTown = false;
+        return;
+    }
+    if (!first)
+    {
+        if (bot.jobRolledTown)
+        {
+            return;
+        }
+        const bool walking = PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr && PChar->PAI->PathFind->IsFollowingPath();
+        if (walking)
+        {
+            return;
+        }
+    }
+    if (!canChangeJob(bot))
+    {
+        return;
+    }
+    bot.jobRolledTown = true;
+
+    ensurePlan(bot, PChar);
+    const auto current       = static_cast<uint8>(PChar->GetMJob());
+    const auto homeLevel     = storedLevel(PChar, bot.plan.home);
+    const auto supportLevel  = storedLevel(PChar, bot.plan.support);
+    const auto half          = static_cast<uint8>(homeLevel / 2);
+    const auto soloBelow     = settings::get<uint32>("bots.SOLO_BELOW");
+    const bool levelingSub   = !bot.plan.neverChange && current == bot.plan.support && bot.plan.support != bot.plan.home && supportLevel < half;
+
+    // Stay on the support job until it is at least half the home job. A level under SOLO_BELOW still goes to a starting area.
+    if (levelingSub)
+    {
+        if (soloBelow > 0 && static_cast<uint32>(supportLevel) < soloBelow && !inStartingArea(PChar->getZone()))
+        {
+            bot.toStarter = true;
+        }
+        return;
+    }
+
+    uint8       want   = bot.plan.home;
+    const char* reason = "home";
+    if (!bot.plan.neverChange && current == bot.plan.support && bot.plan.support != bot.plan.home && supportLevel >= half && homeLevel > 0)
+    {
+        want   = bot.plan.home;
+        reason = "home";
+    }
+    else if (!bot.plan.neverChange && homeLevel >= settings::get<uint8>("main.SUBJOB_QUEST_LEVEL") && bot.plan.support != bot.plan.home &&
+             supportLevel < half && xirand::GetRandomNumber<uint32>(100) < settings::get<uint32>("bots.JOB_LEVEL_SUB_CHANCE"))
+    {
+        want   = bot.plan.support;
+        reason = "sub";
+    }
+    else if (!bot.plan.neverChange && bot.plan.count > 0 && xirand::GetRandomNumber<uint32>(100) < settings::get<uint32>("bots.JOB_LEVEL_EXTRA_CHANCE"))
+    {
+        want = bot.plan.extra[0];
+        if (bot.plan.count > 1 && bot.plan.extra[1] != 0 && (want == current || xirand::GetRandomNumber<uint32>(2) == 0))
+        {
+            want = bot.plan.extra[1] == current ? bot.plan.extra[0] : bot.plan.extra[1];
+        }
+        reason = "extra";
+    }
+    else if (current != bot.plan.home)
+    {
+        want   = bot.plan.home;
+        reason = "home";
+    }
+    else
+    {
+        want   = bot.plan.home;
+        reason = "sub";
+    }
+
+    takeJob(bot, want, reason);
 }
 
 } // namespace bots

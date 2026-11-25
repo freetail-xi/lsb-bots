@@ -67,6 +67,19 @@ struct Place
     position_t pos{};
 };
 
+// Home job, the support job it uses as a sub, and up to two other jobs it will level.
+// Built from the name, race and home job. JOB_NEVER_CHANGE_SHARE is read again when it changes.
+struct JobPlan
+{
+    uint8 home{};
+    uint8 support{};
+    uint8 extra[2]{};
+    uint8 count{};
+    bool  neverChange{};
+    bool  ready{};
+    uint8 share{};
+};
+
 // A chat line a bot received.
 struct Heard
 {
@@ -201,6 +214,11 @@ struct Bot
     timer::time_point           nextHeadOut{};   // don't look for a camp to leave town again before this
     bool                        withPlayer{};    // its party has had a real player in it
     uint8                       preparedLevel{}; // level its spells and gear were set for
+    bool                        jobSeenLogin{};  // this login has been considered for a job change
+    bool                        jobRolledTown{}; // this stay in a town has been considered
+    bool                        regear{};        // main or sub changed; prepare again even when the level did not
+    bool                        toStarter{};     // the job it is on is under SOLO_BELOW and it is not in a starting area
+    JobPlan                     plan{};          // empty until JOB_CHANGE builds it
     position_t                  home{};          // where it logged in, for idle wandering
     bool                        citizen{};       // townsfolk: one city, no parties, hunts, or camps
     timer::time_point           nextWander{};
@@ -518,6 +536,11 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
 // bot_gear.cpp
 void prepare(Bot& bot, sol::state& lua);
 void restock(Bot& bot, sol::state& lua, timer::time_point tick);
+void reviewJob(Bot& bot); // a login, or the first stop of a stay in town. No-op when JOB_CHANGE is false
+// 0 tank, 1 healer, 2 support. A leveled job that fills it and the band, or 0 when the bot should not change.
+auto partyJob(Bot& bot, uint8 role, int center, int lo, int hi) -> uint8;
+auto takeJob(Bot& bot, uint8 job, const char* reason) -> bool;
+auto otherLevelledJobs(const CCharEntity* PChar) -> std::string; // "also WHM 34, NIN 18", or empty
 
 template <typename T>
 auto makePacket() -> std::unique_ptr<CBasicPacket>
