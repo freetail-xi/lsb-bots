@@ -5,9 +5,13 @@
 #include "bots.h"
 #include "bot_camps_data.h"
 
+#include "common/database.h"
+#include "common/lua.h"
 #include "common/settings.h"
 #include "common/utils.h"
 #include "common/xirand.h"
+
+#include "data/enums/skill_type.h"
 
 #include "map/ai/ai_container.h"
 #include "map/ai/helpers/pathfind.h"
@@ -41,11 +45,14 @@
 #include "map/party.h"
 #include "map/spell.h"
 #include "map/status_effect_container.h"
+#include "map/map_engine.h"
 #include "map/utils/charutils.h"
+#include "map/utils/itemutils.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cctype>
@@ -87,6 +94,10 @@ constexpr auto  kGatherGap       = std::chrono::seconds(4);  // between trades
 constexpr auto  kGatherEvent     = std::chrono::seconds(5);  // a trade that opens no event ends the trip
 constexpr auto  kGatherTrip      = std::chrono::minutes(5);
 constexpr auto  kGatherRest      = std::chrono::minutes(10); // after a trip, before another
+constexpr auto  kActivityGap     = std::chrono::minutes(3);  // a free bot picks an activity at most this often
+constexpr auto  kActivityFor     = std::chrono::minutes(30); // solo and seeking last this long, then the bot picks again
+constexpr auto  kCensusEvery     = std::chrono::minutes(10);
+constexpr int   kBagNearlyFull   = 5; // restock deletes loot once fewer slots than this are free; there is no shop sell
 constexpr uint8 kGatherTrades    = 8;
 constexpr uint8 kGatherFree      = 3; // stop once fewer inventory slots than this are free
 constexpr auto  kHomepointDelay  = std::chrono::seconds(60);
@@ -189,7 +200,8 @@ void leaveOrBreakUp(Bot& bot, PacketSystem& packets, const bool breakUp)
     }
 }
 
-// The /sea "seeking party" flag. On while the bot has no party and a real player is in its zone.
+// The /sea "seeking party" flag. With ACTIVITIES, on while the bot is looking for a party.
+// Otherwise on while it has no party and a real player is in its zone.
 void setSeeking(Bot& bot, PacketSystem& packets, const bool seeking)
 {
     auto  packet      = makePacket<GP_CLI_COMMAND_CONFIG>();
@@ -1865,15 +1877,63 @@ auto freeSlots(CCharEntity* PChar) -> int
     return PBag != nullptr ? static_cast<int>(PBag->GetFreeSlotsCount()) : -1;
 }
 
+auto activityName(const Activity activity) -> const char*
+{
+    switch (activity)
+    {
+        case Activity::Solo:    return "solo";
+        case Activity::Farm:    return "farm";
+        case Activity::Gather:  return "gather";
+        case Activity::Fish:    return "fish";
+        case Activity::Craft:   return "craft";
+        case Activity::Seeking: return "seeking";
+        case Activity::None:    return "idle";
+    }
+    return "idle";
+}
+
+// Ends the free-bot activity. A gather trip that belongs to it is dropped here too, so the two cannot diverge.
+void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
+{
+    if (bot.activity == Activity::None)
+    {
+        return;
+    }
+    ShowInfoFmt("bots: {} stops {}: {}", bot.name, activityName(bot.activity), reason);
+    bot.activity = Activity::None;
+    bot.activityUntil = {};
+    bot.activityMove  = {};
+    bot.activitySpot.reset();
+    bot.activityCamp = 0xFFFF;
+    bot.farmItem     = 0;
+    bot.farmGoal     = 0;
+    // The next pick waits, so a trip that ends on this tick is not replaced before the think is over.
+    if (bot.nextActivity < tick + kActivityGap)
+    {
+        bot.nextActivity = tick + kActivityGap;
+    }
+    if (bot.gather)
+    {
+        bot.gather.reset();
+        bot.nextGather = tick + kGatherRest;
+    }
+}
+
 void stopGather(Bot& bot, const timer::time_point tick, const char* reason)
 {
     if (!bot.gather)
     {
         return;
     }
-    ShowInfoFmt("bots: {} stops gathering: {}", bot.name, reason);
+    const bool asActivity = bot.activity == Activity::Gather;
     bot.gather.reset();
     bot.nextGather = tick + kGatherRest;
+    if (asActivity)
+    {
+        stopActivity(bot, tick, reason);
+        return;
+    }
+    ShowInfoFmt("bots: {} stops gathering: {}", bot.name, reason);
 }
 
 // The yield is already in the inventory. End the cutscene the way any other one ends, then count it.
@@ -2158,6 +2218,1598 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
         finishGather(bot, packets, PChar, tick);
     }
     return true;
+}
+
+// A free bot picks one of these and keeps it until it ends. The pick is at most every few minutes.
+// Party camps, pulls, and invites are unchanged. ACTIVITIES false never reaches here.
+
+auto activitiesOn() -> bool
+{
+    return settings::get<bool>("bots.ACTIVITIES");
+}
+
+// No party, not recruiting, not heading out with one, not a citizen. The census counts these even mid-event.
+auto freeBot(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    if (!activitiesOn() || PChar == nullptr || bot.citizen || PChar->PParty != nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (recruitByLeader(PChar->id) != nullptr || bot.headingOut || bot.returnUntil != timer::time_point{})
+    {
+        return false;
+    }
+    return true;
+}
+
+// The picker only runs while the character can walk. The census uses freeBot, so a cutscene still counts.
+auto activityOwns(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    return freeBot(bot, PChar) && PChar->status == xi::Status::Normal && !PChar->isDead();
+}
+
+auto nameHash(const std::string& name) -> uint32
+{
+    uint32 hash = 2166136261u;
+    for (const unsigned char c : name)
+    {
+        hash = (hash ^ c) * 16777619u;
+    }
+    return hash;
+}
+
+// Built-in shares of a free bot's next activity. Seeking stays about a third so a party can still fill.
+// Fish and craft are real choices; the Z2 stubs return false and that weight is rolled again.
+// ACTIVITY_WEIGHTS in settings replaces any key it sets, before the level and bag adjustments below.
+struct ActivityWeights
+{
+    int solo{ 22 };
+    int farm{ 14 };
+    int gather{ 12 };
+    int fish{ 8 };
+    int craft{ 8 };
+    int seeking{ 36 };
+};
+
+auto readWeight(sol::table table, const char* key, const int fallback) -> int
+{
+    const sol::object value = table[key];
+    if (!value.valid() || value.get_type() != sol::type::number)
+    {
+        return fallback;
+    }
+    return std::max(0, static_cast<int>(value.as<double>()));
+}
+
+auto baseWeights() -> ActivityWeights
+{
+    static bool          ready = false;
+    static uint64        seen  = 0;
+    static ActivityWeights cached{};
+    const auto           gen = settings::detail::generation.load();
+    if (ready && seen == gen)
+    {
+        return cached;
+    }
+    ready         = true;
+    seen          = gen;
+    cached        = ActivityWeights{ 22, 14, 12, 8, 8, 36 };
+    const sol::object xiObj = lua["xi"];
+    if (!xiObj.is<sol::table>())
+    {
+        return cached;
+    }
+    const sol::object settingsObj = xiObj.as<sol::table>()["settings"];
+    if (!settingsObj.is<sol::table>())
+    {
+        return cached;
+    }
+    const sol::object botsObj = settingsObj.as<sol::table>()["bots"];
+    if (!botsObj.is<sol::table>())
+    {
+        return cached;
+    }
+    const sol::object tableObj = botsObj.as<sol::table>()["ACTIVITY_WEIGHTS"];
+    if (!tableObj.is<sol::table>())
+    {
+        return cached;
+    }
+    auto table = tableObj.as<sol::table>();
+    cached.solo      = readWeight(table, "solo", cached.solo);
+    cached.farm      = readWeight(table, "farm", cached.farm);
+    cached.gather    = readWeight(table, "gather", cached.gather);
+    cached.fish      = readWeight(table, "fish", cached.fish);
+    cached.craft     = readWeight(table, "craft", cached.craft);
+    cached.seeking   = readWeight(table, "seeking", cached.seeking);
+    return cached;
+}
+
+auto solosWell(const xi::Job job) -> bool
+{
+    return job == xi::Job::BST || job == xi::Job::RDM || job == xi::Job::NIN || job == xi::Job::BLU || job == xi::Job::SMN;
+}
+
+// Mob levels relative to the bot. Most jobs want an easy fight; these five can stand a little higher.
+auto soloGaps(const xi::Job job) -> std::pair<int, int>
+{
+    if (solosWell(job))
+    {
+        return { -1, 2 };
+    }
+    return { -3, 1 };
+}
+
+// The camp's own band starts at or under the bot and still reaches the solo window.
+auto campFitsSolo(const camps::Camp& row, const int level, const int loGap, const int hiGap) -> bool
+{
+    if (static_cast<int>(row.lo) > level || static_cast<int>(row.hi) < level + loGap || static_cast<int>(row.lo) > level + hiGap)
+    {
+        return false;
+    }
+    return !afterEra(row.zone);
+}
+
+// campMob's checks, with the solo window instead of the party's +1 to +5.
+auto soloMob(const CMobEntity* PMob, const std::string_view targets, const int level, const int loGap, const int hiGap) -> bool
+{
+    if (PMob == nullptr || PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || !PMob->isAlive() || PMob->PAI == nullptr || !PMob->PAI->IsSpawned())
+    {
+        return false;
+    }
+    const int lv = static_cast<int>(PMob->GetMLevel());
+    if (lv < level + loGap || lv > level + hiGap)
+    {
+        return false;
+    }
+    return targets.empty() || matchesTargets(PMob, targets);
+}
+
+// Same claims, players, and Normal-type checks huntTarget already uses. Not pullable: that window is the party's.
+auto skipMob(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
+{
+    return PMob->isDead() || PMob->PAI == nullptr || !PMob->PAI->IsSpawned() || PMob->PAI->IsEngaged() || PMob->m_OwnerID.isSet() ||
+           PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob);
+}
+
+auto zoneRank(const xi::ZoneId here, const xi::ZoneId there) -> int
+{
+    if (here == there)
+    {
+        return 0;
+    }
+    for (const auto near : neighborZones(here))
+    {
+        if (near == there)
+        {
+            return 1;
+        }
+    }
+    return 2;
+}
+
+auto fieldZone(const xi::ZoneId zone) -> bool
+{
+    auto* PZone = zoneutils::GetZone(zone);
+    if (PZone == nullptr)
+    {
+        return false;
+    }
+    const auto type = static_cast<uint16>(PZone->GetTypeMask());
+    if ((type & static_cast<uint16>(xi::ZoneType::Instanced)) != 0 || afterEra(static_cast<uint16>(zone)))
+    {
+        return false;
+    }
+    return (type & (static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon))) != 0;
+}
+
+// Under 10, a starting area still counts, so the bot is not treated as out of camps.
+auto freeSoloCamp(CCharEntity* PChar, const int level, const int loGap, const int hiGap) -> bool
+{
+    if (level < 10)
+    {
+        return true;
+    }
+    for (const auto& row : camps::kCamps)
+    {
+        if (campFitsSolo(row, level, loGap, hiGap) && partiesCamping(static_cast<xi::ZoneId>(row.zone), PChar->id) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct SoloPin
+{
+    uint16 index{};
+    Place  place{};
+};
+
+auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const int hiGap, const uint16 except) -> std::optional<SoloPin>
+{
+    struct Cand
+    {
+        SoloPin pin;
+        int     fit{};
+        int     travel{};
+    };
+    std::vector<Cand> cands;
+    for (uint16 index = 0; index < camps::kCamps.size(); ++index)
+    {
+        if (index == except)
+        {
+            continue;
+        }
+        const auto& row  = camps::kCamps[index];
+        const auto  zone = static_cast<xi::ZoneId>(row.zone);
+        if (!campFitsSolo(row, level, loGap, hiGap) || !fieldZone(zone) || partiesCamping(zone, PChar->id) > 0)
+        {
+            continue;
+        }
+        auto* PZone = zoneutils::GetZone(zone);
+        if (PZone == nullptr)
+        {
+            continue;
+        }
+        std::vector<position_t> spots;
+        PZone->ForEachMob(
+            [&](CMobEntity* PMob)
+            {
+                if (soloMob(PMob, row.targets, level, loGap, hiGap))
+                {
+                    spots.push_back(PMob->loc.p);
+                }
+            });
+        const auto stood = clusterSpot(PChar, zone, spots);
+        if (!stood)
+        {
+            continue;
+        }
+        const int mid  = (static_cast<int>(row.lo) + static_cast<int>(row.hi)) / 2;
+        const int under = level - mid;
+        const int fit   = under >= 1 && under <= 8 ? under : 50 + (under < 0 ? -under : under);
+        SoloPin   pin;
+        pin.index = index;
+        pin.place = Place{ zone, *stood };
+        cands.push_back(Cand{ pin, fit, zoneRank(PChar->getZone(), zone) });
+    }
+    if (cands.empty())
+    {
+        return std::nullopt;
+    }
+    std::ranges::stable_sort(cands, [](const Cand& a, const Cand& b)
+                             {
+                                 if (a.fit != b.fit)
+                                 {
+                                     return a.fit < b.fit;
+                                 }
+                                 return a.travel < b.travel;
+                             });
+    const auto which = cands.size() >= 2 ? xirand::GetRandomNumber<std::size_t>(2) : 0;
+    return cands[which].pin;
+}
+
+// Same ids neighborZones already uses for the three nations and Jeuno.
+auto townFor(const uint8 nation) -> xi::ZoneId
+{
+    switch (nation)
+    {
+        case 0:  return static_cast<xi::ZoneId>(230); // Southern San d'Oria
+        case 1:  return static_cast<xi::ZoneId>(235); // Bastok Markets
+        case 2:  return static_cast<xi::ZoneId>(241); // Windurst Woods
+        default: return static_cast<xi::ZoneId>(244); // Upper Jeuno
+    }
+}
+
+auto townStand(const xi::ZoneId town) -> std::optional<position_t>
+{
+    auto* PZone = zoneutils::GetZone(town);
+    if (PZone == nullptr)
+    {
+        return std::nullopt;
+    }
+    std::optional<position_t> found;
+    PZone->ForEachNpc(
+        [&](CNpcEntity* PNpc)
+        {
+            if (found || PNpc->status != xi::Status::Normal || (PNpc->loc.p.x == 0.0f && PNpc->loc.p.z == 0.0f) ||
+                skippedNpc(prettyName(PNpc->getName())))
+            {
+                return;
+            }
+            found = PNpc->loc.p;
+        });
+    if (!found)
+    {
+        return std::nullopt;
+    }
+    return spotNear(town, *found, 2.0f, 8.0f);
+}
+
+struct HelmSpot
+{
+    xi::ZoneId  zone{};
+    position_t  pos{};
+    uint16      tool{};
+    const char* pointName{};
+    const char* toolName{};
+};
+
+// Loaded zones only, and not every tick. A hidden point is still a place that has that kind of HELM.
+auto helmSpots() -> const std::vector<HelmSpot>&
+{
+    static std::vector<HelmSpot> spots;
+    static timer::time_point     at{};
+    const auto                   now = timer::now();
+    if (at != timer::time_point{} && now - at < kCensusEvery)
+    {
+        return spots;
+    }
+    at = now;
+    spots.clear();
+    zoneutils::ForEachZone(
+        [&](CZone* PZone)
+        {
+            if (PZone == nullptr || !fieldZone(PZone->GetID()))
+            {
+                return;
+            }
+            PZone->ForEachNpc(
+                [&](CNpcEntity* PNpc)
+                {
+                    if (PNpc->loc.p.x == 0.0f && PNpc->loc.p.z == 0.0f)
+                    {
+                        return;
+                    }
+                    const auto name = prettyName(PNpc->getName());
+                    for (const auto& point : kHelm)
+                    {
+                        if (name != point.name)
+                        {
+                            continue;
+                        }
+                        HelmSpot spot;
+                        spot.zone      = PZone->GetID();
+                        spot.pos       = PNpc->loc.p;
+                        spot.tool      = point.tool;
+                        spot.pointName = point.name;
+                        spot.toolName  = point.toolName;
+                        spots.push_back(spot);
+                        return;
+                    }
+                });
+        });
+    return spots;
+}
+
+auto holdsHelm(CCharEntity* PChar) -> bool
+{
+    for (const auto& point : kHelm)
+    {
+        if (toolCount(PChar, point.tool) > 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto helmAllowed(CCharEntity* PChar, const uint16 tool) -> bool
+{
+    if (!holdsHelm(PChar))
+    {
+        return true;
+    }
+    return toolCount(PChar, tool) > 0;
+}
+
+auto pickHelm(CCharEntity* PChar) -> std::optional<HelmSpot>
+{
+    const auto& spots = helmSpots();
+    const HelmSpot* best = nullptr;
+    int             bestRank = 3;
+    float           bestDist = 0.0f;
+    for (const auto& spot : spots)
+    {
+        if (!helmAllowed(PChar, spot.tool) || zoneutils::GetZone(spot.zone) == nullptr)
+        {
+            continue;
+        }
+        const int   rank = zoneRank(PChar->getZone(), spot.zone);
+        const float dist = PChar->getZone() == spot.zone ? distance(PChar->loc.p, spot.pos) : 0.0f;
+        if (best == nullptr || rank < bestRank || (rank == bestRank && dist < bestDist))
+        {
+            best     = &spot;
+            bestRank = rank;
+            bestDist = dist;
+        }
+    }
+    if (best == nullptr)
+    {
+        return std::nullopt;
+    }
+    return *best;
+}
+
+auto liveHelm(CCharEntity* PChar) -> HelmPick
+{
+    HelmPick best;
+    if (PChar->loc.zone == nullptr)
+    {
+        return best;
+    }
+    float bestDist = 0.0f;
+    PChar->loc.zone->ForEachNpc(
+        [&](CNpcEntity* PNpc)
+        {
+            const auto* kind = helmOf(PNpc);
+            if (kind == nullptr || !helmAllowed(PChar, kind->tool))
+            {
+                return;
+            }
+            const float dist = distance(PChar->loc.p, PNpc->loc.p);
+            if (best.npc == nullptr || dist < bestDist)
+            {
+                best.npc  = PNpc;
+                best.kind = kind;
+                bestDist  = dist;
+            }
+        });
+    return best;
+}
+
+struct CraftCol
+{
+    xi::SkillType skill;
+    const char*   column;
+};
+
+constexpr std::array<CraftCol, 8> kCrafts{ {
+    { xi::SkillType::Woodworking, "Wood" },
+    { xi::SkillType::Smithing, "Smith" },
+    { xi::SkillType::Goldsmithing, "Gold" },
+    { xi::SkillType::Clothcraft, "Cloth" },
+    { xi::SkillType::Leathercraft, "Leather" },
+    { xi::SkillType::Bonecraft, "Bone" },
+    { xi::SkillType::Alchemy, "Alchemy" },
+    { xi::SkillType::Cooking, "Cook" },
+} };
+
+auto craftIndex(CCharEntity* PChar, const Bot& bot) -> int
+{
+    int    best      = -1;
+    uint16 bestSkill = 0;
+    for (int i = 0; i < static_cast<int>(kCrafts.size()); ++i)
+    {
+        const auto skill = PChar->GetSkill(kCrafts[static_cast<std::size_t>(i)].skill);
+        if (skill > bestSkill)
+        {
+            bestSkill = skill;
+            best      = i;
+        }
+    }
+    if (best < 0)
+    {
+        best = static_cast<int>(nameHash(bot.name) % kCrafts.size());
+    }
+    return best;
+}
+
+struct FarmSpawn
+{
+    xi::ZoneId  zone{};
+    uint8       minLevel{};
+    uint8       maxLevel{};
+    position_t  pos{};
+    std::string name;
+};
+
+// item id -> the loaded normal mobs that drop it. Open-world loot is on the mob, not in mob_droplist.
+struct FarmIndex
+{
+    bool                                     ready{ false };
+    std::size_t                              zones{ 0 };
+    std::map<uint16, std::vector<FarmSpawn>> byItem;
+};
+
+// A kill drop. Steal is stored with a rate of 0. Despoil is not what a farm is killing for.
+auto farmDrop(const DropItem_t& item) -> bool
+{
+    return item.ItemID != 0 && item.DropRate != 0 && (item.DropType == DROP_NORMAL || item.DropType == DROP_GROUPED);
+}
+
+// Built on the first farm lookup, then again only when g_PZoneList's size changes. A later tick just compares that count.
+// A zone lazy-loading has not loaded is not in the list, so it has no mobs and is not a candidate.
+auto farmIndex() -> const FarmIndex&
+{
+    static FarmIndex index;
+    const auto       zones = g_PZoneList.size();
+    if (index.ready && index.zones == zones)
+    {
+        return index;
+    }
+
+    index.byItem.clear();
+    index.zones = zones;
+    index.ready = true;
+
+    for (auto& [zoneId, PZone] : g_PZoneList)
+    {
+        if (PZone == nullptr || !fieldZone(zoneId))
+        {
+            continue;
+        }
+        PZone->ForEachMob(
+            [&](CMobEntity* PMob)
+            {
+                // campMob's NM and fished filters: Normal, and not somebody's pet. Dead mobs stay, at m_SpawnPoint.
+                if (PMob == nullptr || PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr)
+                {
+                    return;
+                }
+                const auto* drops = PMob->dropList();
+                if (drops == nullptr)
+                {
+                    return;
+                }
+                // A region mob's point stays 0,0 until Spawn() picks one. That is not a place to stand.
+                if (PMob->m_maxLevel == 0 || (PMob->m_SpawnPoint.x == 0.0f && PMob->m_SpawnPoint.z == 0.0f))
+                {
+                    return;
+                }
+                std::string name = PMob->packetName.empty() ? PMob->getName() : PMob->packetName;
+                if (name.empty())
+                {
+                    return;
+                }
+
+                std::vector<uint16> items;
+                auto                add = [&](const DropItem_t& item)
+                {
+                    if (!farmDrop(item) || std::ranges::find(items, item.ItemID) != items.end())
+                    {
+                        return;
+                    }
+                    items.push_back(item.ItemID);
+                };
+                for (const auto& item : drops->Items)
+                {
+                    add(item);
+                }
+                for (const auto& group : drops->Groups)
+                {
+                    if (group.GroupRate == 0)
+                    {
+                        continue;
+                    }
+                    for (const auto& item : group.Items)
+                    {
+                        add(item);
+                    }
+                }
+                if (items.empty())
+                {
+                    return;
+                }
+
+                FarmSpawn spot;
+                spot.zone     = zoneId;
+                spot.minLevel = PMob->m_minLevel;
+                spot.maxLevel = PMob->m_maxLevel;
+                spot.pos      = PMob->m_SpawnPoint;
+                spot.name     = std::move(name);
+                for (const auto itemId : items)
+                {
+                    index.byItem[itemId].push_back(spot);
+                }
+            });
+    }
+    return index;
+}
+
+auto farmSpawns(const uint16 itemId) -> const std::vector<FarmSpawn>&
+{
+    static const std::vector<FarmSpawn> none;
+    const auto&                         index = farmIndex();
+    const auto                          it    = index.byItem.find(itemId);
+    if (it == index.byItem.end())
+    {
+        return none;
+    }
+    return it->second;
+}
+
+// One compile-time query per craft column. A column name cannot be a bound parameter, and preparedStmt
+// only accepts a query whose text is a literal. These are the ingredients. The live-mob index says which ones drop.
+auto craftRows(const int index) -> std::unique_ptr<db::ResultSet>
+{
+    switch (index)
+    {
+        case 0:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Wood > 0"));
+        case 1:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Smith > 0"));
+        case 2:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Gold > 0"));
+        case 3:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Cloth > 0"));
+        case 4:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Leather > 0"));
+        case 5:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Bone > 0"));
+        case 6:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Alchemy > 0"));
+        case 7:
+            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                 "FROM synth_recipes r WHERE r.Cook > 0"));
+        default:
+            return {};
+    }
+}
+
+// Ingredients of one craft that a loaded mob drops. The recipe query is cached per craft. The drop filter follows the index.
+auto craftItems(const int index) -> const std::vector<uint16>&
+{
+    static std::array<std::vector<uint16>, 8> raw{};
+    static std::array<bool, 8>                rawLoaded{};
+    static std::array<std::vector<uint16>, 8> dropping{};
+    static std::array<std::size_t, 8>         droppingZones{};
+    static std::array<bool, 8>                droppingReady{};
+    static const std::vector<uint16>          none;
+    if (index < 0 || index >= static_cast<int>(raw.size()))
+    {
+        return none;
+    }
+    const auto slot = static_cast<std::size_t>(index);
+    if (!rawLoaded[slot])
+    {
+        const auto rset = craftRows(index);
+        if (!rset)
+        {
+            return none;
+        }
+        std::vector<uint16> ids;
+        while (rset->next())
+        {
+            for (const char* column : { "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8" })
+            {
+                if (rset->isNull(column))
+                {
+                    continue;
+                }
+                if (const auto id = rset->get<uint16>(column); id != 0)
+                {
+                    ids.push_back(id);
+                }
+            }
+        }
+        std::ranges::sort(ids);
+        ids.erase(std::ranges::unique(ids).begin(), ids.end());
+        raw[slot]       = std::move(ids);
+        rawLoaded[slot] = true;
+    }
+
+    const auto& mobs = farmIndex();
+    if (droppingReady[slot] && droppingZones[slot] == mobs.zones)
+    {
+        return dropping[slot];
+    }
+    std::vector<uint16> ids;
+    for (const auto id : raw[slot])
+    {
+        if (mobs.byItem.find(id) != mobs.byItem.end())
+        {
+            ids.push_back(id);
+        }
+    }
+    dropping[slot]      = std::move(ids);
+    droppingZones[slot] = mobs.zones;
+    droppingReady[slot] = true;
+    return dropping[slot];
+}
+
+auto spawnFits(const FarmSpawn& spot, const int lo, const int hi) -> bool
+{
+    return spot.maxLevel >= lo && spot.minLevel <= hi && spot.maxLevel <= hi + 3;
+}
+
+auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, const int loGap, const int hiGap) -> std::optional<Place>
+{
+    const int lo = level + loGap;
+    const int hi = level + hiGap;
+    std::map<xi::ZoneId, std::vector<position_t>> byZone;
+    for (const auto& spawn : farmSpawns(itemId))
+    {
+        if (spawnFits(spawn, lo, hi) && fieldZone(spawn.zone))
+        {
+            byZone[spawn.zone].push_back(spawn.pos);
+        }
+    }
+    if (byZone.empty())
+    {
+        return std::nullopt;
+    }
+    bool anyOpen = false;
+    for (const auto& [zone, positions] : byZone)
+    {
+        if (partiesCamping(zone, PChar->id) == 0)
+        {
+            anyOpen = true;
+            break;
+        }
+    }
+    xi::ZoneId bestZone{};
+    int        bestRank = 99;
+    bool       found    = false;
+    for (const auto& [zone, positions] : byZone)
+    {
+        if (anyOpen && partiesCamping(zone, PChar->id) > 0)
+        {
+            continue;
+        }
+        const int rank = zoneRank(PChar->getZone(), zone);
+        if (!found || rank < bestRank)
+        {
+            bestRank = rank;
+            bestZone = zone;
+            found    = true;
+        }
+    }
+    if (!found)
+    {
+        return std::nullopt;
+    }
+    const auto& positions = byZone[bestZone];
+    position_t  at        = positions.front();
+    if (PChar->getZone() == bestZone)
+    {
+        float dist = distance(PChar->loc.p, at);
+        for (const auto& pos : positions)
+        {
+            if (const auto away = distance(PChar->loc.p, pos); away < dist)
+            {
+                at   = pos;
+                dist = away;
+            }
+        }
+    }
+    else
+    {
+        at = positions[xirand::GetRandomNumber<std::size_t>(positions.size())];
+    }
+    return Place{ bestZone, spotNear(bestZone, at, 5.0f, 25.0f) };
+}
+
+auto farmLength() -> timer::duration
+{
+    const auto minutes = settings::get<uint32>("bots.FARM_MINUTES");
+    return std::chrono::minutes(minutes == 0 ? 30 : minutes);
+}
+
+void beginActivity(Bot& bot, CCharEntity* PChar, const Activity which, const char* reason, const timer::time_point until)
+{
+    bot.activity      = which;
+    bot.activityUntil = until;
+    const auto zone   = bot.activitySpot ? bot.activitySpot->zone : PChar->getZone();
+    ShowInfoFmt("bots: {} takes up {} ({}) at {}", bot.name, activityName(which), reason, campZoneText(PChar, zone));
+}
+
+// True while the bot is still on the way. False once it is standing on the spot, or the zone is not loaded.
+auto goToSpot(Bot& bot, CCharEntity* PChar, const Place& spot, const timer::time_point tick) -> bool
+{
+    if (PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
+    {
+        return true;
+    }
+    if (PChar->getZone() != spot.zone)
+    {
+        if (zoneutils::GetZone(spot.zone) == nullptr)
+        {
+            return false;
+        }
+        bot.focusTarget = 0;
+        travel(PChar, spot.zone, spot.pos);
+        return true;
+    }
+    if (distance(PChar->loc.p, spot.pos) > kPreyNear)
+    {
+        walkTo(PChar, spot.pos, kPreyNear, tick);
+        return true;
+    }
+    return false;
+}
+
+auto canHunt(const CCharEntity* PChar) -> bool
+{
+    if (PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    const auto type = static_cast<uint16>(PChar->loc.zone->GetTypeMask());
+    if ((type & (static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon))) == 0)
+    {
+        return false;
+    }
+    return PChar->GetHPP() >= 80 && (PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 50);
+}
+
+void noteCensus(const Bot& bot, const timer::time_point tick)
+{
+    static timer::time_point     seenTick{};
+    static timer::time_point     nextLog{};
+    static std::array<int, 7>    totals{};
+    static int                   seen = 0;
+    if (seenTick != tick)
+    {
+        if (seenTick != timer::time_point{} && seen > 0 && nextLog != timer::time_point{} && tick >= nextLog)
+        {
+            ShowInfoFmt("bots: free bots: solo {}, farm {}, gather {}, fish {}, craft {}, seeking {}, idle {}", totals[1], totals[2], totals[3], totals[4],
+                        totals[5], totals[6], totals[0]);
+            nextLog = tick + kCensusEvery;
+        }
+        if (nextLog == timer::time_point{})
+        {
+            nextLog = tick + kCensusEvery;
+        }
+        seenTick = tick;
+        seen     = 0;
+        totals.fill(0);
+    }
+    const auto index = static_cast<std::size_t>(bot.activity);
+    if (index < totals.size())
+    {
+        ++totals[index];
+    }
+    ++seen;
+}
+
+void clearWeight(ActivityWeights& weights, const Activity which)
+{
+    switch (which)
+    {
+        case Activity::Solo:    weights.solo = 0; break;
+        case Activity::Farm:    weights.farm = 0; break;
+        case Activity::Gather:  weights.gather = 0; break;
+        case Activity::Fish:    weights.fish = 0; break;
+        case Activity::Craft:   weights.craft = 0; break;
+        case Activity::Seeking: weights.seeking = 0; break;
+        case Activity::None:    break;
+    }
+}
+
+auto rollActivity(const ActivityWeights& weights) -> Activity
+{
+    const int sum = weights.solo + weights.farm + weights.gather + weights.fish + weights.craft + weights.seeking;
+    if (sum <= 0)
+    {
+        return Activity::None;
+    }
+    int at = xirand::GetRandomNumber(sum);
+    if (at < weights.solo)
+    {
+        return Activity::Solo;
+    }
+    at -= weights.solo;
+    if (at < weights.farm)
+    {
+        return Activity::Farm;
+    }
+    at -= weights.farm;
+    if (at < weights.gather)
+    {
+        return Activity::Gather;
+    }
+    at -= weights.gather;
+    if (at < weights.fish)
+    {
+        return Activity::Fish;
+    }
+    at -= weights.fish;
+    if (at < weights.craft)
+    {
+        return Activity::Craft;
+    }
+    return Activity::Seeking;
+}
+
+auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
+{
+    auto       weights = baseWeights();
+    int* const slots[] = { &weights.solo, &weights.farm, &weights.gather, &weights.fish, &weights.craft, &weights.seeking };
+    *slots[nameHash(bot.name) % 6] += 10;
+
+    const auto job   = PChar->GetMJob();
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(job);
+    if (solosWell(job))
+    {
+        weights.solo += 12;
+    }
+    if (level < 10)
+    {
+        weights.solo += 50;
+        weights.farm /= 2;
+        weights.gather /= 2;
+        weights.fish /= 2;
+        weights.craft /= 2;
+        weights.seeking = std::max(8, weights.seeking / 2);
+    }
+    else if (!freeSoloCamp(PChar, level, gaps.first, gaps.second))
+    {
+        weights.seeking += weights.solo;
+        weights.solo = 0;
+    }
+    if (bot.wantedItem != 0)
+    {
+        weights.farm += 24;
+    }
+
+    // restock throws loot away once the bag is this full. Nothing in the module sells to an NPC, so that trip is skipped.
+    const auto slotsFree = freeSlots(PChar);
+    if (slotsFree >= 0 && slotsFree < kBagNearlyFull)
+    {
+        weights.farm   = 0;
+        weights.gather = 0;
+    }
+    if (bot.wantedItem != 0)
+    {
+        if (charutils::getItemCount(PChar, bot.wantedItem) >= 12)
+        {
+            weights.farm = 0;
+        }
+    }
+    else if (craftItems(craftIndex(PChar, bot)).empty())
+    {
+        weights.farm = 0;
+    }
+    return weights;
+}
+
+// The walk seekPrey does, without the SOLO_BELOW gate, so a free bot under 10 still changes camps.
+auto roamStarting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing) || (PChar->PAI != nullptr && PChar->PAI->IsEngaged()))
+    {
+        return false;
+    }
+    if (bot.preySpot && tick < bot.nextPreyMove)
+    {
+        if (PChar->getZone() != bot.preySpot->zone)
+        {
+            travel(PChar, bot.preySpot->zone, bot.preySpot->pos);
+            bot.preySpot.reset();
+            return true;
+        }
+        if (distance(PChar->loc.p, bot.preySpot->pos) > kPreyNear)
+        {
+            walkTo(PChar, bot.preySpot->pos, kPreyNear, tick);
+            return true;
+        }
+        bot.preySpot.reset();
+        bot.preyDrySince = tick;
+        bot.home         = PChar->loc.p;
+        return false;
+    }
+    if (bot.preyDrySince == timer::time_point{})
+    {
+        bot.preyDrySince = tick;
+        return false;
+    }
+    if (tick - bot.preyDrySince < kPreyDry || tick < bot.nextPreyMove)
+    {
+        return false;
+    }
+
+    const auto level = static_cast<uint8>(PChar->GetMLevel());
+    const auto camps = findCamps(level);
+    auto       spots = campsIn(camps, PChar->getZone());
+    bool       elsewhere = false;
+    if (spots.empty())
+    {
+        const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+        if (const auto other = otherStartingZone(nation, PChar->getZone()))
+        {
+            spots     = campsIn(camps, *other);
+            elsewhere = true;
+        }
+    }
+    const auto picked = pickPreySpot(spots, PChar->loc.p, elsewhere);
+    if (!picked)
+    {
+        bot.nextPreyMove = tick + kPreyMove;
+        return false;
+    }
+    bot.nextPreyMove = tick + kPreyMove;
+    bot.preyDrySince = tick;
+    if (picked->zone != PChar->getZone())
+    {
+        travel(PChar, picked->zone, picked->pos);
+        bot.preyDrySince = {};
+        return true;
+    }
+    bot.preySpot = picked;
+    bot.home     = picked->pos;
+    walkTo(PChar, picked->pos, kPreyNear, tick);
+    return true;
+}
+
+auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (bot.activityCamp >= camps::kCamps.size() || !canHunt(PChar) || tick < bot.nextHunt)
+    {
+        return false;
+    }
+    bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 25));
+    const int  level   = static_cast<int>(PChar->GetMLevel());
+    const auto gaps    = soloGaps(PChar->GetMJob());
+    const auto targets = camps::kCamps[bot.activityCamp].targets;
+    CMobEntity* PBest  = nullptr;
+    PChar->loc.zone->ForEachMob(
+        [&](CMobEntity* PMob)
+        {
+            if (skipMob(PChar, PMob) || !soloMob(PMob, targets, level, gaps.first, gaps.second) || distance(PChar->loc.p, PMob->loc.p) > kHuntRange)
+            {
+                return;
+            }
+            if (PBest == nullptr || distance(PChar->loc.p, PMob->loc.p) < distance(PChar->loc.p, PBest->loc.p))
+            {
+                PBest = PMob;
+            }
+        });
+    if (PBest == nullptr)
+    {
+        return false;
+    }
+    bot.focusTarget  = PBest->id;
+    bot.preyDrySince = {};
+    return true;
+}
+
+void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (tick >= bot.activityUntil)
+    {
+        stopActivity(bot, tick, "time");
+        return;
+    }
+    if (bot.activityCamp == 0xFFFF)
+    {
+        if (!inStartingArea(PChar->getZone()))
+        {
+            if (!bot.activitySpot)
+            {
+                const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+                bot.activitySpot  = soloPlace(static_cast<uint8>(PChar->GetMLevel()), nation);
+            }
+            if (!bot.activitySpot || !goToSpot(bot, PChar, *bot.activitySpot, tick))
+            {
+                if (!bot.activitySpot || PChar->getZone() != bot.activitySpot->zone)
+                {
+                    stopActivity(bot, tick, "no starting area");
+                }
+            }
+            return;
+        }
+        if (auto* PPrey = huntTarget(bot, PChar, tick))
+        {
+            bot.focusTarget  = PPrey->id;
+            bot.preyDrySince = {};
+            return;
+        }
+        if (!roamStarting(bot, PChar, tick))
+        {
+            wander(bot, packets, PChar, tick);
+        }
+        return;
+    }
+
+    if (!bot.activitySpot)
+    {
+        stopActivity(bot, tick, "no camp");
+        return;
+    }
+    if (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear)
+    {
+        if (!goToSpot(bot, PChar, *bot.activitySpot, tick))
+        {
+            stopActivity(bot, tick, "camp unloaded");
+        }
+        return;
+    }
+    if (huntCamp(bot, PChar, tick))
+    {
+        return;
+    }
+    if (bot.preyDrySince == timer::time_point{})
+    {
+        bot.preyDrySince = tick;
+    }
+    if (tick - bot.preyDrySince < kPreyDry || tick < bot.activityMove)
+    {
+        wander(bot, packets, PChar, tick);
+        return;
+    }
+    bot.activityMove = tick + kPreyMove;
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(PChar->GetMJob());
+    if (auto* PZone = PChar->loc.zone)
+    {
+        std::vector<position_t> spots;
+        const auto              targets = camps::kCamps[bot.activityCamp].targets;
+        PZone->ForEachMob(
+            [&](CMobEntity* PMob)
+            {
+                if (soloMob(PMob, targets, level, gaps.first, gaps.second))
+                {
+                    spots.push_back(PMob->loc.p);
+                }
+            });
+        if (const auto stood = clusterSpot(PChar, PChar->getZone(), spots))
+        {
+            bot.activitySpot = Place{ PChar->getZone(), *stood };
+            bot.preyDrySince = tick;
+            walkTo(PChar, *stood, kPreyNear, tick);
+            return;
+        }
+    }
+    if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, bot.activityCamp))
+    {
+        bot.activityCamp = camp->index;
+        bot.activitySpot = camp->place;
+        bot.preyDrySince = {};
+        return;
+    }
+    stopActivity(bot, tick, "outgrown");
+}
+
+void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    const auto have = static_cast<int>(charutils::getItemCount(PChar, bot.farmItem));
+    if (bot.farmGoal > 0 && have >= static_cast<int>(bot.farmGoal))
+    {
+        const auto reason = fmt::format("have {}", have);
+        stopActivity(bot, tick, reason.c_str());
+        return;
+    }
+    const auto slots = freeSlots(PChar);
+    if (slots >= 0 && slots < kBagNearlyFull)
+    {
+        stopActivity(bot, tick, "bag full");
+        return;
+    }
+    if (tick >= bot.activityUntil)
+    {
+        stopActivity(bot, tick, "time");
+        return;
+    }
+    if (!bot.activitySpot)
+    {
+        stopActivity(bot, tick, "no mob");
+        return;
+    }
+    if (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear)
+    {
+        if (!goToSpot(bot, PChar, *bot.activitySpot, tick))
+        {
+            stopActivity(bot, tick, "zone unloaded");
+        }
+        return;
+    }
+    if (!canHunt(PChar) || tick < bot.nextHunt)
+    {
+        wander(bot, packets, PChar, tick);
+        return;
+    }
+    bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 25));
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(PChar->GetMJob());
+    const int  lo    = level + gaps.first;
+    const int  hi    = level + gaps.second;
+    std::vector<std::string_view> names;
+    for (const auto& spawn : farmSpawns(bot.farmItem))
+    {
+        if (spawn.zone == PChar->getZone() && spawnFits(spawn, lo, hi))
+        {
+            names.push_back(spawn.name);
+        }
+    }
+    CMobEntity* PBest = nullptr;
+    PChar->loc.zone->ForEachMob(
+        [&](CMobEntity* PMob)
+        {
+            if (skipMob(PChar, PMob) || distance(PChar->loc.p, PMob->loc.p) > kHuntRange)
+            {
+                return;
+            }
+            const int lv = static_cast<int>(PMob->GetMLevel());
+            if (lv < lo || lv > hi)
+            {
+                return;
+            }
+            const bool named = std::ranges::any_of(names, [&](const std::string_view name) { return matchesToken(PMob, name); });
+            if (!named)
+            {
+                return;
+            }
+            if (PBest == nullptr || distance(PChar->loc.p, PMob->loc.p) < distance(PChar->loc.p, PBest->loc.p))
+            {
+                PBest = PMob;
+            }
+        });
+    if (PBest != nullptr)
+    {
+        bot.focusTarget = PBest->id;
+        return;
+    }
+    if (tick < bot.activityMove)
+    {
+        wander(bot, packets, PChar, tick);
+        return;
+    }
+    bot.activityMove = tick + kPreyMove;
+    const position_t* next = nullptr;
+    float             dist = 0.0f;
+    for (const auto& spawn : farmSpawns(bot.farmItem))
+    {
+        if (spawn.zone != PChar->getZone() || !spawnFits(spawn, lo, hi))
+        {
+            continue;
+        }
+        const float away = distance(PChar->loc.p, spawn.pos);
+        if (away <= kHuntRange)
+        {
+            continue;
+        }
+        if (next == nullptr || away < dist)
+        {
+            next = &spawn.pos;
+            dist = away;
+        }
+    }
+    if (next == nullptr)
+    {
+        stopActivity(bot, tick, "no mob");
+        return;
+    }
+    bot.activitySpot = Place{ PChar->getZone(), spotNear(PChar->getZone(), *next, 5.0f, 25.0f) };
+    walkTo(PChar, bot.activitySpot->pos, kPreyNear, tick);
+}
+
+auto beginGatherAt(Bot& bot, CCharEntity* PChar, const HelmPick& picked, const timer::time_point tick) -> bool
+{
+    if (picked.npc == nullptr || picked.kind == nullptr || freeSlots(PChar) < kGatherFree)
+    {
+        return false;
+    }
+    Gather trip;
+    trip.pointId   = picked.npc->id;
+    trip.targid    = picked.npc->targid;
+    trip.pointName = picked.kind->name;
+    trip.tool      = picked.kind->tool;
+    trip.toolName  = picked.kind->toolName;
+    trip.tools     = toolCount(PChar, trip.tool);
+    trip.until     = tick + kGatherTrip;
+    trip.nextTrade = tick;
+    if (trip.tools <= 0)
+    {
+        trip.giveTool = trip.tool;
+    }
+    bot.gather = std::move(trip);
+    ShowInfoFmt("bots: {} goes gathering at {} in {}", bot.name, bot.gather->pointName, campZoneText(PChar, PChar->getZone()));
+    return true;
+}
+
+void runGather(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (bot.gather)
+    {
+        onGatherTrip(bot, packets, PChar, tick);
+        return;
+    }
+    if (tick >= bot.activityUntil)
+    {
+        stopActivity(bot, tick, "time");
+        return;
+    }
+    if (!bot.activitySpot)
+    {
+        stopActivity(bot, tick, "no point");
+        return;
+    }
+    if (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear)
+    {
+        if (!goToSpot(bot, PChar, *bot.activitySpot, tick))
+        {
+            stopActivity(bot, tick, "point unloaded");
+        }
+        return;
+    }
+    const auto picked = liveHelm(PChar);
+    if (picked.npc == nullptr)
+    {
+        stopActivity(bot, tick, "point hidden");
+        return;
+    }
+    if (distance(PChar->loc.p, picked.npc->loc.p) > kGatherNear)
+    {
+        walkTo(PChar, picked.npc->loc.p, kGatherNear, tick);
+        return;
+    }
+    if (freeSlots(PChar) < kGatherFree)
+    {
+        stopActivity(bot, tick, "bag full");
+        return;
+    }
+    if (!beginGatherAt(bot, PChar, picked, tick) || !onGatherTrip(bot, packets, PChar, tick))
+    {
+        if (bot.activity == Activity::Gather)
+        {
+            stopActivity(bot, tick, "no tool");
+        }
+    }
+}
+
+void runSeeking(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (tick >= bot.activityUntil)
+    {
+        stopActivity(bot, tick, "time");
+        return;
+    }
+    const bool town = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
+    if (!town && bot.activitySpot && (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear))
+    {
+        if (!goToSpot(bot, PChar, *bot.activitySpot, tick))
+        {
+            bot.activitySpot.reset();
+        }
+        return;
+    }
+    wander(bot, packets, PChar, tick);
+}
+
+auto startFishing(Bot& /*bot*/, CCharEntity* /*PChar*/, const timer::time_point /*tick*/) -> bool
+{
+    // Z2: startFishing
+    return false;
+}
+
+auto onFishing(Bot& /*bot*/, PacketSystem& /*packets*/, CCharEntity* /*PChar*/, const timer::time_point /*tick*/) -> bool
+{
+    // Z2: startFishing
+    return false;
+}
+
+auto startCrafting(Bot& /*bot*/, CCharEntity* /*PChar*/, const timer::time_point /*tick*/) -> bool
+{
+    // Z2: startCrafting
+    return false;
+}
+
+auto onCrafting(Bot& /*bot*/, PacketSystem& /*packets*/, CCharEntity* /*PChar*/, const timer::time_point /*tick*/) -> bool
+{
+    // Z2: startCrafting
+    return false;
+}
+
+auto startSolo(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(PChar->GetMJob());
+    if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF))
+    {
+        bot.preySpot.reset();
+        bot.preyDrySince = {};
+        bot.activityCamp = camp->index;
+        bot.activitySpot = camp->place;
+        beginActivity(bot, PChar, Activity::Solo, "camp under level", tick + kActivityFor);
+        return true;
+    }
+    if (level >= 10)
+    {
+        return false;
+    }
+    bot.activityCamp = 0xFFFF;
+    bot.preySpot.reset();
+    if (!inStartingArea(PChar->getZone()))
+    {
+        const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+        bot.activitySpot  = soloPlace(static_cast<uint8>(level), nation);
+        if (!bot.activitySpot)
+        {
+            return false;
+        }
+    }
+    beginActivity(bot, PChar, Activity::Solo, "starting area", tick + kActivityFor);
+    return true;
+}
+
+auto startFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    std::vector<uint16> items;
+    if (bot.wantedItem != 0)
+    {
+        items.push_back(bot.wantedItem);
+    }
+    else
+    {
+        const auto& drops = craftItems(craftIndex(PChar, bot));
+        items.assign(drops.begin(), drops.end());
+    }
+    if (items.empty())
+    {
+        return false;
+    }
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(PChar->GetMJob());
+    const auto start = xirand::GetRandomNumber<std::size_t>(items.size());
+    const auto tries = std::min<std::size_t>(items.size(), 8);
+    for (std::size_t n = 0; n < tries; ++n)
+    {
+        const auto item = items[(start + n) % items.size()];
+        const int  goal = xirand::GetRandomNumber(6, 13);
+        if (static_cast<int>(charutils::getItemCount(PChar, item)) >= goal)
+        {
+            continue;
+        }
+        const auto place = pickFarmPlace(PChar, item, level, gaps.first, gaps.second);
+        if (!place)
+        {
+            continue;
+        }
+        bot.farmItem     = item;
+        bot.farmGoal     = static_cast<uint8>(goal);
+        bot.activitySpot = place;
+        const auto reason = fmt::format("item {}", item);
+        beginActivity(bot, PChar, Activity::Farm, reason.c_str(), tick + farmLength());
+        return true;
+    }
+    return false;
+}
+
+auto startGathering(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (freeSlots(PChar) < kGatherFree)
+    {
+        return false;
+    }
+    const auto helm = pickHelm(PChar);
+    if (!helm || zoneutils::GetZone(helm->zone) == nullptr)
+    {
+        return false;
+    }
+    bot.activitySpot = Place{ helm->zone, spotNear(helm->zone, helm->pos, 2.0f, 6.0f) };
+    beginActivity(bot, PChar, Activity::Gather, helm->toolName, tick + kGatherTrip + std::chrono::minutes(2));
+    return true;
+}
+
+auto startSeeking(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+    const auto town   = townFor(nation);
+    const bool inTown = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
+    if (!inTown)
+    {
+        if (const auto stand = townStand(town))
+        {
+            bot.activitySpot = Place{ town, *stand };
+            beginActivity(bot, PChar, Activity::Seeking, "town", tick + kActivityFor);
+            return true;
+        }
+        const int  level = static_cast<int>(PChar->GetMLevel());
+        const auto gaps  = soloGaps(PChar->GetMJob());
+        if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF))
+        {
+            bot.activitySpot = camp->place;
+            beginActivity(bot, PChar, Activity::Seeking, "camp entrance", tick + kActivityFor);
+            return true;
+        }
+    }
+    bot.activitySpot.reset();
+    beginActivity(bot, PChar, Activity::Seeking, inTown ? "town" : "staying put", tick + kActivityFor);
+    return true;
+}
+
+auto startChosen(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Activity which, const timer::time_point tick) -> bool
+{
+    switch (which)
+    {
+        case Activity::Solo:    return startSolo(bot, PChar, tick);
+        case Activity::Farm:    return startFarm(bot, PChar, tick);
+        case Activity::Gather:  return startGathering(bot, PChar, tick);
+        case Activity::Fish:
+            if (!startFishing(bot, PChar, tick))
+            {
+                return false;
+            }
+            beginActivity(bot, PChar, Activity::Fish, "fishing", tick + kActivityFor);
+            return true;
+        case Activity::Craft:
+            if (!startCrafting(bot, PChar, tick))
+            {
+                return false;
+            }
+            beginActivity(bot, PChar, Activity::Craft, "crafting", tick + kActivityFor);
+            return true;
+        case Activity::Seeking: return startSeeking(bot, PChar, tick);
+        case Activity::None:    return false;
+    }
+    return false;
+}
+
+void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    switch (bot.activity)
+    {
+        case Activity::Solo:
+            runSolo(bot, packets, PChar, tick);
+            return;
+        case Activity::Farm:
+            runFarm(bot, packets, PChar, tick);
+            return;
+        case Activity::Gather:
+            runGather(bot, packets, PChar, tick);
+            return;
+        case Activity::Fish:
+            if (!onFishing(bot, packets, PChar, tick))
+            {
+                stopActivity(bot, tick, "done");
+            }
+            return;
+        case Activity::Craft:
+            if (!onCrafting(bot, packets, PChar, tick))
+            {
+                stopActivity(bot, tick, "done");
+            }
+            return;
+        case Activity::Seeking:
+            runSeeking(bot, packets, PChar, tick);
+            return;
+        case Activity::None:
+            break;
+    }
+
+    if (bot.nextActivity == timer::time_point{})
+    {
+        bot.nextActivity = tick + std::chrono::seconds(nameHash(bot.name) % 180);
+    }
+    if (tick < bot.nextActivity)
+    {
+        wander(bot, packets, PChar, tick);
+        return;
+    }
+
+    bot.nextActivity = tick + kActivityGap;
+    auto weights     = adjustedWeights(bot, PChar);
+    for (int attempt = 0; attempt < 6; ++attempt)
+    {
+        const auto which = rollActivity(weights);
+        if (which == Activity::None)
+        {
+            break;
+        }
+        if (startChosen(bot, packets, PChar, which, tick))
+        {
+            return;
+        }
+        clearWeight(weights, which);
+    }
+    wander(bot, packets, PChar, tick);
 }
 
 } // namespace
@@ -2744,6 +4396,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             stopGather(bot, tick, "died");
         }
+        if (bot.activity != Activity::None)
+        {
+            stopActivity(bot, tick, "died");
+        }
         if (bot.diedAt == timer::time_point{})
         {
             bot.diedAt = tick;
@@ -2797,6 +4453,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     if (!PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Signet))
     {
         PChar->StatusEffectContainer->AddStatusEffectSilent(xi::StatusEffect::Signet, static_cast<uint16>(xi::StatusEffect::Signet), 0, 0s, 0s);
+    }
+
+    // Before the event return, so a gather cutscene still counts. Dead and zoning bots have already left.
+    if (freeBot(bot, PChar))
+    {
+        noteCensus(bot, tick);
     }
 
     if (PChar->isInEvent())
@@ -2978,6 +4640,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             stopCrafting(bot, tick, "party invite");
         }
+        if (bot.activity != Activity::None)
+        {
+            stopActivity(bot, tick, "joined a party");
+        }
     }
 
     if (bot.citizen)
@@ -2990,15 +4656,23 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr)
     {
-        if (bot.fishing)
+        // Finish a cast, synth, ability, or weapon skill, then take the invite. Auto-attack can change state, so it accepts as before.
+        if (!(activitiesOn() && PChar->PAI != nullptr && !PChar->PAI->CanChangeState()))
         {
-            stopFishing(bot, packets, tick, "party invite");
+            if (bot.activity != Activity::None)
+            {
+                stopActivity(bot, tick, "party invite");
+            }
+            if (bot.fishing)
+            {
+                stopFishing(bot, packets, tick, "party invite");
+            }
+            if (bot.crafting)
+            {
+                stopCrafting(bot, tick, "party invite");
+            }
+            acceptInvite(bot, packets);
         }
-        if (bot.crafting)
-        {
-            stopCrafting(bot, tick, "party invite");
-        }
-        acceptInvite(bot, packets);
     }
     else if (joinRequest && (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar))
     {
@@ -3061,8 +4735,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.invites.clear();
     }
 
-    // Idle in a zone with nobody real: don't advertise on /sea. Those bots won't move until someone arrives.
-    const bool wantSeek = active && PChar->PParty == nullptr && !bot.citizen;
+    // With ACTIVITIES, only a bot that is looking for a party advertises. Otherwise, as before: no party and a real player in the zone.
+    const bool wantSeek = activitiesOn() ? (bot.activity == Activity::Seeking && PChar->PParty == nullptr && !bot.citizen)
+                                         : (active && PChar->PParty == nullptr && !bot.citizen);
     if (!bot.seekingApplied || bot.seeking != wantSeek)
     {
         setSeeking(bot, packets, wantSeek);
@@ -3208,7 +4883,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
-    if (!active && !holdGather && bot.returnUntil == timer::time_point{} && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
+    // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
+    if (!active && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         if (bot.citizen)
         {
@@ -3502,6 +5178,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         if (auto* PDead = deadToRaise(PChar); PDead != nullptr && distance(PChar->loc.p, PDead->loc.p) > kRaiseRange)
         {
             moveToward(PChar, PDead->loc.p, kRaiseRange - 3.0f, tick);
+            return;
+        }
+
+        // ACTIVITIES: a free bot keeps one activity. The hunt, in-view gather, and seek below are today's path.
+        if (activityOwns(bot, PChar))
+        {
+            runActivity(bot, packets, PChar, tick);
             return;
         }
 

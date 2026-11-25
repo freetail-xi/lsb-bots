@@ -42,6 +42,20 @@ xi.settings.bots =
     FISH_CHANCE          = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a rod and bait the bot can use
     CRAFT_CHANCE         = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a recipe it can make, then it walks to that guild
 
+    -- What a bot does with no party. false keeps today's hunt, seek, and in-view gather.
+    ACTIVITIES           = true,
+    FARM_MINUTES         = 30, -- A material farm ends after this many minutes
+    -- Optional. A missing key keeps the built-in weight. Seeking is about a third so parties can still fill.
+    ACTIVITY_WEIGHTS     =
+    {
+        solo    = 22,
+        farm    = 14,
+        gather  = 12,
+        fish    = 8,
+        craft   = 8,
+        seeking = 36,
+    },
+
     INVITE_SEEKERS       = true, -- A bot party at a camp, or in a fight, tells one seeking player it has room for, then invites. A tell of "no invites" stops that until restart
 
     -- Townsfolk. The CITIZENS pool rows with the lowest char ids stay in one city: they walk, sit, and talk,
