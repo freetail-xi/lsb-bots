@@ -1298,6 +1298,11 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                 const auto& text       = listeners.front().heard.text;
                 const auto  puller     = PSender != nullptr ? pullerOf(PSender) : 0;
                 const bool  otherNamed = std::ranges::any_of(hearing, [&](const Bot* bot) { return bot->charId != puller && mentions(text, bot->name); });
+                // "let's go" / "move" accepts a camp the leader already offered. Otherwise "let's go" stays follow.
+                if (PSender != nullptr && !isPoolChar(PSender->id) && takeMoveOffer(text, PSender))
+                {
+                    continue;
+                }
                 // "head out" / "ready": the keyword order, not the model. The model treats "head out" as breaking camp to follow.
                 if (PSender != nullptr && !isPoolChar(PSender->id) && isHeadOutLine(text))
                 {

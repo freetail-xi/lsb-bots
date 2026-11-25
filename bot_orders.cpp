@@ -299,6 +299,21 @@ auto isHeadOutLine(const std::string& text) -> bool
     return letters == "ready" || letters == "imready" || letters == "wereready" || letters == "readytogo";
 }
 
+// A player accepting a move the leader already offered. "let's go camp" stays a head-out line.
+auto isMoveOnLine(const std::string& text) -> bool
+{
+    if (isHeadOutLine(text))
+    {
+        return false;
+    }
+    const auto t = lowered(text);
+    if (saysPhrase(t, { "don't", "dont", "stop" }))
+    {
+        return false;
+    }
+    return saysPhrase(t, { "let's go", "lets go", "move" });
+}
+
 // "follow Ysolde", "assist Kakaru": the party member named after the keyword, else the speaker.
 auto orderSubject(const std::string& text, const OrderKind kind, CCharEntity* PSpeaker) -> CBattleEntity*
 {

@@ -7,6 +7,7 @@
 //   The puller picks the nearest suitable monster within reach of camp and goes once the party will be ready by the
 //   time it gets back with it (HP, MP, the fight at camp over), counting the resting, Refresh and cures in between.
 //   Suitable is the party's highest level, or its lowest member when a real player is in the party.
+//   On a table camp, a listed target at the party's average +1 to +5 is preferred, and only when these checks still pass.
 //   Ready means enough to come through a bad pull, judged by what the last few pulls took out of each member; until it
 //   has seen a couple, the fixed rest lines. It goes straight out, opens on it and runs back. Whenever it holds off it
 //   says why, once. The leader's "pull anyway" skips the waits.
@@ -650,44 +651,56 @@ auto takenByPuller(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
 
 // The nearest suitable monster to camp: within 50 yalms if there is one, else within 100; near the party's level (weaker
 // only when there's nothing in the usual range); one standing alone over one that might link. Not one it just gave up on,
-// and not one another party's puller is already going for.
+// and not one another party's puller is already going for. A table camp looks at its own targets first, same checks.
 auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point tick) -> CMobEntity*
 {
     const auto& camp  = pull.camp;
     const int   level = levelOf(PChar);
-    for (const auto& [radius, weakest] : { std::pair{ kPullNear, kWeakestGap }, std::pair{ kPullNear, kFallbackGap }, std::pair{ kPullLimit, kWeakestGap },
-                                           std::pair{ kPullLimit, kFallbackGap } })
+    const auto  search = [&](const bool preferred) -> CMobEntity*
     {
-        CMobEntity* PBest       = nullptr;
-        bool        bestCrowded = true;
-        PChar->loc.zone->ForEachMob(
-            [&](CMobEntity* PMob)
-            {
-                if (!pullable(PChar, PMob, camp, level, weakest) || distance(camp, PMob->loc.p) > radius ||
-                    (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) || takenByPuller(PChar, PMob))
-                {
-                    return;
-                }
-
-                bool crowded = false;
-                PChar->loc.zone->ForEachMob(
-                    [&](CMobEntity* POther)
-                    {
-                        crowded = crowded || (POther != PMob && POther->isAlive() && POther->PAI->IsSpawned() && distance(POther->loc.p, PMob->loc.p) < kLinkRadius);
-                    });
-
-                if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && distance(camp, PMob->loc.p) < distance(camp, PBest->loc.p)))
-                {
-                    PBest       = PMob;
-                    bestCrowded = crowded;
-                }
-            });
-        if (PBest != nullptr)
+        for (const auto& [radius, weakest] : { std::pair{ kPullNear, kWeakestGap }, std::pair{ kPullNear, kFallbackGap }, std::pair{ kPullLimit, kWeakestGap },
+                                               std::pair{ kPullLimit, kFallbackGap } })
         {
-            return PBest;
+            CMobEntity* PBest       = nullptr;
+            bool        bestCrowded = true;
+            PChar->loc.zone->ForEachMob(
+                [&](CMobEntity* PMob)
+                {
+                    if ((preferred && !campPreferredMob(PChar, PMob)) || !pullable(PChar, PMob, camp, level, weakest) ||
+                        distance(camp, PMob->loc.p) > radius || (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) || takenByPuller(PChar, PMob))
+                    {
+                        return;
+                    }
+
+                    bool crowded = false;
+                    PChar->loc.zone->ForEachMob(
+                        [&](CMobEntity* POther)
+                        {
+                            crowded = crowded || (POther != PMob && POther->isAlive() && POther->PAI->IsSpawned() && distance(POther->loc.p, PMob->loc.p) < kLinkRadius);
+                        });
+
+                    if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && distance(camp, PMob->loc.p) < distance(camp, PBest->loc.p)))
+                    {
+                        PBest       = PMob;
+                        bestCrowded = crowded;
+                    }
+                });
+            if (PBest != nullptr)
+            {
+                return PBest;
+            }
+        }
+        return nullptr;
+    };
+
+    if (tableCampActive(PChar))
+    {
+        if (auto* PMob = search(true))
+        {
+            return PMob;
         }
     }
-    return nullptr;
+    return search(false);
 }
 
 auto loosePullable(const CCharEntity* PChar, CMobEntity* PMob) -> bool
@@ -1272,6 +1285,19 @@ auto campBlocked(const xi::ZoneId zone, const position_t& pos, const uint32 exce
         }
     }
     return false;
+}
+
+auto partiesCamping(const xi::ZoneId zone, const uint32 exceptLeader) -> int
+{
+    int count = 0;
+    for (const auto& [id, pull] : pulls)
+    {
+        if (id != exceptLeader && pull.zone == zone)
+        {
+            ++count;
+        }
+    }
+    return count;
 }
 
 // Where this bot's party is camped, while the leader is still there; not in towns.

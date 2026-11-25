@@ -3,6 +3,7 @@
 //
 
 #include "bots.h"
+#include "bot_camps_data.h"
 
 #include "common/settings.h"
 #include "common/utils.h"
@@ -951,6 +952,39 @@ struct Outing
 
 std::map<uint32, Outing>       outings;
 std::set<uint32>               departSoon; // a player said to head out and this leader has no recruit row yet
+
+// The table camp this leader is on, and the offer to leave it. Keyed by the leader, moved when the lead moves.
+constexpr uint16 kNoTable = 0xFFFF;
+constexpr uint8  kMoveReady = 50; // HP and MP before a party walks to the next camp
+constexpr auto   kSeenFor   = std::chrono::minutes(5);
+constexpr float  kCluster   = 40.0f; // campBlocked's distance: mobs this close are one spot
+
+struct TablePin
+{
+    Place  place{};
+    uint16 index{ kNoTable };
+    uint8  lo{};
+    uint8  hi{};
+    int    inRange{};
+};
+
+struct TableStay
+{
+    bool                           active{};
+    bool                           go{}; // accepted, or a bot party ready to walk
+    bool                           offered{};
+    bool                           headingSaid{};
+    bool                           outgrown{};
+    bool                           wasBusy{};
+    uint16                         index{ kNoTable };
+    uint8                          lo{};
+    uint8                          hi{};
+    timer::time_point              nextCheck{};
+    std::optional<TablePin>        pin;
+    std::map<uint32, timer::time_point> seen; // mob id, last time it was alive in the level window
+};
+
+std::map<uint32, TableStay> tableStays;
 std::set<uint32>               bandLeft;   // leave packet already sent; the party list has not dropped them yet
 std::map<uint32, PartyRecruit> recruits;
 std::map<uint32, timer::time_point> leadCooldown;
@@ -1145,15 +1179,418 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Pla
     return inZone(bestZone);
 }
 
-// Full (6), or a real player said to go, or the camp is outgrown. Not merely because the party is standing in town.
-void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds*/, const timer::time_point tick)
+auto campTableOn() -> bool
 {
-    if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || bot.returnUntil != timer::time_point{} || tick < bot.nextHeadOut)
+    return settings::get<bool>("bots.CAMP_TABLE");
+}
+
+auto moveEvery() -> timer::duration
+{
+    const auto seconds = settings::get<uint32>("bots.CAMP_MOVE_CHECK_SECONDS");
+    return std::chrono::seconds(seconds == 0 ? 60 : seconds);
+}
+
+auto stayOf(const uint32 leaderId) -> TableStay*
+{
+    const auto it = tableStays.find(leaderId);
+    return it == tableStays.end() ? nullptr : &it->second;
+}
+
+auto tableGoing(const uint32 leaderId) -> bool
+{
+    const auto* stay = stayOf(leaderId);
+    return stay != nullptr && stay->go && stay->pin.has_value();
+}
+
+// packetName is the template key, unless the yaml set display_name. name is the script, which defaults to that key
+// and is often the key with a variant suffix taken off. Job splits keep the key as the packet name, so Ghoul_blm and
+// Ghoul_war stay distinct. A suffix match is only when both strings were rewritten to the same base.
+auto matchesToken(const CMobEntity* PMob, const std::string_view token) -> bool
+{
+    if (PMob == nullptr || token.empty())
+    {
+        return false;
+    }
+    const std::string_view packet = PMob->packetName;
+    const std::string_view script = PMob->getName();
+    if (packet == token || script == token)
+    {
+        return true;
+    }
+    if (packet.empty() || packet != script)
+    {
+        return false;
+    }
+    return token.size() > packet.size() + 1 && token.starts_with(packet) && token[packet.size()] == '_';
+}
+
+auto matchesTargets(const CMobEntity* PMob, std::string_view targets) -> bool
+{
+    while (!targets.empty())
+    {
+        const auto cut   = targets.find(',');
+        const auto token = targets.substr(0, cut);
+        if (matchesToken(PMob, token))
+        {
+            return true;
+        }
+        if (cut == std::string_view::npos)
+        {
+            break;
+        }
+        targets.remove_prefix(cut + 1);
+    }
+    return false;
+}
+
+// A live normal mob of a camp target, at the party's average +1 to +5.
+auto campMob(const CMobEntity* PMob, const std::string_view targets, const int level) -> bool
+{
+    if (PMob == nullptr || PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || !PMob->isAlive() || PMob->PAI == nullptr || !PMob->PAI->IsSpawned())
+    {
+        return false;
+    }
+    const int lv = static_cast<int>(PMob->GetMLevel());
+    return lv >= level + 1 && lv <= level + 5 && matchesTargets(PMob, targets);
+}
+
+auto partyRested(const CCharEntity* PChar) -> bool
+{
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        if (PMember->GetHPP() < kMoveReady || (PMember->GetMaxMP() > 0 && PMember->GetMPP() < kMoveReady))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void noteSeen(TableStay& stay, CZone* PZone, const int level, const timer::time_point tick)
+{
+    if (PZone == nullptr || stay.index >= camps::kCamps.size())
+    {
+        return;
+    }
+    const auto targets = camps::kCamps[stay.index].targets;
+    PZone->ForEachMob(
+        [&](CMobEntity* PMob)
+        {
+            if (campMob(PMob, targets, level))
+            {
+                stay.seen[PMob->id] = tick;
+            }
+        });
+    for (auto it = stay.seen.begin(); it != stay.seen.end();)
+    {
+        if (tick - it->second > kSeenFor)
+        {
+            it = stay.seen.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+// A loaded zone, or one this process manages and has not loaded yet. Unloaded zones have no mobs to stand on.
+auto zoneLocal(const uint16 zoneId, const std::set<xi::ZoneId>& managed) -> bool
+{
+    const auto zone = static_cast<xi::ZoneId>(zoneId);
+    return zoneutils::GetZone(zone) != nullptr || managed.contains(zone);
+}
+
+// The densest group of these mobs, stood off the middle the way a prey spot stands off one spawn.
+auto clusterSpot(CCharEntity* PLeader, const xi::ZoneId zone, const std::vector<position_t>& spots) -> std::optional<position_t>
+{
+    if (spots.empty())
+    {
+        return std::nullopt;
+    }
+
+    const bool here = PLeader->loc.zone != nullptr && PLeader->getZone() == zone;
+    struct Seed
+    {
+        std::size_t at{};
+        int         count{};
+        float       dist{};
+    };
+    std::vector<Seed> seeds;
+    seeds.reserve(spots.size());
+    for (std::size_t i = 0; i < spots.size(); ++i)
+    {
+        int count = 0;
+        for (const auto& spot : spots)
+        {
+            if (distance(spots[i], spot) <= kCluster)
+            {
+                ++count;
+            }
+        }
+        const float dist = here ? distance(PLeader->loc.p, spots[i]) : 0.0f;
+        seeds.push_back(Seed{ i, count, dist });
+    }
+    std::ranges::sort(seeds, [](const Seed& a, const Seed& b)
+                      {
+                          if (a.count != b.count)
+                          {
+                              return a.count > b.count;
+                          }
+                          return a.dist < b.dist;
+                      });
+
+    for (const auto& seed : seeds)
+    {
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+        int   n = 0;
+        for (const auto& spot : spots)
+        {
+            if (distance(spots[seed.at], spot) <= kCluster)
+            {
+                x += spot.x;
+                y += spot.y;
+                z += spot.z;
+                ++n;
+            }
+        }
+        if (n == 0)
+        {
+            continue;
+        }
+        position_t mid = spots[seed.at];
+        mid.x          = x / static_cast<float>(n);
+        mid.y          = y / static_cast<float>(n);
+        mid.z          = z / static_cast<float>(n);
+        const auto stood = spotNear(zone, mid, 5.0f, 25.0f);
+        if (!campBlocked(zone, stood, PLeader->id))
+        {
+            return stood;
+        }
+    }
+    return std::nullopt;
+}
+
+// lo <= L <= hi, this process's zone, at least one target alive at L+1..L+5. Fewest other parties, then a middle a
+// little above L, then a neighbour of where the party is. One of the two best, so overlapping camps both get used.
+auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex) -> std::optional<TablePin>
+{
+    std::set<xi::ZoneId> managed;
+    if (zoneutils::IsLazyLoadingEnabled())
+    {
+        for (const auto& entry : zoneutils::GetManagedZones())
+        {
+            managed.insert(entry.first);
+        }
+    }
+
+    struct Cand
+    {
+        TablePin pin;
+        int      parties{};
+        int      grow{};
+        int      travel{};
+    };
+    std::vector<Cand> cands;
+    for (uint16 index = 0; index < camps::kCamps.size(); ++index)
+    {
+        if (index == exceptIndex)
+        {
+            continue;
+        }
+        const auto& row = camps::kCamps[index];
+        if (level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi) || afterEra(row.zone) || !zoneLocal(row.zone, managed))
+        {
+            continue;
+        }
+        auto* PZone = zoneutils::GetZone(static_cast<xi::ZoneId>(row.zone));
+        if (PZone == nullptr)
+        {
+            continue;
+        }
+
+        std::vector<position_t> spots;
+        PZone->ForEachMob(
+            [&](CMobEntity* PMob)
+            {
+                if (campMob(PMob, row.targets, level))
+                {
+                    spots.push_back(PMob->loc.p);
+                }
+            });
+        const auto stood = clusterSpot(PLeader, static_cast<xi::ZoneId>(row.zone), spots);
+        if (!stood)
+        {
+            continue;
+        }
+
+        const int      mid  = (static_cast<int>(row.lo) + static_cast<int>(row.hi)) / 2;
+        const int      grow = mid > level ? mid - level : 100 + (level - mid);
+        int            travel = 2;
+        const auto     zone   = static_cast<xi::ZoneId>(row.zone);
+        if (PLeader->loc.zone != nullptr)
+        {
+            if (PLeader->getZone() == zone)
+            {
+                travel = 0;
+            }
+            else
+            {
+                for (const auto near : neighborZones(PLeader->getZone()))
+                {
+                    if (near == zone)
+                    {
+                        travel = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        TablePin pin;
+        pin.place   = Place{ zone, *stood };
+        pin.index   = index;
+        pin.lo      = row.lo;
+        pin.hi      = row.hi;
+        pin.inRange = static_cast<int>(spots.size());
+        cands.push_back(Cand{ pin, partiesCamping(zone, PLeader->id), grow, travel });
+    }
+    if (cands.empty())
+    {
+        return std::nullopt;
+    }
+
+    std::ranges::stable_sort(cands, [](const Cand& a, const Cand& b)
+                             {
+                                 if (a.parties != b.parties)
+                                 {
+                                     return a.parties < b.parties;
+                                 }
+                                 if (a.grow != b.grow)
+                                 {
+                                     return a.grow < b.grow;
+                                 }
+                                 return a.travel < b.travel;
+                             });
+    const auto which = cands.size() >= 2 ? xirand::GetRandomNumber<std::size_t>(2) : 0;
+    return cands[which].pin;
+}
+
+void commitTable(const uint32 leaderId, const TablePin& pin, CZone* PZone, const int level, const timer::time_point tick)
+{
+    TableStay stay;
+    stay.active    = true;
+    stay.index     = pin.index;
+    stay.lo        = pin.lo;
+    stay.hi        = pin.hi;
+    stay.nextCheck = tick + moveEvery();
+    noteSeen(stay, PZone, level, tick);
+    tableStays[leaderId] = std::move(stay);
+}
+
+void markDepart(CCharEntity* PChar)
+{
+    if (auto* rec = recruitFor(PChar))
+    {
+        rec->depart = true;
+        return;
+    }
+    departSoon.insert(PChar->id);
+}
+
+// Outgrown a table camp: say so, and a bot party walks. A player's party waits for "let's go" or "move".
+void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds, const timer::time_point tick)
+{
+    if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
+    {
+        return;
+    }
+    // recruitFor moves the table row when the lead changes. Read the stay after that.
+    auto* rec  = recruitFor(PChar);
+    auto* stay = stayOf(PChar->id);
+    if (stay == nullptr || !stay->active)
+    {
+        if (rec != nullptr && rec->atCamp && rec->campAvg > 0 && !partyBusy(PChar) && averageLevel(PChar) >= static_cast<int>(rec->campAvg) + 3)
+        {
+            rec->depart = true;
+        }
+        return;
+    }
+    if (stay->go)
     {
         return;
     }
 
+    const bool busy   = partyBusy(PChar);
+    const bool killed = stay->wasBusy && !busy;
+    stay->wasBusy     = busy;
+    const bool due    = killed || tick >= stay->nextCheck;
+    if (due)
+    {
+        if (tick >= stay->nextCheck)
+        {
+            stay->nextCheck = tick + moveEvery();
+        }
+        if (rec != nullptr && rec->atCamp && PChar->loc.zone != nullptr)
+        {
+            const int level = averageLevel(PChar);
+            noteSeen(*stay, PChar->loc.zone, level, tick);
+            stay->outgrown = level > static_cast<int>(stay->hi) || stay->seen.size() < 2;
+            if (!stay->outgrown)
+            {
+                stay->offered     = false;
+                stay->headingSaid = false;
+                stay->pin.reset();
+            }
+            else if (!stay->pin || stay->pin->index == stay->index)
+            {
+                stay->pin = pickTableCamp(PChar, level, stay->index);
+            }
+        }
+    }
+    if (!stay->outgrown || rec == nullptr || !rec->atCamp || busy || !partyRested(PChar) || !stay->pin)
+    {
+        return;
+    }
+
+    const auto where = campZoneText(PChar, stay->pin->place.zone);
+    if (hasRealPlayer(PChar->PParty, botIds))
+    {
+        if (!stay->offered)
+        {
+            partySay(bot, fmt::format("We could move to {} now.", where));
+            stay->offered = true;
+        }
+        return;
+    }
+    if (!stay->headingSaid)
+    {
+        partySay(bot, fmt::format("We've outgrown this place, heading to {}.", where));
+        stay->headingSaid = true;
+    }
+    stay->go = true;
+    markDepart(PChar);
+}
+
+// Full (6), or a real player said to go, or the camp is outgrown. Not merely because the party is standing in town.
+void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds*/, const timer::time_point tick)
+{
+    if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || bot.returnUntil != timer::time_point{})
+    {
+        return;
+    }
     auto* rec = recruitFor(PChar);
+    const bool tableGo = campTableOn() && tableGoing(PChar->id);
+    if (tick < bot.nextHeadOut && !tableGo)
+    {
+        return;
+    }
+
     const bool full   = PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6;
     const bool depart = (rec != nullptr && rec->depart) || departSoon.contains(PChar->id);
     if (!full && !depart)
@@ -1181,6 +1618,11 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
     {
         return;
     }
+    // A table move waits until the fight is over and nobody is under half. The old head-out does not.
+    if (tableGo && !partyRested(PChar))
+    {
+        return;
+    }
 
     const bool recamp = rec != nullptr && rec->campAvg > 0 && rec->atCamp;
     if (hasPull(PChar) && depart)
@@ -1198,9 +1640,31 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
     const int  average = averageLevel(PChar);
     const auto level   = static_cast<uint8>(std::clamp(average, 1, 75));
     bot.nextHeadOut    = tick + kHeadOutWait;
-    const auto camp    = pickPartyCamp(PChar, level);
+
+    std::optional<Place> camp;
+    std::optional<TablePin> table;
+    if (campTableOn())
+    {
+        if (auto* stay = stayOf(PChar->id); stay != nullptr && stay->go && stay->pin)
+        {
+            table = stay->pin;
+        }
+        else
+        {
+            table = pickTableCamp(PChar, average, kNoTable);
+        }
+        if (table)
+        {
+            camp = table->place;
+        }
+    }
     if (!camp)
     {
+        camp = pickPartyCamp(PChar, level);
+    }
+    if (!camp)
+    {
+        tableStays.erase(PChar->id);
         ShowInfoFmt("bots: {}'s party has no camp to head to (avg {})", PChar->getName(), average);
         return;
     }
@@ -1218,6 +1682,21 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
         rec->depart  = false;
         rec->zone    = camp->zone;
         rec->spot    = camp->pos;
+    }
+    if (table)
+    {
+        const auto* prior = stayOf(PChar->id);
+        if (prior != nullptr && prior->go && !prior->headingSaid)
+        {
+            partySay(bot, fmt::format("We've outgrown this place, heading to {}.", campZoneText(PChar, camp->zone)));
+        }
+        commitTable(PChar->id, *table, zoneutils::GetZone(table->place.zone), average, tick);
+        ShowInfoFmt("bots: party {} camps at {} for level {} (table {}-{}, {} targets in range)", PChar->getName(), campZoneText(PChar, camp->zone), average,
+                    static_cast<int>(table->lo), static_cast<int>(table->hi), table->inRange);
+    }
+    else
+    {
+        tableStays.erase(PChar->id);
     }
     if (recamp)
     {
@@ -1682,9 +2161,57 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
 
 } // namespace
 
+auto tableCampActive(const CCharEntity* PChar) -> bool
+{
+    if (!campTableOn() || PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() == nullptr)
+    {
+        return false;
+    }
+    const auto* stay = stayOf(PChar->PParty->GetLeader()->id);
+    return stay != nullptr && stay->active && stay->index < camps::kCamps.size();
+}
+
+auto campPreferredMob(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
+{
+    if (!tableCampActive(PChar) || PMob == nullptr)
+    {
+        return false;
+    }
+    const auto* stay  = stayOf(PChar->PParty->GetLeader()->id);
+    const int   level = averageLevel(PChar);
+    const int   lv    = static_cast<int>(PMob->GetMLevel());
+    if (stay == nullptr || lv < level + 1 || lv > level + 5)
+    {
+        return false;
+    }
+    return matchesTargets(PMob, camps::kCamps[stay->index].targets);
+}
+
+auto takeMoveOffer(const std::string& text, CCharEntity* PSpeaker) -> bool
+{
+    if (!campTableOn() || PSpeaker == nullptr || isPoolChar(PSpeaker->id) || PSpeaker->PParty == nullptr || !isMoveOnLine(text))
+    {
+        return false;
+    }
+    auto* PLead = dynamic_cast<CCharEntity*>(PSpeaker->PParty->GetLeader());
+    if (PLead != nullptr)
+    {
+        recruitFor(PLead);
+    }
+    auto* stay = PLead != nullptr ? stayOf(PLead->id) : nullptr;
+    if (PLead == nullptr || stay == nullptr || !stay->offered || !stay->pin)
+    {
+        return false;
+    }
+    stay->go = true;
+    markDepart(PLead);
+    return true;
+}
+
 void dropOuting(const uint32 charId)
 {
     outings.erase(charId);
+    tableStays.erase(charId);
 }
 
 auto partySpread() -> int
@@ -1723,12 +2250,14 @@ void beginRecruit(CCharEntity* PLeader, const timer::time_point now)
     rec.since      = now;
     rec.nextInvite = now;
     recruits[PLeader->id] = rec;
+    tableStays.erase(PLeader->id);
 }
 
 void endRecruit(const uint32 leaderId, const timer::time_point now)
 {
     recruits.erase(leaderId);
     departSoon.erase(leaderId);
+    tableStays.erase(leaderId);
     const auto minutes = settings::get<uint32>("bots.PARTY_RECRUIT_MINUTES");
     leadCooldown[leaderId] = now + std::chrono::minutes(minutes == 0 ? 1 : minutes);
 }
@@ -1737,6 +2266,7 @@ void dropRecruit(const uint32 charId)
 {
     recruits.erase(charId);
     departSoon.erase(charId);
+    tableStays.erase(charId);
 }
 
 auto leaderCooling(const uint32 charId, const timer::time_point now) -> bool
@@ -1840,6 +2370,11 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
                 inserted.node.key() = oldId;
                 auto restored       = recruits.insert(std::move(inserted.node));
                 return restored.inserted ? &restored.position->second : &inserted.position->second;
+            }
+            if (auto stay = tableStays.extract(oldId); !stay.empty())
+            {
+                stay.key() = PLeader->id;
+                tableStays.insert(std::move(stay));
             }
             return &inserted.position->second;
         }
@@ -2325,8 +2860,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             bot.withPlayer   = false;
             bot.playerGoneAt = {};
-            leaveOrBreakUp(bot, packets, true);
-            return;
+            // Time to leave a table camp, and the player is already gone: the party moves on, instead of breaking up.
+            auto*       PLead = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
+            const auto* stay  = PLead != nullptr ? stayOf(PLead->id) : nullptr;
+            if (!(campTableOn() && stay != nullptr && (stay->go || stay->outgrown || stay->offered)))
+            {
+                leaveOrBreakUp(bot, packets, true);
+                return;
+            }
         }
     }
 
@@ -2556,10 +3097,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         joinOuting(bot, PChar, botIds, tick);
         // The camp was picked at an average the party has since left behind. Between fights, pick another.
-        if (auto* rec = recruitFor(PChar); rec != nullptr && rec->atCamp && rec->campAvg > 0 && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
-                                           !partyBusy(PChar) && averageLevel(PChar) >= static_cast<int>(rec->campAvg) + 3)
+        // A table camp uses its own hi and the targets still alive, in watchCampLevel.
+        if (!campTableOn())
         {
-            rec->depart = true;
+            if (auto* rec = recruitFor(PChar); rec != nullptr && rec->atCamp && rec->campAvg > 0 && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
+                                               !partyBusy(PChar) && averageLevel(PChar) >= static_cast<int>(rec->campAvg) + 3)
+            {
+                rec->depart = true;
+            }
+        }
+        else
+        {
+            watchCampLevel(bot, PChar, botIds, tick);
         }
         startHeadOut(bot, PChar, botIds, tick);
     }

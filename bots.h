@@ -402,6 +402,9 @@ void breakCamp(CBattleEntity* PLeader);
 void dropCampIfLeft(CCharEntity* PChar); // a pull for a zone this leader has left, so a town party can head out
 auto campSpot(const CCharEntity* PChar) -> std::optional<position_t>;
 auto campBlocked(xi::ZoneId zone, const position_t& pos, uint32 exceptLeader) -> bool; // another party's camp is on this spot
+auto partiesCamping(xi::ZoneId zone, uint32 exceptLeader) -> int;                     // other parties' pulls in this zone
+auto tableCampActive(const CCharEntity* PChar) -> bool;                               // this party is camped on a table row
+auto campPreferredMob(const CCharEntity* PChar, const CMobEntity* PMob) -> bool;      // a table target at the party's average +1 to +5
 auto campPlace(const CCharEntity* PChar) -> std::optional<Place>; // copy of the Pull camp; empty when the party has none
 auto beingPulled(const CCharEntity* PChar, const CBattleEntity* PMob) -> bool;
 auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, timer::time_point tick) -> bool;
@@ -444,6 +447,7 @@ void settle(Bot& bot);
 auto combatSpot(CCharEntity* PChar, CBattleEntity* PTarget, float range) -> std::optional<position_t>;
 
 // bot_world.cpp
+auto afterEra(uint16 zoneId) -> bool; // Abyssea, and zones numbered 256 and up
 auto findCamps(uint8 level) -> std::vector<Place>;
 auto campZoneNames(uint8 level, std::size_t count) -> std::vector<std::string>;
 auto inStartingArea(xi::ZoneId zone) -> bool; // West/East Ronfaure, North/South Gustaberg, West/East Sarutabaruta
@@ -475,6 +479,8 @@ struct OrderPlan
 };
 auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::vector<OrderPlan>;
 auto isHeadOutLine(const std::string& text) -> bool; // "head out", "ready", and the other leave-for-camp phrases
+auto isMoveOnLine(const std::string& text) -> bool;  // "let's go" or "move": accept a camp the party was offered
+auto takeMoveOffer(const std::string& text, CCharEntity* PSpeaker) -> bool; // true when that offer was accepted
 auto orderSubject(const std::string& text, OrderKind kind, CCharEntity* PSpeaker) -> CBattleEntity*;
 auto pullerRank(xi::Job job, uint8 level) -> int;
 
