@@ -3855,7 +3855,7 @@ void dropOuting(const uint32 charId)
 
 auto partySpread() -> int
 {
-    return static_cast<int>(settings::get<uint32>("bots.PARTY_LEVEL_SPREAD"));
+    return static_cast<int>(bots::settingOr<uint32>("bots.PARTY_LEVEL_SPREAD", 3));
 }
 
 // The whole party stays inside the window centred on the leader's level at the start, and no wider than twice the spread.
@@ -3897,7 +3897,7 @@ void endRecruit(const uint32 leaderId, const timer::time_point now)
     recruits.erase(leaderId);
     departSoon.erase(leaderId);
     tableStays.erase(leaderId);
-    const auto minutes = settings::get<uint32>("bots.PARTY_RECRUIT_MINUTES");
+    const auto minutes = bots::settingOr<uint32>("bots.PARTY_RECRUIT_MINUTES", 20);
     leadCooldown[leaderId] = now + std::chrono::minutes(minutes == 0 ? 1 : minutes);
 }
 

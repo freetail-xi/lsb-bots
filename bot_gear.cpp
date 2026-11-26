@@ -693,7 +693,7 @@ auto pickWeighted(uint32& hash, const uint8 home, const uint8 support, const uin
 
 void ensurePlan(Bot& bot, CCharEntity* PChar)
 {
-    auto share = settings::get<uint32>("bots.JOB_NEVER_CHANGE_SHARE");
+    auto share = bots::settingOr<uint32>("bots.JOB_NEVER_CHANGE_SHARE", 25);
     if (share > 100)
     {
         share = 100;
@@ -759,7 +759,7 @@ auto inTownOrHome(const CCharEntity* PChar) -> bool
 
 auto jobChangeReady(CCharEntity* PChar) -> bool
 {
-    const auto minutes = settings::get<uint32>("bots.JOB_CHANGE_MINUTES");
+    const auto minutes = bots::settingOr<uint32>("bots.JOB_CHANGE_MINUTES", 120);
     if (minutes == 0)
     {
         return true;
@@ -1397,12 +1397,12 @@ void reviewJob(Bot& bot)
         reason = "home";
     }
     else if (!bot.plan.neverChange && homeLevel >= settings::get<uint8>("main.SUBJOB_QUEST_LEVEL") && bot.plan.support != bot.plan.home &&
-             supportLevel < half && xirand::GetRandomNumber<uint32>(100) < settings::get<uint32>("bots.JOB_LEVEL_SUB_CHANCE"))
+             supportLevel < half && xirand::GetRandomNumber<uint32>(100) < bots::settingOr<uint32>("bots.JOB_LEVEL_SUB_CHANCE", 30))
     {
         want   = bot.plan.support;
         reason = "sub";
     }
-    else if (!bot.plan.neverChange && bot.plan.count > 0 && xirand::GetRandomNumber<uint32>(100) < settings::get<uint32>("bots.JOB_LEVEL_EXTRA_CHANCE"))
+    else if (!bot.plan.neverChange && bot.plan.count > 0 && xirand::GetRandomNumber<uint32>(100) < bots::settingOr<uint32>("bots.JOB_LEVEL_EXTRA_CHANCE", 15))
     {
         want = bot.plan.extra[0];
         if (bot.plan.count > 1 && bot.plan.extra[1] != 0 && (want == current || xirand::GetRandomNumber<uint32>(2) == 0))

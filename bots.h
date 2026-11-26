@@ -10,6 +10,7 @@
 
 #include "common/cbasetypes.h"
 #include "common/mmo.h"
+#include "common/settings.h"
 #include "common/timer.h"
 #include "data/enums/emote.h"
 #include "data/enums/zone.h"
@@ -43,6 +44,18 @@ enum class Job : uint8_t;
 
 namespace bots
 {
+
+// A bots.* setting, or def when the key is missing from settings/bots.lua. settings::get returns 0 for a
+// missing key, which for a wait or a range silently means "no wait". Use this for the newer keys.
+template <typename T>
+auto settingOr(const std::string_view key, const T def) -> T
+{
+    if (settings::settingsMap.find(key) == settings::settingsMap.end())
+    {
+        return def;
+    }
+    return settings::get<T>(key);
+}
 
 struct PoolEntry
 {

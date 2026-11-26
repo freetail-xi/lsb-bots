@@ -1029,7 +1029,7 @@ class BotModule : public CPPModule
 
         // Below SOLO_BELOW: a starting area, not a town and not a camp somewhere else. 0 keeps the camp / home roll.
         const auto soloBelow  = settings::get<uint32>("bots.SOLO_BELOW");
-        const auto campChance = settings::get<uint32>("bots.CAMP_CHANCE");
+        const auto campChance = bots::settingOr<uint32>("bots.CAMP_CHANCE", 70);
         for (const auto* chosen : order)
         {
             if (!bots::claimBot(chosen->charId))
@@ -1099,7 +1099,7 @@ class BotModule : public CPPModule
         }
 
         const auto now              = timer::now();
-        const auto minutes          = settings::get<uint32>("bots.PARTY_RECRUIT_MINUTES");
+        const auto minutes          = bots::settingOr<uint32>("bots.PARTY_RECRUIT_MINUTES", 20);
         const auto occupied         = bots::occupiedZones(poolIds_);
         const bool activeEverywhere = settings::get<bool>("bots.ACTIVE_EVERYWHERE");
         const auto soloBelow        = settings::get<uint32>("bots.SOLO_BELOW");
