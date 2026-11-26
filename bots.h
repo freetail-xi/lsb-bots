@@ -205,7 +205,7 @@ enum class Activity : uint8
     Craft,
     Seeking,
     Bazaar, // a Jeuno sit after fish, craft, or gather output. BAZAAR false never rolls it
-    Auction, // list surplus and collect the delivery box. AH_ENABLED false never rolls it
+    Auction, // list surplus, collect the delivery box, and, when AH_BUY is on, bid. AH_ENABLED false never rolls it
 };
 
 // A gathering trip at one HELM point. Empty on the bot when it is not on one.
@@ -315,7 +315,7 @@ struct BazaarTrip
     uint32                 gil{};
 };
 
-// A walk to an auction counter, then the delivery box and one listing. Empty when the bot is not on one.
+// A walk to an auction counter, then the delivery box, one listing, and any bids. Empty when the bot is not on one.
 // phase 0 is the walk. The packets run on the tick the bot is standing at the counter.
 struct AuctionTrip
 {
@@ -418,6 +418,10 @@ struct Bot
     timer::time_point           ahRest{};        // no new auction trip before this
     bool                        ahFeeNoted{};    // "fee" has already been logged for this bot
     bool                        ahZoneNoted{};   // "zone" has already been logged for this bot
+    uint16                      ahMissGear{};    // this piece was bid and missed; prepare grants it. 0 means no miss
+    bool                        ahAmmoMiss{};    // the ammo bid missed; restock grants a stack
+    timer::time_point           ahGearBy{};      // grant the held piece after this if no bid has landed
+    timer::time_point           ahAmmoBy{};      // grant ammo after this if no bid has landed
     std::string                 tripReason;      // why the fish or craft trip last stopped; the activity log uses the same words
     Activity                    activity{};      // the free-bot activity, kept until it ends
     timer::time_point           activityUntil{}; // solo, farm, and seeking end by this time
@@ -552,6 +556,7 @@ auto catchUp(Bot& bot) -> uint8;                  // levels gained while away; 0
 
 // bot_ai.cpp
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, bool active, timer::time_point tick);
+auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob in this bot's farm window drops it
 void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
 void leaveParty(Bot& bot, PacketSystem& packets);
 void disbandParty(Bot& bot, PacketSystem& packets); // leader breaks the party up; anyone else just leaves
@@ -603,9 +608,13 @@ auto bazaarHeldZone(const CCharEntity* PChar) -> std::optional<Place>;
 void bazaarDropHold(uint32 charId);
 auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;
 
-// bot_auction.cpp — list surplus and collect the delivery box. AH_ENABLED false leaves every hook dormant.
+// bot_auction.cpp — list surplus, collect the delivery box, and bid when AH_BUY is on.
+// AH_ENABLED false leaves every hook dormant. AH_BUY false leaves the phase 1 path unchanged.
 auto auctionProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool; // the house, not a bazaar or a vendor
 auto auctionHoldsReplaced(const Bot& bot, const CItem* PItem) -> bool; // prepare would delete this piece; list it instead
+auto auctionHeldGear(const Bot& bot, CCharEntity* PChar) -> uint16; // prepare skips addItem for this id; 0 keeps the grant
+auto auctionHoldsAmmo(const Bot& bot, CCharEntity* PChar) -> bool; // restock skips the ammo grant; a bid comes first
+void auctionGrantLate(Bot& bot, CCharEntity* PChar, timer::time_point tick); // a bid that never happened still grants
 auto auctionBusy(const Bot& bot) -> bool; // a trip is in progress, so the bag purge waits
 auto auctionTripOpen() -> bool; // under AH_TRIPS_PER_MINUTE
 auto startAuction(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
@@ -787,6 +796,7 @@ auto linkshellPlayers() -> std::vector<std::string>;
 void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
 
 // bot_gear.cpp
+auto nextGearBuy(CCharEntity* PChar) -> uint16; // first planned piece it does not hold; the ammo slot is a separate bid
 void prepare(Bot& bot, sol::state& lua);
 void restock(Bot& bot, sol::state& lua, timer::time_point tick);
 void sortBags(Bot& bot, PacketSystem& packets, timer::time_point tick);

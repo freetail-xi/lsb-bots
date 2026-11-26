@@ -3877,6 +3877,28 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
 
 } // namespace
 
+// True when a farm trip could walk to a loaded mob that drops it. The window is the one startFarm uses.
+// No such mob means the auction house may buy the ingredient instead.
+auto canFarmItem(CCharEntity* PChar, const uint16 itemId) -> bool
+{
+    if (PChar == nullptr || itemId == 0)
+    {
+        return false;
+    }
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(PChar->GetMJob());
+    const int  lo    = level + gaps.first;
+    const int  hi    = level + gaps.second;
+    for (const auto& spawn : farmSpawns(itemId))
+    {
+        if (spawnFits(spawn, lo, hi) && fieldZone(spawn.zone))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 auto tableCampActive(const CCharEntity* PChar) -> bool
 {
     if (!campTableOn() || PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() == nullptr)

@@ -1,10 +1,11 @@
 //
-// Auction house, phase 1: list surplus and collect the delivery box.
+// Auction house: list surplus, collect the delivery box, and bid when AH_BUY is on.
 //
 //   The bot sends the same client packets a player does (0x04D, 0x04E). The handlers
 //   take the item, the fee, and the gil. This file never writes auction_house or gil.
 //   Price history is the search server's query, run here because the bot has no search
 //   socket. Open floors (buyer_name IS NULL) are not read. AH_ENABLED false does nothing.
+//   AH_BUY false does not bid, and prepare and restock keep the phase 1 grants.
 //
 
 #include "bots.h"
@@ -37,6 +38,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <optional>
 #include <vector>
 
 namespace bots
@@ -112,14 +114,44 @@ struct Post
     bool   ok{};
 };
 
-Tally                         gTally;
-Book                          gBook;
-std::map<uint32, History>     gHist;
-std::deque<timer::time_point> gStarts;
+enum class BidKind : uint8
+{
+    Mat,
+    Ammo,
+    Gear,
+};
+
+struct Offer
+{
+    uint16  item{};
+    uint32  qty{ 1 };
+    bool    stack{};
+    uint32  price{};
+    BidKind kind{ BidKind::Mat };
+};
+
+// Real-player open rows, counted without the price column. Cached like the bot book.
+struct PlayerOpen
+{
+    timer::time_point at{};
+    uint32            n{};
+    bool              known{};
+};
+
+Tally                           gTally;
+Book                            gBook;
+std::map<uint32, History>       gHist;
+std::map<uint32, PlayerOpen>    gPlayers;
+std::deque<timer::time_point>   gStarts;
 
 auto selling() -> bool
 {
     return settingOr<bool>("bots.AH_ENABLED", false) && settingOr<bool>("bots.AH_SELL", true);
+}
+
+auto buying() -> bool
+{
+    return settingOr<bool>("bots.AH_ENABLED", false) && settingOr<bool>("bots.AH_BUY", false);
 }
 
 auto gilOf(CCharEntity* PChar) -> uint32
@@ -834,6 +866,340 @@ void listOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     bot.tripReason = "listed";
 }
 
+// A free bot at a level that is allowed to roll the trip. Citizens, parties, and fresh jobs keep the grants.
+auto buyEligible(const Bot& bot, CCharEntity* PChar) -> bool
+{
+    if (!buying() || PChar == nullptr || bot.citizen || PChar->PParty != nullptr)
+    {
+        return false;
+    }
+    const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    if (soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow)
+    {
+        return false;
+    }
+    // No city to walk to: there will be no bid, so the grant stays.
+    return pickCity(PChar) != nullptr;
+}
+
+// Median of the last 10 sales for this stack flag. No sales: do not buy. The bid is that median, cut down to the
+// phase 1 ceiling when BaseSell is positive, and never raised. The no-history vendor multiple is for listings only.
+auto bidPrice(const uint16 item, const bool stack, const uint32 base) -> uint32
+{
+    const auto& hist = history(item, stack);
+    if (!hist.known || hist.sales.empty())
+    {
+        return 0;
+    }
+    auto price = medianOf(hist.sales);
+    if (base > 0)
+    {
+        const auto ceiling = scale(base, settingOr<uint32>("bots.AH_PRICE_CEILING_MULT", 40));
+        if (ceiling > 0 && price > ceiling)
+        {
+            price = ceiling;
+        }
+    }
+    if (price < 1 || price > kPriceMax)
+    {
+        return 0;
+    }
+    return price;
+}
+
+// How many open rows of this item a real player is selling. price is not selected. A failed read does not bid.
+auto playerOpen(const uint16 item, const bool stack, const bool fresh) -> std::optional<uint32>
+{
+    auto& row = gPlayers[histKey(item, stack)];
+    const auto now = timer::now();
+    if (!fresh && row.known && now - row.at < kBookFor)
+    {
+        return row.n;
+    }
+    const auto rows = db::preparedStmt("SELECT COUNT(*) AS n FROM auction_house a "
+                                       "LEFT JOIN bot_pool p ON p.charid = a.seller "
+                                       "WHERE a.itemid = ? AND a.stack = ? AND a.sale = 0 AND a.buyer_name IS NULL AND p.charid IS NULL",
+                                       item, stack ? 1 : 0);
+    if (!rows)
+    {
+        row.known = false;
+        return std::nullopt;
+    }
+    uint32 n = 0;
+    FOR_DB_SINGLE_RESULT(rows)
+    {
+        n = rows->get<uint32>("n");
+    }
+    row.n     = n;
+    row.at    = now;
+    row.known = true;
+    return n;
+}
+
+auto roomFor(CCharEntity* PChar, const uint32 price, const uint32 budgetLeft) -> bool
+{
+    if (price == 0 || price > budgetLeft || PChar == nullptr)
+    {
+        return false;
+    }
+    const auto gil     = gilOf(PChar);
+    const auto reserve = settingOr<uint32>("bots.AH_GIL_RESERVE", 10000);
+    if (gil <= reserve)
+    {
+        return false;
+    }
+    return price <= gil - reserve;
+}
+
+auto offerFor(CCharEntity* PChar, const uint16 id, const bool wantStack, const uint32 budgetLeft, const bool fresh) -> std::optional<Offer>
+{
+    const auto* PItem = xi::items::lookup(id);
+    if (PChar == nullptr || PItem == nullptr || PItem->hasFlag(xi::ItemFlag::NoAuction) || PItem->getAHCat() == 0)
+    {
+        return std::nullopt;
+    }
+    if (PItem->hasFlag(xi::ItemFlag::Rare) && charutils::getItemCount(PChar, id) > 0)
+    {
+        return std::nullopt;
+    }
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr || PBag->GetFreeSlotsCount() == 0)
+    {
+        return std::nullopt;
+    }
+    const bool stack = wantStack && PItem->getStackSize() > 1;
+    const auto price = bidPrice(id, stack, PItem->getBasePrice());
+    if (!roomFor(PChar, price, budgetLeft))
+    {
+        return std::nullopt;
+    }
+    const auto open = playerOpen(id, stack, fresh);
+    if (!open)
+    {
+        return std::nullopt;
+    }
+    const auto reserve = settingOr<uint32>("bots.AH_PLAYER_RESERVE", 1);
+    // One bid buys one row, and the cheapest floor is hidden. Leave the reserve by not bidding at all.
+    if (*open > 0 && *open <= reserve)
+    {
+        return std::nullopt;
+    }
+    Offer offer;
+    offer.item  = id;
+    offer.qty   = stack ? PItem->getStackSize() : 1u;
+    offer.stack = stack;
+    offer.price = price;
+    return offer;
+}
+
+auto matOffer(const Bot& bot, CCharEntity* PChar, const uint32 budget, const bool fresh) -> std::optional<Offer>
+{
+    const auto id = bot.wantedItem;
+    if (id == 0 || PChar == nullptr || canFarmItem(PChar, id))
+    {
+        return std::nullopt;
+    }
+    const auto* PItem = xi::items::lookup(id);
+    if (PItem == nullptr)
+    {
+        return std::nullopt;
+    }
+    // Crystals are ingredients when the craft is short one. A stack the bot already holds is not missing.
+    const auto size = std::max<uint32>(PItem->getStackSize(), 1u);
+    if (charutils::getItemCount(PChar, id) >= size)
+    {
+        return std::nullopt;
+    }
+    auto offer = offerFor(PChar, id, true, budget, fresh);
+    if (offer)
+    {
+        offer->kind = BidKind::Mat;
+    }
+    return offer;
+}
+
+auto ammoOffer(const Bot& bot, CCharEntity* PChar, const uint32 budget, const bool fresh) -> std::optional<Offer>
+{
+    if (bot.ahAmmoMiss || bot.ammoId == 0 || PChar == nullptr || charutils::getItemCount(PChar, bot.ammoId) > 0)
+    {
+        return std::nullopt;
+    }
+    auto offer = offerFor(PChar, bot.ammoId, true, budget, fresh);
+    if (offer)
+    {
+        offer->kind = BidKind::Ammo;
+    }
+    return offer;
+}
+
+auto gearOffer(const Bot& bot, CCharEntity* PChar, const uint32 budget, const bool fresh) -> std::optional<Offer>
+{
+    const auto id = nextGearBuy(PChar);
+    if (id == 0 || id == bot.ahMissGear)
+    {
+        return std::nullopt;
+    }
+    auto offer = offerFor(PChar, id, false, budget, fresh);
+    if (offer)
+    {
+        offer->kind = BidKind::Gear;
+    }
+    return offer;
+}
+
+void markMiss(Bot& bot, const Offer& offer)
+{
+    if (offer.kind == BidKind::Gear)
+    {
+        bot.ahMissGear = offer.item;
+        bot.regear     = true;
+    }
+    else if (offer.kind == BidKind::Ammo)
+    {
+        bot.ahAmmoMiss = true;
+    }
+}
+
+// Gil that left the inventory. 0 is no match: the bid is not raised and not sent again this trip.
+auto placeBid(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Offer& offer) -> uint32
+{
+    const auto beforeGil = gilOf(PChar);
+    const auto beforeQty = charutils::getItemCount(PChar, offer.item);
+    auto       packet    = makePacket<GP_CLI_COMMAND_AUC>();
+    auto*      bid       = packet->as<GP_CLI_COMMAND_AUC>();
+    bid->Command         = GP_CLI_COMMAND_AUC_COMMAND::Bid;
+    bid->AucWorkIndex    = 0;
+    bid->Result          = 0;
+    bid->ResultStatus    = 0;
+    bid->Param.Bid.BidPrice   = offer.price;
+    bid->Param.Bid.ItemNo     = offer.item;
+    bid->Param.Bid.ItemStacks = offer.stack ? 0u : 1u;
+    ShowInfoFmt("bots: {} bids {} {} at {}", bot.name, offer.qty, itemLabel(offer.item), offer.price);
+    send(bot, packets, *packet);
+
+    const auto afterGil = gilOf(PChar);
+    const auto afterQty = charutils::getItemCount(PChar, offer.item);
+    const auto paid     = beforeGil > afterGil ? beforeGil - afterGil : 0u;
+    const bool landed   = afterQty > beforeQty || paid == offer.price;
+    ShowInfoFmt("bots: {} {}", bot.name, landed ? "bought" : "no match");
+    if (!landed)
+    {
+        return 0;
+    }
+    ++gTally.bought;
+    gTally.gilOut += paid;
+    return paid != 0 ? paid : offer.price;
+}
+
+auto wantsBuy(const Bot& bot, CCharEntity* PChar) -> bool
+{
+    if (!buying() || PChar == nullptr)
+    {
+        return false;
+    }
+    const auto budget = settingOr<uint32>("bots.AH_BUY_BUDGET", 50000);
+    if (settingOr<bool>("bots.AH_BUY_MATS", false) && matOffer(bot, PChar, budget, false))
+    {
+        return true;
+    }
+    if (settingOr<bool>("bots.AH_BUY_AMMO", false) && ammoOffer(bot, PChar, budget, false))
+    {
+        return true;
+    }
+    return settingOr<bool>("bots.AH_BUY_GEAR", false) && gearOffer(bot, PChar, budget, false).has_value();
+}
+
+// One bid per item, in switch order. A miss does not raise the price. Gear and ammo then fall back to the grant.
+void buySome(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (!buying() || PChar == nullptr)
+    {
+        return;
+    }
+    uint32 budget = settingOr<uint32>("bots.AH_BUY_BUDGET", 50000);
+    std::vector<Offer> offers;
+    auto add = [&](std::optional<Offer> offer)
+    {
+        if (!offer)
+        {
+            return;
+        }
+        for (const auto& prior : offers)
+        {
+            if (prior.item == offer->item && prior.stack == offer->stack)
+            {
+                return;
+            }
+        }
+        offers.push_back(*offer);
+    };
+    if (settingOr<bool>("bots.AH_BUY_MATS", false))
+    {
+        add(matOffer(bot, PChar, budget, true));
+    }
+    if (settingOr<bool>("bots.AH_BUY_AMMO", false))
+    {
+        add(ammoOffer(bot, PChar, budget, true));
+    }
+    if (settingOr<bool>("bots.AH_BUY_GEAR", false))
+    {
+        add(gearOffer(bot, PChar, budget, true));
+    }
+
+    bool boughtGear = false;
+    bool boughtAmmo = false;
+    for (const auto& offer : offers)
+    {
+        if (!roomFor(PChar, offer.price, budget))
+        {
+            markMiss(bot, offer);
+            continue;
+        }
+        const auto spent = placeBid(bot, packets, PChar, offer);
+        if (spent == 0)
+        {
+            markMiss(bot, offer);
+            if (bot.tripReason.empty())
+            {
+                bot.tripReason = "no match";
+            }
+            continue;
+        }
+        budget = budget > spent ? budget - spent : 0;
+        if (offer.kind == BidKind::Gear)
+        {
+            boughtGear     = true;
+            bot.ahMissGear = 0;
+            bot.ahGearBy   = {};
+            bot.regear     = true;
+        }
+        else if (offer.kind == BidKind::Ammo)
+        {
+            boughtAmmo     = true;
+            bot.ahAmmoMiss = false;
+            bot.ahAmmoBy   = {};
+        }
+        if (bot.tripReason.empty() || bot.tripReason == "no match")
+        {
+            bot.tripReason = "bought";
+        }
+    }
+
+    // Still missing after this trip: the house did not supply it, so the grant stands.
+    if (settingOr<bool>("bots.AH_BUY_GEAR", false) && !boughtGear)
+    {
+        if (const auto id = nextGearBuy(PChar); id != 0 && charutils::getItemCount(PChar, id) == 0)
+        {
+            bot.ahMissGear = id;
+            bot.regear     = true;
+        }
+    }
+    if (settingOr<bool>("bots.AH_BUY_AMMO", false) && !boughtAmmo && bot.ammoId != 0 && charutils::getItemCount(PChar, bot.ammoId) == 0)
+    {
+        bot.ahAmmoMiss = true;
+    }
+}
+
 } // namespace
 
 // One stack, one outlet. The auction house takes it when a completed sale or a BaseSell floor can price it
@@ -868,6 +1234,66 @@ auto auctionHoldsReplaced(const Bot& bot, const CItem* PItem) -> bool
     return priced(PItem->getID(), PItem->getBasePrice());
 }
 
+auto auctionHeldGear(const Bot& bot, CCharEntity* PChar) -> uint16
+{
+    if (!buyEligible(bot, PChar) || !settingOr<bool>("bots.AH_BUY_GEAR", false))
+    {
+        return 0;
+    }
+    const auto offer = gearOffer(bot, PChar, settingOr<uint32>("bots.AH_BUY_BUDGET", 50000), false);
+    return offer ? offer->item : static_cast<uint16>(0);
+}
+
+auto auctionHoldsAmmo(const Bot& bot, CCharEntity* PChar) -> bool
+{
+    if (!buyEligible(bot, PChar) || !settingOr<bool>("bots.AH_BUY_AMMO", false))
+    {
+        return false;
+    }
+    // The ammo slot is empty. Holding it through the post-trip rest would leave nothing to fire.
+    if (timer::now() < bot.ahRest)
+    {
+        return false;
+    }
+    return ammoOffer(bot, PChar, settingOr<uint32>("bots.AH_BUY_BUDGET", 50000), false).has_value();
+}
+
+void auctionGrantLate(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!buying() || PChar == nullptr)
+    {
+        bot.ahGearBy = {};
+        bot.ahAmmoBy = {};
+        return;
+    }
+    // A walk that is already going to bid settles the grant itself. Expiring here would add the item on the way.
+    const bool onTrip = bot.activity == Activity::Auction;
+    if (bot.ahMissGear != 0 && charutils::getItemCount(PChar, bot.ahMissGear) > 0)
+    {
+        bot.ahMissGear = 0;
+        bot.ahGearBy   = {};
+    }
+    else if (!onTrip && bot.ahGearBy != timer::time_point{} && tick >= bot.ahGearBy && bot.ahMissGear == 0)
+    {
+        if (const auto id = nextGearBuy(PChar); id != 0 && charutils::getItemCount(PChar, id) == 0)
+        {
+            bot.ahMissGear = id;
+            bot.regear     = true;
+        }
+        bot.ahGearBy = {};
+    }
+    if (bot.ammoId != 0 && charutils::getItemCount(PChar, bot.ammoId) > 0)
+    {
+        bot.ahAmmoMiss = false;
+        bot.ahAmmoBy   = {};
+    }
+    else if (!onTrip && bot.ahAmmoBy != timer::time_point{} && tick >= bot.ahAmmoBy)
+    {
+        bot.ahAmmoMiss = true;
+        bot.ahAmmoBy   = {};
+    }
+}
+
 auto auctionBusy(const Bot& bot) -> bool
 {
     return bot.activity == Activity::Auction;
@@ -894,15 +1320,16 @@ auto startAuction(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     const auto* city  = pickCity(PChar);
     const bool  box   = deliveryWaiting(bot.charId);
     const bool  goods = hasSurplus(bot, PChar);
+    const bool  buy   = wantsBuy(bot, PChar);
     if (city == nullptr)
     {
-        if (box || goods)
+        if (box || goods || buy)
         {
             noteFail(bot, "zone", true);
         }
         return false;
     }
-    if (!box && !goods)
+    if (!box && !goods && !buy)
     {
         return false;
     }
@@ -918,7 +1345,8 @@ auto startAuction(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     bot.activity     = Activity::Auction;
     bot.activityUntil = tick + kTripCap;
     bot.tripReason.clear();
-    ShowInfoFmt("bots: {} takes up auction ({}) at {}", bot.name, goods ? "surplus" : "delivery", city->name);
+    const char* why = goods ? "surplus" : (box ? "delivery" : "buy");
+    ShowInfoFmt("bots: {} takes up auction ({}) at {}", bot.name, why, city->name);
     return true;
 }
 
@@ -1007,6 +1435,10 @@ auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     if (!blockedBox && bot.tripReason != "zone" && selling())
     {
         listOne(bot, packets, PChar);
+    }
+    if (!blockedBox && bot.tripReason != "zone")
+    {
+        buySome(bot, packets, PChar);
     }
     if (bot.tripReason.empty())
     {

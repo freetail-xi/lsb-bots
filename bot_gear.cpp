@@ -1045,6 +1045,34 @@ void markJobChange(Bot& bot, CCharEntity* PChar)
 
 } // namespace
 
+// The piece a buy trip asks for: the first slot in the same plan prepare equips, skipping ammo.
+// Ammo is AH_BUY_AMMO. A Puppetmaster's Animator is ranged gear; its oil stays in the ammo slot.
+auto nextGearBuy(CCharEntity* PChar) -> uint16
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    auto plan = planGear(PChar->GetMJob(), PChar->GetMLevel(), PChar->look.race);
+    if (PChar->GetMJob() == xi::Job::PUP)
+    {
+        plan[SLOT_RANGED] = kAnimator;
+        plan[SLOT_AMMO]   = kAutomatonOil;
+    }
+    for (uint8 slot = 0; slot < plan.size(); ++slot)
+    {
+        if (slot == SLOT_AMMO || plan[slot] == 0)
+        {
+            continue;
+        }
+        if (charutils::getItemCount(PChar, plan[slot]) == 0)
+        {
+            return plan[slot];
+        }
+    }
+    return 0;
+}
+
 void prepare(Bot& bot, sol::state& lua)
 {
     auto* PChar = bot.entity();
@@ -1077,6 +1105,23 @@ void prepare(Bot& bot, sol::state& lua)
         plan[SLOT_AMMO]   = kAutomatonOil;
     }
     bot.ammoId = plan[SLOT_AMMO];
+
+    // A bid that missed is granted below. Once the piece is in the bag the miss is spent.
+    if (bot.ahMissGear != 0 && charutils::getItemCount(PChar, bot.ahMissGear) > 0)
+    {
+        bot.ahMissGear = 0;
+    }
+    // AH_BUY_GEAR false returns 0, and this loop is the phase 1 grant.
+    // Ten minutes is long enough for a free bot to be picked for a trip. After that the piece is granted.
+    const auto heldGear = auctionHeldGear(bot, PChar);
+    if (heldGear == 0)
+    {
+        bot.ahGearBy = {};
+    }
+    else if (bot.ahGearBy == timer::time_point{})
+    {
+        bot.ahGearBy = timer::now() + std::chrono::minutes(10);
+    }
 
     // Items go through the Lua API, the same path GM commands use.
     std::string script = fmt::format("local p = GetPlayerByID({})\nif p == nil then return end\np:capAllSkills()\np:setNewPlayer(false)\n", PChar->id);
@@ -1114,6 +1159,12 @@ void prepare(Bot& bot, sol::state& lua)
                     script += fmt::format("p:delItem({}, 1)\n", PWorn->getID());
                 }
             }
+            continue;
+        }
+
+        // This piece is waiting on a bid. The old one stays worn. A miss, or AH_BUY_GEAR off, falls through to addItem.
+        if (heldGear != 0 && plan[slot] == heldGear)
+        {
             continue;
         }
 
@@ -1230,10 +1281,28 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         }
     }
 
+    // A bid that has had its ten minutes, or that already missed, is a grant again. AH_BUY false does neither.
+    auctionGrantLate(bot, PChar, tick);
+
     if (!bot.fishing && bot.ammoId != 0 && PChar->getEquip(SLOT_AMMO) == nullptr)
     {
-        script += fmt::format("if not p:hasItem({0}) then p:addItem({{ id = {0}, quantity = {1}, silent = true }}) end\np:equipItem({0}, nil, {2})\n",
-                              bot.ammoId, stackOf(bot.ammoId), static_cast<uint8>(SLOT_AMMO));
+        // Holding a stack means the last miss is over. The next empty slot can try the house again.
+        if (charutils::getItemCount(PChar, bot.ammoId) > 0)
+        {
+            bot.ahAmmoMiss = false;
+            bot.ahAmmoBy   = {};
+        }
+        // AH_BUY_AMMO false, or a bid that already missed, keeps this grant.
+        if (bot.ahAmmoMiss || !auctionHoldsAmmo(bot, PChar))
+        {
+            bot.ahAmmoBy = {};
+            script += fmt::format("if not p:hasItem({0}) then p:addItem({{ id = {0}, quantity = {1}, silent = true }}) end\np:equipItem({0}, nil, {2})\n",
+                                  bot.ammoId, stackOf(bot.ammoId), static_cast<uint8>(SLOT_AMMO));
+        }
+        else if (bot.ahAmmoBy == timer::time_point{})
+        {
+            bot.ahAmmoBy = tick + std::chrono::minutes(10);
+        }
     }
 
     const bool ninja = PChar->GetMJob() == xi::Job::NIN || PChar->GetSJob() == xi::Job::NIN;

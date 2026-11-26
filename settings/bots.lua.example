@@ -62,7 +62,7 @@ xi.settings.bots =
         craft   = 8,
         seeking = 36,
         bazaar  = 10, -- Only while a finished fish, craft, or gather trip left something to list
-        auction = 10, -- Only while AH_ENABLED is on. A bot lists surplus, then rests
+        auction = 10, -- Only while AH_ENABLED is on. A bot lists surplus and, with AH_BUY, bids, then rests
     },
 
     -- Jeuno bazaars for fishers (Port Jeuno), crafters, and gatherers (Upper Jeuno). false changes nothing.
@@ -71,24 +71,28 @@ xi.settings.bots =
     BAZAAR_SIT_MINUTES = 120, -- How long the bot sits after pricing, or until the bazaar is empty
     BAZAAR_MESSAGE     = "Selling.",
 
-    -- Auction house, phase 1: list surplus and collect sale gil. false means no trip and no packets.
-    -- Buying is not implemented. Those switches stay false so a later phase can turn them on.
+    -- Auction house. AH_ENABLED false means no trip and no packets.
+    -- AH_BUY false means no bids. prepare and restock keep granting gear and ammo.
+    -- Turn on AH_BUY, then one buy switch at a time: materials, ammo, then gear.
     AH_ENABLED            = false,
     AH_SELL               = true,
-    AH_BUY                = false,
-    AH_BUY_GEAR           = false,
-    AH_BUY_MATS           = false,
-    AH_BUY_AMMO           = false,
+    AH_BUY                = false, -- Master switch for bids. Off, or AH_ENABLED off, sends no Bid
+    AH_BUY_MATS           = false, -- One stack of wantedItem, and only when this bot cannot farm it
+    AH_BUY_AMMO           = false, -- One stack of the planned ammo before restock grants one
+    AH_BUY_GEAR           = false, -- The next missing piece of the gear plan. A miss still grants it
     AH_LISTINGS_PER_BOT   = 2,  -- Open listings for one character. The server cap of 7 still applies
     AH_LISTINGS_PER_ITEM  = 3,  -- Open bot listings of one item. Singles and stacks are counted apart
     AH_LISTINGS_TOTAL     = 400, -- Open bot listings of every item. Past this, a trip collects and does not post
+    AH_PLAYER_RESERVE     = 1,  -- Real-player listings of an item left unbought. A count, not the asking price
     AH_TRIPS_PER_MINUTE   = 4,
     AH_TRIP_MINUTES       = 30, -- Rest after a trip, per bot
     AH_KEEP               = 3,  -- Held back from listing for the bot's craft, wanted item, and crystals
-    AH_NPC_FACTOR         = 10, -- No-history price, times BaseSell, times the quantity posted
-    AH_PRICE_FLOOR_MULT   = 1,  -- Floor, times BaseSell, times the quantity posted
-    AH_PRICE_CEILING_MULT = 40, -- Ceiling, times BaseSell, on the listing
+    AH_NPC_FACTOR         = 10, -- No-history list price, times BaseSell, times the quantity posted. Bids need a sale history
+    AH_PRICE_FLOOR_MULT   = 1,  -- List floor, times BaseSell, times the quantity posted
+    AH_PRICE_CEILING_MULT = 40, -- Ceiling, times BaseSell, on the listing. A bid is never higher than this
     AH_UNDERCUT           = 0,  -- Phase 1 posts the computed price. This is not applied
+    AH_GIL_RESERVE        = 10000, -- A bid will not leave the bot under this much gil
+    AH_BUY_BUDGET         = 50000, -- Gil one trip may spend on bids
     AH_FEE_RESERVE        = 1000, -- Do not list if gil after the fee would sit under this
     AH_CENSUS_MINUTES     = 10,
 
