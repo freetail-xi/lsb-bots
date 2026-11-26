@@ -1887,6 +1887,7 @@ auto activityName(const Activity activity) -> const char*
         case Activity::Fish:    return "fish";
         case Activity::Craft:   return "craft";
         case Activity::Seeking: return "seeking";
+        case Activity::Bazaar:  return "bazaar";
         case Activity::None:    return "idle";
     }
     return "idle";
@@ -1899,7 +1900,24 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
     {
         return;
     }
-    ShowInfoFmt("bots: {} stops {}: {}", bot.name, activityName(bot.activity), reason);
+    const auto which = bot.activity;
+    if (which == Activity::Bazaar)
+    {
+        ShowInfoFmt("bots: {} closes the bazaar: {}", bot.name, reason);
+        bazaarRelease(bot.charId);
+        if (std::string_view(reason) == "sold out" || std::string_view(reason) == "nothing to sell")
+        {
+            bot.bazaarOffer  = false;
+            bot.bazaarRicher = false;
+            bot.bazaarQuote.clear();
+        }
+        if (std::string_view(reason) == "time")
+        {
+            bot.bazaarSat  = true;
+            bot.bazaarRest = tick + kActivityGap;
+        }
+    }
+    ShowInfoFmt("bots: {} stops {}: {}", bot.name, activityName(which), reason);
     bot.activity = Activity::None;
     bot.activityUntil = {};
     bot.activityMove  = {};
@@ -1907,6 +1925,11 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
     bot.activityCamp = 0xFFFF;
     bot.farmItem     = 0;
     bot.farmGoal     = 0;
+    bot.bazaar.reset();
+    if (which == Activity::Fish || which == Activity::Craft || which == Activity::Gather)
+    {
+        noteBazaarStock(bot, which, reason);
+    }
     // The next pick waits, so a trip that ends on this tick is not replaced before the think is over.
     if (bot.nextActivity < tick + kActivityGap)
     {
@@ -2269,6 +2292,7 @@ struct ActivityWeights
     int fish{ 8 };
     int craft{ 8 };
     int seeking{ 36 };
+    int bazaar{ 10 }; // only while a finished trip left something to list; adjustedWeights zeros it otherwise
 };
 
 auto readWeight(sol::table table, const char* key, const int fallback) -> int
@@ -2293,7 +2317,7 @@ auto baseWeights() -> ActivityWeights
     }
     ready         = true;
     seen          = gen;
-    cached        = ActivityWeights{ 22, 14, 12, 8, 8, 36 };
+    cached        = ActivityWeights{ 22, 14, 12, 8, 8, 36, 10 };
     const sol::object xiObj = lua["xi"];
     if (!xiObj.is<sol::table>())
     {
@@ -2321,6 +2345,7 @@ auto baseWeights() -> ActivityWeights
     cached.fish      = readWeight(table, "fish", cached.fish);
     cached.craft     = readWeight(table, "craft", cached.craft);
     cached.seeking   = readWeight(table, "seeking", cached.seeking);
+    cached.bazaar    = readWeight(table, "bazaar", cached.bazaar);
     return cached;
 }
 
@@ -3052,14 +3077,14 @@ void noteCensus(const Bot& bot, const timer::time_point tick)
 {
     static timer::time_point     seenTick{};
     static timer::time_point     nextLog{};
-    static std::array<int, 7>    totals{};
+    static std::array<int, 8>    totals{};
     static int                   seen = 0;
     if (seenTick != tick)
     {
         if (seenTick != timer::time_point{} && seen > 0 && nextLog != timer::time_point{} && tick >= nextLog)
         {
-            ShowInfoFmt("bots: free bots: solo {}, farm {}, gather {}, fish {}, craft {}, seeking {}, idle {}", totals[1], totals[2], totals[3], totals[4],
-                        totals[5], totals[6], totals[0]);
+            ShowInfoFmt("bots: free bots: solo {}, farm {}, gather {}, fish {}, craft {}, seeking {}, bazaar {}, idle {}", totals[1], totals[2],
+                        totals[3], totals[4], totals[5], totals[6], totals[7], totals[0]);
             nextLog = tick + kCensusEvery;
         }
         if (nextLog == timer::time_point{})
@@ -3088,13 +3113,14 @@ void clearWeight(ActivityWeights& weights, const Activity which)
         case Activity::Fish:    weights.fish = 0; break;
         case Activity::Craft:   weights.craft = 0; break;
         case Activity::Seeking: weights.seeking = 0; break;
+        case Activity::Bazaar:  weights.bazaar = 0; break;
         case Activity::None:    break;
     }
 }
 
 auto rollActivity(const ActivityWeights& weights) -> Activity
 {
-    const int sum = weights.solo + weights.farm + weights.gather + weights.fish + weights.craft + weights.seeking;
+    const int sum = weights.solo + weights.farm + weights.gather + weights.fish + weights.craft + weights.bazaar + weights.seeking;
     if (sum <= 0)
     {
         return Activity::None;
@@ -3123,6 +3149,11 @@ auto rollActivity(const ActivityWeights& weights) -> Activity
     if (at < weights.craft)
     {
         return Activity::Craft;
+    }
+    at -= weights.craft;
+    if (at < weights.bazaar)
+    {
+        return Activity::Bazaar;
     }
     return Activity::Seeking;
 }
@@ -3176,6 +3207,11 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
     else if (craftItems(craftIndex(PChar, bot)).empty())
     {
         weights.farm = 0;
+    }
+    // A bazaar sit is only a choice after fish, craft, or gather left something the packets can price.
+    if (!bazaarOn() || !bot.bazaarOffer)
+    {
+        weights.bazaar = 0;
     }
     return weights;
 }
@@ -3733,6 +3769,7 @@ auto startChosen(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Acti
             beginActivity(bot, PChar, Activity::Craft, "crafting", tick + kActivityFor);
             return true;
         case Activity::Seeking: return startSeeking(bot, PChar, tick);
+        case Activity::Bazaar:  return startBazaar(bot, PChar, tick);
         case Activity::None:    return false;
     }
     return false;
@@ -3766,6 +3803,12 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
         case Activity::Seeking:
             runSeeking(bot, packets, PChar, tick);
             return;
+        case Activity::Bazaar:
+            if (!onBazaarSit(bot, packets, PChar, tick) && bot.activity == Activity::Bazaar)
+            {
+                stopActivity(bot, tick, bot.tripReason.empty() ? "done" : bot.tripReason.c_str());
+            }
+            return;
         case Activity::None:
             break;
     }
@@ -3782,7 +3825,7 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
 
     bot.nextActivity = tick + kActivityGap;
     auto weights     = adjustedWeights(bot, PChar);
-    for (int attempt = 0; attempt < 6; ++attempt)
+    for (int attempt = 0; attempt < 7; ++attempt)
     {
         const auto which = rollActivity(weights);
         if (which == Activity::None)
@@ -4146,6 +4189,12 @@ void weaponSkill(Bot& bot, PacketSystem& packets, const uint16 skillId, const CB
 // A zone another map process runs is not zoned here: that would disappear the bot with nowhere to land.
 void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos)
 {
+    // A priced bazaar is cleared with the same packets before the zone change. travel() is called again once that is done.
+    if (bazaarHoldZone(PChar, zone, pos))
+    {
+        return;
+    }
+
     if (splitMode() && !zoneLocal(zone))
     {
         const auto toPort = zonePort(zone);
@@ -4374,6 +4423,22 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         ShowInfoFmt("bots: {} got its pathfinder back after a charm", bot.name);
     }
     watchPull(PChar);
+
+    // Prices stay up while the bot is still in the zone. Leaving clears them, then the zone change that was waiting runs.
+    if (const auto held = bazaarHeldZone(PChar))
+    {
+        if (PChar->isInEvent())
+        {
+            return;
+        }
+        if (bazaarClearForTravel(bot, packets, PChar))
+        {
+            const auto place = *held;
+            bazaarDropHold(PChar->id);
+            travel(PChar, place.zone, place.pos);
+        }
+        return;
+    }
 
     if (PChar->isDead())
     {
@@ -4657,6 +4722,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // Finish a cast, synth, ability, or weapon skill, then take the invite. Auto-attack can change state, so it accepts as before.
         if (!(activitiesOn() && PChar->PAI != nullptr && !PChar->PAI->CanChangeState()))
         {
+            // The price menu has to close or the bazaar icon stays hidden. The invite is accepted on the next tick.
+            if (PChar->isSettingBazaarPrices)
+            {
+                bazaarCloseMenu(bot, packets, PChar);
+                return;
+            }
             if (bot.activity != Activity::None)
             {
                 stopActivity(bot, tick, "party invite");
@@ -5194,6 +5265,19 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 if (onShopTrip(bot, packets, PChar, tick))
                 {
+                    return;
+                }
+            }
+            else if (!bot.fishing && !bot.crafting && !bot.gather && bot.activity != Activity::Bazaar &&
+                     bazaarPreferSell(bot, PChar, tick))
+            {
+                if (bot.activity != Activity::None)
+                {
+                    stopActivity(bot, tick, "bazaar");
+                }
+                if (startBazaar(bot, PChar, tick))
+                {
+                    onBazaarSit(bot, packets, PChar, tick);
                     return;
                 }
             }

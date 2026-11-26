@@ -33,6 +33,7 @@
 class CBaseEntity;
 class CBattleEntity;
 class CCharEntity;
+class CItem;
 class CMobEntity;
 class CPathFind;
 class PacketSystem;
@@ -203,6 +204,7 @@ enum class Activity : uint8
     Fish,
     Craft,
     Seeking,
+    Bazaar, // a Jeuno sit after fish, craft, or gather output. BAZAAR false never rolls it
 };
 
 // A gathering trip at one HELM point. Empty on the bot when it is not on one.
@@ -290,6 +292,28 @@ struct ShopTrip
     timer::time_point until{};
 };
 
+// A Jeuno bazaar sit. Empty when the bot is not on one. Prices for the sit live in Bot::bazaarQuote.
+// phase: 0 walking, 1 the comment, 2 the price menu, 3 one slot, 4 leave the menu, 5 sitting.
+struct BazaarTrip
+{
+    uint8             phase{};
+    uint8             spot{ 0xFF };
+    uint8             slot{ 1 };
+    uint8             listed{};
+    uint8             tried{}; // bits of row indexes already rejected
+    bool              scanned{};
+    bool              spotLogged{};
+    timer::time_point until{};
+    struct Stack
+    {
+        uint16 item{};
+        uint32 qty{};
+        uint32 price{};
+    };
+    std::map<uint8, Stack> watched;
+    uint32                 gil{};
+};
+
 struct Bot
 {
     uint32                      charId{};
@@ -372,6 +396,13 @@ struct Bot
     std::optional<ShopTrip>     shop;            // buying supplies or selling loot; empty when not shopping
     bool                        shopGilNoted{};  // "no gil" has already been logged for this bot
     bool                        shopNoSell{};    // the last sell could not free the bag; the purge may run
+    std::optional<BazaarTrip>   bazaar;          // a Jeuno sit; empty when not on one
+    bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list
+    bool                        bazaarRicher{};  // that output prices above what an NPC pays
+    bool                        bazaarSat{};     // this stock already had a timed sit; the picker may choose another, the bag will not force one
+    uint8                       bazaarKind{};    // 1 Port Jeuno (fish), 2 Upper Jeuno (craft), 3 Upper Jeuno (gather)
+    timer::time_point           bazaarRest{};    // after a timed sit, do not open another one before this
+    std::map<uint16, uint32>    bazaarQuote;     // item -> price before a same-zone undercut, filled once per offer
     std::string                 tripReason;      // why the fish or craft trip last stopped; the activity log uses the same words
     Activity                    activity{};      // the free-bot activity, kept until it ends
     timer::time_point           activityUntil{}; // solo, farm, and seeking end by this time
@@ -541,6 +572,21 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool; // the bag purge waits while a sell can still happen
+
+// Jeuno bazaar. BAZAAR false leaves every one of these dormant.
+auto bazaarOn() -> bool;
+void noteBazaarStock(Bot& bot, Activity which, const char* reason); // a fish, craft, or gather trip just ended
+auto bazaarProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool; // priced, or waiting to be priced
+auto bazaarPreferSell(const Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool; // full bag, and a bazaar pays more than an NPC
+auto startBazaar(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+void bazaarRelease(uint32 charId);
+auto bazaarSitting(const Bot& bot, const CCharEntity* PChar) -> bool; // on the row, with a price set
+void bazaarCloseMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // 0x109, so a party invite can land
+auto bazaarHoldZone(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos) -> bool; // true: travel waits while prices are cleared
+auto bazaarHeldZone(const CCharEntity* PChar) -> std::optional<Place>;
+void bazaarDropHold(uint32 charId);
+auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;
 
 // bot_citizen.cpp — pool bots who live in one city. CITIZENS 0 leaves every hook dormant.
 auto citizenIds(const std::vector<PoolEntry>& pool) -> std::set<uint32>; // lowest char ids, at most CITIZENS

@@ -2278,7 +2278,7 @@ class BotModule : public CPPModule
 
         if (req.why == LogoutWhy::Rotate)
         {
-            if (!isFree(bot) || bot.citizen)
+            if (!isFree(bot) || bot.citizen || bots::bazaarSitting(bot, bot.entity()))
             {
                 return DrainStep::Drop;
             }
@@ -2481,7 +2481,7 @@ class BotModule : public CPPModule
     // returnUntil is the same bar: a party walking back from a wipe is not free.
     auto canEndSession(const bots::Bot& bot, const CCharEntity* PChar) const -> bool
     {
-        if (bot.citizen || bot.withPlayer || !isFree(bot))
+        if (bot.citizen || bot.withPlayer || !isFree(bot) || bots::bazaarSitting(bot, PChar))
         {
             return false;
         }
@@ -2528,7 +2528,7 @@ class BotModule : public CPPModule
         std::vector<bots::Bot*> free;
         for (auto& bot : online_)
         {
-            if (isFree(bot) && !bot.citizen && !inCutscene(bot))
+            if (isFree(bot) && !bot.citizen && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
             {
                 free.push_back(&bot);
             }

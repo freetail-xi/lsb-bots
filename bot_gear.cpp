@@ -1168,13 +1168,15 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     // Loot piles up until nothing fits, ammunition and medicine included.
     // A gathering, fishing, or crafting trip keeps its yield; the purge comes back once the trip is over.
     // A free bot with shopping on keeps it too, long enough to walk the loot to a vendor. Fish, rods, and bait stay after that.
+    // BAZAAR on also keeps a priced stack, and fish, craft, or gather goods waiting for a sit.
     if (auto* PBag = PChar->getStorage(LOC_INVENTORY);
         PBag != nullptr && !bot.gather && !bot.fishing && !bot.crafting && !shopHoldsLoot(bot, PChar) && PBag->GetFreeSlotsCount() < kBagSpare)
     {
         static const std::set<uint16> kKept = { kEchoDrops, kSilentOil, kPrismPowder, kAutomatonOil, static_cast<uint16>(ITEMID::SHIHEI) };
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
-            if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) && !tradeKept(PItem->getID()))
+            if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) &&
+                                                         !tradeKept(PItem->getID()) && !bazaarProtects(bot, PChar, PItem))
             {
                 script += fmt::format("p:delItem({}, {})\n", PItem->getID(), PItem->getQuantity());
             }

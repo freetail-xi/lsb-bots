@@ -61,7 +61,14 @@ xi.settings.bots =
         fish    = 8,
         craft   = 8,
         seeking = 36,
+        bazaar  = 10, -- Only while a finished fish, craft, or gather trip left something to list
     },
+
+    -- Jeuno bazaars for fishers (Port Jeuno), crafters, and gatherers (Upper Jeuno). false changes nothing.
+    BAZAAR             = false,
+    BAZAAR_MARKUP      = 4,   -- Times BaseSell when the item has no completed auction_house sales
+    BAZAAR_SIT_MINUTES = 120, -- How long the bot sits after pricing, or until the bazaar is empty
+    BAZAAR_MESSAGE     = "Selling.",
 
     INVITE_SEEKERS       = true, -- A bot party at a camp, or in a fight, tells one seeking player it has room for, then invites. A tell of "no invites" stops that until restart
 

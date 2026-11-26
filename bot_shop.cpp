@@ -11,6 +11,7 @@
 
 #include "bot_shops_data.h"
 
+#include "common/database.h"
 #include "common/logging.h"
 #include "common/utils.h"
 #include "common/vana_time.h"
@@ -34,12 +35,19 @@
 #include "map/packets/c2s/0x084_shop_sell_req.h"
 #include "map/packets/c2s/0x085_shop_sell_set.h"
 #include "map/packets/c2s/0x0aa_guild_buy.h"
+#include "map/packets/c2s/0x0de_inspect_message.h"
+#include "map/packets/c2s/0x109_bazaar_open.h"
+#include "map/packets/c2s/0x10a_bazaar_itemset.h"
+#include "map/packets/c2s/0x10b_bazaar_close.h"
 #include "map/trade_container.h"
 #include "map/utils/itemutils.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
 
 #include <algorithm>
+#include <cstring>
+#include <map>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -892,6 +900,8 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     return buyOne(bot, packets, PChar);
 }
 
+auto bazaarCanReach(const Bot& bot, CCharEntity* PChar) -> bool;
+
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (!shoppingOn() || PChar == nullptr || bot.shop || bot.citizen || PChar->PParty != nullptr || bot.fishing || bot.crafting || bot.gather)
@@ -906,6 +916,12 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     if (room >= kBagRoom)
     {
         bot.shopNoSell = false;
+        return false;
+    }
+    // The same stacks price higher on a bazaar. Leave them for that sit; do not walk them to an NPC.
+    // After the sit, still do not vendor them. Vendoring is only the fallback when Jeuno is not loaded yet.
+    if (bazaarOn() && bot.bazaarOffer && bot.bazaarRicher && (bot.bazaarSat || bazaarCanReach(bot, PChar)))
+    {
         return false;
     }
     if (bot.shopNoSell || PChar->PAI == nullptr || PChar->PAI->IsEngaged() || PChar->isDead())
@@ -956,6 +972,1007 @@ auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool
     }
     const auto room = freeRoom(PChar);
     return room >= 0 && room < kBagRoom;
+}
+
+namespace
+{
+
+constexpr uint16 kPortJeuno    = 246;
+constexpr uint16 kUpperJeuno   = 244;
+constexpr float  kNpcClear     = 8.0f;
+constexpr float  kLineClear    = 12.0f;
+constexpr float  kSellerGap    = 2.5f;
+constexpr float  kStandNear    = 1.5f;
+constexpr uint32 kPriceCap     = 99999999;
+constexpr uint16 kSickle       = 1020;
+constexpr uint16 kHatchet      = 1021;
+constexpr uint16 kPickaxe      = 605;
+constexpr uint16 kAutomatonOil = 18731;
+constexpr uint8  kPhaseComment = 1;
+constexpr uint8  kPhaseMenu    = 2;
+constexpr uint8  kPhasePrice   = 3;
+constexpr uint8  kPhasePublish = 4;
+constexpr uint8  kPhaseSit     = 5;
+
+struct RowSpot
+{
+    float x;
+    float y;
+    float z;
+};
+
+// Port Jeuno, stepped away from Gekko. Upper Jeuno is shifted off the Lower Jeuno zoneline at (4.76, -1.80, -54.88).
+constexpr RowSpot kPortRow[] = {
+    { -80.00f, 8.0f, -20.00f }, { -82.01f, 8.0f, -22.22f }, { -84.03f, 8.0f, -24.45f },
+    { -86.04f, 8.0f, -26.67f }, { -88.05f, 8.0f, -28.90f }, { -90.06f, 8.0f, -31.12f },
+};
+
+constexpr RowSpot kUpperRow[] = {
+    { 18.0f, -3.0f, -62.0f }, { 21.0f, -3.0f, -62.0f }, { 24.0f, -3.0f, -62.0f },
+    { 27.0f, -3.0f, -62.0f }, { 30.0f, -3.0f, -62.0f }, { 33.0f, -3.0f, -62.0f },
+};
+
+struct LineAt
+{
+    float x;
+    float y;
+    float z;
+};
+
+constexpr LineAt kPortLines[] = {
+    { 54.979f, -3.629f, -0.019f }, { -150.994f, -6.324f, -22.820f }, { -157.114f, 9.878f, 100.055f }, { -197.560f, -8.546f, 0.005f },
+};
+
+constexpr LineAt kUpperLines[] = {
+    { -106.095f, -4.637f, 189.999f }, { 4.763f, -1.796f, -54.883f }, { 46.000f, -6.542f, -30.915f }, { 49.180f, -9.642f, -82.946f },
+};
+
+struct SpotHold
+{
+    uint32     charId{};
+    xi::ZoneId zone{};
+    uint8      index{};
+};
+
+std::vector<SpotHold>                    gHolds;
+std::set<uint32>                         gPriced;
+std::map<uint32, Place>                  gLeave;
+std::map<uint32, std::map<uint16, uint32>> gOthers;
+
+auto rowPos(const RowSpot& row) -> position_t
+{
+    position_t pos{};
+    pos.x = row.x;
+    pos.y = row.y;
+    pos.z = row.z;
+    return pos;
+}
+
+auto bazaarZoneId(const Bot& bot) -> xi::ZoneId
+{
+    return static_cast<xi::ZoneId>(bot.bazaarKind == 1 ? kPortJeuno : kUpperJeuno);
+}
+
+auto spotCount(const xi::ZoneId zone) -> uint8
+{
+    return static_cast<uint8>(static_cast<uint16>(zone) == kPortJeuno ? std::size(kPortRow) : std::size(kUpperRow));
+}
+
+auto spotPos(const xi::ZoneId zone, const uint8 index) -> position_t
+{
+    if (static_cast<uint16>(zone) == kPortJeuno)
+    {
+        return rowPos(kPortRow[index]);
+    }
+    return rowPos(kUpperRow[index]);
+}
+
+auto listsItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (PItem == nullptr || PChar == nullptr || PItem->isType(ITEM_CURRENCY) || PItem->hasFlag(xi::ItemFlag::Exclusive))
+    {
+        return false;
+    }
+    if (PItem->isType(ITEM_EQUIPMENT) || PItem->isType(ITEM_WEAPON) || PItem->isType(ITEM_LINKSHELL))
+    {
+        return false;
+    }
+    const auto id = PItem->getID();
+    if (id == kEchoDrops || id == kSilentOil || id == kPrismPowder || id == kAutomatonOil || id == static_cast<uint16>(ITEMID::SHIHEI))
+    {
+        return false;
+    }
+    if ((bot.ammoId != 0 && id == bot.ammoId) || knownFishingRod(id) || knownFishingBait(id) || id == kSickle || id == kHatchet || id == kPickaxe)
+    {
+        return false;
+    }
+    if (ownsCraftMaterial(bot, id) || id == bot.wantedItem || id == bot.farmItem)
+    {
+        return false;
+    }
+    if (PItem->isBusy() && PItem->getCharPrice() == 0)
+    {
+        return false;
+    }
+    for (uint8 slot = 0; slot < 16; ++slot)
+    {
+        if (PChar->getEquip(static_cast<SLOTTYPE>(slot)) == PItem)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+auto skipOffer(const char* reason) -> bool
+{
+    const auto why = std::string_view(reason != nullptr ? reason : "");
+    return why == "party invite" || why == "joined a party" || why == "idle" || why == "bazaar" || why == "zoning";
+}
+
+auto medianSale(const uint16 itemId) -> std::optional<uint32>
+{
+    const auto          rows = db::preparedStmt("SELECT sale FROM auction_house WHERE itemid = ? AND sale > 0 ORDER BY sell_date DESC LIMIT 10", itemId);
+    std::vector<uint32> sales;
+    FOR_DB_MULTIPLE_RESULTS(rows)
+    {
+        sales.push_back(rows->get<uint32>("sale"));
+    }
+    if (sales.empty())
+    {
+        return std::nullopt;
+    }
+    std::ranges::sort(sales);
+    const auto n = sales.size();
+    if (n % 2 == 1)
+    {
+        return sales[n / 2];
+    }
+    return static_cast<uint32>((static_cast<uint64>(sales[n / 2 - 1]) + sales[n / 2]) / 2);
+}
+
+// Floor, then the cached history or the markup. The same-zone undercut is applied later, once, at the sit.
+auto quoteOf(const uint16 itemId, const uint32 floor) -> uint32
+{
+    uint32 price = 0;
+    if (const auto med = medianSale(itemId))
+    {
+        price = *med;
+    }
+    else if (floor > 0)
+    {
+        const auto raw = static_cast<uint64>(floor) * settingOr<uint32>("bots.BAZAAR_MARKUP", 4);
+        price          = static_cast<uint32>(std::min<uint64>(raw, kPriceCap));
+    }
+    if (price == 0)
+    {
+        return 0;
+    }
+    if (floor > 0 && price < floor)
+    {
+        price = floor;
+    }
+    if (floor > 0)
+    {
+        const auto cap = std::min<uint64>(static_cast<uint64>(floor) * 40ull, kPriceCap);
+        if (price > cap)
+        {
+            price = static_cast<uint32>(cap);
+        }
+    }
+    return std::min(price, kPriceCap);
+}
+
+void fillQuotes(Bot& bot, CCharEntity* PChar)
+{
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr)
+    {
+        return;
+    }
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        auto* PItem = PBag->GetItem(slot);
+        if (!listsItem(bot, PChar, PItem) || bot.bazaarQuote.contains(PItem->getID()))
+        {
+            continue;
+        }
+        bot.bazaarQuote[PItem->getID()] = quoteOf(PItem->getID(), PItem->getBasePrice());
+    }
+}
+
+auto pricedQuote(const Bot& bot) -> bool
+{
+    return std::ranges::any_of(bot.bazaarQuote, [](const auto& row) { return row.second > 0; });
+}
+
+void scanOthers(const Bot& bot, CCharEntity* PChar)
+{
+    auto& book = gOthers[bot.charId];
+    book.clear();
+    if (PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    PChar->loc.zone->ForEachChar(
+        [&](CCharEntity* POther)
+        {
+            if (POther == nullptr || POther->id == PChar->id)
+            {
+                return;
+            }
+            auto* PBag = POther->getStorage(LOC_INVENTORY);
+            if (PBag == nullptr)
+            {
+                return;
+            }
+            for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+            {
+                const auto* PItem = PBag->GetItem(slot);
+                if (PItem == nullptr || PItem->getCharPrice() == 0)
+                {
+                    continue;
+                }
+                const auto price = PItem->getCharPrice();
+                const auto floor = PItem->getBasePrice();
+                if (floor > 0 && price <= floor)
+                {
+                    continue;
+                }
+                auto& best = book[PItem->getID()];
+                if (best == 0 || price < best)
+                {
+                    best = price;
+                }
+            }
+        });
+}
+
+auto finalPrice(const Bot& bot, const uint16 itemId, const uint32 floor) -> uint32
+{
+    const auto it = bot.bazaarQuote.find(itemId);
+    auto       price = it != bot.bazaarQuote.end() ? it->second : 0u;
+    if (price == 0)
+    {
+        return 0;
+    }
+    if (const auto book = gOthers.find(bot.charId); book != gOthers.end())
+    {
+        if (const auto other = book->second.find(itemId); other != book->second.end() && other->second > floor)
+        {
+            const auto under = other->second - 1;
+            price            = under < floor ? floor : under;
+        }
+    }
+    if (floor > 0)
+    {
+        const auto cap = std::min<uint64>(static_cast<uint64>(floor) * 40ull, kPriceCap);
+        if (price > cap)
+        {
+            price = static_cast<uint32>(cap);
+        }
+        if (price < floor)
+        {
+            price = floor;
+        }
+    }
+    return std::min(price, kPriceCap);
+}
+
+void dropStaleHolds()
+{
+    std::erase_if(gHolds, [](const SpotHold& hold) { return zoneutils::GetChar(hold.charId) == nullptr; });
+}
+
+auto holdTaken(const xi::ZoneId zone, const uint8 index, const uint32 self) -> bool
+{
+    dropStaleHolds();
+    return std::ranges::any_of(gHolds, [&](const SpotHold& hold) { return hold.charId != self && hold.zone == zone && hold.index == index; });
+}
+
+void takeHold(const uint32 charId, const xi::ZoneId zone, const uint8 index)
+{
+    std::erase_if(gHolds, [&](const SpotHold& hold) { return hold.charId == charId; });
+    gHolds.push_back(SpotHold{ charId, zone, index });
+}
+
+auto nearPoint(const position_t& pos, const float x, const float y, const float z, const float within) -> bool
+{
+    position_t at{};
+    at.x = x;
+    at.y = y;
+    at.z = z;
+    return distance(pos, at) < within;
+}
+
+auto nearLine(const xi::ZoneId zone, const position_t& pos) -> bool
+{
+    const auto hit = [&](const LineAt& line) { return nearPoint(pos, line.x, line.y, line.z, kLineClear); };
+    if (static_cast<uint16>(zone) == kPortJeuno)
+    {
+        return std::ranges::any_of(kPortLines, hit);
+    }
+    return std::ranges::any_of(kUpperLines, hit);
+}
+
+auto nearNpc(CZone* PZone, const position_t& pos) -> bool
+{
+    bool hit = false;
+    PZone->ForEachNpc(
+        [&](CNpcEntity* PNpc)
+        {
+            if (!hit && PNpc != nullptr && distance(PNpc->loc.p, pos) < kNpcClear)
+            {
+                hit = true;
+            }
+        });
+    return hit;
+}
+
+auto nearSeller(CZone* PZone, const position_t& pos, const uint32 self) -> bool
+{
+    bool hit = false;
+    PZone->ForEachChar(
+        [&](CCharEntity* POther)
+        {
+            if (!hit && POther != nullptr && POther->id != self && distance(POther->loc.p, pos) < kSellerGap)
+            {
+                hit = true;
+            }
+        });
+    return hit;
+}
+
+auto spotOk(CCharEntity* PChar, const xi::ZoneId zone, const uint8 index) -> bool
+{
+    if (holdTaken(zone, index, PChar->id))
+    {
+        return false;
+    }
+    auto* PZone = zoneutils::GetZone(zone);
+    if (PZone == nullptr)
+    {
+        return true;
+    }
+    const auto pos = spotPos(zone, index);
+    return !nearLine(zone, pos) && !nearNpc(PZone, pos) && !nearSeller(PZone, pos, PChar->id);
+}
+
+auto pickSpot(CCharEntity* PChar, const xi::ZoneId zone, const uint8 tried) -> std::optional<uint8>
+{
+    for (uint8 index = 0; index < spotCount(zone); ++index)
+    {
+        if ((tried & static_cast<uint8>(1u << index)) != 0)
+        {
+            continue;
+        }
+        if (spotOk(PChar, zone, index))
+        {
+            return index;
+        }
+    }
+    return std::nullopt;
+}
+
+void sendComment(Bot& bot, PacketSystem& packets)
+{
+    auto  packet = makePacket<GP_CLI_COMMAND_INSPECT_MESSAGE>();
+    auto* msg    = packet->as<GP_CLI_COMMAND_INSPECT_MESSAGE>();
+    std::memset(msg->sInspectMessage, 0, sizeof(msg->sInspectMessage));
+    const auto text = settingOr<std::string>("bots.BAZAAR_MESSAGE", std::string("Selling."));
+    const auto n    = std::min<std::size_t>(text.size(), 120);
+    if (n > 0)
+    {
+        std::memcpy(msg->sInspectMessage, text.data(), n);
+    }
+    send(bot, packets, *packet);
+}
+
+void sendMenu(Bot& bot, PacketSystem& packets)
+{
+    auto packet                                          = makePacket<GP_CLI_COMMAND_BAZAAR_CLOSE>();
+    packet->as<GP_CLI_COMMAND_BAZAAR_CLOSE>()->AllListClearFlg = 0;
+    send(bot, packets, *packet);
+}
+
+void sendSlotPrice(Bot& bot, PacketSystem& packets, const uint8 slot, const uint32 price)
+{
+    auto  packet     = makePacket<GP_CLI_COMMAND_BAZAAR_ITEMSET>();
+    auto* set        = packet->as<GP_CLI_COMMAND_BAZAAR_ITEMSET>();
+    set->ItemIndex = slot;
+    set->Price     = price;
+    send(bot, packets, *packet);
+}
+
+void sendPublish(Bot& bot, PacketSystem& packets)
+{
+    auto packet = makePacket<GP_CLI_COMMAND_BAZAAR_OPEN>();
+    send(bot, packets, *packet);
+}
+
+auto sitLength() -> timer::duration
+{
+    const auto minutes = settingOr<uint32>("bots.BAZAAR_SIT_MINUTES", 120);
+    return std::chrono::minutes(minutes == 0 ? 120 : minutes);
+}
+
+auto holdsItem(CCharEntity* PChar, const uint16 itemId) -> bool
+{
+    auto* PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    if (PBag == nullptr)
+    {
+        return false;
+    }
+    for (uint8 slot = 0; slot <= PBag->GetSize(); ++slot)
+    {
+        if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && PItem->getID() == itemId)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto buyerName(CCharEntity* PSeller, const uint16 itemId) -> std::string
+{
+    std::vector<CCharEntity*> customers;
+    for (const auto& id : PSeller->BazaarCustomers)
+    {
+        if (auto* PWho = id.resolve<CCharEntity>(); PWho != nullptr && PWho->id != PSeller->id)
+        {
+            customers.push_back(PWho);
+        }
+    }
+    if (customers.size() == 1)
+    {
+        return customers.front()->getName();
+    }
+    const auto named = [&](const std::vector<CCharEntity*>& group) -> std::string
+    {
+        std::string found;
+        int         holds = 0;
+        for (auto* PWho : group)
+        {
+            if (PWho != nullptr && holdsItem(PWho, itemId))
+            {
+                found = PWho->getName();
+                ++holds;
+            }
+        }
+        return holds == 1 ? found : std::string();
+    };
+    if (const auto one = named(customers); !one.empty())
+    {
+        return one;
+    }
+    if (customers.empty() && PSeller->loc.zone != nullptr)
+    {
+        std::vector<CCharEntity*> players;
+        PSeller->loc.zone->ForEachChar(
+            [&](CCharEntity* PWho)
+            {
+                if (PWho != nullptr && PWho->id != PSeller->id && !isPoolChar(PWho->id))
+                {
+                    players.push_back(PWho);
+                }
+            });
+        if (const auto one = named(players); !one.empty())
+        {
+            return one;
+        }
+    }
+    return "a buyer";
+}
+
+void watchSales(Bot& bot, CCharEntity* PChar)
+{
+    auto& trip = *bot.bazaar;
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr)
+    {
+        return;
+    }
+    struct Change
+    {
+        uint16 item{};
+        uint32 count{};
+        uint32 price{};
+    };
+    std::vector<Change> changes;
+    for (auto it = trip.watched.begin(); it != trip.watched.end();)
+    {
+        const auto& was  = it->second;
+        const auto* now  = PBag->GetItem(it->first);
+        const auto  same = now != nullptr && now->getID() == was.item;
+        const auto  left = same ? now->getQuantity() : 0;
+        if (left < was.qty)
+        {
+            changes.push_back(Change{ was.item, was.qty - left, was.price });
+            if (left == 0)
+            {
+                it = trip.watched.erase(it);
+                continue;
+            }
+            it->second.qty = left;
+        }
+        ++it;
+    }
+    const auto gil    = gilOf(PChar);
+    const auto gained = gil > trip.gil ? gil - trip.gil : 0;
+    uint32     expect = 0;
+    for (const auto& change : changes)
+    {
+        expect += change.price * change.count;
+    }
+    for (const auto& change : changes)
+    {
+        auto paid = change.price * change.count;
+        if (changes.size() == 1 && gained > 0)
+        {
+            paid = gained;
+        }
+        else if (expect > 0 && gained > 0)
+        {
+            paid = static_cast<uint32>(static_cast<uint64>(gained) * paid / expect);
+        }
+        ShowInfoFmt("bots: {} sells {} {} by bazaar to {} for {}g", bot.name, change.count, itemLabel(change.item), buyerName(PChar, change.item), paid);
+    }
+    trip.gil = gil;
+}
+
+void armWatch(Bot& bot, CCharEntity* PChar)
+{
+    auto& trip = *bot.bazaar;
+    trip.watched.clear();
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr)
+    {
+        return;
+    }
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* PItem = PBag->GetItem(slot);
+        if (PItem == nullptr || PItem->getCharPrice() == 0)
+        {
+            continue;
+        }
+        trip.watched[slot] = BazaarTrip::Stack{ PItem->getID(), PItem->getQuantity(), PItem->getCharPrice() };
+    }
+    trip.gil = gilOf(PChar);
+}
+
+auto endSit(Bot& bot, PacketSystem& packets, const char* reason) -> bool
+{
+    if (bot.sitting)
+    {
+        setSitting(bot, packets, false);
+    }
+    bot.tripReason = reason;
+    return false;
+}
+
+} // namespace
+
+auto bazaarOn() -> bool
+{
+    return settingOr<bool>("bots.BAZAAR", false);
+}
+
+auto bazaarCanReach(const Bot& bot, CCharEntity* PChar) -> bool
+{
+    if (!bazaarOn() || PChar == nullptr || bot.bazaarKind == 0)
+    {
+        return false;
+    }
+    const auto zone = bazaarZoneId(bot);
+    return zoneutils::GetZone(zone) != nullptr && pickSpot(PChar, zone, 0).has_value();
+}
+
+void noteBazaarStock(Bot& bot, const Activity which, const char* reason)
+{
+    if (!bazaarOn() || skipOffer(reason))
+    {
+        return;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    bot.bazaarKind = which == Activity::Fish ? 1 : which == Activity::Gather ? 3 : 2;
+    bot.bazaarQuote.clear();
+    bot.bazaarOffer  = false;
+    bot.bazaarRicher = false;
+    auto* PBag       = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr)
+    {
+        return;
+    }
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        auto* PItem = PBag->GetItem(slot);
+        if (!listsItem(bot, PChar, PItem))
+        {
+            continue;
+        }
+        const auto id    = PItem->getID();
+        const auto floor = PItem->getBasePrice();
+        const auto known = bot.bazaarQuote.find(id);
+        const auto price = known != bot.bazaarQuote.end() ? known->second : quoteOf(id, floor);
+        if (known == bot.bazaarQuote.end())
+        {
+            bot.bazaarQuote[id] = price;
+        }
+        if (price > 0)
+        {
+            bot.bazaarOffer = true;
+        }
+        if (price > floor)
+        {
+            bot.bazaarRicher = true;
+        }
+    }
+    if (bot.bazaarOffer)
+    {
+        bot.bazaarSat  = false;
+        bot.bazaarRest = {};
+    }
+}
+
+auto bazaarProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (!bazaarOn() || PItem == nullptr)
+    {
+        return false;
+    }
+    if (PItem->getCharPrice() != 0)
+    {
+        return true;
+    }
+    if (!bot.bazaarOffer && bot.activity != Activity::Bazaar)
+    {
+        return false;
+    }
+    return listsItem(bot, PChar, PItem);
+}
+
+auto bazaarPreferSell(const Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!bazaarOn() || !bot.bazaarOffer || !bot.bazaarRicher || bot.bazaarSat || PChar == nullptr || tick < bot.bazaarRest)
+    {
+        return false;
+    }
+    const auto room = freeRoom(PChar);
+    return room >= 0 && room < kBagRoom && bazaarCanReach(bot, PChar);
+}
+
+auto startBazaar(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!bazaarOn() || PChar == nullptr || PChar->isDead() || bot.citizen || PChar->PParty != nullptr || !bot.bazaarOffer || tick < bot.bazaarRest)
+    {
+        return false;
+    }
+    if (!pricedQuote(bot))
+    {
+        fillQuotes(bot, PChar);
+    }
+    if (!pricedQuote(bot))
+    {
+        return false;
+    }
+    const auto zone = bazaarZoneId(bot);
+    if (zoneutils::GetZone(zone) == nullptr)
+    {
+        return false;
+    }
+    const auto index = pickSpot(PChar, zone, 0);
+    if (!index)
+    {
+        return false;
+    }
+    takeHold(bot.charId, zone, *index);
+    BazaarTrip trip;
+    trip.spot  = *index;
+    bot.bazaar = std::move(trip);
+    bot.activitySpot = Place{ zone, spotPos(zone, *index) };
+    bot.tripReason.clear();
+    const char* why = "gather";
+    if (bot.bazaarKind == 1)
+    {
+        why = "fish";
+    }
+    else if (bot.bazaarKind == 2)
+    {
+        why = "craft";
+    }
+    bot.activity      = Activity::Bazaar;
+    bot.activityUntil = tick + std::chrono::minutes(30);
+    ShowInfoFmt("bots: {} takes up bazaar ({}) at {}", bot.name, why, zoneLabel(zone));
+    return true;
+}
+
+auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!bazaarOn() || !bot.bazaar || PChar == nullptr)
+    {
+        return endSit(bot, packets, bazaarOn() ? "no spot" : "turned off");
+    }
+    if (PChar->isDead())
+    {
+        return endSit(bot, packets, "died");
+    }
+    auto& trip = *bot.bazaar;
+    if (trip.phase == 0)
+    {
+        if (!bot.activitySpot)
+        {
+            return endSit(bot, packets, "no spot");
+        }
+        if (PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
+        {
+            return true;
+        }
+        if (tick >= bot.activityUntil)
+        {
+            return endSit(bot, packets, "too long");
+        }
+        if (PChar->getZone() != bot.activitySpot->zone)
+        {
+            if (zoneutils::GetZone(bot.activitySpot->zone) == nullptr)
+            {
+                return endSit(bot, packets, "zone unloaded");
+            }
+            travel(PChar, bot.activitySpot->zone, bot.activitySpot->pos);
+            return true;
+        }
+        if (distance(PChar->loc.p, bot.activitySpot->pos) > kStandNear)
+        {
+            if (bot.sitting)
+            {
+                setSitting(bot, packets, false);
+                return true;
+            }
+            walkTo(PChar, bot.activitySpot->pos, kStandNear, tick);
+            return true;
+        }
+        auto* PZone = PChar->loc.zone;
+        if (PZone != nullptr && (nearLine(PChar->getZone(), bot.activitySpot->pos) || nearNpc(PZone, bot.activitySpot->pos) ||
+                                 nearSeller(PZone, bot.activitySpot->pos, PChar->id)))
+        {
+            trip.tried = static_cast<uint8>(trip.tried | static_cast<uint8>(1u << trip.spot));
+            if (const auto next = pickSpot(PChar, PChar->getZone(), trip.tried))
+            {
+                trip.spot       = *next;
+                trip.spotLogged = false;
+                takeHold(bot.charId, PChar->getZone(), *next);
+                bot.activitySpot = Place{ PChar->getZone(), spotPos(PChar->getZone(), *next) };
+                return true;
+            }
+            return endSit(bot, packets, "no spot");
+        }
+        if (!trip.spotLogged)
+        {
+            const auto& pos = bot.activitySpot->pos;
+            ShowInfoFmt("bots: {} bazaar spot {} ({:.2f}, {:.2f}, {:.2f})", bot.name, zoneLabel(PChar->getZone()), pos.x, pos.y, pos.z);
+            trip.spotLogged = true;
+        }
+        if (bot.sitting)
+        {
+            setSitting(bot, packets, false);
+            return true;
+        }
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        trip.phase = kPhaseComment;
+        return true;
+    }
+
+    if (PChar->isInEvent())
+    {
+        return true;
+    }
+
+    if (trip.phase == kPhaseComment)
+    {
+        sendComment(bot, packets);
+        trip.phase = kPhaseMenu;
+        return true;
+    }
+    if (trip.phase == kPhaseMenu)
+    {
+        sendMenu(bot, packets);
+        trip.slot    = 1;
+        trip.scanned = false;
+        trip.phase   = kPhasePrice;
+        return true;
+    }
+    if (trip.phase == kPhasePrice)
+    {
+        if (!trip.scanned)
+        {
+            fillQuotes(bot, PChar);
+            scanOthers(bot, PChar);
+            trip.scanned = true;
+        }
+        auto* PBag = PChar->getStorage(LOC_INVENTORY);
+        if (PBag == nullptr)
+        {
+            return endSit(bot, packets, "no inventory");
+        }
+        // Pricing does not take a slot. A full bag is still listed: the sale is what frees one.
+        // Rods, bait, HELM tools, medicines, and this bot's craft materials stay unpriced.
+        while (trip.slot <= PBag->GetSize())
+        {
+            const auto slot  = trip.slot;
+            auto*      PItem = PBag->GetItem(slot);
+            if (PItem == nullptr)
+            {
+                ++trip.slot;
+                continue;
+            }
+            const auto list  = listsItem(bot, PChar, PItem);
+            const auto price = list ? finalPrice(bot, PItem->getID(), PItem->getBasePrice()) : 0;
+            if (!list || price == 0)
+            {
+                if (PItem->getCharPrice() != 0)
+                {
+                    sendSlotPrice(bot, packets, slot, 0);
+                    ++trip.slot;
+                    return true;
+                }
+                ++trip.slot;
+                continue;
+            }
+            sendSlotPrice(bot, packets, slot, price);
+            if (PItem->getCharPrice() == price)
+            {
+                ++trip.listed;
+                gPriced.insert(bot.charId);
+            }
+            ++trip.slot;
+            return true;
+        }
+        trip.phase = kPhasePublish;
+        return true;
+    }
+    if (trip.phase == kPhasePublish)
+    {
+        sendPublish(bot, packets);
+        if (trip.listed == 0)
+        {
+            return endSit(bot, packets, "nothing to sell");
+        }
+        gPriced.insert(PChar->id);
+        ShowInfoFmt("bots: {} opens a bazaar at {} ({} items)", bot.name, zoneLabel(PChar->getZone()), static_cast<int>(trip.listed));
+        armWatch(bot, PChar);
+        trip.until        = tick + sitLength();
+        bot.activityUntil = trip.until;
+        trip.phase        = kPhaseSit;
+        if (!bot.sitting)
+        {
+            setSitting(bot, packets, true);
+        }
+        return true;
+    }
+
+    if (!PChar->hasBazaar())
+    {
+        gPriced.erase(PChar->id);
+        gOthers.erase(bot.charId);
+        return endSit(bot, packets, "sold out");
+    }
+    if (tick >= trip.until)
+    {
+        return endSit(bot, packets, "time");
+    }
+    watchSales(bot, PChar);
+    if (!PChar->hasBazaar())
+    {
+        gPriced.erase(PChar->id);
+        gOthers.erase(bot.charId);
+        return endSit(bot, packets, "sold out");
+    }
+    if (!bot.sitting)
+    {
+        setSitting(bot, packets, true);
+    }
+    if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+    return true;
+}
+
+void bazaarRelease(const uint32 charId)
+{
+    std::erase_if(gHolds, [&](const SpotHold& hold) { return hold.charId == charId; });
+    gOthers.erase(charId);
+}
+
+auto bazaarSitting(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    return bot.activity == Activity::Bazaar && bot.bazaar && bot.bazaar->phase >= kPhaseSit && PChar != nullptr && PChar->hasBazaar();
+}
+
+void bazaarCloseMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (PChar == nullptr || !PChar->isSettingBazaarPrices || PChar->isInEvent())
+    {
+        return;
+    }
+    sendPublish(bot, packets);
+}
+
+auto bazaarHoldZone(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos) -> bool
+{
+    // gPriced is empty unless a sit priced something, so a server with BAZAAR off never waits here.
+    // A sit that was turned off still clears on the next zone change.
+    if (PChar == nullptr || !gPriced.contains(PChar->id))
+    {
+        return false;
+    }
+    if (!PChar->hasBazaar() && !PChar->isSettingBazaarPrices)
+    {
+        gPriced.erase(PChar->id);
+        return false;
+    }
+    if (PChar->getZone() == zone)
+    {
+        return false;
+    }
+    gLeave[PChar->id] = Place{ zone, pos };
+    return true;
+}
+
+auto bazaarHeldZone(const CCharEntity* PChar) -> std::optional<Place>
+{
+    if (PChar == nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto it = gLeave.find(PChar->id);
+    if (it == gLeave.end())
+    {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+void bazaarDropHold(const uint32 charId)
+{
+    gLeave.erase(charId);
+}
+
+auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->isInEvent())
+    {
+        return false;
+    }
+    if (!PChar->isSettingBazaarPrices && PChar->hasBazaar())
+    {
+        sendMenu(bot, packets);
+    }
+    if (auto* PBag = PChar->getStorage(LOC_INVENTORY); PBag != nullptr)
+    {
+        for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+        {
+            if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && PItem->getCharPrice() != 0)
+            {
+                sendSlotPrice(bot, packets, slot, 0);
+            }
+        }
+    }
+    if (PChar->isSettingBazaarPrices)
+    {
+        sendPublish(bot, packets);
+    }
+    gPriced.erase(PChar->id);
+    gOthers.erase(bot.charId);
+    ShowInfoFmt("bots: {} closes the bazaar: leaving", bot.name);
+    return true;
 }
 
 } // namespace bots
