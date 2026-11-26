@@ -904,7 +904,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     const auto at = PNpc != nullptr ? PNpc->loc.p : trip.spot;
     if (distance(PChar->loc.p, at) > kShopNear)
     {
-        walkTo(PChar, at, 4.0f, tick, trip.npcName.empty() ? "a shop" : trip.npcName.c_str());
+        walkTo(PChar, at, 4.0f, tick, trip.npcName.empty() ? "a shop" : trip.npcName.c_str(), &bot, &packets);
         return true;
     }
     if (PNpc == nullptr)
@@ -1961,7 +1961,7 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
                 setSitting(bot, packets, false);
                 return true;
             }
-            walkTo(PChar, bot.activitySpot->pos, kStandNear, tick, "a bazaar");
+            walkTo(PChar, bot.activitySpot->pos, kStandNear, tick, "a bazaar", &bot, &packets);
             return true;
         }
         auto* PZone = PChar->loc.zone;

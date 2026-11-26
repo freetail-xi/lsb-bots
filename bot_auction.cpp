@@ -1408,7 +1408,7 @@ auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
             setSitting(bot, packets, false);
             return true;
         }
-        walkTo(PChar, at, kCounterNear, tick, "the auction house");
+        walkTo(PChar, at, kCounterNear, tick, "the auction house", &bot, &packets);
         return true;
     }
     if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr && PChar->PAI->PathFind->IsFollowingPath())

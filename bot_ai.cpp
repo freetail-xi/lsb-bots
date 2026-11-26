@@ -25,6 +25,7 @@
 #include "map/notoriety_container.h"
 #include "map/packet_system.h"
 #include "map/packets/c2s/0x01a_action.h"
+#include "map/packets/entity_update.h"
 #include "map/packets/c2s/0x036_item_transfer.h"
 #include "map/packets/c2s/0x037_item_use.h"
 #include "map/battlefield.h"
@@ -37,6 +38,7 @@
 #include "map/packets/c2s/0x042_trophy_absence.h"
 #include "map/packets/c2s/0x074_group_solicit_res.h"
 #include "map/packets/c2s/0x0dc_config.h"
+#include "data/enums/animation.h"
 #include "data/enums/emote.h"
 #include "data/enums/emote_mode.h"
 #include "map/packets/c2s/0x05d_motion.h"
@@ -4532,8 +4534,109 @@ void disengage(Bot& bot, PacketSystem& packets)
     sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, bot.entity());
 }
 
-void walkTo(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick, const std::string_view what)
+// The path's waypoints are private, so the bot's own position is the part of the walk that can be seen.
+// A closed door within 3 yalms, and still ahead, is clicked with the same talk packet a client sends.
+// A script, an elevator door, or a door that cannot be targeted is left shut: those clicks start a cutscene,
+// take gil, or fight the lift. One click per bot every 5 seconds. It stands until the animation opens, or two seconds pass.
+namespace
 {
+
+constexpr float  kDoorReach = 3.0f;
+constexpr auto   kDoorGap   = std::chrono::seconds(5);
+constexpr auto   kDoorWait  = std::chrono::seconds(2);
+constexpr uint32 kDoorKey   = 0xD1000;
+
+auto holdDoor(Bot* route, PacketSystem* packets, CCharEntity* PChar, const position_t& pos, const timer::time_point tick) -> bool
+{
+    if (!settingOr<bool>("bots.DOORS", false) || route == nullptr || packets == nullptr || PChar == nullptr || PChar->loc.zone == nullptr || PChar->PAI == nullptr)
+    {
+        return false;
+    }
+
+    const bool blocked = PChar->isDead() || PChar->isCrafting() || PChar->isFishing() || PChar->isMounted() || PChar->m_Costume != 0 ||
+                         PChar->isInEvent() || PChar->isNpcLocked() || PChar->PAI->IsEngaged() ||
+                         (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing));
+    if (blocked)
+    {
+        route->doorWait     = 0;
+        route->doorWaitTarg = 0;
+        return false;
+    }
+
+    if (route->doorWait != 0)
+    {
+        auto*      PDoor = dynamic_cast<CNpcEntity*>(PChar->GetEntity(route->doorWaitTarg, TYPE_NPC));
+        const bool gone  = PDoor == nullptr || PDoor->id != route->doorWait;
+        const bool open  = !gone && PDoor->animation == xi::Animation::OpenDoor;
+        const bool late  = tick - route->doorWaitFrom >= kDoorWait;
+        if (gone || open || late)
+        {
+            route->doorWait     = 0;
+            route->doorWaitTarg = 0;
+        }
+        else
+        {
+            return true;
+        }
+    }
+
+    auto*       PZone = PChar->loc.zone;
+    const float gx    = pos.x - PChar->loc.p.x;
+    const float gz    = pos.z - PChar->loc.p.z;
+    CNpcEntity* PBest = nullptr;
+    float       best  = kDoorReach;
+    PZone->ForEachNpc(
+        [&](CNpcEntity* PNpc)
+        {
+            if (PNpc == nullptr || PNpc->status != xi::Status::Normal || PNpc->PAI == nullptr || !PNpc->PAI->IsSpawned() || PNpc->contentDisabled())
+            {
+                return;
+            }
+            if (PNpc->look.size != MODEL_DOOR || !PNpc->door_id || PNpc->animation != xi::Animation::CloseDoor || PNpc->GetUntargetable() || PNpc->alwaysRelevant())
+            {
+                return;
+            }
+            const float dist = distance(PChar->loc.p, PNpc->loc.p);
+            if (dist > kDoorReach || (PBest != nullptr && dist >= best))
+            {
+                return;
+            }
+            const float dx = PNpc->loc.p.x - PChar->loc.p.x;
+            const float dz = PNpc->loc.p.z - PChar->loc.p.z;
+            if (dx * gx + dz * gz <= 0.0f)
+            {
+                return;
+            }
+            const auto filename = fmt::format("./scripts/zones/{}/npcs/{}.lua", PZone->getName(), PNpc->getName());
+            if (luautils::getCachedFileFunction(filename, "onTrigger").valid())
+            {
+                return;
+            }
+            best  = dist;
+            PBest = PNpc;
+        });
+    if (PBest == nullptr || !throttle(*route, kDoorKey, 0, kDoorGap, tick))
+    {
+        return false;
+    }
+
+    const std::string& doorName = PBest->packetName.empty() ? PBest->getName() : PBest->packetName;
+    ShowInfoFmt("bots: {} opens {} in {}", PChar->getName(), doorName, prettyName(PZone->getName()));
+    sendAction(*route, *packets, GP_CLI_COMMAND_ACTION_ACTIONID::Talk, PBest);
+    route->doorWait     = PBest->id;
+    route->doorWaitTarg = PBest->targid;
+    route->doorWaitFrom = tick;
+    return true;
+}
+
+} // namespace
+
+void walkTo(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick, const std::string_view what, Bot* route, PacketSystem* packets)
+{
+    if (holdDoor(route, packets, PChar, pos, tick))
+    {
+        return;
+    }
     if (!pathGuard())
     {
         moveToward(PChar, pos, within, tick);
