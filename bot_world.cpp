@@ -38,6 +38,13 @@ auto afterEra(const uint16 zoneId) -> bool
 namespace
 {
 
+// A mob with no spawn of its own (scripted, event, fished, or a template never placed) sits at the origin.
+// The origin is often outside the playable map, so it is never a camp.
+auto hasSpawnPoint(const CMobEntity* PMob) -> bool
+{
+    return PMob->m_SpawnPoint.x != 0.0f || PMob->m_SpawnPoint.z != 0.0f;
+}
+
 constexpr auto kFieldZones = static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon);
 
 auto isField(const CZone* PZone) -> bool
@@ -104,7 +111,7 @@ auto spotsFor(const uint8 level, const std::vector<xi::ZoneId>& zones) -> std::v
         PZone->ForEachMob(
             [&](CMobEntity* PMob)
             {
-                if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel <= level + 1)
+                if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel <= level + 1 && hasSpawnPoint(PMob))
                 {
                     spots.push_back(Place{ zone, PMob->m_SpawnPoint });
                 }
@@ -140,7 +147,7 @@ auto findCamps(const uint8 level) -> std::vector<Place>
         PZone->ForEachMob(
             [&](CMobEntity* PMob)
             {
-                if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel + 1 >= level && PMob->m_maxLevel <= level + 2)
+                if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel + 1 >= level && PMob->m_maxLevel <= level + 2 && hasSpawnPoint(PMob))
                 {
                     camps.push_back(Place{ zoneId, PMob->m_SpawnPoint });
                 }

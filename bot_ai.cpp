@@ -4219,6 +4219,13 @@ void weaponSkill(Bot& bot, PacketSystem& packets, const uint16 skillId, const CB
 // A zone another map process runs is not zoned here: that would disappear the bot with nowhere to land.
 void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos)
 {
+    // (0, 0) is the default of an unset position and is usually outside the playable map. Refuse it.
+    if (pos.x == 0.0f && pos.z == 0.0f)
+    {
+        ShowWarningFmt("bots: {} not sent to zone {} at the origin (no real spot)", PChar->getName(), static_cast<uint16>(zone));
+        return;
+    }
+
     // A priced bazaar is cleared with the same packets before the zone change. travel() is called again once that is done.
     if (bazaarHoldZone(PChar, zone, pos))
     {
