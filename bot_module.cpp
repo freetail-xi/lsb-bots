@@ -2014,6 +2014,19 @@ class BotModule : public CPPModule
             }
         }
 
+        // A pool home or saved position at (0,0,0) is off the map. Stand near an NPC or spawn instead, and keep it as the new home.
+        if (PChar->loc.p.x == 0.0f && PChar->loc.p.z == 0.0f)
+        {
+            if (const auto spot = bots::homeSpot(PChar->loc.destination))
+            {
+                PChar->loc.p = *spot;
+                db::preparedStmt("UPDATE bot_pool SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ? AND pos_x = 0 AND pos_z = 0",
+                                 spot->x, spot->y, spot->z, bot.charId);
+                ShowInfoFmt("bots: {} was at the origin of zone {}; moved to {:.1f},{:.1f},{:.1f}", bot.name, static_cast<uint16>(PChar->loc.destination),
+                            spot->x, spot->y, spot->z);
+            }
+        }
+
         PChar->PSession       = bot.session.get();
         PChar->PAI->PathFind  = bots::makePathFind(PChar.get());
         bot.session->PChar    = std::move(PChar);

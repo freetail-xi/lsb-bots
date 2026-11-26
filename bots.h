@@ -750,6 +750,7 @@ auto nearRealPlayer(xi::ZoneId zone, const position_t& pos, float leeway) -> boo
 auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool;    // a real player's fight or claim, or within PLAYER_LEEWAY of one outside the party
 void placeAt(uint32 charId, const Place& place);
 void placeAtHome(uint32 charId);
+auto homeSpot(xi::ZoneId zone) -> std::optional<position_t>; // near a random NPC or mob spawn in the zone, for a character standing at (0,0,0)
 auto playerZones(const std::set<uint32>& botIds) -> std::map<xi::ZoneId, PlayerZone>;
 auto occupiedZones(const std::set<uint32>& botIds) -> std::set<xi::ZoneId>;
 

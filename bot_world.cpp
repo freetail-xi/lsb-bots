@@ -16,6 +16,7 @@
 #include "map/ai/ai_container.h"
 #include "map/entities/char_entity.h"
 #include "map/entities/mob_entity.h"
+#include "map/entities/npc_entity.h"
 #include "map/map_engine.h"
 #include "map/navmesh/navmesh.h"
 #include "map/utils/zoneutils.h"
@@ -23,6 +24,8 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
+#include <vector>
 
 namespace bots
 {
@@ -329,6 +332,46 @@ void placeAt(const uint32 charId, const Place& place)
     db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
                      "WHERE charid = ?",
                      place.zone, place.zone, place.pos.x, place.pos.y, place.pos.z, place.pos.rotation, charId);
+}
+
+// Every bot_pool home was seeded at (0,0,0). A random NPC in town, else a random mob spawn, then a navmesh point near it.
+auto homeSpot(const xi::ZoneId zone) -> std::optional<position_t>
+{
+    auto* PZone = zoneutils::GetZone(zone);
+    if (PZone == nullptr)
+    {
+        return std::nullopt;
+    }
+    std::vector<position_t> anchors;
+    PZone->ForEachNpc(
+        [&](CNpcEntity* PNpc)
+        {
+            if (PNpc->status == xi::Status::Normal && (PNpc->loc.p.x != 0.0f || PNpc->loc.p.z != 0.0f))
+            {
+                anchors.push_back(PNpc->loc.p);
+            }
+        });
+    if (anchors.empty())
+    {
+        PZone->ForEachMob(
+            [&](CMobEntity* PMob)
+            {
+                if (hasSpawnPoint(PMob))
+                {
+                    anchors.push_back(PMob->m_SpawnPoint);
+                }
+            });
+    }
+    if (anchors.empty())
+    {
+        return std::nullopt;
+    }
+    const auto spot = spotNear(zone, anchors[xirand::GetRandomNumber(anchors.size())], 3.0f, 12.0f);
+    if (spot.x == 0.0f && spot.z == 0.0f)
+    {
+        return std::nullopt;
+    }
+    return spot;
 }
 
 void placeAtHome(const uint32 charId)
