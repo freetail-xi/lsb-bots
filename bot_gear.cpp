@@ -1141,7 +1141,10 @@ void prepare(Bot& bot, sol::state& lua)
 void sortBags(Bot& bot, PacketSystem& packets, const timer::time_point tick)
 {
     auto* PChar = bot.entity();
-    if (PChar == nullptr || PChar->status != xi::Status::Normal || tick < bot.nextSort)
+    // A sort is a database transaction per merged pair (M1RV: ~210 ms for a bag of single crystals),
+    // so at most one bot sorts every few seconds across the whole server.
+    static timer::time_point nextAnySort{};
+    if (PChar == nullptr || PChar->status != xi::Status::Normal || tick < bot.nextSort || tick < nextAnySort)
     {
         return;
     }
@@ -1168,6 +1171,8 @@ void sortBags(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     {
         return;
     }
+
+    nextAnySort = tick + std::chrono::seconds(3);
 
     auto packet                                  = makePacket<GP_CLI_COMMAND_ITEM_STACK>();
     packet->as<GP_CLI_COMMAND_ITEM_STACK>()->Category = LOC_INVENTORY;
