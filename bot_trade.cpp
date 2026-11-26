@@ -185,6 +185,7 @@ std::unordered_set<uint16>       gBaits;
 std::unordered_set<uint16>       gFish;
 std::unordered_map<uint16, uint32> gPrice;
 std::vector<Recipe>              gRecipes;
+std::unordered_set<uint16>       gMats[8]; // crystal and ingredients of recipes whose main craft is this one
 
 auto itemName(const uint16 id) -> std::string
 {
@@ -516,7 +517,7 @@ void standUp(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 
 auto busy(const Bot& bot, CCharEntity* PChar) -> bool
 {
-    return bot.citizen || bot.withPlayer || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->PAI == nullptr ||
+    return bot.citizen || bot.withPlayer || bot.shop.has_value() || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->PAI == nullptr ||
            PChar->PAI->IsEngaged() || PChar->inMogHouse() ||
            (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing));
 }
@@ -1140,6 +1141,10 @@ void loadTradeData()
     gFish.clear();
     gPrice.clear();
     gRecipes.clear();
+    for (auto& mats : gMats)
+    {
+        mats.clear();
+    }
 
     const auto areas = db::preparedStmt("SELECT fa.zoneid, fa.areaid, fa.name AS area_name, fa.bound_type, fa.bound_height, "
                                         "fa.bound_radius, fa.bounds, fa.center_x, fa.center_y, fa.center_z, fz.name AS zone_name "
@@ -1257,6 +1262,21 @@ void loadTradeData()
         {
             continue;
         }
+        for (int craft = 0; craft < 8; ++craft)
+        {
+            if (mainCap(recipe, static_cast<uint8>(kCraft0 + craft)) < 0)
+            {
+                continue;
+            }
+            gMats[craft].insert(recipe.crystal);
+            for (const auto itemId : recipe.ingredient)
+            {
+                if (itemId != 0)
+                {
+                    gMats[craft].insert(itemId);
+                }
+            }
+        }
         gRecipes.push_back(recipe);
     }
 
@@ -1267,6 +1287,31 @@ void loadTradeData()
 auto tradeKept(const uint16 itemId) -> bool
 {
     return gRods.contains(itemId) || gBaits.contains(itemId) || gFish.contains(itemId);
+}
+
+auto knownFishingRod(const uint16 itemId) -> bool
+{
+    return gRods.contains(itemId);
+}
+
+auto knownFishingBait(const uint16 itemId) -> bool
+{
+    return gBaits.contains(itemId);
+}
+
+auto ownsCraftMaterial(const Bot& bot, const uint16 itemId) -> bool
+{
+    const auto [main, second] = craftsFor(bot);
+    auto       listed         = [&](const xi::SkillType craft) -> bool
+    {
+        if (craft == xi::SkillType::None)
+        {
+            return false;
+        }
+        const int index = static_cast<int>(craft) - static_cast<int>(kCraft0);
+        return index >= 0 && index <= 7 && gMats[index].contains(itemId);
+    };
+    return listed(main) || listed(second);
 }
 
 void stopFishing(Bot& bot, PacketSystem& packets, const timer::time_point tick, const std::string_view reason)
@@ -1311,6 +1356,10 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     }
     if (gearSlot(PChar, true) == ERROR_SLOTID || gearSlot(PChar, false) == ERROR_SLOTID)
     {
+        if (settingOr<bool>("bots.SHOPPING", true) && shopForFishing(bot, PChar))
+        {
+            return false;
+        }
         ShowInfoFmt("bots: {} has no usable rod or bait", bot.name);
         bot.nextFish = tick + kTradeRest;
         return false;
@@ -1472,6 +1521,141 @@ void stopCrafting(Bot& bot, const timer::time_point tick, const std::string_view
     bot.nextCraft = tick + kTradeRest;
 }
 
+// Enough of one in-band recipe for a few synths. False when something in band can already be made, or nothing is short an item.
+auto craftToBuy(const Bot& bot, CCharEntity* PChar, std::vector<ShopBuy>& wants) -> bool
+{
+    wants.clear();
+    const auto [main, second] = craftsFor(bot);
+    const Recipe* best        = nullptr;
+    uint32        bestCost    = 0xFFFFFFFFu;
+    int           bestCap     = -1;
+    bool          bestMain    = false;
+    bool          anyReady    = false;
+
+    auto scan = [&](const xi::SkillType craft, const bool isMain)
+    {
+        if (craft == xi::SkillType::None || anyReady)
+        {
+            return;
+        }
+        const auto craftId = static_cast<uint8>(craft);
+        const int  level   = levelOf(PChar, craftId);
+        for (const auto& recipe : gRecipes)
+        {
+            if (!inBand(recipe, craftId, level))
+            {
+                continue;
+            }
+            if (canMake(PChar, recipe))
+            {
+                anyReady = true;
+                return;
+            }
+
+            uint16 ids[9]{};
+            uint8  need[9]{};
+            uint8  count = 0;
+            auto   add   = [&](const uint16 itemId)
+            {
+                if (itemId == 0 || count >= 9)
+                {
+                    return;
+                }
+                for (uint8 i = 0; i < count; ++i)
+                {
+                    if (ids[i] == itemId)
+                    {
+                        ++need[i];
+                        return;
+                    }
+                }
+                ids[count]  = itemId;
+                need[count] = 1;
+                ++count;
+            };
+            add(recipe.crystal);
+            for (const auto itemId : recipe.ingredient)
+            {
+                add(itemId);
+            }
+
+            uint32 sum       = 0;
+            bool   shortItem = false;
+            for (uint8 i = 0; i < count; ++i)
+            {
+                if (held(PChar, ids[i]) >= need[i])
+                {
+                    continue;
+                }
+                shortItem     = true;
+                const auto cost = priceOf(ids[i]);
+                sum           = sum > 0xFFFFFFFFu - cost ? 0xFFFFFFFFu : sum + cost;
+            }
+            if (!shortItem)
+            {
+                continue;
+            }
+            const int  cap    = mainCap(recipe, craftId);
+            const bool better = best == nullptr || sum < bestCost || (sum == bestCost && (cap > bestCap || (cap == bestCap && isMain && !bestMain)));
+            if (better)
+            {
+                best     = &recipe;
+                bestCost = sum;
+                bestCap  = cap;
+                bestMain = isMain;
+            }
+        }
+    };
+
+    scan(main, true);
+    if (!anyReady)
+    {
+        scan(second, false);
+    }
+    if (anyReady || best == nullptr)
+    {
+        return false;
+    }
+
+    uint16 ids[9]{};
+    uint8  need[9]{};
+    uint8  count = 0;
+    auto   add   = [&](const uint16 itemId)
+    {
+        if (itemId == 0 || count >= 9)
+        {
+            return;
+        }
+        for (uint8 i = 0; i < count; ++i)
+        {
+            if (ids[i] == itemId)
+            {
+                ++need[i];
+                return;
+            }
+        }
+        ids[count]  = itemId;
+        need[count] = 1;
+        ++count;
+    };
+    add(best->crystal);
+    for (const auto itemId : best->ingredient)
+    {
+        add(itemId);
+    }
+    for (uint8 i = 0; i < count; ++i)
+    {
+        const auto have = held(PChar, ids[i]);
+        const auto want = static_cast<uint32>(need[i]) * 4;
+        if (have >= want)
+        {
+            continue;
+        }
+        wants.push_back(ShopBuy{ ids[i], static_cast<uint16>(std::min<uint32>(want - have, 99)) });
+    }
+    return !wants.empty();
+}
+
 auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (busy(bot, PChar) || bot.gather || bot.fishing || bot.crafting || tick < bot.nextCraft)
@@ -1492,6 +1676,19 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     const auto picked         = pickSynth(PChar, main, second);
     if (!picked.ok)
     {
+        if (settingOr<bool>("bots.SHOPPING", true))
+        {
+            std::vector<ShopBuy> wants;
+            uint16               unsold = 0;
+            if (craftToBuy(bot, PChar, wants) && shopForSupplies(bot, PChar, wants, unsold))
+            {
+                if (unsold != 0)
+                {
+                    rememberGap(bot, unsold);
+                }
+                return false;
+            }
+        }
         if (picked.missing != 0)
         {
             rememberGap(bot, picked.missing);

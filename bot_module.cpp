@@ -557,6 +557,7 @@ class BotModule : public CPPModule
 
         bots::startChat();
         bots::loadTradeData();
+        bots::loadShopData();
 
         // For the !bots and !rotatebots commands (bot_commands.lua).
         lua.set_function("BotsStatus",

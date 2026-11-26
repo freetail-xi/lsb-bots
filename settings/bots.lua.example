@@ -44,6 +44,11 @@ xi.settings.bots =
     FISH_CHANCE          = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a rod and bait the bot can use
     CRAFT_CHANCE         = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a recipe it can make, then it walks to that guild
 
+    -- Buying supplies and selling loot at NPC shops. false leaves fishing, crafting, and the bag purge as they are.
+    SHOPPING         = false, -- A bot short a rod, bait, crystal, or a sold ingredient walks to that NPC and buys it
+    SHOP_GIL_SHARE   = 30,   -- Percent. A buy spends at most this much of the gil the bot is holding
+    SHOP_GIL_RESERVE = 1000, -- Gil left untouched. Below this, the bot does not buy
+
     -- What a bot does with no party. false keeps today's hunt, seek, and in-view gather.
     ACTIVITIES           = true,
     FARM_MINUTES         = 30, -- A material farm ends after this many minutes

@@ -97,7 +97,7 @@ constexpr auto  kGatherRest      = std::chrono::minutes(10); // after a trip, be
 constexpr auto  kActivityGap     = std::chrono::minutes(3);  // a free bot picks an activity at most this often
 constexpr auto  kActivityFor     = std::chrono::minutes(30); // solo and seeking last this long, then the bot picks again
 constexpr auto  kCensusEvery     = std::chrono::minutes(10);
-constexpr int   kBagNearlyFull   = 5; // restock deletes loot once fewer slots than this are free; there is no shop sell
+constexpr int   kBagNearlyFull   = 5; // restock deletes loot once fewer slots than this are free, unless a shop sell can take them
 constexpr uint8 kGatherTrades    = 8;
 constexpr uint8 kGatherFree      = 3; // stop once fewer inventory slots than this are free
 constexpr auto  kHomepointDelay  = std::chrono::seconds(60);
@@ -3159,7 +3159,7 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
         weights.farm += 24;
     }
 
-    // restock throws loot away once the bag is this full. Nothing in the module sells to an NPC, so that trip is skipped.
+    // restock throws loot away once the bag is this full, unless shopping can sell it. Farming and gathering wait.
     const auto slotsFree = freeSlots(PChar);
     if (slotsFree >= 0 && slotsFree < kBagNearlyFull)
     {
@@ -3790,6 +3790,10 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
             break;
         }
         if (startChosen(bot, packets, PChar, which, tick))
+        {
+            return;
+        }
+        if (bot.shop)
         {
             return;
         }
@@ -5183,6 +5187,25 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             return;
         }
 
+        // A free bot buys supplies or sells loot before it picks another activity. A party never reaches this.
+        if (PChar->PParty == nullptr && !bot.citizen)
+        {
+            if (bot.shop)
+            {
+                if (onShopTrip(bot, packets, PChar, tick))
+                {
+                    return;
+                }
+            }
+            else if (!bot.fishing && !bot.crafting && !bot.gather && shopSellIfNeeded(bot, PChar, tick))
+            {
+                if (onShopTrip(bot, packets, PChar, tick))
+                {
+                    return;
+                }
+            }
+        }
+
         // ACTIVITIES: a free bot keeps one activity. The hunt, in-view gather, and seek below are today's path.
         if (activityOwns(bot, PChar))
         {
@@ -5229,7 +5252,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     {
                         return;
                     }
+                    if (bot.shop)
+                    {
+                        return;
+                    }
                     if (!bot.gather && !bot.fishing && startCrafting(bot, PChar, tick) && onCraftingTrip(bot, packets, PChar, botIds, tick))
+                    {
+                        return;
+                    }
+                    if (bot.shop)
                     {
                         return;
                     }

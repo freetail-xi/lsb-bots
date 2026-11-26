@@ -1165,10 +1165,11 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
 
     std::string script;
 
-    // Loot piles up until nothing fits, ammunition and medicine included; bots have no use for it.
+    // Loot piles up until nothing fits, ammunition and medicine included.
     // A gathering, fishing, or crafting trip keeps its yield; the purge comes back once the trip is over.
-    // Fish, rods, and bait stay after that too. The catch is the point of the trip.
-    if (auto* PBag = PChar->getStorage(LOC_INVENTORY); PBag != nullptr && !bot.gather && !bot.fishing && !bot.crafting && PBag->GetFreeSlotsCount() < kBagSpare)
+    // A free bot with shopping on keeps it too, long enough to walk the loot to a vendor. Fish, rods, and bait stay after that.
+    if (auto* PBag = PChar->getStorage(LOC_INVENTORY);
+        PBag != nullptr && !bot.gather && !bot.fishing && !bot.crafting && !shopHoldsLoot(bot, PChar) && PBag->GetFreeSlotsCount() < kBagSpare)
     {
         static const std::set<uint16> kKept = { kEchoDrops, kSilentOil, kPrismPowder, kAutomatonOil, static_cast<uint16>(ITEMID::SHIHEI) };
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)

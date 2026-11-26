@@ -258,6 +258,38 @@ struct CraftTrip
     timer::time_point next{};
 };
 
+// One purchase on a shop trip. qty is how many to ask for, already capped to a stack.
+struct ShopBuy
+{
+    uint16 item{};
+    uint16 qty{};
+};
+
+// A walk to one NPC to buy a short list, or to sell until the bag has room.
+// phase: 0 walking, 1 the shop is in front of them.
+struct ShopTrip
+{
+    bool              selling{};
+    uint8             phase{};
+    uint16            vendor{}; // index into the generated shop table
+    xi::ZoneId        zone{};
+    position_t        spot{};
+    std::string       npcName;
+    bool              guild{};
+    uint32            npcId{};
+    uint16            npcTargid{};
+    uint8             count{};
+    uint8             next{};
+    ShopBuy           line[9]{};
+    uint8             sellFrom{ 1 };
+    uint16            sold{};
+    uint32            earned{};
+    uint32            budget{};
+    uint32            spent{};
+    bool              opened{};
+    timer::time_point until{};
+};
+
 struct Bot
 {
     uint32                      charId{};
@@ -337,6 +369,9 @@ struct Bot
     timer::time_point           nextFish{};      // no new trip before this
     std::optional<CraftTrip>    crafting;        // a crafting trip; empty when not crafting
     timer::time_point           nextCraft{};     // no new trip before this
+    std::optional<ShopTrip>     shop;            // buying supplies or selling loot; empty when not shopping
+    bool                        shopGilNoted{};  // "no gil" has already been logged for this bot
+    bool                        shopNoSell{};    // the last sell could not free the bag; the purge may run
     std::string                 tripReason;      // why the fish or craft trip last stopped; the activity log uses the same words
     Activity                    activity{};      // the free-bot activity, kept until it ends
     timer::time_point           activityUntil{}; // solo, farm, and seeking end by this time
@@ -495,6 +530,17 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool
 auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& botIds, timer::time_point tick) -> bool;
 void stopCrafting(Bot& bot, timer::time_point tick, std::string_view reason);
 auto tradeKept(uint16 itemId) -> bool; // a rod, bait, or fish the bag purge should not throw away
+auto knownFishingRod(uint16 itemId) -> bool;
+auto knownFishingBait(uint16 itemId) -> bool;
+auto ownsCraftMaterial(const Bot& bot, uint16 itemId) -> bool; // an ingredient or crystal of this bot's own craft
+
+// bot_shop.cpp — buy supplies before a fish or craft, and sell loot when the bag is nearly full.
+void loadShopData();
+auto shopForFishing(Bot& bot, CCharEntity* PChar) -> bool; // true when a buy trip started
+auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold) -> bool;
+auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool; // the bag purge waits while a sell can still happen
 
 // bot_citizen.cpp — pool bots who live in one city. CITIZENS 0 leaves every hook dormant.
 auto citizenIds(const std::vector<PoolEntry>& pool) -> std::set<uint32>; // lowest char ids, at most CITIZENS
