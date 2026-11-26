@@ -903,18 +903,19 @@ class BotModule : public CPPModule
                                       static_cast<uint32>(PChar->GetMLevel()) < soloBelow && bots::inStartingArea(PChar->getZone());
                 const bool active = bot.withPlayer || occupied.contains(PChar->getZone()) || activeEverywhere || soloHere;
                 // Before this tick's fights. The first read is a login (catch-up already applied), not a ding.
+                // jobs.job, not GetMLevel: a level sync still plays the level-up, and GetMLevel stays capped.
                 if (!bot.levelSeenSet)
                 {
                     bot.levelSeenSet = true;
-                    bot.levelSeen    = static_cast<uint8>(PChar->GetMLevel());
                     bot.levelJob     = static_cast<uint8>(PChar->GetMJob());
+                    bot.levelSeen    = PChar->jobs.job[bot.levelJob];
                 }
                 timed("think", [&] { bots::think(bot, *packets_, poolIds_, active, now); });
                 if (auto* PNow = bot.entity(); PNow != nullptr)
                 {
                     timed("settle", [&] { bots::settle(bot); });
-                    const auto levelNow = static_cast<uint8>(PNow->GetMLevel());
                     const auto jobNow   = static_cast<uint8>(PNow->GetMJob());
+                    const auto levelNow = PNow->jobs.job[jobNow];
                     // A job change is a new level, not a ding.
                     if (jobNow != bot.levelJob)
                     {

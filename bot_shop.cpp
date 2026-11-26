@@ -59,6 +59,8 @@ namespace
 
 constexpr float  kShopNear   = 5.5f; // talk is accepted out to 6
 constexpr int    kBagRoom    = 5;    // Z1 calls the bag nearly full under this many free slots
+constexpr int    kSellSlots  = 3;    // a vendor trip has to free at least this many slots
+constexpr auto   kSellWait   = std::chrono::minutes(30); // otherwise, don't look again until this
 constexpr auto   kShopCap    = std::chrono::minutes(20);
 constexpr uint16 kWillowRod  = 17391;
 constexpr uint16 kLugworm    = 17395;
@@ -907,6 +909,26 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
 
 auto bazaarCanReach(const Bot& bot, CCharEntity* PChar) -> bool;
 
+// Stacks a vendor would take. Each one is one inventory slot.
+auto sellableSlots(const Bot& bot, CCharEntity* PChar) -> int
+{
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr)
+    {
+        return -1;
+    }
+    int n = 0;
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* PItem = PBag->GetItem(slot);
+        if (PItem != nullptr && !keepItem(bot, PChar, PItem))
+        {
+            ++n;
+        }
+    }
+    return n;
+}
+
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (!shoppingOn() || PChar == nullptr || bot.shop || bot.citizen || PChar->PParty != nullptr || bot.fishing || bot.crafting || bot.gather ||
@@ -921,30 +943,9 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     }
     if (room >= kBagRoom)
     {
-        bot.shopNoSell = false;
+        bot.shopNoSell    = false;
+        bot.shopSellAfter = {};
         return false;
-    }
-    // AH on: do not walk to a vendor when every stack is kept or waiting for the house. AH off leaves this path as it was.
-    if (settingOr<bool>("bots.AH_ENABLED", false))
-    {
-        auto* PBag = PChar->getStorage(LOC_INVENTORY);
-        bool  any  = false;
-        if (PBag != nullptr)
-        {
-            for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
-            {
-                const auto* PItem = PBag->GetItem(slot);
-                if (PItem != nullptr && !keepItem(bot, PChar, PItem))
-                {
-                    any = true;
-                    break;
-                }
-            }
-        }
-        if (!any)
-        {
-            return false;
-        }
     }
     // The same stacks price higher on a bazaar. Leave them for that sit; do not walk them to an NPC.
     // After the sit, still do not vendor them. Vendoring is only the fallback when Jeuno is not loaded yet.
@@ -956,6 +957,25 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
+
+    // One sellable stack among crystals and seals is not a trip. A full bag still goes, for any slot it frees.
+    // A later tick that becomes worth it does not wait out the rest of the backoff.
+    const auto freeing = sellableSlots(bot, PChar);
+    if (freeing < 0)
+    {
+        return false;
+    }
+    const bool worth = freeing >= kSellSlots || (room == 0 && freeing >= 1);
+    if (!worth)
+    {
+        if (tick >= bot.shopSellAfter)
+        {
+            ShowInfoFmt("bots: {} skips shopping: selling would free {} slot{}", bot.name, freeing, freeing == 1 ? "" : "s");
+            bot.shopSellAfter = tick + kSellWait;
+        }
+        return false;
+    }
+    bot.shopSellAfter = {};
 
     int  best  = -1;
     int  score = 0;

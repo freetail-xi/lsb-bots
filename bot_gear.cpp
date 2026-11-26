@@ -1081,6 +1081,11 @@ void prepare(Bot& bot, sol::state& lua)
     if (bot.preparedLevel > 0 && level > bot.preparedLevel)
     {
         noteEvent(bot, fmt::format("reached level {}", level));
+        // Same job only. A job change is a new level, and the tick after think is what decides that.
+        if (bot.levelSeenSet && static_cast<uint8>(PChar->GetMJob()) == bot.levelJob)
+        {
+            bot.leveledAt = timer::now();
+        }
     }
     bot.preparedLevel = level;
 

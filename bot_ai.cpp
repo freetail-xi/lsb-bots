@@ -19,6 +19,7 @@
 #include "map/entities/char_entity.h"
 #include "map/entities/mob_entity.h"
 #include "map/entities/npc_entity.h"
+#include "map/items/transactions/npc_trade.h"
 #include "map/enums/party_kind.h"
 #include "map/event_info.h"
 #include "map/notoriety_container.h"
@@ -1949,11 +1950,42 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
     }
 }
 
-void stopGather(Bot& bot, const timer::time_point tick, const char* reason)
+// A client ends a cutscene with 0x05B, and that handler drops a HELM offer the script never took.
+// Zoning has already dropped the character: nothing is sent from there. An offer that never
+// opened a cutscene has no cancel packet, so it is cleared the same way the event-end handler does.
+void closeGatherHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear)
+    {
+        return;
+    }
+    if (PChar->currentEvent != nullptr && PChar->isInEvent() && PChar->currentEvent->eventId != kEntryEvent)
+    {
+        finishEvent(bot, packets, PChar);
+    }
+    if (PChar->isInEvent())
+    {
+        return;
+    }
+    if (auto* offer = PChar->activeTransaction<NpcTradeTransaction>())
+    {
+        PChar->removeTransaction(offer);
+        if (PChar->TradeContainer != nullptr)
+        {
+            PChar->TradeContainer->Clean();
+        }
+    }
+}
+
+void stopGather(Bot& bot, PacketSystem& packets, const timer::time_point tick, const char* reason)
 {
     if (!bot.gather)
     {
         return;
+    }
+    if (auto* PChar = bot.entity())
+    {
+        closeGatherHold(bot, packets, PChar);
     }
     const bool asActivity = bot.activity == Activity::Gather;
     bot.gather.reset();
@@ -1984,22 +2016,22 @@ void finishGather(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
 
     if (trip.done >= kGatherTrades)
     {
-        stopGather(bot, tick, "8 trades");
+        stopGather(bot, packets, tick, "8 trades");
         return;
     }
     if (tick >= trip.until)
     {
-        stopGather(bot, tick, "5 minutes");
+        stopGather(bot, packets, tick, "5 minutes");
         return;
     }
     if (const auto slots = freeSlots(PChar); slots < 0 || slots < kGatherFree)
     {
-        stopGather(bot, tick, slots < 0 ? "no inventory" : "fewer than 3 free slots");
+        stopGather(bot, packets, tick, slots < 0 ? "no inventory" : "fewer than 3 free slots");
         return;
     }
     if (left <= 0)
     {
-        stopGather(bot, tick, "no tool left");
+        stopGather(bot, packets, tick, "no tool left");
         return;
     }
     trip.tools     = left;
@@ -2141,12 +2173,12 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     }
     if (tick >= trip.until)
     {
-        stopGather(bot, tick, "5 minutes");
+        stopGather(bot, packets, tick, "5 minutes");
         return false;
     }
     if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
     {
-        stopGather(bot, tick, "resting");
+        stopGather(bot, packets, tick, "resting");
         return false;
     }
 
@@ -2160,7 +2192,7 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
             {
                 ShowInfoFmt("bots: {}'s {} broke", bot.name, trip.toolName);
             }
-            stopGather(bot, tick, "no event");
+            stopGather(bot, packets, tick, "no event");
             return false;
         }
         if (helmVisible(PNpc))
@@ -2173,14 +2205,14 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
 
     if (!helmVisible(PNpc))
     {
-        stopGather(bot, tick, PNpc == nullptr ? "point gone" : "point hidden");
+        stopGather(bot, packets, tick, PNpc == nullptr ? "point gone" : "point hidden");
         return false;
     }
 
     const auto have = toolCount(PChar, trip.tool);
     if (have <= 0 && trip.giveTool == 0)
     {
-        stopGather(bot, tick, "no tool left");
+        stopGather(bot, packets, tick, "no tool left");
         return false;
     }
 
@@ -2203,7 +2235,7 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     }
     if (const auto slots = freeSlots(PChar); slots < 0 || slots < kGatherFree)
     {
-        stopGather(bot, tick, slots < 0 ? "no inventory" : "fewer than 3 free slots");
+        stopGather(bot, packets, tick, slots < 0 ? "no inventory" : "fewer than 3 free slots");
         return false;
     }
     if (bot.sitting)
@@ -2213,6 +2245,10 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     }
     if (PChar->isInEvent())
     {
+        if (trip.waiting && PChar->currentEvent != nullptr && PChar->currentEvent->eventId != kEntryEvent)
+        {
+            finishGather(bot, packets, PChar, tick);
+        }
         return true;
     }
 
@@ -2221,7 +2257,7 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     const auto slot = PBag != nullptr ? PBag->SearchItem(trip.tool) : ERROR_SLOTID;
     if (slot == ERROR_SLOTID)
     {
-        stopGather(bot, tick, "no tool left");
+        stopGather(bot, packets, tick, "no tool left");
         return false;
     }
 
@@ -3875,6 +3911,31 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
     wander(bot, packets, PChar, tick);
 }
 
+// The loaded leader, or the name stored for the party when that character is on another map.
+auto partyLeaderName(CParty* PParty) -> std::string
+{
+    if (PParty == nullptr)
+    {
+        return {};
+    }
+    if (const auto* PLead = PParty->GetLeader())
+    {
+        if (!PLead->getName().empty())
+        {
+            return PLead->getName();
+        }
+    }
+    const auto rset = db::preparedStmt("SELECT chars.charname FROM accounts_parties "
+                                       "JOIN chars ON chars.charid = accounts_parties.charid "
+                                       "WHERE accounts_parties.partyid = ? AND (accounts_parties.partyflag & ?) != 0 LIMIT 1",
+                                       PParty->GetPartyID(), PARTY_LEADER);
+    if (rset && rset->rowsCount() && rset->next())
+    {
+        return rset->get<std::string>("charname");
+    }
+    return {};
+}
+
 } // namespace
 
 // True when a farm trip could walk to a loaded mob that drops it. The window is the one startFarm uses.
@@ -4464,7 +4525,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // anything is sent: the point is in the zone they just left.
         if (bot.gather)
         {
-            stopGather(bot, tick, "zoning");
+            stopGather(bot, packets, tick, "zoning");
         }
         return;
     }
@@ -4488,6 +4549,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         if (PChar->isInEvent())
         {
+            // A gather cutscene would otherwise sit here: this return is above the event handler.
+            if (bot.gather && bot.gather->waiting && PChar->currentEvent != nullptr && PChar->currentEvent->eventId != kEntryEvent)
+            {
+                finishGather(bot, packets, PChar, tick);
+            }
             return;
         }
         if (bazaarClearForTravel(bot, packets, PChar))
@@ -4503,12 +4569,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         if (bot.gather)
         {
-            // Close the cutscene while the body is still in the zone. Homepoint is sent further down, after the wait.
-            if (bot.gather->waiting && PChar->isInEvent() && PChar->currentEvent != nullptr && PChar->currentEvent->eventId != kEntryEvent)
-            {
-                finishEvent(bot, packets, PChar);
-            }
-            stopGather(bot, tick, "died");
+            // The body is still in the zone, so the cutscene can be ended. Homepoint is sent further down.
+            stopGather(bot, packets, tick, "died");
         }
         if (bot.fishing)
         {
@@ -4611,11 +4673,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         const bool tradePending = bot.gather->waiting && tick - bot.gather->tradedAt < kGatherEvent;
         if (bot.gather->waiting && !tradePending)
         {
-            stopGather(bot, tick, "no event");
+            stopGather(bot, packets, tick, "no event");
         }
         else if (!tradePending && tick >= bot.gather->until)
         {
-            stopGather(bot, tick, "5 minutes");
+            stopGather(bot, packets, tick, "5 minutes");
         }
     }
 
@@ -4676,10 +4738,17 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         if (bot.notedParty != partyId)
         {
             bot.notedParty = partyId;
-            const auto* PLead = PChar->PParty->GetLeader();
-            const auto  from  = bot.joinedFrom;
-            ShowInfoFmt("bots: {} joins {}'s party (from zone {})", bot.name, PLead != nullptr ? PLead->getName() : "?",
-                        campZoneText(PChar, from != xi::ZoneId{} ? from : PChar->getZone()));
+            const auto leader = partyLeaderName(PChar->PParty);
+            const auto from   = bot.joinedFrom;
+            const auto zone   = campZoneText(PChar, from != xi::ZoneId{} ? from : PChar->getZone());
+            if (leader.empty())
+            {
+                ShowInfoFmt("bots: {} joins party {} (from zone {})", bot.name, partyId, zone);
+            }
+            else
+            {
+                ShowInfoFmt("bots: {} joins {}'s party (from zone {})", bot.name, leader, zone);
+            }
         }
     }
     else if (PChar->PParty == nullptr)
@@ -4735,9 +4804,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 if (found && PChar->id == kickId)
                 {
                     bandLeft.insert(PChar->id);
-                    const auto* PLead = PChar->PParty->GetLeader();
+                    const auto leader = partyLeaderName(PChar->PParty);
                     partySay(bot, "out of the level range");
-                    ShowInfoFmt("bots: {} leaves {}'s party: out of band", bot.name, PLead != nullptr ? PLead->getName() : "?");
+                    if (leader.empty())
+                    {
+                        ShowInfoFmt("bots: {} leaves party {}: out of band", bot.name, PChar->PParty->GetPartyID());
+                    }
+                    else
+                    {
+                        ShowInfoFmt("bots: {} leaves {}'s party: out of band", bot.name, leader);
+                    }
                     leaveParty(bot, packets);
                     return;
                 }
@@ -4752,7 +4828,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.preyDrySince = {};
         if (bot.gather)
         {
-            stopGather(bot, tick, "joined a party");
+            stopGather(bot, packets, tick, "joined a party");
         }
         if (bot.fishing)
         {
@@ -5144,7 +5220,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         if (bot.gather)
         {
-            stopGather(bot, tick, "attacked");
+            stopGather(bot, packets, tick, "attacked");
         }
         if (bot.fishing)
         {
@@ -5266,7 +5342,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         if (bot.gather && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
         {
-            stopGather(bot, tick, "resting");
+            stopGather(bot, packets, tick, "resting");
         }
         return;
     }
