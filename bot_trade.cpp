@@ -2889,7 +2889,7 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     }
     if (distance(PChar->loc.p, trip.spot) > kStandNear)
     {
-        walkTo(PChar, trip.spot, kStandNear, tick, "a guild");
+        walkTo(PChar, trip.spot, kStandNear, tick, "a guild", &bot, &packets);
         return true;
     }
     PChar->PAI->PathFind->Clear();

@@ -112,6 +112,7 @@ xi.settings.bots =
 
     -- Walking. false leaves every path, stand, and floor snap as it is today.
     PATH_GUARD           = false, -- Stuck walks, off-mesh points, crowding, city courtesy, and multi-floor height
+    DOORS                = false, -- A guild, shop, bazaar, or auction walk clicks a closed door it comes within 3 yalms of
 
     PLAYER_LEEWAY        = 40, -- Yalms. Bots leave a real player's mobs alone inside this, and aren't placed this close. They still fight back
 

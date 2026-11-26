@@ -488,6 +488,9 @@ struct Bot
     bool                        egSit{};         // walking to or sitting the Lower Jeuno row for that party
     xi::ZoneId                  joinedFrom{};    // zone it accepted a party invite in, for the join log
     uint32                      notedParty{};    // party id already logged as a join; 0 when it has no party
+    uint32                      doorWait{};      // npc id of a door this walk clicked and is waiting on; 0 when it is not
+    uint16                      doorWaitTarg{};  // that door's targid
+    timer::time_point           doorWaitFrom{};  // when the trigger packet went out
 
     auto entity() const -> CCharEntity*;
 };
@@ -629,7 +632,8 @@ void emote(Bot& bot, PacketSystem& packets, xi::Emote emote, const CBaseEntity* 
 void declineTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // client's cancel. Never agrees to a player trade
 void noteInteraction(std::string_view which);                          // trade, invite, emote, claim, spot, pass. The census counts these
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
-void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {});
+// route and packets are set for a guild, shop, bazaar, or auction walk. DOORS false ignores them.
+void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {}, Bot* route = nullptr, PacketSystem* packets = nullptr);
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();
