@@ -106,6 +106,9 @@ xi.settings.bots =
     CITIZEN_ZONE        = 230, -- The city they live in (Southern San d'Oria)
     CITIZEN_SAY_MINUTES = 4,   -- About how often each citizen speaks in /say, and only with a real player within 30 yalms. 0 turns it off
 
+    -- Walking. false leaves every path, stand, and floor snap as it is today.
+    PATH_GUARD           = false, -- Stuck walks, off-mesh points, crowding, city courtesy, and multi-floor height
+
     PLAYER_LEEWAY        = 40, -- Yalms. Bots leave a real player's mobs alone inside this, and aren't placed this close. They still fight back
     LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
 

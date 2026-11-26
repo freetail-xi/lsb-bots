@@ -574,7 +574,7 @@ void engage(Bot& bot, PacketSystem& packets, const CBaseEntity* PTarget);
 void disengage(Bot& bot, PacketSystem& packets);
 void emote(Bot& bot, PacketSystem& packets, xi::Emote emote, const CBaseEntity* PTarget = nullptr);
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
-void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick);
+void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {});
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();
@@ -638,6 +638,7 @@ auto citizenIds(const std::vector<PoolEntry>& pool) -> std::set<uint32>; // lowe
 void placeCitizen(uint32 charId);                                        // CITIZEN_ZONE, beside a named NPC
 void noteCitizenLogin(uint32 charId);
 void citizenAct(Bot& bot, PacketSystem& packets, timer::time_point tick);
+void citizenSkip(Bot& bot); // PATH_GUARD: give up the current stop and pick another
 void citizenPause(Bot& bot); // a player left the zone: the next walk is staggered again
 void declineInvite(Bot& bot, PacketSystem& packets);
 auto citizenReplyAllowed(const Bot& bot) -> bool; // one model reply per citizen per 20 seconds
@@ -734,9 +735,19 @@ void recruitInvited(uint32 leaderId, timer::time_point now);
 void askHeadOut(CCharEntity* PMember); // a real player's "head out": leave for a camp even under six
 
 // bot_move.cpp
+auto pathGuard() -> bool; // bots.PATH_GUARD, default false. Off: none of the calls below change a walk
 auto makePathFind(CCharEntity* PChar) -> std::unique_ptr<CPathFind>;
 void settle(Bot& bot);
 auto combatSpot(CCharEntity* PChar, CBattleEntity* PTarget, float range) -> std::optional<position_t>;
+// A stand on a ring around `around` (an NPC). Callers use it only while pathGuard() is on.
+auto ringAround(CCharEntity* PChar, const position_t& around) -> position_t;
+// The fitted goal for this walk, or empty when the point was dropped or the walk was given up.
+auto guardWalk(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what) -> std::optional<position_t>;
+auto takeStuck(uint32 charId) -> bool; // true once, the tick after a give-up
+void clearStuck(uint32 charId);        // the errand was dropped; a later walk to a new place may try
+// A step to the side while a real player has been facing this bot, or empty when there is nothing to do.
+auto asideStep(CCharEntity* PChar, timer::time_point tick) -> std::optional<position_t>;
+void notePathCensus(timer::time_point tick);
 
 // bot_world.cpp
 auto afterEra(uint16 zoneId) -> bool; // Abyssea, and zones numbered 256 and up

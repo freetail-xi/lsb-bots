@@ -1809,7 +1809,7 @@ auto seekPrey(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
         }
         if (distance(PChar->loc.p, bot.preySpot->pos) > kPreyNear)
         {
-            walkTo(PChar, bot.preySpot->pos, kPreyNear, tick);
+            walkTo(PChar, bot.preySpot->pos, kPreyNear, tick, "prey");
             return true;
         }
         bot.preySpot.reset();
@@ -1863,7 +1863,7 @@ auto seekPrey(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
 
     bot.preySpot = picked;
     bot.home     = picked->pos;
-    walkTo(PChar, picked->pos, kPreyNear, tick);
+    walkTo(PChar, picked->pos, kPreyNear, tick, "prey");
     return true;
 }
 
@@ -2234,7 +2234,7 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
 
     if (distance(PChar->loc.p, PNpc->loc.p) > kGatherNear)
     {
-        walkTo(PChar, PNpc->loc.p, kGatherNear, tick);
+        walkTo(PChar, PNpc->loc.p, kGatherNear, tick, "a gather point");
         return true;
     }
 
@@ -3114,7 +3114,7 @@ auto goToSpot(Bot& bot, CCharEntity* PChar, const Place& spot, const timer::time
     }
     if (distance(PChar->loc.p, spot.pos) > kPreyNear)
     {
-        walkTo(PChar, spot.pos, kPreyNear, tick);
+        walkTo(PChar, spot.pos, kPreyNear, tick, activityName(bot.activity));
         return true;
     }
     return false;
@@ -3318,7 +3318,7 @@ auto roamStarting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
         }
         if (distance(PChar->loc.p, bot.preySpot->pos) > kPreyNear)
         {
-            walkTo(PChar, bot.preySpot->pos, kPreyNear, tick);
+            walkTo(PChar, bot.preySpot->pos, kPreyNear, tick, "prey");
             return true;
         }
         bot.preySpot.reset();
@@ -3365,7 +3365,7 @@ auto roamStarting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     }
     bot.preySpot = picked;
     bot.home     = picked->pos;
-    walkTo(PChar, picked->pos, kPreyNear, tick);
+    walkTo(PChar, picked->pos, kPreyNear, tick, "prey");
     return true;
 }
 
@@ -3484,7 +3484,7 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         {
             bot.activitySpot = Place{ PChar->getZone(), *stood };
             bot.preyDrySince = tick;
-            walkTo(PChar, *stood, kPreyNear, tick);
+            walkTo(PChar, *stood, kPreyNear, tick, "solo");
             return;
         }
     }
@@ -3608,7 +3608,7 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         return;
     }
     bot.activitySpot = Place{ PChar->getZone(), spotNear(PChar->getZone(), *next, 5.0f, 25.0f) };
-    walkTo(PChar, bot.activitySpot->pos, kPreyNear, tick);
+    walkTo(PChar, bot.activitySpot->pos, kPreyNear, tick, "farm");
 }
 
 auto beginGatherAt(Bot& bot, CCharEntity* PChar, const HelmPick& picked, const timer::time_point tick) -> bool
@@ -3668,7 +3668,7 @@ void runGather(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     }
     if (distance(PChar->loc.p, picked.npc->loc.p) > kGatherNear)
     {
-        walkTo(PChar, picked.npc->loc.p, kGatherNear, tick);
+        walkTo(PChar, picked.npc->loc.p, kGatherNear, tick, "a gather point");
         return;
     }
     if (freeSlots(PChar) < kGatherFree)
@@ -4314,9 +4314,17 @@ void disengage(Bot& bot, PacketSystem& packets)
     sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, bot.entity());
 }
 
-void walkTo(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick)
+void walkTo(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick, const std::string_view what)
 {
-    moveToward(PChar, pos, within, tick);
+    if (!pathGuard())
+    {
+        moveToward(PChar, pos, within, tick);
+        return;
+    }
+    if (const auto goal = guardWalk(PChar, pos, within, tick, what))
+    {
+        moveToward(PChar, *goal, within, tick);
+    }
 }
 
 void weaponSkill(Bot& bot, PacketSystem& packets, const uint16 skillId, const CBaseEntity* PTarget)
@@ -4448,6 +4456,80 @@ void disbandParty(Bot& bot, PacketSystem& packets)
     }
 }
 
+// PATH_GUARD gave the walk up. Drop the errand so the bot picks again. A party walk keeps the block
+// and stands until its own cap (the pull deadline, the head-out timer).
+void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
+{
+    if (!pathGuard() || !takeStuck(bot.charId))
+    {
+        return;
+    }
+
+    // A farm sit has no activity. Ending the clock makes onBazaarSit close it; the spot stays blocked.
+    if (bot.egSit && bot.activity == Activity::None)
+    {
+        bot.activityUntil = tick;
+        return;
+    }
+
+    const bool errand = bot.citizen || bot.shop || bot.fishing || bot.crafting || bot.gather || bot.bazaar || bot.auction || bot.preySpot.has_value() ||
+                        bot.activity != Activity::None;
+    if (!errand)
+    {
+        // Party, pull, and follow walks keep the block and wait out their own timer.
+        return;
+    }
+
+    clearStuck(bot.charId);
+    auto* PChar = bot.entity();
+    if (PChar != nullptr && PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+
+    if (bot.citizen)
+    {
+        citizenSkip(bot);
+    }
+    if (bot.fishing)
+    {
+        stopFishing(bot, packets, tick, "stuck");
+    }
+    if (bot.crafting)
+    {
+        stopCrafting(bot, tick, "stuck");
+    }
+    if (bot.gather)
+    {
+        stopGather(bot, packets, tick, "stuck");
+    }
+    if (bot.shop)
+    {
+        bot.shop.reset();
+        bot.shopSellAfter = tick + std::chrono::minutes(3);
+    }
+    if (bot.preySpot)
+    {
+        bot.preySpot.reset();
+        bot.preyDrySince = {};
+        bot.nextPreyMove = tick + std::chrono::minutes(2);
+    }
+    if (bot.activity != Activity::None)
+    {
+        stopActivity(bot, tick, "stuck");
+    }
+    else if (bot.bazaar)
+    {
+        bazaarRelease(bot.charId);
+        bot.bazaar.reset();
+        bot.activitySpot.reset();
+    }
+    if (bot.nextActivity < tick + std::chrono::minutes(3))
+    {
+        bot.nextActivity = tick + std::chrono::minutes(3);
+    }
+}
+
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
 {
     auto* PChar = bot.entity();
@@ -4568,6 +4650,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         PChar->PAI->PathFind = makePathFind(PChar);
         ShowInfoFmt("bots: {} got its pathfinder back after a charm", bot.name);
     }
+    notePathCensus(tick);
     watchPull(PChar);
 
     // Prices stay up while the bot is still in the zone. Leaving clears them, then the zone change that was waiting runs.
@@ -4974,6 +5057,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.seekingApplied = true;
     }
 
+    abandonStuck(bot, packets, tick);
+
     // Farm lot, yield, and the Jeuno sit. True means this tick does not fight, head out, or hunt.
     // Invites above have already gone out, so a party that is still filling keeps sending them.
     if (egAct(bot, packets, PChar, tick))
@@ -5176,7 +5261,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
         {
-            walkTo(PChar, bot.returnCamp->pos, kHeadOutNear, tick);
+            walkTo(PChar, bot.returnCamp->pos, kHeadOutNear, tick, "camp");
         }
         else if (auto* PLead = leaderOf(PChar);
                  PLead != nullptr && PLead->loc.zone != nullptr && !PLead->isDead() &&
@@ -5359,6 +5444,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
     }
 
+    // A real player standing on the bot in a city: step aside before the routine, the follow, or the errand.
+    if (pathGuard() && PTarget == nullptr && !PChar->PAI->IsEngaged())
+    {
+        if (const auto step = asideStep(PChar, tick))
+        {
+            moveToward(PChar, *step, 0.8f, tick);
+            return;
+        }
+    }
+
     // Townsfolk: the city routine instead of hunt, wander, camp, and follow. A fight above still runs.
     if (bot.citizen)
     {
@@ -5386,7 +5481,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             if (distance(PChar->loc.p, gathering->spot) > 8.0f)
             {
-                walkTo(PChar, gathering->spot, 4.0f, tick);
+                walkTo(PChar, gathering->spot, 4.0f, tick, "camp");
             }
         }
         else if (!bot.stay && PGuide != nullptr)

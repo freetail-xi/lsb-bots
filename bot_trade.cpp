@@ -1432,7 +1432,7 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
     {
         if (distance(PChar->loc.p, trip.spot) > kStandNear)
         {
-            walkTo(PChar, trip.spot, kStandNear, tick);
+            walkTo(PChar, trip.spot, kStandNear, tick, "fishing");
             trip.phase = kFishWalk;
             return true;
         }
@@ -1737,6 +1737,10 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     if (PChar->getZone() == trip.zone)
     {
         trip.spot   = spotNear(trip.zone, trip.anchor, 1.5f, 3.5f);
+        if (pathGuard())
+        {
+            trip.spot = ringAround(PChar, trip.anchor);
+        }
         trip.placed = true;
     }
 
@@ -1793,11 +1797,15 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     if (!trip.placed)
     {
         trip.spot   = spotNear(trip.zone, trip.anchor, 1.5f, 3.5f);
+        if (pathGuard())
+        {
+            trip.spot = ringAround(PChar, trip.anchor);
+        }
         trip.placed = true;
     }
     if (distance(PChar->loc.p, trip.spot) > kStandNear)
     {
-        walkTo(PChar, trip.spot, kStandNear, tick);
+        walkTo(PChar, trip.spot, kStandNear, tick, "a guild");
         return true;
     }
     PChar->PAI->PathFind->Clear();

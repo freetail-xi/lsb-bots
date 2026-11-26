@@ -1664,7 +1664,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 {
                     return true;
                 }
-                walkTo(PChar, PMob->loc.p, reach - 1.0f, tick);
+                walkTo(PChar, PMob->loc.p, reach - 1.0f, tick, "a monster");
                 return true;
             }
 
@@ -1728,7 +1728,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             }
             if (distance(PChar->loc.p, camp) > kCampReached)
             {
-                walkTo(PChar, camp, kCampReached - 1.0f, tick);
+                walkTo(PChar, camp, kCampReached - 1.0f, tick, "camp");
                 return true;
             }
 

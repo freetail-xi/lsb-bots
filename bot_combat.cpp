@@ -1110,7 +1110,7 @@ auto sing(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::
             return false;
         }
         bot.songWalkUntil = tick + std::chrono::seconds(1);
-        walkTo(PChar, to, within, tick);
+        walkTo(PChar, to, within, tick, "a song");
         return true;
     };
 
