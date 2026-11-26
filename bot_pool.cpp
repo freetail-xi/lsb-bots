@@ -235,14 +235,14 @@ auto loadPool() -> std::vector<PoolEntry>
     {
         FOR_DB_MULTIPLE_RESULTS(rset)
         {
-            const auto charId = rset->get<uint32>("charid");
-            diaryStored[charId] = rset->isNull("diary") ? std::string{} : rset->get<std::string>("diary");
+            const auto charId = rset->template get<uint32>("charid");
+            diaryStored[charId] = rset->isNull("diary") ? std::string{} : rset->template get<std::string>("diary");
             pool.push_back(PoolEntry{
-                .name   = rset->get<std::string>("name"),
+                .name   = rset->template get<std::string>("name"),
                 .charId = charId,
-                .accId  = rset->get<uint32>("accid"),
-                .job    = rset->get<uint8>("mjob"),
-                .level  = rset->get<uint8>("mlvl"),
+                .accId  = rset->template get<uint32>("accid"),
+                .job    = rset->template get<uint8>("mjob"),
+                .level  = rset->template get<uint8>("mlvl"),
             });
         }
     };
@@ -833,11 +833,6 @@ constexpr std::array<const char*, 23> kJobAbbrev = {
     "",    "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD", "DRK", "BST", "BRD", "RNG",
     "SAM", "NIN", "DRG", "SMN", "BLU", "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
 };
-
-auto unixNow() -> uint32
-{
-    return static_cast<uint32>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-}
 
 // Levels per day at this level: the level-20 pace, and fewer once the level is past 20.
 auto levelsPerDay(const uint8 style, const uint8 level) -> double

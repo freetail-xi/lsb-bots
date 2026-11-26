@@ -18,6 +18,7 @@
 #include "data/enums/item_flag.h"
 #include "data/enums/skill_type.h"
 
+#include "map/ai/ai_container.h"
 #include "map/entities/char_entity.h"
 #include "map/enums/chat_message_type.h"
 #include "map/items.h"
