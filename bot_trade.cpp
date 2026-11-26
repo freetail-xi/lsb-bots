@@ -1775,6 +1775,8 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     takeClaim(bot.charId, kClaimArea, (static_cast<uint32>(best->zone) << 8) | bestArea->areaId);
     ShowInfoFmt("bots: {} fishes {} for {} (guide)", bot.name, bot.fishing->zoneName, itemName(best->fishId));
     return 1;
+}
+
 void releaseRod(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 {
     if (PChar != nullptr)
