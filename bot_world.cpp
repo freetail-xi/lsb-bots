@@ -320,6 +320,12 @@ auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
 // The next login lands here; LoadChar reads the position back from the database.
 void placeAt(const uint32 charId, const Place& place)
 {
+    // (0,0,0) is no real spot: a mob or pool row without a position. Keep wherever the character already is.
+    if (place.pos.x == 0.0f && place.pos.z == 0.0f)
+    {
+        ShowWarningFmt("bots: char {} not placed in zone {} at the origin (no real spot)", charId, static_cast<uint16>(place.zone));
+        return;
+    }
     db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
                      "WHERE charid = ?",
                      place.zone, place.zone, place.pos.x, place.pos.y, place.pos.z, place.pos.rotation, charId);
@@ -329,7 +335,7 @@ void placeAtHome(const uint32 charId)
 {
     db::preparedStmt("UPDATE chars c JOIN bot_pool b ON b.charid = c.charid "
                      "SET c.pos_zone = b.zone, c.pos_prevzone = b.zone, c.pos_x = b.pos_x, c.pos_y = b.pos_y, c.pos_z = b.pos_z, "
-                     "c.pos_rot = b.pos_rot, c.moghouse = 0, c.boundary = 0 WHERE c.charid = ?",
+                     "c.pos_rot = b.pos_rot, c.moghouse = 0, c.boundary = 0 WHERE c.charid = ? AND (b.pos_x <> 0 OR b.pos_z <> 0)",
                      charId);
 }
 

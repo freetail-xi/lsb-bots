@@ -3276,6 +3276,11 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
     {
         weights.farm = 0;
     }
+    // The server refuses every cast while fishing is off (map.FISHING_ENABLE, false upstream) or under its level.
+    if (!settings::get<bool>("map.FISHING_ENABLE") || PChar->GetMLevel() < settings::get<uint8>("map.FISHING_MIN_LEVEL"))
+    {
+        weights.fish = 0;
+    }
     // A bazaar sit is only a choice after fish, craft, or gather left something the packets can price.
     if (!bazaarOn() || !bot.bazaarOffer)
     {
