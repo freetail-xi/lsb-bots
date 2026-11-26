@@ -880,6 +880,13 @@ auto supportFor(const CCharEntity* PChar, const JobPlan& plan, const uint8 mainJ
     {
         return 0;
     }
+    // A sub never gains experience, so a fresh level-1 support job would replace a working sub for good.
+    // Keep the current sub while it is higher; the support job takes over once it has been levelled as a main.
+    const auto current = static_cast<uint8>(PChar->GetSJob());
+    if (current != 0 && current != mainJob && current != sub && storedLevel(PChar, current) > storedLevel(PChar, sub))
+    {
+        return 0;
+    }
     return sub;
 }
 
