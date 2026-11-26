@@ -1775,6 +1775,12 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     takeClaim(bot.charId, kClaimArea, (static_cast<uint32>(best->zone) << 8) | bestArea->areaId);
     ShowInfoFmt("bots: {} fishes {} for {} (guide)", bot.name, bot.fishing->zoneName, itemName(best->fishId));
     return 1;
+void releaseRod(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (PChar != nullptr)
+    {
+        releaseLine(bot, packets, PChar);
+    }
 }
 
 auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
@@ -1852,6 +1858,81 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     return true;
 }
 
+// Another cast in the same water, far enough from the player that they are not standing on it.
+auto shiftCast(const FishTrip& trip, const position_t& avoid) -> std::optional<position_t>
+{
+    const Area* found = nullptr;
+    for (const auto& area : gAreas)
+    {
+        if (area.zone == trip.zone && area.area == trip.area)
+        {
+            found = &area;
+            break;
+        }
+    }
+
+    auto clear = [&](const position_t& pos) -> bool
+    {
+        if (distance(pos, avoid) < 4.0f || distance(pos, trip.spot) < 3.0f)
+        {
+            return false;
+        }
+        return found == nullptr || found->kind == 0 || insideArea(*found, pos);
+    };
+
+    if (found != nullptr && found->kind == 1)
+    {
+        const float reach = found->radius < 4 ? 0.0f : static_cast<float>(found->radius) - 3.0f;
+        const float base  = std::atan2(trip.spot.z - avoid.z, trip.spot.x - avoid.x);
+        for (int step = 0; step < 6; ++step)
+        {
+            const float angle = base + static_cast<float>(step) * 1.0471976f;
+            position_t  pos{};
+            pos.x        = found->center.x + std::cos(angle) * reach;
+            pos.y        = found->center.y;
+            pos.z        = found->center.z + std::sin(angle) * reach;
+            pos.rotation = xirand::GetRandomNumber<uint8>(255);
+            if (clear(pos))
+            {
+                return pos;
+            }
+        }
+    }
+    else if (found != nullptr && found->kind == 2 && found->bounds.size() >= 3)
+    {
+        float sx = 0.0f;
+        float sz = 0.0f;
+        for (const auto& bound : found->bounds)
+        {
+            sx += bound.x;
+            sz += bound.z;
+        }
+        sx /= static_cast<float>(found->bounds.size());
+        sz /= static_cast<float>(found->bounds.size());
+        const float base = std::atan2(trip.spot.z - avoid.z, trip.spot.x - avoid.x);
+        for (int step = 0; step < 6; ++step)
+        {
+            const float angle = base + static_cast<float>(step) * 1.0471976f;
+            position_t  pos{};
+            pos.x        = sx + std::cos(angle) * 6.0f;
+            pos.y        = found->center.y;
+            pos.z        = sz + std::sin(angle) * 6.0f;
+            pos.rotation = xirand::GetRandomNumber<uint8>(255);
+            if (insideArea(*found, pos) && clear(pos))
+            {
+                return pos;
+            }
+        }
+    }
+
+    const auto nearby = spotNear(trip.zone, trip.spot, 4.0f, 12.0f);
+    if (clear(nearby))
+    {
+        return nearby;
+    }
+    return std::nullopt;
+}
+
 auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>&, const timer::time_point tick) -> bool
 {
     if (!bot.fishing)
@@ -1890,6 +1971,29 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
             travel(PChar, trip.zone, trip.spot);
         }
         return true;
+    }
+
+    // A real player on the cast. Reel in first, then another spot in the same water. INTERACTIONS off never looks.
+    if (interactionsOn())
+    {
+        if (const auto* POn = realPlayerAt(trip.zone, trip.spot, 2.0f))
+        {
+            if (PChar->isFishing())
+            {
+                releaseLine(bot, packets, PChar);
+                return true;
+            }
+            if (const auto shifted = shiftCast(trip, POn->loc.p))
+            {
+                trip.spot  = *shifted;
+                trip.phase = kFishWalk;
+                if (throttle(bot, 0xE1002u, POn->id, std::chrono::minutes(5), tick))
+                {
+                    ShowInfoFmt("bots: {} yields spot with {}", bot.name, POn->getName());
+                    noteInteraction("spot");
+                }
+            }
+        }
     }
 
     if (trip.phase == kFishWalk || (trip.phase == kFishPause && tick >= trip.next))

@@ -33,6 +33,8 @@
 #include "map/packets/c2s/0x06e_group_solicit_req.h"
 #include "map/packets/c2s/0x06f_group_leave.h"
 #include "map/packets/c2s/0x070_group_breakup.h"
+#include "map/packets/c2s/0x033_trade_res.h"
+#include "map/packets/c2s/0x042_trophy_absence.h"
 #include "map/packets/c2s/0x074_group_solicit_res.h"
 #include "map/packets/c2s/0x0dc_config.h"
 #include "data/enums/emote.h"
@@ -44,6 +46,7 @@
 #include "map/packets/s2c/0x05a_motionmes.h"
 #include "map/packets/s2c/0x11d_partyreq.h"
 #include "map/party.h"
+#include "map/treasure_pool.h"
 #include "map/spell.h"
 #include "map/status_effect_container.h"
 #include "map/map_engine.h"
@@ -313,7 +316,62 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
         auto* PFocus = dynamic_cast<CBattleEntity*>(PChar->GetEntity(static_cast<uint16>(bot.focusTarget & 0xFFF), TYPE_MOB));
         if (PFocus != nullptr && PFocus->id == bot.focusTarget && valid(PFocus))
         {
-            return PFocus;
+            // A player claimed it first, or is standing on it. The party's own claim is still this fight.
+            // INTERACTIONS off keeps the focus until the mob dies, which is the stuck walk onto their pull.
+            if (interactionsOn() && PFocus->objtype == TYPE_MOB)
+            {
+                auto*       PMob = static_cast<CMobEntity*>(PFocus);
+                const auto  owner = PMob->m_OwnerID.isSet() ? PMob->m_OwnerID.UniqueNo : 0;
+                const auto  ours  = [&](const uint32 id) -> bool
+                {
+                    if (id == PChar->id)
+                    {
+                        return true;
+                    }
+                    if (PChar->PParty == nullptr)
+                    {
+                        return false;
+                    }
+                    return std::ranges::any_of(PChar->PParty->members,
+                                               [&](const CBattleEntity* PMember)
+                                               {
+                                                   return PMember != nullptr && PMember->id == id;
+                                               });
+                };
+                const bool taken  = owner != 0 && !ours(owner);
+                const bool nearby = owner == 0 && leaveForPlayers(PChar, PMob);
+                if (taken || nearby)
+                {
+                    const CCharEntity* PWho = nullptr;
+                    if (taken)
+                    {
+                        if (auto* POwner = zoneutils::GetChar(owner); POwner != nullptr && !isPoolChar(POwner->id))
+                        {
+                            PWho = POwner;
+                        }
+                    }
+                    else
+                    {
+                        const float leeway = static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY"));
+                        PWho               = realPlayerAt(PChar->getZone(), PMob->loc.p, leeway);
+                    }
+                    bot.focusTarget = 0;
+                    bot.nextHunt    = {};
+                    if (PWho != nullptr)
+                    {
+                        ShowInfoFmt("bots: {} yields claim with {}", bot.name, PWho->getName());
+                        noteInteraction("claim");
+                    }
+                }
+                else
+                {
+                    return PFocus;
+                }
+            }
+            else
+            {
+                return PFocus;
+            }
         }
         bot.focusTarget = 0;
     }
@@ -2232,9 +2290,32 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
         return false;
     }
 
-    if (distance(PChar->loc.p, PNpc->loc.p) > kGatherNear)
+    // A real player on the point: stand on the far side of it, still inside the trade range.
+    position_t  stand   = PNpc->loc.p;
+    bool        shifted = false;
+    if (interactionsOn())
     {
-        walkTo(PChar, PNpc->loc.p, kGatherNear, tick, "a gather point");
+        if (const auto* POn = realPlayerAt(PChar->getZone(), PNpc->loc.p, 2.0f))
+        {
+            const float dx  = PNpc->loc.p.x - POn->loc.p.x;
+            const float dz  = PNpc->loc.p.z - POn->loc.p.z;
+            const float len = std::sqrt(dx * dx + dz * dz);
+            const float ux  = len < 0.2f ? 1.0f : dx / len;
+            const float uz  = len < 0.2f ? 0.0f : dz / len;
+            stand.x         = PNpc->loc.p.x + ux * 3.5f;
+            stand.z         = PNpc->loc.p.z + uz * 3.5f;
+            shifted         = true;
+            if (distance(PChar->loc.p, stand) > 1.5f && throttle(bot, 0xE1001u, POn->id, std::chrono::minutes(5), tick))
+            {
+                ShowInfoFmt("bots: {} yields spot with {}", bot.name, POn->getName());
+                noteInteraction("spot");
+            }
+        }
+    }
+    const float within = shifted ? 1.5f : kGatherNear;
+    if (distance(PChar->loc.p, stand) > within)
+    {
+        walkTo(PChar, stand, within, tick, "a gather point");
         return true;
     }
 
@@ -3969,6 +4050,138 @@ auto partyLeaderName(CParty* PParty) -> std::string
 
 } // namespace
 
+// Counts for the interactions census. One line every ten minutes, from the first bot of that tick.
+struct InteractCounts
+{
+    int trade{};
+    int invite{};
+    int emote{};
+    int claim{};
+    int spot{};
+    int pass{};
+};
+
+InteractCounts        gInteract{};
+timer::time_point     gInteractNext{};
+
+void noteInteraction(const std::string_view which)
+{
+    if (!interactionsOn())
+    {
+        return;
+    }
+    if (which == "trade")
+    {
+        ++gInteract.trade;
+    }
+    else if (which == "invite")
+    {
+        ++gInteract.invite;
+    }
+    else if (which == "emote")
+    {
+        ++gInteract.emote;
+    }
+    else if (which == "claim")
+    {
+        ++gInteract.claim;
+    }
+    else if (which == "spot")
+    {
+        ++gInteract.spot;
+    }
+    else if (which == "pass")
+    {
+        ++gInteract.pass;
+    }
+}
+
+void flushInteractions(const timer::time_point tick)
+{
+    if (!interactionsOn())
+    {
+        return;
+    }
+    if (gInteractNext == timer::time_point{})
+    {
+        gInteractNext = tick + std::chrono::minutes(10);
+        return;
+    }
+    if (tick < gInteractNext)
+    {
+        return;
+    }
+    ShowInfoFmt("bots: interactions: trade {}, invite {}, emote {}, claim {}, spot {}, pass {}", gInteract.trade, gInteract.invite, gInteract.emote,
+                gInteract.claim, gInteract.spot, gInteract.pass);
+    gInteract     = {};
+    gInteractNext = tick + std::chrono::minutes(10);
+}
+
+// The client's cancel. A bot never sends Make, so a gift cannot move.
+void declineTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (!interactionsOn() || PChar == nullptr || PChar->isInEvent())
+    {
+        return;
+    }
+    if (PChar->TradePending.entity.ActIndex == 0 && PChar->activePlayerTradeTransaction() == nullptr)
+    {
+        return;
+    }
+    auto* POther = PChar->tradePartner();
+    if (POther == nullptr || isPoolChar(POther->id))
+    {
+        return;
+    }
+
+    auto packet = makePacket<GP_CLI_COMMAND_TRADE_RES>();
+    packet->as<GP_CLI_COMMAND_TRADE_RES>()->Kind = static_cast<uint32_t>(GP_CLI_COMMAND_TRADE_RES_KIND::Cancell);
+    send(bot, packets, *packet);
+    ShowInfoFmt("bots: {} declines trade with {}", bot.name, POther->getName());
+    noteInteraction("trade");
+}
+
+// A real player in this party shares the pool. Pass, so a bot does not take the drop by sitting on it.
+void passForPlayer(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (!interactionsOn() || PChar == nullptr || PChar->PParty == nullptr || PChar->PTreasurePool == nullptr || PChar->isInEvent() || PChar->isDead())
+    {
+        return;
+    }
+    const CBattleEntity* PWho = nullptr;
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        if (PMember != nullptr && PMember->objtype == TYPE_PC && !isPoolChar(PMember->id))
+        {
+            PWho = PMember;
+            break;
+        }
+    }
+    if (PWho == nullptr)
+    {
+        return;
+    }
+    const auto& items = PChar->PTreasurePool->getItems();
+    for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
+    {
+        if (items[slot].ID == 0 || PChar->PTreasurePool->hasLottedItem(PChar, slot) || PChar->PTreasurePool->hasPassedItem(PChar, slot))
+        {
+            continue;
+        }
+        auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
+        packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
+        send(bot, packets, *packet);
+        ShowInfoFmt("bots: {} passes loot with {}", bot.name, PWho->getName());
+        noteInteraction("pass");
+        return;
+    }
+}
+
+auto politeEmote(const xi::Emote emote) -> bool
+{
+    return emote == xi::Emote::Wave || emote == xi::Emote::Bow || emote == xi::Emote::Cheer || emote == xi::Emote::Dance;
+}
+
 // True when a farm trip could walk to a loaded mob that drops it. The window is the one startFarm uses.
 // No such mob means the auction house may buy the ingredient instead.
 auto canFarmItem(CCharEntity* PChar, const uint16 itemId) -> bool
@@ -4537,6 +4750,7 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
 
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
 {
+    flushInteractions(tick);
     auto* PChar = bot.entity();
 
     // Only chat and join requests are read; drop the rest without clearPacketList, which also resets the spawn lists.
@@ -4611,13 +4825,24 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             const bool atMe   = target == PChar->id;
             const bool nearby = (target == 0 || target == caster) && PCaster != nullptr && distance(PCaster->loc.p, PChar->loc.p) <= kEmoteNear &&
                                 xirand::GetRandomNumber<uint32>(100) < kEmoteChance;
-            if (PCaster != nullptr && (atMe || nearby))
+            // A targeted wave, bow, cheer, or dance within 10 yalms. Same emote back, after 1-3s. The 5 minute clock is at the send.
+            const bool aimed = interactionsOn() && atMe && politeEmote(theirs);
+            const bool close = PCaster != nullptr && distance(PCaster->loc.p, PChar->loc.p) <= 10.0f;
+            if (aimed && close)
+            {
+                bot.emoteBack   = static_cast<uint8>(theirs);
+                bot.emoteTo     = caster;
+                bot.emoteAt     = tick + std::chrono::milliseconds(xirand::GetRandomNumber(1000, 3001));
+                bot.emotePolite = true;
+            }
+            else if (!aimed && PCaster != nullptr && (atMe || nearby))
             {
                 if (const auto reply = emoteReply(theirs))
                 {
-                    bot.emoteBack = static_cast<uint8>(*reply);
-                    bot.emoteTo   = caster;
-                    bot.emoteAt   = tick + std::chrono::milliseconds(xirand::GetRandomNumber(800, 2500));
+                    bot.emoteBack   = static_cast<uint8>(*reply);
+                    bot.emoteTo     = caster;
+                    bot.emoteAt     = tick + std::chrono::milliseconds(xirand::GetRandomNumber(800, 2500));
+                    bot.emotePolite = false;
                 }
             }
         }
@@ -4630,6 +4855,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 joinRequest = { packet->ref<uint32>(payload + offsetof(Data, UniqueNo)), packet->ref<uint16>(payload + offsetof(Data, ActIndex)) };
             }
         }
+    }
+
+    // A trade request is answered before a zone-out, so the player's window does not sit on a character that just left.
+    if (PChar->loc.zone != nullptr)
+    {
+        declineTrade(bot, packets, PChar);
     }
 
     if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear)
@@ -4969,10 +5200,50 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     else if (PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr)
     {
         // Finish a cast, synth, ability, or weapon skill, then take the invite. Auto-attack can change state, so it accepts as before.
-        if (!(activitiesOn() && PChar->PAI != nullptr && !PChar->PAI->CanChangeState()))
+        // INTERACTIONS also waits out a synth when ACTIVITIES is off, and reels in or closes the bazaar before the accept.
+        const bool casting = PChar->PAI != nullptr && !PChar->PAI->CanChangeState();
+        // A synth cannot change state, so the block below does not run until it finishes. Say so once, while it is still going.
+        if (interactionsOn() && casting && PChar->isCrafting())
         {
+            if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); PFrom != nullptr && !isPoolChar(PFrom->id) &&
+                                                                                        throttle(bot, 0xE2002u, PFrom->id, std::chrono::minutes(1), tick))
+            {
+                ShowInfoFmt("bots: {} ends crafting with {}", bot.name, PFrom->getName());
+                noteInteraction("invite");
+            }
+        }
+        if (!(casting && (activitiesOn() || interactionsOn())))
+        {
+            if (interactionsOn())
+            {
+                auto*      PFrom  = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
+                const bool person = PFrom != nullptr && !isPoolChar(PFrom->id);
+                if (PChar->isFishing())
+                {
+                    releaseRod(bot, packets, PChar);
+                    if (person && throttle(bot, 0xE2001u, PFrom->id, std::chrono::minutes(1), tick))
+                    {
+                        ShowInfoFmt("bots: {} ends fishing with {}", bot.name, PFrom->getName());
+                        noteInteraction("invite");
+                    }
+                    return;
+                }
+                if (PChar->hasBazaar() || PChar->isSettingBazaarPrices)
+                {
+                    bazaarShut(bot, packets, PChar);
+                    if (person && throttle(bot, 0xE2003u, PFrom->id, std::chrono::minutes(1), tick))
+                    {
+                        ShowInfoFmt("bots: {} closes bazaar with {}", bot.name, PFrom->getName());
+                        noteInteraction("invite");
+                    }
+                    if (PChar->hasBazaar() || PChar->isSettingBazaarPrices)
+                    {
+                        return;
+                    }
+                }
+            }
             // The price menu has to close or the bazaar icon stays hidden. The invite is accepted on the next tick.
-            if (PChar->isSettingBazaarPrices)
+            else if (PChar->isSettingBazaarPrices)
             {
                 bazaarCloseMenu(bot, packets, PChar);
                 return;
@@ -4983,6 +5254,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             if (bot.fishing)
             {
+                // The rod was already reeled in on an earlier tick. A walk to the water still ends here, once.
+                if (interactionsOn())
+                {
+                    if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); PFrom != nullptr && !isPoolChar(PFrom->id) &&
+                                                                                                throttle(bot, 0xE2001u, PFrom->id, std::chrono::minutes(1), tick))
+                    {
+                        ShowInfoFmt("bots: {} ends fishing with {}", bot.name, PFrom->getName());
+                        noteInteraction("invite");
+                    }
+                }
                 stopFishing(bot, packets, tick, "party invite");
             }
             if (bot.crafting)
@@ -5066,6 +5347,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     // Farm lot, yield, and the Jeuno sit. True means this tick does not fight, head out, or hunt.
     // Invites above have already gone out, so a party that is still filling keeps sending them.
+    // Pass before the farm lot, so a real player's drop is not also lotted.
+    passForPlayer(bot, packets, PChar);
     if (egAct(bot, packets, PChar, tick))
     {
         return;
@@ -5302,12 +5585,24 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     if (bot.emoteTo != 0 && tick >= bot.emoteAt)
     {
-        if (auto* PTo = zoneutils::GetChar(bot.emoteTo); PTo != nullptr && PTo->getZone() == PChar->getZone() && distance(PTo->loc.p, PChar->loc.p) < 30.0f)
+        const bool polite = bot.emotePolite;
+        const float limit = polite ? 10.0f : 30.0f;
+        if (auto* PTo = zoneutils::GetChar(bot.emoteTo); PTo != nullptr && PTo->getZone() == PChar->getZone() && distance(PTo->loc.p, PChar->loc.p) < limit)
         {
-            PChar->PAI->PathFind->LookAt(PTo->loc.p);
-            emote(bot, packets, static_cast<xi::Emote>(bot.emoteBack), PTo);
+            // Once per player per 5 minutes. A reply that never went out does not start the clock.
+            if (!polite || throttle(bot, 0xE3000u, PTo->id, std::chrono::minutes(5), tick))
+            {
+                PChar->PAI->PathFind->LookAt(PTo->loc.p);
+                emote(bot, packets, static_cast<xi::Emote>(bot.emoteBack), PTo);
+                if (polite && !isPoolChar(PTo->id))
+                {
+                    ShowInfoFmt("bots: {} returns emote with {}", bot.name, PTo->getName());
+                    noteInteraction("emote");
+                }
+            }
         }
-        bot.emoteTo = 0;
+        bot.emoteTo     = 0;
+        bot.emotePolite = false;
     }
 
     // Something attacking a bot left outside a battlefield still gets fought.

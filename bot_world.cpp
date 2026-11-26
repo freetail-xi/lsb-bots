@@ -279,6 +279,27 @@ auto nearRealPlayer(const xi::ZoneId zone, const position_t& pos, const float le
     return near;
 }
 
+// The real player standing within leeway, for a log line. A zone that is not loaded is not "someone".
+auto realPlayerAt(const xi::ZoneId zone, const position_t& pos, const float leeway) -> CCharEntity*
+{
+    auto* PZone = zoneutils::GetZone(zone);
+    if (PZone == nullptr)
+    {
+        return nullptr;
+    }
+
+    CCharEntity* PFound = nullptr;
+    PZone->ForEachChar(
+        [&](CCharEntity* PChar)
+        {
+            if (PFound == nullptr && !isPoolChar(PChar->id) && !PChar->inMogHouse() && distance(pos, PChar->loc.p) < leeway)
+            {
+                PFound = PChar;
+            }
+        });
+    return PFound;
+}
+
 // Leave the mob for a real player who is fighting it or has claimed it, or who is standing within
 // PLAYER_LEEWAY and is not in this character's party. Another bot nearby does not count.
 auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool

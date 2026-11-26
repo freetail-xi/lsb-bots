@@ -2427,6 +2427,13 @@ class BotModule : public CPPModule
                 entry->level = PChar->GetMLevel();
             }
 
+            // A trade window or a bazaar a player still has open is closed with the client's packets before the character goes.
+            if (bots::interactionsOn())
+            {
+                bots::declineTrade(bot, *packets_, PChar);
+                bots::bazaarShut(bot, *packets_, PChar);
+            }
+
             persist::flush(PChar, IsLogout::Yes);
             charutils::SaveCharPosition(PChar);
 
