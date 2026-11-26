@@ -70,6 +70,13 @@ inline auto allianceOn() -> bool
     return settingOr<bool>("bots.ALLIANCE", false);
 }
 
+// Follow a real player's alliance into Sky. Does nothing unless ALLIANCE is also on.
+// Sea is a separate SEA key, later, once Sky follow has been walked.
+inline auto skyOn() -> bool
+{
+    return allianceOn() && settingOr<bool>("bots.SKY", false);
+}
+
 struct PoolEntry
 {
     std::string name;
@@ -432,6 +439,10 @@ struct Bot
     timer::time_point           foughtAt{};      // last tick it was in a fight
     timer::time_point           playerGoneAt{};  // when its party last had no real player in it
     timer::time_point           allianceTrustsAt{}; // alliance invite: first tick trusts were asked to leave; unset when none are out
+    bool                        skyHold{};          // homepointed in Sky; do not travel back in until the follow target shares this zone
+    uint16                      skyFollowZone{};    // Sky zone already logged for this entry
+    uint16                      skyWaitZone{};      // Sky zone already logged as a wait (SKY off)
+    uint32                      skyNotedMob{};      // mob already logged as an engage
     timer::time_point           leaderAwayAt{};  // party leader not on this map since; leave after a wait
     timer::time_point           arrivedAt{};     // logged in from a handoff; the cap waits before dropping them
     timer::time_point           nextChatter{};   // when it may next start a conversation
