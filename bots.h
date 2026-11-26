@@ -327,6 +327,43 @@ struct BazaarTrip
     uint32                 gil{};
 };
 
+// CRAFT_SUPPLY. 0 is no plan. A give-up keeps the recipe on skip for 30 minutes.
+constexpr uint8 kSupplyNpc    = 1;
+constexpr uint8 kSupplyCraft  = 2;
+constexpr uint8 kSupplyGather = 3;
+constexpr uint8 kSupplyFarm   = 4;
+constexpr uint8 kSupplyAh     = 5;
+constexpr uint8 kSupplyNone   = 6;
+
+struct SupplySkip
+{
+    uint32            id{};
+    timer::time_point until{};
+};
+
+// One missing ingredient, worked out once when a craft fails. Empty while CRAFT_SUPPLY is off.
+struct Supply
+{
+    uint8             source{};
+    uint16            item{};
+    uint32            recipe{}; // the synth that was short
+    uint32            via{};    // the intermediate recipe, when source is craft
+    uint16            zone{};   // the gather zone
+    uint8             kind{};   // helmdata kind
+    uint16            tool{};
+    uint32            hold{};   // how many it held when the plan was made
+    timer::time_point until{};
+    SupplySkip        skip[4]{};
+};
+
+// A loaded HELM point that yields the item. kind is helmdata's harvest, excavate, logging, or mining.
+struct SupplySpot
+{
+    xi::ZoneId zone{};
+    uint8      kind{};
+    uint16     tool{};
+};
+
 // A walk to an auction counter, then the delivery box, one listing, and any bids. Empty when the bot is not on one.
 // phase 0 is the walk. The packets run on the tick the bot is standing at the counter.
 struct AuctionTrip
@@ -443,7 +480,8 @@ struct Bot
     timer::time_point           activityMove{};  // solo and farm: earliest walk to another spot
     std::optional<Place>        activitySpot{};  // where the current activity is going
     uint16                      activityCamp{ 0xFFFF }; // kCamps index while soloing a table camp; 0xFFFF otherwise
-    uint16                      wantedItem{};    // a material to farm. A craft that could not be made stores the cheapest missing ingredient here. 0 picks one
+    uint16                      wantedItem{};    // a material to farm. While CRAFT_SUPPLY is off, a failed craft stores its cheapest gap here. A farm or AH plan sets it. 0 picks one
+    Supply                      supply{};        // CRAFT_SUPPLY. Not read or written while that switch is off
     uint16                      farmItem{};      // the item this farm is collecting
     uint8                       farmGoal{};      // stop the farm once the bot holds this many (6-12)
     bool                        egFarm{};        // claimed by an endgame farm party. EG_FARM off never sets this
@@ -574,6 +612,8 @@ auto catchUp(Bot& bot) -> uint8;                  // levels gained while away; 0
 // bot_ai.cpp
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, bool active, timer::time_point tick);
 auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob in this bot's farm window drops it
+auto farmSupplyZone(CCharEntity* PChar, uint16 itemId) -> std::optional<xi::ZoneId>; // where that farm would stand
+auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot>;   // a loaded, safe HELM point that yields it
 void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
 void leaveParty(Bot& bot, PacketSystem& packets);
 void disbandParty(Bot& bot, PacketSystem& packets); // leader breaks the party up; anyone else just leaves
@@ -604,6 +644,8 @@ auto tradeKept(uint16 itemId) -> bool; // a rod, bait, or fish the bag purge sho
 auto knownFishingRod(uint16 itemId) -> bool;
 auto knownFishingBait(uint16 itemId) -> bool;
 auto ownsCraftMaterial(const Bot& bot, uint16 itemId) -> bool; // an ingredient or crystal of this bot's own craft
+void settleSupply(Bot& bot, CCharEntity* PChar, timer::time_point tick); // count a finished CRAFT_SUPPLY plan. No-op while the switch is off
+void supplyCensus(timer::time_point tick);                               // the craft-supply line, and only while the switch is on
 
 // bot_shop.cpp — buy supplies before a fish or craft, and sell loot when the bag is nearly full.
 void loadShopData();
@@ -650,6 +692,7 @@ auto auctionTripOpen() -> bool; // under AH_TRIPS_PER_MINUTE
 auto startAuction(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 void auctionCensus(timer::time_point tick); // the ah line, including while the switch is off
+auto matListed(CCharEntity* PChar, uint16 itemId) -> bool; // AH_BUY, AH_BUY_MATS, and a bid matOffer would place
 
 // bot_citizen.cpp — pool bots who live in one city. CITIZENS 0 leaves every hook dormant.
 auto citizenIds(const std::vector<PoolEntry>& pool) -> std::set<uint32>; // lowest char ids, at most CITIZENS

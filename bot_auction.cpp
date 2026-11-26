@@ -1202,6 +1202,17 @@ void buySome(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 
 } // namespace
 
+// True when matOffer would bid on this stack: AH_BUY, AH_BUY_MATS, a real-player listing, and a price the bid will pay.
+auto matListed(CCharEntity* PChar, const uint16 itemId) -> bool
+{
+    if (!buying() || !settingOr<bool>("bots.AH_BUY_MATS", false) || PChar == nullptr || itemId == 0)
+    {
+        return false;
+    }
+    const auto budget = settingOr<uint32>("bots.AH_BUY_BUDGET", 50000);
+    return offerFor(PChar, itemId, true, budget, false).has_value();
+}
+
 // One stack, one outlet. The auction house takes it when a completed sale or a BaseSell floor can price it
 // and the bot, item, and house caps still have room. Craft and wanted reserves stay in the bag either way,
 // so the purge cannot eat the crystals a synth still needs. The bazaar keeps what it already lists once this
