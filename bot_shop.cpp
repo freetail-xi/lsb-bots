@@ -2020,6 +2020,31 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
         return true;
     }
 
+    // Sitting, and a real player is on this spot: stand and take another one on the row.
+    if (interactionsOn())
+    {
+        if (const auto* POn = realPlayerAt(PChar->getZone(), PChar->loc.p, 2.0f); POn != nullptr && trip.spot < 8)
+        {
+            const auto tried = static_cast<uint8>(trip.tried | static_cast<uint8>(1u << trip.spot));
+            if (const auto next = pickSpot(PChar, PChar->getZone(), tried))
+            {
+                if (bot.sitting)
+                {
+                    setSitting(bot, packets, false);
+                }
+                trip.tried       = tried;
+                trip.spot        = *next;
+                trip.phase       = 0;
+                trip.spotLogged  = false;
+                takeHold(bot.charId, PChar->getZone(), *next);
+                bot.activitySpot = Place{ PChar->getZone(), spotPos(PChar->getZone(), *next) };
+                ShowInfoFmt("bots: {} yields spot with {}", bot.name, POn->getName());
+                noteInteraction("spot");
+                return true;
+            }
+        }
+    }
+
     if (!PChar->hasBazaar())
     {
         gPriced.erase(PChar->id);
@@ -2057,6 +2082,39 @@ void bazaarRelease(const uint32 charId)
 auto bazaarSitting(const Bot& bot, const CCharEntity* PChar) -> bool
 {
     return bot.activity == Activity::Bazaar && bot.bazaar && bot.bazaar->phase >= kPhaseSit && PChar != nullptr && PChar->hasBazaar();
+}
+
+void bazaarShut(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->isInEvent())
+    {
+        return;
+    }
+    if (!PChar->isSettingBazaarPrices && !PChar->hasBazaar())
+    {
+        return;
+    }
+    // Same order a client uses to take the bazaar down: open the price menu, clear every price, publish.
+    if (!PChar->isSettingBazaarPrices && PChar->hasBazaar())
+    {
+        sendMenu(bot, packets);
+    }
+    if (auto* PBag = PChar->getStorage(LOC_INVENTORY); PBag != nullptr)
+    {
+        for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+        {
+            if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && PItem->getCharPrice() != 0)
+            {
+                sendSlotPrice(bot, packets, slot, 0);
+            }
+        }
+    }
+    if (PChar->isSettingBazaarPrices)
+    {
+        sendPublish(bot, packets);
+    }
+    gPriced.erase(PChar->id);
+    gOthers.erase(bot.charId);
 }
 
 void bazaarCloseMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar)

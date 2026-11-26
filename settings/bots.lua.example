@@ -107,6 +107,10 @@ xi.settings.bots =
     CITIZEN_SAY_MINUTES = 4,   -- About how often each citizen speaks in /say, and only with a real player within 30 yalms. 0 turns it off
 
     PLAYER_LEEWAY        = 40, -- Yalms. Bots leave a real player's mobs alone inside this, and aren't placed this close. They still fight back
+
+    -- A real player dealing with a bot: a /trade, an invite during fish/craft/bazaar, a wave, a claimed mob, a spot.
+    -- false leaves every one of those as it was.
+    INTERACTIONS         = false,
     LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
 
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.

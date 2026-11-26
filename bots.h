@@ -58,6 +58,12 @@ auto settingOr(const std::string_view key, const T def) -> T
     return settings::get<T>(key);
 }
 
+// A real player dealing with a bot. false leaves trades, emotes, claims, and spots as they were.
+inline auto interactionsOn() -> bool
+{
+    return settingOr<bool>("bots.INTERACTIONS", false);
+}
+
 struct PoolEntry
 {
     std::string name;
@@ -388,6 +394,7 @@ struct Bot
     uint8                       emoteBack{};     // an emote to answer a player's with, once emoteAt comes
     uint32                      emoteTo{};
     timer::time_point           emoteAt{};
+    bool                        emotePolite{};   // INTERACTIONS: same emote back, once per player per 5 minutes
     std::map<uint64, timer::time_point> attempts; // per action and target, the earliest retry
     std::optional<NukeWatch>    nukeWatch;       // the last nuke, until the enmity it added is known
     std::deque<float>           nukeRatios;      // enmity added over estimated, for the last few nukes
@@ -573,6 +580,8 @@ auto useItem(Bot& bot, PacketSystem& packets, uint16 itemId, const CBaseEntity* 
 void engage(Bot& bot, PacketSystem& packets, const CBaseEntity* PTarget);
 void disengage(Bot& bot, PacketSystem& packets);
 void emote(Bot& bot, PacketSystem& packets, xi::Emote emote, const CBaseEntity* PTarget = nullptr);
+void declineTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // client's cancel. Never agrees to a player trade
+void noteInteraction(std::string_view which);                          // trade, invite, emote, claim, spot, pass. The census counts these
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
 void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick);
 
@@ -581,6 +590,7 @@ void loadTradeData();
 auto startFishing(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& botIds, timer::time_point tick) -> bool;
 void stopFishing(Bot& bot, PacketSystem& packets, timer::time_point tick, std::string_view reason);
+void releaseRod(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // the client's end, then release, while a line is out
 auto startCrafting(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& botIds, timer::time_point tick) -> bool;
 void stopCrafting(Bot& bot, timer::time_point tick, std::string_view reason);
@@ -607,6 +617,7 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::tim
 void bazaarRelease(uint32 charId);
 auto bazaarSitting(const Bot& bot, const CCharEntity* PChar) -> bool; // on the row, with a price set
 void bazaarCloseMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // 0x109, so a party invite can land
+void bazaarShut(Bot& bot, PacketSystem& packets, CCharEntity* PChar);      // zero prices and leave the menu, the packets a client sends to close
 auto bazaarHoldZone(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos) -> bool; // true: travel waits while prices are cleared
 auto bazaarHeldZone(const CCharEntity* PChar) -> std::optional<Place>;
 void bazaarDropHold(uint32 charId);
@@ -747,6 +758,7 @@ auto otherStartingZone(uint8 nation, xi::ZoneId here) -> std::optional<xi::ZoneI
 auto soloPlace(uint8 level, uint8 nation) -> std::optional<Place>; // a spot in that nation's starting zones; nation >= 3 uses all six
 auto spotNear(xi::ZoneId zone, const position_t& around, float minRadius, float maxRadius) -> position_t;
 auto nearRealPlayer(xi::ZoneId zone, const position_t& pos, float leeway) -> bool; // a real player, not a pool bot, within leeway of pos
+auto realPlayerAt(xi::ZoneId zone, const position_t& pos, float leeway) -> CCharEntity*; // that player, or null. A missing zone is null
 auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool;    // a real player's fight or claim, or within PLAYER_LEEWAY of one outside the party
 void placeAt(uint32 charId, const Place& place);
 void placeAtHome(uint32 charId);
