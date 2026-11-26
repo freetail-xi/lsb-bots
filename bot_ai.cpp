@@ -18,9 +18,11 @@
 #include "map/ai/ai_container.h"
 #include "map/ai/helpers/pathfind.h"
 #include "map/autotranslate.h"
+#include "map/alliance.h"
 #include "map/entities/char_entity.h"
 #include "map/entities/mob_entity.h"
 #include "map/entities/npc_entity.h"
+#include "map/entities/trust_entity.h"
 #include "map/items/transactions/npc_trade.h"
 #include "map/enums/party_kind.h"
 #include "map/event_info.h"
@@ -36,6 +38,7 @@
 #include "map/packets/c2s/0x06e_group_solicit_req.h"
 #include "map/packets/c2s/0x06f_group_leave.h"
 #include "map/packets/c2s/0x070_group_breakup.h"
+#include "map/packets/c2s/0x071_group_strike.h"
 #include "map/packets/c2s/0x033_trade_res.h"
 #include "map/packets/c2s/0x041_trophy_entry.h"
 #include "map/packets/c2s/0x042_trophy_absence.h"
@@ -189,12 +192,28 @@ void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 t
     send(bot, packets, *packet);
 }
 
+// Only the party leader may take the party out of an alliance (0x06f_group_leave.cpp).
+void sendAllianceLeave(Bot& bot, PacketSystem& packets)
+{
+    auto packet                                    = makePacket<GP_CLI_COMMAND_GROUP_LEAVE>();
+    packet->as<GP_CLI_COMMAND_GROUP_LEAVE>()->Kind = PartyKind::Alliance;
+    send(bot, packets, *packet);
+}
+
 // A leader breaking up takes the whole party with it; leaving passes the lead on.
+// A party that is in an alliance leaves the alliance first, or the breakup is refused.
 void leaveOrBreakUp(Bot& bot, PacketSystem& packets, const bool breakUp)
 {
     auto* PChar = bot.entity();
     if (breakUp && PChar->PParty->GetLeader() == PChar)
     {
+        // Not gated on ALLIANCE on purpose: if the key is turned off while a party is still allied,
+        // 0x070 alone is refused and the party could never break up (JOB_AL_NOTES.md). A party that
+        // was never in an alliance is unchanged.
+        if (PChar->PParty->m_PAlliance != nullptr)
+        {
+            sendAllianceLeave(bot, packets);
+        }
         noteEvent(bot, "broke up the party");
         auto packet                                      = makePacket<GP_CLI_COMMAND_GROUP_BREAKUP>();
         packet->as<GP_CLI_COMMAND_GROUP_BREAKUP>()->Kind = PartyKind::Party;
@@ -4178,6 +4197,214 @@ auto partyLeaderName(CParty* PParty) -> std::string
     return {};
 }
 
+// One walk of this bot's alliance. Empty when ALLIANCE is off, or this party is not in one.
+struct AllianceLook
+{
+    bool         player{};
+    int          bots{};
+    std::string  name;
+    CCharEntity* mainLeader{};
+};
+
+// The last real player seen in an alliance, so the "continues without" line is logged once.
+struct AllianceStay
+{
+    std::string player;
+    bool        told{};
+    bool        leaderTold{};
+};
+
+std::map<uint32, AllianceStay> allianceStays;
+
+auto lookAlliance(CCharEntity* PChar) -> AllianceLook
+{
+    AllianceLook seen;
+    if (!allianceOn() || PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->m_PAlliance == nullptr)
+    {
+        return seen;
+    }
+    auto* PAlliance = PChar->PParty->m_PAlliance;
+    auto* PMain     = PAlliance->getMainParty();
+    for (auto* PParty : PAlliance->partyList)
+    {
+        if (PParty == nullptr)
+        {
+            continue;
+        }
+        if (PParty == PMain)
+        {
+            seen.mainLeader = dynamic_cast<CCharEntity*>(PParty->GetLeader());
+        }
+        for (const auto* PMember : PParty->members)
+        {
+            if (PMember->objtype != TYPE_PC)
+            {
+                continue;
+            }
+            if (isPoolChar(PMember->id))
+            {
+                ++seen.bots;
+            }
+            else if (!seen.player)
+            {
+                seen.player = true;
+                seen.name   = PMember->getName();
+            }
+        }
+    }
+    return seen;
+}
+
+// The client's Release: talk to the trust (0x01A Talk). The server removes it about two seconds later.
+// Talk is refused while a line is out, a synth is running, or a bazaar menu is open, so those close first.
+void releaseOwnTrusts(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar == nullptr || PChar->PTrusts.empty())
+    {
+        return;
+    }
+    if (PChar->isFishing())
+    {
+        releaseRod(bot, packets, PChar);
+        return;
+    }
+    if (PChar->isCrafting())
+    {
+        stopCrafting(bot, tick, "alliance");
+        return;
+    }
+    if (PChar->hasBazaar() || PChar->isSettingBazaarPrices)
+    {
+        if (interactionsOn())
+        {
+            bazaarShut(bot, packets, PChar);
+        }
+        else
+        {
+            bazaarCloseMenu(bot, packets, PChar);
+        }
+        return;
+    }
+    for (auto* PTrust : PChar->PTrusts)
+    {
+        if (PTrust != nullptr && !PTrust->released())
+        {
+            sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::Talk, PTrust);
+        }
+    }
+}
+
+// True once this party can accept an alliance. Bots release their own trusts first.
+// A trust a real player summoned cannot be released on this path, so the invite is declined.
+auto allianceTrustsClear(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (PChar->PParty == nullptr || !PChar->PParty->HasTrusts())
+    {
+        bot.allianceTrustsAt = {};
+        return true;
+    }
+    releaseOwnTrusts(bot, packets, PChar, tick);
+
+    bool botStill = false;
+    bool other    = false;
+    for (auto* PMember : PChar->PParty->members)
+    {
+        auto* POwner = dynamic_cast<CCharEntity*>(PMember);
+        if (POwner == nullptr || POwner->PTrusts.empty())
+        {
+            continue;
+        }
+        if (isPoolChar(POwner->id))
+        {
+            botStill = true;
+        }
+        else
+        {
+            other = true;
+        }
+    }
+
+    const auto decline = [&](const char* why)
+    {
+        if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); PFrom != nullptr)
+        {
+            ShowInfoFmt("bots: {} declines alliance with {}: {}", bot.name, PFrom->getName(), why);
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} declines an alliance invite: {}", bot.name, why);
+        }
+        declineInvite(bot, packets);
+        bot.allianceTrustsAt = {};
+    };
+    if (other && !botStill)
+    {
+        decline("a party member's trust cannot be released");
+        return false;
+    }
+    if (botStill || other)
+    {
+        if (bot.allianceTrustsAt == timer::time_point{})
+        {
+            bot.allianceTrustsAt = tick;
+        }
+        else if (tick - bot.allianceTrustsAt > std::chrono::seconds(6))
+        {
+            decline(other ? "a party member's trust cannot be released" : "trusts did not release");
+        }
+        return false;
+    }
+    bot.allianceTrustsAt = {};
+    return true;
+}
+
+void kickFromParty(Bot& bot, PacketSystem& packets, const CCharEntity* PVictim)
+{
+    if (PVictim == nullptr)
+    {
+        return;
+    }
+    auto  packet   = makePacket<GP_CLI_COMMAND_GROUP_STRIKE>();
+    auto* kick     = packet->as<GP_CLI_COMMAND_GROUP_STRIKE>();
+    kick->UniqueNo = 0;
+    kick->ActIndex = 0;
+    kick->Kind     = static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_STRIKE_KIND::Party);
+    std::memset(kick->sName, 0, sizeof(kick->sName));
+    const auto& name = PVictim->getName();
+    std::memcpy(kick->sName, name.data(), std::min(name.size(), sizeof(kick->sName)));
+    send(bot, packets, *packet);
+}
+
+// Lowest level bot who is not the leader. On a tie, the one furthest down the member list, who joined last.
+auto spareBot(CCharEntity* PChar) -> CCharEntity*
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return nullptr;
+    }
+    CCharEntity* PSpare = nullptr;
+    int          level  = 0;
+    std::size_t  at     = 0;
+    std::size_t  bestAt = 0;
+    for (auto* PMember : PChar->PParty->members)
+    {
+        const auto index = at++;
+        if (PMember == nullptr || PMember == PChar->PParty->GetLeader() || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+        {
+            continue;
+        }
+        auto*     PBot = static_cast<CCharEntity*>(PMember);
+        const int lv   = static_cast<int>(PBot->GetMLevel());
+        if (PSpare == nullptr || lv < level || (lv == level && index >= bestAt))
+        {
+            PSpare = PBot;
+            level  = lv;
+            bestAt = index;
+        }
+    }
+    return PSpare;
+}
+
 } // namespace
 
 // Counts for the interactions census. One line every ten minutes, from the first bot of that tick.
@@ -5202,6 +5429,16 @@ void leaveParty(Bot& bot, PacketSystem& packets)
     }
 }
 
+void leaveAlliance(Bot& bot, PacketSystem& packets)
+{
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->m_PAlliance == nullptr || PChar->PParty->GetLeader() != PChar)
+    {
+        return;
+    }
+    sendAllianceLeave(bot, packets);
+}
+
 void disbandParty(Bot& bot, PacketSystem& packets)
 {
     if (bot.entity() != nullptr && bot.entity()->PParty != nullptr)
@@ -5565,12 +5802,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     // Bots may party among themselves, but one a real player has left breaks up.
     // A zoning player drops out of the party's member list for a moment, so only a real absence counts.
+    // ALLIANCE: one walk. A real player in any party of the alliance counts, the same as one in this party.
+    const auto company = lookAlliance(PChar);
     if (PChar->PParty == nullptr)
     {
         bot.withPlayer   = false;
         bot.playerGoneAt = {};
     }
-    else if (hasRealPlayer(PChar->PParty, botIds))
+    else if (hasRealPlayer(PChar->PParty, botIds) || company.player)
     {
         if (!bot.withPlayer)
         {
@@ -5583,6 +5822,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     break;
                 }
             }
+            if (with.empty() && company.player)
+            {
+                with = company.name;
+            }
             if (!with.empty())
             {
                 noteEvent(bot, fmt::format("joined a party with {}", with));
@@ -5591,6 +5834,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         bot.withPlayer   = true;
         bot.playerGoneAt = {};
+        if (company.player && PChar->PParty->m_PAlliance != nullptr)
+        {
+            auto& stay      = allianceStays[PChar->PParty->m_PAlliance->m_AllianceID];
+            stay.player     = company.name;
+            stay.told       = false;
+            stay.leaderTold = false;
+        }
     }
     else if (bot.withPlayer)
     {
@@ -5602,14 +5852,66 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             bot.withPlayer   = false;
             bot.playerGoneAt = {};
-            // Time to leave a table camp, and the player is already gone: the party moves on, instead of breaking up.
-            auto*       PLead = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
-            const auto* stay  = PLead != nullptr ? stayOf(PLead->id) : nullptr;
-            if (!(campTableOn() && stay != nullptr && (stay->go || stay->outgrown || stay->offered)))
+            // The alliance keeps its parties. A party that is not in one still breaks up, as before.
+            const bool allied = allianceOn() && PChar->PParty != nullptr && PChar->PParty->m_PAlliance != nullptr;
+            if (allied)
             {
-                leaveOrBreakUp(bot, packets, true);
-                return;
+                auto& stay = allianceStays[PChar->PParty->m_PAlliance->m_AllianceID];
+                if (!stay.told && !stay.player.empty())
+                {
+                    stay.told = true;
+                    ShowInfoFmt("bots: alliance {} continues without {}, {} bots", PChar->PParty->m_PAlliance->m_AllianceID, stay.player, company.bots);
+                }
+                auto*      PLeadNow = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
+                const bool botLeads = PLeadNow != nullptr && isPoolChar(PLeadNow->id);
+                if (!botLeads && !stay.leaderTold && !stay.player.empty())
+                {
+                    uint32 lowest = 0;
+                    bool   found  = false;
+                    for (const auto* PMember : PChar->PParty->members)
+                    {
+                        if (PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+                        {
+                            continue;
+                        }
+                        if (!found || PMember->id < lowest)
+                        {
+                            lowest = PMember->id;
+                            found  = true;
+                        }
+                    }
+                    if (!found || PChar->id == lowest)
+                    {
+                        stay.leaderTold = true;
+                        ShowInfoFmt("bots: {}'s party has no bot leader after {} left", bot.name, stay.player);
+                    }
+                }
             }
+            else
+            {
+                // Time to leave a table camp, and the player is already gone: the party moves on, instead of breaking up.
+                auto*       PLead = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
+                const auto* stay  = PLead != nullptr ? stayOf(PLead->id) : nullptr;
+                if (!(campTableOn() && stay != nullptr && (stay->go || stay->outgrown || stay->offered)))
+                {
+                    leaveOrBreakUp(bot, packets, true);
+                    return;
+                }
+            }
+        }
+    }
+
+    // A free slot after the player has gone is filled by the same recruit loop as a party that is still forming.
+    // atCamp keeps that party off the short-party disband. The alliance stays.
+    if (allianceOn() && !bot.withPlayer && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->m_PAlliance != nullptr)
+    {
+        if (PChar->PParty->members.size() < 6 && recruitFor(PChar) == nullptr)
+        {
+            beginRecruit(PChar, tick);
+        }
+        if (auto* rec = recruitFor(PChar); rec != nullptr && rec->campAvg == 0 && !rec->atCamp)
+        {
+            rec->atCamp = true;
         }
     }
 
@@ -5726,6 +6028,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
 
+    // Each bot releases its own trusts. Only the master can, and the server drops the trust a couple of seconds later.
+    if (allianceOn() && PChar->PParty != nullptr && !PChar->PTrusts.empty())
+    {
+        if (auto* PLead = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
+            PLead != nullptr && PLead->InvitePending.entity.UniqueNo != 0 && PLead->InvitePending.kind == PartyKind::Alliance)
+        {
+            releaseOwnTrusts(bot, packets, PChar, tick);
+        }
+    }
+
     if (bot.citizen)
     {
         bot.invites.clear();
@@ -5734,7 +6046,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             declineInvite(bot, packets);
         }
     }
-    else if (PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr)
+    else if (const bool allianceInvite = allianceOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance &&
+                                         PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->m_PAlliance == nullptr;
+             (PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr) || allianceInvite)
     {
         // Finish a cast, synth, ability, or weapon skill, then take the invite. Auto-attack can change state, so it accepts as before.
         // INTERACTIONS also waits out a synth when ACTIVITIES is off, and reels in or closes the bazaar before the accept.
@@ -5807,6 +6121,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 stopCrafting(bot, tick, "party invite");
             }
+            if (allianceInvite && !allianceTrustsClear(bot, packets, PChar, tick))
+            {
+                return;
+            }
             acceptInvite(bot, packets);
         }
     }
@@ -5834,6 +6152,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         const bool  inBand = PAsk == nullptr || fitsBand(center, lo, hi, static_cast<int>(PAsk->GetMLevel()));
         if (inBand)
         {
+            // A full bot party in an alliance gives its slot to a real player, then invites them.
+            const bool full = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
+            const bool free = PAsk == nullptr || PAsk->PParty == nullptr;
+            if (allianceOn() && full && free && PChar->PParty->m_PAlliance != nullptr && !isPoolChar(joinRequest->first))
+            {
+                if (auto* PDrop = spareBot(PChar))
+                {
+                    kickFromParty(bot, packets, PDrop);
+                    if (PAsk != nullptr)
+                    {
+                        ShowInfoFmt("bots: {} makes room for {}", bot.name, PAsk->getName());
+                    }
+                }
+            }
             invite(bot, packets, joinRequest->first, joinRequest->second);
         }
     }
@@ -5901,6 +6233,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     auto* PLeader = leaderOf(PChar);
     auto* PGuide  = partner(PChar, bot.followId, PLeader);
+    // This party's leader follows the alliance's main-party leader. Everyone else still follows their own leader.
+    if (company.player && PGuide == nullptr && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && company.mainLeader != nullptr &&
+        company.mainLeader != PChar)
+    {
+        PGuide = company.mainLeader;
+    }
     if (bot.citizen)
     {
         bot.focusTarget = 0;
@@ -5940,7 +6278,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         const bool capped  = tick >= bot.returnUntil;
         // A wipe-return stops when a real player is in the party. A head-out they asked for, or a full party, keeps going.
-        if (capped || arrived || (bot.withPlayer && !bot.headingOut) || !bot.returnCamp)
+        // An alliance with a real player does not keep walking to a camp: that leader is followed instead.
+        if (capped || arrived || (bot.withPlayer && !bot.headingOut) || company.player || !bot.returnCamp)
         {
             if (capped && !arrived && !bot.withPlayer && bot.returnCamp)
             {
@@ -5952,11 +6291,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
 
-    if (!bot.citizen)
+    if (!bot.citizen && !company.player)
     {
         joinOuting(bot, PChar, botIds, tick);
         // The camp was picked at an average the party has since left behind. Between fights, pick another.
         // A table camp uses its own hi and the targets still alive, in watchCampLevel.
+        // An alliance with a real player does not pick a camp or head out; its leader follows instead.
         if (!campTableOn())
         {
             if (auto* rec = recruitFor(PChar); rec != nullptr && !rec->farm && rec->atCamp && rec->campAvg > 0 && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
@@ -5975,7 +6315,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Still in the wrong zone for the party being built, or for the camp it is recruiting at. Zone, then walk.
     // Never while walking out or back (returnUntil set): startHeadOut has already set rec->zone to the camp's,
     // and the walk is the point. Only a walk that hit its cap, or a recruit from elsewhere, is zoned.
-    if (const auto* rec = recruitFor(PChar); rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
+    if (const auto* rec = recruitFor(PChar); !company.player && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
                                              !(bot.gather && bot.gather->waiting) && PChar->status == xi::Status::Normal)
     {
         const bool attacked = PTarget != nullptr && PTarget->GetBattleTarget() == PChar;
@@ -6162,7 +6502,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    if (!bot.citizen && pull(bot, packets, PChar, PLeader, tick))
+    if (!bot.citizen && !company.player && pull(bot, packets, PChar, PLeader, tick))
     {
         return;
     }
@@ -6319,7 +6659,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    if (holdGather && gathering != nullptr && PChar->getZone() == gathering->zone)
+    if (!company.player && holdGather && gathering != nullptr && PChar->getZone() == gathering->zone)
     {
         // The leader holds the spot they started at. Everyone else follows them there. Resting already returned above.
         if (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar)
@@ -6336,11 +6676,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (PGuide != nullptr)
     {
-        if (const auto camp = campSpot(PChar))
+        // The party leader in a real player's alliance follows that alliance leader, not the old camp.
+        const bool allianceLead = company.player && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar;
+        if (!allianceLead)
         {
-            if (distance(PChar->loc.p, *camp) > kCampSpread)
+            if (const auto camp = campSpot(PChar))
             {
-                moveToSpot(PChar, spotNear(PChar->getZone(), *camp, 1.5f, kCampSpread - 1.0f), tick);
+                if (distance(PChar->loc.p, *camp) > kCampSpread)
+                {
+                    moveToSpot(PChar, spotNear(PChar->getZone(), *camp, 1.5f, kCampSpread - 1.0f), tick);
+                }
+            }
+            else if (!bot.stay)
+            {
+                follow(PChar, PGuide, tick);
             }
         }
         else if (!bot.stay)
@@ -6348,7 +6697,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             follow(PChar, PGuide, tick);
         }
     }
-    else if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && (campSpot(PChar) || partyReady(PChar)) && autoCamp(PChar, bot.withPlayer))
+    else if (!company.player && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && (campSpot(PChar) || partyReady(PChar)) && autoCamp(PChar, bot.withPlayer))
     {
         // A bot-led party at its camp: the leader stays there and the puller brings the fights in.
         if (const auto camp = campSpot(PChar); camp && distance(PChar->loc.p, *camp) > kCampSpread)
@@ -6356,7 +6705,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             moveToSpot(PChar, spotNear(PChar->getZone(), *camp, 1.5f, kCampSpread - 1.0f), tick);
         }
     }
-    else if (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && partyReady(PChar)))
+    else if (!company.player && (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && partyReady(PChar))))
     {
         // A farm bot waits on its invites, or on the camp walk. It does not hunt or start a solo trip.
         if (bot.egFarm)

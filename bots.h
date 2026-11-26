@@ -64,6 +64,12 @@ inline auto interactionsOn() -> bool
     return settingOr<bool>("bots.INTERACTIONS", false);
 }
 
+// A bot party may join a real player's alliance. false rewrites that invite into a party invite.
+inline auto allianceOn() -> bool
+{
+    return settingOr<bool>("bots.ALLIANCE", false);
+}
+
 struct PoolEntry
 {
     std::string name;
@@ -425,6 +431,7 @@ struct Bot
     uint32                      assistId{};      // told to fight this party member's target instead of the leader's
     timer::time_point           foughtAt{};      // last tick it was in a fight
     timer::time_point           playerGoneAt{};  // when its party last had no real player in it
+    timer::time_point           allianceTrustsAt{}; // alliance invite: first tick trusts were asked to leave; unset when none are out
     timer::time_point           leaderAwayAt{};  // party leader not on this map since; leave after a wait
     timer::time_point           arrivedAt{};     // logged in from a handoff; the cap waits before dropping them
     timer::time_point           nextChatter{};   // when it may next start a conversation
@@ -621,6 +628,7 @@ auto farmSupplyZone(CCharEntity* PChar, uint16 itemId) -> std::optional<xi::Zone
 auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot>;   // a loaded, safe HELM point that yields it
 void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
 void leaveParty(Bot& bot, PacketSystem& packets);
+void leaveAlliance(Bot& bot, PacketSystem& packets); // party leader only: 0x06F Kind Alliance, the party stays
 void disbandParty(Bot& bot, PacketSystem& packets); // leader breaks the party up; anyone else just leaves
 auto inspect(const Bot& bot) -> std::vector<std::string>;
 void castSpell(Bot& bot, PacketSystem& packets, SpellID spellId, const CBaseEntity* PTarget);

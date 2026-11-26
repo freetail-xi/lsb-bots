@@ -15,7 +15,9 @@
 
 #include "map/ai/ai_container.h"
 #include "map/ai/helpers/pathfind.h"
+#include "map/alliance.h"
 #include "map/entities/char_entity.h"
+#include "map/party.h"
 #include "map/map_constants.h"
 #include "map/packet_system.h"
 #include "map/enums/party_kind.h"
@@ -601,7 +603,8 @@ class BotModule : public CPPModule
                                                             }));
     }
 
-    // A real player's invite pulls the bot out of whatever party it's in, so the invite can land.
+    // A real player's party invite pulls the bot out of whatever party it's in, so the invite can land.
+    // An alliance invite is left alone when ALLIANCE is on and this bot already leads a party.
     auto OnIncomingPacket(MapSession* PSession, CCharEntity* PChar, CBasicPacket& packet) -> bool override
     {
         if (!enabled_ || packet.getType() != static_cast<uint16>(PacketC2S::GP_CLI_COMMAND_GROUP_SOLICIT_REQ) || poolIds_.contains(PChar->id))
@@ -627,9 +630,50 @@ class BotModule : public CPPModule
         }
 
         // An invite from a search result goes out as an alliance invite when the target leads a party.
-        // Bots never accept those, so it becomes a party invite.
+        // ALLIANCE off: that is still rewritten to a party invite. On: a bot who leads its party keeps it,
+        // when the inviter is a real player or their party has one. A full alliance loses one bot party first.
         if (invite->Kind == PartyKind::Alliance)
         {
+            auto*      PBot  = it->entity();
+            const bool leads = PBot->PParty != nullptr && PBot->PParty->GetLeader() == PBot;
+            const auto realMember = [](const CBattleEntity* PMember)
+            {
+                return PMember != nullptr && PMember->objtype == TYPE_PC && !bots::isPoolChar(PMember->id);
+            };
+            const bool realSide = !bots::isPoolChar(PChar->id) || (PChar->PParty != nullptr && std::ranges::any_of(PChar->PParty->members, realMember));
+            if (bots::allianceOn() && leads && realSide)
+            {
+                if (PBot->PParty->m_PAlliance == nullptr && PChar->PParty != nullptr && PChar->PParty->m_PAlliance != nullptr && PChar->PParty->m_PAlliance->isFull())
+                {
+                    bots::Bot* leaving = nullptr;
+                    for (auto* PParty : PChar->PParty->m_PAlliance->partyList)
+                    {
+                        if (PParty == nullptr || PParty == PChar->PParty || std::ranges::any_of(PParty->members, realMember))
+                        {
+                            continue;
+                        }
+                        auto* PLeader = dynamic_cast<CCharEntity*>(PParty->GetLeader());
+                        if (PLeader == nullptr)
+                        {
+                            continue;
+                        }
+                        const auto leader = std::ranges::find_if(online_, [&](const bots::Bot& candidate) { return candidate.charId == PLeader->id; });
+                        if (leader == online_.end())
+                        {
+                            continue;
+                        }
+                        leaving = &*leader;
+                        break;
+                    }
+                    if (leaving != nullptr)
+                    {
+                        ShowInfoFmt("bots: {} makes room for {}", leaving->name, PChar->getName());
+                        bots::leaveAlliance(*leaving, *packets_);
+                    }
+                }
+                return false;
+            }
+
             ShowInfoFmt("bots: {}'s alliance invite to {} is taken as a party invite", PChar->getName(), it->name);
             invite->Kind = PartyKind::Party;
         }
