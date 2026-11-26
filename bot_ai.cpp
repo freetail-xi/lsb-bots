@@ -3255,6 +3255,31 @@ auto canHunt(const CCharEntity* PChar) -> bool
     return PChar->GetHPP() >= 80 && (PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 50);
 }
 
+// Passes this path recorded. Party bots never reach noteCensus, so think() calls this too.
+int gLootPasses = 0;
+
+void lootPassCensus(const timer::time_point tick)
+{
+    if (!settingOr<bool>("bots.LOOT_PASS", false))
+    {
+        gLootPasses = 0;
+        return;
+    }
+    static timer::time_point next{};
+    if (next == timer::time_point{})
+    {
+        next = tick + kCensusEvery;
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next = tick + kCensusEvery;
+    ShowInfoFmt("bots: loot pass: {}", gLootPasses);
+    gLootPasses = 0;
+}
+
 void noteCensus(const Bot& bot, const timer::time_point tick)
 {
     static timer::time_point     seenTick{};
@@ -3265,6 +3290,7 @@ void noteCensus(const Bot& bot, const timer::time_point tick)
     {
         auctionCensus(tick);
         supplyCensus(tick);
+        lootPassCensus(tick);
         if (seenTick != timer::time_point{} && seen > 0 && nextLog != timer::time_point{} && tick >= nextLog)
         {
             ShowInfoFmt("bots: free bots: solo {}, farm {}, gather {}, fish {}, craft {}, seeking {}, bazaar {}, auction {}, idle {}", totals[1], totals[2],
@@ -4276,6 +4302,54 @@ void passForPlayer(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     }
 }
 
+// A real player is a member of this treasure pool (party or alliance, whoever the pool lists).
+// One pass a tick, on one slot this bot has not answered. Never a lot. Uncalled while LOOT_PASS is off.
+void passLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    // Dead is allowed on purpose: the server takes a pass from a dead member (0x042 only blocks InEvent),
+    // and a dead bot that never passes stays in the random-award set.
+    if (!settingOr<bool>("bots.LOOT_PASS", false) || PChar == nullptr || PChar->PTreasurePool == nullptr || PChar->isInEvent())
+    {
+        return;
+    }
+    auto*              PPool = PChar->PTreasurePool;
+    const CCharEntity* PWho  = nullptr;
+    for (const auto* PMember : PPool->getMembers())
+    {
+        if (PMember != nullptr && PMember->objtype == TYPE_PC && !isPoolChar(PMember->id))
+        {
+            PWho = PMember;
+            break;
+        }
+    }
+    if (PWho == nullptr)
+    {
+        return;
+    }
+    const auto& items = PPool->getItems();
+    for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
+    {
+        const auto id = items[slot].ID;
+        if (id == 0 || PPool->hasLottedItem(PChar, slot) || PPool->hasPassedItem(PChar, slot))
+        {
+            continue;
+        }
+        auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
+        packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
+        send(bot, packets, *packet);
+        // Refused (still unanswered, same item): stay quiet and try this slot again next tick.
+        if (!PPool->hasPassedItem(PChar, slot) && items[slot].ID == id)
+        {
+            return;
+        }
+        const auto* PItem = xi::items::lookup(id);
+        const auto  item  = PItem != nullptr && !PItem->getName().empty() ? prettyName(PItem->getName()) : std::to_string(id);
+        ShowInfoFmt("bots: {} passes {} for {}", bot.name, item, PWho->getName());
+        ++gLootPasses;
+        return;
+    }
+}
+
 auto politeEmote(const xi::Emote emote) -> bool
 {
     return emote == xi::Emote::Wave || emote == xi::Emote::Bow || emote == xi::Emote::Cheer || emote == xi::Emote::Dance;
@@ -5038,6 +5112,7 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
 {
     flushInteractions(tick);
+    lootPassCensus(tick);
     auto* PChar = bot.entity();
 
     // Only chat and join requests are read; drop the rest without clearPacketList, which also resets the spawn lists.
@@ -5635,7 +5710,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Farm lot, yield, and the Jeuno sit. True means this tick does not fight, head out, or hunt.
     // Invites above have already gone out, so a party that is still filling keeps sending them.
     // Pass before the farm lot, so a real player's drop is not also lotted.
-    passForPlayer(bot, packets, PChar);
+    // LOOT_PASS reads the pool. Off, the own-party pass is unchanged, and this sends nothing.
+    if (settingOr<bool>("bots.LOOT_PASS", false))
+    {
+        passLoot(bot, packets, PChar);
+    }
+    else
+    {
+        passForPlayer(bot, packets, PChar);
+    }
     if (egAct(bot, packets, PChar, tick))
     {
         return;
