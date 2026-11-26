@@ -1141,14 +1141,20 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
                     continue;
                 }
                 const auto* recipe = found->second;
-                const int   crowd  = claimCount(kClaimRecipe, step.recipeId, PChar->id);
+                // Overlapping bands stay in the table. A cap more than 10 above this skill mostly
+                // breaks and does not skill up, so it is never a guide pick.
+                const int cap = mainCap(*recipe, craftId);
+                if (cap < 0 || cap > level + 10)
+                {
+                    continue;
+                }
+                const int crowd = claimCount(kClaimRecipe, step.recipeId, PChar->id);
                 if (crowd >= kGuideRoom)
                 {
                     continue;
                 }
                 if (canMake(PChar, *recipe))
                 {
-                    const int  cap    = mainCap(*recipe, craftId);
                     const bool better = made == nullptr || crowd < madeCrowd ||
                                         (crowd == madeCrowd && (cap > madeCap || (cap == madeCap && recipe->id < made->id)));
                     if (better)

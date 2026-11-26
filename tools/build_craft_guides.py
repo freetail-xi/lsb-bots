@@ -30,8 +30,8 @@ CRAFTS = (
     "cooking",
 )
 
-# Pages that give a level-by-level path. Cooking has no title LIKE '%Cooking%Guide%', so cooking
-# is not taken from these pages either: Catseye's cooking table is skipped on purpose.
+# Pages that give a level-by-level path. Cooking is Cooking With Kage, the rank lists on Cooking,
+# and the cooking table on the Catseye page. Desynth rows are not steps. Guild-point key items are not steps.
 CRAFT_PAGES = {
     "smithing": (
         "Smithing Guide by Byrthnoth",
@@ -65,6 +65,11 @@ CRAFT_PAGES = {
         "Community Alchemy Guide",
         "CatseyeXI Crafting Guide",
     ),
+    "cooking": (
+        "Cooking With Kage",
+        "Cooking",
+        "CatseyeXI Crafting Guide",
+    ),
 }
 
 FISH_PAGES = (
@@ -86,6 +91,8 @@ GUIDE_TITLES = (
     "Alchemy Guide by CubsWoo",
     "Community Alchemy Guide",
     "CatseyeXI Crafting Guide",
+    "Cooking With Kage",
+    "Cooking",
     "CatseyeXI/Fishing Guide",
     "Community Fishing Guide",
     "The Quest Completionist's Guide to Fishing",
@@ -482,7 +489,7 @@ def parse_catseye_crafts(text: str, builder: Builder) -> None:
     # parts[0] is the preamble, then (name, body) pairs.
     for index in range(1, len(parts), 2):
         craft = parts[index].lower()
-        if craft not in CRAFTS or craft == "cooking":
+        if craft not in CRAFTS:
             continue
         body = parts[index + 1]
         rows = re.findall(r"\|\s*(\d+)\s*\n\|\s*\[\[([^\]|#]+)", body)
@@ -498,6 +505,63 @@ def parse_catseye_crafts(text: str, builder: Builder) -> None:
                 builder.add_craft(craft, lo, hi, row[1], "CatseyeXI Crafting Guide")
             prev = cap
             at = nxt
+
+
+def link_name(raw: str) -> str:
+    # [[Page|shown]] keeps the shown item name. A bare link is the page title.
+    raw = raw.strip()
+    if "|" in raw:
+        _target, shown = raw.split("|", 1)
+        shown = shown.strip()
+        if shown:
+            return shown
+    return raw.strip()
+
+
+def parse_cooking_ranks(text: str, builder: Builder, source: str) -> None:
+    # |8-10 \n | [[Recruit]] \n | [[Salmon Sub Sandwich]]
+    for match in re.finditer(
+        r"\|(\d+)\s*-\s*(\d+)\s*\n\|\s*\[\[[^\]]+\]\]\s*\n\|\s*\[\[([^\]|#]+)",
+        text,
+    ):
+        builder.add_craft("cooking", int(match.group(1)), int(match.group(2)), match.group(3).strip(), source)
+
+
+def parse_kage(text: str, builder: Builder) -> None:
+    source = "Cooking With Kage"
+    parse_cooking_ranks(text.split("==Crafts By Level==", 1)[0], builder, source)
+    parts = re.split(r"===Levels\s+(\d+)\s*-\s*(\d+)\s*===", text)
+    for index in range(1, len(parts), 3):
+        lo = int(parts[index])
+        hi = int(parts[index + 1])
+        body = parts[index + 2]
+        for match in re.finditer(r'colspan="3"\|(?:\[\[[^\]]+\]\])*\[\[([^\]|#]+)', body):
+            name = match.group(1).strip()
+            if ":" in name:
+                continue
+            builder.add_craft("cooking", lo, hi, name, source)
+
+
+def parse_cooking_catalog(text: str, builder: Builder) -> None:
+    source = "Cooking"
+    preamble, _, rest = text.partition("= Cooking Crafted Items =")
+    parse_cooking_ranks(preamble, builder, source)
+    for section in re.finditer(r"==\s*[A-Za-z]+\s*\((\d+)\s*-\s*(\d+)\)\s*==(.*?)(?=\n== |\Z)", rest, re.S):
+        lo = int(section.group(1))
+        hi = int(section.group(2))
+        for block in re.findall(r"\{\{Item Synth\b(.*?)\n\}\}", section.group(3), re.S):
+            if re.search(r"desynth", block, re.I):
+                builder.dropped["cooking"].append(f"{source}: {lo}-{hi} is a desynthesis")
+                continue
+            craft = re.search(r"\|Craft Name=\s*([A-Za-z]+)", block)
+            if craft is None or craft.group(1).lower() != "cooking":
+                builder.dropped["cooking"].append(f"{source}: {lo}-{hi} is not a cooking synth")
+                continue
+            item = re.search(r"\|NQ=\s*\[\[([^\]#]+)", block)
+            if item is None:
+                builder.dropped["cooking"].append(f"{source}: {lo}-{hi} names no result")
+                continue
+            builder.add_craft("cooking", lo, hi, link_name(item.group(1)), source)
 
 
 def named(text: str, table: dict[str, object]) -> list[str]:
@@ -611,7 +675,6 @@ def main() -> int:
     cur = con.cursor()
     mirror = cur.execute("SELECT value FROM meta WHERE key = 'last_update'").fetchone()
     mirror_date = mirror[0] if mirror else "unknown"
-    cooking = cur.execute("SELECT title FROM pages WHERE title LIKE '%Cooking%Guide%' ORDER BY title").fetchall()
 
     pages = {}
     for title in GUIDE_TITLES:
@@ -629,6 +692,8 @@ def main() -> int:
     parse_tooltip_ranges(pages["Alchemy Guide by CubsWoo"], "alchemy", builder, "Alchemy Guide by CubsWoo")
     parse_community_alchemy(pages["Community Alchemy Guide"], builder)
     parse_catseye_crafts(pages["CatseyeXI Crafting Guide"], builder)
+    parse_kage(pages["Cooking With Kage"], builder)
+    parse_cooking_catalog(pages["Cooking"], builder)
     parse_catseye_fish(pages["CatseyeXI/Fishing Guide"], builder)
     parse_community_fish(pages["Community Fishing Guide"], builder)
     parse_quest_fish(pages["The Quest Completionist's Guide to Fishing"], builder)
@@ -638,7 +703,8 @@ def main() -> int:
         "// Generated by tools/build_craft_guides.py. Do not edit by hand.",
         f"// Mirror last_update: {mirror_date}.",
         f"// Guides: {titles}.",
-        "// Cooking has no page whose title matches %Cooking%Guide%, so cooking stays on today's pick.",
+        "// Cooking steps are Cooking With Kage, the Cooking rank lists, and the CatseyeXI cooking table.",
+        "// Desynth rows (Desynth != 0) are not steps. Guild-point key items are not steps.",
         "// A craft step is synth_recipes.ID with an empty content_tag. A fish step names a fish, rod,",
         "// bait, and zone from the fishing SQL. Dropped counts are steps the server does not have,",
         "// plus fishing spots that need a mission or key item.",
@@ -722,7 +788,7 @@ def main() -> int:
     out += ["", "} // namespace bots::craftguide", ""]
     (HERE / "bot_craft_guide_data.h").write_text("\n".join(out), encoding="utf-8", newline="\n")
 
-    print(f"mirror {mirror_date}; cooking pages: {[row[0] for row in cooking] or 'none'}")
+    print(f"mirror {mirror_date}")
     print(f"recipes with an empty content tag: {recipe_rows}")
     for craft, symbol in arrays.items():
         print(f"  {craft}: {len(builder.steps[craft])} kept, {len(builder.dropped[craft])} dropped")
