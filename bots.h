@@ -341,10 +341,10 @@ struct Bot
     timer::time_point           nextHeadOut{};   // don't look for a camp to leave town again before this
     bool                        withPlayer{};    // its party has had a real player in it
     uint8                       preparedLevel{}; // level its spells and gear were set for
-    bool                        levelSeenSet{};  // GetMLevel has been read on a tick; that first read is not a level-up
-    uint8                       levelSeen{};     // last main level read on a tick
+    bool                        levelSeenSet{};  // the main job's level has been read on a tick; that first read is not a level-up
+    uint8                       levelSeen{};     // last jobs.job level for levelJob, read on a tick
     uint8                       levelJob{};      // main job levelSeen belongs to
-    timer::time_point           leveledAt{};     // when that level last rose; unset until a level-up
+    timer::time_point           leveledAt{};     // when that job level last rose; unset until a level-up
     bool                        jobSeenLogin{};  // this login has been considered for a job change
     bool                        jobRolledTown{}; // this stay in a town has been considered
     timer::time_point           nextSort{};      // next inventory sort (0x03A) that merges partial stacks
@@ -407,6 +407,7 @@ struct Bot
     std::optional<ShopTrip>     shop;            // buying supplies or selling loot; empty when not shopping
     bool                        shopGilNoted{};  // "no gil" has already been logged for this bot
     bool                        shopNoSell{};    // the last sell could not free the bag; the purge may run
+    timer::time_point           shopSellAfter{}; // a trip that would free too little waits until this
     std::optional<BazaarTrip>   bazaar;          // a Jeuno sit; empty when not on one
     bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list
     bool                        bazaarRicher{};  // that output prices above what an NPC pays

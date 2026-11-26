@@ -20,6 +20,7 @@
 #include "common/database.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/utils.h"
 #include "common/xirand.h"
 
 #include "map/ai/ai_container.h"
@@ -1393,7 +1394,8 @@ auto hearsLevel(const CCharEntity* PSpeaker, const CCharEntity* PChar) -> bool
     {
         return true;
     }
-    return PSpeaker->loc.zone != nullptr && PChar->getZone() == PSpeaker->getZone() && distance(PSpeaker->loc.p, PChar->loc.p) <= kSayRange;
+    // Height ignored: a dune slope is still beside the party, and a 3D check rejects that.
+    return PSpeaker->loc.zone != nullptr && PChar->getZone() == PSpeaker->getZone() && distance(PSpeaker->loc.p, PChar->loc.p, true) <= kSayRange;
 }
 
 // The bot a congratulation is for: whoever levelled most recently, inside the last minute. Citizens stay on their own rules.
@@ -1449,7 +1451,7 @@ auto congratulate(std::vector<Listener>& listeners, CCharEntity* PSpeaker) -> bo
         return false;
     }
 
-    const auto level = static_cast<int>(who->bot->entity()->GetMLevel());
+    const auto level = static_cast<int>(who->bot->levelSeen);
     const auto note  = fmt::format("They're congratulating you on reaching level {}.", level);
     ShowDebugFmt("bots: {} replies to {} ({}) by level-up congrats, level {}", who->bot->name, who->heard.from, channelName(who->heard.kind), level);
 
@@ -1529,7 +1531,7 @@ auto closeSay(const std::vector<Listener>& listeners, CCharEntity* PSpeaker) -> 
         {
             continue;
         }
-        const float away = distance(PChar->loc.p, PSpeaker->loc.p);
+        const float away = distance(PChar->loc.p, PSpeaker->loc.p, true);
         if (away > kCloseSay)
         {
             continue;
@@ -1575,8 +1577,8 @@ auto closeSay(const std::vector<Listener>& listeners, CCharEntity* PSpeaker) -> 
                 {
                     continue;
                 }
-                const float fromSpeaker = distance(PChar->loc.p, PSpeaker->loc.p);
-                if (fromSpeaker <= kCloseSay && distance(PChar->loc.p, POther->loc.p) < fromSpeaker)
+                const float fromSpeaker = distance(PChar->loc.p, PSpeaker->loc.p, true);
+                if (fromSpeaker <= kCloseSay && distance(PChar->loc.p, POther->loc.p, true) < fromSpeaker)
                 {
                     nearer = true;
                 }
