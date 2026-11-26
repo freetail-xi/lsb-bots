@@ -4,6 +4,7 @@
 
 #include "bots.h"
 #include "bot_camps_data.h"
+#include "bot_helm_data.h"
 
 #include "common/database.h"
 #include "common/lua.h"
@@ -1976,6 +1977,10 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
     {
         return;
     }
+    if (auto* PChar = bot.entity())
+    {
+        settleSupply(bot, PChar, tick);
+    }
     const auto which = bot.activity;
     if (which == Activity::Bazaar)
     {
@@ -2798,7 +2803,29 @@ auto pickHelm(CCharEntity* PChar) -> std::optional<HelmSpot>
     return *best;
 }
 
-auto liveHelm(CCharEntity* PChar) -> HelmPick
+auto helmByKind(const uint8 kind) -> const Helm*
+{
+    const char* name = nullptr;
+    switch (kind)
+    {
+        case helmdata::kHarvest:  name = "Harvesting Point"; break;
+        case helmdata::kExcavate: name = "Excavation Point"; break;
+        case helmdata::kLogging:  name = "Logging Point"; break;
+        case helmdata::kMining:   name = "Mining Point"; break;
+        default:                  return nullptr;
+    }
+    for (const auto& point : kHelm)
+    {
+        if (std::string_view(point.name) == name)
+        {
+            return &point;
+        }
+    }
+    return nullptr;
+}
+
+// want limits the point to one HELM kind. Empty keeps today's nearest tool the bot already holds.
+auto liveHelm(CCharEntity* PChar, const char* want) -> HelmPick
 {
     HelmPick best;
     if (PChar->loc.zone == nullptr)
@@ -2810,7 +2837,18 @@ auto liveHelm(CCharEntity* PChar) -> HelmPick
         [&](CNpcEntity* PNpc)
         {
             const auto* kind = helmOf(PNpc);
-            if (kind == nullptr || !helmAllowed(PChar, kind->tool))
+            if (kind == nullptr)
+            {
+                return;
+            }
+            if (want != nullptr)
+            {
+                if (std::string_view(kind->name) != want)
+                {
+                    return;
+                }
+            }
+            else if (!helmAllowed(PChar, kind->tool))
             {
                 return;
             }
@@ -3224,6 +3262,7 @@ void noteCensus(const Bot& bot, const timer::time_point tick)
     if (seenTick != tick)
     {
         auctionCensus(tick);
+        supplyCensus(tick);
         if (seenTick != timer::time_point{} && seen > 0 && nextLog != timer::time_point{} && tick >= nextLog)
         {
             ShowInfoFmt("bots: free bots: solo {}, farm {}, gather {}, fish {}, craft {}, seeking {}, bazaar {}, auction {}, idle {}", totals[1], totals[2],
@@ -3309,6 +3348,7 @@ auto rollActivity(const ActivityWeights& weights) -> Activity
 
 auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
 {
+    settleSupply(bot, PChar, timer::now());
     auto       weights = baseWeights();
     int* const slots[] = { &weights.solo, &weights.farm, &weights.gather, &weights.fish, &weights.craft, &weights.seeking };
     *slots[nameHash(bot.name) % 6] += 10;
@@ -3334,7 +3374,8 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
         weights.seeking += weights.solo;
         weights.solo = 0;
     }
-    if (bot.wantedItem != 0)
+    // An auction plan uses wantedItem for the bid. It is not a farm.
+    if (bot.wantedItem != 0 && !(bot.supply.source == kSupplyAh && settingOr<bool>("bots.CRAFT_SUPPLY", false)))
     {
         weights.farm += 24;
     }
@@ -3383,6 +3424,18 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
         {
             weights.auction = 0;
         }
+    }
+    if (bot.supply.source == kSupplyGather && weights.gather > 0 && settingOr<bool>("bots.CRAFT_SUPPLY", false))
+    {
+        weights.gather += 24;
+    }
+    if (bot.supply.source == kSupplyCraft && settingOr<bool>("bots.CRAFT_SUPPLY", false))
+    {
+        weights.craft += 24;
+    }
+    if (bot.supply.source == kSupplyAh && weights.auction > 0 && settingOr<bool>("bots.CRAFT_SUPPLY", false))
+    {
+        weights.auction += 24;
     }
     return weights;
 }
@@ -3746,7 +3799,16 @@ void runGather(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
         }
         return;
     }
-    const auto picked = liveHelm(PChar);
+    const char* want = nullptr;
+    if (settingOr<bool>("bots.CRAFT_SUPPLY", false) && bot.supply.source == kSupplyGather &&
+        bot.supply.zone == static_cast<uint16>(PChar->getZone()))
+    {
+        if (const auto* kind = helmByKind(bot.supply.kind))
+        {
+            want = kind->name;
+        }
+    }
+    const auto picked = liveHelm(PChar, want);
     if (picked.npc == nullptr)
     {
         stopActivity(bot, tick, "point hidden");
@@ -3871,13 +3933,48 @@ auto startFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
     return false;
 }
 
+// The planned HELM kind, in the planned zone. Today's pickHelm is the caller when there is no plan.
+auto supplyHelmSpot(CCharEntity* PChar, const Bot& bot) -> std::optional<HelmSpot>
+{
+    const auto* kind = helmByKind(bot.supply.kind);
+    if (kind == nullptr || bot.supply.zone == 0)
+    {
+        return std::nullopt;
+    }
+    const auto      zone = static_cast<xi::ZoneId>(bot.supply.zone);
+    const HelmSpot* best = nullptr;
+    float           bestDist = 0.0f;
+    for (const auto& spot : helmSpots())
+    {
+        if (spot.zone != zone || spot.pointName == nullptr || std::string_view(spot.pointName) != kind->name)
+        {
+            continue;
+        }
+        if (zoneutils::GetZone(spot.zone) == nullptr)
+        {
+            continue;
+        }
+        const float dist = PChar->getZone() == spot.zone ? distance(PChar->loc.p, spot.pos) : 0.0f;
+        if (best == nullptr || dist < bestDist)
+        {
+            best     = &spot;
+            bestDist = dist;
+        }
+    }
+    if (best == nullptr)
+    {
+        return std::nullopt;
+    }
+    return *best;
+}
+
 auto startGathering(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (freeSlots(PChar) < kGatherFree)
     {
         return false;
     }
-    const auto helm = pickHelm(PChar);
+    const auto helm = settingOr<bool>("bots.CRAFT_SUPPLY", false) && bot.supply.source == kSupplyGather ? supplyHelmSpot(PChar, bot) : pickHelm(PChar);
     if (!helm || zoneutils::GetZone(helm->zone) == nullptr)
     {
         return false;
@@ -4202,6 +4299,93 @@ auto canFarmItem(CCharEntity* PChar, const uint16 itemId) -> bool
         }
     }
     return false;
+}
+
+// A loaded HELM point whose table drop is this item, skipping a zone whose aggro floor is more than 5 above the bot.
+auto gatherSupply(CCharEntity* PChar, const uint16 itemId) -> std::optional<SupplySpot>
+{
+    if (PChar == nullptr || itemId == 0 || helmdata::kDrops.empty())
+    {
+        return std::nullopt;
+    }
+    const int   level = static_cast<int>(PChar->GetMLevel());
+    const auto& spots = helmSpots();
+    struct ByItem
+    {
+        auto operator()(const helmdata::Drop& row, const uint16 id) const -> bool
+        {
+            return row.item < id;
+        }
+        auto operator()(const uint16 id, const helmdata::Drop& row) const -> bool
+        {
+            return id < row.item;
+        }
+    };
+    const auto range = std::equal_range(helmdata::kDrops.begin(), helmdata::kDrops.end(), itemId, ByItem{});
+    SupplySpot chosen{};
+    int        bestRank = 99;
+    bool       found    = false;
+    for (auto it = range.first; it != range.second; ++it)
+    {
+        const auto& drop = *it;
+        if (drop.floor != 0 && static_cast<int>(drop.floor) > level + 5)
+        {
+            continue;
+        }
+        if (afterEra(drop.zone))
+        {
+            continue;
+        }
+        const auto* kind = helmByKind(drop.kind);
+        if (kind == nullptr)
+        {
+            continue;
+        }
+        bool loaded = false;
+        for (const auto& spot : spots)
+        {
+            if (static_cast<uint16>(spot.zone) == drop.zone && spot.pointName != nullptr && std::string_view(spot.pointName) == kind->name)
+            {
+                loaded = true;
+                break;
+            }
+        }
+        if (!loaded)
+        {
+            continue;
+        }
+        const auto zone = static_cast<xi::ZoneId>(drop.zone);
+        const int  rank = zoneRank(PChar->getZone(), zone);
+        if (!found || rank < bestRank)
+        {
+            found       = true;
+            bestRank    = rank;
+            chosen.zone = zone;
+            chosen.kind = drop.kind;
+            chosen.tool = kind->tool;
+        }
+    }
+    if (!found)
+    {
+        return std::nullopt;
+    }
+    return chosen;
+}
+
+auto farmSupplyZone(CCharEntity* PChar, const uint16 itemId) -> std::optional<xi::ZoneId>
+{
+    if (PChar == nullptr || itemId == 0)
+    {
+        return std::nullopt;
+    }
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(PChar->GetMJob());
+    const auto place = pickFarmPlace(PChar, itemId, level, gaps.first, gaps.second);
+    if (!place)
+    {
+        return std::nullopt;
+    }
+    return place->zone;
 }
 
 auto tableCampActive(const CCharEntity* PChar) -> bool

@@ -1102,9 +1102,51 @@ struct SynthPick
     uint16 missing{};
 };
 
-auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType second) -> SynthPick
+auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType second, const Bot& bot) -> SynthPick
 {
-    SynthPick pick;
+    SynthPick  pick;
+    const bool supplyOn  = settingOr<bool>("bots.CRAFT_SUPPLY", false);
+    const auto supplyNow = timer::now();
+    auto       skipped   = [&](const uint32 id) -> bool
+    {
+        if (!supplyOn || id == 0)
+        {
+            return false;
+        }
+        for (const auto& row : bot.supply.skip)
+        {
+            if (row.id == id && supplyNow < row.until)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (supplyOn && bot.supply.source == kSupplyCraft && bot.supply.via != 0)
+    {
+        const auto found = gRecipeById.find(bot.supply.via);
+        if (found != gRecipeById.end() && canMake(PChar, *found->second))
+        {
+            const auto* made  = found->second;
+            uint8       craft = 0;
+            if (mainCap(*made, static_cast<uint8>(main)) >= 0)
+            {
+                craft = static_cast<uint8>(main);
+            }
+            else if (second != xi::SkillType::None && mainCap(*made, static_cast<uint8>(second)) >= 0)
+            {
+                craft = static_cast<uint8>(second);
+            }
+            if (craft != 0)
+            {
+                pick.ok      = true;
+                pick.craft   = craft;
+                pick.recipe  = *made;
+                pick.missing = 0;
+                return pick;
+            }
+        }
+    }
     uint32    missCost = 0xFFFFFFFFu;
     auto      consider = [&](const xi::SkillType craft)
     {
@@ -1145,6 +1187,10 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
                 // breaks and does not skill up, so it is never a guide pick.
                 const int cap = mainCap(*recipe, craftId);
                 if (cap < 0 || cap > level + 10)
+                {
+                    continue;
+                }
+                if (skipped(step.recipeId))
                 {
                     continue;
                 }
@@ -1212,7 +1258,7 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
         int                        bestCap = -1;
         for (const auto& recipe : gRecipes)
         {
-            if (!inBand(recipe, craftId, level))
+            if (skipped(recipe.id) || !inBand(recipe, craftId, level))
             {
                 continue;
             }
@@ -1368,10 +1414,361 @@ void finishSynth(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     trip.next  = tick + std::chrono::seconds(xirand::GetRandomNumber(3, 7));
 }
 
-auto rememberGap(Bot& bot, const uint16 itemId) -> void
+// CRAFT_SUPPLY tallies. The census line is the only reader while a plan is in progress.
+struct SupplyTally
+{
+    int npc{};
+    int craft{};
+    int gather{};
+    int farm{};
+    int ah{};
+    int none{};
+    int done{};
+    int gave{};
+};
+
+SupplyTally gSupply{};
+
+constexpr auto kSupplyFor = std::chrono::minutes(30);
+
+void clearSupply(Bot& bot)
+{
+    const auto item = bot.supply.item;
+    bot.supply.source = 0;
+    bot.supply.item   = 0;
+    bot.supply.recipe = 0;
+    bot.supply.via    = 0;
+    bot.supply.zone   = 0;
+    bot.supply.kind   = 0;
+    bot.supply.tool   = 0;
+    bot.supply.hold   = 0;
+    bot.supply.until  = {};
+    if (item != 0 && bot.wantedItem == item)
+    {
+        bot.wantedItem = 0;
+    }
+}
+
+void settleSupplyAt(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (bot.supply.item == 0 || bot.supply.source == 0 || !settingOr<bool>("bots.CRAFT_SUPPLY", false))
+    {
+        return;
+    }
+    if (PChar != nullptr && held(PChar, bot.supply.item) > bot.supply.hold)
+    {
+        ++gSupply.done;
+        clearSupply(bot);
+        return;
+    }
+    if (bot.supply.until != timer::time_point{} && tick >= bot.supply.until)
+    {
+        // A "none" plan already counted as given up when it was made.
+        if (bot.supply.source != kSupplyNone)
+        {
+            ++gSupply.gave;
+        }
+        clearSupply(bot);
+    }
+}
+
+void noteSkip(Bot& bot, const uint32 recipeId, const timer::time_point until)
+{
+    if (recipeId == 0)
+    {
+        return;
+    }
+    SupplySkip* slot = nullptr;
+    const auto  now  = timer::now();
+    for (auto& row : bot.supply.skip)
+    {
+        if (row.id == recipeId || row.until <= now)
+        {
+            slot = &row;
+            break;
+        }
+    }
+    if (slot == nullptr)
+    {
+        slot = &bot.supply.skip[0];
+        for (auto& row : bot.supply.skip)
+        {
+            if (row.until < slot->until)
+            {
+                slot = &row;
+            }
+        }
+    }
+    slot->id    = recipeId;
+    slot->until = until;
+}
+
+void countSupply(const uint8 source)
+{
+    switch (source)
+    {
+        case kSupplyNpc:    ++gSupply.npc; break;
+        case kSupplyCraft:  ++gSupply.craft; break;
+        case kSupplyGather: ++gSupply.gather; break;
+        case kSupplyFarm:   ++gSupply.farm; break;
+        case kSupplyAh:     ++gSupply.ah; break;
+        case kSupplyNone:   ++gSupply.none; ++gSupply.gave; break;
+        default:            break;
+    }
+}
+
+void takeSupply(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe* recipe, const uint8 source, const timer::time_point now)
+{
+    clearSupply(bot);
+    bot.supply.source = source;
+    bot.supply.item   = itemId;
+    bot.supply.recipe = recipe != nullptr ? recipe->id : 0;
+    bot.supply.hold   = held(PChar, itemId);
+    bot.supply.until  = now + kSupplyFor;
+    bot.wantedItem    = (source == kSupplyFarm || source == kSupplyAh) ? itemId : 0;
+    countSupply(source);
+}
+
+void logSupply(const Bot& bot, const uint16 itemId, const Recipe* recipe, const char* source, const std::string& where)
+{
+    const auto made = recipe != nullptr && recipe->result != 0 ? itemName(recipe->result) : std::string("a recipe");
+    ShowInfoFmt("bots: {} needs {} for {}: {} ({})", bot.name, itemName(itemId), made, source, where);
+}
+
+// The one missing ingredient, in the order NPC, intermediate craft, gather, farm, auction, give up.
+// Called once per craft failure. A plan that is still running is left alone.
+void planSupply(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe* recipe, const timer::time_point now)
+{
+    settleSupplyAt(bot, PChar, now);
+    if (bot.supply.item == itemId && bot.supply.source != 0 && now < bot.supply.until)
+    {
+        return;
+    }
+
+    const bool shopping = settingOr<bool>("bots.SHOPPING", false);
+    if (shopping && shopSells(itemId))
+    {
+        const auto           have = held(PChar, itemId);
+        std::vector<ShopBuy> wants;
+        if (have < 4)
+        {
+            wants.push_back(ShopBuy{ itemId, static_cast<uint16>(std::min<uint32>(4 - have, 99)) });
+        }
+        uint16 unsold = 0;
+        if (!wants.empty() && shopForSupplies(bot, PChar, wants, unsold))
+        {
+            takeSupply(bot, PChar, itemId, recipe, kSupplyNpc, now);
+            logSupply(bot, itemId, recipe, "npc", bot.shop ? zoneLabel(bot.shop->zone) : std::string("a shop"));
+            return;
+        }
+    }
+
+    const auto [main, second] = craftsFor(bot);
+    const Recipe* heldRecipe  = nullptr;
+    int           heldCap     = 999;
+    bool          heldMain    = false;
+    const Recipe* buyRecipe   = nullptr;
+    int           buyCap      = 999;
+    bool          buyMain     = false;
+    std::vector<ShopBuy> buyWants;
+    auto better = [](const bool isMain, const int cap, const uint32 id, const Recipe* other, const int otherCap, const bool otherMain) -> bool
+    {
+        if (other == nullptr)
+        {
+            return true;
+        }
+        if (isMain != otherMain)
+        {
+            return isMain;
+        }
+        if (cap != otherCap)
+        {
+            return cap < otherCap;
+        }
+        return id < other->id;
+    };
+    for (const auto& row : gRecipes)
+    {
+        if (row.result != itemId)
+        {
+            continue;
+        }
+        if (row.keyItem != 0 && !charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(row.keyItem)))
+        {
+            continue;
+        }
+        int   cap    = -1;
+        bool  isMain = false;
+        uint8 craft  = 0;
+        if (const int here = mainCap(row, static_cast<uint8>(main)); here >= 0)
+        {
+            cap    = here;
+            craft  = static_cast<uint8>(main);
+            isMain = true;
+        }
+        else if (second != xi::SkillType::None)
+        {
+            if (const int alt = mainCap(row, static_cast<uint8>(second)); alt >= 0)
+            {
+                cap   = alt;
+                craft = static_cast<uint8>(second);
+            }
+        }
+        if (cap < 0 || cap > levelOf(PChar, craft) + 10)
+        {
+            continue;
+        }
+
+        uint16 ids[9]{};
+        uint8  need[9]{};
+        uint8  count = 0;
+        auto   add   = [&](const uint16 id)
+        {
+            if (id == 0 || count >= 9)
+            {
+                return;
+            }
+            for (uint8 i = 0; i < count; ++i)
+            {
+                if (ids[i] == id)
+                {
+                    ++need[i];
+                    return;
+                }
+            }
+            ids[count]  = id;
+            need[count] = 1;
+            ++count;
+        };
+        add(row.crystal);
+        for (const auto id : row.ingredient)
+        {
+            add(id);
+        }
+        std::vector<ShopBuy> wants;
+        bool                 ok  = true;
+        bool                 buy = false;
+        for (uint8 i = 0; i < count; ++i)
+        {
+            const auto have = held(PChar, ids[i]);
+            if (have >= need[i])
+            {
+                continue;
+            }
+            if (!shopping || !shopSells(ids[i]))
+            {
+                ok = false;
+                break;
+            }
+            buy              = true;
+            const auto want  = std::max<uint32>(need[i], 4);
+            wants.push_back(ShopBuy{ ids[i], static_cast<uint16>(std::min<uint32>(want - have, 99)) });
+        }
+        if (!ok)
+        {
+            continue;
+        }
+        if (!buy && better(isMain, cap, row.id, heldRecipe, heldCap, heldMain))
+        {
+            heldRecipe = &row;
+            heldCap    = cap;
+            heldMain   = isMain;
+        }
+        else if (buy && better(isMain, cap, row.id, buyRecipe, buyCap, buyMain))
+        {
+            buyRecipe = &row;
+            buyCap    = cap;
+            buyMain   = isMain;
+            buyWants  = std::move(wants);
+        }
+    }
+
+    const Recipe* chosen = nullptr;
+    if (buyRecipe != nullptr)
+    {
+        uint16 unsold = 0;
+        if (shopForSupplies(bot, PChar, buyWants, unsold))
+        {
+            chosen = buyRecipe;
+        }
+    }
+    if (chosen == nullptr)
+    {
+        chosen = heldRecipe;
+    }
+    if (chosen != nullptr)
+    {
+        uint16 shown = 0;
+        uint16 first = 0;
+        auto   look  = [&](const uint16 id)
+        {
+            if (id == 0 || isCrystal(id))
+            {
+                return;
+            }
+            if (first == 0)
+            {
+                first = id;
+            }
+            if (shown == 0 && held(PChar, id) < 1)
+            {
+                shown = id;
+            }
+        };
+        look(chosen->crystal);
+        for (const auto id : chosen->ingredient)
+        {
+            look(id);
+        }
+        if (shown == 0)
+        {
+            shown = first != 0 ? first : chosen->result;
+        }
+        takeSupply(bot, PChar, itemId, recipe, kSupplyCraft, now);
+        bot.supply.via = chosen->id;
+        logSupply(bot, itemId, recipe, "craft", itemName(shown));
+        return;
+    }
+
+    if (const auto spot = gatherSupply(PChar, itemId))
+    {
+        takeSupply(bot, PChar, itemId, recipe, kSupplyGather, now);
+        bot.supply.zone = static_cast<uint16>(spot->zone);
+        bot.supply.kind = spot->kind;
+        bot.supply.tool = spot->tool;
+        logSupply(bot, itemId, recipe, "gather", zoneLabel(spot->zone));
+        return;
+    }
+
+    if (canFarmItem(PChar, itemId))
+    {
+        const auto where = farmSupplyZone(PChar, itemId);
+        takeSupply(bot, PChar, itemId, recipe, kSupplyFarm, now);
+        logSupply(bot, itemId, recipe, "farm", where ? zoneLabel(*where) : std::string("a mob"));
+        return;
+    }
+
+    if (matListed(PChar, itemId))
+    {
+        takeSupply(bot, PChar, itemId, recipe, kSupplyAh, now);
+        logSupply(bot, itemId, recipe, "ah", "auction house");
+        return;
+    }
+
+    takeSupply(bot, PChar, itemId, recipe, kSupplyNone, now);
+    noteSkip(bot, recipe != nullptr ? recipe->id : 0, bot.supply.until);
+    logSupply(bot, itemId, recipe, "none", "no source");
+}
+
+auto rememberGap(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe* recipe) -> void
 {
     if (itemId == 0)
     {
+        return;
+    }
+    if (PChar != nullptr && settingOr<bool>("bots.CRAFT_SUPPLY", false))
+    {
+        planSupply(bot, PChar, itemId, recipe, timer::now());
         return;
     }
     bot.wantedItem = itemId;
@@ -1379,6 +1776,32 @@ auto rememberGap(Bot& bot, const uint16 itemId) -> void
 }
 
 } // namespace
+
+void settleSupply(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    settleSupplyAt(bot, PChar, tick);
+}
+
+void supplyCensus(const timer::time_point tick)
+{
+    if (!settingOr<bool>("bots.CRAFT_SUPPLY", false))
+    {
+        return;
+    }
+    static timer::time_point next{};
+    if (next == timer::time_point{})
+    {
+        next = tick + std::chrono::minutes(10);
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next = tick + std::chrono::minutes(10);
+    ShowInfoFmt("bots: craft supply: npc {}, craft {}, gather {}, farm {}, ah {}, none {}, done {}, gave up {}", gSupply.npc, gSupply.craft,
+                gSupply.gather, gSupply.farm, gSupply.ah, gSupply.none, gSupply.done, gSupply.gave);
+}
 
 void loadTradeData()
 {
@@ -2291,9 +2714,22 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     }
 
     const auto [main, second] = craftsFor(bot);
-    const auto picked         = pickSynth(PChar, main, second);
+    const auto picked         = pickSynth(PChar, main, second, bot);
     if (!picked.ok)
     {
+        if (settingOr<bool>("bots.CRAFT_SUPPLY", false))
+        {
+            if (picked.missing != 0)
+            {
+                rememberGap(bot, PChar, picked.missing, picked.recipe.id != 0 ? &picked.recipe : nullptr);
+            }
+            else
+            {
+                ShowInfoFmt("bots: {} has nothing to craft in the skill band", bot.name);
+            }
+            bot.nextCraft = bot.supply.source == kSupplyCraft ? tick : tick + kTradeRest;
+            return false;
+        }
         if (picked.guideBuy)
         {
             std::vector<ShopBuy> wants;
@@ -2307,11 +2743,11 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
             {
                 if (unsold != 0)
                 {
-                    rememberGap(bot, unsold);
+                    rememberGap(bot, PChar, unsold, &picked.recipe);
                 }
                 return false;
             }
-            rememberGap(bot, picked.missing);
+            rememberGap(bot, PChar, picked.missing, &picked.recipe);
             bot.nextCraft = tick + kTradeRest;
             return false;
         }
@@ -2323,14 +2759,14 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
             {
                 if (unsold != 0)
                 {
-                    rememberGap(bot, unsold);
+                    rememberGap(bot, PChar, unsold, &picked.recipe);
                 }
                 return false;
             }
         }
         if (picked.missing != 0)
         {
-            rememberGap(bot, picked.missing);
+            rememberGap(bot, PChar, picked.missing, picked.recipe.id != 0 ? &picked.recipe : nullptr);
         }
         else
         {
@@ -2497,11 +2933,15 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     }
 
     // Stay on the craft this trip started. A second craft is only a reason to have started.
-    const auto picked = pickSynth(PChar, static_cast<xi::SkillType>(trip.craft), xi::SkillType::None);
+    const auto picked = pickSynth(PChar, static_cast<xi::SkillType>(trip.craft), xi::SkillType::None, bot);
     if (!picked.ok)
     {
-        rememberGap(bot, picked.missing);
+        rememberGap(bot, PChar, picked.missing, picked.recipe.id != 0 ? &picked.recipe : nullptr);
         stopCrafting(bot, tick, "no materials");
+        if (settingOr<bool>("bots.CRAFT_SUPPLY", false) && bot.supply.source == kSupplyCraft)
+        {
+            bot.nextCraft = tick;
+        }
         return false;
     }
 
@@ -2510,8 +2950,12 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     uint8 itemCount = 0;
     if (!assignSlots(PChar, picked.recipe, crystalSlot, itemSlots, itemCount))
     {
-        rememberGap(bot, gapOf(PChar, picked.recipe));
+        rememberGap(bot, PChar, gapOf(PChar, picked.recipe), &picked.recipe);
         stopCrafting(bot, tick, "no materials");
+        if (settingOr<bool>("bots.CRAFT_SUPPLY", false) && bot.supply.source == kSupplyCraft)
+        {
+            bot.nextCraft = tick;
+        }
         return false;
     }
 
