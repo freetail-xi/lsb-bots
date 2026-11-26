@@ -11,6 +11,7 @@ xi.settings.bots =
     ENABLED        = true,
     MAX_ONLINE     = 36,  -- Bots online at once while real players are connected; those in a zone with no real player stand idle
     LOGIN_INTERVAL = 8,   -- Seconds between bot logins
+    KEEP_ONLINE      = false, -- Test servers: keep the pool logged in with no real player on (overnight watches)
     LOGOUT_GRACE     = 180, -- Seconds after the last real player leaves before the bots go
     LOGOUT_PER_TICK  = 2,   -- How many bot logouts run in one tick. Each one saves the character
     LOGOUT_BUDGET_MS = 50,  -- Stop after this many milliseconds of logouts in a tick; the rest wait. The map watchdog is 2 seconds
