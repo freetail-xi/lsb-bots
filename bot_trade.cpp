@@ -957,6 +957,13 @@ auto reelFor(CCharEntity* PChar, fishresponse_t* PFish, int32& para, int32& para
     return 3 + static_cast<int>(xirand::GetRandomNumber(0, std::max(1, seconds / 2 - 2)));
 }
 
+// FISH_DEBUG (off): one line per cast, hook check, and reel, to see where catches fail on a test server.
+auto fishDebug() -> bool
+{
+    static const bool on = settingOr<bool>("bots.FISH_DEBUG", false);
+    return on;
+}
+
 auto beginCast(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     auto& trip = *bot.fishing;
@@ -992,6 +999,13 @@ auto beginCast(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
 
     ++trip.casts;
     trip.phase = kFishBite;
+    if (fishDebug())
+    {
+        const auto* PRod  = PChar->getEquip(SLOT_RANGED);
+        const auto* PBait = PChar->getEquip(SLOT_AMMO);
+        ShowInfoFmt("bots: fishdbg {} cast {} rod {} bait {} skill {} hookDelay {} anim {}", bot.name, trip.casts, PRod != nullptr ? PRod->getID() : 0,
+                    PBait != nullptr ? PBait->getID() : 0, fishingutils::GetFishingSkill(PChar), PChar->hookDelay, static_cast<int>(PChar->animation));
+    }
     // hookDelay is earth seconds. The check is refused earlier than hookDelay - 2, so wait the whole delay plus a moment.
     const int react = 1 + static_cast<int>(xirand::GetRandomNumber(0, 3));
     trip.next       = tick + std::chrono::seconds(std::max<int>(1, PChar->hookDelay) + react);
@@ -2036,6 +2050,13 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
     if (trip.phase == kFishBite)
     {
         sendFish(bot, packets, PChar, GP_CLI_COMMAND_FISHING_2_MODE::RequestCheckHook, 0, 0);
+        if (fishDebug())
+        {
+            const auto* PFish = PChar->hookedFish;
+            ShowInfoFmt("bots: fishdbg {} hook anim {} fish {} hooked {} catch {} type {} level {} limit {}", bot.name, static_cast<int>(PChar->animation),
+                        PFish != nullptr, PFish != nullptr && PFish->hooked, PFish != nullptr ? PFish->catchid : 0, PFish != nullptr ? static_cast<int>(PFish->catchtype) : -1,
+                        PFish != nullptr ? PFish->catchlevel : 0, PFish != nullptr ? PFish->timelimit : 0);
+        }
         if (PChar->animation == xi::Animation::NewFishingFish && PChar->hookedFish != nullptr && PChar->hookedFish->hooked)
         {
             const int wait = reelFor(PChar, PChar->hookedFish, trip.reelPara, trip.reelPara2);
@@ -2055,6 +2076,12 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
     if (trip.phase == kFishFight)
     {
         sendFish(bot, packets, PChar, GP_CLI_COMMAND_FISHING_2_MODE::RequestEndMiniGame, trip.reelPara, trip.reelPara2);
+        if (fishDebug())
+        {
+            const auto* PFish = PChar->hookedFish;
+            ShowInfoFmt("bots: fishdbg {} reel para {} para2 {} anim {} success {}", bot.name, trip.reelPara, trip.reelPara2, static_cast<int>(PChar->animation),
+                        PFish != nullptr ? static_cast<int>(PFish->successtype) : -1);
+        }
         if ((PChar->hookedFish != nullptr && PChar->hookedFish->successtype == FISHINGSUCCESSTYPE_RODBREAK) ||
             PChar->animation == xi::Animation::NewFishingRodBreak)
         {

@@ -46,6 +46,7 @@ xi.settings.bots =
     CRAFT_CHANCE         = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a recipe it can make, then it walks to that guild
     CRAFT_GUIDE          = false, -- Follow the bg-wiki craft guide for this bot's skill. false keeps today's recipe pick
     FISH_GUIDE           = false, -- Follow the bg-wiki fishing guide for this bot's fishing skill. false keeps today's spot and bait
+    FISH_DEBUG           = false, -- Test: one log line per cast, hook check, and reel ("fishdbg")
 
     -- Buying supplies and selling loot at NPC shops. false leaves fishing, crafting, and the bag purge as they are.
     SHOPPING         = false, -- A bot short a rod, bait, crystal, or a sold ingredient walks to that NPC and buys it
