@@ -40,6 +40,27 @@
 
 namespace bots
 {
+
+// Shared with passLoot. A bazaar lists this. Currency, gear, rare, ex, and the three medicines do not.
+auto canSellItem(const CItem* PItem) -> bool
+{
+    if (PItem == nullptr || PItem->isType(ITEM_CURRENCY) || PItem->isType(ITEM_EQUIPMENT) || PItem->isType(ITEM_WEAPON) || PItem->isType(ITEM_LINKSHELL))
+    {
+        return false;
+    }
+    if (PItem->hasFlag(xi::ItemFlag::Exclusive) || PItem->hasFlag(xi::ItemFlag::Rare))
+    {
+        return false;
+    }
+    const auto id = PItem->getID();
+    return id != kEchoDrops && id != kSilentOil && id != kPrismPowder;
+}
+
+auto canSellId(const uint16 id) -> bool
+{
+    return id != 0 && canSellItem(luautils::GetItemByID(id));
+}
+
 namespace
 {
 
@@ -166,25 +187,6 @@ auto findRun(const CCharEntity* PChar) -> EgRun*
 auto partyNumber(const CCharEntity* PChar) -> uint32
 {
     return PChar != nullptr && PChar->PParty != nullptr ? PChar->PParty->GetPartyID() : 0;
-}
-
-auto canSellItem(const CItem* PItem) -> bool
-{
-    if (PItem == nullptr || PItem->isType(ITEM_CURRENCY) || PItem->isType(ITEM_EQUIPMENT) || PItem->isType(ITEM_WEAPON) || PItem->isType(ITEM_LINKSHELL))
-    {
-        return false;
-    }
-    if (PItem->hasFlag(xi::ItemFlag::Exclusive) || PItem->hasFlag(xi::ItemFlag::Rare))
-    {
-        return false;
-    }
-    const auto id = PItem->getID();
-    return id != kEchoDrops && id != kSilentOil && id != kPrismPowder;
-}
-
-auto canSellId(const uint16 id) -> bool
-{
-    return id != 0 && canSellItem(luautils::GetItemByID(id));
 }
 
 auto itemLabel(const uint16 id) -> std::string

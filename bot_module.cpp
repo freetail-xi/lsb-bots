@@ -796,6 +796,8 @@ class BotModule : public CPPModule
         const bool soloActive       = settings::get<bool>("bots.SOLO_ACTIVE");
         const bool activeEverywhere = settings::get<bool>("bots.ACTIVE_EVERYWHERE");
 
+        // passLoot picks one lotter from this list. Cleared before anyone erases a bot.
+        bots::setLootBots(online_);
         for (auto& bot : online_)
         {
             // Logged out this tick; a logout also leaves the session pending a zone, so check this first.
@@ -935,6 +937,7 @@ class BotModule : public CPPModule
                 }
             }
         }
+        bots::clearLootBots();
 
         for (const auto& row : bots::takeHandoffs())
         {

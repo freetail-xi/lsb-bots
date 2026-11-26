@@ -12,6 +12,7 @@
 #include "common/utils.h"
 #include "common/xirand.h"
 
+#include "data/enums/item_flag.h"
 #include "data/enums/skill_type.h"
 
 #include "map/ai/ai_container.h"
@@ -36,6 +37,7 @@
 #include "map/packets/c2s/0x06f_group_leave.h"
 #include "map/packets/c2s/0x070_group_breakup.h"
 #include "map/packets/c2s/0x033_trade_res.h"
+#include "map/packets/c2s/0x041_trophy_entry.h"
 #include "map/packets/c2s/0x042_trophy_absence.h"
 #include "map/packets/c2s/0x074_group_solicit_res.h"
 #include "map/packets/c2s/0x0dc_config.h"
@@ -3255,14 +3257,16 @@ auto canHunt(const CCharEntity* PChar) -> bool
     return PChar->GetHPP() >= 80 && (PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 50);
 }
 
-// Passes this path recorded. Party bots never reach noteCensus, so think() calls this too.
+// Passes and lots this path recorded. Party bots never reach noteCensus, so think() calls this too.
 int gLootPasses = 0;
+int gLootLots   = 0;
 
 void lootPassCensus(const timer::time_point tick)
 {
     if (!settingOr<bool>("bots.LOOT_PASS", false))
     {
         gLootPasses = 0;
+        gLootLots   = 0;
         return;
     }
     static timer::time_point next{};
@@ -3276,8 +3280,9 @@ void lootPassCensus(const timer::time_point tick)
         return;
     }
     next = tick + kCensusEvery;
-    ShowInfoFmt("bots: loot pass: {}", gLootPasses);
+    ShowInfoFmt("bots: loot pass: {}, lots {}", gLootPasses, gLootLots);
     gLootPasses = 0;
+    gLootLots   = 0;
 }
 
 void noteCensus(const Bot& bot, const timer::time_point tick)
@@ -4302,12 +4307,150 @@ void passForPlayer(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     }
 }
 
+namespace
+{
+
+// The tick's online bots. Set around the think loop so a lot can see who else wants the drop.
+std::vector<Bot>* gOnline = nullptr;
+
+// What the real players in this pool have done with one slot.
+enum class RealAnswer : uint8
+{
+    Wait,   // at least one has not answered
+    Lotted, // all have answered, and one of them lotted
+    Passed, // every one of them passed
+};
+
+auto dropName(const uint16 id) -> std::string
+{
+    const auto* PItem = xi::items::lookup(id);
+    return PItem != nullptr && !PItem->getName().empty() ? prettyName(PItem->getName()) : std::to_string(id);
+}
+
+// True when a helper this module already has treats the drop as something this bot would take.
+// No match, or an item those helpers cannot see, is not wanted.
+auto wantsDrop(const Bot& bot, const uint16 id) -> bool
+{
+    if (id == 0)
+    {
+        return false;
+    }
+    if (bot.wantedItem == id || (bot.farmItem == id && bot.farmGoal > 0))
+    {
+        return true;
+    }
+    if (ownsCraftMaterial(bot, id))
+    {
+        return true;
+    }
+    // A live craft-supply plan for this item. A give-up (kSupplyNone) and an expired plan are not.
+    if (settingOr<bool>("bots.CRAFT_SUPPLY", false) && bot.supply.item == id && bot.supply.source != 0 && bot.supply.source != kSupplyNone &&
+        timer::now() < bot.supply.until)
+    {
+        return true;
+    }
+    return canSellId(id);
+}
+
+// lotItem refuses a full inventory, and a Rare the character already holds (treasure_pool.cpp).
+auto canHoldDrop(CCharEntity* PChar, const uint16 id) -> bool
+{
+    if (PChar == nullptr || freeSlots(PChar) <= 0)
+    {
+        return false;
+    }
+    const auto* PItem = xi::items::lookup(id);
+    if (PItem == nullptr)
+    {
+        return false;
+    }
+    return !PItem->hasFlag(xi::ItemFlag::Rare) || !charutils::HasItem(PChar, id);
+}
+
+auto realAnswer(CTreasurePool* PPool, const uint8 slot) -> RealAnswer
+{
+    bool any    = false;
+    bool lotted = false;
+    for (auto* PMember : PPool->getMembers())
+    {
+        if (PMember == nullptr || PMember->objtype != TYPE_PC || isPoolChar(PMember->id))
+        {
+            continue;
+        }
+        any = true;
+        // Present in Lotters means they answered. A pass is that entry with lot 0.
+        if (!PPool->hasLottedItem(PMember, slot))
+        {
+            return RealAnswer::Wait;
+        }
+        if (!PPool->hasPassedItem(PMember, slot))
+        {
+            lotted = true;
+        }
+    }
+    // Nobody real, or somebody lotted: do not lot. The caller passes.
+    if (!any || lotted)
+    {
+        return RealAnswer::Lotted;
+    }
+    return RealAnswer::Passed;
+}
+
+// Lowest char id among pool bots that want this drop and can hold it. 0 when none can.
+// A full bag cannot lot, so that bot does not take the slot from one that can.
+auto lowestLotter(CTreasurePool* PPool, const uint16 id) -> uint32
+{
+    if (gOnline == nullptr || PPool == nullptr)
+    {
+        return 0;
+    }
+    uint32 best = 0;
+    for (auto* PMember : PPool->getMembers())
+    {
+        if (PMember == nullptr || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+        {
+            continue;
+        }
+        const Bot* other = nullptr;
+        for (const auto& candidate : *gOnline)
+        {
+            if (candidate.charId == PMember->id)
+            {
+                other = &candidate;
+                break;
+            }
+        }
+        if (other == nullptr || !wantsDrop(*other, id) || !canHoldDrop(PMember, id))
+        {
+            continue;
+        }
+        if (best == 0 || PMember->id < best)
+        {
+            best = PMember->id;
+        }
+    }
+    return best;
+}
+
+} // namespace
+
+void setLootBots(std::vector<Bot>& online)
+{
+    gOnline = &online;
+}
+
+void clearLootBots()
+{
+    gOnline = nullptr;
+}
+
 // A real player is a member of this treasure pool (party or alliance, whoever the pool lists).
-// One pass a tick, on one slot this bot has not answered. Never a lot. Uncalled while LOOT_PASS is off.
+// One answer a tick, on one slot this bot has not answered. Uncalled while LOOT_PASS is off.
+// LOOT_AFTER_PASS off: that answer is always a pass. On: a lot only after every real player has passed.
 void passLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 {
-    // Dead is allowed on purpose: the server takes a pass from a dead member (0x042 only blocks InEvent),
-    // and a dead bot that never passes stays in the random-award set.
+    // Dead is allowed on purpose: 0x041 and 0x042 only block InEvent, and a dead bot that never
+    // answers stays in the random-award set.
     if (!settingOr<bool>("bots.LOOT_PASS", false) || PChar == nullptr || PChar->PTreasurePool == nullptr || PChar->isInEvent())
     {
         return;
@@ -4326,13 +4469,45 @@ void passLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     {
         return;
     }
-    const auto& items = PPool->getItems();
+    const bool  afterPass = settingOr<bool>("bots.LOOT_AFTER_PASS", false);
+    const auto& items     = PPool->getItems();
     for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
     {
         const auto id = items[slot].ID;
         if (id == 0 || PPool->hasLottedItem(PChar, slot) || PPool->hasPassedItem(PChar, slot))
         {
             continue;
+        }
+        if (afterPass)
+        {
+            const auto answer = realAnswer(PPool, slot);
+            // Still open for a real player. Send nothing for this slot and try the next one,
+            // until the drop is 4 minutes old (it lives 5, treasure_pool.cpp treasure_livetime). Then pass, so a
+            // bot never stays in the random-award set because a real player walked away (reviewer change, laptop).
+            if (answer == RealAnswer::Wait)
+            {
+                const auto& stamp = items[slot].TimeStamp;
+                if (stamp.has_value() && timer::now() - *stamp < 4min)
+                {
+                    continue;
+                }
+            }
+            if (answer == RealAnswer::Passed && wantsDrop(bot, id) && canHoldDrop(PChar, id) && bot.charId == lowestLotter(PPool, id))
+            {
+                auto  packet = makePacket<GP_CLI_COMMAND_TROPHY_ENTRY>();
+                auto* lot    = packet->as<GP_CLI_COMMAND_TROPHY_ENTRY>();
+                lot->TrophyItemIndex   = slot;
+                lot->PropertyItemIndex = 0;
+                send(bot, packets, *packet);
+                // Refused (still unanswered, same item): stay quiet and try this slot again next tick.
+                if (!PPool->hasLottedItem(PChar, slot) && items[slot].ID == id)
+                {
+                    return;
+                }
+                ShowInfoFmt("bots: {} lots {} after {} passed", bot.name, dropName(id), PWho->getName());
+                ++gLootLots;
+                return;
+            }
         }
         auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
         packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;

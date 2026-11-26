@@ -614,6 +614,8 @@ auto catchUp(Bot& bot) -> uint8;                  // levels gained while away; 0
 
 // bot_ai.cpp
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, bool active, timer::time_point tick);
+void setLootBots(std::vector<Bot>& online); // this tick's online bots, so one of them can lot a passed drop
+void clearLootBots();                       // drop that pointer when the tick's think loop ends
 auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob in this bot's farm window drops it
 auto farmSupplyZone(CCharEntity* PChar, uint16 itemId) -> std::optional<xi::ZoneId>; // where that farm would stand
 auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot>;   // a loaded, safe HELM point that yields it
@@ -679,6 +681,7 @@ auto beginFarmSit(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 
 // Endgame farm parties (Halvung, Mount Zhayolm, Aydeewa, then a Lower Jeuno bazaar).
 // EG_FARM false: each of these returns without touching a bot, a party, or a pull.
+auto canSellId(uint16 id) -> bool; // a drop a bazaar can list: not currency, gear, rare, ex, or a medicine
 void egMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time_point now);
 auto egAct(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool; // true: think stops here
 auto egAllowsPull(const CCharEntity* PChar, const CMobEntity* PMob) -> bool; // false only for a farm party and a mob it will not take
