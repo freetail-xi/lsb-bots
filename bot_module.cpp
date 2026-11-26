@@ -693,7 +693,9 @@ class BotModule : public CPPModule
         }
 
         const auto grace  = std::chrono::seconds(settings::get<uint32>("bots.LOGOUT_GRACE"));
-        const bool wanted = lastRealPlayer_ != timer::time_point{} && now - lastRealPlayer_ <= kPresenceInterval + grace;
+        // KEEP_ONLINE (test servers): the pool stays logged in with no real player on, so overnight watches keep running.
+        static const bool keepOnline = bots::settingOr<bool>("bots.KEEP_ONLINE", false);
+        const bool        wanted     = keepOnline || (lastRealPlayer_ != timer::time_point{} && now - lastRealPlayer_ <= kPresenceInterval + grace);
         const auto target = wanted ? std::min<std::size_t>(bots::localOnlineCap(), pool_.size()) : 0;
         drainTarget_      = target;
 
