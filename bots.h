@@ -243,6 +243,12 @@ struct FishTrip
     bool              broke{};
     timer::time_point until{};
     timer::time_point next{};
+    bool              guide{};      // this trip came from FISH_GUIDE
+    uint16            guideFish{};  // the guide's fish, for the log
+    uint16            guideBait{};  // equip this bait when the bag has it
+    uint16            guideRod{};   // equip this rod when a rod has to be put on
+    uint8             guideArea{};  // fishing_area.areaid, for the crowd cap
+    uint8             guideNudges{}; // times the stand point moved off a real fisher
 };
 
 // A crafting trip. phase: 0 walking to the guild, 1 a synth in flight, 2 between synths.
@@ -591,8 +597,9 @@ auto ownsCraftMaterial(const Bot& bot, uint16 itemId) -> bool; // an ingredient 
 
 // bot_shop.cpp — buy supplies before a fish or craft, and sell loot when the bag is nearly full.
 void loadShopData();
-auto shopForFishing(Bot& bot, CCharEntity* PChar) -> bool; // true when a buy trip started
+auto shopForFishing(Bot& bot, CCharEntity* PChar, uint16 preferRod = 0, uint16 preferBait = 0) -> bool; // true when a buy trip started
 auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold) -> bool;
+auto shopSells(uint16 itemId) -> bool; // an NPC in the shop table stocks it
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool; // the bag purge waits while a sell can still happen

@@ -762,17 +762,50 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     return true;
 }
 
-auto shopForFishing(Bot& bot, CCharEntity* PChar) -> bool
+auto shopSells(const uint16 itemId) -> bool
+{
+    return itemId != 0 && gByItem.contains(itemId);
+}
+
+auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const uint16 preferBait) -> bool
 {
     if (!shoppingOn() || PChar == nullptr || bot.shop)
     {
         return false;
     }
+    const auto level = PChar->GetMLevel();
+    auto       holdingId = [&](const uint16 id) -> bool
+    {
+        if (id == 0)
+        {
+            return false;
+        }
+        auto* PBag = PChar->getStorage(LOC_INVENTORY);
+        if (PBag != nullptr)
+        {
+            for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+            {
+                const auto* PItem = PBag->GetItem(slot);
+                if (PItem != nullptr && PItem->getID() == id)
+                {
+                    return true;
+                }
+            }
+        }
+        const auto* PRod  = PChar->getEquip(SLOT_RANGED);
+        const auto* PBait = PChar->getEquip(SLOT_AMMO);
+        return (PRod != nullptr && PRod->getID() == id) || (PBait != nullptr && PBait->getID() == id);
+    };
+
     std::vector<ShopBuy> wants;
-    if (!holdingFishing(PChar, true))
+    if (preferRod != 0 && !holdingId(preferRod) && fishingPiece(preferRod, level, true))
+    {
+        wants.push_back(ShopBuy{ preferRod, 1 });
+    }
+    else if (!holdingFishing(PChar, true))
     {
         auto rod = cheapestFishing(PChar, true);
-        if (rod == 0 && fishingPiece(kWillowRod, PChar->GetMLevel(), true))
+        if (rod == 0 && fishingPiece(kWillowRod, level, true))
         {
             rod = kWillowRod;
         }
@@ -781,10 +814,14 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar) -> bool
             wants.push_back(ShopBuy{ rod, 1 });
         }
     }
-    if (!holdingFishing(PChar, false))
+    if (preferBait != 0 && !holdingId(preferBait) && fishingPiece(preferBait, level, false))
+    {
+        wants.push_back(ShopBuy{ preferBait, xirand::GetRandomNumber<uint16>(12, 25) });
+    }
+    else if (!holdingFishing(PChar, false))
     {
         auto bait = cheapestFishing(PChar, false);
-        if (bait == 0 && fishingPiece(kLugworm, PChar->GetMLevel(), false))
+        if (bait == 0 && fishingPiece(kLugworm, level, false))
         {
             bait = kLugworm;
         }
