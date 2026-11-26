@@ -30,6 +30,7 @@
 #include "map/packets/c2s/0x04e_auc.h"
 #include "map/universal_container.h"
 #include "map/utils/charutils.h"
+#include "map/utils/itemutils.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
 
@@ -179,7 +180,7 @@ auto equipped(CCharEntity* PChar, const CItem* PItem) -> bool
     }
     for (uint8 slot = 0; slot < 16; ++slot)
     {
-        if (PChar->getEquip(static_cast<SLOTTYPE>(slot)) == PItem)
+        if (static_cast<const CItem*>(PChar->getEquip(static_cast<SLOTTYPE>(slot))) == PItem)
         {
             return true;
         }
