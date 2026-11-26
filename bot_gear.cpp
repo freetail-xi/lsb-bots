@@ -29,6 +29,7 @@
 #include "map/lua/luautils.h"
 #include "map/packets/char_status.h"
 #include "map/packets/char_sync.h"
+#include "map/packets/c2s/0x03a_item_stack.h"
 #include "map/packets/s2c/0x01b_job_info.h"
 #include "map/packets/s2c/0x061_clistatus.h"
 #include "map/packets/s2c/0x062_clistatus2.h"
@@ -1132,6 +1133,45 @@ void prepare(Bot& bot, sol::state& lua)
         const sol::error err = result;
         ShowErrorFmt("bots: preparing {} failed: {}", bot.name, err.what());
     }
+}
+
+// New loot lands in its own slot: the server does not merge it into a partial stack, a client's sort does
+// (GP_CLI_COMMAND_ITEM_STACK, 0x03A). Without it a bag fills with single crystals and seals about ten times too fast.
+// Every few minutes, when two partial stacks of one item are in the inventory, send the same sort a player would.
+void sortBags(Bot& bot, PacketSystem& packets, const timer::time_point tick)
+{
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->status != xi::Status::Normal || tick < bot.nextSort)
+    {
+        return;
+    }
+    bot.nextSort = tick + std::chrono::minutes(3);
+
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr)
+    {
+        return;
+    }
+
+    std::set<uint16> partial;
+    bool             mergeable = false;
+    for (uint8 slot = 1; slot <= PBag->GetSize() && !mergeable; ++slot)
+    {
+        const auto* PItem = PBag->GetItem(slot);
+        if (PItem == nullptr || PItem->isBusy() || PItem->getStackSize() <= 1 || PItem->getQuantity() >= PItem->getStackSize())
+        {
+            continue;
+        }
+        mergeable = !partial.insert(PItem->getID()).second;
+    }
+    if (!mergeable)
+    {
+        return;
+    }
+
+    auto packet                                  = makePacket<GP_CLI_COMMAND_ITEM_STACK>();
+    packet->as<GP_CLI_COMMAND_ITEM_STACK>()->Category = LOC_INVENTORY;
+    send(bot, packets, *packet);
 }
 
 // Ammunition back in the slot once a stack runs out, and ninja tools for Utsusemi.

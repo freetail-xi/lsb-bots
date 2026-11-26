@@ -892,6 +892,7 @@ class BotModule : public CPPModule
                         }
                     }
                 }
+                timed("sort", [&] { bots::sortBags(bot, *packets_, now); });
                 timed("restock", [&] { bots::restock(bot, lua, now); });
                 timed("linkshell", [&] { bots::linkshellUpkeep(bot, lua, now); });
                 // ACTIVE_EVERYWHERE (test): every bot plays as if a real player were in its zone, to measure what that costs.

@@ -347,6 +347,7 @@ struct Bot
     timer::time_point           leveledAt{};     // when that level last rose; unset until a level-up
     bool                        jobSeenLogin{};  // this login has been considered for a job change
     bool                        jobRolledTown{}; // this stay in a town has been considered
+    timer::time_point           nextSort{};      // next inventory sort (0x03A) that merges partial stacks
     bool                        regear{};        // main or sub changed; prepare again even when the level did not
     bool                        toStarter{};     // the job it is on is under SOLO_BELOW and it is not in a starting area
     JobPlan                     plan{};          // empty until JOB_CHANGE builds it
@@ -788,6 +789,7 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
 // bot_gear.cpp
 void prepare(Bot& bot, sol::state& lua);
 void restock(Bot& bot, sol::state& lua, timer::time_point tick);
+void sortBags(Bot& bot, PacketSystem& packets, timer::time_point tick);
 void reviewJob(Bot& bot); // a login, or the first stop of a stay in town. No-op when JOB_CHANGE is false
 // 0 tank, 1 healer, 2 support. A leveled job that fills it and the band, or 0 when the bot should not change.
 auto partyJob(Bot& bot, uint8 role, int center, int lo, int hi) -> uint8;
