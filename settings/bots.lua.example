@@ -123,7 +123,7 @@ xi.settings.bots =
     LOOT_AFTER_PASS      = false, -- Once every real player in the pool has passed, one bot may lot a drop it wants. false keeps that as a pass
     ALLIANCE             = false, -- A bot party may join a real player's alliance and stay when that player leaves. false rewrites the invite into a party invite
     SKY                  = false, -- Follow that alliance's leader into Hall of the Gods, Ru'Aun Gardens, and the Shrine of Ru'Avitau. false waits outside
-    -- Sea is a separate SEA key, turned on only after Sky follow has been walked
+    SEA                  = false, -- Follow that alliance's leader into Al'Taieu, the Grand Palace of Hu'Xzoi, and the Garden of Ru'Hmet. false waits outside
     LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
 
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.

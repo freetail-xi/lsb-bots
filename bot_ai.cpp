@@ -124,9 +124,9 @@ constexpr uint32 kAttackKey      = 0x30000;
 constexpr uint32 kOutOfMPKey     = 0xB0000; // the mid-fight rest log, once a fight
 constexpr float  kPincerNear     = 3.0f;    // a pincerstone is clicked only with the leader this close to that stone
 
-// The bot think is running. travel() and follow() read it so a Sky gate does not walk the alliance twice.
-Bot*              gSkyBot = nullptr;
-timer::time_point gSkyTick{};
+// The bot think is running. travel() and follow() read it so an event gate does not walk the alliance twice.
+Bot*              gEventBot = nullptr;
+timer::time_point gEventTick{};
 
 // Hall of the Gods 251, Ru'Aun Gardens 130, The Shrine of Ru'Avitau 178 (data/enums/zone.yaml).
 auto skyZone(const xi::ZoneId zone) -> bool
@@ -134,26 +134,59 @@ auto skyZone(const xi::ZoneId zone) -> bool
     return zone == xi::ZoneId::HallOfTheGods || zone == xi::ZoneId::RuaunGardens || zone == xi::ZoneId::TheShrineOfRuavitau;
 }
 
-auto refuseSky(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool;
-void noteSkyFollow(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader);
-auto blockPincerstone(Bot& bot, const CBaseEntity* PTarget) -> bool;
-auto skyClaims(CCharEntity* PChar) -> bool;
-
-// Sets gSkyBot for every return from this think, including the early ones.
-struct SkyScope
+// Al'Taieu 33, Grand Palace of Hu'Xzoi 34, The Garden of Ru'Hmet 35 (data/enums/zone.yaml).
+auto seaZone(const xi::ZoneId zone) -> bool
 {
-    explicit SkyScope(Bot& bot, const timer::time_point tick)
+    return zone == xi::ZoneId::Altaieu || zone == xi::ZoneId::GrandPalaceOfHuxzoi || zone == xi::ZoneId::TheGardenOfRuhmet;
+}
+
+// Sky when SKY is on, Sea when SEA is on. Either switch works with the other off.
+auto eventZoneOn(const xi::ZoneId zone) -> bool
+{
+    return (skyOn() && skyZone(zone)) || (seaOn() && seaZone(zone));
+}
+
+auto eventZone(const xi::ZoneId zone) -> bool
+{
+    return skyZone(zone) || seaZone(zone);
+}
+
+// Absolute Virtue, and the Jailer of Love it spawns from. Self-defence must not start either fight.
+auto virtueMob(const CBattleEntity* PMob) -> bool
+{
+    if (PMob == nullptr)
     {
-        gSkyBot  = &bot;
-        gSkyTick = tick;
+        return false;
     }
-    ~SkyScope()
+    const auto named = [](const std::string& text)
     {
-        gSkyBot  = nullptr;
-        gSkyTick = {};
+        const auto key = lowerCase(text);
+        return key == "absolute_virtue" || key == "absolute virtue" || key == "jailer_of_love" || key == "jailer of love";
+    };
+    return named(PMob->getName()) || named(PMob->packetName);
+}
+
+auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool;
+void noteEventFollow(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader);
+auto blockPincerstone(Bot& bot, const CBaseEntity* PTarget) -> bool;
+auto blockSeaClick(Bot& bot, const CBaseEntity* PTarget) -> bool;
+auto eventClaims(CCharEntity* PChar) -> bool;
+
+// Sets gEventBot for every return from this think, including the early ones.
+struct EventScope
+{
+    explicit EventScope(Bot& bot, const timer::time_point tick)
+    {
+        gEventBot  = &bot;
+        gEventTick = tick;
     }
-    SkyScope(const SkyScope&)            = delete;
-    auto operator=(const SkyScope&)      = delete;
+    ~EventScope()
+    {
+        gEventBot  = nullptr;
+        gEventTick = {};
+    }
+    EventScope(const EventScope&)       = delete;
+    auto operator=(const EventScope&)   = delete;
 };
 
 void sendAction(Bot& bot, PacketSystem& packets, const GP_CLI_COMMAND_ACTION_ACTIONID actionId, const CBaseEntity* PTarget, const uint32 param = 0)
@@ -163,7 +196,7 @@ void sendAction(Bot& bot, PacketSystem& packets, const GP_CLI_COMMAND_ACTION_ACT
     // and that packet clears the animation before the action is sent.
     using enum GP_CLI_COMMAND_ACTION_ACTIONID;
     const bool blockedResting = actionId == Attack || actionId == CastMagic || actionId == JobAbility || actionId == Shoot || actionId == Weaponskill;
-    if (actionId == Talk && blockPincerstone(bot, PTarget))
+    if (actionId == Talk && (blockPincerstone(bot, PTarget) || blockSeaClick(bot, PTarget)))
     {
         return;
     }
@@ -212,7 +245,7 @@ void finishEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     auto* end      = packet->as<GP_CLI_COMMAND_EVENTEND>();
     end->UniqueNo  = PTarget ? PTarget->id : PChar->id;
     end->ActIndex  = PTarget ? PTarget->targid : PChar->targid;
-    end->EndPara   = 0; // option 0. A Ru'Aun or Shrine portal scene's onEventFinish does not setPos for that option.
+    end->EndPara   = 0; // option 0. Ru'Aun, Shrine, Hu'Xzoi, Ru'Hmet, and Al'Taieu optional scenes do not setPos for that option.
     end->Mode      = static_cast<uint16_t>(GP_CLI_COMMAND_EVENTEND_MODE::End);
     end->EventNum  = static_cast<uint16_t>(PChar->getZone());
     end->EventPara = static_cast<uint16_t>(PChar->currentEvent->eventId);
@@ -366,10 +399,11 @@ auto inParty(const CCharEntity* PChar, const CBattleEntity* PEntity) -> bool
 // The leader's target, or else the nearest mob attacking anyone in the party.
 auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattleEntity*
 {
-    // Sky: no focus orders and no following a bot leader's pick, so a bot never starts a fight there.
+    // Sky or Sea: no focus orders and no following a bot leader's pick, so a bot never starts a fight there.
     // The aggro scan at the end still runs: a mob already attacking this party is fought back
     // (reviewer change, laptop: otherwise an aggroing Sky mob kills bots that stand still).
-    const bool sky = skyClaims(PChar);
+    // Absolute Virtue and Jailer of Love are left out of that scan.
+    const bool eventFight = eventClaims(PChar);
 
     // Asked to leave this one alone.
     const auto valid = [&](CBattleEntity* PMob)
@@ -378,7 +412,7 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
     };
 
     // Asked to attack this one; a monster's target index is the low 12 bits of its id.
-    if (sky)
+    if (eventFight)
     {
         bot.focusTarget = 0;
     }
@@ -447,7 +481,7 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
         bot.focusTarget = 0;
     }
 
-    if (!sky && PLeader != nullptr && PLeader->PAI->IsEngaged() && valid(PLeader->GetBattleTarget()))
+    if (!eventFight && PLeader != nullptr && PLeader->PAI->IsEngaged() && valid(PLeader->GetBattleTarget()))
     {
         return PLeader->GetBattleTarget();
     }
@@ -461,7 +495,8 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
             // Animation can leave Attack while the mob is performing an action; its battle target is the stable
             // indication that it is still fighting someone in the party.
             if (!valid(PMob) || distance(PChar->loc.p, PMob->loc.p) >= kThreatRange ||
-                !inParty(PChar, PMob->GetBattleTarget()) || beingPulled(PChar, PMob))
+                !inParty(PChar, PMob->GetBattleTarget()) || beingPulled(PChar, PMob) ||
+                (seaOn() && seaZone(PChar->getZone()) && virtueMob(PMob))) // SEA only (reviewer change, laptop)
             {
                 return;
             }
@@ -568,26 +603,26 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
         return;
     }
 
-    // Met again, in the same zone: the homepoint hold is over. A later Sky entry is a normal follow.
-    if (gSkyBot != nullptr && gSkyBot->entity() == PChar && gSkyBot->skyHold && PLeader->getZone() == PChar->getZone())
+    // Met again, in the same zone: the homepoint hold is over. A later Sky or Sea entry is a normal follow.
+    if (gEventBot != nullptr && gEventBot->entity() == PChar && gEventBot->eventHold && PLeader->getZone() == PChar->getZone())
     {
-        gSkyBot->skyHold = false;
+        gEventBot->eventHold = false;
     }
-    if (gSkyBot != nullptr && gSkyBot->entity() == PChar && gSkyBot->skyFollowZone != 0 && PLeader->getZone() == PChar->getZone() &&
-        static_cast<uint16>(PChar->getZone()) == gSkyBot->skyFollowZone)
+    if (gEventBot != nullptr && gEventBot->entity() == PChar && gEventBot->eventFollowZone != 0 && PLeader->getZone() == PChar->getZone() &&
+        static_cast<uint16>(PChar->getZone()) == gEventBot->eventFollowZone)
     {
-        gSkyBot->skyFollowZone = 0;
+        gEventBot->eventFollowZone = 0;
     }
 
     if (PLeader->getZone() != PChar->getZone())
     {
-        if (gSkyBot != nullptr && gSkyBot->entity() == PChar)
+        if (gEventBot != nullptr && gEventBot->entity() == PChar)
         {
-            if (refuseSky(*gSkyBot, PChar, PLeader->getZone()))
+            if (refuseEvent(*gEventBot, PChar, PLeader->getZone()))
             {
                 return;
             }
-            noteSkyFollow(*gSkyBot, PChar, PLeader);
+            noteEventFollow(*gEventBot, PChar, PLeader);
         }
         travel(PChar, PLeader->getZone(), PLeader->loc.p);
         return;
@@ -2452,13 +2487,15 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
         return false;
     }
 
-    // A god ??? (qm1 and the rest) pops from a trade. Never send one in Sky.
-    if (skyOn() && skyZone(PChar->getZone()))
+    // A god ??? (qm1 and the rest) or a Sea ??? (qm_jailer_of_love and the rest) pops from a trade.
+    if (eventZoneOn(PChar->getZone()))
     {
-        const auto name = lowerCase(PNpc->getName());
-        if (name == "???" || name.starts_with("qm"))
+        const auto script = lowerCase(PNpc->getName());
+        const auto packet = lowerCase(PNpc->packetName);
+        const auto qm     = [](const std::string& name) { return name == "???" || name.starts_with("qm"); };
+        if (qm(script) || qm(packet))
         {
-            stopGather(bot, packets, tick, "a god spawn");
+            stopGather(bot, packets, tick, seaZone(PChar->getZone()) ? "a ??? trade" : "a god spawn");
             return false;
         }
     }
@@ -3359,14 +3396,32 @@ int gLootLots   = 0;
 int gSkyFollows = 0;
 int gSkyEngages = 0;
 int gSkyWaits   = 0;
+int gSeaFollows = 0;
+int gSeaEngages = 0;
+int gSeaWaits   = 0;
 
-void skyCensus(const timer::time_point tick)
+void countEvent(const xi::ZoneId zone, int& skyCount, int& seaCount)
+{
+    if (seaZone(zone))
+    {
+        ++seaCount;
+    }
+    else if (skyZone(zone))
+    {
+        ++skyCount;
+    }
+}
+
+void eventCensus(const timer::time_point tick)
 {
     if (!allianceOn())
     {
         gSkyFollows = 0;
         gSkyEngages = 0;
         gSkyWaits   = 0;
+        gSeaFollows = 0;
+        gSeaEngages = 0;
+        gSeaWaits   = 0;
         return;
     }
     static timer::time_point next{};
@@ -3380,10 +3435,14 @@ void skyCensus(const timer::time_point tick)
         return;
     }
     next = tick + kCensusEvery;
-    ShowInfoFmt("bots: sky: follows {}, engages {}, waits {}", gSkyFollows, gSkyEngages, gSkyWaits);
+    ShowInfoFmt("bots: events: sky follows {} engages {} waits {}; sea follows {} engages {} waits {}", gSkyFollows, gSkyEngages, gSkyWaits, gSeaFollows,
+                gSeaEngages, gSeaWaits);
     gSkyFollows = 0;
     gSkyEngages = 0;
     gSkyWaits   = 0;
+    gSeaFollows = 0;
+    gSeaEngages = 0;
+    gSeaWaits   = 0;
 }
 
 void lootPassCensus(const timer::time_point tick)
@@ -3421,7 +3480,7 @@ void noteCensus(const Bot& bot, const timer::time_point tick)
         auctionCensus(tick);
         supplyCensus(tick);
         lootPassCensus(tick);
-        skyCensus(tick);
+        eventCensus(tick);
         if (seenTick != timer::time_point{} && seen > 0 && nextLog != timer::time_point{} && tick >= nextLog)
         {
             ShowInfoFmt("bots: free bots: solo {}, farm {}, gather {}, fish {}, craft {}, seeking {}, bazaar {}, auction {}, idle {}", totals[1], totals[2],
@@ -4305,15 +4364,15 @@ auto partyLeaderName(CParty* PParty) -> std::string
 }
 
 // One walk of this bot's alliance. Empty when ALLIANCE is off, or this party is not in one.
-// In Sky, the same walk records the mob a real member is already fighting.
+// In Sky or Sea, the same walk records the mob a real member is already fighting.
 struct AllianceLook
 {
     bool           player{};
     int            bots{};
     std::string    name;
     CCharEntity*   mainLeader{};
-    CBattleEntity* skyMob{};
-    std::string    skyWith;
+    CBattleEntity* eventMob{};
+    std::string    eventWith;
 };
 
 uint32            gLookId{};
@@ -4332,7 +4391,7 @@ std::map<uint32, AllianceStay> allianceStays;
 
 auto lookAlliance(CCharEntity* PChar) -> AllianceLook
 {
-    if (PChar != nullptr && gSkyTick != timer::time_point{} && gLookId == PChar->id && gLookTick == gSkyTick)
+    if (PChar != nullptr && gEventTick != timer::time_point{} && gLookId == PChar->id && gLookTick == gEventTick)
     {
         return gLook;
     }
@@ -4345,15 +4404,15 @@ auto lookAlliance(CCharEntity* PChar) -> AllianceLook
     auto* PAlliance = PChar->PParty->m_PAlliance;
     auto* PMain     = PAlliance->getMainParty();
     // One zone classification per think. The fight is whoever this walk already sees, not a zone scan.
-    const bool watchFight = skyOn() && PChar->loc.zone != nullptr && skyZone(PChar->getZone());
-    struct SkyHit
+    const bool watchFight = PChar->loc.zone != nullptr && eventZoneOn(PChar->getZone());
+    struct EventHit
     {
         CBattleEntity* mob{};
         std::string    who;
         bool           lead{};
     };
-    std::vector<uint32> ids;
-    std::vector<SkyHit> hits;
+    std::vector<uint32>   ids;
+    std::vector<EventHit> hits;
     for (auto* PParty : PAlliance->partyList)
     {
         if (PParty == nullptr)
@@ -4394,7 +4453,7 @@ auto lookAlliance(CCharEntity* PChar) -> AllianceLook
                 continue;
             }
             const bool lead = seen.mainLeader != nullptr && PMember->id == seen.mainLeader->id;
-            hits.push_back(SkyHit{ PMob, std::string(PMember->getName()), lead });
+            hits.push_back(EventHit{ PMob, std::string(PMember->getName()), lead });
         }
     }
     if (watchFight && seen.player)
@@ -4429,10 +4488,10 @@ auto lookAlliance(CCharEntity* PChar) -> AllianceLook
             {
                 continue;
             }
-            if (seen.skyMob == nullptr || hit.lead)
+            if (seen.eventMob == nullptr || hit.lead)
             {
-                seen.skyMob  = hit.mob;
-                seen.skyWith = hit.who;
+                seen.eventMob  = hit.mob;
+                seen.eventWith = hit.who;
                 if (hit.lead)
                 {
                     break;
@@ -4440,25 +4499,26 @@ auto lookAlliance(CCharEntity* PChar) -> AllianceLook
             }
         }
     }
-    if (gSkyTick != timer::time_point{})
+    if (gEventTick != timer::time_point{})
     {
         gLookId   = PChar->id;
-        gLookTick = gSkyTick;
+        gLookTick = gEventTick;
         gLook     = seen;
     }
     return seen;
 }
 
-// True when this think must not zone into Sky. Staying put is the hold: no new path.
-auto refuseSky(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
+// True when this think must not zone into Sky or Sea. Staying put is the hold: no new path.
+auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
 {
-    if (PChar == nullptr || PChar->getZone() == dest || !skyZone(dest))
+    if (PChar == nullptr || PChar->getZone() == dest || !eventZone(dest))
     {
-        bot.skyWaitZone = 0;
+        bot.eventWaitZone = 0;
         return false;
     }
-    // Homepointed out of Sky. Follow again only once the leader is in this zone, including a later entry together.
-    if (skyOn() && bot.skyHold)
+    // Homepointed out of Sky or Sea. Follow again only once the leader is in this zone, including a later entry together.
+    // The hold blocks a destination whose own switch is on. SKY off still waits outside Sky below, and SEA off waits outside Sea.
+    if (bot.eventHold && eventZoneOn(dest))
     {
         if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
         {
@@ -4471,9 +4531,9 @@ auto refuseSky(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
         return false;
     }
     const auto look = lookAlliance(PChar);
-    if (!look.player || skyOn())
+    if (!look.player || eventZoneOn(dest))
     {
-        bot.skyWaitZone = 0;
+        bot.eventWaitZone = 0;
         return false;
     }
     if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
@@ -4481,34 +4541,41 @@ auto refuseSky(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
         PChar->PAI->PathFind->Clear();
     }
     const auto id = static_cast<uint16>(dest);
-    if (bot.skyWaitZone != id)
+    if (bot.eventWaitZone != id)
     {
-        bot.skyWaitZone = id;
-        ShowInfoFmt("bots: {} waits outside {} (SKY off)", bot.name, campZoneText(PChar, dest));
-        ++gSkyWaits;
+        bot.eventWaitZone = id;
+        if (seaZone(dest))
+        {
+            ShowInfoFmt("bots: {} waits outside {} (SEA off)", bot.name, campZoneText(PChar, dest));
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} waits outside {} (SKY off)", bot.name, campZoneText(PChar, dest));
+        }
+        countEvent(dest, gSkyWaits, gSeaWaits);
     }
     return true;
 }
 
-void noteSkyFollow(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader)
+void noteEventFollow(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader)
 {
-    if (PLeader == nullptr || !skyOn())
+    if (PLeader == nullptr)
     {
         return;
     }
     const auto dest = PLeader->getZone();
-    if (!skyZone(dest) || !lookAlliance(PChar).player)
+    if (!eventZoneOn(dest) || !lookAlliance(PChar).player)
     {
         return;
     }
     const auto id = static_cast<uint16>(dest);
-    if (bot.skyFollowZone == id)
+    if (bot.eventFollowZone == id)
     {
         return;
     }
-    bot.skyFollowZone = id;
+    bot.eventFollowZone = id;
     ShowInfoFmt("bots: {} follows {} into {}", bot.name, PLeader->getName(), campZoneText(PChar, dest));
-    ++gSkyFollows;
+    countEvent(dest, gSkyFollows, gSeaFollows);
 }
 
 // Talk to a pincerstone only when the follow target is standing on that stone. Anything else is not sent.
@@ -4544,9 +4611,48 @@ auto blockPincerstone(Bot& bot, const CBaseEntity* PTarget) -> bool
     return true;
 }
 
-auto skyClaims(CCharEntity* PChar) -> bool
+// A Sea click that stays the player's: the Limbus vortex, the way back out of Al'Taieu, and the Ru'Hmet Dawn and Brand doors.
+auto blockSeaClick(Bot& bot, const CBaseEntity* PTarget) -> bool
 {
-    if (!skyOn() || PChar == nullptr || PChar->loc.zone == nullptr || !skyZone(PChar->getZone()))
+    if (!seaOn() || PTarget == nullptr || PTarget->objtype != TYPE_NPC)
+    {
+        return false;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || !seaZone(PChar->getZone()))
+    {
+        return false;
+    }
+    const auto named = [](const std::string& text)
+    {
+        const auto key = lowerCase(text);
+        return key == "swirling_vortex" || key == "swirling vortex" || key == "auroral_updraft" || key == "auroral updraft" ||
+               key == "dimensional_portal" || key == "dimensional portal";
+    };
+    if (named(PTarget->getName()) || named(PTarget->packetName))
+    {
+        return true;
+    }
+    // Dawn is trigger area 1 and Brand is trigger area 2. The door entities that sit on those cuboids are not clicked.
+    if (PChar->getZone() != xi::ZoneId::TheGardenOfRuhmet)
+    {
+        return false;
+    }
+    const auto key = lowerCase(PTarget->getName());
+    if (key == "_iz1" || key == "warp_1f")
+    {
+        return true;
+    }
+    const float x     = PTarget->loc.p.x;
+    const float z     = PTarget->loc.p.z;
+    const bool  dawn  = x >= -421.0f && x <= -417.0f && z >= 377.0f && z <= 381.0f;
+    const bool  brand = x >= -422.0f && x <= -418.0f && z >= -422.0f && z <= -418.0f;
+    return dawn || brand;
+}
+
+auto eventClaims(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr || !eventZoneOn(PChar->getZone()))
     {
         return false;
     }
@@ -5566,7 +5672,7 @@ auto holdDoor(Bot* route, PacketSystem* packets, CCharEntity* PChar, const posit
                 return;
             }
             const auto filename = fmt::format("./scripts/zones/{}/npcs/{}.lua", PZone->getName(), PNpc->getName());
-            if (luautils::getCachedFileFunction(filename, "onTrigger").valid())
+            if (luautils::getCachedFileFunction(filename, "onTrigger").valid() || blockSeaClick(*route, PNpc))
             {
                 return;
             }
@@ -5622,9 +5728,9 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos)
         return;
     }
 
-    // SKY off: an allied bot stays where it is instead of zoning into Hall, Ru'Aun, or the Shrine.
-    // After a homepoint, the same hold applies with SKY on until the leader is reachable outside.
-    if (gSkyBot != nullptr && gSkyBot->entity() == PChar && refuseSky(*gSkyBot, PChar, zone))
+    // SKY or SEA off: an allied bot stays where it is instead of zoning into that event.
+    // After a homepoint, the same hold applies while that switch is on until the leader is reachable outside.
+    if (gEventBot != nullptr && gEventBot->entity() == PChar && refuseEvent(*gEventBot, PChar, zone))
     {
         return;
     }
@@ -5828,10 +5934,10 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
 
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
 {
-    [[maybe_unused]] const SkyScope skyThink(bot, tick);
+    [[maybe_unused]] const EventScope eventThink(bot, tick);
     flushInteractions(tick);
     lootPassCensus(tick);
-    skyCensus(tick);
+    eventCensus(tick);
     auto* PChar = bot.entity();
 
     // Only chat and join requests are read; drop the rest without clearPacketList, which also resets the spawn lists.
@@ -6043,10 +6149,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 startReturn(bot, PChar, botIds, tick);
             }
-            // The raise wait above is unchanged. Once it homepoints, follow must not zone back into Sky alone.
-            if (skyOn() && skyZone(PChar->getZone()))
+            // The raise wait above is unchanged. Once it homepoints, follow must not zone back into Sky or Sea alone.
+            if (eventZoneOn(PChar->getZone()))
             {
-                bot.skyHold = true;
+                bot.eventHold = true;
             }
             sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::HomepointMenu, PChar);
         }
@@ -6556,24 +6662,33 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.focusTarget = 0;
     }
     auto* PTarget = combatTarget(bot, PChar, partner(PChar, bot.assistId, PLeader));
-    // Inside Sky the alliance walk picked the mob a real member is already fighting. Without one, PTarget is
+    // Inside Sky or Sea the alliance walk picked the mob a real member is already fighting. Without one, PTarget is
     // only combatTarget's self-defence pick (a mob already attacking this party); nothing new is started.
-    if (company.player && skyOn() && PChar->loc.zone != nullptr && skyZone(PChar->getZone()))
+    // A noted mob is kept while standing in Sky, as before, and while Sea's switch is on. Anywhere else it clears.
+    const bool keepNoted = PChar->loc.zone != nullptr && (skyZone(PChar->getZone()) || (seaOn() && seaZone(PChar->getZone())));
+    if (company.player && PChar->loc.zone != nullptr && eventZoneOn(PChar->getZone()))
     {
-        if (company.skyMob != nullptr)
+        if (company.eventMob != nullptr)
         {
-            PTarget = company.skyMob;
+            PTarget = company.eventMob;
         }
-        if (PTarget != nullptr && bot.skyNotedMob != PTarget->id && !company.skyWith.empty())
+        if (PTarget != nullptr && bot.eventNotedMob != PTarget->id && !company.eventWith.empty())
         {
-            bot.skyNotedMob = PTarget->id;
-            ShowInfoFmt("bots: {} engages {} with {}", bot.name, prettyName(PTarget->getName()), company.skyWith);
-            ++gSkyEngages;
+            bot.eventNotedMob = PTarget->id;
+            ShowInfoFmt("bots: {} engages {} with {}", bot.name, prettyName(PTarget->getName()), company.eventWith);
+            countEvent(PChar->getZone(), gSkyEngages, gSeaEngages);
         }
     }
-    else if (PChar->loc.zone != nullptr && !skyZone(PChar->getZone()))
+    else if (!keepNoted)
     {
-        bot.skyNotedMob = 0;
+        bot.eventNotedMob = 0;
+    }
+    // Absolute Virtue and Jailer of Love are not a self-defence fight. The walk above is the only way onto them.
+    // SEA only (reviewer change, laptop): with the key off, a bot's target is exactly as before.
+    const bool virtueBack = seaOn() && virtueMob(PTarget) && (company.eventMob == nullptr || company.eventMob->id != PTarget->id);
+    if (virtueBack)
+    {
+        PTarget = nullptr;
     }
 
     if (bot.sitting && (PTarget != nullptr || PLeader != nullptr))
@@ -6709,7 +6824,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
     // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
-    if (!active && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
+    if (!virtueBack && !active && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         if (bot.citizen)
         {
@@ -6847,6 +6962,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
         }
         PTarget = nullptr;
+    }
+
+    // AV or Jailer of Love aggro: do not swing. Disengage and walk back to the follow target.
+    if (virtueBack)
+    {
+        if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+        {
+            sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
+        }
+        if (!bot.stay && PGuide != nullptr)
+        {
+            follow(PChar, PGuide, tick);
+        }
+        return;
     }
 
     if (PTarget != nullptr)
