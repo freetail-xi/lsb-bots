@@ -666,7 +666,7 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
             PChar->loc.zone->ForEachMob(
                 [&](CMobEntity* PMob)
                 {
-                    if ((preferred && !campPreferredMob(PChar, PMob)) || !pullable(PChar, PMob, camp, level, weakest) ||
+                    if ((preferred && !campPreferredMob(PChar, PMob)) || !egAllowsPull(PChar, PMob) || !pullable(PChar, PMob, camp, level, weakest) ||
                         distance(camp, PMob->loc.p) > radius || (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) || takenByPuller(PChar, PMob))
                     {
                         return;
@@ -707,7 +707,7 @@ auto loosePullable(const CCharEntity* PChar, CMobEntity* PMob) -> bool
 {
     const auto* choice = choiceFor(PChar);
     return PMob->isAlive() && PMob->PAI->IsSpawned() && !PMob->PAI->IsEngaged() && !PMob->m_OwnerID.isSet() && PMob->m_Type == xi::MobType::Normal &&
-           PMob->PMaster == nullptr && !unwanted(PChar, PMob) && !leaveForPlayers(PChar, PMob) &&
+           PMob->PMaster == nullptr && !unwanted(PChar, PMob) && !leaveForPlayers(PChar, PMob) && egAllowsPull(PChar, PMob) &&
            (choice == nullptr || choice->only.empty() || asked(PChar, PMob));
 }
 

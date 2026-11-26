@@ -126,4 +126,10 @@ xi.settings.bots =
     -- Half the pool wears this linkshell's pearl; send any of them a tell asking for a pearl to join. Letters only; '' turns it off
     LINKSHELL              = 'Wanderers',
     CHAT_LINKSHELL_MINUTES = 6, -- About this often someone in it says something, while a real player wears the pearl. 0 turns it off
+
+    -- Endgame farm parties. Off by default: nothing in the farm path runs until EG_FARM is true.
+    -- One party of six level-75 bots farms Halvung, Mount Zhayolm, then Aydeewa, and sits a Lower Jeuno bazaar.
+    EG_FARM         = false, -- Master switch
+    EG_PARTIES      = 1,     -- How many farm parties to form. 0 forms none. More than 3 is treated as 3
+    EG_FARM_MINUTES = 90,    -- Minutes at a camp before Jeuno. 0 means 90. A bag with fewer than 3 free slots also sends them
 }

@@ -412,7 +412,7 @@ struct Bot
     bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list
     bool                        bazaarRicher{};  // that output prices above what an NPC pays
     bool                        bazaarSat{};     // this stock already had a timed sit; the picker may choose another, the bag will not force one
-    uint8                       bazaarKind{};    // 1 Port Jeuno (fish), 2 Upper Jeuno (craft), 3 Upper Jeuno (gather)
+    uint8                       bazaarKind{};    // 1 Port Jeuno (fish), 2 Upper Jeuno (craft), 3 Upper Jeuno (gather), 4 Lower Jeuno (farm)
     timer::time_point           bazaarRest{};    // after a timed sit, do not open another one before this
     std::map<uint16, uint32>    bazaarQuote;     // item -> price before a same-zone undercut, filled once per offer
     std::optional<AuctionTrip>  auction;         // an auction-house visit; empty when not on one
@@ -433,6 +433,8 @@ struct Bot
     uint16                      wantedItem{};    // a material to farm. A craft that could not be made stores the cheapest missing ingredient here. 0 picks one
     uint16                      farmItem{};      // the item this farm is collecting
     uint8                       farmGoal{};      // stop the farm once the bot holds this many (6-12)
+    bool                        egFarm{};        // claimed by an endgame farm party. EG_FARM off never sets this
+    bool                        egSit{};         // walking to or sitting the Lower Jeuno row for that party
     xi::ZoneId                  joinedFrom{};    // zone it accepted a party invite in, for the join log
     uint32                      notedParty{};    // party id already logged as a join; 0 when it has no party
 
@@ -451,6 +453,7 @@ struct PartyRecruit
     position_t        spot{};
     bool              atCamp{};
     bool              depart{}; // a player said to leave, or the average has outgrown the camp
+    bool              farm{};   // an endgame farm party: formParties does not fill or disband it
     timer::time_point since{};
     timer::time_point nextInvite{};
 };
@@ -608,6 +611,14 @@ auto bazaarHoldZone(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos) 
 auto bazaarHeldZone(const CCharEntity* PChar) -> std::optional<Place>;
 void bazaarDropHold(uint32 charId);
 auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;
+auto beginFarmSit(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool; // Lower Jeuno row. EG farm parties only
+
+// Endgame farm parties (Halvung, Mount Zhayolm, Aydeewa, then a Lower Jeuno bazaar).
+// EG_FARM false: each of these returns without touching a bot, a party, or a pull.
+void egMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time_point now);
+auto egAct(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool; // true: think stops here
+auto egAllowsPull(const CCharEntity* PChar, const CMobEntity* PMob) -> bool; // false only for a farm party and a mob it will not take
+auto egPlace(CCharEntity* PLeader, timer::time_point tick) -> std::optional<Place>; // the next farm camp, or empty when it should wait
 
 // bot_auction.cpp — list surplus, collect the delivery box, and bid when AH_BUY is on.
 // AH_ENABLED false leaves every hook dormant. AH_BUY false leaves the phase 1 path unchanged.

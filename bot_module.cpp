@@ -766,6 +766,7 @@ class BotModule : public CPPModule
         if (wanted && now >= nextGrouping_)
         {
             nextGrouping_ = now + kGroupingInterval;
+            bots::egMaintain(online_, *packets_, now);
             formParties();
         }
 
@@ -1237,7 +1238,7 @@ class BotModule : public CPPModule
         for (const auto id : bots::recruitLeaderIds())
         {
             auto* rec = bots::recruitByLeader(id);
-            if (rec == nullptr)
+            if (rec == nullptr || rec->farm)
             {
                 continue;
             }
@@ -1359,7 +1360,7 @@ class BotModule : public CPPModule
             const auto eligible = [&](bots::Bot& candidate, const bool otherZone)
             {
                 auto* PCand = candidate.entity();
-                if (PCand == nullptr || &candidate == &*bot || candidate.citizen || candidate.withPlayer || PCand->PParty != nullptr || PCand->loc.zone == nullptr ||
+                if (PCand == nullptr || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || PCand->PParty != nullptr || PCand->loc.zone == nullptr ||
                     PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) || bots::recruitByLeader(candidate.charId) != nullptr ||
                     pending.contains(candidate.name) || !bots::fitsBand(rec->center, lo, hi, static_cast<int>(PCand->GetMLevel())))
                 {
@@ -1456,7 +1457,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             auto* PChar = bot.entity();
-            if (PChar == nullptr || bot.citizen || bot.withPlayer || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
+            if (PChar == nullptr || bot.citizen || bot.egFarm || bot.withPlayer || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
                 PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {
                 continue;
@@ -1544,7 +1545,11 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             auto* PChar = bot.entity();
-            if (PChar == nullptr || bot.citizen || PChar->loc.zone == nullptr || !bot.invites.empty())
+            if (PChar == nullptr || bot.citizen || bot.egFarm || PChar->loc.zone == nullptr || !bot.invites.empty())
+            {
+                continue;
+            }
+            if (const auto* row = bots::recruitFor(PChar); row != nullptr && row->farm)
             {
                 continue;
             }
@@ -2502,7 +2507,7 @@ class BotModule : public CPPModule
     {
         const auto* PChar = bot.entity();
         // A leader standing alone while the first invite is out is not free: balance and rotate would walk them off the spot.
-        return PChar != nullptr && PChar->PParty == nullptr && bot.returnUntil == timer::time_point{} && bots::recruitByLeader(bot.charId) == nullptr;
+        return PChar != nullptr && PChar->PParty == nullptr && !bot.egFarm && bot.returnUntil == timer::time_point{} && bots::recruitByLeader(bot.charId) == nullptr;
     }
 
     auto isOnline(const uint32 charId) const -> bool

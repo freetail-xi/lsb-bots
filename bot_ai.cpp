@@ -1527,6 +1527,10 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
     // recruitFor moves the table row when the lead changes. Read the stay after that.
     auto* rec  = recruitFor(PChar);
     auto* stay = stayOf(PChar->id);
+    if (rec != nullptr && rec->farm)
+    {
+        return;
+    }
     if (stay == nullptr || !stay->active)
     {
         if (rec != nullptr && rec->atCamp && rec->campAvg > 0 && !partyBusy(PChar) && averageLevel(PChar) >= static_cast<int>(rec->campAvg) + 3)
@@ -1657,7 +1661,16 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
 
     std::optional<Place> camp;
     std::optional<TablePin> table;
-    if (campTableOn())
+    const bool farmParty = bot.egFarm || (rec != nullptr && rec->farm);
+    if (farmParty)
+    {
+        camp = egPlace(PChar, tick);
+        if (!camp)
+        {
+            return;
+        }
+    }
+    else if (campTableOn())
     {
         if (auto* stay = stayOf(PChar->id); stay != nullptr && stay->go && stay->pin)
         {
@@ -1712,17 +1725,20 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
     {
         tableStays.erase(PChar->id);
     }
-    if (recamp)
+    if (!farmParty)
     {
-        ShowInfoFmt("bots: {}'s party heads to a new camp in zone {} (avg {})", PChar->getName(), campZoneText(PChar, camp->zone), average);
-    }
-    else if (full)
-    {
-        ShowInfoFmt("bots: {}'s party is full, heading to camp in zone {} (avg {})", PChar->getName(), campZoneText(PChar, camp->zone), average);
-    }
-    else
-    {
-        ShowInfoFmt("bots: {}'s party heads to camp in zone {} (avg {})", PChar->getName(), campZoneText(PChar, camp->zone), average);
+        if (recamp)
+        {
+            ShowInfoFmt("bots: {}'s party heads to a new camp in zone {} (avg {})", PChar->getName(), campZoneText(PChar, camp->zone), average);
+        }
+        else if (full)
+        {
+            ShowInfoFmt("bots: {}'s party is full, heading to camp in zone {} (avg {})", PChar->getName(), campZoneText(PChar, camp->zone), average);
+        }
+        else
+        {
+            ShowInfoFmt("bots: {}'s party heads to camp in zone {} (avg {})", PChar->getName(), campZoneText(PChar, camp->zone), average);
+        }
     }
 }
 
@@ -4940,14 +4956,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // With ACTIVITIES, only a bot that is looking for a party advertises. Otherwise, as before: no party and a real player in the zone.
-    const bool wantSeek = activitiesOn() ? (bot.activity == Activity::Seeking && PChar->PParty == nullptr && !bot.citizen)
-                                         : (active && PChar->PParty == nullptr && !bot.citizen);
+    const bool wantSeek = !bot.egFarm && (activitiesOn() ? (bot.activity == Activity::Seeking && PChar->PParty == nullptr && !bot.citizen)
+                                                         : (active && PChar->PParty == nullptr && !bot.citizen));
     if (!bot.seekingApplied || bot.seeking != wantSeek)
     {
         setSeeking(bot, packets, wantSeek);
         bot.seekingApplied = true;
     }
 
+    // Farm lot, yield, and the Jeuno sit. True means this tick does not fight, head out, or hunt.
+    // Invites above have already gone out, so a party that is still filling keeps sending them.
+    if (egAct(bot, packets, PChar, tick))
+    {
+        return;
+    }
 
     auto* PLeader = leaderOf(PChar);
     auto* PGuide  = partner(PChar, bot.followId, PLeader);
@@ -5009,7 +5031,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A table camp uses its own hi and the targets still alive, in watchCampLevel.
         if (!campTableOn())
         {
-            if (auto* rec = recruitFor(PChar); rec != nullptr && rec->atCamp && rec->campAvg > 0 && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
+            if (auto* rec = recruitFor(PChar); rec != nullptr && !rec->farm && rec->atCamp && rec->campAvg > 0 && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
                                                !partyBusy(PChar) && averageLevel(PChar) >= static_cast<int>(rec->campAvg) + 3)
             {
                 rec->depart = true;
@@ -5025,7 +5047,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Still in the wrong zone for the party being built, or for the camp it is recruiting at. Zone, then walk.
     // Never while walking out or back (returnUntil set): startHeadOut has already set rec->zone to the camp's,
     // and the walk is the point. Only a walk that hit its cap, or a recruit from elsewhere, is zoned.
-    if (const auto* rec = recruitFor(PChar); rec != nullptr && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
+    if (const auto* rec = recruitFor(PChar); rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
                                              !(bot.gather && bot.gather->waiting) && PChar->status == xi::Status::Normal)
     {
         const bool attacked = PTarget != nullptr && PTarget->GetBattleTarget() == PChar;
@@ -5386,6 +5408,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && partyReady(PChar)))
     {
+        // A farm bot waits on its invites, or on the camp walk. It does not hunt or start a solo trip.
+        if (bot.egFarm)
+        {
+            return;
+        }
+
         // A body nearby: go over and raise it before anything else.
         if (auto* PDead = deadToRaise(PChar); PDead != nullptr && distance(PChar->loc.p, PDead->loc.p) > kRaiseRange)
         {

@@ -1049,6 +1049,7 @@ namespace
 
 constexpr uint16 kPortJeuno    = 246;
 constexpr uint16 kUpperJeuno   = 244;
+constexpr uint16 kLowerJeuno   = 245;
 constexpr float  kNpcClear     = 8.0f;
 constexpr float  kLineClear    = 12.0f;
 constexpr float  kSellerGap    = 2.5f;
@@ -1082,6 +1083,12 @@ constexpr RowSpot kUpperRow[] = {
     { 27.0f, -3.0f, -62.0f }, { 30.0f, -3.0f, -62.0f }, { 33.0f, -3.0f, -62.0f },
 };
 
+// Lower Jeuno, southwest of the auction counters. About 3 yalms between spots. Farm parties only.
+constexpr RowSpot kLowerRow[] = {
+    { -21.00f, 0.0f, -43.00f }, { -22.42f, 0.0f, -45.64f }, { -23.84f, 0.0f, -48.28f },
+    { -25.26f, 0.0f, -50.92f }, { -26.68f, 0.0f, -53.56f }, { -28.10f, 0.0f, -56.20f },
+};
+
 struct LineAt
 {
     float x;
@@ -1095,6 +1102,10 @@ constexpr LineAt kPortLines[] = {
 
 constexpr LineAt kUpperLines[] = {
     { -106.095f, -4.637f, 189.999f }, { 4.763f, -1.796f, -54.883f }, { 46.000f, -6.542f, -30.915f }, { 49.180f, -9.642f, -82.946f },
+};
+
+constexpr LineAt kLowerLines[] = {
+    { -123.065f, -4.435f, -200.691f }, { 0.177f, -6.280f, 59.589f }, { 29.694f, -3.019f, 41.444f }, { 43.944f, -9.359f, 88.580f },
 };
 
 struct SpotHold
@@ -1120,19 +1131,41 @@ auto rowPos(const RowSpot& row) -> position_t
 
 auto bazaarZoneId(const Bot& bot) -> xi::ZoneId
 {
-    return static_cast<xi::ZoneId>(bot.bazaarKind == 1 ? kPortJeuno : kUpperJeuno);
+    if (bot.bazaarKind == 1)
+    {
+        return static_cast<xi::ZoneId>(kPortJeuno);
+    }
+    if (bot.bazaarKind == 4)
+    {
+        return static_cast<xi::ZoneId>(kLowerJeuno);
+    }
+    return static_cast<xi::ZoneId>(kUpperJeuno);
 }
 
 auto spotCount(const xi::ZoneId zone) -> uint8
 {
-    return static_cast<uint8>(static_cast<uint16>(zone) == kPortJeuno ? std::size(kPortRow) : std::size(kUpperRow));
+    const auto id = static_cast<uint16>(zone);
+    if (id == kPortJeuno)
+    {
+        return static_cast<uint8>(std::size(kPortRow));
+    }
+    if (id == kLowerJeuno)
+    {
+        return static_cast<uint8>(std::size(kLowerRow));
+    }
+    return static_cast<uint8>(std::size(kUpperRow));
 }
 
 auto spotPos(const xi::ZoneId zone, const uint8 index) -> position_t
 {
-    if (static_cast<uint16>(zone) == kPortJeuno)
+    const auto id = static_cast<uint16>(zone);
+    if (id == kPortJeuno)
     {
         return rowPos(kPortRow[index]);
+    }
+    if (id == kLowerJeuno)
+    {
+        return rowPos(kLowerRow[index]);
     }
     return rowPos(kUpperRow[index]);
 }
@@ -1143,8 +1176,14 @@ auto listsItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
     {
         return false;
     }
+    // A farm bazaar cannot list Rare. Ordinary bazaars still can, on this server.
+    if (bot.egFarm && PItem->hasFlag(xi::ItemFlag::Rare))
+    {
+        return false;
+    }
     // Same decision as NPC sell: the house wins when it can price the stack and the caps have room.
-    if (auctionProtects(bot, PChar, PItem))
+    // Farm goods stay with the bazaar. The house must not take the claws and shells.
+    if (!bot.egFarm && auctionProtects(bot, PChar, PItem))
     {
         return false;
     }
@@ -1161,7 +1200,8 @@ auto listsItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
     {
         return false;
     }
-    if (ownsCraftMaterial(bot, id) || id == bot.wantedItem || id == bot.farmItem)
+    // A farm sit lists the shells and claws. Those are craft materials, so that exclusion is for ordinary bazaars.
+    if (!bot.egFarm && (ownsCraftMaterial(bot, id) || id == bot.wantedItem || id == bot.farmItem))
     {
         return false;
     }
@@ -1363,9 +1403,14 @@ auto nearPoint(const position_t& pos, const float x, const float y, const float 
 auto nearLine(const xi::ZoneId zone, const position_t& pos) -> bool
 {
     const auto hit = [&](const LineAt& line) { return nearPoint(pos, line.x, line.y, line.z, kLineClear); };
-    if (static_cast<uint16>(zone) == kPortJeuno)
+    const auto id = static_cast<uint16>(zone);
+    if (id == kPortJeuno)
     {
         return std::ranges::any_of(kPortLines, hit);
+    }
+    if (id == kLowerJeuno)
+    {
+        return std::ranges::any_of(kLowerLines, hit);
     }
     return std::ranges::any_of(kUpperLines, hit);
 }
@@ -1696,7 +1741,20 @@ void noteBazaarStock(Bot& bot, const Activity which, const char* reason)
 
 auto bazaarProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
 {
-    if (!bazaarOn() || PItem == nullptr)
+    if (PItem == nullptr)
+    {
+        return false;
+    }
+    // The inventory purge runs whether or not BAZAAR is on. Farm claws and shells have to survive until Jeuno.
+    if (bot.egFarm)
+    {
+        if (PItem->getCharPrice() != 0)
+        {
+            return true;
+        }
+        return listsItem(bot, PChar, PItem);
+    }
+    if (!bazaarOn())
     {
         return false;
     }
@@ -1766,11 +1824,41 @@ auto startBazaar(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> 
     return true;
 }
 
+auto beginFarmSit(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || PChar->isDead() || !bot.egFarm)
+    {
+        return false;
+    }
+    // Kind 4 is the Lower Jeuno row. Activity stays None: think() drops any activity while the bot is in a party.
+    bot.bazaarKind = 4;
+    fillQuotes(bot, PChar);
+    const auto zone = bazaarZoneId(bot);
+    if (zoneutils::GetZone(zone) == nullptr)
+    {
+        return false;
+    }
+    const auto index = pickSpot(PChar, zone, 0);
+    if (!index)
+    {
+        return false;
+    }
+    takeHold(bot.charId, zone, *index);
+    BazaarTrip trip;
+    trip.spot        = *index;
+    bot.bazaar       = std::move(trip);
+    bot.activitySpot = Place{ zone, spotPos(zone, *index) };
+    bot.tripReason.clear();
+    bot.egSit         = true;
+    bot.activityUntil = tick + std::chrono::minutes(30);
+    return true;
+}
+
 auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
-    if (!bazaarOn() || !bot.bazaar || PChar == nullptr)
+    if ((!bazaarOn() && !bot.egSit) || !bot.bazaar || PChar == nullptr)
     {
-        return endSit(bot, packets, bazaarOn() ? "no spot" : "turned off");
+        return endSit(bot, packets, bazaarOn() || bot.egSit ? "no spot" : "turned off");
     }
     if (PChar->isDead())
     {
