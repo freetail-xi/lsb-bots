@@ -290,6 +290,11 @@ auto findNpc(CCharEntity* PChar, const std::string& name) -> CNpcEntity*
 // Rods, bait, and fish are tradeKept. Rare, Ex, and NoSale never go to a vendor.
 auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
 {
+    // The auction house already claimed this stack. NPC sell gets what that left behind.
+    if (auctionProtects(bot, PChar, PItem))
+    {
+        return true;
+    }
     const auto id = PItem->getID();
     if (id == kEchoDrops || id == kSilentOil || id == kPrismPowder || id == 18731 || id == static_cast<uint16>(ITEMID::SHIHEI))
     {
@@ -904,7 +909,8 @@ auto bazaarCanReach(const Bot& bot, CCharEntity* PChar) -> bool;
 
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
-    if (!shoppingOn() || PChar == nullptr || bot.shop || bot.citizen || PChar->PParty != nullptr || bot.fishing || bot.crafting || bot.gather)
+    if (!shoppingOn() || PChar == nullptr || bot.shop || bot.citizen || PChar->PParty != nullptr || bot.fishing || bot.crafting || bot.gather ||
+        auctionBusy(bot))
     {
         return false;
     }
@@ -917,6 +923,28 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         bot.shopNoSell = false;
         return false;
+    }
+    // AH on: do not walk to a vendor when every stack is kept or waiting for the house. AH off leaves this path as it was.
+    if (settingOr<bool>("bots.AH_ENABLED", false))
+    {
+        auto* PBag = PChar->getStorage(LOC_INVENTORY);
+        bool  any  = false;
+        if (PBag != nullptr)
+        {
+            for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+            {
+                const auto* PItem = PBag->GetItem(slot);
+                if (PItem != nullptr && !keepItem(bot, PChar, PItem))
+                {
+                    any = true;
+                    break;
+                }
+            }
+        }
+        if (!any)
+        {
+            return false;
+        }
     }
     // The same stacks price higher on a bazaar. Leave them for that sit; do not walk them to an NPC.
     // After the sit, still do not vendor them. Vendoring is only the fallback when Jeuno is not loaded yet.
@@ -966,12 +994,34 @@ auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool
     {
         return true;
     }
-    if (bot.shopNoSell || bot.fishing || bot.crafting || bot.gather)
+    if (bot.shopNoSell || bot.fishing || bot.crafting || bot.gather || auctionBusy(bot))
     {
         return false;
     }
     const auto room = freeRoom(PChar);
-    return room >= 0 && room < kBagRoom;
+    if (room < 0 || room >= kBagRoom)
+    {
+        return false;
+    }
+    // The house is holding the bag, so the purge may delete what an NPC would not buy. Off, this is the old "bag is full" hold.
+    if (settingOr<bool>("bots.AH_ENABLED", false))
+    {
+        auto* PBag = PChar->getStorage(LOC_INVENTORY);
+        if (PBag == nullptr)
+        {
+            return false;
+        }
+        for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+        {
+            const auto* PItem = PBag->GetItem(slot);
+            if (PItem != nullptr && !keepItem(bot, PChar, PItem))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    return true;
 }
 
 namespace
@@ -1070,6 +1120,11 @@ auto spotPos(const xi::ZoneId zone, const uint8 index) -> position_t
 auto listsItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
 {
     if (PItem == nullptr || PChar == nullptr || PItem->isType(ITEM_CURRENCY) || PItem->hasFlag(xi::ItemFlag::Exclusive))
+    {
+        return false;
+    }
+    // Same decision as NPC sell: the house wins when it can price the stack and the caps have room.
+    if (auctionProtects(bot, PChar, PItem))
     {
         return false;
     }

@@ -1117,8 +1117,9 @@ void prepare(Bot& bot, sol::state& lua)
         }
 
         // The old item is deleted once the new one is on. A rod or bait is kept; it is the bot's fishing gear.
+        // A piece the auction house can price stays in the bag for a trip. AH_ENABLED false still deletes it.
         const auto* PWorn = PChar->getEquip(static_cast<SLOTTYPE>(slot));
-        const bool  keep  = PWorn != nullptr && tradeKept(PWorn->getID());
+        const bool  keep  = PWorn != nullptr && (tradeKept(PWorn->getID()) || auctionHoldsReplaced(bot, PWorn));
         const auto  drop  = keep ? std::string() : fmt::format("if old ~= 0 and p:getEquipID({}) == {} then p:delItem(old, 1) end ", slot, plan[slot]);
         script += fmt::format("do local old = p:getEquipID({0}); if old ~= {1} then "
                               "if not p:hasItem({1}) then p:addItem({{ id = {1}, quantity = {2}, silent = true }}) end; p:equipItem({1}, nil, {0}); "
@@ -1166,17 +1167,18 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     std::string script;
 
     // Loot piles up until nothing fits, ammunition and medicine included.
-    // A gathering, fishing, or crafting trip keeps its yield; the purge comes back once the trip is over.
+    // A gathering, fishing, crafting, or auction trip keeps its yield; the purge comes back once the trip is over.
     // A free bot with shopping on keeps it too, long enough to walk the loot to a vendor. Fish, rods, and bait stay after that.
     // BAZAAR on also keeps a priced stack, and fish, craft, or gather goods waiting for a sit.
+    // An auction trip about to list a stack keeps that stack too, including the craft reserve it is not posting.
     if (auto* PBag = PChar->getStorage(LOC_INVENTORY);
-        PBag != nullptr && !bot.gather && !bot.fishing && !bot.crafting && !shopHoldsLoot(bot, PChar) && PBag->GetFreeSlotsCount() < kBagSpare)
+        PBag != nullptr && !bot.gather && !bot.fishing && !bot.crafting && !auctionBusy(bot) && !shopHoldsLoot(bot, PChar) && PBag->GetFreeSlotsCount() < kBagSpare)
     {
         static const std::set<uint16> kKept = { kEchoDrops, kSilentOil, kPrismPowder, kAutomatonOil, static_cast<uint16>(ITEMID::SHIHEI) };
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
             if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) &&
-                                                         !tradeKept(PItem->getID()) && !bazaarProtects(bot, PChar, PItem))
+                                                         !tradeKept(PItem->getID()) && !bazaarProtects(bot, PChar, PItem) && !auctionProtects(bot, PChar, PItem))
             {
                 script += fmt::format("p:delItem({}, {})\n", PItem->getID(), PItem->getQuantity());
             }

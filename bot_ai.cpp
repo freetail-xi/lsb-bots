@@ -1888,6 +1888,7 @@ auto activityName(const Activity activity) -> const char*
         case Activity::Craft:   return "craft";
         case Activity::Seeking: return "seeking";
         case Activity::Bazaar:  return "bazaar";
+        case Activity::Auction: return "auction";
         case Activity::None:    return "idle";
     }
     return "idle";
@@ -1918,6 +1919,11 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
         }
     }
     ShowInfoFmt("bots: {} stops {}: {}", bot.name, activityName(which), reason);
+    if (which == Activity::Auction)
+    {
+        const auto minutes = settingOr<uint32>("bots.AH_TRIP_MINUTES", 30);
+        bot.ahRest         = tick + std::chrono::minutes(minutes == 0 ? 30 : minutes);
+    }
     bot.activity = Activity::None;
     bot.activityUntil = {};
     bot.activityMove  = {};
@@ -1926,6 +1932,7 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
     bot.farmItem     = 0;
     bot.farmGoal     = 0;
     bot.bazaar.reset();
+    bot.auction.reset();
     if (which == Activity::Fish || which == Activity::Craft || which == Activity::Gather)
     {
         noteBazaarStock(bot, which, reason);
@@ -2293,6 +2300,7 @@ struct ActivityWeights
     int craft{ 8 };
     int seeking{ 36 };
     int bazaar{ 10 }; // only while a finished trip left something to list; adjustedWeights zeros it otherwise
+    int auction{ 10 }; // AH_ENABLED false zeros it. The key in ACTIVITY_WEIGHTS is "auction"
 };
 
 auto readWeight(sol::table table, const char* key, const int fallback) -> int
@@ -2317,7 +2325,7 @@ auto baseWeights() -> ActivityWeights
     }
     ready         = true;
     seen          = gen;
-    cached        = ActivityWeights{ 22, 14, 12, 8, 8, 36, 10 };
+    cached        = ActivityWeights{ 22, 14, 12, 8, 8, 36, 10, 10 };
     const sol::object xiObj = lua["xi"];
     if (!xiObj.is<sol::table>())
     {
@@ -2346,6 +2354,7 @@ auto baseWeights() -> ActivityWeights
     cached.craft     = readWeight(table, "craft", cached.craft);
     cached.seeking   = readWeight(table, "seeking", cached.seeking);
     cached.bazaar    = readWeight(table, "bazaar", cached.bazaar);
+    cached.auction   = readWeight(table, "auction", cached.auction);
     return cached;
 }
 
@@ -3077,14 +3086,15 @@ void noteCensus(const Bot& bot, const timer::time_point tick)
 {
     static timer::time_point     seenTick{};
     static timer::time_point     nextLog{};
-    static std::array<int, 8>    totals{};
+    static std::array<int, 9>    totals{};
     static int                   seen = 0;
     if (seenTick != tick)
     {
+        auctionCensus(tick);
         if (seenTick != timer::time_point{} && seen > 0 && nextLog != timer::time_point{} && tick >= nextLog)
         {
-            ShowInfoFmt("bots: free bots: solo {}, farm {}, gather {}, fish {}, craft {}, seeking {}, bazaar {}, idle {}", totals[1], totals[2],
-                        totals[3], totals[4], totals[5], totals[6], totals[7], totals[0]);
+            ShowInfoFmt("bots: free bots: solo {}, farm {}, gather {}, fish {}, craft {}, seeking {}, bazaar {}, auction {}, idle {}", totals[1], totals[2],
+                        totals[3], totals[4], totals[5], totals[6], totals[7], totals[8], totals[0]);
             nextLog = tick + kCensusEvery;
         }
         if (nextLog == timer::time_point{})
@@ -3114,13 +3124,14 @@ void clearWeight(ActivityWeights& weights, const Activity which)
         case Activity::Craft:   weights.craft = 0; break;
         case Activity::Seeking: weights.seeking = 0; break;
         case Activity::Bazaar:  weights.bazaar = 0; break;
+        case Activity::Auction: weights.auction = 0; break;
         case Activity::None:    break;
     }
 }
 
 auto rollActivity(const ActivityWeights& weights) -> Activity
 {
-    const int sum = weights.solo + weights.farm + weights.gather + weights.fish + weights.craft + weights.bazaar + weights.seeking;
+    const int sum = weights.solo + weights.farm + weights.gather + weights.fish + weights.craft + weights.bazaar + weights.auction + weights.seeking;
     if (sum <= 0)
     {
         return Activity::None;
@@ -3154,6 +3165,11 @@ auto rollActivity(const ActivityWeights& weights) -> Activity
     if (at < weights.bazaar)
     {
         return Activity::Bazaar;
+    }
+    at -= weights.bazaar;
+    if (at < weights.auction)
+    {
+        return Activity::Auction;
     }
     return Activity::Seeking;
 }
@@ -3212,6 +3228,13 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
     if (!bazaarOn() || !bot.bazaarOffer)
     {
         weights.bazaar = 0;
+    }
+    // The house is off, this bot just got back, the minute is already full, or a fresh job is still in a starter area.
+    const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    if (!settingOr<bool>("bots.AH_ENABLED", false) || !auctionTripOpen() || timer::now() < bot.ahRest ||
+        (soloBelow > 0 && static_cast<uint32>(level) < soloBelow))
+    {
+        weights.auction = 0;
     }
     return weights;
 }
@@ -3770,6 +3793,7 @@ auto startChosen(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Acti
             return true;
         case Activity::Seeking: return startSeeking(bot, PChar, tick);
         case Activity::Bazaar:  return startBazaar(bot, PChar, tick);
+        case Activity::Auction: return startAuction(bot, PChar, tick);
         case Activity::None:    return false;
     }
     return false;
@@ -3809,6 +3833,12 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
                 stopActivity(bot, tick, bot.tripReason.empty() ? "done" : bot.tripReason.c_str());
             }
             return;
+        case Activity::Auction:
+            if (!onAuctionTrip(bot, packets, PChar, tick) && bot.activity == Activity::Auction)
+            {
+                stopActivity(bot, tick, bot.tripReason.empty() ? "done" : bot.tripReason.c_str());
+            }
+            return;
         case Activity::None:
             break;
     }
@@ -3825,7 +3855,7 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
 
     bot.nextActivity = tick + kActivityGap;
     auto weights     = adjustedWeights(bot, PChar);
-    for (int attempt = 0; attempt < 7; ++attempt)
+    for (int attempt = 0; attempt < 8; ++attempt)
     {
         const auto which = rollActivity(weights);
         if (which == Activity::None)
@@ -5268,7 +5298,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     return;
                 }
             }
-            else if (!bot.fishing && !bot.crafting && !bot.gather && bot.activity != Activity::Bazaar &&
+            else if (!bot.fishing && !bot.crafting && !bot.gather && bot.activity != Activity::Bazaar && bot.activity != Activity::Auction &&
                      bazaarPreferSell(bot, PChar, tick))
             {
                 if (bot.activity != Activity::None)
@@ -5281,7 +5311,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     return;
                 }
             }
-            else if (!bot.fishing && !bot.crafting && !bot.gather && shopSellIfNeeded(bot, PChar, tick))
+            else if (!bot.fishing && !bot.crafting && !bot.gather && bot.activity != Activity::Auction && shopSellIfNeeded(bot, PChar, tick))
             {
                 if (onShopTrip(bot, packets, PChar, tick))
                 {

@@ -205,6 +205,7 @@ enum class Activity : uint8
     Craft,
     Seeking,
     Bazaar, // a Jeuno sit after fish, craft, or gather output. BAZAAR false never rolls it
+    Auction, // list surplus and collect the delivery box. AH_ENABLED false never rolls it
 };
 
 // A gathering trip at one HELM point. Empty on the bot when it is not on one.
@@ -314,6 +315,15 @@ struct BazaarTrip
     uint32                 gil{};
 };
 
+// A walk to an auction counter, then the delivery box and one listing. Empty when the bot is not on one.
+// phase 0 is the walk. The packets run on the tick the bot is standing at the counter.
+struct AuctionTrip
+{
+    uint8      phase{};
+    xi::ZoneId zone{};
+    position_t counter{};
+};
+
 struct Bot
 {
     uint32                      charId{};
@@ -403,6 +413,10 @@ struct Bot
     uint8                       bazaarKind{};    // 1 Port Jeuno (fish), 2 Upper Jeuno (craft), 3 Upper Jeuno (gather)
     timer::time_point           bazaarRest{};    // after a timed sit, do not open another one before this
     std::map<uint16, uint32>    bazaarQuote;     // item -> price before a same-zone undercut, filled once per offer
+    std::optional<AuctionTrip>  auction;         // an auction-house visit; empty when not on one
+    timer::time_point           ahRest{};        // no new auction trip before this
+    bool                        ahFeeNoted{};    // "fee" has already been logged for this bot
+    bool                        ahZoneNoted{};   // "zone" has already been logged for this bot
     std::string                 tripReason;      // why the fish or craft trip last stopped; the activity log uses the same words
     Activity                    activity{};      // the free-bot activity, kept until it ends
     timer::time_point           activityUntil{}; // solo, farm, and seeking end by this time
@@ -587,6 +601,15 @@ auto bazaarHoldZone(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos) 
 auto bazaarHeldZone(const CCharEntity* PChar) -> std::optional<Place>;
 void bazaarDropHold(uint32 charId);
 auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;
+
+// bot_auction.cpp — list surplus and collect the delivery box. AH_ENABLED false leaves every hook dormant.
+auto auctionProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool; // the house, not a bazaar or a vendor
+auto auctionHoldsReplaced(const Bot& bot, const CItem* PItem) -> bool; // prepare would delete this piece; list it instead
+auto auctionBusy(const Bot& bot) -> bool; // a trip is in progress, so the bag purge waits
+auto auctionTripOpen() -> bool; // under AH_TRIPS_PER_MINUTE
+auto startAuction(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+void auctionCensus(timer::time_point tick); // the ah line, including while the switch is off
 
 // bot_citizen.cpp — pool bots who live in one city. CITIZENS 0 leaves every hook dormant.
 auto citizenIds(const std::vector<PoolEntry>& pool) -> std::set<uint32>; // lowest char ids, at most CITIZENS

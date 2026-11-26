@@ -1,0 +1,1037 @@
+//
+// Auction house, phase 1: list surplus and collect the delivery box.
+//
+//   The bot sends the same client packets a player does (0x04D, 0x04E). The handlers
+//   take the item, the fee, and the gil. This file never writes auction_house or gil.
+//   Price history is the search server's query, run here because the bot has no search
+//   socket. Open floors (buyer_name IS NULL) are not read. AH_ENABLED false does nothing.
+//
+
+#include "bots.h"
+
+#include "common/database.h"
+#include "common/logging.h"
+#include "common/macros.h"
+#include "common/settings.h"
+#include "common/utils.h"
+
+#include "data/enums/item_flag.h"
+#include "data/enums/zone_misc.h"
+
+#include "map/ai/ai_container.h"
+#include "map/ai/helpers/pathfind.h"
+#include "map/entities/char_entity.h"
+#include "map/entities/npc_entity.h"
+#include "map/items.h"
+#include "map/items/item.h"
+#include "map/items/item_usable.h"
+#include "map/packet_system.h"
+#include "map/packets/c2s/0x04d_pbx.h"
+#include "map/packets/c2s/0x04e_auc.h"
+#include "map/universal_container.h"
+#include "map/utils/charutils.h"
+#include "map/utils/zoneutils.h"
+#include "map/zone.h"
+
+#include <algorithm>
+#include <deque>
+#include <map>
+#include <vector>
+
+namespace bots
+{
+
+namespace
+{
+
+constexpr float    kCounterNear = 3.0f;
+constexpr uint32   kPriceMax    = 999999999;
+constexpr auto     kHistFor     = std::chrono::minutes(10); // one history read serves the trip and the bag checks
+constexpr auto     kBookFor     = std::chrono::seconds(60);
+constexpr auto     kTripCap     = std::chrono::minutes(20);
+constexpr int      kCollectMax  = 128; // one trip will not drain a runaway queue forever
+constexpr uint16   kSickle      = 1020;
+constexpr uint16   kHatchet     = 1021;
+constexpr uint16   kPickaxe     = 605;
+constexpr uint16   kAutomatonOil = 18731;
+
+// Nation markets, then Lower Jeuno. Adoulin and Whitegate are not in this list.
+struct City
+{
+    uint16      zone;
+    float       x;
+    float       y;
+    float       z;
+    const char* name;
+};
+
+constexpr City kCities[] = {
+    { 230, 8.929f, 1.699f, -31.030f, "Southern San d'Oria" },
+    { 235, -333.986f, -15.301f, -52.231f, "Bastok Markets" },
+    { 241, 63.278f, -3.625f, -132.257f, "Windurst Woods" },
+    { 245, -16.089f, -0.101f, -32.041f, "Lower Jeuno" },
+};
+
+struct History
+{
+    timer::time_point   at{};
+    std::vector<uint32> sales; // newest first, completed sales only
+    uint32              newestSeller{};
+    bool                known{};
+};
+
+struct Book
+{
+    timer::time_point        at{};
+    uint32                   total{};
+    std::map<uint32, uint32> bots;
+    std::map<uint32, uint32> items;
+    bool                     ok{};
+};
+
+struct Tally
+{
+    uint32 trips{};
+    uint32 listed{};
+    uint32 bought{};
+    uint32 gilOut{};
+    uint32 gilIn{};
+    uint32 fees{};
+    uint32 failed{};
+};
+
+struct Post
+{
+    uint8  slot{};
+    uint16 item{};
+    uint32 qty{};
+    bool   stack{};
+    uint32 price{};
+    bool   fromSingle{};
+    bool   ok{};
+};
+
+Tally                         gTally;
+Book                          gBook;
+std::map<uint32, History>     gHist;
+std::deque<timer::time_point> gStarts;
+
+auto selling() -> bool
+{
+    return settingOr<bool>("bots.AH_ENABLED", false) && settingOr<bool>("bots.AH_SELL", true);
+}
+
+auto gilOf(CCharEntity* PChar) -> uint32
+{
+    auto*       PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    const auto* PGil = PBag != nullptr ? PBag->GetItem(0) : nullptr;
+    return PGil != nullptr ? PGil->getQuantity() : 0;
+}
+
+auto itemLabel(const uint16 id) -> std::string
+{
+    if (const auto* PItem = xi::items::lookup(id); PItem != nullptr)
+    {
+        return prettyName(PItem->getName());
+    }
+    return fmt::format("item {}", id);
+}
+
+auto keepAll(const Bot& bot, const uint16 id) -> bool
+{
+    if (knownFishingRod(id) || knownFishingBait(id))
+    {
+        return true;
+    }
+    if (id == kEchoDrops || id == kSilentOil || id == kPrismPowder || id == kAutomatonOil || id == static_cast<uint16>(ITEMID::SHIHEI) ||
+        id == kSickle || id == kHatchet || id == kPickaxe)
+    {
+        return true;
+    }
+    return bot.ammoId != 0 && id == bot.ammoId;
+}
+
+// Craft ingredients, the current wanted item, and a farm that has not finished yet.
+// Anything else is surplus down to zero. Crystals of this bot's craft are ingredients.
+auto reserveOf(const Bot& bot, const uint16 id) -> uint32
+{
+    if (keepAll(bot, id))
+    {
+        return UINT32_MAX;
+    }
+    uint32 keep = 0;
+    if (ownsCraftMaterial(bot, id) || id == bot.wantedItem)
+    {
+        keep = settingOr<uint32>("bots.AH_KEEP", 3);
+    }
+    if (id == bot.farmItem && bot.farmGoal > keep)
+    {
+        keep = bot.farmGoal;
+    }
+    return keep;
+}
+
+auto equipped(CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (PChar == nullptr || PItem == nullptr)
+    {
+        return false;
+    }
+    for (uint8 slot = 0; slot < 16; ++slot)
+    {
+        if (PChar->getEquip(static_cast<SLOTTYPE>(slot)) == PItem)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto blocked(const CItem* PItem) -> bool
+{
+    if (PItem == nullptr || PItem->isType(ITEM_CURRENCY) || PItem->isType(ITEM_LINKSHELL) || PItem->isBusy())
+    {
+        return true;
+    }
+    if (PItem->hasFlag(xi::ItemFlag::NoAuction) || PItem->getAHCat() == 0)
+    {
+        return true;
+    }
+    if (PItem->isSubType(ITEM_CHARGED))
+    {
+        const auto* used = static_cast<const CItemUsable*>(PItem);
+        if (used->getCurrentCharges() < used->getMaxCharges())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto histKey(const uint16 item, const bool stack) -> uint32
+{
+    return static_cast<uint32>(item) | (stack ? 0x10000u : 0u);
+}
+
+// Last 10 completed sales, the rows the client shows. buyer_name IS NULL is an open floor and is not selected.
+auto history(const uint16 item, const bool stack) -> const History&
+{
+    auto& row = gHist[histKey(item, stack)];
+    const auto now = timer::now();
+    if (row.known && now - row.at < kHistFor)
+    {
+        return row;
+    }
+    row.sales.clear();
+    row.newestSeller = 0;
+    row.at           = now;
+    const auto rows = db::preparedStmt("SELECT sale, seller FROM auction_house "
+                                       "WHERE itemid = ? AND stack = ? AND buyer_name IS NOT NULL "
+                                       "ORDER BY sell_date DESC LIMIT 10",
+                                       item, stack ? 1 : 0);
+    if (!rows)
+    {
+        row.known = false;
+        return row;
+    }
+    row.known = true;
+    FOR_DB_MULTIPLE_RESULTS(rows)
+    {
+        if (row.sales.empty())
+        {
+            row.newestSeller = rows->get<uint32>("seller");
+        }
+        row.sales.push_back(rows->get<uint32>("sale"));
+    }
+    return row;
+}
+
+auto medianOf(std::vector<uint32> sales) -> uint32
+{
+    if (sales.empty())
+    {
+        return 0;
+    }
+    std::ranges::sort(sales);
+    const auto n = sales.size();
+    if (n % 2 == 1)
+    {
+        return sales[n / 2];
+    }
+    return static_cast<uint32>((static_cast<uint64>(sales[n / 2 - 1]) + sales[n / 2]) / 2);
+}
+
+auto scale(const uint32 value, const uint32 mult) -> uint32
+{
+    const auto raw = static_cast<uint64>(value) * mult;
+    return static_cast<uint32>(std::min<uint64>(raw, kPriceMax));
+}
+
+auto priced(const uint16 item, const uint32 base) -> bool
+{
+    if (base > 0)
+    {
+        return true;
+    }
+    return !history(item, false).sales.empty() || !history(item, true).sales.empty();
+}
+
+// Open bot listings. Refreshed on a timer for the bag checks, and forced once when a trip lists.
+auto openBook(const bool force) -> const Book&
+{
+    const auto now = timer::now();
+    if (!force && gBook.ok && now - gBook.at < kBookFor)
+    {
+        return gBook;
+    }
+    gBook.bots.clear();
+    gBook.items.clear();
+    gBook.total = 0;
+    gBook.at    = now;
+    const auto rows = db::preparedStmt("SELECT a.seller, a.itemid, a.stack, COUNT(*) AS n FROM auction_house a "
+                                       "INNER JOIN bot_pool p ON p.charid = a.seller "
+                                       "WHERE a.sale = 0 AND a.buyer_name IS NULL "
+                                       "GROUP BY a.seller, a.itemid, a.stack");
+    if (!rows)
+    {
+        gBook.ok = false;
+        return gBook;
+    }
+    gBook.ok = true;
+    FOR_DB_MULTIPLE_RESULTS(rows)
+    {
+        const auto n      = rows->get<uint32>("n");
+        const auto seller = rows->get<uint32>("seller");
+        const auto item   = rows->get<uint16>("itemid");
+        const auto stack  = rows->get<uint8>("stack") != 0;
+        gBook.bots[seller] += n;
+        gBook.items[histKey(item, stack)] += n;
+        gBook.total += n;
+    }
+    return gBook;
+}
+
+auto bookCount(const std::map<uint32, uint32>& table, const uint32 key) -> uint32
+{
+    const auto it = table.find(key);
+    return it == table.end() ? 0u : it->second;
+}
+
+auto feeFor(const uint32 price, const bool stack) -> uint32
+{
+    const auto base = settings::get<uint32>(stack ? "map.AH_BASE_FEE_STACKS" : "map.AH_BASE_FEE_SINGLE");
+    const auto rate = settings::get<float>(stack ? "map.AH_TAX_RATE_STACKS" : "map.AH_TAX_RATE_SINGLE");
+    const auto raw  = static_cast<uint32>(static_cast<float>(base) + (static_cast<float>(price) * rate / 100.0f));
+    return std::clamp<uint32>(raw, 0, settings::get<uint32>("map.AH_MAX_FEE"));
+}
+
+// Median of the last 10 sales of this item and stack flag. No stack history uses single median times stack size.
+// No history at all uses BaseSell times AH_NPC_FACTOR, times the quantity posted, so a stack is not priced as one item.
+// The floor is that same quantity times BaseSell, so a stack cannot be vendored for a profit. The ceiling is
+// BaseSell times AH_PRICE_CEILING_MULT on the listing. The floor wins when the two disagree. Phase 1 does not undercut.
+// A real player's newest sale is applied after the ceiling, so the listing is not under that sale.
+auto quoteFor(const uint16 item, const bool stack, const uint32 stackSize, const uint32 base) -> std::pair<uint32, bool>
+{
+    const auto  qty        = stack ? std::max<uint32>(stackSize, 1) : 1u;
+    const auto* hist       = &history(item, stack);
+    bool        fromSingle = false;
+    uint32      price      = 0;
+    uint32      seller     = 0;
+    uint32      newest     = 0;
+    if (hist->sales.empty() && stack)
+    {
+        const auto& single = history(item, false);
+        if (!single.sales.empty())
+        {
+            fromSingle = true;
+            seller     = single.newestSeller;
+            newest     = single.sales.front();
+            price      = scale(medianOf(single.sales), qty);
+        }
+    }
+    else if (!hist->sales.empty())
+    {
+        seller = hist->newestSeller;
+        newest = hist->sales.front();
+        price  = medianOf(hist->sales);
+    }
+    if (price == 0 && !fromSingle)
+    {
+        if (base == 0)
+        {
+            return { 0, false };
+        }
+        price = scale(scale(base, settingOr<uint32>("bots.AH_NPC_FACTOR", 10)), qty);
+    }
+    uint32 floor = 0;
+    if (base > 0)
+    {
+        floor                = scale(scale(base, settingOr<uint32>("bots.AH_PRICE_FLOOR_MULT", 1)), qty);
+        const auto ceiling   = scale(base, settingOr<uint32>("bots.AH_PRICE_CEILING_MULT", 40));
+        if (price < floor)
+        {
+            price = floor;
+        }
+        if (ceiling > 0 && price > ceiling)
+        {
+            price = std::max(floor, ceiling);
+        }
+    }
+    if (seller != 0 && !isPoolChar(seller))
+    {
+        const auto least = fromSingle ? scale(newest, qty) : newest;
+        if (price < least)
+        {
+            price = std::min(least, kPriceMax);
+        }
+    }
+    if (price > kPriceMax)
+    {
+        price = kPriceMax;
+    }
+    if (price < 1)
+    {
+        return { 0, false };
+    }
+    return { price, fromSingle };
+}
+
+void noteFail(Bot& bot, const char* reason, const bool once)
+{
+    if (once)
+    {
+        if (std::string_view(reason) == "fee" && bot.ahFeeNoted)
+        {
+            return;
+        }
+        if (std::string_view(reason) == "zone" && bot.ahZoneNoted)
+        {
+            return;
+        }
+        if (std::string_view(reason) == "fee")
+        {
+            bot.ahFeeNoted = true;
+        }
+        if (std::string_view(reason) == "zone")
+        {
+            bot.ahZoneNoted = true;
+        }
+    }
+    ++gTally.failed;
+    ShowInfoFmt("bots: {} skips the auction house: {}", bot.name, reason);
+}
+
+auto cityOf(const uint16 zone) -> const City*
+{
+    for (const auto& city : kCities)
+    {
+        if (city.zone == zone)
+        {
+            return &city;
+        }
+    }
+    return nullptr;
+}
+
+auto reachable(const City& city) -> bool
+{
+    const auto zone = static_cast<xi::ZoneId>(city.zone);
+    if (afterEra(city.zone) || !zoneutils::CanZoneUseMisc(zone, xi::ZoneMisc::AuctionHouse))
+    {
+        return false;
+    }
+    if (zoneutils::GetZone(zone) != nullptr)
+    {
+        return true;
+    }
+    const auto port = zonePort(zone);
+    return splitMode() && port != 0 && port != mapPort();
+}
+
+auto pickCity(CCharEntity* PChar) -> const City*
+{
+    if (const auto* here = cityOf(static_cast<uint16>(PChar->getZone())); here != nullptr && reachable(*here))
+    {
+        return here;
+    }
+    const auto nation = static_cast<uint8>(PChar->profile.nation);
+    const auto home   = nation == 0 ? static_cast<uint16>(230) : nation == 1 ? static_cast<uint16>(235) : nation == 2 ? static_cast<uint16>(241) : static_cast<uint16>(245);
+    if (const auto* city = cityOf(home); city != nullptr && reachable(*city))
+    {
+        return city;
+    }
+    if (const auto* jeuno = cityOf(245); jeuno != nullptr && reachable(*jeuno))
+    {
+        return jeuno;
+    }
+    for (const auto& city : kCities)
+    {
+        if (reachable(city))
+        {
+            return &city;
+        }
+    }
+    return nullptr;
+}
+
+auto counterPos(const City& city) -> position_t
+{
+    position_t pos{};
+    pos.x = city.x;
+    pos.y = city.y;
+    pos.z = city.z;
+    return pos;
+}
+
+auto findCounter(CCharEntity* PChar) -> CNpcEntity*
+{
+    if (PChar->loc.zone == nullptr)
+    {
+        return nullptr;
+    }
+    CNpcEntity* found = nullptr;
+    float       best  = 0.0f;
+    PChar->loc.zone->ForEachNpc(
+        [&](CNpcEntity* PNpc)
+        {
+            if (PNpc == nullptr || prettyName(PNpc->getName()) != "Auction Counter")
+            {
+                return;
+            }
+            const float dist = distance(PChar->loc.p, PNpc->loc.p);
+            if (found == nullptr || dist < best)
+            {
+                found = PNpc;
+                best  = dist;
+            }
+        });
+    return found;
+}
+
+auto deliveryWaiting(const uint32 charId) -> bool
+{
+    const auto rows = db::preparedStmt("SELECT slot FROM delivery_box WHERE charid = ? AND box = 1 LIMIT 1", charId);
+    return rows && rows->rowsCount() > 0;
+}
+
+auto capsAllow(const Book& book, const uint32 charId, const uint16 item, const bool stack) -> bool
+{
+    if (!book.ok)
+    {
+        return false;
+    }
+    if (book.total >= settingOr<uint32>("bots.AH_LISTINGS_TOTAL", 400))
+    {
+        return false;
+    }
+    if (bookCount(book.bots, charId) >= settingOr<uint32>("bots.AH_LISTINGS_PER_BOT", 2))
+    {
+        return false;
+    }
+    return bookCount(book.items, histKey(item, stack)) < settingOr<uint32>("bots.AH_LISTINGS_PER_ITEM", 3);
+}
+
+// True when this stack can be posted. Caps are the live book; the bag check passes false so a full book
+// still walks in to collect, then refuses the listing.
+auto canPost(const Bot& bot, CCharEntity* PChar, const CItem* PItem, const bool asStack, const bool checkCaps) -> bool
+{
+    if (!selling() || blocked(PItem) || equipped(PChar, PItem))
+    {
+        return false;
+    }
+    const auto id   = PItem->getID();
+    const auto have = static_cast<uint32>(charutils::getItemCount(PChar, id));
+    const auto keep = reserveOf(bot, id);
+    if (have <= keep || !priced(id, PItem->getBasePrice()))
+    {
+        return false;
+    }
+    if (asStack)
+    {
+        const auto size = PItem->getStackSize();
+        if (size <= 1 || PItem->getQuantity() != size || have < size || have - size < keep)
+        {
+            return false;
+        }
+    }
+    else if (PItem->getQuantity() < 1 || have - 1 < keep)
+    {
+        return false;
+    }
+    if (!checkCaps)
+    {
+        return true;
+    }
+    return capsAllow(openBook(false), bot.charId, id, asStack);
+}
+
+auto hasSurplus(const Bot& bot, CCharEntity* PChar) -> bool
+{
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr || !selling())
+    {
+        return false;
+    }
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* PItem = PBag->GetItem(slot);
+        if (PItem != nullptr && (canPost(bot, PChar, PItem, true, false) || canPost(bot, PChar, PItem, false, false)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void sendPbx(Bot& bot, PacketSystem& packets, const uint8 command, const int8 box, const int8 cell, const int8 itemWork, const int32 stacks)
+{
+    auto  packet     = makePacket<GP_CLI_COMMAND_PBX>();
+    auto* post       = packet->as<GP_CLI_COMMAND_PBX>();
+    post->Command    = command;
+    post->BoxNo      = box;
+    post->PostWorkNo = cell;
+    post->ItemWorkNo = itemWork;
+    post->ItemStacks = stacks;
+    send(bot, packets, *packet);
+}
+
+// Pull every cell the box already has, then the queue. Gil needs no free slot. An item with a full bag stops the trip.
+auto emptyBox(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
+{
+    sendPbx(bot, packets, static_cast<uint8>(GP_CLI_COMMAND_PBX_COMMAND::PostOpen), -1, -1, -1, -1);
+    if (PChar->UContainer == nullptr || PChar->UContainer->GetType() != UCONTAINER_RECV_DELIVERYBOX)
+    {
+        noteFail(bot, "zone", true);
+        bot.tripReason = "zone";
+        return true;
+    }
+    sendPbx(bot, packets, static_cast<uint8>(GP_CLI_COMMAND_PBX_COMMAND::Work), static_cast<int8>(GP_CLI_COMMAND_PBX_BOXNO::Incoming), -1, -1, -1);
+
+    const auto before = gilOf(PChar);
+    bool       blocked = false;
+    auto       take    = [&](const int8 cell) -> bool
+    {
+        if (PChar->UContainer->IsSlotEmpty(static_cast<uint8>(cell)))
+        {
+            return true;
+        }
+        const auto* PItem = PChar->UContainer->GetItem(static_cast<uint8>(cell));
+        const bool  gil   = PItem != nullptr && PItem->getID() == static_cast<uint16>(ITEMID::GIL);
+        auto*       PBag  = PChar->getStorage(LOC_INVENTORY);
+        if (PBag == nullptr || (!gil && PBag->GetFreeSlotsCount() == 0))
+        {
+            return false;
+        }
+        sendPbx(bot, packets, static_cast<uint8>(GP_CLI_COMMAND_PBX_COMMAND::Get), static_cast<int8>(GP_CLI_COMMAND_PBX_BOXNO::Incoming), cell, -1, -1);
+        return PChar->UContainer->IsSlotEmpty(static_cast<uint8>(cell));
+    };
+
+    for (int8 cell = 0; cell < 8 && !blocked; ++cell)
+    {
+        if (!take(cell))
+        {
+            blocked = true;
+        }
+    }
+    for (int pulled = 0; !blocked && pulled < kCollectMax; ++pulled)
+    {
+        const auto next = db::preparedStmt("SELECT itemid FROM delivery_box WHERE charid = ? AND box = 1 AND slot >= 8 ORDER BY slot ASC LIMIT 1", PChar->id);
+        uint16     item = 0;
+        bool       queued = false;
+        FOR_DB_SINGLE_RESULT(next)
+        {
+            item   = next->get<uint16>("itemid");
+            queued = true;
+        }
+        if (!queued)
+        {
+            break;
+        }
+        auto* PBag = PChar->getStorage(LOC_INVENTORY);
+        if (PBag == nullptr || (item != static_cast<uint16>(ITEMID::GIL) && PBag->GetFreeSlotsCount() == 0))
+        {
+            blocked = true;
+            break;
+        }
+        sendPbx(bot, packets, static_cast<uint8>(GP_CLI_COMMAND_PBX_COMMAND::Recv), static_cast<int8>(GP_CLI_COMMAND_PBX_BOXNO::Incoming), 0, 1, -1);
+        if (PChar->UContainer->IsSlotEmpty(0))
+        {
+            break;
+        }
+        if (!take(0))
+        {
+            blocked = true;
+        }
+    }
+    sendPbx(bot, packets, static_cast<uint8>(GP_CLI_COMMAND_PBX_COMMAND::PostClose), -1, -1, -1, -1);
+
+    const auto after = gilOf(PChar);
+    if (after > before)
+    {
+        const auto got = after - before;
+        gTally.gilIn += got;
+        ShowInfoFmt("bots: {} collects {}g from the delivery box", bot.name, got);
+    }
+    if (blocked)
+    {
+        noteFail(bot, "no slot", false);
+        bot.tripReason = "no slot";
+    }
+    return blocked;
+}
+
+auto choosePost(Bot& bot, CCharEntity* PChar) -> Post
+{
+    Post best;
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (PBag == nullptr)
+    {
+        return best;
+    }
+    const auto& book = openBook(true);
+    if (!book.ok || book.total >= settingOr<uint32>("bots.AH_LISTINGS_TOTAL", 400) ||
+        bookCount(book.bots, bot.charId) >= settingOr<uint32>("bots.AH_LISTINGS_PER_BOT", 2))
+    {
+        bot.tripReason = "cap";
+        return best;
+    }
+    bool sawCap = false;
+    auto consider = [&](const uint8 slot, CItem* PItem, const bool asStack) -> bool
+    {
+        const auto id   = PItem->getID();
+        const auto have = static_cast<uint32>(charutils::getItemCount(PChar, id));
+        const auto keep = reserveOf(bot, id);
+        const auto size = PItem->getStackSize();
+        const auto base = PItem->getBasePrice();
+        if (have <= keep || !priced(id, base))
+        {
+            return false;
+        }
+        if (asStack)
+        {
+            if (size <= 1 || PItem->getQuantity() != size || have < size || have - size < keep)
+            {
+                return false;
+            }
+        }
+        else if (PItem->getQuantity() < 1 || have - 1 < keep)
+        {
+            return false;
+        }
+        if (!capsAllow(book, bot.charId, id, asStack))
+        {
+            sawCap = true;
+            return false;
+        }
+        const auto [price, fromSingle] = quoteFor(id, asStack, asStack ? size : 1, base);
+        if (price == 0)
+        {
+            return false;
+        }
+        best.slot       = slot;
+        best.item       = id;
+        best.qty        = asStack ? size : 1;
+        best.stack      = asStack;
+        best.price      = price;
+        best.fromSingle = fromSingle;
+        best.ok         = true;
+        bot.tripReason.clear();
+        return true;
+    };
+    for (int pass = 0; pass < 2 && !best.ok; ++pass)
+    {
+        const bool asStack = pass == 0;
+        for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+        {
+            auto* PItem = PBag->GetItem(slot);
+            if (PItem == nullptr || blocked(PItem) || equipped(PChar, PItem))
+            {
+                continue;
+            }
+            if (consider(slot, PItem, asStack))
+            {
+                return best;
+            }
+        }
+    }
+    if (sawCap)
+    {
+        bot.tripReason = "cap";
+    }
+    return best;
+}
+
+void listOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    const auto post = choosePost(bot, PChar);
+    if (!post.ok)
+    {
+        if (bot.tripReason == "cap")
+        {
+            noteFail(bot, "cap", false);
+        }
+        return;
+    }
+    const auto fee     = feeFor(post.price, post.stack);
+    const auto gil     = gilOf(PChar);
+    const auto reserve = settingOr<uint32>("bots.AH_FEE_RESERVE", 1000);
+    if (gil < fee || gil - fee < reserve)
+    {
+        noteFail(bot, "fee", true);
+        bot.tripReason = "fee";
+        return;
+    }
+    bot.ahFeeNoted = false;
+
+    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PItem = PBag != nullptr ? PBag->GetItem(post.slot) : nullptr;
+    if (PItem == nullptr || PItem->getID() != post.item)
+    {
+        noteFail(bot, "no slot", false);
+        bot.tripReason = "no slot";
+        return;
+    }
+    const auto beforeQty = PItem->getQuantity();
+    const auto beforeGil = gil;
+
+    auto  ask                     = makePacket<GP_CLI_COMMAND_AUC>();
+    auto* commit                  = ask->as<GP_CLI_COMMAND_AUC>();
+    commit->Command               = GP_CLI_COMMAND_AUC_COMMAND::AskCommit;
+    commit->Param.AskCommit.Commission    = post.price;
+    commit->Param.AskCommit.ItemWorkIndex = post.slot;
+    commit->Param.AskCommit.ItemNo        = post.item;
+    commit->Param.AskCommit.ItemStacks    = post.stack ? 0u : 1u;
+    send(bot, packets, *ask);
+
+    auto  lot                    = makePacket<GP_CLI_COMMAND_AUC>();
+    auto* listing                = lot->as<GP_CLI_COMMAND_AUC>();
+    listing->Command             = GP_CLI_COMMAND_AUC_COMMAND::LotIn;
+    listing->AucWorkIndex        = 0;
+    listing->Param.LotIn.LimitPrice    = post.price;
+    listing->Param.LotIn.ItemWorkIndex = post.slot;
+    listing->Param.LotIn.ItemStacks    = post.stack ? 0u : 1u;
+    send(bot, packets, *lot);
+
+    const auto* left     = PBag->GetItem(post.slot);
+    const auto  afterQty = left != nullptr && left->getID() == post.item ? left->getQuantity() : 0;
+    if (afterQty >= beforeQty)
+    {
+        noteFail(bot, "cap", false);
+        bot.tripReason = "cap";
+        return;
+    }
+    const auto afterGil = gilOf(PChar);
+    const auto paid     = beforeGil > afterGil ? beforeGil - afterGil : 0;
+    gTally.fees += paid;
+    gTally.gilOut += paid;
+    ++gTally.listed;
+    ShowInfoFmt("bots: {} lists {} {} at {}", bot.name, post.qty, itemLabel(post.item), post.price);
+    if (post.fromSingle)
+    {
+        ShowInfoFmt("bots: {} priced {} from single sales", bot.name, itemLabel(post.item));
+    }
+    bot.tripReason = "listed";
+}
+
+} // namespace
+
+// One stack, one outlet. The auction house takes it when a completed sale or a BaseSell floor can price it
+// and the bot, item, and house caps still have room. Craft and wanted reserves stay in the bag either way,
+// so the purge cannot eat the crystals a synth still needs. The bazaar keeps what it already lists once this
+// returns false. An NPC vendor gets whatever is left. A trip already walking is on the purge skip list too.
+auto auctionProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (!selling() || PChar == nullptr || blocked(PItem) || equipped(PChar, PItem))
+    {
+        return false;
+    }
+    const auto id   = PItem->getID();
+    const auto base = PItem->getBasePrice();
+    if (!priced(id, base))
+    {
+        return false;
+    }
+    if (ownsCraftMaterial(bot, id) || id == bot.wantedItem || (id == bot.farmItem && bot.farmGoal > 0))
+    {
+        return true;
+    }
+    return canPost(bot, PChar, PItem, true, true) || canPost(bot, PChar, PItem, false, true);
+}
+
+auto auctionHoldsReplaced(const Bot& bot, const CItem* PItem) -> bool
+{
+    if (!selling() || blocked(PItem))
+    {
+        return false;
+    }
+    return priced(PItem->getID(), PItem->getBasePrice());
+}
+
+auto auctionBusy(const Bot& bot) -> bool
+{
+    return bot.activity == Activity::Auction;
+}
+
+auto auctionTripOpen() -> bool
+{
+    const auto now = timer::now();
+    const auto cap = settingOr<uint32>("bots.AH_TRIPS_PER_MINUTE", 4);
+    while (!gStarts.empty() && now - gStarts.front() >= std::chrono::minutes(1))
+    {
+        gStarts.pop_front();
+    }
+    return gStarts.size() < cap;
+}
+
+auto startAuction(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!settingOr<bool>("bots.AH_ENABLED", false) || PChar == nullptr || PChar->isDead() || bot.citizen || PChar->PParty != nullptr ||
+        PChar->loc.zone == nullptr || bot.fishing || bot.crafting || bot.gather || bot.shop || bot.bazaar || tick < bot.ahRest || !auctionTripOpen())
+    {
+        return false;
+    }
+    const auto* city  = pickCity(PChar);
+    const bool  box   = deliveryWaiting(bot.charId);
+    const bool  goods = hasSurplus(bot, PChar);
+    if (city == nullptr)
+    {
+        if (box || goods)
+        {
+            noteFail(bot, "zone", true);
+        }
+        return false;
+    }
+    if (!box && !goods)
+    {
+        return false;
+    }
+
+    gStarts.push_back(tick);
+    ++gTally.trips;
+    bot.ahZoneNoted = false;
+    AuctionTrip trip;
+    trip.zone    = static_cast<xi::ZoneId>(city->zone);
+    trip.counter = counterPos(*city);
+    bot.auction  = trip;
+    bot.activitySpot = Place{ trip.zone, trip.counter };
+    bot.activity     = Activity::Auction;
+    bot.activityUntil = tick + kTripCap;
+    bot.tripReason.clear();
+    ShowInfoFmt("bots: {} takes up auction ({}) at {}", bot.name, goods ? "surplus" : "delivery", city->name);
+    return true;
+}
+
+auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!bot.auction || PChar == nullptr)
+    {
+        bot.tripReason = "done";
+        return false;
+    }
+    if (!settingOr<bool>("bots.AH_ENABLED", false))
+    {
+        bot.tripReason = "turned off";
+        return false;
+    }
+    if (PChar->isDead())
+    {
+        bot.tripReason = "died";
+        return false;
+    }
+    if (tick >= bot.activityUntil)
+    {
+        bot.tripReason = "time";
+        return false;
+    }
+    if (PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
+    {
+        return true;
+    }
+
+    auto& trip = *bot.auction;
+    if (PChar->getZone() != trip.zone)
+    {
+        // Already handed to the other map, or the zone change is queued. travel() again would only repeat it.
+        if (PChar->loc.destination == trip.zone)
+        {
+            return true;
+        }
+        const auto* city = cityOf(static_cast<uint16>(trip.zone));
+        if (city == nullptr || !reachable(*city))
+        {
+            noteFail(bot, "zone", true);
+            bot.tripReason = "zone";
+            return false;
+        }
+        travel(PChar, trip.zone, trip.counter);
+        return true;
+    }
+
+    auto at = trip.counter;
+    if (auto* PNpc = findCounter(PChar); PNpc != nullptr)
+    {
+        at = PNpc->loc.p;
+    }
+    if (distance(PChar->loc.p, at) > kCounterNear)
+    {
+        if (bot.sitting)
+        {
+            setSitting(bot, packets, false);
+            return true;
+        }
+        walkTo(PChar, at, kCounterNear, tick);
+        return true;
+    }
+    if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr && PChar->PAI->PathFind->IsFollowingPath())
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+    if (bot.sitting)
+    {
+        setSitting(bot, packets, false);
+        return true;
+    }
+    if (PChar->isInEvent())
+    {
+        return true;
+    }
+    if (PChar->loc.zone == nullptr || !PChar->loc.zone->CanUseMisc(xi::ZoneMisc::AuctionHouse))
+    {
+        noteFail(bot, "zone", true);
+        bot.tripReason = "zone";
+        return false;
+    }
+
+    const bool blockedBox = emptyBox(bot, packets, PChar);
+    if (!blockedBox && bot.tripReason != "zone" && selling())
+    {
+        listOne(bot, packets, PChar);
+    }
+    if (bot.tripReason.empty())
+    {
+        bot.tripReason = "done";
+    }
+    return false;
+}
+
+void auctionCensus(const timer::time_point tick)
+{
+    static timer::time_point next{};
+    const auto minutes = settingOr<uint32>("bots.AH_CENSUS_MINUTES", 10);
+    const auto period  = std::chrono::minutes(minutes == 0 ? 10u : minutes);
+    if (next == timer::time_point{})
+    {
+        next = tick + period;
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next = tick + period;
+    const auto& book = openBook(true);
+    ShowInfoFmt("bots: ah: trips {}, listed {}, bought {}, gil out {}, gil in {}, fees {}, failed {}, open {}, players online {}", gTally.trips,
+                gTally.listed, gTally.bought, gTally.gilOut, gTally.gilIn, gTally.fees, gTally.failed, book.ok ? book.total : 0, countRealPlayers());
+}
+
+} // namespace bots
