@@ -44,6 +44,8 @@ xi.settings.bots =
     GATHER_CHANCE        = 15,    -- Percent. Each time a solo bot has nothing to hunt, the chance it gathers instead if a point is within 80 yalms
     FISH_CHANCE          = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a rod and bait the bot can use
     CRAFT_CHANCE         = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a recipe it can make, then it walks to that guild
+    CRAFT_GUIDE          = false, -- Follow the bg-wiki craft guide for this bot's skill. false keeps today's recipe pick
+    FISH_GUIDE           = false, -- Follow the bg-wiki fishing guide for this bot's fishing skill. false keeps today's spot and bait
 
     -- Buying supplies and selling loot at NPC shops. false leaves fishing, crafting, and the bag purge as they are.
     SHOPPING         = false, -- A bot short a rod, bait, crystal, or a sold ingredient walks to that NPC and buys it

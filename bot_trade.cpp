@@ -7,6 +7,7 @@
 //
 
 #include "bots.h"
+#include "bot_craft_guide_data.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -39,6 +40,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -172,6 +174,7 @@ struct Area
 
 struct Recipe
 {
+    uint32 id{}; // synth_recipes.ID
     uint16 crystal{};
     uint16 result{};
     uint16 ingredient[8]{};
@@ -184,7 +187,45 @@ std::unordered_set<uint16>       gRods;
 std::unordered_set<uint16>       gBaits;
 std::unordered_set<uint16>       gFish;
 std::unordered_map<uint16, uint32> gPrice;
-std::vector<Recipe>              gRecipes;
+std::vector<Recipe>                     gRecipes;
+std::unordered_map<uint32, const Recipe*> gRecipeById;
+
+constexpr int   kGuideRoom  = 3; // bots on one guild NPC, one recipe, or one fishing sub-area
+constexpr uint8 kClaimGuild = 1;
+constexpr uint8 kClaimArea  = 2;
+constexpr uint8 kClaimRecipe = 3;
+
+struct Claim
+{
+    uint32 charId{};
+    uint8  kind{};
+    uint32 key{};
+};
+
+std::vector<Claim> gClaims;
+
+void dropClaims(const uint32 charId)
+{
+    std::erase_if(gClaims, [&](const Claim& claim) { return claim.charId == charId; });
+}
+
+void takeClaim(const uint32 charId, const uint8 kind, const uint32 key)
+{
+    gClaims.push_back(Claim{ charId, kind, key });
+}
+
+auto claimCount(const uint8 kind, const uint32 key, const uint32 self) -> int
+{
+    int count = 0;
+    for (const auto& claim : gClaims)
+    {
+        if (claim.kind == kind && claim.key == key && claim.charId != self)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
 std::unordered_set<uint16>       gMats[8]; // crystal and ingredients of recipes whose main craft is this one
 
 auto itemName(const uint16 id) -> std::string
@@ -745,7 +786,7 @@ auto usableBait(CItem* PItem, const uint8 level) -> bool
     return PWeapon->getReqLvl() <= level;
 }
 
-auto gearSlot(CCharEntity* PChar, const bool rod) -> uint8
+auto gearSlot(CCharEntity* PChar, const bool rod, const uint16 prefer = 0) -> uint8
 {
     auto* PBag = PChar->getStorage(LOC_INVENTORY);
     if (PBag == nullptr)
@@ -753,6 +794,17 @@ auto gearSlot(CCharEntity* PChar, const bool rod) -> uint8
         return ERROR_SLOTID;
     }
     const auto level = PChar->GetMLevel();
+    if (prefer != 0)
+    {
+        for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+        {
+            auto* PItem = PBag->GetItem(slot);
+            if (PItem != nullptr && PItem->getID() == prefer && (rod ? usableRod(PItem, level) : usableBait(PItem, level)))
+            {
+                return slot;
+            }
+        }
+    }
     for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
     {
         auto* PItem = PBag->GetItem(slot);
@@ -780,19 +832,24 @@ void sendEquip(Bot& bot, PacketSystem& packets, const uint8 slot, const SLOTTYPE
 
 auto equipFishing(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 {
-    const auto level = PChar->GetMLevel();
+    const auto level      = PChar->GetMLevel();
+    const auto preferRod  = bot.fishing && bot.fishing->guide ? bot.fishing->guideRod : 0;
+    const auto preferBait = bot.fishing && bot.fishing->guide ? bot.fishing->guideBait : 0;
     if (!usableRod(PChar->getEquip(SLOT_RANGED), level))
     {
-        const auto slot = gearSlot(PChar, true);
+        const auto slot = gearSlot(PChar, true, preferRod);
         if (slot == ERROR_SLOTID)
         {
             return false;
         }
         sendEquip(bot, packets, slot, SLOT_RANGED);
     }
-    if (!usableBait(PChar->getEquip(SLOT_AMMO), level))
+    const auto* equippedBait = PChar->getEquip(SLOT_AMMO);
+    const bool  baitOk       = usableBait(PChar->getEquip(SLOT_AMMO), level) &&
+                        (preferBait == 0 || (equippedBait != nullptr && equippedBait->getID() == preferBait));
+    if (!baitOk)
     {
-        const auto slot = gearSlot(PChar, false);
+        const auto slot = gearSlot(PChar, false, preferBait);
         if (slot == ERROR_SLOTID)
         {
             return false;
@@ -941,10 +998,92 @@ auto beginCast(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     return true;
 }
 
+auto guildKey(const xi::SkillType craft, const xi::Nation nation) -> uint32
+{
+    const auto* guild = guildFor(craft, nation);
+    const auto  zone  = guild != nullptr ? static_cast<uint16>(guild->zone) : static_cast<uint16>(0);
+    return (static_cast<uint32>(craft) << 16) | zone;
+}
+
+// The one item this recipe is short, when exactly one item id is short. 0 otherwise.
+auto onlyShort(CCharEntity* PChar, const Recipe& recipe) -> uint16
+{
+    uint16 ids[9]{};
+    uint8  need[9]{};
+    uint8  count = 0;
+    auto   add   = [&](const uint16 itemId)
+    {
+        if (itemId == 0 || count >= 9)
+        {
+            return;
+        }
+        for (uint8 i = 0; i < count; ++i)
+        {
+            if (ids[i] == itemId)
+            {
+                ++need[i];
+                return;
+            }
+        }
+        ids[count]  = itemId;
+        need[count] = 1;
+        ++count;
+    };
+    add(recipe.crystal);
+    for (const auto itemId : recipe.ingredient)
+    {
+        add(itemId);
+    }
+    uint16 gap = 0;
+    for (uint8 i = 0; i < count; ++i)
+    {
+        if (held(PChar, ids[i]) >= need[i])
+        {
+            continue;
+        }
+        if (gap != 0)
+        {
+            return 0;
+        }
+        gap = ids[i];
+    }
+    return gap;
+}
+
+auto stepsFor(const uint8 craft) -> std::span<const craftguide::Step>
+{
+    switch (static_cast<int>(craft) - static_cast<int>(kCraft0))
+    {
+        case 0:
+            return std::span<const craftguide::Step>(craftguide::kWood);
+        case 1:
+            return std::span<const craftguide::Step>(craftguide::kSmith);
+        case 2:
+            return std::span<const craftguide::Step>(craftguide::kGold);
+        case 3:
+            return std::span<const craftguide::Step>(craftguide::kCloth);
+        case 4:
+            return std::span<const craftguide::Step>(craftguide::kLeather);
+        case 5:
+            return std::span<const craftguide::Step>(craftguide::kBone);
+        case 6:
+            return std::span<const craftguide::Step>(craftguide::kAlchemy);
+        case 7:
+            return std::span<const craftguide::Step>(craftguide::kCook);
+        default:
+            break;
+    }
+    return {};
+}
+
 struct SynthPick
 {
     bool   ok{};
+    bool   guide{};
+    bool   guideBuy{}; // short exactly one item an NPC sells
     uint8  craft{};
+    uint8  guideFrom{};
+    uint8  guideTo{};
     Recipe recipe{};
     uint16 missing{};
 };
@@ -961,6 +1100,94 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
         }
         const auto craftId = static_cast<uint8>(craft);
         const int  level   = levelOf(PChar, craftId);
+        if (settingOr<bool>("bots.CRAFT_GUIDE", false))
+        {
+            if (claimCount(kClaimGuild, guildKey(craft, PChar->profile.nation), PChar->id) >= kGuideRoom)
+            {
+                return;
+            }
+            const Recipe*           made      = nullptr;
+            const craftguide::Step* madeStep  = nullptr;
+            int                     madeCrowd = kGuideRoom;
+            int                     madeCap   = -1;
+            const Recipe*           buy       = nullptr;
+            const craftguide::Step* buyStep   = nullptr;
+            int                     buyCrowd  = kGuideRoom;
+            uint32                  buyCost   = 0xFFFFFFFFu;
+            uint16                  buyGap    = 0;
+            for (const auto& step : stepsFor(craftId))
+            {
+                if (level < step.fromLevel || level > step.toLevel)
+                {
+                    continue;
+                }
+                const auto found = gRecipeById.find(step.recipeId);
+                if (found == gRecipeById.end())
+                {
+                    continue;
+                }
+                const auto* recipe = found->second;
+                const int   crowd  = claimCount(kClaimRecipe, step.recipeId, PChar->id);
+                if (crowd >= kGuideRoom)
+                {
+                    continue;
+                }
+                if (canMake(PChar, *recipe))
+                {
+                    const int  cap    = mainCap(*recipe, craftId);
+                    const bool better = made == nullptr || crowd < madeCrowd ||
+                                        (crowd == madeCrowd && (cap > madeCap || (cap == madeCap && recipe->id < made->id)));
+                    if (better)
+                    {
+                        made      = recipe;
+                        madeStep  = &step;
+                        madeCrowd = crowd;
+                        madeCap   = cap;
+                    }
+                }
+                else if (made == nullptr && settingOr<bool>("bots.SHOPPING", true))
+                {
+                    const auto gap = onlyShort(PChar, *recipe);
+                    if (gap == 0 || !shopSells(gap))
+                    {
+                        continue;
+                    }
+                    const auto cost   = priceOf(gap);
+                    const bool better = buy == nullptr || crowd < buyCrowd ||
+                                        (crowd == buyCrowd && (cost < buyCost || (cost == buyCost && recipe->id < buy->id)));
+                    if (better)
+                    {
+                        buy      = recipe;
+                        buyStep  = &step;
+                        buyCrowd = crowd;
+                        buyCost  = cost;
+                        buyGap   = gap;
+                    }
+                }
+            }
+            if (made != nullptr && madeStep != nullptr)
+            {
+                pick.ok        = true;
+                pick.guide     = true;
+                pick.craft     = craftId;
+                pick.recipe    = *made;
+                pick.missing   = 0;
+                pick.guideFrom = madeStep->fromLevel;
+                pick.guideTo   = madeStep->toLevel;
+                return;
+            }
+            if (buy != nullptr && buyStep != nullptr)
+            {
+                pick.guide     = true;
+                pick.guideBuy  = true;
+                pick.craft     = craftId;
+                pick.recipe    = *buy;
+                pick.missing   = buyGap;
+                pick.guideFrom = buyStep->fromLevel;
+                pick.guideTo   = buyStep->toLevel;
+                return;
+            }
+        }
         std::vector<const Recipe*> ready;
         int                        bestCap = -1;
         for (const auto& recipe : gRecipes)
@@ -1006,7 +1233,7 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
     };
 
     consider(main);
-    if (!pick.ok)
+    if (!pick.ok && !pick.guideBuy)
     {
         consider(second);
     }
@@ -1141,6 +1368,8 @@ void loadTradeData()
     gFish.clear();
     gPrice.clear();
     gRecipes.clear();
+    gRecipeById.clear();
+    gClaims.clear();
     for (auto& mats : gMats)
     {
         mats.clear();
@@ -1227,7 +1456,7 @@ void loadTradeData()
     }
 
     // content_tag marks expansions past the 75 era. An empty tag is a recipe this server will accept.
-    const auto recipes = db::preparedStmt("SELECT Wood, Smith, Gold, Cloth, Leather, Bone, Alchemy, Cook, Crystal, "
+    const auto recipes = db::preparedStmt("SELECT ID, Wood, Smith, Gold, Cloth, Leather, Bone, Alchemy, Cook, Crystal, "
                                           "Ingredient1, Ingredient2, Ingredient3, Ingredient4, Ingredient5, Ingredient6, "
                                           "Ingredient7, Ingredient8, Result, KeyItem "
                                           "FROM synth_recipes "
@@ -1239,6 +1468,7 @@ void loadTradeData()
     FOR_DB_MULTIPLE_RESULTS(recipes)
     {
         Recipe recipe;
+        recipe.id       = recipes->get<uint32>("ID");
         recipe.skill[0] = recipes->get<uint8>("Wood");
         recipe.skill[1] = recipes->get<uint8>("Smith");
         recipe.skill[2] = recipes->get<uint8>("Gold");
@@ -1279,9 +1509,52 @@ void loadTradeData()
         }
         gRecipes.push_back(recipe);
     }
+    for (const auto& recipe : gRecipes)
+    {
+        gRecipeById.emplace(recipe.id, &recipe);
+    }
 
     ShowInfoFmt("bots: trade data: {} fishing areas, {} rods, {} baits, {} fish, {} recipes", gAreas.size(), gRods.size(), gBaits.size(), gFish.size(),
                 gRecipes.size());
+
+    if (settingOr<bool>("bots.CRAFT_GUIDE", false))
+    {
+        auto report = [](const char* name, const auto& steps, const uint16 dropped)
+        {
+            int loaded = 0;
+            for (const auto& step : steps)
+            {
+                if (gRecipeById.contains(step.recipeId))
+                {
+                    ++loaded;
+                }
+            }
+            ShowInfoFmt("bots: guide {}: {} steps loaded, {} dropped", name, loaded,
+                        static_cast<int>(dropped) + static_cast<int>(steps.size()) - loaded);
+        };
+        report("woodworking", craftguide::kWood, craftguide::kWoodDropped);
+        report("smithing", craftguide::kSmith, craftguide::kSmithDropped);
+        report("goldsmithing", craftguide::kGold, craftguide::kGoldDropped);
+        report("clothcraft", craftguide::kCloth, craftguide::kClothDropped);
+        report("leathercraft", craftguide::kLeather, craftguide::kLeatherDropped);
+        report("bonecraft", craftguide::kBone, craftguide::kBoneDropped);
+        report("alchemy", craftguide::kAlchemy, craftguide::kAlchemyDropped);
+        report("cooking", craftguide::kCook, craftguide::kCookDropped);
+    }
+    if (settingOr<bool>("bots.FISH_GUIDE", false))
+    {
+        int loaded = 0;
+        for (const auto& step : craftguide::kFish)
+        {
+            const bool zone = std::ranges::any_of(gAreas, [&](const Area& area) { return static_cast<uint16>(area.zone) == step.zone; });
+            if (zone && gFish.contains(step.fishId) && gRods.contains(step.rodId) && gBaits.contains(step.baitId))
+            {
+                ++loaded;
+            }
+        }
+        ShowInfoFmt("bots: guide fishing: {} steps loaded, {} dropped", loaded,
+                    static_cast<int>(craftguide::kFishDropped) + static_cast<int>(craftguide::kFish.size()) - loaded);
+    }
 }
 
 auto tradeKept(const uint16 itemId) -> bool
@@ -1326,8 +1599,182 @@ void stopFishing(Bot& bot, PacketSystem& packets, const timer::time_point tick, 
     }
     ShowInfoFmt("bots: {} stops fishing: {}", bot.name, reason);
     bot.tripReason.assign(reason);
+    dropClaims(bot.charId);
     bot.fishing.reset();
     bot.nextFish = tick + kTradeRest;
+}
+
+auto holdsId(CCharEntity* PChar, const uint16 itemId) -> bool
+{
+    if (held(PChar, itemId) > 0)
+    {
+        return true;
+    }
+    const auto* PRod  = PChar != nullptr ? PChar->getEquip(SLOT_RANGED) : nullptr;
+    const auto* PBait = PChar != nullptr ? PChar->getEquip(SLOT_AMMO) : nullptr;
+    return (PRod != nullptr && PRod->getID() == itemId) || (PBait != nullptr && PBait->getID() == itemId);
+}
+
+auto fishingFits(const uint16 id, const uint8 level, const bool rod) -> bool
+{
+    if (rod ? !gRods.contains(id) : !gBaits.contains(id))
+    {
+        return false;
+    }
+    const auto* PWeapon = xi::items::lookup<CItemWeapon>(id);
+    return PWeapon != nullptr && PWeapon->getSkillType() == xi::SkillType::Fishing && PWeapon->getReqLvl() <= level;
+}
+
+auto zoneFloor(const uint16 zone) -> int
+{
+    for (const auto& row : craftguide::kZoneFloor)
+    {
+        if (row.zone == zone)
+        {
+            return row.floor;
+        }
+    }
+    return 0;
+}
+
+auto playerFishingNear(const xi::ZoneId zone, const position_t& pos, const float leeway) -> bool
+{
+    auto* PZone = zoneutils::GetZone(zone);
+    if (PZone == nullptr)
+    {
+        return false;
+    }
+    bool near = false;
+    PZone->ForEachChar(
+        [&](CCharEntity* POther)
+        {
+            if (!near && !isPoolChar(POther->id) && !POther->inMogHouse() && POther->isFishing() && distance(pos, POther->loc.p) <= leeway)
+            {
+                near = true;
+            }
+        });
+    return near;
+}
+
+auto spotForGuide(const Area& area, CCharEntity* PChar) -> std::optional<position_t>
+{
+    if (area.kind == 0)
+    {
+        if (area.zone == PChar->getZone())
+        {
+            return PChar->loc.p;
+        }
+        return campIn(area.zone, PChar->GetMLevel());
+    }
+    return edgePoint(area);
+}
+
+// 1 started the trip, 2 walked off to buy the guide's bait or rod, 0 fish as today.
+auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> int
+{
+    const int                       skill     = fishingutils::GetFishingSkill(PChar);
+    const auto                      combat    = PChar->GetMLevel();
+    const craftguide::FishStep*     best      = nullptr;
+    const Area*                     bestArea  = nullptr;
+    position_t                      bestSpot{};
+    int                             bestCrowd = kGuideRoom;
+    int                             bestIndex = 0;
+    int                             index     = 0;
+    for (const auto& step : craftguide::kFish)
+    {
+        ++index;
+        if (skill < step.fromLevel || skill > step.toLevel || !gFish.contains(step.fishId) || !gBaits.contains(step.baitId) || !gRods.contains(step.rodId))
+        {
+            continue;
+        }
+        if (zoneFloor(step.zone) > static_cast<int>(combat) + 5 || !fishingFits(step.baitId, combat, false))
+        {
+            continue;
+        }
+        if (!holdsId(PChar, step.baitId) && !shopSells(step.baitId))
+        {
+            continue;
+        }
+        const auto zone = static_cast<xi::ZoneId>(step.zone);
+        for (const auto& area : gAreas)
+        {
+            if (area.zone != zone || !serverWouldUse(area))
+            {
+                continue;
+            }
+            const auto key   = (static_cast<uint32>(step.zone) << 8) | area.areaId;
+            const int  crowd = claimCount(kClaimArea, key, bot.charId);
+            if (crowd >= kGuideRoom)
+            {
+                continue;
+            }
+            std::optional<position_t> spot;
+            for (int attempt = 0; attempt < 4 && !spot; ++attempt)
+            {
+                if (auto candidate = spotForGuide(area, PChar); candidate && !playerFishingNear(area.zone, *candidate, 5.0f))
+                {
+                    spot = candidate;
+                }
+            }
+            if (!spot)
+            {
+                continue;
+            }
+            if (best == nullptr || crowd < bestCrowd || (crowd == bestCrowd && index < bestIndex))
+            {
+                best      = &step;
+                bestArea  = &area;
+                bestSpot  = *spot;
+                bestCrowd = crowd;
+                bestIndex = index;
+            }
+        }
+    }
+    if (best == nullptr || bestArea == nullptr)
+    {
+        return 0;
+    }
+    if (!holdsId(PChar, best->baitId) || gearSlot(PChar, true) == ERROR_SLOTID)
+    {
+        if (settingOr<bool>("bots.SHOPPING", true) && shopForFishing(bot, PChar, best->rodId, best->baitId))
+        {
+            return 2;
+        }
+        return 0;
+    }
+
+    FishTrip trip;
+    trip.zone      = bestArea->zone;
+    trip.zoneName  = bestArea->zoneName.empty() ? zoneLabel(bestArea->zone) : bestArea->zoneName;
+    trip.area      = bestArea->area;
+    trip.spot      = bestSpot;
+    trip.guide     = true;
+    trip.guideFish = best->fishId;
+    trip.guideBait = best->baitId;
+    trip.guideRod  = best->rodId;
+    trip.guideArea = bestArea->areaId;
+    if (bestArea->kind != 0)
+    {
+        trip.lookAt = true;
+        trip.look.x = bestArea->center.x;
+        trip.look.y = bestArea->center.y;
+        trip.look.z = bestArea->center.z;
+    }
+    trip.castLimit = xirand::GetRandomNumber<uint8>(10, 21);
+    trip.phase     = kFishWalk;
+    trip.until     = tick + kTradeTrip;
+    if (PChar->getZone() == trip.zone && distance(PChar->loc.p, trip.spot) <= kStandNear)
+    {
+        trip.phase = kFishPause;
+        trip.next  = tick;
+    }
+    bot.preySpot.reset();
+    bot.preyDrySince = {};
+    bot.fishing      = std::move(trip);
+    dropClaims(bot.charId);
+    takeClaim(bot.charId, kClaimArea, (static_cast<uint32>(best->zone) << 8) | bestArea->areaId);
+    ShowInfoFmt("bots: {} fishes {} for {} (guide)", bot.name, bot.fishing->zoneName, itemName(best->fishId));
+    return 1;
 }
 
 auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
@@ -1340,13 +1787,30 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     {
         return false;
     }
+    // The guide can send the bot to a zone that is not a neighbor. The chance still rolls once.
+    if (settingOr<bool>("bots.FISH_GUIDE", false))
+    {
+        if (!settings::get<bool>("bots.ACTIVITIES"))
+        {
+            const auto chance = settings::get<uint32>("bots.FISH_CHANCE");
+            if (xirand::GetRandomNumber<uint32>(100) >= chance)
+            {
+                return false;
+            }
+        }
+        if (const int guided = beginGuideFish(bot, PChar, tick); guided != 0)
+        {
+            return guided == 1;
+        }
+    }
     const auto water = pickWater(PChar);
     if (!water)
     {
         return false;
     }
     // The hunt-look roll. ACTIVITIES picks the trip itself, so this chance is not a second gate.
-    if (!settings::get<bool>("bots.ACTIVITIES"))
+    // FISH_GUIDE already rolled it, above, so a declined guide spot is not a second roll.
+    if (!settingOr<bool>("bots.FISH_GUIDE", false) && !settings::get<bool>("bots.ACTIVITIES"))
     {
         const auto chance = settings::get<uint32>("bots.FISH_CHANCE");
         if (xirand::GetRandomNumber<uint32>(100) >= chance)
@@ -1436,6 +1900,20 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
             trip.phase = kFishWalk;
             return true;
         }
+        if (trip.guide && playerFishingNear(trip.zone, trip.spot, 5.0f))
+        {
+            if (trip.guideNudges >= 4)
+            {
+                stopFishing(bot, packets, tick, "a player fishing");
+                return false;
+            }
+            const float angle = static_cast<float>(trip.guideNudges) * 1.5707963f;
+            trip.spot.x += std::cos(angle) * 8.0f;
+            trip.spot.z += std::sin(angle) * 8.0f;
+            ++trip.guideNudges;
+            trip.phase = kFishWalk;
+            return true;
+        }
         PChar->PAI->PathFind->Clear();
         if (trip.lookAt)
         {
@@ -1517,6 +1995,7 @@ void stopCrafting(Bot& bot, const timer::time_point tick, const std::string_view
     }
     ShowInfoFmt("bots: {} stops crafting: {}", bot.name, reason);
     bot.tripReason.assign(reason);
+    dropClaims(bot.charId);
     bot.crafting.reset();
     bot.nextCraft = tick + kTradeRest;
 }
@@ -1676,6 +2155,27 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     const auto picked         = pickSynth(PChar, main, second);
     if (!picked.ok)
     {
+        if (picked.guideBuy)
+        {
+            std::vector<ShopBuy> wants;
+            const auto           have = held(PChar, picked.missing);
+            if (picked.missing != 0 && have < 4)
+            {
+                wants.push_back(ShopBuy{ picked.missing, static_cast<uint16>(std::min<uint32>(4 - have, 99)) });
+            }
+            uint16 unsold = 0;
+            if (!wants.empty() && settingOr<bool>("bots.SHOPPING", true) && shopForSupplies(bot, PChar, wants, unsold))
+            {
+                if (unsold != 0)
+                {
+                    rememberGap(bot, unsold);
+                }
+                return false;
+            }
+            rememberGap(bot, picked.missing);
+            bot.nextCraft = tick + kTradeRest;
+            return false;
+        }
         if (settingOr<bool>("bots.SHOPPING", true))
         {
             std::vector<ShopBuy> wants;
@@ -1744,6 +2244,15 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     bot.preySpot.reset();
     bot.preyDrySince = {};
     bot.crafting     = std::move(trip);
+    if (settingOr<bool>("bots.CRAFT_GUIDE", false))
+    {
+        dropClaims(bot.charId);
+        takeClaim(bot.charId, kClaimGuild, guildKey(static_cast<xi::SkillType>(picked.craft), PChar->profile.nation));
+        if (picked.recipe.id != 0)
+        {
+            takeClaim(bot.charId, kClaimRecipe, picked.recipe.id);
+        }
+    }
     const char* where = PGuild != nullptr ? PGuild->where : nullptr;
     if (auto* PZone = zoneutils::GetZone(bot.crafting->zone); PZone != nullptr)
     {
@@ -1870,6 +2379,20 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     {
         stopCrafting(bot, tick, "cannot synthesize");
         return false;
+    }
+    if (picked.guide)
+    {
+        ShowInfoFmt("bots: {} crafts {} (guide {} {}-{})", bot.name, itemName(picked.recipe.result), craftName(picked.craft),
+                    static_cast<int>(picked.guideFrom), static_cast<int>(picked.guideTo));
+    }
+    if (settingOr<bool>("bots.CRAFT_GUIDE", false))
+    {
+        dropClaims(bot.charId);
+        takeClaim(bot.charId, kClaimGuild, guildKey(static_cast<xi::SkillType>(picked.craft), PChar->profile.nation));
+        if (picked.recipe.id != 0)
+        {
+            takeClaim(bot.charId, kClaimRecipe, picked.recipe.id);
+        }
     }
     trip.phase = kCraftWork;
     return true;
