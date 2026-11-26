@@ -904,7 +904,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     const auto at = PNpc != nullptr ? PNpc->loc.p : trip.spot;
     if (distance(PChar->loc.p, at) > kShopNear)
     {
-        walkTo(PChar, at, 4.0f, tick);
+        walkTo(PChar, at, 4.0f, tick, trip.npcName.empty() ? "a shop" : trip.npcName.c_str());
         return true;
     }
     if (PNpc == nullptr)
@@ -1492,7 +1492,36 @@ auto spotOk(CCharEntity* PChar, const xi::ZoneId zone, const uint8 index) -> boo
         return true;
     }
     const auto pos = spotPos(zone, index);
-    return !nearLine(zone, pos) && !nearNpc(PZone, pos) && !nearSeller(PZone, pos, PChar->id);
+    if (nearLine(zone, pos) || nearNpc(PZone, pos) || nearSeller(PZone, pos, PChar->id))
+    {
+        return false;
+    }
+    // PATH_GUARD: a doorway or the front of an NPC. The 12-yalm line check and the 2.5-yalm seller gap above
+    // already cover "3 yalms from a zone line" and "2 yalms apart".
+    if (!pathGuard())
+    {
+        return true;
+    }
+    bool bad = false;
+    PZone->ForEachNpc(
+        [&](CNpcEntity* PNpc)
+        {
+            if (bad || PNpc == nullptr || PNpc->status != xi::Status::Normal)
+            {
+                return;
+            }
+            const float dy = PNpc->loc.p.y - pos.y;
+            if (dy > 3.0f || dy < -3.0f || distance(PNpc->loc.p, pos, true) >= 3.0f)
+            {
+                return;
+            }
+            const auto name = lowerCase(prettyName(PNpc->getName()));
+            if (saysPhrase(name, { "door", "gate" }) || facing(PNpc->loc.p, pos, 64))
+            {
+                bad = true;
+            }
+        });
+    return !bad;
 }
 
 auto pickSpot(CCharEntity* PChar, const xi::ZoneId zone, const uint8 tried) -> std::optional<uint8>
@@ -1932,7 +1961,7 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
                 setSitting(bot, packets, false);
                 return true;
             }
-            walkTo(PChar, bot.activitySpot->pos, kStandNear, tick);
+            walkTo(PChar, bot.activitySpot->pos, kStandNear, tick, "a bazaar");
             return true;
         }
         auto* PZone = PChar->loc.zone;

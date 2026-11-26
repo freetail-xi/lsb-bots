@@ -333,6 +333,14 @@ void speak(Bot& bot, Routine& routine, CCharEntity* PChar, const timer::time_poi
 
 } // namespace
 
+void citizenSkip(Bot& bot)
+{
+    auto& routine      = routines[bot.charId];
+    routine.phase      = Routine::Phase::Wait;
+    routine.held       = false;
+    routine.waitUntil  = timer::now() + std::chrono::seconds(bot.charId % 5);
+}
+
 auto skippedNpc(const std::string& name) -> bool
 {
     const auto hay = lowerCase(name);
@@ -555,7 +563,7 @@ void citizenAct(Bot& bot, PacketSystem& packets, const timer::time_point tick)
         }
 
         const float dist = distance(PChar->loc.p, routine.pos);
-        walkTo(PChar, routine.pos, kArrive, tick);
+        walkTo(PChar, routine.pos, kArrive, tick, routine.name);
         if (dist <= kArrive)
         {
             PChar->PAI->PathFind->Clear();
