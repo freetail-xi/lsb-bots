@@ -275,6 +275,10 @@ struct Bot
     timer::time_point           nextHeadOut{};   // don't look for a camp to leave town again before this
     bool                        withPlayer{};    // its party has had a real player in it
     uint8                       preparedLevel{}; // level its spells and gear were set for
+    bool                        levelSeenSet{};  // GetMLevel has been read on a tick; that first read is not a level-up
+    uint8                       levelSeen{};     // last main level read on a tick
+    uint8                       levelJob{};      // main job levelSeen belongs to
+    timer::time_point           leveledAt{};     // when that level last rose; unset until a level-up
     bool                        jobSeenLogin{};  // this login has been considered for a job change
     bool                        jobRolledTown{}; // this stay in a town has been considered
     bool                        regear{};        // main or sub changed; prepare again even when the level did not

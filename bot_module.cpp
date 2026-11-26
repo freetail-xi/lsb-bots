@@ -898,10 +898,34 @@ class BotModule : public CPPModule
                 const bool soloHere = soloActive && soloBelow > 0 && !bot.citizen && !bot.withPlayer && PChar->PParty == nullptr &&
                                       static_cast<uint32>(PChar->GetMLevel()) < soloBelow && bots::inStartingArea(PChar->getZone());
                 const bool active = bot.withPlayer || occupied.contains(PChar->getZone()) || activeEverywhere || soloHere;
+                // Before this tick's fights. The first read is a login (catch-up already applied), not a ding.
+                if (!bot.levelSeenSet)
+                {
+                    bot.levelSeenSet = true;
+                    bot.levelSeen    = static_cast<uint8>(PChar->GetMLevel());
+                    bot.levelJob     = static_cast<uint8>(PChar->GetMJob());
+                }
                 timed("think", [&] { bots::think(bot, *packets_, poolIds_, active, now); });
-                if (bot.entity() != nullptr)
+                if (auto* PNow = bot.entity(); PNow != nullptr)
                 {
                     timed("settle", [&] { bots::settle(bot); });
+                    const auto levelNow = static_cast<uint8>(PNow->GetMLevel());
+                    const auto jobNow   = static_cast<uint8>(PNow->GetMJob());
+                    // A job change is a new level, not a ding.
+                    if (jobNow != bot.levelJob)
+                    {
+                        bot.levelJob  = jobNow;
+                        bot.levelSeen = levelNow;
+                    }
+                    else if (levelNow > bot.levelSeen)
+                    {
+                        bot.levelSeen = levelNow;
+                        bot.leveledAt = now;
+                    }
+                    else if (levelNow < bot.levelSeen)
+                    {
+                        bot.levelSeen = levelNow;
+                    }
                 }
             }
         }

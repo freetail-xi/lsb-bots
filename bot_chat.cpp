@@ -5,6 +5,9 @@
 //   named, or else one bot picked at random. Say, shout and yell from a real player
 //   are answered by any bot that's named; otherwise a couple of the bots that heard
 //   it may join in, and the model decides from the bot's personality whether to.
+//   An unnamed say within 6 yalms of exactly one bot party (or one free bot), with no
+//   other real player nearer, is answered by the nearest of them. A congratulation
+//   within a minute of a level-up is for the bot who just levelled.
 //   A player's shout is answered by tell, unless this bot is shouting back about a
 //   party invite. A say, shout, or yell from another bot is not answered.
 //
@@ -108,6 +111,9 @@ constexpr auto kConversationWindow = std::chrono::seconds(90);
 constexpr int  kMaxBotRun          = 3;
 constexpr auto kQuietTime          = std::chrono::minutes(20);
 constexpr auto kSameSpeaker        = std::chrono::seconds(5); // a second line from the same person replaces the first
+constexpr auto  kLevelCheer = std::chrono::seconds(60); // a "grats" still means this ding
+constexpr float kSayRange   = 50.0f;                    // a /say travels CHAR_INRANGE, 50 yalms
+constexpr float kCloseSay   = 6.0f;                     // an unnamed say this close is meant for the bots standing there
 
 // Main thread only. One handleChat call is one tick. The newest answer for a bot replaces an older one from
 // that tick, or from the same speaker inside kSameSpeaker, while it is still queued or unsent.
@@ -942,6 +948,7 @@ void ask(const Bot& bot, const Heard& heard, const bool optional, const std::str
     }
     if (optional && !feelsLikeTalking(bot))
     {
+        ShowDebugFmt("bots: {} passes on an optional reply to {}", bot.name, heard.from);
         return;
     }
 
@@ -1058,6 +1065,7 @@ struct Listener
 std::map<uint64, std::vector<std::pair<uint32, Heard>>> waiting;
 
 void respond(std::vector<Listener>& listeners);
+auto congratulate(std::vector<Listener>& listeners, CCharEntity* PSpeaker) -> bool;
 void carryOut(const std::vector<OrderPlan>& plans, const Heard& heard);
 
 // Who answers a change to what gets pulled: the puller, or a bot the line names to pull, who takes over.
@@ -1281,6 +1289,12 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
             continue;
         }
 
+        // A congratulation right after a level-up is for that bot, not an order for the brain.
+        if ((isParty(kind) || isTell(kind)) && PSender != nullptr && !isPoolChar(PSender->id) && congratulate(listeners, PSender))
+        {
+            continue;
+        }
+
         // A request from a party member ("protect please", "provoke that") is carried out, and only the bot doing it answers.
         // Party lines go to the brain and are answered once it decides; tells, and party lines when it's off, use the keyword parser.
         // A tell to a citizen is only conversation: they don't take orders to pull, camp, or join in.
@@ -1362,6 +1376,215 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 namespace
 {
 
+// "grats", "nice ding", and the same idea. Whole words, so "ding" inside another word is not one.
+auto isCongrats(const std::string& text) -> bool
+{
+    return saysPhrase(lower(text), { "grats", "gratz", "gz", "congrats", "congratulations", "nice ding", "ding" });
+}
+
+// In say range of the bot, or standing in its party (party chat and a shout from a party member count from anywhere).
+auto hearsLevel(const CCharEntity* PSpeaker, const CCharEntity* PChar) -> bool
+{
+    if (PSpeaker == nullptr || PChar == nullptr)
+    {
+        return false;
+    }
+    if (PSpeaker->PParty != nullptr && PSpeaker->PParty == PChar->PParty)
+    {
+        return true;
+    }
+    return PSpeaker->loc.zone != nullptr && PChar->getZone() == PSpeaker->getZone() && distance(PSpeaker->loc.p, PChar->loc.p) <= kSayRange;
+}
+
+// The bot a congratulation is for: whoever levelled most recently, inside the last minute. Citizens stay on their own rules.
+auto congratsTarget(const std::vector<Listener>& listeners, CCharEntity* PSpeaker) -> const Listener*
+{
+    const Listener* best = nullptr;
+    for (const auto& listener : listeners)
+    {
+        auto* PChar = listener.bot->entity();
+        if (listener.bot->citizen || PChar == nullptr || listener.bot->leveledAt == timer::time_point{} || timer::now() - listener.bot->leveledAt > kLevelCheer ||
+            !hearsLevel(PSpeaker, PChar))
+        {
+            continue;
+        }
+        if (best == nullptr || listener.bot->leveledAt > best->bot->leveledAt)
+        {
+            best = &listener;
+        }
+    }
+    return best;
+}
+
+// One other party member who heard the line may chime in. Listeners were shuffled, so the first is enough.
+auto congratsChime(const std::vector<Listener>& listeners, const Listener* target) -> const Listener*
+{
+    auto* PChar = target->bot->entity();
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return nullptr;
+    }
+    for (const auto& listener : listeners)
+    {
+        auto* POther = listener.bot->entity();
+        if (listener.bot == target->bot || listener.bot->citizen || POther == nullptr || POther->PParty != PChar->PParty)
+        {
+            continue;
+        }
+        return &listener;
+    }
+    return nullptr;
+}
+
+// True when the line was a congratulation and a bot who just levelled will answer it.
+auto congratulate(std::vector<Listener>& listeners, CCharEntity* PSpeaker) -> bool
+{
+    if (listeners.empty() || !isCongrats(listeners.front().heard.text))
+    {
+        return false;
+    }
+    const auto* who = congratsTarget(listeners, PSpeaker);
+    if (who == nullptr)
+    {
+        return false;
+    }
+
+    const auto level = static_cast<int>(who->bot->entity()->GetMLevel());
+    const auto note  = fmt::format("They're congratulating you on reaching level {}.", level);
+    ShowDebugFmt("bots: {} replies to {} ({}) by level-up congrats, level {}", who->bot->name, who->heard.from, channelName(who->heard.kind), level);
+
+    const auto send = [](const Listener& listener, const bool optional, const std::string& note)
+    {
+        auto heard = listener.heard;
+        if (isShout(heard.kind))
+        {
+            heard.kind = MESSAGE_TELL;
+        }
+        ask(*listener.bot, heard, optional, note);
+    };
+    send(*who, false, note);
+
+    if (const auto* chime = congratsChime(listeners, who))
+    {
+        ShowDebugFmt("bots: {} may reply to {} ({}) by level-up congrats, party chime", chime->bot->name, chime->heard.from, channelName(chime->heard.kind));
+        send(*chime, true, "");
+    }
+    return true;
+}
+
+// Unnamed say: one citizen within 6 yalms, if the line isn't aimed at someone else. Same rule as before.
+auto answerNearbyCitizen(const std::vector<Listener>& listeners, CCharEntity* PSpeaker) -> bool
+{
+    if (PSpeaker == nullptr || PSpeaker->loc.zone == nullptr || sayAddressedToOther(PSpeaker, listeners.front().heard.text))
+    {
+        return false;
+    }
+
+    const Listener* near = nullptr;
+    float           best = 7.0f;
+    for (const auto& listener : listeners)
+    {
+        auto* PChar = listener.bot->entity();
+        if (!listener.bot->citizen || PChar == nullptr || PChar->isDead() || PChar->getZone() != PSpeaker->getZone() || !citizenReplyAllowed(*listener.bot))
+        {
+            continue;
+        }
+        const float away = distance(PChar->loc.p, PSpeaker->loc.p);
+        if (away <= kCloseSay && away < best)
+        {
+            near = &listener;
+            best = away;
+        }
+    }
+    if (near == nullptr)
+    {
+        return false;
+    }
+    ShowDebugFmt("bots: {} replies to {} (say) by citizen", near->bot->name, near->heard.from);
+    ask(*near->bot, near->heard, false, {}, false);
+    return true;
+}
+
+// Unnamed say within 6 yalms of exactly one bot party, or one free bot, and no other real player closer to them.
+auto closeSay(const std::vector<Listener>& listeners, CCharEntity* PSpeaker) -> const Listener*
+{
+    if (PSpeaker == nullptr || PSpeaker->loc.zone == nullptr || listeners.empty() || sayAddressedToOther(PSpeaker, listeners.front().heard.text))
+    {
+        return nullptr;
+    }
+
+    struct Near
+    {
+        const CParty*   party{};
+        uint32          freeId{};
+        const Listener* listener{};
+        float           away{};
+    };
+    std::vector<Near> groups;
+
+    for (const auto& listener : listeners)
+    {
+        auto* PChar = listener.bot->entity();
+        if (listener.bot->citizen || PChar == nullptr || PChar->loc.zone == nullptr || PChar->getZone() != PSpeaker->getZone())
+        {
+            continue;
+        }
+        const float away = distance(PChar->loc.p, PSpeaker->loc.p);
+        if (away > kCloseSay)
+        {
+            continue;
+        }
+
+        const auto* party  = PChar->PParty;
+        const auto  freeId = party == nullptr ? listener.bot->charId : 0;
+        auto        it     = std::ranges::find_if(groups, [&](const Near& group) { return party != nullptr ? group.party == party : group.freeId == freeId; });
+        if (it == groups.end())
+        {
+            groups.push_back(Near{ party, freeId, &listener, away });
+        }
+        else if (away < it->away)
+        {
+            it->listener = &listener;
+            it->away     = away;
+        }
+    }
+    if (groups.size() != 1)
+    {
+        return nullptr;
+    }
+
+    const auto* party  = groups.front().party;
+    const auto  freeId = groups.front().freeId;
+    bool        nearer = false;
+    PSpeaker->loc.zone->ForEachChar(
+        [&](CCharEntity* POther)
+        {
+            if (nearer || POther == PSpeaker || isPoolChar(POther->id))
+            {
+                return;
+            }
+            for (const auto& listener : listeners)
+            {
+                auto* PChar = listener.bot->entity();
+                if (PChar == nullptr || PChar->getZone() != PSpeaker->getZone())
+                {
+                    continue;
+                }
+                const bool same = party != nullptr ? PChar->PParty == party : listener.bot->charId == freeId;
+                if (!same)
+                {
+                    continue;
+                }
+                const float fromSpeaker = distance(PChar->loc.p, PSpeaker->loc.p);
+                if (fromSpeaker <= kCloseSay && distance(PChar->loc.p, POther->loc.p) < fromSpeaker)
+                {
+                    nearer = true;
+                }
+            }
+        });
+    return nearer ? nullptr : groups.front().listener;
+}
+
 // Inside the party band. A player who isn't online to check is not blocked. No party yet: within PARTY_LEVEL_SPREAD of this bot.
 auto levelNear(const CCharEntity* PChar, const std::string& name) -> bool
 {
@@ -1408,6 +1631,24 @@ void respond(std::vector<Listener>& listeners)
         {
             return;
         }
+    }
+
+    auto*       PSpeaker       = zoneutils::GetCharByName(listeners.front().heard.from);
+    const bool  mentionsBot    = std::ranges::any_of(listeners, [&](const Listener& listener) { return mentions(listener.heard.text, listener.bot->name); });
+    const bool  mentionsCitizen = std::ranges::any_of(listeners, [&](const Listener& listener)
+                                                      { return listener.bot->citizen && mentions(listener.heard.text, listener.bot->name); });
+
+    // Unnamed say: a citizen within 6 yalms still answers, before a level-up or a close party does.
+    if (isSay(kind) && !mentionsBot && answerNearbyCitizen(listeners, PSpeaker))
+    {
+        return;
+    }
+
+    // Say and shout. Party and tell are decided in handleChat, before the order parser.
+    // A line that names a citizen stays on the citizen rules.
+    if (PSpeaker != nullptr && !isPoolChar(PSpeaker->id) && !mentionsCitizen && (isSay(kind) || isShout(kind)) && congratulate(listeners, PSpeaker))
+    {
+        return;
     }
 
     // A player's shout is a tell, unless this answer is the party-invite shout.
@@ -1502,37 +1743,6 @@ void respond(std::vector<Listener>& listeners)
     }
     else if (isBroadcast(kind) && !named)
     {
-        if (isSay(kind))
-        {
-            // Nobody was named: one citizen within 6 yalms answers, if the line isn't aimed at someone else.
-            const Listener* near = nullptr;
-            float           best = 7.0f;
-            auto*           PSpeaker = zoneutils::GetCharByName(listeners.front().heard.from);
-            if (PSpeaker != nullptr && PSpeaker->loc.zone != nullptr && !sayAddressedToOther(PSpeaker, listeners.front().heard.text))
-            {
-                for (const auto& listener : listeners)
-                {
-                    auto* PChar = listener.bot->entity();
-                    if (!listener.bot->citizen || PChar == nullptr || PChar->isDead() || PChar->getZone() != PSpeaker->getZone() ||
-                        !citizenReplyAllowed(*listener.bot))
-                    {
-                        continue;
-                    }
-                    const float away = distance(PChar->loc.p, PSpeaker->loc.p);
-                    if (away <= 6.0f && away < best)
-                    {
-                        near = &listener;
-                        best = away;
-                    }
-                }
-            }
-            if (near != nullptr)
-            {
-                ask(*near->bot, near->heard, false, {}, false);
-                return;
-            }
-        }
-
         // Someone looking for a group out loud gets one invite, from a bot without a party whose level is in the band.
         // A bot outside PARTY_LEVEL_SPREAD does not take that invite, and does not block one who is close enough.
         const bool party   = wantsParty(listeners.front().heard.text) && !saysNoInvites(listeners.front().heard.text);
@@ -1555,6 +1765,21 @@ void respond(std::vector<Listener>& listeners)
         }
         const bool invite  = free != listeners.end();
         const bool skipped = anyFree && !invite;
+        // Within 6 yalms of one party, or one free bot: the nearest answers. The invite above still goes out.
+        if (isSay(kind))
+        {
+            if (const auto* close = closeSay(listeners, PSpeaker))
+            {
+                ShowDebugFmt("bots: {} replies to {} (say) by close range", close->bot->name, close->heard.from);
+                answer(*close, false, skipped ? "You have not sent them an invite." : "", !skipped, party);
+                if (invite)
+                {
+                    free->bot->invites.push_back(free->heard.from);
+                }
+                return;
+            }
+        }
+        // Further away, or more than one party that close: the same optional replies as before.
         // One reply per bot. A party shout stays a shout; any other shout goes out as a tell.
         for (std::size_t i = 0; i < listeners.size() && answered.size() < 2; ++i)
         {
@@ -1566,6 +1791,7 @@ void respond(std::vector<Listener>& listeners)
             {
                 continue;
             }
+            ShowDebugFmt("bots: {} may reply to {} ({}) by optional", listeners[i].bot->name, listeners[i].heard.from, channelName(kind));
             answer(listeners[i], true, skipped ? "You have not sent them an invite." : "", !skipped, party);
         }
         if (invite)
