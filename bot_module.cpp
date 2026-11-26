@@ -2022,6 +2022,16 @@ class BotModule : public CPPModule
                 PChar->loc.p = *spot;
                 db::preparedStmt("UPDATE bot_pool SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ? AND pos_x = 0 AND pos_z = 0",
                                  spot->x, spot->y, spot->z, bot.charId);
+                // The homepoint too: createChar copied the pool's (0,0,0) into home_*, so every death sent the bot back to the origin.
+                db::preparedStmt("UPDATE chars SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ?", spot->x, spot->y, spot->z, bot.charId);
+                db::preparedStmt("UPDATE chars SET home_x = ?, home_y = ?, home_z = ? WHERE charid = ? AND home_zone = ? AND home_x = 0 AND home_z = 0",
+                                 spot->x, spot->y, spot->z, bot.charId, static_cast<uint16>(PChar->loc.destination));
+                if (auto& home = PChar->profile.home_point; home.destination == PChar->loc.destination && home.p.x == 0.0f && home.p.z == 0.0f)
+                {
+                    home.p.x = spot->x;
+                    home.p.y = spot->y;
+                    home.p.z = spot->z;
+                }
                 ShowInfoFmt("bots: {} was at the origin of zone {}; moved to {:.1f},{:.1f},{:.1f}", bot.name, static_cast<uint16>(PChar->loc.destination),
                             spot->x, spot->y, spot->z);
             }
