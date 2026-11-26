@@ -92,6 +92,7 @@ xi.settings.bots =
     AH_PRICE_FLOOR_MULT   = 1,  -- List floor, times BaseSell, times the quantity posted
     AH_PRICE_CEILING_MULT = 40, -- Ceiling, times BaseSell, on the listing. A bid is never higher than this
     AH_UNDERCUT           = 0,  -- Phase 1 posts the computed price. This is not applied
+    AH_MIN_GIL            = 1000,  -- A bot with less gil than this never takes an auction trip (the listing fee is paid up front)
     AH_GIL_RESERVE        = 10000, -- A bid will not leave the bot under this much gil
     AH_BUY_BUDGET         = 50000, -- Gil one trip may spend on bids
     AH_FEE_RESERVE        = 1000, -- Do not list if gil after the fee would sit under this

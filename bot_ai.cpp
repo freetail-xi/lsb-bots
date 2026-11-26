@@ -3288,6 +3288,16 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
     {
         weights.auction = 0;
     }
+    // A listing costs a fee up front. M1RV: broke bots (0-115 gil) took the trips and all failed on the fee.
+    else if (const auto* PBag = PChar->getStorage(LOC_INVENTORY); PBag != nullptr)
+    {
+        const auto* PGil = PBag->GetItem(0);
+        const auto  gil  = PGil != nullptr ? PGil->getQuantity() : 0u;
+        if (gil < settingOr<uint32>("bots.AH_MIN_GIL", 1000))
+        {
+            weights.auction = 0;
+        }
+    }
     return weights;
 }
 
