@@ -31,8 +31,9 @@
 #include "map/zone.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <array>
+#include <cstdlib>
+#include <deque>
 #include <map>
 #include <optional>
 #include <random>
@@ -513,6 +514,23 @@ auto bots::lfmLine(const CCharEntity* PChar, const uint8 center) -> std::string
 
 class BotModule : public CPPModule
 {
+    // Why a bot is waiting to log out. The save runs in drainLogouts, not at the moment it was decided.
+    enum class LogoutWhy : uint8
+    {
+        OverCap,  // one free bot a second while real players are on and the cap is exceeded
+        Empty,    // no real players left: everyone, after LOGOUT_GRACE
+        Session,
+        Rotate,
+        ZoneFail, // enterZone failed; force, and do not try to zone in again
+    };
+
+    struct LogoutRequest
+    {
+        uint32    charId{};
+        LogoutWhy why{};
+        bool      force{};
+    };
+
     void OnInit() override
     {
         enabled_ = settings::get<bool>("bots.ENABLED");
@@ -676,6 +694,13 @@ class BotModule : public CPPModule
         const auto grace  = std::chrono::seconds(settings::get<uint32>("bots.LOGOUT_GRACE"));
         const bool wanted = lastRealPlayer_ != timer::time_point{} && now - lastRealPlayer_ <= kPresenceInterval + grace;
         const auto target = wanted ? std::min<std::size_t>(bots::localOnlineCap(), pool_.size()) : 0;
+        drainTarget_      = target;
+
+        // A player came back before an empty-server drain finished. Those bots stay.
+        if (target != 0)
+        {
+            cancelLogoutKind(LogoutWhy::Empty);
+        }
 
         if (bots::splitMode() && now >= nextHandoff_)
         {
@@ -688,28 +713,44 @@ class BotModule : public CPPModule
             nextLogin_ = now + std::chrono::seconds(settings::get<uint32>("bots.LOGIN_INTERVAL"));
             loginNext();
         }
-        else if (online_.size() > target && now >= nextLogout_)
+        else if (online_.size() > target)
         {
-            // Over the cap with players still on: only bots outside a party go.
-            nextLogout_   = now + std::chrono::seconds(1);
-            const auto drop = [&](const bots::Bot& bot)
+            // Over the cap with players still on: only bots outside a party go, one name a second.
+            // An empty server queues everyone. The saves themselves run later, under the logout budget.
+            if (target == 0)
             {
-                // A handoff just landed. Over the share, a free bot can wait; an empty server still logs everyone out.
-                const bool justArrived = target != 0 && bot.arrivedAt != timer::time_point{} && now - bot.arrivedAt < std::chrono::seconds(60);
-                return !justArrived && (target == 0 || isFree(bot));
-            };
-            auto it = online_.rend();
-            if (target != 0)
-            {
-                it = std::ranges::find_if(online_.rbegin(), online_.rend(), [&](const bots::Bot& bot) { return drop(bot) && !bot.citizen && !inCutscene(bot); });
+                for (auto& bot : online_)
+                {
+                    if (bot.entity() == nullptr || inCutscene(bot))
+                    {
+                        continue;
+                    }
+                    // Let a zone change already in flight finish. Queuing here would skip enterZone.
+                    if (bot.session != nullptr && bot.session->blowfish.status == BLOWFISH_PENDING_ZONE)
+                    {
+                        continue;
+                    }
+                    enqueueLogout(bot, LogoutWhy::Empty, false, false);
+                }
             }
-            if (it == online_.rend())
+            else if (now >= nextLogout_)
             {
-                it = std::ranges::find_if(online_.rbegin(), online_.rend(), [&](const bots::Bot& bot) { return drop(bot) && !inCutscene(bot); });
-            }
-            if (it != online_.rend())
-            {
-                logout(*it);
+                nextLogout_    = now + std::chrono::seconds(1);
+                const auto drop = [&](const bots::Bot& bot)
+                {
+                    // A handoff just landed. Over the share, a free bot can wait.
+                    const bool justArrived = bot.arrivedAt != timer::time_point{} && now - bot.arrivedAt < std::chrono::seconds(60);
+                    return !justArrived && isFree(bot);
+                };
+                auto it = std::ranges::find_if(online_.rbegin(), online_.rend(), [&](const bots::Bot& bot) { return drop(bot) && !bot.citizen && !inCutscene(bot); });
+                if (it == online_.rend())
+                {
+                    it = std::ranges::find_if(online_.rbegin(), online_.rend(), [&](const bots::Bot& bot) { return drop(bot) && !inCutscene(bot); });
+                }
+                if (it != online_.rend())
+                {
+                    enqueueLogout(*it, LogoutWhy::OverCap, false, false);
+                }
             }
         }
 
@@ -751,13 +792,18 @@ class BotModule : public CPPModule
         const bool soloActive       = settings::get<bool>("bots.SOLO_ACTIVE");
         const bool activeEverywhere = settings::get<bool>("bots.ACTIVE_EVERYWHERE");
 
-        // One session logout a tick: each logout saves the character, and several at once can blow the watchdog.
-        bool endedSession = false;
-
         for (auto& bot : online_)
         {
             // Logged out this tick; a logout also leaves the session pending a zone, so check this first.
             if (bot.entity() == nullptr)
+            {
+                continue;
+            }
+
+            const auto queuedIt = logoutQueued_.find(bot.charId);
+            const bool queued   = queuedIt != logoutQueued_.end();
+            // A failed zone-in is already waiting to log out. enterZone again would load the character twice.
+            if (queued && queuedIt->second.why == LogoutWhy::ZoneFail)
             {
                 continue;
             }
@@ -775,8 +821,13 @@ class BotModule : public CPPModule
                 }
                 else if (!enterZone(bot))
                 {
-                    logout(bot, true);
+                    enqueueLogout(bot, LogoutWhy::ZoneFail, true, true);
                 }
+            }
+            else if (queued)
+            {
+                // Already chosen. Skipping think keeps a mass drain from doing every bot's work and every save in one tick.
+                continue;
             }
             else if (auto* PChar = bot.entity(); PChar != nullptr)
             {
@@ -791,13 +842,13 @@ class BotModule : public CPPModule
                     }
                 };
 
-                if (wanted && !endedSession && bot.sessionEnds != timer::time_point{} && now >= bot.sessionEnds && canEndSession(bot, PChar))
+                if (wanted && bot.sessionEnds != timer::time_point{} && now >= bot.sessionEnds && canEndSession(bot, PChar))
                 {
-                    ShowInfoFmt("bots: {}'s session is over", bot.name);
-                    // Parked like rotate, or the next login often picks the same bot straight back (test, 2026-11-23).
-                    resting_[bot.charId] = now + std::chrono::minutes(15);
-                    logout(bot);
-                    endedSession = true;
+                    // Parked when the save actually runs, or the next login often picks the same bot straight back (test, 2026-11-23).
+                    if (enqueueLogout(bot, LogoutWhy::Session, false, false))
+                    {
+                        ShowInfoFmt("bots: {}'s session is over", bot.name);
+                    }
                     continue;
                 }
 
@@ -862,11 +913,19 @@ class BotModule : public CPPModule
             {
                 continue;
             }
+            if (logoutQueued_.contains(bot->charId))
+            {
+                // Keep the request. A logout that does not run (player came back, budget spent) still needs it.
+                bots::queueHandoff(row.charId, row.zone, row.pos);
+                continue;
+            }
             if (inCutscene(*bot) || !handoff(*bot, row.zone, row.pos))
             {
                 bots::queueHandoff(row.charId, row.zone, row.pos);
             }
         }
+
+        drainLogouts();
 
         std::erase_if(online_,
                       [](const auto& bot)
@@ -2083,8 +2142,228 @@ class BotModule : public CPPModule
         }
     }
 
+    // True when this bot was not already waiting. Session and rotate log the decision off that.
+    auto enqueueLogout(bots::Bot& bot, const LogoutWhy why, const bool force, const bool front) -> bool
+    {
+        if (auto it = logoutQueued_.find(bot.charId); it != logoutQueued_.end())
+        {
+            if (force || why == LogoutWhy::Rotate || why == LogoutWhy::Session)
+            {
+                it->second.why   = why;
+                it->second.force = it->second.force || force;
+            }
+            if (force)
+            {
+                std::erase(logoutOrder_, bot.charId);
+                logoutOrder_.push_front(bot.charId);
+            }
+            return false;
+        }
+
+        logoutQueued_.emplace(bot.charId, LogoutRequest{ bot.charId, why, force });
+        if (front)
+        {
+            logoutOrder_.push_front(bot.charId);
+        }
+        else
+        {
+            logoutOrder_.push_back(bot.charId);
+        }
+        return true;
+    }
+
+    void cancelLogoutKind(const LogoutWhy why)
+    {
+        std::erase_if(logoutOrder_, [&](const uint32 charId)
+                      {
+                          const auto it = logoutQueued_.find(charId);
+                          if (it == logoutQueued_.end() || it->second.why != why)
+                          {
+                              return false;
+                          }
+                          logoutQueued_.erase(it);
+                          return true;
+                      });
+    }
+
+    // A missing key reads as 0. That would stall the queue forever, so the documented defaults stand in.
+    auto logoutPerTick() const -> uint32
+    {
+        const auto setting = settings::get<uint32>("bots.LOGOUT_PER_TICK");
+        return setting == 0 ? 2 : setting;
+    }
+
+    auto logoutBudget() const -> std::chrono::milliseconds
+    {
+        const auto setting = settings::get<uint32>("bots.LOGOUT_BUDGET_MS");
+        return std::chrono::milliseconds(setting == 0 ? 50 : setting);
+    }
+
+    enum class DrainStep : uint8
+    {
+        Run,
+        Later,
+        Drop,
+    };
+
+    auto classifyLogout(const bots::Bot& bot, const LogoutRequest& req) const -> DrainStep
+    {
+        if (req.why == LogoutWhy::ZoneFail)
+        {
+            return DrainStep::Run;
+        }
+
+        if (req.why == LogoutWhy::Empty)
+        {
+            if (drainTarget_ != 0)
+            {
+                return DrainStep::Drop;
+            }
+            if (!req.force && inCutscene(bot))
+            {
+                return DrainStep::Later;
+            }
+            return DrainStep::Run;
+        }
+
+        if (req.why == LogoutWhy::OverCap)
+        {
+            // Still in the vector until the end of the tick, so count characters that are actually in a zone.
+            const auto live = static_cast<std::size_t>(std::ranges::count_if(online_, [](const bots::Bot& other) { return other.entity() != nullptr; }));
+            if (drainTarget_ == 0 || live <= drainTarget_ || !isFree(bot))
+            {
+                return DrainStep::Drop;
+            }
+            if (inCutscene(bot))
+            {
+                return DrainStep::Later;
+            }
+            return DrainStep::Run;
+        }
+
+        if (req.why == LogoutWhy::Session)
+        {
+            const auto* PChar = bot.entity();
+            if (PChar == nullptr || !canEndSession(bot, PChar))
+            {
+                return DrainStep::Drop;
+            }
+            return DrainStep::Run;
+        }
+
+        if (req.why == LogoutWhy::Rotate)
+        {
+            if (!isFree(bot) || bot.citizen)
+            {
+                return DrainStep::Drop;
+            }
+            if (inCutscene(bot))
+            {
+                return DrainStep::Later;
+            }
+            return DrainStep::Run;
+        }
+
+        return DrainStep::Drop;
+    }
+
+    // The only place logout() runs. N per tick, and stop once the time budget is spent; the rest stay queued.
+    void drainLogouts()
+    {
+        if (!drainOpen_ && logoutOrder_.size() > 1)
+        {
+            drainOpen_  = true;
+            drainBegan_ = timer::now();
+            drainDone_  = 0;
+            ShowInfoFmt("bots: logging out {} bots, paced", logoutOrder_.size());
+        }
+
+        const auto perTick = logoutPerTick();
+        const auto budget  = logoutBudget();
+        const auto start   = timer::now();
+        uint32     done    = 0;
+        std::size_t seen   = 0;
+        const auto guard   = logoutOrder_.size();
+
+        while (!logoutOrder_.empty() && seen < guard)
+        {
+            const auto charId = logoutOrder_.front();
+            const auto queued = logoutQueued_.find(charId);
+            if (queued == logoutQueued_.end())
+            {
+                logoutOrder_.pop_front();
+                ++seen;
+                continue;
+            }
+
+            const auto bot = std::ranges::find_if(online_, [&](const bots::Bot& candidate) { return candidate.charId == charId; });
+            if (bot == online_.end())
+            {
+                logoutOrder_.pop_front();
+                logoutQueued_.erase(queued);
+                ++seen;
+                continue;
+            }
+
+            // Gone already, except a failed zone-in that never finished loading: logout still deletes the session row.
+            if (bot->entity() == nullptr && queued->second.why != LogoutWhy::ZoneFail)
+            {
+                logoutOrder_.pop_front();
+                logoutQueued_.erase(queued);
+                ++seen;
+                continue;
+            }
+
+            const auto step = classifyLogout(*bot, queued->second);
+            if (step == DrainStep::Later)
+            {
+                logoutOrder_.pop_front();
+                logoutOrder_.push_back(charId);
+                ++seen;
+                continue;
+            }
+            if (step == DrainStep::Drop)
+            {
+                logoutOrder_.pop_front();
+                logoutQueued_.erase(queued);
+                ++seen;
+                continue;
+            }
+
+            if (done >= perTick || timer::now() - start >= budget)
+            {
+                break;
+            }
+
+            const auto why   = queued->second.why;
+            const auto force = queued->second.force;
+            logoutOrder_.pop_front();
+            logoutQueued_.erase(queued);
+            if (why == LogoutWhy::Session || why == LogoutWhy::Rotate)
+            {
+                resting_[bot->charId] = timer::now() + std::chrono::minutes(15);
+            }
+            logout(*bot, force);
+            ++done;
+            ++seen;
+            if (drainOpen_)
+            {
+                ++drainDone_;
+            }
+        }
+
+        if (drainOpen_ && logoutOrder_.empty())
+        {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(timer::now() - drainBegan_).count();
+            ShowInfoFmt("bots: logged out {} bots, paced, in {:.1f} s", drainDone_, ms / 1000.0);
+            drainOpen_ = false;
+            drainDone_ = 0;
+        }
+    }
+
     // Mirrors the session cleanup a timed-out client gets.
     // force is the failed zone-in path: the character never finished arriving, so it cannot wait out a cutscene.
+    // Only drainLogouts calls this. A loop of saves here is what trips the watchdog.
     void logout(bots::Bot& bot, const bool force = false)
     {
         auto* PChar = bot.entity();
@@ -2148,7 +2427,8 @@ class BotModule : public CPPModule
         db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
         bot.session->PChar.reset();
 
-        ShowInfoFmt("bots: {} logged out ({} online)", bot.name, online_.size() - 1);
+        const auto stillOn = std::ranges::count_if(online_, [](const bots::Bot& other) { return other.entity() != nullptr; });
+        ShowInfoFmt("bots: {} logged out ({} online)", bot.name, stillOn);
     }
 
     // Inclusive minutes in [SESSION_MIN, SESSION_MAX]. Null when SESSION_MAX is 0 (sessions off).
@@ -2217,6 +2497,7 @@ class BotModule : public CPPModule
     }
 
     // Logs out up to count bots that aren't in a party (0: all of them); replacements follow at the login interval.
+    // The saves are queued. rotate(0) used to run every one inside this call.
     auto rotate(const uint32 count) -> std::vector<std::string>
     {
         std::vector<bots::Bot*> free;
@@ -2238,8 +2519,8 @@ class BotModule : public CPPModule
         for (auto* bot : free)
         {
             names.push_back(bot->name);
-            resting_[bot->charId] = timer::now() + std::chrono::minutes(15);
-            logout(*bot);
+            // resting_ is set when the save runs. Until then the bot is still online, so login will not pick them.
+            enqueueLogout(*bot, LogoutWhy::Rotate, false, false);
         }
 
         nextLogin_ = timer::now();
@@ -2317,6 +2598,13 @@ class BotModule : public CPPModule
     std::map<uint32, timer::time_point> seekerAsked_; // real player char id, not asked again until this time
     std::map<uint32, timer::time_point> leaderAsked_; // bot leader char id
     std::map<uint32, timer::time_point> resting_; // rotated-out bots and when they may return
+
+    std::deque<uint32>              logoutOrder_;
+    std::map<uint32, LogoutRequest> logoutQueued_;
+    std::size_t                     drainTarget_{};
+    bool                            drainOpen_{ false };
+    timer::time_point               drainBegan_{};
+    std::size_t                     drainDone_{};
 };
 
 REGISTER_CPP_MODULE(BotModule);
