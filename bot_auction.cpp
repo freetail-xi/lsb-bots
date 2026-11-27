@@ -5,7 +5,8 @@
 //   take the item, the fee, and the gil. This file never writes auction_house or gil.
 //   Price history is the search server's query, run here because the bot has no search
 //   socket. Open floors (buyer_name IS NULL) are not read. AH_ENABLED false does nothing.
-//   AH_BUY false does not bid, and prepare and restock keep the phase 1 grants.
+//   AH_BUY false does not bid. With PLAYER_ITEMS off, prepare and restock keep the phase 1 grants.
+//   With PLAYER_ITEMS on, a missed bid is not granted.
 //
 
 #include "bots.h"
@@ -1109,7 +1110,8 @@ auto wantsBuy(const Bot& bot, CCharEntity* PChar) -> bool
     return settingOr<bool>("bots.AH_BUY_GEAR", false) && gearOffer(bot, PChar, budget, false).has_value();
 }
 
-// One bid per item, in switch order. A miss does not raise the price. Gear and ammo then fall back to the grant.
+// One bid per item, in switch order. A miss does not raise the price.
+// PLAYER_ITEMS off: gear and ammo then fall back to the grant. On: they do not.
 void buySome(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 {
     if (!buying() || PChar == nullptr)
@@ -1186,7 +1188,8 @@ void buySome(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     }
 
     // Still missing after this trip: the house did not supply it, so the grant stands.
-    if (settingOr<bool>("bots.AH_BUY_GEAR", false) && !boughtGear)
+    // PLAYER_ITEMS on: the miss is not a grant. The want list uses a vendor, a synth, gathering, or a drop.
+    if (!playerItemsOn() && settingOr<bool>("bots.AH_BUY_GEAR", false) && !boughtGear)
     {
         if (const auto id = nextGearBuy(PChar); id != 0 && charutils::getItemCount(PChar, id) == 0)
         {
@@ -1194,7 +1197,7 @@ void buySome(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
             bot.regear     = true;
         }
     }
-    if (settingOr<bool>("bots.AH_BUY_AMMO", false) && !boughtAmmo && bot.ammoId != 0 && charutils::getItemCount(PChar, bot.ammoId) == 0)
+    if (!playerItemsOn() && settingOr<bool>("bots.AH_BUY_AMMO", false) && !boughtAmmo && bot.ammoId != 0 && charutils::getItemCount(PChar, bot.ammoId) == 0)
     {
         bot.ahAmmoMiss = true;
     }
@@ -1271,6 +1274,35 @@ auto auctionHoldsAmmo(const Bot& bot, CCharEntity* PChar) -> bool
 
 void auctionGrantLate(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 {
+    // A late bid is not turned into a grant while bots get items the way players do.
+    if (playerItemsOn())
+    {
+        if (!buying() || PChar == nullptr)
+        {
+            bot.ahGearBy = {};
+            bot.ahAmmoBy = {};
+            return;
+        }
+        if (bot.ahMissGear != 0 && charutils::getItemCount(PChar, bot.ahMissGear) > 0)
+        {
+            bot.ahMissGear = 0;
+            bot.ahGearBy   = {};
+        }
+        else if (bot.ahGearBy != timer::time_point{} && tick >= bot.ahGearBy)
+        {
+            bot.ahGearBy = {};
+        }
+        if (bot.ammoId != 0 && charutils::getItemCount(PChar, bot.ammoId) > 0)
+        {
+            bot.ahAmmoMiss = false;
+            bot.ahAmmoBy   = {};
+        }
+        else if (bot.ahAmmoBy != timer::time_point{} && tick >= bot.ahAmmoBy)
+        {
+            bot.ahAmmoBy = {};
+        }
+        return;
+    }
     if (!buying() || PChar == nullptr)
     {
         bot.ahGearBy = {};

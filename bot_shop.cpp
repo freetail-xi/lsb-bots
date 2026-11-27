@@ -580,10 +580,11 @@ void loadShopData()
     ShowInfoFmt("bots: shops: {} vendors, {} offers", std::size(shops::kVendors), std::size(shops::kOffers));
 }
 
-auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold) -> bool
+auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, const bool playerWant) -> bool
 {
     unsold = 0;
-    if (!shoppingOn() || PChar == nullptr || wants.empty() || bot.shop)
+    // playerWant is the PLAYER_ITEMS list. SHOPPING stays the gate for every other caller.
+    if ((!shoppingOn() && !playerWant) || PChar == nullptr || wants.empty() || bot.shop)
     {
         return false;
     }

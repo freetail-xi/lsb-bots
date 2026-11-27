@@ -221,7 +221,9 @@ auto allEquipment() -> const std::vector<std::pair<uint16, const CItemEquipment*
 }
 
 // Item id per equipment slot, 0 for none.
-auto planGear(const xi::Job job, const uint8 level, const uint8 race) -> std::array<uint16, 16>
+// skip is ids the plan must not choose (PLAYER_ITEMS passed a piece with no source). Null, or a count of 0, skips nothing.
+// bareRanged drops bows and guns, so the slot can hold a throwing weapon that needs no ammunition.
+auto planGear(const xi::Job job, const uint8 level, const uint8 race, const uint16* skip = nullptr, const std::size_t skipCount = 0, const bool bareRanged = false) -> std::array<uint16, 16>
 {
     std::array<uint16, 16> plan{};
     std::array<int32, 16>  best{};
@@ -247,6 +249,18 @@ auto planGear(const xi::Job job, const uint8 level, const uint8 race) -> std::ar
         if (!usable(PItem, job, level, race))
         {
             continue;
+        }
+        if (skip != nullptr)
+        {
+            bool dropped = false;
+            for (std::size_t n = 0; n < skipCount && !dropped; ++n)
+            {
+                dropped = skip[n] == id;
+            }
+            if (dropped)
+            {
+                continue;
+            }
         }
 
         const auto slots = PItem->getEquipSlotId();
@@ -281,6 +295,12 @@ auto planGear(const xi::Job job, const uint8 level, const uint8 race) -> std::ar
                     bestInstrument    = score;
                     plan[SLOT_RANGED] = id;
                 }
+                continue;
+            }
+
+            // Arrows and bullets are the only ammunition this switch refuses. A throwing weapon stays.
+            if (bareRanged && (PWeapon->getSkillType() == SkillType::Archery || PWeapon->getSkillType() == SkillType::Marksmanship))
+            {
                 continue;
             }
 
@@ -1038,6 +1058,8 @@ void markJobChange(Bot& bot, CCharEntity* PChar)
     PChar->setCharVar("bot-job-play", played);
     charutils::SavePlayTime(PChar);
     bot.regear = true;
+    bot.skipIds.clear();
+    bot.bareRanged = false;
     const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
     bot.toStarter        = soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow && PChar->loc.zone != nullptr &&
                     !inStartingArea(PChar->getZone());
@@ -1073,6 +1095,25 @@ auto nextGearBuy(CCharEntity* PChar) -> uint16
     return 0;
 }
 
+void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out)
+{
+    std::array<uint16, 16> plan{};
+    if (PChar != nullptr)
+    {
+        const bool shaped = playerItemsOn();
+        plan = planGear(PChar->GetMJob(), PChar->GetMLevel(), PChar->look.race, shaped ? bot.skipIds.data() : nullptr, shaped ? bot.skipIds.size() : 0, shaped && bot.bareRanged);
+        if (PChar->GetMJob() == xi::Job::PUP)
+        {
+            plan[SLOT_RANGED] = kAnimator;
+            plan[SLOT_AMMO]   = kAutomatonOil;
+        }
+    }
+    for (uint8 slot = 0; slot < plan.size(); ++slot)
+    {
+        out[slot] = plan[slot];
+    }
+}
+
 void prepare(Bot& bot, sol::state& lua)
 {
     auto* PChar = bot.entity();
@@ -1081,6 +1122,9 @@ void prepare(Bot& bot, sol::state& lua)
     if (bot.preparedLevel > 0 && level > bot.preparedLevel)
     {
         noteEvent(bot, fmt::format("reached level {}", level));
+        // A new level can open a vendor rank, a craft, or a drop. The old misses are tried again.
+        bot.skipIds.clear();
+        bot.bareRanged = false;
         // Same job only. A job change is a new level, and the tick after think is what decides that.
         if (bot.levelSeenSet && static_cast<uint8>(PChar->GetMJob()) == bot.levelJob)
         {
@@ -1103,21 +1147,25 @@ void prepare(Bot& bot, sol::state& lua)
     setBlueMagic(PChar);
 
     // A Puppetmaster's maneuvers need an Animator, and Repair takes oil from the ammo slot.
-    auto plan = planGear(PChar->GetMJob(), PChar->GetMLevel(), PChar->look.race);
-    if (PChar->GetMJob() == xi::Job::PUP)
+    // PLAYER_ITEMS skips a piece with no player source and, once ammunition cannot be bought or crafted, a bow or a gun.
+    std::array<uint16, 16> plan{};
     {
-        plan[SLOT_RANGED] = kAnimator;
-        plan[SLOT_AMMO]   = kAutomatonOil;
+        uint16 raw[16]{};
+        playerPlan(bot, PChar, raw);
+        for (uint8 slot = 0; slot < plan.size(); ++slot)
+        {
+            plan[slot] = raw[slot];
+        }
     }
     bot.ammoId = plan[SLOT_AMMO];
 
-    // A bid that missed is granted below. Once the piece is in the bag the miss is spent.
+    // A bid that missed is granted below when PLAYER_ITEMS is off. Once the piece is in the bag the miss is spent.
     if (bot.ahMissGear != 0 && charutils::getItemCount(PChar, bot.ahMissGear) > 0)
     {
         bot.ahMissGear = 0;
     }
-    // AH_BUY_GEAR false returns 0, and this loop is the phase 1 grant.
-    // Ten minutes is long enough for a free bot to be picked for a trip. After that the piece is granted.
+    // AH_BUY_GEAR false returns 0, and this loop is the phase 1 grant when PLAYER_ITEMS is off.
+    // Ten minutes is long enough for a free bot to be picked for a trip. After that the piece is granted, unless PLAYER_ITEMS is on.
     const auto heldGear = auctionHeldGear(bot, PChar);
     if (heldGear == 0)
     {
@@ -1168,8 +1216,20 @@ void prepare(Bot& bot, sol::state& lua)
         }
 
         // This piece is waiting on a bid. The old one stays worn. A miss, or AH_BUY_GEAR off, falls through to addItem.
+        // PLAYER_ITEMS never falls through: a miss is not granted.
         if (heldGear != 0 && plan[slot] == heldGear)
         {
+            continue;
+        }
+
+        if (playerItemsOn())
+        {
+            // Equip it only when the bag already holds it. Otherwise the current piece stays. Nothing is created.
+            const auto* POwned = PChar->getEquip(static_cast<SLOTTYPE>(slot));
+            const bool  keep   = POwned != nullptr && (tradeKept(POwned->getID()) || auctionHoldsReplaced(bot, POwned));
+            const auto  drop   = keep ? std::string() : fmt::format("if old ~= 0 then p:delItem(old, 1) end ");
+            script += fmt::format("do local old = p:getEquipID({0}); if old ~= {1} and p:hasItem({1}) then p:equipItem({1}, nil, {0}); {2}end end\n",
+                                  slot, plan[slot], drop);
             continue;
         }
 
@@ -1246,17 +1306,25 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
 
     // A trip asked for a tool. Same addItem as the stacks below. think() runs after restock, so this is the next tick,
     // ahead of the 20s throttle. With no trip pending this block does not run.
+    // PLAYER_ITEMS does not create the tool. The want list buys, crafts, gathers, or hunts for it.
     if (bot.gather && bot.gather->giveTool != 0)
     {
         const auto tool = bot.gather->giveTool;
         bot.gather->giveTool = 0;
-        const auto script = fmt::format("local p = GetPlayerByID({})\nif p == nil then return end\n"
-                                        "p:addItem({{ id = {}, quantity = {}, silent = true }})\n",
-                                        PChar->id, tool, kGatherTools);
-        if (const auto result = lua.safe_script(script, sol::script_pass_on_error); !result.valid())
+        if (playerItemsOn())
         {
-            const sol::error err = result;
-            ShowErrorFmt("bots: gathering tool for {} failed: {}", bot.name, err.what());
+            bot.wantTool = tool;
+        }
+        else
+        {
+            const auto script = fmt::format("local p = GetPlayerByID({})\nif p == nil then return end\n"
+                                            "p:addItem({{ id = {}, quantity = {}, silent = true }})\n",
+                                            PChar->id, tool, kGatherTools);
+            if (const auto result = lua.safe_script(script, sol::script_pass_on_error); !result.valid())
+            {
+                const sol::error err = result;
+                ShowErrorFmt("bots: gathering tool for {} failed: {}", bot.name, err.what());
+            }
         }
     }
 
@@ -1287,6 +1355,7 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     }
 
     // A bid that has had its ten minutes, or that already missed, is a grant again. AH_BUY false does neither.
+    // PLAYER_ITEMS on: the timer can still expire, and auctionGrantLate does not arm a grant.
     auctionGrantLate(bot, PChar, tick);
 
     if (!bot.fishing && bot.ammoId != 0 && PChar->getEquip(SLOT_AMMO) == nullptr)
@@ -1296,32 +1365,44 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         {
             bot.ahAmmoMiss = false;
             bot.ahAmmoBy   = {};
+            if (playerItemsOn())
+            {
+                script += fmt::format("p:equipItem({}, nil, {})\n", bot.ammoId, static_cast<uint8>(SLOT_AMMO));
+            }
         }
-        // AH_BUY_AMMO false, or a bid that already missed, keeps this grant.
-        if (bot.ahAmmoMiss || !auctionHoldsAmmo(bot, PChar))
+        // AH_BUY_AMMO false, or a bid that already missed, keeps this grant. PLAYER_ITEMS never grants it.
+        if (!playerItemsOn() && (bot.ahAmmoMiss || !auctionHoldsAmmo(bot, PChar)))
         {
             bot.ahAmmoBy = {};
             script += fmt::format("if not p:hasItem({0}) then p:addItem({{ id = {0}, quantity = {1}, silent = true }}) end\np:equipItem({0}, nil, {2})\n",
                                   bot.ammoId, stackOf(bot.ammoId), static_cast<uint8>(SLOT_AMMO));
         }
-        else if (bot.ahAmmoBy == timer::time_point{})
+        else if (!playerItemsOn() && bot.ahAmmoBy == timer::time_point{})
+        {
+            bot.ahAmmoBy = tick + std::chrono::minutes(10);
+        }
+        else if (playerItemsOn() && auctionHoldsAmmo(bot, PChar) && bot.ahAmmoBy == timer::time_point{})
         {
             bot.ahAmmoBy = tick + std::chrono::minutes(10);
         }
     }
 
-    const bool ninja = PChar->GetMJob() == xi::Job::NIN || PChar->GetSJob() == xi::Job::NIN;
-    if (ninja && charutils::hasSpell(PChar, static_cast<uint16>(SpellID::Utsusemi_Ichi)) && charutils::getItemCount(PChar, ITEMID::SHIHEI) < kToolStock)
+    // PLAYER_ITEMS: the want list buys these. Off, restock grants them as before.
+    if (!playerItemsOn())
     {
-        script += fmt::format("p:addItem({{ id = {}, quantity = {}, silent = true }})\n", static_cast<uint16>(ITEMID::SHIHEI), stackOf(ITEMID::SHIHEI));
-    }
-
-    // Echo Drops for anyone with MP to be silenced out of, and Silent Oil and Prism Powder for everyone.
-    for (const auto item : { kEchoDrops, kSilentOil, kPrismPowder })
-    {
-        if ((item != kEchoDrops || PChar->GetMaxMP() > 0) && charutils::getItemCount(PChar, item) < kMedicineStock)
+        const bool ninja = PChar->GetMJob() == xi::Job::NIN || PChar->GetSJob() == xi::Job::NIN;
+        if (ninja && charutils::hasSpell(PChar, static_cast<uint16>(SpellID::Utsusemi_Ichi)) && charutils::getItemCount(PChar, ITEMID::SHIHEI) < kToolStock)
         {
-            script += fmt::format("p:addItem({{ id = {}, quantity = {}, silent = true }})\n", item, stackOf(item));
+            script += fmt::format("p:addItem({{ id = {}, quantity = {}, silent = true }})\n", static_cast<uint16>(ITEMID::SHIHEI), stackOf(ITEMID::SHIHEI));
+        }
+
+        // Echo Drops for anyone with MP to be silenced out of, and Silent Oil and Prism Powder for everyone.
+        for (const auto item : { kEchoDrops, kSilentOil, kPrismPowder })
+        {
+            if ((item != kEchoDrops || PChar->GetMaxMP() > 0) && charutils::getItemCount(PChar, item) < kMedicineStock)
+            {
+                script += fmt::format("p:addItem({{ id = {}, quantity = {}, silent = true }})\n", item, stackOf(item));
+            }
         }
     }
 

@@ -62,6 +62,8 @@
 #include "map/spell.h"
 #include "map/status_effect_container.h"
 #include "map/map_engine.h"
+#include "map/items.h"
+#include "map/items/item_weapon.h"
 #include "map/utils/charutils.h"
 #include "map/utils/itemutils.h"
 #include "map/utils/zoneutils.h"
@@ -4267,8 +4269,10 @@ void runGather(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
         return;
     }
     const char* want = nullptr;
-    if (settingOr<bool>("bots.CRAFT_SUPPLY", false) && bot.supply.source == kSupplyGather &&
-        bot.supply.zone == static_cast<uint16>(PChar->getZone()))
+    const bool plannedGather = bot.supply.source == kSupplyGather && bot.supply.zone == static_cast<uint16>(PChar->getZone()) &&
+                               (settingOr<bool>("bots.CRAFT_SUPPLY", false) ||
+                                (playerItemsOn() && bot.wantItem != 0 && bot.supply.item == bot.wantItem));
+    if (plannedGather)
     {
         if (const auto* kind = helmByKind(bot.supply.kind))
         {
@@ -4441,7 +4445,10 @@ auto startGathering(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     {
         return false;
     }
-    const auto helm = settingOr<bool>("bots.CRAFT_SUPPLY", false) && bot.supply.source == kSupplyGather ? supplyHelmSpot(PChar, bot) : pickHelm(PChar);
+    const bool plannedGather = bot.supply.source == kSupplyGather &&
+                               (settingOr<bool>("bots.CRAFT_SUPPLY", false) ||
+                                (playerItemsOn() && bot.wantItem != 0 && bot.supply.item == bot.wantItem));
+    const auto helm = plannedGather ? supplyHelmSpot(PChar, bot) : pickHelm(PChar);
     if (!helm || zoneutils::GetZone(helm->zone) == nullptr)
     {
         return false;
@@ -6701,6 +6708,377 @@ auto jpOpenSlots(const Bot& bot, const bool skipEvent) -> int
     return static_cast<int>(6 - size);
 }
 
+enum class Take : uint8
+{
+    Started,
+    NoSource,
+    Later,
+};
+
+auto wantLabel(const uint16 id) -> std::string
+{
+    if (const auto* PItem = xi::items::lookup(id); PItem != nullptr && !PItem->getName().empty())
+    {
+        return prettyName(PItem->getName());
+    }
+    return fmt::format("item {}", id);
+}
+
+void noteNoSource(Bot& bot, const uint16 id, const char* reason, const timer::time_point tick)
+{
+    int slot = -1;
+    for (std::size_t i = 0; i < kWantNoted; ++i)
+    {
+        const bool fresh = bot.wantNoted[i] != 0 && tick < bot.wantNotedAt[i] + std::chrono::hours(1);
+        if (fresh && bot.wantNoted[i] == id)
+        {
+            return;
+        }
+        if (!fresh && (slot < 0 || bot.wantNotedAt[i] <= bot.wantNotedAt[slot]))
+        {
+            slot = static_cast<int>(i);
+        }
+    }
+    if (slot < 0)
+    {
+        return;
+    }
+    bot.wantNoted[slot]   = id;
+    bot.wantNotedAt[slot] = tick;
+    ShowInfoFmt("bots: {} wants {}, no player source yet ({})", bot.name, wantLabel(id), reason);
+}
+
+// Kept until a level-up or a job change. Dropping an older id would put that piece back in front of one the bot can get.
+auto rememberSkip(Bot& bot, const uint16 id) -> bool
+{
+    if (id == 0)
+    {
+        return false;
+    }
+    for (const auto have : bot.skipIds)
+    {
+        if (have == id)
+        {
+            return false;
+        }
+    }
+    if (bot.skipIds.size() >= 96)
+    {
+        return false;
+    }
+    bot.skipIds.push_back(id);
+    return true;
+}
+
+auto stackQty(const uint16 id) -> uint16
+{
+    const auto* PItem = xi::items::lookup(id);
+    const int   stack = PItem != nullptr ? static_cast<int>(PItem->getStackSize()) : 1;
+    return static_cast<uint16>(std::min(std::max(stack, 1), 99));
+}
+
+auto hasSource(CCharEntity* PChar, const uint16 id, const bool ammoOnly) -> bool
+{
+    if (id == 0 || PChar == nullptr)
+    {
+        return false;
+    }
+    if (shopSells(id))
+    {
+        return true;
+    }
+    const auto craft = playerCraft(PChar, id);
+    if (craft.ready || craft.matsElsewhere)
+    {
+        return true;
+    }
+    if (ammoOnly)
+    {
+        return false;
+    }
+    return gatherSupply(PChar, id).has_value() || knownFish(id) || canFarmItem(PChar, id);
+}
+
+auto whyNone(const bool ammoOnly) -> const char*
+{
+    return ammoOnly ? "no vendor or craft" : "no vendor, can't craft, no gather, no drop";
+}
+
+auto takeItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint16 item, const uint16 qty, const bool ammoOnly, const timer::time_point tick, const int depth) -> Take
+{
+    if (item == 0 || depth > 2 || PChar == nullptr)
+    {
+        return Take::NoSource;
+    }
+    const auto craft = playerCraft(PChar, item);
+    if (shopSells(item))
+    {
+        std::vector<ShopBuy> wants{ ShopBuy{ item, std::max<uint16>(qty, 1) } };
+        uint16               unsold = 0;
+        if (shopForSupplies(bot, PChar, wants, unsold, true))
+        {
+            bot.wantItem = item;
+            return Take::Started;
+        }
+        if (!craft.ready && !craft.matsElsewhere && (ammoOnly || (!gatherSupply(PChar, item) && !knownFish(item) && !canFarmItem(PChar, item))))
+        {
+            // The vendor is closed, the rank is short, or the gil is. The source is still a vendor.
+            return Take::Later;
+        }
+    }
+    if (craft.ready)
+    {
+        bot.wantRecipe = craft.recipe;
+        bot.wantItem   = item;
+        if (startChosen(bot, packets, PChar, Activity::Craft, tick))
+        {
+            return Take::Started;
+        }
+        bot.wantRecipe = 0;
+        return Take::Later;
+    }
+    if (craft.matsElsewhere && craft.gap != 0 && craft.gap != item && depth < 2)
+    {
+        return takeItem(bot, packets, PChar, craft.gap, 1, false, tick, depth + 1);
+    }
+    if (!ammoOnly)
+    {
+        if (const auto spot = gatherSupply(PChar, item))
+        {
+            bot.supply.source = kSupplyGather;
+            bot.supply.item   = item;
+            bot.supply.zone   = static_cast<uint16>(spot->zone);
+            bot.supply.kind   = spot->kind;
+            bot.supply.tool   = spot->tool;
+            bot.supply.until  = tick + std::chrono::minutes(30);
+            bot.wantItem      = item;
+            if (startGathering(bot, PChar, tick))
+            {
+                return Take::Started;
+            }
+            return Take::Later;
+        }
+        if (knownFish(item) && startChosen(bot, packets, PChar, Activity::Fish, tick))
+        {
+            bot.wantItem = item;
+            return Take::Started;
+        }
+        if (canFarmItem(PChar, item))
+        {
+            bot.wantedItem = item;
+            bot.wantItem   = item;
+            if (startFarm(bot, PChar, tick))
+            {
+                return Take::Started;
+            }
+            if (bot.wantedItem == item)
+            {
+                bot.wantedItem = 0;
+            }
+            return Take::Later;
+        }
+    }
+    return shopSells(item) ? Take::Later : Take::NoSource;
+}
+
+auto takeAmmo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (bot.bareRanged)
+    {
+        return false;
+    }
+    uint16 plan[16]{};
+    playerPlan(bot, PChar, plan);
+    const auto* PRanged = xi::items::lookup<CItemWeapon>(plan[SLOT_RANGED]);
+    const bool  missile = PRanged != nullptr && (PRanged->getSkillType() == xi::SkillType::Archery || PRanged->getSkillType() == xi::SkillType::Marksmanship);
+    if (!missile)
+    {
+        const auto ammo = plan[SLOT_AMMO];
+        if (ammo == 0 || charutils::getItemCount(PChar, ammo) > 0 || auctionHoldsAmmo(bot, PChar))
+        {
+            return false;
+        }
+        const auto took = takeItem(bot, packets, PChar, ammo, stackQty(ammo), false, tick, 0);
+        if (took == Take::NoSource)
+        {
+            noteNoSource(bot, ammo, whyNone(false), tick);
+        }
+        return took == Take::Started;
+    }
+    if (auctionHoldsAmmo(bot, PChar))
+    {
+        return false;
+    }
+    for (int tier = 0; tier < 4; ++tier)
+    {
+        playerPlan(bot, PChar, plan);
+        const auto ammo = plan[SLOT_AMMO];
+        if (ammo == 0)
+        {
+            break;
+        }
+        if (charutils::getItemCount(PChar, ammo) > 0)
+        {
+            return false;
+        }
+        const auto took = takeItem(bot, packets, PChar, ammo, stackQty(ammo), true, tick, 0);
+        if (took == Take::Started)
+        {
+            return true;
+        }
+        if (took == Take::Later)
+        {
+            return false;
+        }
+        noteNoSource(bot, ammo, whyNone(true), tick);
+        rememberSkip(bot, ammo);
+        bot.regear = true;
+    }
+    bot.bareRanged = true;
+    bot.regear     = true;
+    return false;
+}
+
+// Once per five minutes, and only while this bot is idle. One trip at a time, so a missing piece never stalls it.
+auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!playerItemsOn() || PChar == nullptr || PChar->PParty != nullptr || bot.citizen)
+    {
+        return false;
+    }
+    if (PChar->isDead() || PChar->status != xi::Status::Normal || PChar->PAI == nullptr || PChar->PAI->IsEngaged() || PChar->isInEvent())
+    {
+        return false;
+    }
+    if (bot.fishing || bot.crafting || bot.gather || bot.shop || bot.bazaar || bot.auction || bot.mission || bot.hourglass || bot.order ||
+        bot.activity != Activity::None)
+    {
+        return false;
+    }
+    if (tick < bot.nextWant)
+    {
+        return false;
+    }
+    bot.nextWant = tick + std::chrono::minutes(5);
+
+    if (bot.wantItem != 0 && charutils::getItemCount(PChar, bot.wantItem) > 0)
+    {
+        if (bot.wantedItem == bot.wantItem)
+        {
+            bot.wantedItem = 0;
+        }
+        bot.wantItem   = 0;
+        bot.wantRecipe = 0;
+    }
+
+    uint16 plan[16]{};
+    const auto held = auctionHeldGear(bot, PChar);
+    // A few passes so one idle check walks past pieces with no source to the next one in that slot.
+    for (int round = 0; round < 4; ++round)
+    {
+        playerPlan(bot, PChar, plan);
+        bool stepped = false;
+        for (uint8 slot = 0; slot < 16; ++slot)
+        {
+            if (slot == SLOT_AMMO)
+            {
+                continue;
+            }
+            const auto id = plan[slot];
+            if (id == 0 || id == held || charutils::getItemCount(PChar, id) > 0 || hasSource(PChar, id, false))
+            {
+                continue;
+            }
+            noteNoSource(bot, id, whyNone(false), tick);
+            if (rememberSkip(bot, id))
+            {
+                stepped      = true;
+                bot.regear   = true;
+            }
+        }
+        if (!stepped)
+        {
+            break;
+        }
+    }
+
+    if (takeAmmo(bot, packets, PChar, tick))
+    {
+        return true;
+    }
+
+    playerPlan(bot, PChar, plan);
+    const auto heldNow = auctionHeldGear(bot, PChar);
+    for (uint8 slot = 0; slot < 16; ++slot)
+    {
+        if (slot == SLOT_AMMO)
+        {
+            continue;
+        }
+        const auto id = plan[slot];
+        if (id == 0 || id == heldNow || charutils::getItemCount(PChar, id) > 0 || !hasSource(PChar, id, false))
+        {
+            continue;
+        }
+        if (takeItem(bot, packets, PChar, id, 1, false, tick, 0) == Take::Started)
+        {
+            return true;
+        }
+        break;
+    }
+
+    if (bot.wantTool != 0)
+    {
+        if (charutils::getItemCount(PChar, bot.wantTool) > 0)
+        {
+            bot.wantTool = 0;
+        }
+        else
+        {
+            const auto took = takeItem(bot, packets, PChar, bot.wantTool, 1, false, tick, 0);
+            if (took == Take::Started)
+            {
+                return true;
+            }
+            if (took == Take::NoSource)
+            {
+                noteNoSource(bot, bot.wantTool, whyNone(false), tick);
+            }
+        }
+    }
+
+    constexpr uint16 kShihei = 1179;
+    const bool       ninja   = PChar->GetMJob() == xi::Job::NIN || PChar->GetSJob() == xi::Job::NIN;
+    if (ninja && charutils::hasSpell(PChar, static_cast<uint16>(SpellID::Utsusemi_Ichi)) && charutils::getItemCount(PChar, kShihei) < 10)
+    {
+        const auto took = takeItem(bot, packets, PChar, kShihei, stackQty(kShihei), false, tick, 0);
+        if (took == Take::Started)
+        {
+            return true;
+        }
+        if (took == Take::NoSource)
+        {
+            noteNoSource(bot, kShihei, whyNone(false), tick);
+        }
+    }
+    for (const auto item : { kEchoDrops, kSilentOil, kPrismPowder })
+    {
+        if ((item != kEchoDrops || PChar->GetMaxMP() > 0) && charutils::getItemCount(PChar, item) < 3)
+        {
+            const auto took = takeItem(bot, packets, PChar, item, stackQty(item), false, tick, 0);
+            if (took == Take::Started)
+            {
+                return true;
+            }
+            if (took == Take::NoSource)
+            {
+                noteNoSource(bot, item, whyNone(false), tick);
+            }
+        }
+    }
+    return false;
+}
+
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
 {
     [[maybe_unused]] const EventScope eventThink(bot, tick);
@@ -8246,6 +8624,35 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A free bot buys supplies or sells loot before it picks another activity. A party never reaches this.
         if (PChar->PParty == nullptr && !bot.citizen)
         {
+            // Idle, and at most once per five minutes: one vendor, synth, gather, or hunt. Real players still come first
+            // inside those trips. A miss here does not stop the hunt below.
+            if (playerItemsOn() && considerWants(bot, packets, PChar, tick))
+            {
+                if (bot.shop)
+                {
+                    if (onShopTrip(bot, packets, PChar, tick))
+                    {
+                        return;
+                    }
+                }
+                else if (bot.activity != Activity::None && activityOwns(bot, PChar))
+                {
+                    runActivity(bot, packets, PChar, botIds, tick);
+                    return;
+                }
+                else if (bot.fishing && onFishingTrip(bot, packets, PChar, botIds, tick))
+                {
+                    return;
+                }
+                else if (bot.crafting && onCraftingTrip(bot, packets, PChar, botIds, tick))
+                {
+                    return;
+                }
+                else if (bot.gather && onGatherTrip(bot, packets, PChar, tick))
+                {
+                    return;
+                }
+            }
             if (bot.shop)
             {
                 if (onShopTrip(bot, packets, PChar, tick))

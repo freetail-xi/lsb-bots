@@ -189,6 +189,7 @@ std::unordered_set<uint16>       gFish;
 std::unordered_map<uint16, uint32> gPrice;
 std::vector<Recipe>                     gRecipes;
 std::unordered_map<uint32, const Recipe*> gRecipeById;
+std::unordered_map<uint16, std::vector<const Recipe*>> gByResult;
 
 constexpr int   kGuideRoom  = 3; // bots on one guild NPC, one recipe, or one fishing sub-area
 constexpr uint8 kClaimGuild = 1;
@@ -1122,6 +1123,37 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
         }
         return false;
     };
+    // PLAYER_ITEMS asked for this result. Do not fall through to a skill-up recipe.
+    if (playerItemsOn() && bot.wantRecipe != 0)
+    {
+        const auto made = gRecipeById.find(bot.wantRecipe);
+        if (made != gRecipeById.end() && canMake(PChar, *made->second))
+        {
+            uint8 craft = 0;
+            for (int i = 0; i < 8; ++i)
+            {
+                if (mainCap(*made->second, static_cast<uint8>(kCraft0 + i)) >= 0)
+                {
+                    craft = static_cast<uint8>(kCraft0 + i);
+                    break;
+                }
+            }
+            if (craft != 0)
+            {
+                pick.ok     = true;
+                pick.craft  = craft;
+                pick.recipe = *made->second;
+                return pick;
+            }
+        }
+        pick.ok = false;
+        if (made != gRecipeById.end())
+        {
+            pick.recipe  = *made->second;
+            pick.missing = gapOf(PChar, *made->second);
+        }
+        return pick;
+    }
     if (supplyOn && bot.supply.source == kSupplyCraft && bot.supply.via != 0)
     {
         const auto found = gRecipeById.find(bot.supply.via);
@@ -1812,6 +1844,7 @@ void loadTradeData()
     gPrice.clear();
     gRecipes.clear();
     gRecipeById.clear();
+    gByResult.clear();
     gClaims.clear();
     for (auto& mats : gMats)
     {
@@ -1955,6 +1988,7 @@ void loadTradeData()
     for (const auto& recipe : gRecipes)
     {
         gRecipeById.emplace(recipe.id, &recipe);
+        gByResult[recipe.result].push_back(&recipe);
     }
 
     ShowInfoFmt("bots: trade data: {} fishing areas, {} rods, {} baits, {} fish, {} recipes", gAreas.size(), gRods.size(), gBaits.size(), gFish.size(),
@@ -2013,6 +2047,119 @@ auto knownFishingRod(const uint16 itemId) -> bool
 auto knownFishingBait(const uint16 itemId) -> bool
 {
     return gBaits.contains(itemId);
+}
+
+auto knownFish(const uint16 itemId) -> bool
+{
+    return gFish.contains(itemId);
+}
+
+// True when this missing stack can be bought, gathered, fished, or taken off a mob in the farm window.
+auto matObtainable(CCharEntity* PChar, const uint16 id, const uint32 need) -> bool
+{
+    if (id == 0 || need == 0 || held(PChar, id) >= need)
+    {
+        return true;
+    }
+    if (shopSells(id) || knownFish(id) || gatherSupply(PChar, id).has_value())
+    {
+        return true;
+    }
+    return canFarmItem(PChar, id);
+}
+
+auto playerCraft(CCharEntity* PChar, const uint16 itemId) -> PlayerCraft
+{
+    PlayerCraft out;
+    if (PChar == nullptr || itemId == 0)
+    {
+        return out;
+    }
+    const auto found = gByResult.find(itemId);
+    if (found == gByResult.end())
+    {
+        return out;
+    }
+    for (const auto* row : found->second)
+    {
+        if (row->keyItem != 0 && !charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(row->keyItem)))
+        {
+            continue;
+        }
+        int   cap   = -1;
+        uint8 craft = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            const int here = mainCap(*row, static_cast<uint8>(kCraft0 + i));
+            if (here < 0)
+            {
+                continue;
+            }
+            cap   = here;
+            craft = static_cast<uint8>(kCraft0 + i);
+            break;
+        }
+        if (cap < 0 || levelOf(PChar, craft) < cap)
+        {
+            continue;
+        }
+        if (canMake(PChar, *row))
+        {
+            out.ready          = true;
+            out.matsElsewhere  = false;
+            out.recipe         = row->id;
+            out.gap            = 0;
+            return out;
+        }
+
+        uint16 ids[8]{};
+        uint8  need[8]{};
+        uint8  count = 0;
+        auto   add   = [&](const uint16 id)
+        {
+            if (id == 0 || count >= 8)
+            {
+                return;
+            }
+            for (uint8 i = 0; i < count; ++i)
+            {
+                if (ids[i] == id)
+                {
+                    ++need[i];
+                    return;
+                }
+            }
+            ids[count]  = id;
+            need[count] = 1;
+            ++count;
+        };
+        add(row->crystal);
+        for (const auto id : row->ingredient)
+        {
+            add(id);
+        }
+        bool all = true;
+        for (uint8 i = 0; i < count; ++i)
+        {
+            if (!matObtainable(PChar, ids[i], need[i]))
+            {
+                all = false;
+                break;
+            }
+        }
+        const auto gap = gapOf(PChar, *row);
+        if (!all || gap == 0 || gap == itemId)
+        {
+            continue;
+        }
+        if (!out.matsElsewhere)
+        {
+            out.matsElsewhere = true;
+            out.recipe        = row->id;
+            out.gap           = gap;
+        }
+    }
+    return out;
 }
 
 auto ownsCraftMaterial(const Bot& bot, const uint16 itemId) -> bool
@@ -2557,6 +2704,10 @@ void stopCrafting(Bot& bot, const timer::time_point tick, const std::string_view
     }
     ShowInfoFmt("bots: {} stops crafting: {}", bot.name, reason);
     bot.tripReason.assign(reason);
+    if (playerItemsOn())
+    {
+        bot.wantRecipe = 0;
+    }
     dropClaims(bot.charId);
     bot.crafting.reset();
     bot.nextCraft = tick + kTradeRest;
