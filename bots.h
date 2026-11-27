@@ -186,6 +186,18 @@ inline auto missionsOn() -> bool
     return settingOr<bool>("bots.MISSIONS", false);
 }
 
+// After rank 2, key bots trade crystals until the next mission's rank bar. false skips that. Needs MISSIONS.
+inline auto missionRankOn() -> bool
+{
+    return missionsOn() && settingOr<bool>("bots.MISSION_RANK", false);
+}
+
+// How long a crystal hunt may run before the bot goes back to normal play for an hour.
+inline auto missionRankFarmMinutes() -> uint32
+{
+    return settingOr<uint32>("bots.MISSION_RANK_FARM_MINUTES", 60);
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {
@@ -591,6 +603,9 @@ struct MissionTrip
     bool              acceptLogged{};
     bool              completeLogged{};
     bool              farmNoted{};
+    bool              rank{};          // crystal donation, not a mission step
+    timer::time_point rankFarm{};      // when this crystal hunt started; unset while walking to the guard
+    timer::time_point rankPause{};     // a real player joined during the hunt; the clock waits
     uint8             hops{};
     timer::time_point leftAt{};
     timer::time_point actedAt{};
@@ -692,6 +707,10 @@ struct Bot
     timer::time_point           hourglassNext{};  // next eligibility check, or the end of a failure cooldown
     std::optional<MissionTrip>  mission;          // empty when this bot is not walking a nation mission
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
+    uint16                      rankSeenHave{ 0xFFFF }; // last logged rank points; 0xFFFF has not been logged
+    uint16                      rankSeenNeed{ 0xFFFF };
+    bool                        rankHold{};       // inventory has crystals this bot can still donate
+    bool                        rankSignet{};     // this login has asked the home guard for Signet
     timer::time_point           hourglassSaveAt{}; // last "saving for hourglass" log
     timer::time_point           leaderAwayAt{};  // party leader not on this map since; leave after a wait
     timer::time_point           arrivedAt{};     // logged in from a handoff; the cap waits before dropping them

@@ -1,9 +1,11 @@
 //
 // Key bots do their nation's missions 1-1, 1-2, and 1-3 by talking, trading, and fighting.
+// With MISSION_RANK, after rank 2 they trade crystals to the home conquest guard until the
+// next mission's rank bar. Rank points are only read. The trade packet is what changes them.
 //
 //   Mission state is only read. Gil, key items, and rank change inside the event finishes
 //   the client packets reach. Nothing is granted from here. MISSIONS false drops a trip
-//   and leaves every other bot alone.
+//   and leaves every other bot alone. MISSION_RANK false skips the crystal trip only.
 //
 
 #include "bots.h"
@@ -17,12 +19,14 @@
 
 #include "map/ai/ai_container.h"
 #include "map/ai/helpers/pathfind.h"
+#include "map/conquest_system.h"
 #include "map/entities/battle_entity.h"
 #include "map/entities/char_entity.h"
 #include "map/entities/npc_entity.h"
 #include "map/item_container.h"
 #include "map/items/item.h"
 #include "map/packet_system.h"
+#include "map/status_effect.h"
 #include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x036_item_transfer.h"
 #include "map/packets/c2s/0x041_trophy_entry.h"
@@ -37,7 +41,7 @@
 #include "map/utils/zoneutils.h"
 
 #include <chrono>
-#include <iterator>
+#include <cmath>
 #include <string>
 #include <utility>
 #include <vector>
@@ -981,6 +985,12 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         dropTrip(bot);
         return true;
     }
+    if (bot.mission && bot.mission->rank && !missionRankOn())
+    {
+        endCutscene(bot, packets, PChar, kCancelOption);
+        dropTrip(bot);
+        return true;
+    }
 
     const auto eventId = PChar->currentEvent->eventId;
     const bool sandyWin = eventId == ms::kWinEvent && PChar->getZone() == static_cast<xi::ZoneId>(ms::kZoneGhelsba) && nationId(PChar) == 0 &&
@@ -1021,6 +1031,10 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
 
     if (trip.expectCsid != 0 && eventId == trip.expectCsid)
     {
+        if (trip.rank)
+        {
+            bot.rankSignet = true;
+        }
         return finishKnown(bot, packets, PChar, trip.option);
     }
     if (trip.acted && trip.expectCsid != 0 && eventId != trip.expectCsid)
@@ -1510,6 +1524,711 @@ auto partyAllows(Bot& bot, CCharEntity* PChar) -> bool
     return true;
 }
 
+// Rank points. The guard is the conquest overseer in the home city, the NPC whose trade
+// calls overseerOnTrade. Mission gate guards do not take crystals.
+constexpr uint16 kRankFull = 4000;
+constexpr uint32 kSignetOption = 1;
+
+struct Overseer
+{
+    uint8       nation;
+    uint16      zone;
+    uint32      npc;
+    float       x;
+    float       y;
+    float       z;
+    uint16      event;
+    const char* name;
+};
+
+constexpr Overseer kOverseers[] = {
+    { 0, 230, 17719397u, -104.935f, 0.0f, -53.120f, 32762, "Aravoge_TK" },
+    { 1, 234, 17735687u, -3.127f, -1.0f, -123.878f, 32761, "Crying_Wind_IM" },
+    { 2, 241, 17764543u, 106.974f, -5.0f, -49.121f, 32759, "Harara_WW" },
+};
+
+struct CrystalRow
+{
+    uint16      id;
+    uint8       worth;
+    const char* name;
+};
+
+// Light and dark first: fewer of them reach the bar. The order is the preference.
+constexpr CrystalRow kCrystals[] = {
+    { 4102, 16, "light crystal" },    { 4103, 16, "dark crystal" },      { 4244, 16, "aurora crystal" },
+    { 4245, 16, "twilight crystal" }, { 4096, 12, "fire crystal" },      { 4097, 12, "ice crystal" },
+    { 4098, 12, "wind crystal" },     { 4099, 12, "earth crystal" },     { 4100, 12, "lightning crystal" },
+    { 4101, 12, "water crystal" },    { 4238, 12, "inferno crystal" },   { 4239, 12, "glacier crystal" },
+    { 4240, 12, "cyclone crystal" },  { 4241, 12, "terra crystal" },     { 4242, 12, "plasma crystal" },
+    { 4243, 12, "torrent crystal" },
+};
+
+// Missions the runner will take that ask for a bar. Skippable 2-2 and 3-2 are not here.
+struct RankBar
+{
+    uint8  mission;
+    uint8  rank;
+    uint16 crystals;
+};
+
+constexpr RankBar kBars[] = {
+    { 3, 2, 9 }, { 5, 2, 42 }, { 10, 3, 12 }, { 12, 3, 48 }, { 13, 4, 36 }, { 15, 5, 44 },
+};
+
+struct Donation
+{
+    uint16      id{};
+    uint8       slot{ 0xFF };
+    uint32      qty{};
+    const char* name{};
+};
+
+auto crystalRow(const uint16 id) -> const CrystalRow*
+{
+    for (const auto& row : kCrystals)
+    {
+        if (row.id == id)
+        {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+auto overseerFor(const uint8 nation) -> const Overseer*
+{
+    for (const auto& guard : kOverseers)
+    {
+        if (guard.nation == nation)
+        {
+            return &guard;
+        }
+    }
+    return nullptr;
+}
+
+// Smallest integer rank-point total that passes getMissionRankPoints. The Lua compare is >= a float.
+auto pointsFor(const uint8 rank, const uint16 crystals) -> uint16
+{
+    if (rank < 2 || crystals == 0)
+    {
+        return 0;
+    }
+    const double r    = rank;
+    const double math = 0.372 * r * r - 1.62 * r + 6.2;
+    if (math <= 0.0)
+    {
+        return 0;
+    }
+    const double need = 1024.0 * (static_cast<double>(crystals) - 0.25) / (3.0 * math);
+    if (need <= 0.0)
+    {
+        return 0;
+    }
+    const auto up = std::ceil(need);
+    if (up >= static_cast<double>(kRankFull))
+    {
+        return kRankFull;
+    }
+    return static_cast<uint16>(up);
+}
+
+auto rankBar(const CCharEntity* PChar) -> uint16
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    const auto nation = nationId(PChar);
+    if (nation > 2)
+    {
+        return 0;
+    }
+    const auto rank = PChar->profile.rank[nation];
+    if (rank < 2)
+    {
+        return 0;
+    }
+    const auto& log = missionLog(PChar, nation);
+    for (const auto& row : kBars)
+    {
+        if (row.rank > rank)
+        {
+            break;
+        }
+        if (row.rank < rank || row.mission >= 64 || log.complete[row.mission])
+        {
+            continue;
+        }
+        return pointsFor(rank, row.crystals);
+    }
+    return 0;
+}
+
+auto pointsEach(const uint8 rank, const uint8 worth) -> uint32
+{
+    const int denom = static_cast<int>(rank) * 12 - static_cast<int>(worth);
+    if (denom <= 0)
+    {
+        return 0;
+    }
+    return 4000u / static_cast<uint32>(denom);
+}
+
+// How many of this slot to put in the trade. The whole slot when that stays under the bar and under 4000.
+// A larger slot is cut to the bar so the guard is not handed a full bar (conquest.lua refuses at 4000).
+auto donationQty(const uint16 have, const uint16 need, const uint32 each, const uint32 stack) -> uint32
+{
+    if (each == 0 || stack == 0 || have >= need || have >= kRankFull)
+    {
+        return 0;
+    }
+    const uint32 gap = (static_cast<uint32>(need - have) + each - 1) / each;
+    uint32       qty = stack < gap ? stack : gap;
+    while (qty > 1 && static_cast<uint32>(have) + qty * each >= kRankFull)
+    {
+        --qty;
+    }
+    if (qty == 0)
+    {
+        return 0;
+    }
+    return qty;
+}
+
+auto findDonation(CCharEntity* PChar, const uint16 have, const uint16 need) -> Donation
+{
+    Donation none;
+    auto*    bag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    if (bag == nullptr || have >= need || have >= kRankFull)
+    {
+        return none;
+    }
+    const auto rank = PChar->profile.rank[nationId(PChar)];
+    Donation   best;
+    int        bestPref = 100;
+    uint32     bestStack = 0;
+    for (uint8 slot = 0; slot < bag->GetSize(); ++slot)
+    {
+        const auto* item = bag->GetItem(slot);
+        if (item == nullptr || item->isBusy() || item->getQuantity() == 0)
+        {
+            continue;
+        }
+        const auto* row = crystalRow(item->getID());
+        if (row == nullptr)
+        {
+            continue;
+        }
+        const auto each = pointsEach(rank, row->worth);
+        const auto qty  = donationQty(have, need, each, item->getQuantity());
+        if (qty == 0)
+        {
+            continue;
+        }
+        const int pref = static_cast<int>(row - kCrystals);
+        if (pref > bestPref || (pref == bestPref && item->getQuantity() <= bestStack))
+        {
+            continue;
+        }
+        best.id    = row->id;
+        best.slot  = slot;
+        best.qty   = qty;
+        best.name  = row->name;
+        bestPref   = pref;
+        bestStack  = item->getQuantity();
+    }
+    return best;
+}
+
+void noteRank(Bot& bot, const uint16 have, const uint16 need)
+{
+    if (bot.rankSeenHave == have && bot.rankSeenNeed == need)
+    {
+        return;
+    }
+    bot.rankSeenHave = have;
+    bot.rankSeenNeed = need;
+    ShowInfoFmt("bots: {} rank points {}/{}", bot.name, have, need);
+}
+
+auto sendDonation(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Overseer& guard, const Donation& gift) -> bool
+{
+    auto* bag = PChar->getStorage(LOC_INVENTORY);
+    if (bag == nullptr || gift.qty == 0 || gift.slot == 0xFF)
+    {
+        return false;
+    }
+    const auto* item = bag->GetItem(gift.slot);
+    if (item == nullptr || item->getID() != gift.id || item->getQuantity() < gift.qty || item->isBusy())
+    {
+        return false;
+    }
+    auto  packet = makePacket<GP_CLI_COMMAND_ITEM_TRANSFER>();
+    auto* trade  = packet->as<GP_CLI_COMMAND_ITEM_TRANSFER>();
+    trade->UniqueNo = guard.npc;
+    trade->ActIndex = bot.mission->targid;
+    for (uint8 i = 0; i < 10; ++i)
+    {
+        trade->ItemNumTbl[i]           = 0;
+        trade->PropertyItemIndexTbl[i] = 0;
+    }
+    trade->ItemNumTbl[0]           = gift.qty;
+    trade->PropertyItemIndexTbl[0] = gift.slot;
+    trade->ItemNum                 = 1;
+    const auto before = PChar->profile.rankpoints;
+    send(bot, packets, *packet);
+    if (PChar->profile.rankpoints == before)
+    {
+        return false;
+    }
+    ShowInfoFmt("bots: {} traded {} {} to {}", bot.name, gift.qty, gift.name, guard.name);
+    return true;
+}
+
+auto stackRoom(CCharEntity* PChar, const uint16 id) -> bool
+{
+    auto* bag = PChar->getStorage(LOC_INVENTORY);
+    if (bag == nullptr)
+    {
+        return false;
+    }
+    if (bag->GetFreeSlotsCount() > 0)
+    {
+        return true;
+    }
+    for (const auto slot : bag->SearchItems(id))
+    {
+        const auto* item = bag->GetItem(slot);
+        if (item != nullptr && item->getQuantity() < item->getStackSize())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto canTakeCrystal(CCharEntity* PChar) -> bool
+{
+    for (const auto& row : kCrystals)
+    {
+        if (stackRoom(PChar, row.id))
+        {
+            return true;
+        }
+    }
+    auto* bag = PChar->getStorage(LOC_INVENTORY);
+    return bag != nullptr && bag->GetFreeSlotsCount() > 0;
+}
+
+// Why a hunt in this zone would not produce a crystal. mob_entity.cpp DistributeRewards is the rule.
+auto dropBlock(CCharEntity* PChar) -> const char*
+{
+    if (!canTakeCrystal(PChar))
+    {
+        return "bag full";
+    }
+    if (PChar->loc.zone == nullptr || PChar->StatusEffectContainer == nullptr)
+    {
+        return "no crystal drop";
+    }
+    const auto region = PChar->loc.zone->GetRegionID();
+    const auto has    = [&](const xi::StatusEffect effect) { return PChar->StatusEffectContainer->HasStatusEffect(effect); };
+    const auto sanction = region == xi::Region::WestAhtUrhgan || region == xi::Region::MamoolJaSavage || region == xi::Region::Halvung ||
+                          region == xi::Region::Arrapago || region == xi::Region::Alzadaal;
+    if (sanction)
+    {
+        return has(xi::StatusEffect::Sanction) ? "no crystal drop" : "no sanction";
+    }
+    const auto sigil = region == xi::Region::RonfaureFront || region == xi::Region::NorvallenFront || region == xi::Region::GustabergFront ||
+                       region == xi::Region::DerflandFront || region == xi::Region::SarutabarutaFront || region == xi::Region::AragoneuFront ||
+                       region == xi::Region::FauregandiFront || region == xi::Region::ValdeauniaFront;
+    if (sigil)
+    {
+        return has(xi::StatusEffect::Sigil) ? "no crystal drop" : "no sigil";
+    }
+    if (region == xi::Region::AdoulinIslands || region == xi::Region::EastUlbuka)
+    {
+        return has(xi::StatusEffect::Ionis) ? "no crystal drop" : "no ionis";
+    }
+    if (!(region < xi::Region::TavnazianArchipelago))
+    {
+        return "no crystal drop";
+    }
+    if (conquest::GetRegionOwner(region) == xi::Nation::Beastmen)
+    {
+        return "beastmen hold the region";
+    }
+    if (!has(xi::StatusEffect::Signet))
+    {
+        return "no signet";
+    }
+    return "no crystal drop";
+}
+
+void rankPool(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool wants)
+{
+    auto* pool = PChar->PTreasurePool;
+    if (pool == nullptr || pool->itemCount() == 0 || PChar->isInEvent() || PChar->PParty == nullptr || PChar->PParty->members.size() < 2)
+    {
+        return;
+    }
+    const auto& items = pool->getItems();
+    for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
+    {
+        const auto id = items[slot].ID;
+        if (id == 0 || crystalRow(id) == nullptr || pool->hasLottedItem(PChar, slot) || pool->hasPassedItem(PChar, slot))
+        {
+            continue;
+        }
+        if (wants && stackRoom(PChar, id))
+        {
+            auto  packet = makePacket<GP_CLI_COMMAND_TROPHY_ENTRY>();
+            auto* lot    = packet->as<GP_CLI_COMMAND_TROPHY_ENTRY>();
+            lot->TrophyItemIndex   = slot;
+            lot->PropertyItemIndex = 0;
+            send(bot, packets, *packet);
+            return;
+        }
+        auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
+        packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
+        send(bot, packets, *packet);
+        return;
+    }
+}
+
+struct RankMate
+{
+    Bot*         bot{};
+    CCharEntity* ch{};
+    bool         hold{};
+    bool         signet{};
+    bool         resting{};
+    bool         leader{};
+};
+
+auto rankMates(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> std::vector<RankMate>
+{
+    std::vector<RankMate> mates;
+    auto*                 leader = leaderChar(PChar);
+    auto                  add    = [&](Bot& who, CCharEntity* ch) {
+        if (ch == nullptr || nationId(ch) != nationId(PChar) || !endgameBot(who) || who.citizen || !sameCohort(bot, who))
+        {
+            return;
+        }
+        const auto need = rankBar(ch);
+        const auto have = ch->profile.rankpoints;
+        if (need == 0 || have >= need || have >= kRankFull)
+        {
+            return;
+        }
+        RankMate mate;
+        mate.bot     = &who;
+        mate.ch      = ch;
+        mate.hold    = who.rankHold;
+        mate.signet  = who.rankSignet;
+        mate.resting = !who.mission && who.missionNext != timer::time_point{} && tick < who.missionNext;
+        mate.leader  = ch == leader;
+        mates.push_back(mate);
+    };
+    add(bot, PChar);
+    if (PChar->PParty == nullptr)
+    {
+        return mates;
+    }
+    for (auto* member : PChar->PParty->members)
+    {
+        auto* ch = dynamic_cast<CCharEntity*>(member);
+        if (ch == nullptr || ch == PChar)
+        {
+            continue;
+        }
+        auto* who = missionBot(ch->id);
+        if (who == nullptr)
+        {
+            continue;
+        }
+        add(*who, ch);
+    }
+    return mates;
+}
+
+enum class RankRole : uint8
+{
+    Trade  = 1,
+    Signet = 2,
+    Farm   = 3,
+    Wait   = 4,
+};
+
+// Leader first, then the lowest id. A resting bot is skipped so the next one can go.
+auto firstMate(const std::vector<RankMate>& mates, const auto& pred) -> const RankMate*
+{
+    const RankMate* best = nullptr;
+    for (const auto& mate : mates)
+    {
+        if (mate.resting || !pred(mate))
+        {
+            continue;
+        }
+        if (best == nullptr || mate.leader || (!best->leader && mate.ch->id < best->ch->id))
+        {
+            best = &mate;
+        }
+    }
+    return best;
+}
+
+auto rankRole(Bot& bot, const std::vector<RankMate>& mates) -> RankRole
+{
+    if (const auto* holder = firstMate(mates, [](const RankMate& mate) { return mate.hold; }); holder != nullptr)
+    {
+        return holder->bot == &bot ? RankRole::Trade : RankRole::Wait;
+    }
+    if (const auto* needs = firstMate(mates, [](const RankMate& mate) { return !mate.signet; }); needs != nullptr)
+    {
+        return needs->bot == &bot ? RankRole::Signet : RankRole::Wait;
+    }
+    return RankRole::Farm;
+}
+
+void ensureRank(Bot& bot, const uint8 nation)
+{
+    if (!bot.mission || !bot.mission->rank)
+    {
+        if (bot.mission)
+        {
+            dropTrip(bot);
+        }
+        MissionTrip trip;
+        trip.rank   = true;
+        trip.nation = nation;
+        trip.act    = MissionAct::Walk;
+        bot.mission = trip;
+        return;
+    }
+    bot.mission->nation = nation;
+    bot.mission->rank   = true;
+}
+
+void rankRest(Bot& bot, const timer::time_point tick, const std::string_view why)
+{
+    ShowInfoFmt("bots: {} rank points stopped: {}", bot.name, why);
+    bot.rankHold = false;
+    dropTrip(bot);
+    bot.missionNext = tick + std::chrono::hours(1);
+}
+
+auto walkRank(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const bool trade) -> bool
+{
+    const auto* guard = overseerFor(nationId(PChar));
+    if (guard == nullptr)
+    {
+        stopTrip(bot, tick, "NPC not found");
+        return true;
+    }
+    ensureRank(bot, nationId(PChar));
+    auto& trip = *bot.mission;
+    trip.rankFarm  = {};
+    trip.rankPause = {};
+    if (!trade)
+    {
+        trip.expectCsid = guard->event;
+        trip.option     = kSignetOption;
+    }
+    else
+    {
+        trip.expectCsid = 0;
+        trip.option     = 0;
+    }
+    standUp(bot, packets, PChar);
+    if (bot.sitting || (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing)))
+    {
+        return true;
+    }
+    dropSide(bot, packets, tick);
+    const auto step = goTo(bot, PChar, tick, guard->zone, spotAt(guard->x, guard->y, guard->z), kStand);
+    if (step != Step::Arrived || !bot.mission)
+    {
+        return true;
+    }
+    if (!resolveNpc(*bot.mission, PChar, guard->npc))
+    {
+        stopTrip(bot, tick, "NPC not found");
+        return true;
+    }
+    auto& live = *bot.mission;
+    if (realPlayerNear(PChar, live.at))
+    {
+        if (live.playerAt == timer::time_point{})
+        {
+            live.playerAt = tick;
+        }
+        else if (tick - live.playerAt >= kPlayerWait)
+        {
+            backoff(bot, tick);
+        }
+        return true;
+    }
+    live.playerAt = {};
+    if (otherBotNear(PChar, live.at))
+    {
+        return true;
+    }
+    if (trade)
+    {
+        const auto have = PChar->profile.rankpoints;
+        const auto need = rankBar(PChar);
+        const auto gift = findDonation(PChar, have, need);
+        if (gift.qty == 0)
+        {
+            bot.rankHold = false;
+            return true;
+        }
+        if (!sendDonation(bot, packets, PChar, *guard, gift))
+        {
+            stopTrip(bot, tick, "trade refused");
+            return true;
+        }
+        const auto after = PChar->profile.rankpoints;
+        noteRank(bot, after, need);
+        bot.rankHold = false;
+        if (!bot.mission)
+        {
+            return true;
+        }
+        bot.mission->acted  = false;
+        bot.mission->looked = false;
+        if (after >= need || after >= kRankFull)
+        {
+            dropTrip(bot);
+            bot.missionNext = tick + kCheckGap;
+        }
+        return true;
+    }
+    if (!live.acted)
+    {
+        sendTalk(bot, packets, live.npcId, live.targid);
+        live.acted   = true;
+        live.actedAt = tick;
+        if (PChar->isInEvent() && PChar->currentEvent != nullptr)
+        {
+            return missionFinish(bot, packets, PChar, tick);
+        }
+        return true;
+    }
+    if (tick - live.actedAt > kEventWait)
+    {
+        stopTrip(bot, tick, "event not started");
+        return true;
+    }
+    return true;
+}
+
+auto onRankPoints(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!missionRankOn())
+    {
+        bot.rankHold = false;
+        if (bot.mission && bot.mission->rank)
+        {
+            dropTrip(bot);
+        }
+        if (!bot.mission)
+        {
+            bot.missionNext = tick + kCheckGap;
+        }
+        return false;
+    }
+    if (!bot.mission && bot.missionNext != timer::time_point{} && tick < bot.missionNext)
+    {
+        return false;
+    }
+    const auto need = rankBar(PChar);
+    const auto have = PChar->profile.rankpoints;
+    if (need == 0 || have >= need || have >= kRankFull)
+    {
+        bot.rankHold = false;
+        if (need > 0)
+        {
+            noteRank(bot, have, need);
+        }
+        if (bot.mission && bot.mission->rank)
+        {
+            dropTrip(bot);
+        }
+        if (!bot.mission)
+        {
+            bot.missionNext = tick + kCheckGap;
+        }
+        return false;
+    }
+    if (!usable(PChar))
+    {
+        return false;
+    }
+    noteRank(bot, have, need);
+    const auto gift = findDonation(PChar, have, need);
+    bot.rankHold    = gift.qty > 0;
+    const auto mates = rankMates(bot, PChar, tick);
+    const auto role  = rankRole(bot, mates);
+    // This bot still needs the bar, so it lots a crystal. A full bag passes, and someone else can take it.
+    rankPool(bot, packets, PChar, true);
+    if (role == RankRole::Wait)
+    {
+        if (bot.mission && bot.mission->rank)
+        {
+            bot.mission->leftAt = {};
+            bot.mission->hops   = 0;
+            if (!PChar->isInEvent())
+            {
+                bot.mission->acted = false;
+            }
+            if (bot.mission->rankFarm != timer::time_point{} && bot.mission->rankPause == timer::time_point{})
+            {
+                bot.mission->rankPause = tick;
+            }
+        }
+        return false;
+    }
+    if (role == RankRole::Farm)
+    {
+        // A bazaar is not a hunt. Fighting is: the camp clock keeps running through pulls.
+        if (bot.bazaar || bot.auction)
+        {
+            if (bot.mission && bot.mission->rank && bot.mission->rankFarm != timer::time_point{} && bot.mission->rankPause == timer::time_point{})
+            {
+                bot.mission->rankPause = tick;
+            }
+            return false;
+        }
+        ensureRank(bot, nationId(PChar));
+        auto& trip = *bot.mission;
+        if (trip.rankPause != timer::time_point{})
+        {
+            trip.rankFarm += tick - trip.rankPause;
+            trip.rankPause = {};
+        }
+        if (trip.rankFarm == timer::time_point{})
+        {
+            trip.rankFarm = tick;
+        }
+        const auto limit = std::chrono::minutes(static_cast<std::chrono::minutes::rep>(missionRankFarmMinutes()));
+        if (tick - trip.rankFarm >= limit)
+        {
+            rankRest(bot, tick, dropBlock(PChar));
+            return false;
+        }
+        return false;
+    }
+    if (fighting(PChar) || bot.bazaar || bot.auction)
+    {
+        return false;
+    }
+    return walkRank(bot, packets, PChar, tick, role == RankRole::Trade);
+}
+
 } // namespace
 
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
@@ -1540,6 +2259,10 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
     if (withRealPlayer)
     {
+        if (bot.mission && bot.mission->rank && bot.mission->rankFarm != timer::time_point{} && bot.mission->rankPause == timer::time_point{})
+        {
+            bot.mission->rankPause = tick;
+        }
         return false;
     }
     if (eventArea(PChar->getZone()))
@@ -1591,7 +2314,9 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
 
     if (!bot.mission)
     {
-        if (!usable(PChar) || fighting(PChar) || bot.bazaar || bot.auction)
+        const auto bar      = missionRankOn() ? rankBar(PChar) : 0;
+        const bool rankOpen = bar > 0 && PChar->profile.rankpoints < bar && PChar->profile.rankpoints < kRankFull;
+        if (!rankOpen && (!usable(PChar) || fighting(PChar) || bot.bazaar || bot.auction))
         {
             bot.missionNext = tick + kCheckGap;
             return false;
@@ -1603,12 +2328,15 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     const auto* actor    = pickActor(peers, leaderChar(PChar), stepPeer);
     if (actor == nullptr || stepPeer == nullptr || stepPeer->fact == nullptr)
     {
-        if (bot.mission)
+        if (bot.mission && !bot.mission->rank)
         {
             dropTrip(bot);
         }
-        bot.missionNext = tick + kCheckGap;
-        return false;
+        return onRankPoints(bot, packets, PChar, tick);
+    }
+    if (bot.mission && bot.mission->rank)
+    {
+        dropTrip(bot);
     }
 
     lotMission(bot, packets, PChar);
