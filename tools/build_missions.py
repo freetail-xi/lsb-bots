@@ -175,6 +175,77 @@ def c_string(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def region_camp(server: Path, folder: str, name: str) -> tuple[float, float, float]:
+    """Mean of one spawn region's polygon. The NM's own row has no at: until Spawn()."""
+    text = (server / "data/zones" / folder / "regions.yaml").read_text("utf8", errors="replace")
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if line == f"  {name}:":
+            start = index
+            break
+    if start is None:
+        raise SystemExit(f"no region {name} in {folder}")
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    for line in lines[start + 1 :]:
+        if re.match(r"^  \S", line):
+            break
+        point = re.match(r"\s+- \[([-0-9.]+),\s*([-0-9.]+),\s*([-0-9.]+)\]", line)
+        if point:
+            xs.append(float(point.group(1)))
+            ys.append(float(point.group(2)))
+            zs.append(float(point.group(3)))
+    if not xs:
+        raise SystemExit(f"region {name} has no points")
+    return sum(xs) / len(xs), sum(ys) / len(ys), sum(zs) / len(zs)
+
+
+def spawn_id(server: Path, folder: str, template: str) -> int:
+    text = (server / "data/zones" / folder / "mobs.yaml").read_text("utf8", errors="replace")
+    current = None
+    for line in text.splitlines():
+        ident = re.match(r"^  (\d+):\s*$", line)
+        if ident:
+            current = int(ident.group(1))
+            continue
+        if current is not None and re.match(rf"\s+template:\s+{re.escape(template)}\s*$", line):
+            return current
+    raise SystemExit(f"no spawn {template} in {folder}")
+
+
+def fossil_rocks(server: Path, zone: int) -> list[dict]:
+    text = (server / "data/zones/maze_of_shakhrami/npcs.yaml").read_text("utf8", errors="replace")
+    rows: list[dict] = []
+    current = None
+    for line in text.splitlines():
+        ident = re.match(r"^  (\d+):\s*$", line)
+        if ident:
+            if current and current.get("script") == "Fossil_Rock" and "x" in current:
+                rows.append(current)
+            current = {"id": int(ident.group(1)), "zone": zone}
+            continue
+        if current is None:
+            continue
+        script = re.match(r"\s+script:\s+(\S+)", line)
+        if script:
+            current["script"] = script.group(1)
+        at = re.match(r"\s+at:\s+\[\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)", line)
+        if at:
+            current["x"] = float(at.group(1))
+            current["y"] = float(at.group(2))
+            current["z"] = float(at.group(3))
+    if current and current.get("script") == "Fossil_Rock" and "x" in current:
+        rows.append(current)
+    rows.sort(key=lambda row: row["id"])
+    # examineRock: only the first eight ids from FOSSIL_ROCK_OFFSET are the dig. 2_1 lines 46-49.
+    if len(rows) < 8:
+        raise SystemExit(f"expected 8 fossil rocks, found {len(rows)}")
+    return rows[:8]
+
+
+
 def main() -> None:
     server = server_path(sys.argv)
     zones = parse_zones(server)
@@ -288,21 +359,21 @@ def main() -> None:
         return row
 
     guards_src = [
-        ("Ambrotien", "Southern_San_dOria", 0, 93.419, -0.001, -57.347, 2000, 2009, 2020, 2023, 2004, 0, 1),
-        ("Endracion", "Southern_San_dOria", 0, -110.0, 1.0, -34.0, 1000, 1009, 1020, 1023, 1004, 0, 0),
-        ("Grilau", "Northern_San_dOria", 0, -241.987, 6.999, 57.887, 1000, 1009, 1020, 1023, 1004, 0, 0),
-        ("Rashid", "Bastok_Mines", 1, -8.444, -2.0, -123.575, 1000, 1001, 0, 0, 1008, 1, 1),
-        ("Cleades", "Bastok_Markets", 1, -358.0, -10.0, -168.0, 1000, 1001, 0, 0, 1008, 1, 0),
-        ("Malduc", "Metalworks", 1, 66.200, -14.999, 4.426, 1000, 1001, 0, 0, 1008, 1, 0),
-        ("Argus", "Port_Bastok", 1, 132.157, 7.496, -2.187, 1000, 1001, 0, 0, 1008, 1, 0),
-        ("Rakoh_Buuma", "Windurst_Woods", 2, 106.0, -5.0, -23.0, 121, 114, 0, 0, 154, 0, 1),
-        ("Mokyokyo", "Windurst_Waters", 2, -55.0, -8.0, 227.0, 118, 111, 0, 0, 148, 0, 0),
-        ("Zokima-Rokima", "Windurst_Walls", 2, 0.0, -16.0, 124.0, 96, 93, 0, 0, 116, 0, 0),
-        ("Janshura-Rashura", "Port_Windurst", 2, -227.0, -8.0, 184.0, 83, 78, 0, 0, 114, 0, 0),
+        ("Ambrotien", "Southern_San_dOria", 0, 93.419, -0.001, -57.347, 2000, 2009, 2020, 2023, 2004, 0, 1, 2005),
+        ("Endracion", "Southern_San_dOria", 0, -110.0, 1.0, -34.0, 1000, 1009, 1020, 1023, 1004, 0, 0, 1005),
+        ("Grilau", "Northern_San_dOria", 0, -241.987, 6.999, 57.887, 1000, 1009, 1020, 1023, 1004, 0, 0, 1005),
+        ("Rashid", "Bastok_Mines", 1, -8.444, -2.0, -123.575, 1000, 1001, 0, 0, 1008, 1, 1, 0),
+        ("Cleades", "Bastok_Markets", 1, -358.0, -10.0, -168.0, 1000, 1001, 0, 0, 1008, 1, 0, 0),
+        ("Malduc", "Metalworks", 1, 66.200, -14.999, 4.426, 1000, 1001, 0, 0, 1008, 1, 0, 0),
+        ("Argus", "Port_Bastok", 1, 132.157, 7.496, -2.187, 1000, 1001, 0, 0, 1008, 1, 0, 0),
+        ("Rakoh_Buuma", "Windurst_Woods", 2, 106.0, -5.0, -23.0, 121, 114, 0, 0, 154, 0, 1, 0),
+        ("Mokyokyo", "Windurst_Waters", 2, -55.0, -8.0, 227.0, 118, 111, 0, 0, 148, 0, 0, 0),
+        ("Zokima-Rokima", "Windurst_Walls", 2, 0.0, -16.0, 124.0, 96, 93, 0, 0, 116, 0, 0, 0),
+        ("Janshura-Rashura", "Port_Windurst", 2, -227.0, -8.0, 184.0, 83, 78, 0, 0, 114, 0, 0, 0),
     ]
 
     guards = []
-    for name, zone_name, nation, hx, hy, hz, first, menu, trade11, trade12, finish, finish_trade, home in guards_src:
+    for name, zone_name, nation, hx, hy, hz, first, menu, trade11, trade12, finish, finish_trade, home, turnin in guards_src:
         row = npc(zone_name, name, hx, hy, hz)
         guards.append(
             {
@@ -320,6 +391,7 @@ def main() -> None:
                 "finish": finish,
                 "finishTrade": finish_trade,
                 "home": home,
+                "turnin": turnin,
             }
         )
 
@@ -403,6 +475,22 @@ def main() -> None:
     ki_food = key("food_offering")
     ki_drink = key("drink_offering")
     ki_charm = key("southeastern_star_charm")
+    sword = item("BRONZE_SWORD")
+    faded = item("FADED_CRYSTAL")
+    sand = item("ONZ_OF_MYTHRIL_SAND")
+    gravel = item("CHUNK_OF_MINE_GRAVEL")
+    pick = item("PICKAXE")
+    shield = item("PARANA_SHIELD")
+    knife = item("ASPIR_KNIFE")
+    ki_cert = key("rescue_training_certificate")
+    ki_cl = key("c_l_report")
+    ki_monocle = key("lapis_monocle")
+    ki_coral = key("lapis_coral")
+    ki_hideout = key("hideout_key")
+    ki_shield = key("shield_offering")
+    ki_sword_off = key("sword_offering")
+    ki_dull = key("dull_sword")
+    ki_dark = key("dark_key")
 
     # Rank-point formula from missions.lua, printed so a later edit of the formula is visible.
     # points = floor(4000 / (rank * 12 - worth)); worth 12 elemental, 16 light/dark.
@@ -411,7 +499,7 @@ def main() -> None:
     lines = []
     w = lines.append
     w("// Generated by tools/build_missions.py. Do not edit.")
-    w("// Facts for nation missions 1-1, 1-2, and 1-3. The chain is in bot_mission.cpp.")
+    w("// Facts for nation missions 1-1 through 2-3. The chain is in bot_mission.cpp.")
     w("//")
     w("// Rank points (conquest.lua overseerOnTrade, not used until MISSION_RANK):")
     w("//   points = floor(4000 / (rank * 12 - worth)), worth 12 elemental, 16 light or dark, cap 4000.")
@@ -438,6 +526,25 @@ def main() -> None:
     w(f"constexpr uint16_t kKiFood = {ki_food};")
     w(f"constexpr uint16_t kKiDrink = {ki_drink};")
     w(f"constexpr uint16_t kKiCharm = {ki_charm};")
+    w(f"constexpr uint16_t kItemSword = {sword};")
+    w(f"constexpr uint16_t kItemFaded = {faded};")
+    w(f"constexpr uint16_t kItemSand = {sand};")
+    w(f"constexpr uint16_t kItemGravel = {gravel};")
+    w(f"constexpr uint16_t kItemPick = {pick};")
+    w(f"constexpr uint16_t kItemShield = {shield};")
+    w(f"constexpr uint16_t kItemKnife = {knife};")
+    w(f"constexpr uint16_t kKiCert = {ki_cert};")
+    w(f"constexpr uint16_t kKiCrystalReport = {ki_cl};")
+    w(f"constexpr uint16_t kKiMonocle = {ki_monocle};")
+    w(f"constexpr uint16_t kKiCoral = {ki_coral};")
+    w(f"constexpr uint16_t kKiHideout = {ki_hideout};")
+    w(f"constexpr uint16_t kKiShield = {ki_shield};")
+    w(f"constexpr uint16_t kKiSwordOff = {ki_sword_off};")
+    w(f"constexpr uint16_t kKiDull = {ki_dull};")
+    w(f"constexpr uint16_t kKiDark = {ki_dark};")
+    w(f"constexpr uint16_t kZonePalborough = {zone_id('Palborough_Mines')};")
+    w(f"constexpr uint16_t kZoneGiddeus = {zone_id('Giddeus')};")
+    w(f"constexpr uint16_t kZoneHeavens = {zone_id('Heavens_Tower')};")
     w(f"constexpr uint16_t kZoneGhelsba = {zone_id('Ghelsba_Outpost')};")
     w(f"constexpr uint16_t kZoneDangruf = {zone_id('Dangruf_Wadi')};")
     w(f"constexpr uint16_t kZoneSaruta = {zone_id('East_Sarutabaruta')};")
@@ -461,6 +568,11 @@ def main() -> None:
     w("    Gizmo = 8,")
     w("    PlaceOrbs = 9,")
     w("    CollectOrbs = 10,")
+    w("    Rock = 11,")
+    w("    Crystal = 12,")
+    w("    Nm = 13,")
+    w("    Shop = 14,")
+    w("    Wait = 15,")
     w("};")
     w("")
     w("enum class Role : uint8_t")
@@ -471,6 +583,7 @@ def main() -> None:
     w("    Trade11 = 3,")
     w("    Trade12 = 4,")
     w("    Finish = 5,")
+    w("    Turnin = 6,")
     w("};")
     w("")
     w("struct Guard")
@@ -488,6 +601,7 @@ def main() -> None:
     w("    uint16_t    finishCs;")
     w("    uint8_t     finishTrade;")
     w("    uint8_t     home;")
+    w("    uint16_t    turnin;")
     w("    const char* name;")
     w("};")
     w("")
@@ -516,6 +630,10 @@ def main() -> None:
     w("    const char* var; // char var after Mission[nation][mission], or nullptr")
     w("    int16_t     varEq; // -1: ignore")
     w("    int16_t     varLt;")
+    w("    uint8_t     quiet; // 1: the script may not open a cutscene")
+    w("    uint8_t     gate;  // refiner step, see bot_mission.cpp")
+    w("    uint8_t     fork;  // non-zero: one of a leg choice")
+    w("    uint16_t    hintZone; // fork: zone of the leg's item or fight")
     w("    const char* name;")
     w("};")
     w("")
@@ -544,7 +662,7 @@ def main() -> None:
             "    {"
             f"{guard['nation']}, {guard['zone']}, {guard['id']}u, {f3(guard['x'])}, {f3(guard['y'])}, {f3(guard['z'])}, "
             f"{guard['first']}, {guard['list']}, {guard['trade11']}, {guard['trade12']}, {guard['finish']}, "
-            f"{guard['finishTrade']}, {guard['home']}, \"{c_string(guard['name'])}\""
+            f"{guard['finishTrade']}, {guard['home']}, {guard['turnin']}, \"{c_string(guard['name'])}\""
             "},"
         )
     w("};")
@@ -582,13 +700,18 @@ def main() -> None:
         var_text = "nullptr" if not var else f"\"{var}\""
         var_eq = fact.get("varEq", -1)
         var_lt = fact.get("varLt", -1)
+        quiet = fact.get("quiet", 0)
+        gate = fact.get("gate", 0)
+        fork = fact.get("fork", 0)
+        hint_zone = fact.get("hintZone", 0)
         name = fact["name"]
         item_text = items_of(fact.get("items", []))
         return (
             "    { Kind::"
             f"{kind}, {fact['nation']}, {fact['mission']}, Role::{role}, {option}u, {csid}, {zone}, {npc_id}u, "
             f"{f3(x)}, {f3(y)}, {f3(z)}, {item_text}, {need}, {lack}, {lack2}, "
-            f"{status_eq}, {status_lt}, {when}, {var_text}, {var_eq}, {var_lt}, \"{name}\" }},"
+            f"{status_eq}, {status_lt}, {when}, {var_text}, {var_eq}, {var_lt}, "
+            f"{quiet}, {gate}, {fork}, {hint_zone}, \"{name}\" }},"
         )
 
     none = {"statusEq": 255, "statusLt": 0, "whenNone": 1}
@@ -638,6 +761,221 @@ def main() -> None:
         {"id": "WindyFinish13", "kind": "GuardTalk", "nation": 2, "mission": 2, "role": "Finish", "option": 0, "statusEq": 4, "name": "windy 1-3 finish", **on},
     ]
 
+    sandy21 = read(server, "scripts/missions/sandoria/2_1_The_Rescue_Drill.lua")
+    bastok21 = read(server, "scripts/missions/bastok/2_1_The_Crystal_Line.lua")
+    windy21 = read(server, "scripts/missions/windurst/2_1_Lost_for_Words.lua")
+    sandy23 = read(server, "scripts/missions/sandoria/2_3_0_Journey_Abroad.lua")
+    sandy231 = read(server, "scripts/missions/sandoria/2_3_1_Journey_to_Bastok.lua")
+    sandy232 = read(server, "scripts/missions/sandoria/2_3_2_Journey_to_Windurst.lua")
+    bastok23 = read(server, "scripts/missions/bastok/2_3_0_The_Emissary.lua")
+    bastok232 = read(server, "scripts/missions/bastok/2_3_2_The_Emissary_Windurst.lua")
+    windy23 = read(server, "scripts/missions/windurst/2_3_0_The_Three_Kingdoms.lua")
+    seam_lua = read(server, "scripts/zones/Palborough_Mines/npcs/Mythril_Seam.lua")
+    lever_out_lua = read(server, "scripts/zones/Palborough_Mines/npcs/_3z9.lua")
+    expect(sandy21, r"if option == 3 then", "sandy 2-1 accept")
+    expect(sandy21, r"return mission:progressEvent\(110\)", "sandy 2-1 galai")
+    expect(sandy21, r"return mission:progressEvent\(1\)", "sandy 2-1 ruillont")
+    expect(sandy21, r"return mission:progressEvent\(2\)", "sandy 2-1 sword trade")
+    expect(sandy21, r"return mission:progressEvent\(115\)", "sandy 2-1 certificate")
+    expect(sandy21, r"return mission:progressEvent\(2005\)", "sandy 2-1 ambrotien")
+    expect(sandy21, r"return mission:progressEvent\(1005\)", "sandy 2-1 other turnin")
+    expect(bastok21, r"if option == 3 then", "bastok 2-1 accept")
+    expect(bastok21, r"return mission:progressEvent\(505\)", "bastok 2-1 cid")
+    expect(bastok21, r"return mission:progressEvent\(506\)", "bastok 2-1 faded")
+    expect(bastok21, r"return mission:progressEvent\(712\)", "bastok 2-1 ayame")
+    expect(windy21, r"if option == 3 then", "windy 2-1 accept")
+    expect(windy21, r"mission:progressEvent\(165", "windy 2-1 nanaa")
+    expect(windy21, r"if option ~= 1 then", "windy 2-1 nanaa option")
+    expect(windy21, r"return examineRock\(player, npc\)", "windy 2-1 rock")
+    expect(sandy23, r"if option == 5 then", "sandy 2-3 accept")
+    expect(sandy23, r"return mission:progressEvent\(505", "sandy 2-3 halver")
+    expect(sandy23, r"return mission:progressEvent\(204\)", "sandy 2-3 savae")
+    expect(sandy23, r"return mission:progressEvent\(448\)", "sandy 2-3 mourices")
+    expect(sandy231, r"return mission:progressEvent\(205\)", "sandy bastok sand")
+    expect(sandy232, r"return 42", "sandy windurst zone-in")
+    expect(sandy232, r"return mission:progressEvent\(457\)", "sandy shields")
+    expect(bastok23, r"if option == 5 then", "bastok 2-3 accept")
+    expect(bastok23, r"return mission:progressEvent\(581\)", "bastok baraka")
+    expect(bastok23, r"if option == 0 then", "bastok helaku 537")
+    expect(bastok232, r"return 42", "bastok windurst zone-in")
+    expect(bastok232, r"return mission:progressEvent\(41\)", "bastok knife trade")
+    expect(windy23, r"if option == 5 then", "windy 2-3 accept")
+    expect(windy23, r"return mission:progressEvent\(254\)", "windy patt")
+    expect(seam_lua, r"player:startEvent\(43", "mythril seam gravel")
+    expect(seam_lua, r"player:startEvent\(47", "mythril seam break")
+    expect(lever_out_lua, r"player:addItem\(xi.item.ONZ_OF_MYTHRIL_SAND\)", "refiner sand")
+    expect(read(server, "scripts/zones/Bastok_Mines/npcs/Boytz.lua"), r"xi.item.PICKAXE,\s+200,\s+3", "boytz pickaxe")
+    expect(read(server, "data/zones/giddeus/mobs.yaml"), r"item:\s+parana_shield", "zhuu shield")
+    expect(read(server, "data/zones/giddeus/mobs.yaml"), r"item:\s+aspir_knife", "eyy knife")
+    expect(read(server, "data/enums/drop_rate.yaml"), r"always:\s+1000", "always drop")
+
+    def place(row: dict) -> dict:
+        return {"zone": row["zone"], "npc": row["id"], "x": row["x"], "y": row["y"], "z": row["z"]}
+
+    galai = named("La_Theine_Plateau", "Galaihaurat", -482, -7, 222)
+    equeso = named("La_Theine_Plateau", "Equesobillot", -287, 9, 284)
+    deauf = named("La_Theine_Plateau", "Deaufrain", -304, 28, 339)
+    vico = named("La_Theine_Plateau", "Vicorpasse", -344, 37, 266)
+    lauri = named("La_Theine_Plateau", "Laurisse", -292, 28, 143)
+    narve = named("La_Theine_Plateau", "Narvecaint", -263, 22, 129)
+    ruillont = named("Ordelles_Caves", "Ruillont", -70, 1, 607)
+    tele = named("La_Theine_Plateau", "Telepoint", 420, 19, 20)
+    ayame = named("Metalworks", "Ayame", 133, -19, 34)
+    tosuka = named("Windurst_Waters", "Tosuka-Porika", -26, -6, 103)
+    nanaa = named("Windurst_Woods", "Nanaa_Mihgo", 62, -4, 240)
+    door5ca = named("Inner_Horutoto_Ruins", "_5ca", -11, 0, 20)
+    door6n2 = named("Windurst_Walls", "_6n2", -26, -13, 260)
+    halver = named("Chateau_dOraguille", "Halver", 2, 0.1, 0.1)
+    savae = named("Metalworks", "Savae_E_Paleade", 24, -17, -43)
+    pius = named("Metalworks", "Pius", 99, -21, -12)
+    grohm = named("Metalworks", "Grohm", -18, -11, -27)
+    mourices = named("Windurst_Woods", "Mourices", -51, -1, -28)
+    kupipi = named("Heavens_Tower", "Kupipi", 2, 0.1, 30)
+    uuzhou = named("Giddeus", "Uu_Zhoumo", -179, 16, 155)
+    seam = named("Palborough_Mines", "Mythril_Seam", -68, -7, 173)
+    lid = named("Palborough_Mines", "_3za", 180, -32, 167)
+    lever_in = named("Palborough_Mines", "_3z8", 180, -32, 167)
+    lever_out = named("Palborough_Mines", "_3z9", 180, -32, 167)
+    boytz = named("Bastok_Mines", "Boytz", -8, -2, -120)
+    baraka = named("Northern_San_dOria", "Baraka", 36, -2, -2)
+    helaku = named("Northern_San_dOria", "Helaku", 49, -2, -12)
+    heruze = named("Northern_San_dOria", "Heruze-Moruze", -56, -3, 36)
+    kasaroro = named("Northern_San_dOria", "Kasaroro", -72, -3, 34)
+    melek = named("Port_Windurst", "Melek", -80, -5, 158)
+    gold = named("Port_Windurst", "Gold_Skull", -80, -5, 158)
+    patt = named("Metalworks", "Patt-Pott", 23, -17, 42)
+    fossils = fossil_rocks(server, zone_id("Maze_of_Shakhrami"))
+    zhuu_id = spawn_id(server, "giddeus", "Zhuu_Buxu_the_Silent")
+    eyy_id = spawn_id(server, "giddeus", "Eyy_Mon_the_Ironbreaker")
+    vat_id = spawn_id(server, "ghelsba_outpost", "Warchief_Vatgit")
+    zhuu_at = region_camp(server, "giddeus", "n_7")
+    eyy_at = region_camp(server, "giddeus", "n_6")
+    vat_at = region_camp(server, "ghelsba_outpost", "c_9")
+    pal = zone_id("Palborough_Mines")
+    gid = zone_id("Giddeus")
+    ghel = zone_id("Ghelsba_Outpost")
+
+    def nm(fid: str, nation: int, mission: int, mob: int, at: tuple, status: int, item_id: int, count: int) -> dict:
+        row = {
+            "id": fid,
+            "kind": "Nm",
+            "nation": nation,
+            "mission": mission,
+            "npc": mob,
+            "zone": gid if mob != vat_id else ghel,
+            "x": at[0],
+            "y": at[1],
+            "z": at[2],
+            "statusEq": status,
+            "name": fid,
+        }
+        if item_id:
+            row["items"] = [(item_id, count)]
+        return row
+
+    def sand_steps(prefix: str, nation: int, mission: int, trader: dict, trade_cs: int) -> list[dict]:
+        # Order is the chain: turn the sand in, then pull sand out, run the machine, feed it, mine, buy a pick.
+        return [
+            {"id": prefix + "Sand", "kind": "Npc", "nation": nation, "mission": mission, "csid": trade_cs, "items": [(sand, 1)], "statusEq": 5, "name": prefix + " sand", **place(trader)},
+            {"id": prefix + "Out", "kind": "Npc", "nation": nation, "mission": mission, "quiet": 1, "gate": 1, "statusEq": 5, "name": prefix + " lever", **place(lever_out)},
+            {"id": prefix + "In", "kind": "Npc", "nation": nation, "mission": mission, "csid": 17, "gate": 2, "statusEq": 5, "name": prefix + " run", **place(lever_in)},
+            {"id": prefix + "Gravel", "kind": "Npc", "nation": nation, "mission": mission, "csid": 19, "gate": 3, "items": [(gravel, 1)], "statusEq": 5, "name": prefix + " gravel", **place(lid)},
+            {"id": prefix + "Seam", "kind": "Npc", "nation": nation, "mission": mission, "csid": 43, "gate": 4, "items": [(pick, 1)], "statusEq": 5, "name": prefix + " seam", **place(seam)},
+            {"id": prefix + "Pick", "kind": "Shop", "nation": nation, "mission": mission, "gate": 5, "statusEq": 5, "name": prefix + " pickaxe", **place(boytz)},
+        ]
+
+    facts.extend(
+        [
+            {"id": "SandyAccept21", "kind": "GuardTalk", "nation": 0, "mission": 3, "role": "List", "option": 3, "name": "sandy 2-1 accept", **none},
+            {"id": "SandyGalai21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 110, "statusEq": 0, "name": "sandy 2-1 galaihaurat", **place(galai)},
+            {"id": "SandyEqueso21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 101, "statusEq": 2, "name": "sandy 2-1 equesobillot", **place(equeso)},
+            {"id": "SandyDeauf21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 102, "statusEq": 3, "name": "sandy 2-1 deaufrain", **place(deauf)},
+            {"id": "SandyVico21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 108, "statusEq": 4, "name": "sandy 2-1 vicorpasse", **place(vico)},
+            {"id": "SandyLauri21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 106, "statusEq": 5, "name": "sandy 2-1 laurisse", **place(lauri)},
+            {"id": "SandyNarve21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 107, "statusEq": 6, "name": "sandy 2-1 narvecaint", **place(narve)},
+            {"id": "SandyRuillont21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 1, "statusEq": 7, "name": "sandy 2-1 ruillont", **place(ruillont)},
+            {"id": "SandySwordG21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 114, "statusEq": 8, "var": "Option", "varEq": 1, "name": "sandy 2-1 sword 1", **place(galai)},
+            {"id": "SandySwordE21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 112, "statusEq": 8, "var": "Option", "varEq": 2, "name": "sandy 2-1 sword 2", **place(equeso)},
+            {"id": "SandySwordD21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 113, "statusEq": 8, "var": "Option", "varEq": 3, "name": "sandy 2-1 sword 3", **place(deauf)},
+            {"id": "SandySwordTrade21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 2, "statusEq": 9, "items": [(sword, 1)], "name": "sandy 2-1 sword trade", **place(ruillont)},
+            {"id": "SandyCert21", "kind": "Npc", "nation": 0, "mission": 3, "csid": 115, "statusEq": 10, "name": "sandy 2-1 certificate", **place(vico)},
+            {"id": "SandyTurnin21", "kind": "GuardTalk", "nation": 0, "mission": 3, "role": "Turnin", "statusEq": 11, "needKi": ki_cert, "name": "sandy 2-1 turn in"},
+            {"id": "BastokAccept21", "kind": "GuardTalk", "nation": 1, "mission": 3, "role": "List", "option": 3, "name": "bastok 2-1 accept", **none},
+            {"id": "BastokCid505", "kind": "Npc", "nation": 1, "mission": 3, "csid": 505, "statusEq": 0, "name": "bastok 2-1 cid", **place(cid)},
+            {"id": "BastokFade21", "kind": "Crystal", "nation": 1, "mission": 3, "statusEq": 1, "lackKi": ki_cl, "items": [(faded, 1)], "name": "bastok 2-1 telepoint", **place(tele)},
+            {"id": "BastokCid506", "kind": "Npc", "nation": 1, "mission": 3, "csid": 506, "statusEq": 1, "lackKi": ki_cl, "items": [(faded, 1)], "name": "bastok 2-1 faded", **place(cid)},
+            {"id": "BastokAyame21", "kind": "Npc", "nation": 1, "mission": 3, "csid": 712, "needKi": ki_cl, "name": "bastok 2-1 ayame", **place(ayame)},
+            {"id": "WindyAccept21", "kind": "GuardTalk", "nation": 2, "mission": 3, "role": "List", "option": 3, "name": "windy 2-1 accept", **none},
+            {"id": "WindyTosuka160", "kind": "Npc", "nation": 2, "mission": 3, "csid": 160, "statusEq": 1, "name": "windy 2-1 tosuka", **place(tosuka)},
+            {"id": "WindyNanaa165", "kind": "Npc", "nation": 2, "mission": 3, "csid": 165, "option": 1, "statusEq": 2, "name": "windy 2-1 nanaa", **place(nanaa)},
+            {"id": "WindyRock21", "kind": "Rock", "nation": 2, "mission": 3, "statusEq": 3, "var": "Rock", "quiet": 1, "name": "windy 2-1 rock"},
+            {"id": "WindyNanaa169", "kind": "Npc", "nation": 2, "mission": 3, "csid": 169, "statusEq": 4, "needKi": ki_coral, "name": "windy 2-1 coral", **place(nanaa)},
+            {"id": "WindyDoor5ca", "kind": "Npc", "nation": 2, "mission": 3, "csid": 46, "statusEq": 5, "needKi": ki_hideout, "name": "windy 2-1 door", **place(door5ca)},
+            {"id": "WindyDoor6n2", "kind": "Npc", "nation": 2, "mission": 3, "csid": 337, "statusEq": 6, "name": "windy 2-1 hero", **place(door6n2)},
+            {"id": "WindyTosuka168", "kind": "Npc", "nation": 2, "mission": 3, "csid": 168, "statusEq": 7, "name": "windy 2-1 done", **place(tosuka)},
+            {"id": "SandyAccept23", "kind": "GuardTalk", "nation": 0, "mission": 5, "role": "List", "option": 5, "name": "sandy 2-3 accept", **none},
+            {"id": "SandyHalver505", "kind": "Npc", "nation": 0, "mission": 5, "csid": 505, "statusEq": 0, "name": "sandy 2-3 halver", **place(halver)},
+            {"id": "SandySavae204", "kind": "Npc", "nation": 0, "mission": 5, "csid": 204, "statusEq": 2, "fork": 1, "hintZone": pal, "items": [(sand, 1)], "name": "sandy 2-3 bastok", **place(savae)},
+            {"id": "SandyMourices448", "kind": "Npc", "nation": 0, "mission": 5, "csid": 448, "statusEq": 2, "fork": 1, "hintZone": gid, "items": [(shield, 2)], "name": "sandy 2-3 windurst", **place(mourices)},
+            {"id": "SandyPius355", "kind": "Npc", "nation": 0, "mission": 6, "csid": 355, "statusEq": 3, "name": "sandy bastok pius", **place(pius)},
+            {"id": "SandyGrohm423", "kind": "Npc", "nation": 0, "mission": 6, "csid": 423, "statusEq": 4, "var": "Option", "varEq": 0, "name": "sandy bastok grohm", **place(grohm)},
+            {"id": "SandyGrohm425", "kind": "Npc", "nation": 0, "mission": 6, "csid": 425, "statusEq": 4, "var": "Option", "varEq": 1, "name": "sandy bastok grohm retry", **place(grohm)},
+            *sand_steps("Sandy", 0, 6, savae, 205),
+            {"id": "SandyMourices462", "kind": "Npc", "nation": 0, "mission": 5, "csid": 462, "statusEq": 6, "name": "sandy 2-3 to windurst", **place(mourices)},
+            {"id": "SandyKupipi242", "kind": "Npc", "nation": 0, "mission": 9, "csid": 242, "statusEq": 7, "name": "sandy windurst2 kupipi", **place(kupipi)},
+            {"id": "SandyWaitBalgas", "kind": "Wait", "nation": 0, "mission": 9, "statusEq": 8, "name": "sandy balgas"},
+            {"id": "SandyHeavens42", "kind": "ZoneIn", "nation": 0, "mission": 7, "csid": 42, "statusEq": 3, "name": "sandy windurst zone", **place(kupipi)},
+            {"id": "SandyKupipi238", "kind": "Npc", "nation": 0, "mission": 7, "csid": 238, "statusEq": 4, "name": "sandy windurst kupipi", **place(kupipi)},
+            {"id": "SandyUu42", "kind": "Npc", "nation": 0, "mission": 7, "csid": 42, "statusEq": 5, "needKi": ki_shield, "name": "sandy windurst uu", **place(uuzhou)},
+            nm("SandyShields", 0, 7, zhuu_id, zhuu_at, 6, shield, 2),
+            {"id": "SandyMourices457", "kind": "Npc", "nation": 0, "mission": 7, "csid": 457, "statusEq": 6, "items": [(shield, 2)], "name": "sandy windurst shields", **place(mourices)},
+            {"id": "SandySavae206", "kind": "Npc", "nation": 0, "mission": 5, "csid": 206, "statusEq": 7, "name": "sandy 2-3 to bastok", **place(savae)},
+            {"id": "SandyPius28", "kind": "Npc", "nation": 0, "mission": 8, "csid": 355, "statusEq": 8, "name": "sandy bastok2 pius", **place(pius)},
+            {"id": "SandyGrohm426", "kind": "Npc", "nation": 0, "mission": 8, "csid": 426, "statusEq": 9, "name": "sandy bastok2 grohm", **place(grohm)},
+            {"id": "SandyWaitWaugh", "kind": "Wait", "nation": 0, "mission": 8, "statusEq": 10, "name": "sandy waughroon"},
+            {"id": "BastokAccept23", "kind": "GuardTalk", "nation": 1, "mission": 5, "role": "List", "option": 5, "name": "bastok 2-3 accept", **none},
+            {"id": "BastokNaji713", "kind": "Npc", "nation": 1, "mission": 5, "csid": 713, "statusEq": 0, "name": "bastok 2-3 naji", **place(naji)},
+            {"id": "BastokBaraka581", "kind": "Npc", "nation": 1, "mission": 5, "csid": 581, "statusEq": 1, "fork": 2, "hintZone": ghel, "name": "bastok 2-3 sandoria", **place(baraka)},
+            {"id": "BastokMelek48", "kind": "Npc", "nation": 1, "mission": 5, "csid": 48, "statusEq": 1, "fork": 2, "hintZone": gid, "items": [(knife, 1)], "name": "bastok 2-3 windurst", **place(melek)},
+            {"id": "BastokHelaku536", "kind": "Npc", "nation": 1, "mission": 6, "csid": 536, "statusEq": 2, "name": "bastok sandoria helaku", **place(helaku)},
+            {"id": "BastokHalver501", "kind": "Npc", "nation": 1, "mission": 6, "csid": 501, "statusEq": 3, "name": "bastok sandoria halver", **place(halver)},
+            nm("BastokVatgit", 1, 6, vat_id, vat_at, 4, 0, 0),
+            {"id": "BastokHelaku543", "kind": "Npc", "nation": 1, "mission": 6, "csid": 543, "statusEq": 5, "name": "bastok sandoria done", **place(helaku)},
+            {"id": "BastokMelek61", "kind": "Npc", "nation": 1, "mission": 5, "csid": 61, "statusEq": 6, "name": "bastok 2-3 to windurst", **place(melek)},
+            {"id": "BastokKupipi242", "kind": "Npc", "nation": 1, "mission": 9, "csid": 242, "statusEq": 7, "name": "bastok windurst2 kupipi", **place(kupipi)},
+            {"id": "BastokWaitBalgas", "kind": "Wait", "nation": 1, "mission": 9, "statusEq": 8, "name": "bastok balgas"},
+            {"id": "BastokHeavens42", "kind": "ZoneIn", "nation": 1, "mission": 7, "csid": 42, "statusEq": 2, "name": "bastok windurst zone", **place(kupipi)},
+            {"id": "BastokKupipi239", "kind": "Npc", "nation": 1, "mission": 7, "csid": 239, "statusEq": 3, "name": "bastok windurst kupipi", **place(kupipi)},
+            {"id": "BastokGold53", "kind": "Npc", "nation": 1, "mission": 7, "csid": 53, "needKi": ki_sword_off, "lackKi": ki_dull, "name": "bastok windurst skull", **place(gold)},
+            {"id": "BastokUu40", "kind": "Npc", "nation": 1, "mission": 7, "csid": 40, "statusEq": 4, "name": "bastok windurst uu", **place(uuzhou)},
+            nm("BastokKnife", 1, 7, eyy_id, eyy_at, 5, knife, 1),
+            {"id": "BastokKnifeTrade", "kind": "Npc", "nation": 1, "mission": 7, "csid": 41, "statusEq": 5, "items": [(knife, 1)], "name": "bastok windurst knife", **place(uuzhou)},
+            {"id": "BastokMelek55", "kind": "Npc", "nation": 1, "mission": 7, "csid": 55, "statusEq": 6, "name": "bastok windurst done", **place(melek)},
+            {"id": "BastokHelaku537", "kind": "Npc", "nation": 1, "mission": 5, "csid": 537, "statusEq": 7, "name": "bastok 2-3 to sandoria", **place(helaku)},
+            {"id": "BastokHalver503", "kind": "Npc", "nation": 1, "mission": 8, "csid": 503, "statusEq": 8, "name": "bastok sandoria2 halver", **place(halver)},
+            {"id": "BastokWaitHorlais", "kind": "Wait", "nation": 1, "mission": 8, "statusEq": 9, "name": "bastok horlais"},
+            {"id": "WindyAccept23", "kind": "GuardTalk", "nation": 2, "mission": 5, "role": "List", "option": 5, "name": "windy 2-3 accept", **none},
+            {"id": "WindyKupipi95", "kind": "Npc", "nation": 2, "mission": 5, "csid": 95, "statusEq": 0, "name": "windy 2-3 kupipi", **place(kupipi)},
+            {"id": "WindyPatt254", "kind": "Npc", "nation": 2, "mission": 5, "csid": 254, "statusEq": 1, "fork": 3, "hintZone": pal, "items": [(sand, 1)], "name": "windy 2-3 bastok", **place(patt)},
+            {"id": "WindyHeruze582", "kind": "Npc", "nation": 2, "mission": 5, "csid": 582, "statusEq": 1, "fork": 3, "hintZone": ghel, "name": "windy 2-3 sandoria", **place(heruze)},
+            {"id": "WindyPius355", "kind": "Npc", "nation": 2, "mission": 7, "csid": 355, "statusEq": 3, "name": "windy bastok pius", **place(pius)},
+            {"id": "WindyGrohm423", "kind": "Npc", "nation": 2, "mission": 7, "csid": 423, "statusEq": 4, "var": "Option", "varEq": 0, "name": "windy bastok grohm", **place(grohm)},
+            {"id": "WindyGrohm425", "kind": "Npc", "nation": 2, "mission": 7, "csid": 425, "statusEq": 4, "var": "Option", "varEq": 1, "name": "windy bastok grohm retry", **place(grohm)},
+            *sand_steps("Windy", 2, 7, patt, 255),
+            {"id": "WindyKasaroro547", "kind": "Npc", "nation": 2, "mission": 5, "csid": 547, "statusEq": 7, "name": "windy 2-3 to sandoria", **place(kasaroro)},
+            {"id": "WindyHalver504", "kind": "Npc", "nation": 2, "mission": 8, "csid": 504, "statusEq": 8, "name": "windy sandoria2 halver", **place(halver)},
+            {"id": "WindyWaitHorlais", "kind": "Wait", "nation": 2, "mission": 8, "statusEq": 9, "name": "windy horlais"},
+            {"id": "WindyKasaroro546", "kind": "Npc", "nation": 2, "mission": 5, "csid": 546, "statusEq": 2, "name": "windy sandoria kasaroro", **place(kasaroro)},
+            {"id": "WindyHalver502", "kind": "Npc", "nation": 2, "mission": 6, "csid": 502, "statusEq": 3, "name": "windy sandoria halver", **place(halver)},
+            nm("WindyVatgit", 2, 6, vat_id, vat_at, 4, 0, 0),
+            {"id": "WindyKasaroro550", "kind": "Npc", "nation": 2, "mission": 6, "csid": 550, "statusEq": 5, "name": "windy sandoria done", **place(kasaroro)},
+            {"id": "WindyPatt256", "kind": "Npc", "nation": 2, "mission": 5, "csid": 256, "statusEq": 6, "name": "windy 2-3 to bastok", **place(patt)},
+            {"id": "WindyPius28", "kind": "Npc", "nation": 2, "mission": 9, "csid": 355, "statusEq": 8, "name": "windy bastok2 pius", **place(pius)},
+            {"id": "WindyGrohm426", "kind": "Npc", "nation": 2, "mission": 9, "csid": 426, "statusEq": 9, "name": "windy bastok2 grohm", **place(grohm)},
+            {"id": "WindyWaitWaugh", "kind": "Wait", "nation": 2, "mission": 9, "statusEq": 10, "name": "windy waughroon"},
+        ]
+    )
+
     # **on after explicit keys would overwrite. I spread on first via the dict construction above
     # only when **on is last. In the list, **on is last for those rows, but **none includes statusEq
     # and later statusEq= overrides only if it comes after. Check rows that pass both.
@@ -662,6 +1000,10 @@ def main() -> None:
         fact.setdefault("var", None)
         fact.setdefault("varEq", -1)
         fact.setdefault("varLt", -1)
+        fact.setdefault("quiet", 0)
+        fact.setdefault("gate", 0)
+        fact.setdefault("fork", 0)
+        fact.setdefault("hintZone", 0)
 
     # The **on spread is last in some literals so it resets statusEq if on contained it. `on` does not.
     # `none` is last on accept rows and sets whenNone 1. Rows that put **none last are accepts. Good.
@@ -702,6 +1044,15 @@ def main() -> None:
     for mob in mobs:
         w(f"    {{{mob['id']}u, {f3(mob['x'])}, {f3(mob['y'])}, {f3(mob['z'])}}},")
     w("};")
+    w("")
+    w("inline constexpr Gizmo kFossilRocks[] = {")
+    for row in fossils:
+        w(f"    {{{row['id']}u, {row['zone']}, {f3(row['x'])}, {f3(row['y'])}, {f3(row['z'])}, 0, 0}},")
+    w("};")
+    w("")
+    w(f"constexpr uint32_t kNmZhuu = {zhuu_id}u;")
+    w(f"constexpr uint32_t kNmEyy = {eyy_id}u;")
+    w(f"constexpr uint32_t kNmVatgit = {vat_id}u;")
     w("")
     w("} // namespace bots::ms")
     w("")

@@ -198,6 +198,12 @@ inline auto missionRankFarmMinutes() -> uint32
     return settingOr<uint32>("bots.MISSION_RANK_FARM_MINUTES", 60);
 }
 
+// 2-1 and Journey Abroad, through the talks and trades, and not into the BCNM. Needs MISSIONS and MISSION_RANK.
+inline auto missionAbroadOn() -> bool
+{
+    return missionRankOn() && settingOr<bool>("bots.MISSION_ABROAD", false);
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {

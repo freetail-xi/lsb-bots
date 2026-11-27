@@ -2,10 +2,12 @@
 // Key bots do their nation's missions 1-1, 1-2, and 1-3 by talking, trading, and fighting.
 // With MISSION_RANK, after rank 2 they trade crystals to the home conquest guard until the
 // next mission's rank bar. Rank points are only read. The trade packet is what changes them.
+// MISSION_ABROAD adds 2-1 and Journey Abroad talks and trades, and stops at the foreign BCNM.
 //
 //   Mission state is only read. Gil, key items, and rank change inside the event finishes
 //   the client packets reach. Nothing is granted from here. MISSIONS false drops a trip
 //   and leaves every other bot alone. MISSION_RANK false skips the crystal trip only.
+//   MISSION_ABROAD false leaves 2-1 and 2-3 out of the chain.
 //
 
 #include "bots.h"
@@ -22,6 +24,7 @@
 #include "map/conquest_system.h"
 #include "map/entities/battle_entity.h"
 #include "map/entities/char_entity.h"
+#include "map/entities/mob_entity.h"
 #include "map/entities/npc_entity.h"
 #include "map/item_container.h"
 #include "map/items/item.h"
@@ -32,6 +35,7 @@
 #include "map/packets/c2s/0x041_trophy_entry.h"
 #include "map/packets/c2s/0x042_trophy_absence.h"
 #include "map/packets/c2s/0x05b_eventend.h"
+#include "map/packets/c2s/0x083_shop_buy.h"
 #include "map/packets/c2s/0x05c_eventendxzy.h"
 #include "map/packets/c2s/0x0e8_camp.h"
 #include "map/party.h"
@@ -40,6 +44,7 @@
 #include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <string>
@@ -79,6 +84,51 @@ constexpr ms::FactId kWindy[] = {
     ms::FactId::WindyPlace12,  ms::FactId::WindyStar12,    ms::FactId::WindyCollect12, ms::FactId::WindyZone12,
     ms::FactId::WindyDone12,   ms::FactId::WindyAccept13,  ms::FactId::WindyLeepe13,   ms::FactId::WindyFood13,
     ms::FactId::WindyDrink13,  ms::FactId::WindyRoof13,    ms::FactId::WindyFinish13,
+};
+
+// Same 1-x steps, then 2-1 and Journey Abroad. Walked only while MISSION_ABROAD is on.
+constexpr ms::FactId kSandyAbroad[] = {
+    ms::FactId::SandyAccept11,    ms::FactId::SandyFarm11,      ms::FactId::SandyTrade11,     ms::FactId::SandyAccept12,
+    ms::FactId::SandyTomb12,      ms::FactId::SandyFarm12,      ms::FactId::SandyTrade12,     ms::FactId::SandyAccept13,
+    ms::FactId::SandyArnau13,     ms::FactId::SandyBcnm13,      ms::FactId::SandyDoor13,      ms::FactId::SandyFinish13,
+    ms::FactId::SandyAccept21,    ms::FactId::SandyGalai21,     ms::FactId::SandyEqueso21,    ms::FactId::SandyDeauf21,
+    ms::FactId::SandyVico21,      ms::FactId::SandyLauri21,     ms::FactId::SandyNarve21,     ms::FactId::SandyRuillont21,
+    ms::FactId::SandySwordG21,    ms::FactId::SandySwordE21,    ms::FactId::SandySwordD21,    ms::FactId::SandySwordTrade21,
+    ms::FactId::SandyCert21,      ms::FactId::SandyTurnin21,    ms::FactId::SandyAccept23,    ms::FactId::SandyHalver505,
+    ms::FactId::SandySavae204,    ms::FactId::SandyMourices448, ms::FactId::SandyPius355,     ms::FactId::SandyGrohm423,
+    ms::FactId::SandyGrohm425,    ms::FactId::SandySand,        ms::FactId::SandyOut,         ms::FactId::SandyIn,
+    ms::FactId::SandyGravel,      ms::FactId::SandySeam,        ms::FactId::SandyPick,        ms::FactId::SandyMourices462,
+    ms::FactId::SandyKupipi242,   ms::FactId::SandyWaitBalgas,  ms::FactId::SandyHeavens42,   ms::FactId::SandyKupipi238,
+    ms::FactId::SandyUu42,        ms::FactId::SandyShields,     ms::FactId::SandyMourices457, ms::FactId::SandySavae206,
+    ms::FactId::SandyPius28,      ms::FactId::SandyGrohm426,    ms::FactId::SandyWaitWaugh,
+};
+
+constexpr ms::FactId kBastokAbroad[] = {
+    ms::FactId::BastokAccept11,   ms::FactId::BastokReport11,   ms::FactId::BastokNaji11,     ms::FactId::BastokAccept12,
+    ms::FactId::BastokCid12,      ms::FactId::BastokGeyser12,   ms::FactId::BastokCidDone12,  ms::FactId::BastokAccept13,
+    ms::FactId::BastokFarm13,     ms::FactId::BastokTrade13,    ms::FactId::BastokAccept21,   ms::FactId::BastokCid505,
+    ms::FactId::BastokFade21,     ms::FactId::BastokCid506,     ms::FactId::BastokAyame21,    ms::FactId::BastokAccept23,
+    ms::FactId::BastokNaji713,    ms::FactId::BastokBaraka581,  ms::FactId::BastokMelek48,    ms::FactId::BastokHelaku536,
+    ms::FactId::BastokHalver501,  ms::FactId::BastokVatgit,     ms::FactId::BastokHelaku543,  ms::FactId::BastokMelek61,
+    ms::FactId::BastokKupipi242,  ms::FactId::BastokWaitBalgas, ms::FactId::BastokHeavens42,  ms::FactId::BastokKupipi239,
+    ms::FactId::BastokGold53,     ms::FactId::BastokUu40,       ms::FactId::BastokKnife,      ms::FactId::BastokKnifeTrade,
+    ms::FactId::BastokMelek55,    ms::FactId::BastokHelaku537,  ms::FactId::BastokHalver503,  ms::FactId::BastokWaitHorlais,
+};
+
+constexpr ms::FactId kWindyAbroad[] = {
+    ms::FactId::WindyAccept11,    ms::FactId::WindyHakkuru11,   ms::FactId::WindyGate11,      ms::FactId::WindyGizmo11,
+    ms::FactId::WindyOrb11,       ms::FactId::WindyAccept12,    ms::FactId::WindyApururu12,   ms::FactId::WindyPore12,
+    ms::FactId::WindyPlace12,     ms::FactId::WindyStar12,      ms::FactId::WindyCollect12,   ms::FactId::WindyZone12,
+    ms::FactId::WindyDone12,      ms::FactId::WindyAccept13,    ms::FactId::WindyLeepe13,     ms::FactId::WindyFood13,
+    ms::FactId::WindyDrink13,     ms::FactId::WindyRoof13,      ms::FactId::WindyFinish13,    ms::FactId::WindyAccept21,
+    ms::FactId::WindyTosuka160,   ms::FactId::WindyNanaa165,    ms::FactId::WindyRock21,      ms::FactId::WindyNanaa169,
+    ms::FactId::WindyDoor5ca,     ms::FactId::WindyDoor6n2,     ms::FactId::WindyTosuka168,   ms::FactId::WindyAccept23,
+    ms::FactId::WindyKupipi95,    ms::FactId::WindyPatt254,     ms::FactId::WindyHeruze582,   ms::FactId::WindyPius355,
+    ms::FactId::WindyGrohm423,    ms::FactId::WindyGrohm425,    ms::FactId::WindySand,        ms::FactId::WindyOut,
+    ms::FactId::WindyIn,          ms::FactId::WindyGravel,      ms::FactId::WindySeam,        ms::FactId::WindyPick,
+    ms::FactId::WindyKasaroro547, ms::FactId::WindyHalver504,   ms::FactId::WindyWaitHorlais, ms::FactId::WindyKasaroro546,
+    ms::FactId::WindyHalver502,   ms::FactId::WindyVatgit,      ms::FactId::WindyKasaroro550, ms::FactId::WindyPatt256,
+    ms::FactId::WindyPius28,      ms::FactId::WindyGrohm426,    ms::FactId::WindyWaitWaugh,
 };
 
 enum class Step : uint8
@@ -241,6 +291,52 @@ auto charVar(const CCharEntity* PChar, const ms::Fact& fact) -> int32
     return PChar->getCharVar(fmt::format("Mission[{}][{}]{}", fact.nation, fact.mission, fact.var));
 }
 
+// Defined with the rank-point tables. ready() asks it whether a 2-1 or 2-3 accept has its bar.
+auto pointsFor(uint8 rank, uint16 crystals) -> uint16;
+
+auto plainVar(const CCharEntity* PChar, const char* name) -> int32
+{
+    return PChar != nullptr ? PChar->getCharVar(name) : 0;
+}
+
+// Palborough refiner. The levers and the lid only move when the matching bin is the one with ore.
+auto gateOpen(CCharEntity* PChar, const ms::Fact& fact) -> bool
+{
+    if (fact.gate == 0)
+    {
+        return true;
+    }
+    const auto input  = plainVar(PChar, "refiner_input");
+    const auto output = plainVar(PChar, "refiner_output");
+    const bool empty  = input == 0 && output == 0;
+    switch (fact.gate)
+    {
+        case 1: return output > 0;
+        case 2: return input > 0 && output == 0;
+        case 3: return holding(PChar, fact) && empty;
+        case 4: return holding(PChar, fact) && inventoryCount(PChar, ms::kItemGravel) == 0 && empty;
+        case 5: return inventoryCount(PChar, ms::kItemPick) == 0 && inventoryCount(PChar, ms::kItemGravel) == 0 && empty;
+        default: return false;
+    }
+}
+
+auto heldCrystal(CCharEntity* PChar) -> uint16
+{
+    for (uint16 id = 4096; id <= 4103; ++id)
+    {
+        if (inventoryCount(PChar, id) > 0)
+        {
+            return id;
+        }
+    }
+    return 0;
+}
+
+auto fightStep(const ms::Kind kind) -> bool
+{
+    return kind == ms::Kind::Farm || kind == ms::Kind::Bcnm || kind == ms::Kind::Nm;
+}
+
 auto ready(CCharEntity* PChar, const ms::Fact& fact) -> bool
 {
     if (fact.nation >= 3 || fact.mission >= 64)
@@ -256,9 +352,31 @@ auto ready(CCharEntity* PChar, const ms::Fact& fact) -> bool
         }
         for (uint8 i = 0; i < fact.mission; ++i)
         {
+            // 2-2 and 3-2 are optional. Requiring them would leave 2-3 unstarted forever.
+            if (i == 4 || i == 11)
+            {
+                continue;
+            }
             if (!log.complete[i])
             {
                 return false;
+            }
+        }
+        // Rank 2 must already hold the bar. A higher rank skips it. Rank 1 cannot take these.
+        if (fact.mission == 3 || fact.mission == 5)
+        {
+            const auto rank = PChar->profile.rank[fact.nation];
+            if (rank < 2)
+            {
+                return false;
+            }
+            if (rank == 2)
+            {
+                const auto crystals = fact.mission == 3 ? static_cast<uint16>(9) : static_cast<uint16>(42);
+                if (PChar->profile.rankpoints < pointsFor(rank, crystals))
+                {
+                    return false;
+                }
             }
         }
     }
@@ -300,11 +418,20 @@ auto ready(CCharEntity* PChar, const ms::Fact& fact) -> bool
             return false;
         }
     }
-    if (fact.kind == ms::Kind::Farm && holding(PChar, fact))
+    if (!gateOpen(PChar, fact))
     {
         return false;
     }
-    if ((fact.kind == ms::Kind::GuardTrade) && !holding(PChar, fact))
+    if ((fact.kind == ms::Kind::Farm || fact.kind == ms::Kind::Nm) && holding(PChar, fact))
+    {
+        return false;
+    }
+    if (fact.kind == ms::Kind::Crystal && (holding(PChar, fact) || heldCrystal(PChar) == 0))
+    {
+        return false;
+    }
+    const bool turnIn = fact.nItems > 0 && fact.fork == 0 && (fact.kind == ms::Kind::GuardTrade || fact.kind == ms::Kind::Npc);
+    if (turnIn && !holding(PChar, fact))
     {
         return false;
     }
@@ -313,6 +440,16 @@ auto ready(CCharEntity* PChar, const ms::Fact& fact) -> bool
 
 auto chainFor(const uint8 nation) -> std::pair<const ms::FactId*, std::size_t>
 {
+    if (missionAbroadOn())
+    {
+        switch (nation)
+        {
+            case 0: return { kSandyAbroad, std::size(kSandyAbroad) };
+            case 1: return { kBastokAbroad, std::size(kBastokAbroad) };
+            case 2: return { kWindyAbroad, std::size(kWindyAbroad) };
+            default: return { nullptr, 0 };
+        }
+    }
     switch (nation)
     {
         case 0: return { kSandy, std::size(kSandy) };
@@ -320,6 +457,28 @@ auto chainFor(const uint8 nation) -> std::pair<const ms::FactId*, std::size_t>
         case 2: return { kWindy, std::size(kWindy) };
         default: return { nullptr, 0 };
     }
+}
+
+// Lower is sooner. Holding the item beats standing in its zone, which beats a loaded zone.
+auto legScore(CCharEntity* PChar, const ms::Fact& fact) -> int
+{
+    const auto zone   = static_cast<xi::ZoneId>(fact.hintZone != 0 ? fact.hintZone : fact.zone);
+    const bool here   = PChar->getZone() == zone;
+    const bool loaded = zoneLocal(zone);
+    const bool fight  = fact.nItems == 0;
+    if (!fight && holding(PChar, fact))
+    {
+        return 0;
+    }
+    if (here)
+    {
+        return 1;
+    }
+    if (fight)
+    {
+        return loaded ? 2 : 6;
+    }
+    return loaded ? 3 : 9;
 }
 
 auto factAt(const ms::FactId id) -> const ms::Fact&
@@ -334,15 +493,33 @@ auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
     {
         return nullptr;
     }
+    const ms::Fact* best      = nullptr;
+    int             bestScore = 100;
+    uint8           group     = 0;
     for (std::size_t i = 0; i < count; ++i)
     {
         const auto& fact = factAt(chain[i]);
-        if (ready(PChar, fact))
+        if (!ready(PChar, fact))
         {
-            return &fact;
+            continue;
+        }
+        if (fact.fork == 0)
+        {
+            return best != nullptr ? best : &fact;
+        }
+        if (best != nullptr && fact.fork != group)
+        {
+            return best;
+        }
+        const auto score = legScore(PChar, fact);
+        if (best == nullptr || score < bestScore)
+        {
+            best      = &fact;
+            bestScore = score;
+            group     = fact.fork;
         }
     }
-    return nullptr;
+    return best;
 }
 
 auto factIndex(const ms::Fact* fact) -> uint16
@@ -369,7 +546,7 @@ auto missingItem(CCharEntity* PChar, const ms::Fact& fact) -> uint16
 auto missionDrop(const uint16 id) -> bool
 {
     return id == ms::kItemAxe || id == ms::kItemScales || id == ms::kItemFetichHead || id == ms::kItemFetichTorso || id == ms::kItemFetichArms ||
-           id == ms::kItemFetichLegs;
+           id == ms::kItemFetichLegs || id == ms::kItemShield || id == ms::kItemKnife;
 }
 
 auto shortOf(CCharEntity* PChar, const uint16 itemId) -> bool
@@ -380,7 +557,7 @@ auto shortOf(CCharEntity* PChar, const uint16 itemId) -> bool
         return false;
     }
     const auto current = missionLog(PChar, nation).current;
-    if (current == ms::kMissionNone || current > 2)
+    if (current == ms::kMissionNone)
     {
         return false;
     }
@@ -388,7 +565,7 @@ auto shortOf(CCharEntity* PChar, const uint16 itemId) -> bool
     for (std::size_t i = 0; i < count; ++i)
     {
         const auto& fact = factAt(chain[i]);
-        if (fact.kind != ms::Kind::Farm || fact.mission != current)
+        if ((fact.kind != ms::Kind::Farm && fact.kind != ms::Kind::Nm) || fact.mission != current)
         {
             continue;
         }
@@ -518,27 +695,42 @@ void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32
     uint8 count   = 0;
     for (uint8 i = 0; i < fact.nItems && count < 4; ++i)
     {
-        const auto slot = bag->SearchItem(fact.items[i]);
-        if (slot == ERROR_SLOTID)
+        // Equipment does not stack, so two Parana Shields are two slots.
+        uint32 left = fact.counts[i];
+        for (const auto slot : bag->SearchItems(fact.items[i]))
         {
-            return;
-        }
-        bool repeat = false;
-        for (uint8 j = 0; j < count; ++j)
-        {
-            if (used[j] == slot)
+            if (left == 0 || count >= 4)
             {
-                repeat = true;
+                break;
             }
+            bool repeat = false;
+            for (uint8 j = 0; j < count; ++j)
+            {
+                if (used[j] == slot)
+                {
+                    repeat = true;
+                }
+            }
+            if (repeat)
+            {
+                continue;
+            }
+            const auto* item = bag->GetItem(slot);
+            if (item == nullptr || item->getQuantity() == 0)
+            {
+                continue;
+            }
+            const auto take = std::min<uint32>(left, item->getQuantity());
+            used[count]                        = slot;
+            trade->ItemNumTbl[count]           = static_cast<uint8>(take);
+            trade->PropertyItemIndexTbl[count] = slot;
+            left -= take;
+            ++count;
         }
-        if (repeat)
+        if (left != 0)
         {
             return;
         }
-        used[count]                        = slot;
-        trade->ItemNumTbl[count]           = fact.counts[i];
-        trade->PropertyItemIndexTbl[count] = slot;
-        ++count;
     }
     if (count == 0)
     {
@@ -795,6 +987,7 @@ auto guardCs(const ms::Guard& guard, const ms::Role role) -> uint16
         case ms::Role::Trade11: return guard.trade11;
         case ms::Role::Trade12: return guard.trade12;
         case ms::Role::Finish: return guard.finishCs;
+        case ms::Role::Turnin: return guard.turnin;
         default: return 0;
     }
 }
@@ -916,7 +1109,7 @@ auto pickActor(const std::vector<Peer>& peers, CCharEntity* leader, const Peer*&
     {
         return nullptr;
     }
-    const bool fight = stepPeer->fact->kind == ms::Kind::Farm || stepPeer->fact->kind == ms::Kind::Bcnm;
+    const bool fight = fightStep(stepPeer->fact->kind);
     if (fight)
     {
         if (lead != nullptr && lead->alive)
@@ -1029,7 +1222,10 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         return true;
     }
 
-    if (trip.expectCsid != 0 && eventId == trip.expectCsid)
+    // The seam rolls gravel (43) or a broken pick (47), and the lid can refuse a full bin (20, 21).
+    const bool seam = trip.expectCsid == 43 && (eventId == 47 || eventId == 51 || eventId == 53 || eventId == 32);
+    const bool lid  = trip.expectCsid == 19 && (eventId == 20 || eventId == 21);
+    if (trip.expectCsid != 0 && (eventId == trip.expectCsid || seam || lid))
     {
         if (trip.rank)
         {
@@ -1092,6 +1288,12 @@ auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     }
     if (tick - trip.actedAt > kEventWait)
     {
+        // A fossil rock, the output lever, and a telepoint trade do not open a cutscene. Retry the same step.
+        if (fact.quiet != 0 || fact.kind == ms::Kind::Crystal || fact.kind == ms::Kind::Rock)
+        {
+            trip.acted = false;
+            return true;
+        }
         stopTrip(bot, tick, "event not started");
         return true;
     }
@@ -1395,14 +1597,229 @@ auto walkFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const 
     return true;
 }
 
+auto inParty(CCharEntity* PChar, const uint32 id) -> bool
+{
+    if (id == 0)
+    {
+        return false;
+    }
+    if (id == PChar->id)
+    {
+        return true;
+    }
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member != nullptr && member->id == id)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A real player owns the NM, or is the one it is swinging at. The party's own claim is still this fight.
+auto outsiderOn(CCharEntity* PChar, CBattleEntity* mob) -> bool
+{
+    auto* row = dynamic_cast<CMobEntity*>(mob);
+    if (row == nullptr)
+    {
+        return false;
+    }
+    const auto owner = row->m_OwnerID.isSet() ? row->m_OwnerID.UniqueNo : 0;
+    if (owner != 0 && !inParty(PChar, owner))
+    {
+        return true;
+    }
+    if (const auto* target = row->GetBattleTarget(); target != nullptr && target->objtype == TYPE_PC && !inParty(PChar, target->id))
+    {
+        return true;
+    }
+    return false;
+}
+
+auto walkNm(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    auto&      trip = *bot.mission;
+    const auto camp = spotAt(fact.x, fact.y, fact.z);
+    const auto zone = static_cast<xi::ZoneId>(fact.zone);
+    if (PChar->getZone() != zone)
+    {
+        if (fighting(PChar))
+        {
+            return false;
+        }
+        goTo(bot, PChar, tick, fact.zone, camp, 20.0f);
+        return true;
+    }
+    auto*      mob    = livingMob(PChar, fact.npc);
+    const bool player = realPlayerAt(zone, camp, kPlayerGap) != nullptr || (mob != nullptr && realPlayerAt(zone, mob->loc.p, kPlayerGap) != nullptr);
+    if (player || (mob != nullptr && outsiderOn(PChar, mob)))
+    {
+        dropFocus(bot);
+        if (!trip.farmNoted)
+        {
+            ShowInfoFmt("bots: {} mission yields camp", bot.name);
+            trip.farmNoted = true;
+        }
+        auto away = camp;
+        away.x += 20.0f;
+        goTo(bot, PChar, tick, fact.zone, away, kStand);
+        return true;
+    }
+    if (fighting(PChar) || bot.focusTarget != 0)
+    {
+        return false;
+    }
+    const auto step = goTo(bot, PChar, tick, fact.zone, camp, 20.0f);
+    if (step != Step::Arrived)
+    {
+        return true;
+    }
+    if (mob != nullptr)
+    {
+        bot.focusTarget = mob->id;
+        trip.mobId      = mob->id;
+        return false;
+    }
+    return true;
+}
+
+auto walkRock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    const auto which = charVar(PChar, fact);
+    if (which < 0 || which >= static_cast<int32>(std::size(ms::kFossilRocks)))
+    {
+        return true;
+    }
+    const auto& row = ms::kFossilRocks[static_cast<std::size_t>(which)];
+    ms::Fact    as  = fact;
+    as.quiet        = 1;
+    as.csid         = 0;
+    return walkNpc(bot, packets, PChar, tick, as, static_cast<uint16>(row.zone), spotAt(row.x, row.y, row.z), row.npc, false);
+}
+
+auto walkCrystal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    const auto id = heldCrystal(PChar);
+    if (id == 0)
+    {
+        return true;
+    }
+    ms::Fact as = fact;
+    as.quiet    = 1;
+    as.csid     = 0;
+    as.nItems   = 1;
+    as.items[0] = id;
+    as.counts[0] = 1;
+    return walkNpc(bot, packets, PChar, tick, as, fact.zone, spotAt(fact.x, fact.y, fact.z), fact.npc, true);
+}
+
+auto gilCount(CCharEntity* PChar) -> uint32
+{
+    auto*       bag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    const auto* gil = bag != nullptr ? bag->GetItem(0) : nullptr;
+    return gil != nullptr ? gil->getQuantity() : 0;
+}
+
+auto walkShop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    auto& trip = *bot.mission;
+    const auto at = spotAt(fact.x, fact.y, fact.z);
+    const auto step = goTo(bot, PChar, tick, fact.zone, at, kStand);
+    if (step != Step::Arrived)
+    {
+        return true;
+    }
+    if (!resolveNpc(trip, PChar, fact.npc))
+    {
+        stopTrip(bot, tick, "NPC not found");
+        return true;
+    }
+    if (realPlayerNear(PChar, trip.at) || otherBotNear(PChar, trip.at))
+    {
+        if (trip.playerAt == timer::time_point{})
+        {
+            trip.playerAt = tick;
+        }
+        else if (tick - trip.playerAt >= kPlayerWait)
+        {
+            backoff(bot, tick);
+        }
+        return true;
+    }
+    trip.playerAt = {};
+    if (!trip.acted)
+    {
+        sendTalk(bot, packets, trip.npcId, trip.targid);
+        trip.acted   = true;
+        trip.actedAt = tick;
+    }
+    auto* box = PChar->Container;
+    if (box == nullptr || box->getExSize() == 0)
+    {
+        if (tick - trip.actedAt > kEventWait)
+        {
+            trip.acted = false;
+        }
+        return true;
+    }
+    int slot = -1;
+    for (uint8 i = 0; i < box->getExSize(); ++i)
+    {
+        if (box->getItemID(i) == ms::kItemPick)
+        {
+            slot = static_cast<int>(i);
+            break;
+        }
+    }
+    if (slot < 0)
+    {
+        ShowInfoFmt("bots: {} mission blocked: {} has no player source", bot.name, ms::kItemPick);
+        stopTrip(bot, tick, "no player source");
+        return true;
+    }
+    if (trip.registered)
+    {
+        return true;
+    }
+    const auto price = box->getQuantity(static_cast<uint8>(slot));
+    const auto gil   = gilCount(PChar);
+    auto*      bag   = PChar->getStorage(LOC_INVENTORY);
+    const auto room  = bag != nullptr ? bag->GetFreeSlotsCount() : 0;
+    if (price == 0 || gil < price)
+    {
+        stopTrip(bot, tick, "short on gil");
+        return true;
+    }
+    if (room == 0)
+    {
+        stopTrip(bot, tick, "inventory full");
+        return true;
+    }
+    auto qty = std::min<uint32>(3, gil / price);
+    qty      = std::min<uint32>(qty, room);
+    auto  packet = makePacket<GP_CLI_COMMAND_SHOP_BUY>();
+    auto* buy    = packet->as<GP_CLI_COMMAND_SHOP_BUY>();
+    buy->ItemNum           = qty;
+    buy->ShopItemIndex     = static_cast<uint16>(slot);
+    buy->PropertyItemIndex = 0;
+    send(bot, packets, *packet);
+    trip.registered = true;
+    return true;
+}
+
 auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const std::vector<Peer>& peers) -> bool
 {
     auto& trip = *bot.mission;
-    if (trip.act != MissionAct::Walk && fact.kind != ms::Kind::Farm && fact.kind != ms::Kind::Bcnm)
+    if (trip.act != MissionAct::Walk && !fightStep(fact.kind))
     {
         trip.seenInit = false;
     }
-    if (fact.kind == ms::Kind::Farm)
+    if (fact.kind == ms::Kind::Farm || fact.kind == ms::Kind::Nm)
     {
         trip.act = MissionAct::Farm;
     }
@@ -1421,6 +1838,29 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     retarget(trip, fact);
     noteMission(bot, PChar);
 
+    // Hold the trip so rank farming does not start, and do not path into the battlefield.
+    if (fact.kind == ms::Kind::Wait)
+    {
+        if (!trip.farmNoted)
+        {
+            ShowInfoFmt("bots: {} mission waiting on battlefield", bot.name);
+            trip.farmNoted = true;
+        }
+        return false;
+    }
+    if (fact.fork != 0 && !trip.farmNoted)
+    {
+        const auto item = fact.nItems > 0 ? fact.items[0] : 0;
+        ShowInfoFmt("bots: {} mission leg {}", bot.name, item);
+        trip.farmNoted = true;
+    }
+    if (fact.fork == 0 && fact.nItems > 0 && holding(PChar, fact) && !trip.farmNoted &&
+        (fact.kind == ms::Kind::Npc || fact.kind == ms::Kind::GuardTrade))
+    {
+        ShowInfoFmt("bots: {} mission has {}", bot.name, fact.items[0]);
+        trip.farmNoted = true;
+    }
+
     if (bot.bazaar || bot.auction)
     {
         return false;
@@ -1435,6 +1875,10 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     dropSide(bot, packets, tick);
 
+    if (fact.kind == ms::Kind::Nm)
+    {
+        return walkNm(bot, PChar, tick, fact);
+    }
     if (fact.kind == ms::Kind::Farm)
     {
         CCharEntity* needy = PChar;
@@ -1462,7 +1906,13 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         case ms::Kind::GuardTrade:
             return walkGuard(bot, packets, PChar, tick, fact);
         case ms::Kind::Npc:
-            return walkNpc(bot, packets, PChar, tick, fact, fact.zone, spotAt(fact.x, fact.y, fact.z), fact.npc, false);
+            return walkNpc(bot, packets, PChar, tick, fact, fact.zone, spotAt(fact.x, fact.y, fact.z), fact.npc, fact.nItems > 0 && fact.fork == 0);
+        case ms::Kind::Crystal:
+            return walkCrystal(bot, packets, PChar, tick, fact);
+        case ms::Kind::Rock:
+            return walkRock(bot, packets, PChar, tick, fact);
+        case ms::Kind::Shop:
+            return walkShop(bot, packets, PChar, tick, fact);
         case ms::Kind::Area:
             return walkArea(bot, PChar, tick, fact);
         case ms::Kind::ZoneIn:
@@ -2353,7 +2803,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
             return false;
         }
         // A member is the one talking. The leader stays put so the party is not standing on that NPC.
-        if (leaderChar(PChar) == PChar && stepPeer->fact->kind != ms::Kind::Farm && stepPeer->fact->kind != ms::Kind::Bcnm)
+        if (leaderChar(PChar) == PChar && !fightStep(stepPeer->fact->kind))
         {
             return true;
         }
@@ -2373,7 +2823,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         bot.mission->seenInit = false;
     }
 
-    if (fighting(PChar) && stepPeer->fact->kind != ms::Kind::Farm && stepPeer->fact->kind != ms::Kind::Bcnm)
+    if (fighting(PChar) && !fightStep(stepPeer->fact->kind))
     {
         return false;
     }
