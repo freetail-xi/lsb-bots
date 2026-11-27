@@ -877,6 +877,20 @@ void ensureLevel(CCharEntity* PChar, const xi::Job job)
     {
         return;
     }
+    if (playerJobsOn())
+    {
+        // The quest script sets the unlock bit. A bit that is already set with no level still needs level 1.
+        if ((PChar->jobs.unlocked & (1u << id)) == 0)
+        {
+            return;
+        }
+        if (PChar->jobs.job[id] == 0)
+        {
+            PChar->jobs.job[id] = 1;
+            charutils::SaveCharJob(PChar, job);
+        }
+        return;
+    }
     PChar->jobs.unlocked |= (1u << id);
     if (PChar->jobs.job[id] == 0)
     {
@@ -1470,7 +1484,24 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
         return false;
     }
 
-    const auto wantSub = supportFor(PChar, bot.plan, job);
+    auto wantSub = supportFor(PChar, bot.plan, job);
+    if (playerJobsOn())
+    {
+        const bool mainOpen = (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;
+        if (!mainOpen)
+        {
+            // A pool bot stays on a job it already has. A key bot earns this one by its quest.
+            if (endgameBot(bot) && !bot.citizen)
+            {
+                bot.jobWant = job;
+            }
+            return false;
+        }
+        if (wantSub != 0 && ((PChar->jobs.unlocked & (1u << wantSub)) == 0 || PChar->jobs.job[wantSub] == 0))
+        {
+            wantSub = 0;
+        }
+    }
     const bool mainDiff = static_cast<uint8>(PChar->GetMJob()) != job;
     const bool subDiff  = wantSub != 0 && static_cast<uint8>(PChar->GetSJob()) != wantSub;
     if (!mainDiff && !subDiff)

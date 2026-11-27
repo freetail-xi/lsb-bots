@@ -269,6 +269,12 @@ inline auto playerItemsOn() -> bool
     return settingOr<bool>("bots.PLAYER_ITEMS", false);
 }
 
+// A job the bot does not have is unlocked by that job's quest, not by the job change. false keeps the level-1 unlock.
+inline auto playerJobsOn() -> bool
+{
+    return settingOr<bool>("bots.PLAYER_JOBS", false);
+}
+
 // Inventory stays the size the character already has. A key bot earns the rest from Gobbiebag. false keeps the grant to 80.
 inline auto playerBagsOn() -> bool
 {
@@ -695,6 +701,10 @@ struct MissionTrip
     bool              farmNoted{};
     bool              rank{};          // crystal donation, not a mission step
     bool              yieldLogged{};   // the paused line for this trip has been printed
+    bool              job{};           // a job-unlock quest, not a nation mission
+    bool              jobUpdate{};     // send 0x05B update before the event end
+    bool              jobUpdated{};    // that update has been sent for the open event
+    uint32            jobWin{};        // battlefield win option, when the script reads it
     timer::time_point rankFarm{};      // when this crystal hunt started; unset while walking to the guard
     timer::time_point rankPause{};     // a real player joined during the hunt; the clock waits
     timer::time_point farmScan{};      // last missionFarmSpot lookup; the spawn is reused until this ages out
@@ -833,6 +843,9 @@ struct Bot
     uint16                      bagNotedItem{};   // the wait line already logged
     timer::time_point           bagNotedAt{};
     std::optional<MissionTrip>  mission;          // empty when this bot is not walking a nation mission
+    uint8                       jobWant{};       // PLAYER_JOBS: the locked job a key bot is earning
+    uint8                       jobNoted{};      // the locked job already logged as having no quest yet
+    timer::time_point           jobNext{};       // no new unlock check before this
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
     uint8                       missionFails{};   // failures of missionFailFact: wait 5, 10, 20, then 40 minutes
     uint8                       missionFailNation{ 0xFF };
@@ -1106,6 +1119,7 @@ auto seekPlayerItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint16 
 
 // bot_mission.cpp. True while the trip owns this tick. missionFinish claims a mission cutscene before finishEvent.
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 // True when this character must not talk their way into the party's battlefield. followIn stays put.
 auto missionHoldsEntry(CCharEntity* PChar) -> bool;

@@ -18,11 +18,16 @@
 
 #include "bots.h"
 
+#include "bot_job_data.h"
 #include "bot_mission_data.h"
 #include "bot_route.h"
 
 #include "common/logging.h"
 #include "common/utils.h"
+
+#include <array>
+#include <cstring>
+#include <ctime>
 
 #include "data/enums/key_item.h"
 
@@ -36,12 +41,14 @@
 #include "map/entities/npc_entity.h"
 #include "map/item_container.h"
 #include "map/items/item.h"
+#include "map/items/item_equipment.h"
 #include "map/packet_system.h"
 #include "map/status_effect.h"
 #include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x036_item_transfer.h"
 #include "map/packets/c2s/0x041_trophy_entry.h"
 #include "map/packets/c2s/0x042_trophy_absence.h"
+#include "map/packets/c2s/0x050_equip_set.h"
 #include "map/packets/c2s/0x05b_eventend.h"
 #include "map/packets/c2s/0x083_shop_buy.h"
 #include "map/battlefield.h"
@@ -72,6 +79,9 @@ namespace bots
 
 namespace
 {
+
+auto jobFactRows() -> const std::vector<ms::Fact>&;
+auto jobRainbow() -> ms::Fact*;
 
 constexpr uint32 kCancelOption = 1u << 30; // utils.EVENT_CANCELLED_OPTION
 constexpr float  kStand        = 4.0f;
@@ -325,6 +335,12 @@ void dropTrip(Bot& bot)
 // The line is one per failure. missionNext stops the step being started again on the next tick.
 void armMissionWait(Bot& bot, const timer::time_point tick)
 {
+    if (bot.mission && bot.mission->job)
+    {
+        bot.missionNext = tick + checkGap();
+        bot.jobNext     = tick + checkGap();
+        return;
+    }
     const bool step = moveMissionsOn() && bot.mission && !bot.mission->rank && bot.mission->act != MissionAct::Follow;
     if (!step)
     {
@@ -353,7 +369,7 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
 
 void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why)
 {
-    ShowInfoFmt("bots: {} mission stopped: {}", bot.name, why);
+    ShowInfoFmt("bots: {} {} stopped: {}", bot.name, bot.mission && bot.mission->job ? "job quest" : "mission", why);
     armMissionWait(bot, tick);
     dropTrip(bot);
 }
@@ -698,7 +714,26 @@ auto factIndex(const ms::Fact* fact) -> uint16
     {
         return 0xFFFF;
     }
-    return static_cast<uint16>(fact - ms::kFacts);
+    if (fact == jobRainbow())
+    {
+        return 900;
+    }
+    for (std::size_t i = 0; i < std::size(ms::kFacts); ++i)
+    {
+        if (fact == &ms::kFacts[i])
+        {
+            return static_cast<uint16>(i);
+        }
+    }
+    const auto& rows = jobFactRows();
+    for (std::size_t i = 0; i < rows.size(); ++i)
+    {
+        if (fact == &rows[i])
+        {
+            return static_cast<uint16>(1000 + i);
+        }
+    }
+    return 0xFFFF;
 }
 
 // The chain walk reads char vars. A zone change loads a new character and would do that again
@@ -832,7 +867,7 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 
 void noteMission(Bot& bot, CCharEntity* PChar)
 {
-    if (!bot.mission || bot.mission->act == MissionAct::Follow)
+    if (!bot.mission || bot.mission->act == MissionAct::Follow || bot.mission->job)
     {
         return;
     }
@@ -869,7 +904,7 @@ void noteMission(Bot& bot, CCharEntity* PChar)
     }
 }
 
-void endCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option)
+void endCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option, const uint16 mode = static_cast<uint16>(GP_CLI_COMMAND_EVENTEND_MODE::End))
 {
     const auto* target = PChar->currentEvent != nullptr ? PChar->currentEvent->targetEntity : nullptr;
     auto        packet = makePacket<GP_CLI_COMMAND_EVENTEND>();
@@ -877,7 +912,7 @@ void endCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint
     end->UniqueNo      = target != nullptr ? target->id : PChar->id;
     end->ActIndex      = target != nullptr ? target->targid : PChar->targid;
     end->EndPara       = option;
-    end->Mode          = static_cast<uint16_t>(GP_CLI_COMMAND_EVENTEND_MODE::End);
+    end->Mode          = mode;
     end->EventNum      = static_cast<uint16_t>(PChar->getZone());
     end->EventPara     = static_cast<uint16_t>(PChar->currentEvent->eventId);
     send(bot, packets, *packet);
@@ -1254,6 +1289,7 @@ void retarget(MissionTrip& trip, const ms::Fact& fact)
     trip.npcId      = 0;
     trip.mobId      = 0;
     trip.farmItem   = 0;
+    trip.jobUpdated = false;
 }
 
 void armCircleDoor(Bot& bot, CCharEntity* PChar);
@@ -1485,6 +1521,11 @@ constexpr Circle kCircles[] = {
       { { 17453302u, -435.850f, -169.650f, -240.000f }, { 17453303u, -755.849f, -409.650f, -480.000f }, { 17453304u, -1075.849f, -649.650f, -720.000f } } },
 };
 
+// The Holy Crest. Menu index 1, arena 1. minPlayers 0: the mission registrant rules do not apply.
+constexpr Circle kHolyCrest = {
+    "holy crest", 33, 140, 17350951u, -165.357f, -11.672f, 77.771f, 0, 0, 0.0f, 0.0f, 0.0f, 1, 1, 0, 0, 0, {}, {}, {}, {},
+};
+
 // Parent zonelines for the two battlefield maps. travel() is never aimed at either zone.
 struct MapDoor
 {
@@ -1517,7 +1558,25 @@ auto leaderChar(CCharEntity* PChar) -> CCharEntity*;
 
 auto circleFor(const ms::Fact* fact) -> const Circle*
 {
-    if (fact == nullptr || fact < ms::kFacts || fact >= ms::kFacts + static_cast<std::size_t>(ms::FactId::Count))
+    if (fact == nullptr)
+    {
+        return nullptr;
+    }
+    // Holy Crest is a job-quest battlefield. Its fact is not in the mission table. Nation 255 marks those rows.
+    if (fact->kind == ms::Kind::Bcnm && fact->zone == 140 && fact->nation == 255)
+    {
+        return &kHolyCrest;
+    }
+    bool inTable = false;
+    for (std::size_t i = 0; i < std::size(ms::kFacts); ++i)
+    {
+        if (fact == &ms::kFacts[i])
+        {
+            inTable = true;
+            break;
+        }
+    }
+    if (!inTable)
     {
         return nullptr;
     }
@@ -1537,6 +1596,20 @@ auto circleFor(const ms::Fact* fact) -> const Circle*
 
 auto circleOfTrip(const MissionTrip& trip) -> const Circle*
 {
+    if (trip.fact == 900)
+    {
+        return circleFor(jobRainbow());
+    }
+    if (trip.fact >= 1000)
+    {
+        const auto& rows = jobFactRows();
+        const auto  at   = static_cast<std::size_t>(trip.fact - 1000);
+        if (at >= rows.size())
+        {
+            return nullptr;
+        }
+        return circleFor(&rows[at]);
+    }
     if (trip.fact >= static_cast<uint16>(ms::FactId::Count))
     {
         return nullptr;
@@ -2038,9 +2111,10 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
                 stampParty(PChar, circle->bcnmId, tick, eventId == ms::kWinEvent);
             }
         }
-        return finishKnown(bot, packets, PChar, eventId == 32003 ? 4u : ms::kWinOption);
+        const auto winOpt = eventId == ms::kWinEvent && bot.mission && bot.mission->job && bot.mission->jobWin != 0 ? bot.mission->jobWin : ms::kWinOption;
+        return finishKnown(bot, packets, PChar, eventId == 32003 ? 4u : winOpt);
     }
-    if (eventId == ms::kEntryEvent && !missionBcnmOn())
+    if (eventId == ms::kEntryEvent && !missionBcnmOn() && !(bot.mission && bot.mission->job))
     {
         // Option 0 is cancel (battlefield.lua redirectEventUpdate, line 800).
         endCutscene(bot, packets, PChar, 0);
@@ -2123,8 +2197,18 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     // The seam rolls gravel (43) or a broken pick (47), and the lid can refuse a full bin (20, 21).
     const bool seam = trip.expectCsid == 43 && (eventId == 47 || eventId == 51 || eventId == 53 || eventId == 32);
     const bool lid  = trip.expectCsid == 19 && (eventId == 20 || eventId == 21);
+    if (trip.job && trip.expectCsid == 56 && eventId == 33)
+    {
+        return finishKnown(bot, packets, PChar, 0);
+    }
     if (trip.expectCsid != 0 && (eventId == trip.expectCsid || seam || lid))
     {
+        if (trip.jobUpdate && !trip.jobUpdated)
+        {
+            endCutscene(bot, packets, PChar, trip.option, static_cast<uint16>(GP_CLI_COMMAND_EVENTEND_MODE::UpdatePending));
+            trip.jobUpdated = true;
+            return true;
+        }
         if (trip.rank)
         {
             bot.rankSignet = true;
@@ -2555,9 +2639,10 @@ auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         return fightCircle(bot, packets, PChar, tick, fact, peers, *circle);
     }
-    if (!missionBcnmOn())
+    if (!missionBcnmOn() && !(bot.mission && bot.mission->job))
     {
         // The switch does not pull a bot out of a map it already walked into, and it does not talk.
+        // A job-unlock battlefield is not that switch. Holy Crest still registers.
         if (fact.kind != ms::Kind::Bcnm || battlefieldMap(static_cast<xi::ZoneId>(fact.zone)))
         {
             return true;
@@ -2800,7 +2885,7 @@ auto walkNm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
         dropFocus(bot);
         if (!trip.farmNoted)
         {
-            ShowInfoFmt("bots: {} mission yields camp", bot.name);
+            ShowInfoFmt("bots: {} {} yields camp", bot.name, trip.job ? "job quest" : "mission");
             trip.farmNoted = true;
         }
         auto away = camp;
@@ -2883,7 +2968,7 @@ auto walkSlay(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
         dropFocus(bot);
         if (!trip.farmNoted)
         {
-            ShowInfoFmt("bots: {} mission yields camp", bot.name);
+            ShowInfoFmt("bots: {} {} yields camp", bot.name, trip.job ? "job quest" : "mission");
             trip.farmNoted = true;
         }
         auto away = camp;
@@ -3941,6 +4026,634 @@ auto onRankPoints(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     return walkRank(bot, packets, PChar, tick, role == RankRole::Trade);
 }
 
+// --- job unlock quests. One table, the same walk as a mission. Packets only. ---
+
+auto jobName(const uint8 job) -> const char*
+{
+    static constexpr std::array<const char*, 23> names = {
+        "", "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD", "DRK", "BST", "BRD", "RNG", "SAM", "NIN", "DRG", "SMN", "BLU", "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
+    };
+    return job < names.size() && names[job][0] != '\0' ? names[job] : "??";
+}
+
+auto jobFactRows() -> const std::vector<ms::Fact>&
+{
+    static const auto rows = []() {
+        std::vector<ms::Fact> out;
+        out.reserve(std::size(ju::kSteps));
+        for (const auto& step : ju::kSteps)
+        {
+            ms::Fact fact{};
+            fact.kind     = step.kind;
+            fact.nation   = 255;
+            fact.mission  = 255;
+            fact.option   = step.option;
+            fact.csid     = step.csid;
+            fact.zone     = step.zone;
+            fact.npc      = step.npc;
+            fact.x        = step.x;
+            fact.y        = step.y;
+            fact.z        = step.z;
+            fact.quiet    = step.quiet;
+            fact.statusEq = 255;
+            fact.name     = step.name;
+            if (step.kind == ms::Kind::Npc)
+            {
+                if (step.item0 != 0)
+                {
+                    fact.items[fact.nItems]  = step.item0;
+                    fact.counts[fact.nItems] = step.n0 == 0 ? 1 : step.n0;
+                    ++fact.nItems;
+                }
+                if (step.item1 != 0 && fact.nItems < 4)
+                {
+                    fact.items[fact.nItems]  = step.item1;
+                    fact.counts[fact.nItems] = step.n1 == 0 ? 1 : step.n1;
+                    ++fact.nItems;
+                }
+            }
+            out.push_back(fact);
+        }
+        return out;
+    }();
+    return rows;
+}
+
+auto jobRainbow() -> ms::Fact*
+{
+    static ms::Fact fact{};
+    static bool     init = false;
+    if (!init)
+    {
+        fact.kind     = ms::Kind::ZoneIn;
+        fact.nation   = 255;
+        fact.mission  = 255;
+        fact.statusEq = 255;
+        fact.name     = "rainbow light";
+        init          = true;
+    }
+    return &fact;
+}
+
+auto jobOpen(const CCharEntity* PChar, const uint8 job) -> bool
+{
+    return job != 0 && job < MAX_JOBTYPE && (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;
+}
+
+auto charAt(CCharEntity* PChar, const char* name) -> int32
+{
+    if (name == nullptr || name[0] == '\0')
+    {
+        return 0;
+    }
+    return PChar->getCharVar(name);
+}
+
+auto sameStep(const char* a, const char* b) -> bool
+{
+    return a != nullptr && b != nullptr && std::strcmp(a, b) == 0;
+}
+
+// Sunshine counts as none. Auroras and gloom are not a rainbow light.
+auto weatherBit(CZone* zone) -> int
+{
+    if (zone == nullptr)
+    {
+        return -1;
+    }
+    switch (static_cast<uint16>(zone->weather().current()))
+    {
+        case 0:
+        case 1:
+            return 0;
+        case 4:
+        case 5:
+            return 1;
+        case 12:
+        case 13:
+            return 2;
+        case 10:
+        case 11:
+            return 3;
+        case 8:
+        case 9:
+            return 4;
+        case 14:
+        case 15:
+            return 5;
+        case 6:
+        case 7:
+            return 6;
+        default:
+            return -1;
+    }
+}
+
+auto mobAlive(const uint32 id) -> CMobEntity*
+{
+    auto* mob = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(id, TYPE_MOB));
+    if (mob == nullptr || mob->isDead() || mob->PAI == nullptr || !mob->PAI->IsSpawned())
+    {
+        return nullptr;
+    }
+    return mob;
+}
+
+auto stepReady(CCharEntity* PChar, const ju::Step& step) -> bool
+{
+    if (step.status != ju::kAnyState && charutils::getQuestStatus(PChar, step.log, step.quest) != step.status)
+    {
+        return false;
+    }
+    if (step.preLog != ju::kNoPre && charutils::getQuestStatus(PChar, step.preLog, step.preQuest) != 2)
+    {
+        return false;
+    }
+    if (step.varEq >= 0 && charAt(PChar, step.var) != step.varEq)
+    {
+        return false;
+    }
+    if (step.varLt >= 0 && charAt(PChar, step.var) >= step.varLt)
+    {
+        return false;
+    }
+    if (step.varGe >= 0 && charAt(PChar, step.var) < step.varGe)
+    {
+        return false;
+    }
+    if (step.also != nullptr && step.alsoEq >= 0 && charAt(PChar, step.also) != step.alsoEq)
+    {
+        return false;
+    }
+    if (step.needKi != 0 && !charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(step.needKi)))
+    {
+        return false;
+    }
+    if (step.needKi2 != 0 && !charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(step.needKi2)))
+    {
+        return false;
+    }
+    if (step.lackKi != 0 && charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(step.lackKi)))
+    {
+        return false;
+    }
+    if (step.lackItem != 0 && inventoryCount(PChar, step.lackItem) > 0)
+    {
+        return false;
+    }
+    auto need = step.level;
+    if (need == ju::kLevelAdv)
+    {
+        need = settings::get<uint8>("main.ADVANCED_JOB_LEVEL");
+    }
+    if (need != 0 && PChar->GetMLevel() < need)
+    {
+        return false;
+    }
+
+    const auto  now   = static_cast<int32>(std::time(nullptr));
+    const char* clock = step.var;
+    if ((step.flags & (ju::kTimerWait | ju::kTimerLive | ju::kTimerDone)) != 0 && step.also != nullptr && step.alsoEq < 0)
+    {
+        clock = step.also;
+    }
+    const auto timed = charAt(PChar, clock);
+    if ((step.flags & ju::kTimerWait) != 0 && timed > now)
+    {
+        return false;
+    }
+    if ((step.flags & ju::kTimerLive) != 0 && (timed == 0 || timed < now))
+    {
+        return false;
+    }
+    if ((step.flags & ju::kTimerDone) != 0 && (timed == 0 || timed > now))
+    {
+        return false;
+    }
+    if ((step.flags & ju::kBitOff) != 0 && (charAt(PChar, step.var) & static_cast<int32>(step.arg)) != 0)
+    {
+        return false;
+    }
+    if ((step.flags & ju::kBitOn) != 0 && (charAt(PChar, step.var) & static_cast<int32>(step.arg)) == 0)
+    {
+        return false;
+    }
+    if ((step.flags & ju::kNight) != 0)
+    {
+        const auto vana = vanadiel_time::get_hour() * 100 + vanadiel_time::get_minute();
+        if (!(vana > 2130 || vana <= 540))
+        {
+            return false;
+        }
+    }
+    // qm2 refreshes the dew timer. While that timer is live the next row clicks qm3.
+    if (sameStep(step.name, "squire pool"))
+    {
+        const auto dew = charAt(PChar, "Quest[0][19]Timer");
+        if (dew != 0 && dew >= now)
+        {
+            return false;
+        }
+    }
+    // The fang click is the later row. Following the cat while the timer is live never clicks the bones.
+    if ((step.flags & ju::kSaber) != 0)
+    {
+        const auto fang = charAt(PChar, "Quest[2][31]Timer");
+        if (fang != 0 && fang >= now)
+        {
+            return false;
+        }
+    }
+    if (step.kind == ms::Kind::Nm && step.npc != 0 && mobAlive(step.npc) == nullptr)
+    {
+        return false;
+    }
+    if (sameStep(step.name, "spawn forger") && inventoryCount(PChar, 1151) == 0)
+    {
+        return false;
+    }
+    if (sameStep(step.name, "spawn treant") && inventoryCount(PChar, 1198) == 0)
+    {
+        return false;
+    }
+    if (sameStep(step.name, "oriental steel again") && inventoryCount(PChar, 1152) > 0)
+    {
+        return false;
+    }
+    if (sameStep(step.name, "sprig again") && inventoryCount(PChar, 1153) > 0)
+    {
+        return false;
+    }
+    return true;
+}
+
+auto rowsFor(const uint8 job) -> bool
+{
+    for (const auto& step : ju::kSteps)
+    {
+        if (step.job == job)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The sword has to be in the main hand before a finishing blow counts.
+auto wearMain(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint16 itemId) -> bool
+{
+    const auto* worn = PChar->getEquip(SLOT_MAIN);
+    if (worn != nullptr && worn->getID() == itemId)
+    {
+        return true;
+    }
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    if (bag == nullptr)
+    {
+        return false;
+    }
+    const uint8 slot = bag->SearchItem(itemId);
+    if (slot == ERROR_SLOTID)
+    {
+        return false;
+    }
+    auto  packet = makePacket<GP_CLI_COMMAND_EQUIP_SET>();
+    auto* gear   = packet->as<GP_CLI_COMMAND_EQUIP_SET>();
+    gear->PropertyItemIndex = slot;
+    gear->EquipKind         = static_cast<uint8>(SLOT_MAIN);
+    gear->Category          = static_cast<uint8>(xi::Container::Inventory);
+    send(bot, packets, *packet);
+    return false;
+}
+
+auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+{
+    if (!playerJobsOn() || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (!endgameBot(bot) || bot.citizen || bot.hourglass || bot.bag)
+    {
+        if (bot.mission && bot.mission->job)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (withRealPlayer)
+    {
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        return false;
+    }
+    if (PChar->isInEvent())
+    {
+        return bot.mission && bot.mission->job;
+    }
+    if (!usable(PChar))
+    {
+        return false;
+    }
+
+    if (bot.jobWant != 0 && jobOpen(PChar, bot.jobWant))
+    {
+        ShowInfoFmt("bots: {} unlocked {}", bot.name, jobName(bot.jobWant));
+        if (bot.mission && bot.mission->job)
+        {
+            dropTrip(bot);
+        }
+        bot.jobWant  = 0;
+        bot.jobNoted = 0;
+        bot.jobNext  = {};
+    }
+    if (!bot.mission && tick < bot.jobNext)
+    {
+        return false;
+    }
+
+    uint8 job = 0;
+    if (bot.jobWant != 0 && !jobOpen(PChar, bot.jobWant))
+    {
+        job = bot.jobWant;
+    }
+    else
+    {
+        const uint8 home = bot.plan.home != 0 ? bot.plan.home : bot.job;
+        const uint8 ids[] = { home, bot.plan.support, bot.plan.extra[0], bot.plan.extra[1] };
+        for (const auto id : ids)
+        {
+            if (id >= 7 && id < MAX_JOBTYPE && static_cast<xi::Job>(id) != xi::Job::MON && !jobOpen(PChar, id))
+            {
+                job = id;
+                break;
+            }
+        }
+    }
+    if (job == 0)
+    {
+        if (bot.mission && bot.mission->job)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    bot.jobWant = job;
+    if (!rowsFor(job))
+    {
+        if (bot.jobNoted != job)
+        {
+            ShowInfoFmt("bots: {} job {} has no unlock quest yet", bot.name, jobName(job));
+            bot.jobNoted = job;
+        }
+        bot.jobNext = tick + std::chrono::hours(1);
+        if (bot.mission && bot.mission->job)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+
+    const ju::Step* step = nullptr;
+    std::size_t     at   = 0;
+    for (std::size_t i = 0; i < std::size(ju::kSteps); ++i)
+    {
+        if (ju::kSteps[i].job != job || !stepReady(PChar, ju::kSteps[i]))
+        {
+            continue;
+        }
+        step = &ju::kSteps[i];
+        at   = i;
+        break;
+    }
+    if (step == nullptr)
+    {
+        if (bot.mission && bot.mission->job)
+        {
+            dropTrip(bot);
+        }
+        if (bot.jobNext < tick + checkGap())
+        {
+            bot.jobNext = tick + checkGap();
+        }
+        return false;
+    }
+
+    if (bot.mission && !bot.mission->job)
+    {
+        const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
+        const bool plain = bot.mission->act == MissionAct::Walk && !fighting(PChar) && !field;
+        if (!plain)
+        {
+            return false;
+        }
+        ShowInfoFmt("bots: {} pauses a mission walk for a job quest", bot.name);
+        dropTrip(bot);
+    }
+
+    uint16 needItem = 0;
+    uint16 needQty  = 0;
+    if (step->hold != 0 && inventoryCount(PChar, step->hold) < 1)
+    {
+        needItem = step->hold;
+        needQty  = 1;
+    }
+    else if (step->item0 != 0 && step->n0 > 0 && inventoryCount(PChar, step->item0) < step->n0)
+    {
+        needItem = step->item0;
+        needQty  = step->n0;
+    }
+    else if (step->item1 != 0 && step->n1 > 0 && inventoryCount(PChar, step->item1) < step->n1)
+    {
+        needItem = step->item1;
+        needQty  = step->n1;
+    }
+
+    if (!bot.mission)
+    {
+        bot.mission = MissionTrip{};
+    }
+    bot.mission->job       = true;
+    bot.mission->jobWin    = (step->flags & ju::kWin) != 0 ? step->arg : 0;
+    bot.mission->jobUpdate = (step->flags & ju::kUpdate) != 0;
+
+    if (needItem != 0)
+    {
+        if (bot.shop || bot.gather || bot.crafting || bot.fishing || bot.wantItem == needItem || bot.wantedItem == needItem)
+        {
+            return false;
+        }
+        if (PChar->PParty != nullptr)
+        {
+            leaveParty(bot, packets);
+        }
+        const auto took = seekPlayerItem(bot, packets, PChar, needItem, needQty, tick);
+        if (took < 0)
+        {
+            ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, needItem);
+            bot.jobNext = tick + std::chrono::hours(1);
+            dropTrip(bot);
+        }
+        return false;
+    }
+
+    const auto index = (step->flags & ju::kRainbow) != 0 ? static_cast<uint16>(900) : static_cast<uint16>(1000 + at);
+    const bool named = (step->flags & (ju::kKills | ju::kSaber | ju::kLeech | ju::kRainbow)) != 0;
+    if (!named && fighting(PChar) && step->kind != ms::Kind::Nm && step->kind != ms::Kind::Bcnm)
+    {
+        return false;
+    }
+    if (bot.mission->fact != index)
+    {
+        ShowInfoFmt("bots: {} job quest {}", bot.name, step->name);
+    }
+
+    if ((step->flags & ju::kKills) != 0)
+    {
+        bot.mission->fact = index;
+        if (!wearMain(bot, packets, PChar, step->item0))
+        {
+            return true;
+        }
+        if (PChar->getZone() != static_cast<xi::ZoneId>(step->zone))
+        {
+            dropFocus(bot);
+            goTo(bot, packets, PChar, tick, step->zone, spotAt(step->x, step->y, step->z), 30.0f);
+            return true;
+        }
+        if (auto* held = dynamic_cast<CMobEntity*>(PChar->GetEntity(static_cast<uint16>(bot.focusTarget & 0xFFF), TYPE_MOB));
+            held != nullptr && held->id == bot.focusTarget && !held->isDead() && held->PAI != nullptr && held->PAI->IsSpawned() &&
+            realPlayerAt(static_cast<xi::ZoneId>(step->zone), held->loc.p, kPlayerGap) == nullptr)
+        {
+            return false;
+        }
+        dropFocus(bot);
+        CMobEntity* pick = nullptr;
+        PChar->loc.zone->ForEachMob([&](CMobEntity* mob) {
+            if (pick != nullptr || mob == nullptr || mob->isDead() || mob->PAI == nullptr || !mob->PAI->IsSpawned() || mob->m_Type != xi::MobType::Normal)
+            {
+                return;
+            }
+            if (distance(PChar->loc.p, mob->loc.p) > 50.0f || realPlayerAt(static_cast<xi::ZoneId>(step->zone), mob->loc.p, kPlayerGap) != nullptr)
+            {
+                return;
+            }
+            pick = mob;
+        });
+        if (pick == nullptr)
+        {
+            goTo(bot, packets, PChar, tick, step->zone, spotAt(step->x, step->y, step->z), 30.0f);
+            return true;
+        }
+        bot.focusTarget = pick->id;
+        return false;
+    }
+
+    if ((step->flags & ju::kSaber) != 0)
+    {
+        bot.mission->fact = index;
+        dropFocus(bot);
+        if (fighting(PChar))
+        {
+            disengage(bot, packets);
+        }
+        auto*      mob     = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(step->arg, TYPE_MOB));
+        const bool spawned = mob != nullptr && mob->PAI != nullptr && mob->PAI->IsSpawned() && !mob->isDead();
+        if (!spawned)
+        {
+            const std::vector<Peer> peers;
+            return runFact(bot, packets, PChar, tick, jobFactRows()[at], peers);
+        }
+        if (PChar->getZone() != mob->getZone() || distance(PChar->loc.p, mob->loc.p) > 28.0f)
+        {
+            goTo(bot, packets, PChar, tick, static_cast<uint16>(mob->getZone()), mob->loc.p, 20.0f);
+        }
+        return true;
+    }
+
+    if ((step->flags & ju::kLeech) != 0)
+    {
+        bot.mission->fact = index;
+        const bool here  = PChar->getZone() == static_cast<xi::ZoneId>(step->zone);
+        CMobEntity* live = nullptr;
+        if (here)
+        {
+            for (uint32 i = 0; i < 3; ++i)
+            {
+                auto* mob = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(step->arg + i, TYPE_MOB));
+                if (mob == nullptr || mob->getZone() != PChar->getZone() || mob->PAI == nullptr || !mob->PAI->IsSpawned() || mob->isDead())
+                {
+                    continue;
+                }
+                live = mob;
+                break;
+            }
+        }
+        // One living leech is the fight. None up: the same trigger either spawns them or takes the coral.
+        if (here && live != nullptr)
+        {
+            if (realPlayerAt(static_cast<xi::ZoneId>(step->zone), live->loc.p, kPlayerGap) != nullptr)
+            {
+                dropFocus(bot);
+                auto away = live->loc.p;
+                away.x += 20.0f;
+                goTo(bot, packets, PChar, tick, step->zone, away, kStand);
+                return true;
+            }
+            if (distance(PChar->loc.p, live->loc.p) > 30.0f)
+            {
+                goTo(bot, packets, PChar, tick, step->zone, live->loc.p, 20.0f);
+                return true;
+            }
+            bot.focusTarget = live->id;
+            return false;
+        }
+        dropFocus(bot);
+        const std::vector<Peer> peers;
+        return runFact(bot, packets, PChar, tick, jobFactRows()[at], peers);
+    }
+
+    if ((step->flags & ju::kRainbow) != 0)
+    {
+        const auto        light = static_cast<uint32>(charAt(PChar, "Quest[2][75]Light"));
+        const ju::Rainbow* pick  = nullptr;
+        for (const auto& row : ju::kRainbows)
+        {
+            auto* zone = zoneutils::GetZone(static_cast<xi::ZoneId>(row.zone));
+            const int bit = weatherBit(zone);
+            if (bit >= 0 && (light & (1u << bit)) == 0)
+            {
+                pick = &row;
+                break;
+            }
+        }
+        if (pick == nullptr)
+        {
+            pick = &ju::kRainbows[0];
+        }
+        auto* fact = jobRainbow();
+        if (fact->zone != pick->zone)
+        {
+            bot.mission->looked     = false;
+            bot.mission->acted      = false;
+            bot.mission->jobUpdated = false;
+            bot.mission->expectCsid = pick->csid;
+        }
+        fact->zone = pick->zone;
+        fact->csid = pick->csid;
+        fact->x    = pick->x;
+        fact->y    = pick->y;
+        fact->z    = pick->z;
+        bot.mission->jobUpdate = true;
+        const std::vector<Peer> peers;
+        return runFact(bot, packets, PChar, tick, *fact, peers);
+    }
+
+    const std::vector<Peer> peers;
+    return runFact(bot, packets, PChar, tick, jobFactRows()[at], peers);
+}
+
 } // namespace
 
 auto missionHoldsEntry(CCharEntity* PChar) -> bool
@@ -3948,8 +4661,17 @@ auto missionHoldsEntry(CCharEntity* PChar) -> bool
     return holdsEntry(PChar);
 }
 
+auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+{
+    return jobUnlock(bot, packets, PChar, withRealPlayer, tick);
+}
+
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
+    if (bot.mission && bot.mission->job)
+    {
+        return false;
+    }
     if (!missionsOn())
     {
         if (bot.mission)

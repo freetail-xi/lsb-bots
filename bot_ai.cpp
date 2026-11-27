@@ -8343,7 +8343,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
     // A turn-in trip already started. A mission can wait until that shop, synth, or hunt finishes.
-    if (bot.bagSeek == 0 && onMission(bot, packets, PChar, hourglassReal, tick))
+    // A job unlock uses the same runner. It goes first, and a job trip is not a nation mission.
+    if (playerJobsOn() && onJobUnlock(bot, packets, PChar, hourglassReal, tick))
+    {
+        return;
+    }
+    if (bot.bagSeek == 0 && !(bot.mission && bot.mission->job) && onMission(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }

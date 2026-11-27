@@ -1,0 +1,14 @@
+{
+  "name": "player-jobs",
+  "note": "Before the run: PLAYER_JOBS on, and KEY_BOTS or JP_BOTS on so there is a key bot. That key bot's home job is PLD, and PLD is still locked. A pool bot is online in the same area. The first squire step needs no level, so the key bot logs the quest as soon as it starts walking to Balasiel. A pool bot never logs a job quest. A separate run with PLAYER_JOBS left off has no 'job quest' line at all: a job change still unlocks the job at level 1 and does not walk to an NPC.",
+  "vars": {},
+  "steps": [
+    {
+      "name": "a key bot starts the paladin unlock at the real NPC",
+      "do": "server_log",
+      "expect": "bots: .+ job quest squire accept",
+      "timeout": 900,
+      "on_fail": "stop"
+    }
+  ]
+}
