@@ -218,6 +218,12 @@ inline auto playerItemsOn() -> bool
     return settingOr<bool>("bots.PLAYER_ITEMS", false);
 }
 
+// Battlefield registration and the fight. false sends no Ghelsba or burning-circle talk; Sandy 1-3 waits at the door. Needs MISSIONS.
+inline auto missionBcnmOn() -> bool
+{
+    return missionsOn() && settingOr<bool>("bots.MISSION_BCNM", false);
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {
@@ -619,7 +625,8 @@ struct MissionTrip
     bool              seenInit{};
     bool              acted{};
     bool              looked{};
-    bool              registered{}; // 0x05C has been sent for the Ghelsba menu
+    bool              registered{}; // 0x05C has been sent for this entrance menu
+    bool              bcnmLogged{}; // the win or loss line for this entry has been printed
     bool              acceptLogged{};
     bool              completeLogged{};
     bool              farmNoted{};
@@ -731,6 +738,10 @@ struct Bot
     timer::time_point           hourglassNext{};  // next eligibility check, or the end of a failure cooldown
     std::optional<MissionTrip>  mission;          // empty when this bot is not walking a nation mission
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
+    uint16                      bcnmLossId{};     // battlefield id the loss window belongs to
+    uint8                       bcnmLosses{};     // losses of that battlefield inside the hour, including the first
+    timer::time_point           bcnmLossAt{};     // the first of those losses; two retries, then not until an hour later
+    timer::time_point           bcnmRestUntil{};  // camp until this after a loss
     uint16                      rankSeenHave{ 0xFFFF }; // last logged rank points; 0xFFFF has not been logged
     uint16                      rankSeenNeed{ 0xFFFF };
     bool                        rankHold{};       // inventory has crystals this bot can still donate
@@ -986,6 +997,8 @@ auto hourglassWantsVial(const CCharEntity* PChar) -> bool;
 // bot_mission.cpp. True while the trip owns this tick. missionFinish claims a mission cutscene before finishEvent.
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+// True when this character must not talk their way into the party's battlefield. followIn stays put.
+auto missionHoldsEntry(CCharEntity* PChar) -> bool;
 auto missionFarmSpot(CCharEntity* PChar, uint16 itemId) -> std::optional<MissionFarmSpot>;
 auto missionBot(uint32 charId) -> Bot*; // this tick's online bot, or null. Valid only while setLootBots is in effect.
 void setLootBots(std::vector<Bot>& online); // this tick's online bots, so one of them can lot a passed drop

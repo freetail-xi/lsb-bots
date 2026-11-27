@@ -950,6 +950,14 @@ auto followIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* 
     {
         return false;
     }
+    if (missionHoldsEntry(PChar))
+    {
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        return true;
+    }
 
     auto* PDoor = bot.entranceId != 0 ? PChar->GetEntity(bot.entranceTargid, TYPE_NPC) : nullptr;
     if (PDoor == nullptr || PDoor->id != bot.entranceId || bot.entryTries >= kEntryTries ||
@@ -7271,6 +7279,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     if (PChar->isDead())
     {
+        if (PChar->isInEvent() && PChar->currentEvent != nullptr)
+        {
+            const auto id = PChar->currentEvent->eventId;
+            if (id == 32001 || id == 32002 || id == 32003 || id == 32004 || id == 32005)
+            {
+                missionFinish(bot, packets, PChar, tick);
+            }
+        }
         if (bot.gather)
         {
             // The body is still in the zone, so the cutscene can be ended. Homepoint is sent further down.
