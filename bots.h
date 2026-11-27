@@ -198,6 +198,14 @@ inline auto missionRankFarmMinutes() -> uint32
     return settingOr<uint32>("bots.MISSION_RANK_FARM_MINUTES", 60);
 }
 
+// How often a key bot looks up its next mission step, a farm spawn, or the party around that step.
+// A trip that is already walking still moves every tick. 0 is treated as 30.
+inline auto missionCheckSeconds() -> uint32
+{
+    const auto seconds = settingOr<uint32>("bots.MISSION_CHECK_SECONDS", 30);
+    return seconds == 0 ? 30 : seconds;
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {
@@ -606,6 +614,7 @@ struct MissionTrip
     bool              rank{};          // crystal donation, not a mission step
     timer::time_point rankFarm{};      // when this crystal hunt started; unset while walking to the guard
     timer::time_point rankPause{};     // a real player joined during the hunt; the clock waits
+    timer::time_point farmScan{};      // last missionFarmSpot lookup; the spawn is reused until this ages out
     uint8             hops{};
     timer::time_point leftAt{};
     timer::time_point actedAt{};
@@ -1129,6 +1138,13 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, bool travellin
 auto followOrder(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
 
 void travel(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos);
+
+// Disappear, a zone request, or no zone yet. A character in that state is not invited.
+auto charZoning(const CCharEntity* PChar) -> bool;
+
+// True when charId is already in the leader's party or alliance. The in-memory list drops a
+// member for the zone change; accounts_parties still has the row, and that row is checked too.
+auto groupedWith(const CCharEntity* PLeader, uint32 charId) -> bool;
 void dropOuting(uint32 charId); // the head-out stored under this leader; cleared when they log out
 
 // Party level band. LEVEL_WINDOW is logins and balance only; invites use this.

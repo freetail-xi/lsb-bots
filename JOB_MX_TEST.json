@@ -1,0 +1,16 @@
+{
+  "name": "mission-live-fixes",
+  "note": "Before the run: MISSIONS, KEY_BOTS, JP_BOTS, ALLIANCE, and KEY_ALLIANCE on. Ddd stays logged in for the whole step. The server_log step is a negative check. It waits 900 seconds for a zone-loop line or a duplicate accounts_parties insert. A timeout means neither appeared, which is the pass. A match is a failure. If the runner treats a timeout as a failure, read the server log for those two patterns over the same 15 minutes; JOB_MX_NOTES.md describes that.",
+  "vars": {
+    "me": "Ddd"
+  },
+  "steps": [
+    {
+      "name": "15 minutes online with no zone loop and no duplicate party insert",
+      "do": "server_log",
+      "expect": "bots: .* zone loop \\(|Duplicate entry '",
+      "timeout": 900,
+      "on_fail": "continue"
+    }
+  ]
+}
