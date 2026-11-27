@@ -224,6 +224,12 @@ inline auto missionBcnmOn() -> bool
     return missionsOn() && settingOr<bool>("bots.MISSION_BCNM", false);
 }
 
+// 3-1 through 5-2, ending at rank 6. The Qu'Bia and Shadow Lord fights use the BCNM runner.
+inline auto missionToRank6On() -> bool
+{
+    return missionAbroadOn() && missionBcnmOn() && settingOr<bool>("bots.MISSION_TO_RANK6", false);
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {

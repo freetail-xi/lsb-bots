@@ -5,12 +5,15 @@
 // MISSION_ABROAD adds 2-1 and Journey Abroad talks and trades, and stops at the foreign BCNM.
 // MISSION_BCNM registers that BCNM, fights it, and finishes the win. The same runner is the
 // Ghelsba door. Off, neither talk is sent, and Sandy 1-3 waits at the Hut Door.
+// MISSION_TO_RANK6 adds 3-1, 3-3, Magicite, 5-1, and 5-2, including Qu'Bia and the
+// Shadow Lord. It does not start the Zilart mission the 5-2 finish adds.
 //
 //   Mission state is only read. Gil, key items, and rank change inside the event finishes
 //   the client packets reach. Nothing is granted from here. MISSIONS false drops a trip
 //   and leaves every other bot alone. MISSION_RANK false skips the crystal trip only.
 //   MISSION_ABROAD false leaves 2-1 and 2-3 out of the chain. MISSION_BCNM false leaves
-//   the registration packet unsent. A cutscene that is already open is still finished.
+//   the registration packet unsent. MISSION_TO_RANK6 false leaves 3-1 through 5-2 out
+//   of the chain. A cutscene that is already open is still finished.
 //
 
 #include "bots.h"
@@ -50,6 +53,9 @@
 #include "map/treasure_pool.h"
 #include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
+#include "map/zone.h"
+
+#include "common/vana_time.h"
 
 #include <algorithm>
 #include <chrono>
@@ -149,6 +155,80 @@ constexpr ms::FactId kWindyAbroad[] = {
     ms::FactId::WindyHalver502,   ms::FactId::WindyVatgit,      ms::FactId::WindyKasaroro550, ms::FactId::WindyPatt256,
     ms::FactId::WindyPius28,      ms::FactId::WindyGrohm426,    ms::FactId::WindyWaitWaugh,   ms::FactId::WindyPatt257,
     ms::FactId::WindyKupipi101,
+};
+
+// 1-1 through 5-2. Walked only while MISSION_TO_RANK6 is on. The abroad steps stay first.
+constexpr ms::FactId kSandyRank6[] = {
+    ms::FactId::SandyAccept11,    ms::FactId::SandyFarm11,      ms::FactId::SandyTrade11,     ms::FactId::SandyAccept12,
+    ms::FactId::SandyTomb12,      ms::FactId::SandyFarm12,      ms::FactId::SandyTrade12,     ms::FactId::SandyAccept13,
+    ms::FactId::SandyArnau13,     ms::FactId::SandyBcnm13,      ms::FactId::SandyDoor13,      ms::FactId::SandyFinish13,
+    ms::FactId::SandyAccept21,    ms::FactId::SandyGalai21,     ms::FactId::SandyEqueso21,    ms::FactId::SandyDeauf21,
+    ms::FactId::SandyVico21,      ms::FactId::SandyLauri21,     ms::FactId::SandyNarve21,     ms::FactId::SandyRuillont21,
+    ms::FactId::SandySwordG21,    ms::FactId::SandySwordE21,    ms::FactId::SandySwordD21,    ms::FactId::SandySwordTrade21,
+    ms::FactId::SandyCert21,      ms::FactId::SandyTurnin21,    ms::FactId::SandyAccept23,    ms::FactId::SandyHalver505,
+    ms::FactId::SandySavae204,    ms::FactId::SandyMourices448, ms::FactId::SandyPius355,     ms::FactId::SandyGrohm423,
+    ms::FactId::SandyGrohm425,    ms::FactId::SandySand,        ms::FactId::SandyOut,         ms::FactId::SandyIn,
+    ms::FactId::SandyGravel,      ms::FactId::SandySeam,        ms::FactId::SandyPick,        ms::FactId::SandyMourices462,
+    ms::FactId::SandyKupipi242,   ms::FactId::SandyWaitBalgas,  ms::FactId::SandyMourices467, ms::FactId::SandyHeavens42,   ms::FactId::SandyKupipi238,
+    ms::FactId::SandyUu42,        ms::FactId::SandyShields,     ms::FactId::SandyMourices457, ms::FactId::SandySavae206,
+    ms::FactId::SandyPius28,      ms::FactId::SandyGrohm426,    ms::FactId::SandyWaitWaugh,   ms::FactId::SandySavae207,
+    ms::FactId::SandyHalver507,
+    ms::FactId::SandyAccept31,    ms::FactId::SandyDoor553,     ms::FactId::SandyDavoi31,     ms::FactId::SandyQuemaricond,
+    ms::FactId::SandyDoor554,     ms::FactId::SandyAccept33,    ms::FactId::SandyHalver508,   ms::FactId::SandyHall537,
+    ms::FactId::SandyNelcabrit42, ms::FactId::SandyKey33,       ms::FactId::SandyTrade541,    ms::FactId::SandyTalk541,
+    ms::FactId::SandyEmbassy39,   ms::FactId::SandyDoor130,     ms::FactId::SandyChamber128,  ms::FactId::SandyAldo152,
+    ms::FactId::SandyOptistone,   ms::FactId::SandyOrastone,    ms::FactId::SandyAurastone,   ms::FactId::SandyChamber60,
+    ms::FactId::SandyNelcabrit36, ms::FactId::SandyAccept51,    ms::FactId::SandyHalver533,   ms::FactId::SandyFeiyin,
+    ms::FactId::SandyWaitQubia,   ms::FactId::SandyHalver534,   ms::FactId::SandyAccept52,    ms::FactId::SandyHalver546,
+    ms::FactId::SandyPrince547,   ms::FactId::SandyThrone6,     ms::FactId::SandyWaitLord,    ms::FactId::SandyThrone7,
+    ms::FactId::SandyHalver548,
+};
+
+constexpr ms::FactId kBastokRank6[] = {
+    ms::FactId::BastokAccept11,   ms::FactId::BastokReport11,   ms::FactId::BastokNaji11,     ms::FactId::BastokAccept12,
+    ms::FactId::BastokCid12,      ms::FactId::BastokGeyser12,   ms::FactId::BastokCidDone12,  ms::FactId::BastokAccept13,
+    ms::FactId::BastokFarm13,     ms::FactId::BastokTrade13,    ms::FactId::BastokAccept21,   ms::FactId::BastokCid505,
+    ms::FactId::BastokFade21,     ms::FactId::BastokCid506,     ms::FactId::BastokAyame21,    ms::FactId::BastokAccept23,
+    ms::FactId::BastokNaji713,    ms::FactId::BastokBaraka581,  ms::FactId::BastokMelek48,    ms::FactId::BastokHelaku536,
+    ms::FactId::BastokHalver501,  ms::FactId::BastokVatgit,     ms::FactId::BastokHelaku543,  ms::FactId::BastokMelek61,
+    ms::FactId::BastokKupipi242,  ms::FactId::BastokWaitBalgas, ms::FactId::BastokMelek66,    ms::FactId::BastokHeavens42,  ms::FactId::BastokKupipi239,
+    ms::FactId::BastokGold53,     ms::FactId::BastokUu40,       ms::FactId::BastokKnife,      ms::FactId::BastokKnifeTrade,
+    ms::FactId::BastokMelek55,    ms::FactId::BastokHelaku537,  ms::FactId::BastokHalver503,  ms::FactId::BastokWaitHorlais,
+    ms::FactId::BastokHelaku545,  ms::FactId::BastokNaji714,
+    ms::FactId::BastokAccept31,   ms::FactId::BastokIron715,    ms::FactId::BastokBeadeaux,   ms::FactId::BastokQuadav,
+    ms::FactId::BastokPashhow,    ms::FactId::BastokAccept33,   ms::FactId::BastokLucius322,  ms::FactId::BastokGoggehn41,
+    ms::FactId::BastokKey33,      ms::FactId::BastokTrade542,   ms::FactId::BastokTalk542,    ms::FactId::BastokEmbassy38,
+    ms::FactId::BastokDoor129,    ms::FactId::BastokChamber128, ms::FactId::BastokAldo152,    ms::FactId::BastokOptistone,
+    ms::FactId::BastokOrastone,   ms::FactId::BastokAurastone,  ms::FactId::BastokChamber60,  ms::FactId::BastokGoggehn35,
+    ms::FactId::BastokNaji720,    ms::FactId::BastokFeiyin,     ms::FactId::BastokWaitQubia,  ms::FactId::BastokNaji722,
+    ms::FactId::BastokAccept52,   ms::FactId::BastokKarst602,   ms::FactId::BastokThrone6,    ms::FactId::BastokWaitLord,
+    ms::FactId::BastokThrone7,    ms::FactId::BastokDoor603,
+};
+
+constexpr ms::FactId kWindyRank6[] = {
+    ms::FactId::WindyAccept11,    ms::FactId::WindyHakkuru11,   ms::FactId::WindyGate11,      ms::FactId::WindyGizmo11,
+    ms::FactId::WindyOrb11,       ms::FactId::WindyAccept12,    ms::FactId::WindyApururu12,   ms::FactId::WindyPore12,
+    ms::FactId::WindyPlace12,     ms::FactId::WindyStar12,      ms::FactId::WindyCollect12,   ms::FactId::WindyZone12,
+    ms::FactId::WindyDone12,      ms::FactId::WindyAccept13,    ms::FactId::WindyLeepe13,     ms::FactId::WindyFood13,
+    ms::FactId::WindyDrink13,     ms::FactId::WindyRoof13,      ms::FactId::WindyFinish13,    ms::FactId::WindyAccept21,
+    ms::FactId::WindyTosuka160,   ms::FactId::WindyNanaa165,    ms::FactId::WindyRock21,      ms::FactId::WindyNanaa169,
+    ms::FactId::WindyDoor5ca,     ms::FactId::WindyDoor6n2,     ms::FactId::WindyTosuka168,   ms::FactId::WindyAccept23,
+    ms::FactId::WindyKupipi95,    ms::FactId::WindyPatt254,     ms::FactId::WindyHeruze582,   ms::FactId::WindyPius355,
+    ms::FactId::WindyGrohm423,    ms::FactId::WindyGrohm425,    ms::FactId::WindySand,        ms::FactId::WindyOut,
+    ms::FactId::WindyIn,          ms::FactId::WindyGravel,      ms::FactId::WindySeam,        ms::FactId::WindyPick,
+    ms::FactId::WindyKasaroro547, ms::FactId::WindyHalver504,   ms::FactId::WindyWaitHorlais, ms::FactId::WindyKasaroro551,
+    ms::FactId::WindyKasaroro546, ms::FactId::WindyHalver502,   ms::FactId::WindyVatgit,      ms::FactId::WindyKasaroro550,
+    ms::FactId::WindyPatt256,     ms::FactId::WindyPius28,      ms::FactId::WindyGrohm426,    ms::FactId::WindyWaitWaugh,
+    ms::FactId::WindyPatt257,     ms::FactId::WindyKupipi101,
+    ms::FactId::WindyAccept31,    ms::FactId::WindyKupipi103,   ms::FactId::WindyRhy107,      ms::FactId::WindyHakkuru147,
+    ms::FactId::WindyTrap,        ms::FactId::WindyRhy114,      ms::FactId::WindyAccept33,    ms::FactId::WindyChambers153,
+    ms::FactId::WindyPakh43,      ms::FactId::WindyKey33,       ms::FactId::WindyTrade540,    ms::FactId::WindyTalk540,
+    ms::FactId::WindyPakh141,     ms::FactId::WindyEmbassy40,   ms::FactId::WindyDoor131,     ms::FactId::WindyChamber128,
+    ms::FactId::WindyAldo152,     ms::FactId::WindyOptistone,   ms::FactId::WindyOrastone,    ms::FactId::WindyAurastone,
+    ms::FactId::WindyChamber60,   ms::FactId::WindyPakh37,      ms::FactId::WindySeal166,     ms::FactId::WindySeal190,
+    ms::FactId::WindyFeiyin,      ms::FactId::WindyWaitQubia,   ms::FactId::WindySeal192,     ms::FactId::WindyAccept52,
+    ms::FactId::WindySummons214,  ms::FactId::WindyThrone6,     ms::FactId::WindyWaitLord,    ms::FactId::WindyThrone7,
+    ms::FactId::WindyReturn215,   ms::FactId::WindySeal216,
 };
 
 enum class Step : uint8
@@ -336,6 +416,9 @@ auto gateOpen(CCharEntity* PChar, const ms::Fact& fact) -> bool
         case 3: return holding(PChar, fact) && empty;
         case 4: return holding(PChar, fact) && inventoryCount(PChar, ms::kItemGravel) == 0 && empty;
         case 5: return inventoryCount(PChar, ms::kItemPick) == 0 && inventoryCount(PChar, ms::kItemGravel) == 0 && empty;
+        case 6: // even Vanadiel day is checked at the Oztroja handle, so the step stays current
+        case 7: // the Qulun key items are checked before the walk, so the step stays current
+            return true;
         default: return false;
     }
 }
@@ -358,7 +441,7 @@ auto fightStep(const ms::Kind kind) -> bool
     {
         return true;
     }
-    return kind == ms::Kind::Farm || kind == ms::Kind::Bcnm || kind == ms::Kind::Nm;
+    return kind == ms::Kind::Farm || kind == ms::Kind::Bcnm || kind == ms::Kind::Nm || kind == ms::Kind::Slay;
 }
 
 auto ready(CCharEntity* PChar, const ms::Fact& fact) -> bool
@@ -386,21 +469,32 @@ auto ready(CCharEntity* PChar, const ms::Fact& fact) -> bool
                 return false;
             }
         }
-        // Rank 2 must already hold the bar. A higher rank skips it. Rank 1 cannot take these.
-        if (fact.mission == 3 || fact.mission == 5)
+        // The rank that offers the mission must already hold the bar. A higher rank skips the points.
+        // Magicite and 5-1 are offered only at that rank exactly.
+        struct Need
         {
-            const auto rank = PChar->profile.rank[fact.nation];
-            if (rank < 2)
+            uint8  mission;
+            uint8  rank;
+            uint16 crystals;
+        };
+        constexpr Need kAccept[] = {
+            { 3, 2, 9 }, { 5, 2, 42 }, { 10, 3, 12 }, { 12, 3, 48 }, { 13, 4, 36 }, { 14, 5, 0 }, { 15, 5, 44 },
+        };
+        for (const auto& row : kAccept)
+        {
+            if (row.mission != fact.mission)
+            {
+                continue;
+            }
+            const auto rank  = PChar->profile.rank[fact.nation];
+            const bool exact = fact.mission == 13 || fact.mission == 14;
+            if (exact ? rank != row.rank : rank < row.rank)
             {
                 return false;
             }
-            if (rank == 2)
+            if (rank == row.rank && row.crystals != 0 && PChar->profile.rankpoints < pointsFor(rank, row.crystals))
             {
-                const auto crystals = fact.mission == 3 ? static_cast<uint16>(9) : static_cast<uint16>(42);
-                if (PChar->profile.rankpoints < pointsFor(rank, crystals))
-                {
-                    return false;
-                }
+                return false;
             }
         }
     }
@@ -415,6 +509,16 @@ auto ready(CCharEntity* PChar, const ms::Fact& fact) -> bool
         return false;
     }
     if (fact.statusLt != 0 && status >= fact.statusLt)
+    {
+        return false;
+    }
+    if (fact.statusGe != 0 && status < fact.statusGe)
+    {
+        return false;
+    }
+    // The audience chamber takes the three stones together. One missing stone is not this step.
+    if (fact.csid == 60 && fact.mission == 13 &&
+        (!hasKi(PChar, ms::kKiOpti) || !hasKi(PChar, ms::kKiAura) || !hasKi(PChar, ms::kKiOra)))
     {
         return false;
     }
@@ -464,6 +568,16 @@ auto ready(CCharEntity* PChar, const ms::Fact& fact) -> bool
 
 auto chainFor(const uint8 nation) -> std::pair<const ms::FactId*, std::size_t>
 {
+    if (missionToRank6On())
+    {
+        switch (nation)
+        {
+            case 0: return { kSandyRank6, std::size(kSandyRank6) };
+            case 1: return { kBastokRank6, std::size(kBastokRank6) };
+            case 2: return { kWindyRank6, std::size(kWindyRank6) };
+            default: return { nullptr, 0 };
+        }
+    }
     if (missionAbroadOn())
     {
         switch (nation)
@@ -610,7 +724,7 @@ auto missingItem(CCharEntity* PChar, const ms::Fact& fact) -> uint16
 auto missionDrop(const uint16 id) -> bool
 {
     return id == ms::kItemAxe || id == ms::kItemScales || id == ms::kItemFetichHead || id == ms::kItemFetichTorso || id == ms::kItemFetichArms ||
-           id == ms::kItemFetichLegs || id == ms::kItemShield || id == ms::kItemKnife;
+           id == ms::kItemFetichLegs || id == ms::kItemShield || id == ms::kItemKnife || id == ms::kItemKey;
 }
 
 auto shortOf(CCharEntity* PChar, const uint16 itemId) -> bool
@@ -712,6 +826,10 @@ void noteMission(Bot& bot, CCharEntity* PChar)
     if (cur == ms::kMissionNone && prev != ms::kMissionNone && prev < 64 && missionLog(PChar, trip.nation).complete[prev])
     {
         ShowInfoFmt("bots: {} mission complete {} {}", bot.name, nationWord(trip.nation), prev);
+        if (prev == 15 && PChar->profile.rank[trip.nation] == 6)
+        {
+            ShowInfoFmt("bots: {} rank 6", bot.name);
+        }
     }
 }
 
@@ -1219,7 +1337,7 @@ auto livingMob(CCharEntity* PChar, const uint32 id) -> CBattleEntity*
     return mob;
 }
 
-// A battlefield the runner knows how to enter. Stage (e) adds a row and the chain facts.
+// A battlefield the runner knows how to enter. Qu'Bia and the Shadow Lord are the rank-6 rows.
 // parent 0 is a normal zone: travel() to the entrance. Otherwise travel() stops in the parent
 // and 0x05E takes the zoneline. travel() is never aimed at the battlefield map.
 constexpr uint8 kGateEq   = 1;
@@ -1264,7 +1382,7 @@ struct Circle
     uint8       minPlayers;
     uint8       levelCap; // 0: main.MAX_LEVEL
     uint8       nFacts;
-    ms::FactId  facts[2];
+    ms::FactId  facts[3];
     Rule        registrant[2];
     Rule        helper[2];
     ExitNpc     exits[3];
@@ -1297,7 +1415,45 @@ constexpr Circle kCircles[] = {
       { { 0, 9, 0, ms::kKiDark, kGateKey }, { 1, 9, 0, ms::kKiDark, kGateKey } },
       { { kOwn, 5, 0, 0, kGateDone }, {} },
       { { 17375823u, -139.043f, 55.885f, -140.739f }, { 17375824u, 21.007f, -4.114f, 59.248f }, { 17375825u, 180.940f, -64.114f, 259.256f } } },
+    { "rank 5 qubia", 512, 206, 17621587u, -213.708f, -24.624f, 20.092f, 204, packLine('z', '5', 'o', '2'), 244.965f, -26.953f, 59.998f, 0, 0, 1, 0, 3,
+      { ms::FactId::SandyWaitQubia, ms::FactId::BastokWaitQubia, ms::FactId::WindyWaitQubia },
+      { { kOwn, 14, 11, 0, kGateEq }, {} },
+      { { kOwn, 14, 0, 0, kGateDone }, {} },
+      { { 17621588u, -399.882f, -199.500f, 496.178f }, { 17621589u, 0.015f, 0.499f, 96.205f }, { 17621590u, 399.915f, 200.499f, -303.828f } } },
+    { "shadow lord", 160, 165, 17453301u, -115.849f, -8.657f, 0.000f, 162, packLine('z', '4', 'i', '2'), -559.607f, -72.731f, 59.959f, 0, 0, 1, 0, 3,
+      { ms::FactId::SandyWaitLord, ms::FactId::BastokWaitLord, ms::FactId::WindyWaitLord },
+      { { kOwn, 15, 3, 0, kGateEq }, {} },
+      { { kOwn, 15, 0, 0, kGateDone }, { kOwn, 15, 3, 0, kGateGe } },
+      { { 17453302u, -435.850f, -169.650f, -240.000f }, { 17453303u, -755.849f, -409.650f, -480.000f }, { 17453304u, -1075.849f, -649.650f, -720.000f } } },
 };
+
+// Parent zonelines for the two battlefield maps. travel() is never aimed at either zone.
+struct MapDoor
+{
+    uint16 zone;
+    uint16 parent;
+    uint32 line;
+    float  lx;
+    float  ly;
+    float  lz;
+};
+
+constexpr MapDoor kMaps[] = {
+    { 206, 204, packLine('z', '5', 'o', '2'), 244.965f, -26.953f, 59.998f },
+    { 165, 162, packLine('z', '4', 'i', '2'), -559.607f, -72.731f, 59.959f },
+};
+
+auto mapFor(const uint16 zone) -> const MapDoor*
+{
+    for (const auto& row : kMaps)
+    {
+        if (row.zone == zone)
+        {
+            return &row;
+        }
+    }
+    return nullptr;
+}
 
 auto leaderChar(CCharEntity* PChar) -> CCharEntity*;
 
@@ -1664,6 +1820,60 @@ auto approachCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     return Step::Moving;
 }
 
+// Same parent-line entry as a circle, then walk to the NPC. Used for the throne-room door and a
+// zone-in that must not travel() onto the map.
+auto approachMap(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const MapDoor& map, const position_t& at) -> Step
+{
+    auto&      trip = *bot.mission;
+    const auto zone = static_cast<xi::ZoneId>(map.zone);
+    if (PChar->getZone() == zone)
+    {
+        trip.leftAt = {};
+        if (distance(PChar->loc.p, at) > kStand)
+        {
+            walkTo(PChar, at, kStand, tick, "mission");
+            return Step::Moving;
+        }
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        return Step::Arrived;
+    }
+    const auto parent = static_cast<xi::ZoneId>(map.parent);
+    const auto line   = spotAt(map.lx, map.ly, map.lz);
+    if (PChar->getZone() != parent)
+    {
+        return goTo(bot, PChar, tick, map.parent, line, 4.0f);
+    }
+    if (zoning(PChar))
+    {
+        return Step::Moving;
+    }
+    if (distance(PChar->loc.p, line) > 4.0f)
+    {
+        walkTo(PChar, line, 4.0f, tick, "mission");
+        return Step::Moving;
+    }
+    if (trip.leftAt != timer::time_point{})
+    {
+        if (tick - trip.leftAt < kEventWait)
+        {
+            return Step::Moving;
+        }
+        trip.leftAt = {};
+        if (trip.hops >= 1)
+        {
+            stopTrip(bot, tick, "no path");
+            return Step::Stopped;
+        }
+        trip.hops++;
+    }
+    sendZoneLine(bot, packets, PChar, map.line);
+    trip.leftAt = tick;
+    return Step::Moving;
+}
+
 auto leaderOnCircle(CCharEntity* PChar) -> const Circle*
 {
     auto* lead = leaderChar(PChar);
@@ -1827,6 +2037,18 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         return true;
     }
 
+    // Throne Room cs 7 gives the Shadow Fragment. The win cutscene does not. Claim it even when the
+    // trip still expects the battlefield event, so it is not cancelled as an unknown cutscene.
+    if (eventId == 7)
+    {
+        const auto nation = nationId(PChar);
+        if (nation <= 2 && missionLog(PChar, nation).current == 15 && missionStatus(PChar, nation) == 3 &&
+            PChar->getCharVar(fmt::format("Mission[{}][15]PostBattle", nation)) == 1)
+        {
+            return finishKnown(bot, packets, PChar, 0);
+        }
+    }
+
     // The seam rolls gravel (43) or a broken pick (47), and the lid can refuse a full bin (20, 21).
     const bool seam = trip.expectCsid == 43 && (eventId == 47 || eventId == 51 || eventId == 53 || eventId == 32);
     const bool lid  = trip.expectCsid == 19 && (eventId == 20 || eventId == 21);
@@ -1908,9 +2130,30 @@ auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
 auto walkNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const uint16 zone, const position_t& at, const uint32 npc, const bool trade) -> bool
 {
     auto& trip = *bot.mission;
+    // The Aurastone is behind the Qulun door. travel() onto it would skip the door, so stop here
+    // until the two Beadeaux key items are already held. Do not log "mission stopped".
+    if (fact.gate == 7 && (!hasKi(PChar, ms::kKiRosary) || !hasKi(PChar, ms::kKiNecklace)))
+    {
+        ShowInfoFmt("bots: {} mission blocked: Qulun Dome door (needs Beadeaux quests)", bot.name);
+        dropTrip(bot);
+        bot.missionNext = tick + std::chrono::hours(1);
+        return true;
+    }
+    // Castle Oztroja's trap handle opens on an even Vanadiel day. Wait and try the same step again.
+    if (fact.gate == 6 && vanadiel_time::get_yearday() % 2 != 0)
+    {
+        if (!trip.farmNoted)
+        {
+            ShowInfoFmt("bots: {} mission waiting on oztroja trap", bot.name);
+            trip.farmNoted = true;
+        }
+        return true;
+    }
     trip.expectCsid = fact.csid;
     trip.option     = fact.option;
-    const auto step = goTo(bot, PChar, tick, zone, at, kStand);
+    const auto within = fact.gate == 6 ? 0.8f : kStand;
+    const auto* map   = mapFor(zone);
+    const auto  step  = map != nullptr ? approachMap(bot, packets, PChar, tick, *map, at) : goTo(bot, PChar, tick, zone, at, within);
     if (step != Step::Arrived)
     {
         return true;
@@ -1980,6 +2223,36 @@ auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     trip.option     = fact.option;
     const auto dest = static_cast<xi::ZoneId>(fact.zone);
     const auto at   = spotAt(fact.x, fact.y, fact.z);
+    if (battlefieldMap(dest))
+    {
+        if (PChar->getZone() == dest)
+        {
+            // The win already setPos here. Zoning again would skip the cutscene the zone-in starts.
+            trip.leftAt = {};
+            if (PChar->isInEvent() && PChar->currentEvent != nullptr)
+            {
+                return missionFinish(bot, packets, PChar, tick);
+            }
+            if (trip.actedAt == timer::time_point{})
+            {
+                trip.actedAt = tick;
+                trip.acted   = true;
+            }
+            else if (tick - trip.actedAt > kEventWait)
+            {
+                stopTrip(bot, tick, "event not started");
+            }
+            return true;
+        }
+        const auto* map = mapFor(fact.zone);
+        if (map == nullptr)
+        {
+            stopTrip(bot, tick, "no path");
+            return true;
+        }
+        approachMap(bot, packets, PChar, tick, *map, at);
+        return true;
+    }
     if (!trip.looked)
     {
         // onZoneIn is what starts the cutscene, including for a bot already standing in the zone.
@@ -2476,6 +2749,95 @@ auto walkNm(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms
     return true;
 }
 
+// Bastok 3-1 counts Copper Quadav deaths. The name on the entity is the script name with underscores.
+auto copperQuadav(CCharEntity* PChar) -> CMobEntity*
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return nullptr;
+    }
+    CMobEntity* best     = nullptr;
+    auto        bestDist = 0.0f;
+    PChar->loc.zone->ForEachMob([&](CMobEntity* mob) {
+        if (mob == nullptr || mob->isDead() || mob->PAI == nullptr || !mob->PAI->IsSpawned())
+        {
+            return;
+        }
+        auto name = mob->name;
+        for (auto& ch : name)
+        {
+            if (ch == '_')
+            {
+                ch = ' ';
+            }
+        }
+        if (name != "Copper Quadav")
+        {
+            return;
+        }
+        const auto dist = distance(PChar->loc.p, mob->loc.p);
+        if (best == nullptr || dist < bestDist)
+        {
+            best     = mob;
+            bestDist = dist;
+        }
+    });
+    return best;
+}
+
+auto walkSlay(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    auto&      trip = *bot.mission;
+    const auto camp = spotAt(fact.x, fact.y, fact.z);
+    const auto zone = static_cast<xi::ZoneId>(fact.zone);
+    if (PChar->getZone() != zone)
+    {
+        if (fighting(PChar))
+        {
+            return false;
+        }
+        goTo(bot, PChar, tick, fact.zone, camp, 20.0f);
+        return true;
+    }
+    auto*      mob    = copperQuadav(PChar);
+    const bool player = realPlayerAt(zone, camp, kPlayerGap) != nullptr || (mob != nullptr && realPlayerAt(zone, mob->loc.p, kPlayerGap) != nullptr);
+    if (player || (mob != nullptr && outsiderOn(PChar, mob)))
+    {
+        dropFocus(bot);
+        if (!trip.farmNoted)
+        {
+            ShowInfoFmt("bots: {} mission yields camp", bot.name);
+            trip.farmNoted = true;
+        }
+        auto away = camp;
+        away.x += 20.0f;
+        goTo(bot, PChar, tick, fact.zone, away, kStand);
+        return true;
+    }
+    if (fighting(PChar) || bot.focusTarget != 0)
+    {
+        return false;
+    }
+    const auto step = goTo(bot, PChar, tick, fact.zone, camp, 20.0f);
+    if (step != Step::Arrived)
+    {
+        return true;
+    }
+    if (mob != nullptr)
+    {
+        trip.farmNoted  = false;
+        bot.focusTarget = mob->id;
+        trip.mobId      = mob->id;
+        return false;
+    }
+    if (!trip.farmNoted)
+    {
+        ShowInfoFmt("bots: {} mission waiting on copper quadav", bot.name);
+        trip.farmNoted = true;
+    }
+    return true;
+}
+
 auto walkRock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
 {
     const auto which = charVar(PChar, fact);
@@ -2609,7 +2971,7 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     const bool circleOn = fact.kind == ms::Kind::Bcnm ||
                           (fact.kind == ms::Kind::Wait && circleFor(&fact) != nullptr && (missionBcnmOn() || PChar->PBattlefield != nullptr));
-    if (fact.kind == ms::Kind::Farm || fact.kind == ms::Kind::Nm)
+    if (fact.kind == ms::Kind::Farm || fact.kind == ms::Kind::Nm || fact.kind == ms::Kind::Slay)
     {
         trip.act = MissionAct::Farm;
     }
@@ -2678,6 +3040,10 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     if (fact.kind == ms::Kind::Nm)
     {
         return walkNm(bot, PChar, tick, fact);
+    }
+    if (fact.kind == ms::Kind::Slay)
+    {
+        return walkSlay(bot, PChar, tick, fact);
     }
     if (fact.kind == ms::Kind::Farm)
     {

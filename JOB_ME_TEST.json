@@ -1,0 +1,33 @@
+{
+  "name": "MR stage e: a San d'Orian key bot finishes 5-2 and reaches rank 6",
+  "vars": {
+    "bot": "a San d'Orian key bot on the rank-6 chain, already holding the Coruscant Rosary and the Black Matinee Necklace from the Beadeaux quests. This runner does not grant those. Without them the bot logs the Qulun door line and never reaches 5-2",
+    "switches": "MISSIONS, MISSION_RANK, MISSION_ABROAD, MISSION_BCNM, and MISSION_TO_RANK6 are on before the run",
+    "tester": "the tester stays out of the party. A real player in the party pauses the runner",
+    "fight": "Shadow Lord, Throne Room, 30 minutes. The win cutscene is 32001 option 0. The fragment comes from Throne Room cs 7, then Halver 548",
+    "logs": "mission complete sandoria 15 and rank 6 are written in that order by the same finish"
+  },
+  "steps": [
+    {
+      "name": "the party wins the Shadow Lord",
+      "do": "server_log",
+      "expect": "bots: .+ won shadow lord",
+      "timeout": 14400,
+      "on_fail": "continue"
+    },
+    {
+      "name": "5-2 is complete",
+      "do": "server_log",
+      "expect": "bots: .+ mission complete sandoria 15([^0-9]|$)",
+      "timeout": 14400,
+      "on_fail": "stop"
+    },
+    {
+      "name": "the bot is rank 6",
+      "do": "server_log",
+      "expect": "bots: .+ rank 6",
+      "timeout": 120,
+      "on_fail": "stop"
+    }
+  ]
+}
