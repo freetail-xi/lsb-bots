@@ -141,6 +141,7 @@ xi.settings.bots =
     DYNA_HOURGLASS_AT_ONCE = 2, -- How many of those errands may run at once, so a Keystone party is not emptied
     DYNA_HOURGLASS_COST    = 50000, -- Gil for the hourglass when main.PRISMATIC_HOURGLASS_COST is not loaded. The bot spends its own gil
     MISSIONS               = false, -- Key bots do their nation's missions 1-1 through 1-3 in game. Needs KEY_BOTS or JP_BOTS for that cohort
+    MOVE_MISSIONS          = false, -- Key bots walk zone lines on a mission trip, and on the hourglass errand. Needs MISSIONS
     MISSION_RANK           = false, -- After rank 2, key bots trade crystals to the home gate guard until the next mission's rank bar. Needs MISSIONS
     MISSION_RANK_FARM_MINUTES = 60, -- Minutes to hunt for a crystal before a key bot goes back to normal play for an hour
     MISSION_ABROAD         = false, -- 2-1 and Journey Abroad talks and trades, stopping at the foreign BCNM. Needs MISSIONS and MISSION_RANK

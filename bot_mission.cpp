@@ -13,6 +13,7 @@
 #include "bots.h"
 
 #include "bot_mission_data.h"
+#include "bot_route.h"
 
 #include "common/logging.h"
 #include "common/utils.h"
@@ -215,6 +216,7 @@ void dropFocus(Bot& bot)
 
 void dropTrip(Bot& bot)
 {
+    dropRoute(bot.charId);
     dropFocus(bot);
     bot.mission.reset();
 }
@@ -879,6 +881,28 @@ auto goTo(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const uint
     }
     if (PChar->getZone() != zone)
     {
+        if (moveMissionsOn())
+        {
+            // The 30 second wait below is only the zone change. The walk may take the hop cap.
+            const auto step = routeToZone(PChar, zone, tick, "mission");
+            if (step == RouteMove::Failed)
+            {
+                stopTrip(bot, tick, "no path");
+                return Step::Stopped;
+            }
+            if (step == RouteMove::Zoning)
+            {
+                if (trip.leftAt == timer::time_point{})
+                {
+                    trip.leftAt = tick;
+                }
+            }
+            else
+            {
+                trip.leftAt = {};
+            }
+            return Step::Moving;
+        }
         if (trip.leftAt == timer::time_point{})
         {
             travel(PChar, zone, pos);
@@ -1383,15 +1407,21 @@ auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             stopTrip(bot, tick, "no path");
             return true;
         }
-        travel(PChar, dest, at);
-        trip.looked  = true;
-        trip.leftAt  = tick;
-        trip.actedAt = {};
-        if (PChar->isInEvent() && PChar->currentEvent != nullptr)
+        // Already there, or walking is off: one travel so onZoneIn runs.
+        // From another zone the line crossing is the zone-in, so this does not travel.
+        if (PChar->getZone() == dest || !moveMissionsOn())
         {
-            return missionFinish(bot, packets, PChar, tick);
+            travel(PChar, dest, at);
+            trip.looked  = true;
+            trip.leftAt  = tick;
+            trip.actedAt = {};
+            if (PChar->isInEvent() && PChar->currentEvent != nullptr)
+            {
+                return missionFinish(bot, packets, PChar, tick);
+            }
+            return true;
         }
-        return true;
+        trip.looked = true;
     }
     if (zoning(PChar))
     {

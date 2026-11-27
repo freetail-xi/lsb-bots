@@ -186,6 +186,33 @@ inline auto missionsOn() -> bool
     return settingOr<bool>("bots.MISSIONS", false);
 }
 
+// Mission trips and the hourglass crossing walk zone lines. false keeps travel(). Needs MISSIONS.
+inline auto moveMissionsOn() -> bool
+{
+    return missionsOn() && settingOr<bool>("bots.MOVE_MISSIONS", false);
+}
+
+// A mission walk longer than this is not started. 30 so a 1-1 that crosses a nation still finishes.
+inline auto moveHopMinutes() -> uint32
+{
+    const auto minutes = settingOr<uint32>("bots.MOVE_HOP_MINUTES", 30);
+    return minutes == 0 ? 1 : minutes;
+}
+
+// How many route searches may start on one think. Sized for about 550 bots, and cut off by the time wall.
+inline auto movePlansPerTick() -> uint32
+{
+    const auto plans = settingOr<uint32>("bots.MOVE_PLANS_PER_TICK", 8);
+    return plans == 0 ? 1 : plans;
+}
+
+// Milliseconds of route search per think. The 400 ms think already runs every bot, so this stays small at 550.
+inline auto movePlanMs() -> uint32
+{
+    const auto ms = settingOr<uint32>("bots.MOVE_PLAN_MS", 2);
+    return ms == 0 ? 1 : ms;
+}
+
 // After rank 2, key bots trade crystals until the next mission's rank bar. false skips that. Needs MISSIONS.
 inline auto missionRankOn() -> bool
 {
@@ -986,6 +1013,7 @@ void noteInteraction(std::string_view which);                          // trade,
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
 // route and packets are set for a guild, shop, bazaar, or auction walk. DOORS false ignores them.
 void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {}, Bot* route = nullptr, PacketSystem* packets = nullptr);
+void moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick);
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();
