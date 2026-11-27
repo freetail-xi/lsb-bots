@@ -76,15 +76,19 @@ xi.settings.bots =
     BAZAAR_SIT_MINUTES = 120, -- How long the bot sits after pricing, or until the bazaar is empty
     BAZAAR_MESSAGE     = "Selling.",
 
+    -- Gear, ammo, tools, and medicine. Off, prepare and restock grant them. On, nothing is granted.
+    PLAYER_ITEMS          = false, -- On: buy, craft, gather, or hunt. Off: prepare and restock grant gear and supplies
+
     -- Auction house. AH_ENABLED false means no trip and no packets.
-    -- AH_BUY false means no bids. prepare and restock keep granting gear and ammo.
+    -- AH_BUY false means no bids. With PLAYER_ITEMS off, prepare and restock still grant gear and ammo.
+    -- With PLAYER_ITEMS on, a missed bid is not granted.
     -- Turn on AH_BUY, then one buy switch at a time: materials, ammo, then gear.
     AH_ENABLED            = false,
     AH_SELL               = true,
     AH_BUY                = false, -- Master switch for bids. Off, or AH_ENABLED off, sends no Bid
     AH_BUY_MATS           = false, -- One stack of wantedItem, and only when this bot cannot farm it
-    AH_BUY_AMMO           = false, -- One stack of the planned ammo before restock grants one
-    AH_BUY_GEAR           = false, -- The next missing piece of the gear plan. A miss still grants it
+    AH_BUY_AMMO           = false, -- One stack of the planned ammo. PLAYER_ITEMS off: restock grants one if the bid does not. On: it does not
+    AH_BUY_GEAR           = false, -- The next missing piece of the gear plan. PLAYER_ITEMS off: a miss still grants it. On: a miss does not
     AH_LISTINGS_PER_BOT   = 2,  -- Open listings for one character. The server cap of 7 still applies
     AH_LISTINGS_PER_ITEM  = 3,  -- Open bot listings of one item. Singles and stacks are counted apart
     AH_LISTINGS_TOTAL     = 400, -- Open bot listings of every item. Past this, a trip collects and does not post

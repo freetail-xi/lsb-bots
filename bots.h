@@ -198,6 +198,12 @@ inline auto missionRankFarmMinutes() -> uint32
     return settingOr<uint32>("bots.MISSION_RANK_FARM_MINUTES", 60);
 }
 
+// Gear, ammo, and supplies come from a vendor, a synth, gathering, or a drop. false keeps the grants.
+inline auto playerItemsOn() -> bool
+{
+    return settingOr<bool>("bots.PLAYER_ITEMS", false);
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {
@@ -640,6 +646,9 @@ struct HourglassTrip
     uint16            targid{};
 };
 
+// How many "no player source" lines one bot remembers. A newer line does not replace one from the last hour.
+inline constexpr std::size_t kWantNoted = 32;
+
 struct Bot
 {
     uint32                      charId{};
@@ -721,6 +730,14 @@ struct Bot
     std::optional<Place>        preySpot{};      // that spot, until it arrives
     bool                        sitting{};       // /sit in town
     uint16                      ammoId{};        // ammunition its gear plan picked, restocked when it runs out
+    bool                        bareRanged{};    // PLAYER_ITEMS: the ranged weapon must not need ammunition
+    std::vector<uint16>         skipIds;         // PLAYER_ITEMS: pieces the plan must not choose, no player source
+    timer::time_point           nextWant{};      // PLAYER_ITEMS: the next want-list check
+    uint16                      wantItem{};      // PLAYER_ITEMS: the item the current trip is after
+    uint32                      wantRecipe{};    // PLAYER_ITEMS: the synth to run once its materials are held
+    uint16                      wantTool{};      // PLAYER_ITEMS: a gathering tool to buy instead of granting
+    uint16                      wantNoted[kWantNoted]{}; // items already logged as having no source
+    timer::time_point           wantNotedAt[kWantNoted]{};
     uint8                       emoteBack{};     // an emote to answer a player's with, once emoteAt comes
     uint32                      emoteTo{};
     timer::time_point           emoteAt{};
@@ -993,6 +1010,18 @@ void stopCrafting(Bot& bot, timer::time_point tick, std::string_view reason);
 auto tradeKept(uint16 itemId) -> bool; // a rod, bait, or fish the bag purge should not throw away
 auto knownFishingRod(uint16 itemId) -> bool;
 auto knownFishingBait(uint16 itemId) -> bool;
+auto knownFish(uint16 itemId) -> bool;
+
+// A synth this bot can attempt. ready means the materials are already in the bag.
+struct PlayerCraft
+{
+    bool   ready{};
+    bool   matsElsewhere{}; // the skill is high enough, and each missing material has a player source
+    uint32 recipe{};
+    uint16 gap{}; // the first missing material, when matsElsewhere
+};
+
+auto playerCraft(CCharEntity* PChar, uint16 itemId) -> PlayerCraft;
 auto ownsCraftMaterial(const Bot& bot, uint16 itemId) -> bool; // an ingredient or crystal of this bot's own craft
 void settleSupply(Bot& bot, CCharEntity* PChar, timer::time_point tick); // count a finished CRAFT_SUPPLY plan. No-op while the switch is off
 void supplyCensus(timer::time_point tick);                               // the craft-supply line, and only while the switch is on
@@ -1000,7 +1029,7 @@ void supplyCensus(timer::time_point tick);                               // the 
 // bot_shop.cpp — buy supplies before a fish or craft, and sell loot when the bag is nearly full.
 void loadShopData();
 auto shopForFishing(Bot& bot, CCharEntity* PChar, uint16 preferRod = 0, uint16 preferBait = 0) -> bool; // true when a buy trip started
-auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold) -> bool;
+auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, bool playerWant = false) -> bool;
 auto shopSells(uint16 itemId) -> bool; // an NPC in the shop table stocks it
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
@@ -1033,11 +1062,12 @@ auto egPlace(CCharEntity* PLeader, timer::time_point tick) -> std::optional<Plac
 
 // bot_auction.cpp — list surplus, collect the delivery box, and bid when AH_BUY is on.
 // AH_ENABLED false leaves every hook dormant. AH_BUY false leaves the phase 1 path unchanged.
+// PLAYER_ITEMS on: a missed bid is not granted. The want list buys, crafts, gathers, or hunts instead.
 auto auctionProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool; // the house, not a bazaar or a vendor
 auto auctionHoldsReplaced(const Bot& bot, const CItem* PItem) -> bool; // prepare would delete this piece; list it instead
-auto auctionHeldGear(const Bot& bot, CCharEntity* PChar) -> uint16; // prepare skips addItem for this id; 0 keeps the grant
+auto auctionHeldGear(const Bot& bot, CCharEntity* PChar) -> uint16; // prepare skips this id while a bid is open. PLAYER_ITEMS off: 0 keeps the grant
 auto auctionHoldsAmmo(const Bot& bot, CCharEntity* PChar) -> bool; // restock skips the ammo grant; a bid comes first
-void auctionGrantLate(Bot& bot, CCharEntity* PChar, timer::time_point tick); // a bid that never happened still grants
+void auctionGrantLate(Bot& bot, CCharEntity* PChar, timer::time_point tick); // PLAYER_ITEMS off: a bid that never happened still grants. On: it does not
 auto auctionBusy(const Bot& bot) -> bool; // a trip is in progress, so the bag purge waits
 auto auctionTripOpen() -> bool; // under AH_TRIPS_PER_MINUTE
 auto startAuction(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
@@ -1252,6 +1282,7 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
 
 // bot_gear.cpp
 auto nextGearBuy(CCharEntity* PChar) -> uint16; // first planned piece it does not hold; the ammo slot is a separate bid
+void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out); // 16 slots. PLAYER_ITEMS applies skips and a no-ammo ranged weapon
 void prepare(Bot& bot, sol::state& lua);
 void restock(Bot& bot, sol::state& lua, timer::time_point tick);
 void sortBags(Bot& bot, PacketSystem& packets, timer::time_point tick);
