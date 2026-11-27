@@ -175,10 +175,28 @@ auto restrained(const Bot& bot, CSpell* PSpell) -> bool
            ((told.restraints & kNoBuffs) && !hostile && PSpell->getSkillType() == xi::SkillType::EnhancingMagic);
 }
 
+// Beastmen proc when magic, a weaponskill, or a job ability lands on them (dynamis_beastmen.lua).
+// Those choices stay with the players. A cure, a buff, or a self ability does not land on the mob.
+auto dynamisFight(const CCharEntity* PChar) -> bool
+{
+    return dynamisOn() && PChar != nullptr && PChar->loc.zone != nullptr && dynamisZone(PChar->getZone());
+}
+
+auto dynamisMob(const CCharEntity* PChar, const CBattleEntity* PTarget) -> bool
+{
+    return dynamisFight(PChar) && PTarget != nullptr && PTarget->objtype == TYPE_MOB;
+}
+
 auto tryCast(Bot& bot, PacketSystem& packets, const SpellID id, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
 {
     auto* PChar  = bot.entity();
     auto* PSpell = spell::GetSpell(id);
+
+    // Nukes, enfeebles, and sleeps. Party cures and songs have no TARGET_ENEMY bit.
+    if (PSpell != nullptr && dynamisMob(PChar, PTarget) && (PSpell->getValidTarget() & TARGET_ENEMY) != 0)
+    {
+        return false;
+    }
 
     if (PSpell == nullptr || !spell::CanUseSpell(PChar, PSpell) || restrained(bot, PSpell) || PChar->health.mp < PSpell->getMPCost() ||
         PChar->PRecastContainer->HasRecast(xi::RecastType::Magic, static_cast<xi::Recast>(id), 0s) || distance(PChar->loc.p, PTarget->loc.p) > kSpellRange ||
@@ -215,6 +233,12 @@ auto tryAbility(Bot& bot, PacketSystem& packets, const uint16 id, CBattleEntity*
         return !bot.directed && (((bot.directives.restraints & kNoProvoke) && id == ABILITY_PROVOKE) ||
                                  (!bot.directives.avoid.empty() && std::ranges::contains(bot.directives.avoid, familyName(PAbility->getName()))));
     };
+
+    // Provoke, bash, jump, mug, blood pacts, Fight, and Assault. A self buff and a curing waltz target a player.
+    if (dynamisMob(PChar, PTarget))
+    {
+        return false;
+    }
 
     if (PAbility == nullptr || !knowsAbility(PChar, id) || told() || PChar->PRecastContainer->HasRecast(xi::RecastType::Ability, PAbility->getRecastId(), 0s) ||
         !throttle(bot, kAbilityKey | id, PTarget->id, std::chrono::seconds(5), tick))
@@ -537,7 +561,8 @@ auto holdDamage(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
 auto tryWeaponSkill(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::time_point tick) -> bool
 {
     auto* PChar = bot.entity();
-    if (holdDamage(PChar, PTarget) || (bot.directives.restraints & kNoWeaponSkills))
+    // A weaponskill is always on the fight target, and that hit procs.
+    if (dynamisFight(PChar) || holdDamage(PChar, PTarget) || (bot.directives.restraints & kNoWeaponSkills))
     {
         return false;
     }

@@ -7,12 +7,14 @@
 #include "bot_helm_data.h"
 
 #include "common/database.h"
+#include "common/earth_time.h"
 #include "common/lua.h"
 #include "common/settings.h"
 #include "common/utils.h"
 #include "common/xirand.h"
 
 #include "data/enums/item_flag.h"
+#include "data/enums/key_item.h"
 #include "data/enums/skill_type.h"
 
 #include "map/ai/ai_container.h"
@@ -24,6 +26,7 @@
 #include "map/entities/npc_entity.h"
 #include "map/entities/trust_entity.h"
 #include "map/items/transactions/npc_trade.h"
+#include "map/enums/mission_log.h"
 #include "map/enums/party_kind.h"
 #include "map/event_info.h"
 #include "map/notoriety_container.h"
@@ -140,15 +143,15 @@ auto seaZone(const xi::ZoneId zone) -> bool
     return zone == xi::ZoneId::Altaieu || zone == xi::ZoneId::GrandPalaceOfHuxzoi || zone == xi::ZoneId::TheGardenOfRuhmet;
 }
 
-// Sky when SKY is on, Sea when SEA is on. Either switch works with the other off.
+// Sky when SKY is on, Sea when SEA is on, classic Dynamis when DYNAMIS is on. Each switch works with the others off.
 auto eventZoneOn(const xi::ZoneId zone) -> bool
 {
-    return (skyOn() && skyZone(zone)) || (seaOn() && seaZone(zone));
+    return (skyOn() && skyZone(zone)) || (seaOn() && seaZone(zone)) || (dynamisOn() && dynamisZone(zone));
 }
 
 auto eventZone(const xi::ZoneId zone) -> bool
 {
-    return skyZone(zone) || seaZone(zone);
+    return skyZone(zone) || seaZone(zone) || dynamisZone(zone);
 }
 
 // Absolute Virtue, and the Jailer of Love it spawns from. Self-defence must not start either fight.
@@ -162,6 +165,37 @@ auto virtueMob(const CBattleEntity* PMob) -> bool
     {
         const auto key = lowerCase(text);
         return key == "absolute_virtue" || key == "absolute virtue" || key == "jailer_of_love" || key == "jailer of love";
+    };
+    return named(PMob->getName()) || named(PMob->packetName);
+}
+
+// Time-extension and mega-boss mobs. The minutes and the win key item go to whoever landed the kill
+// (dynamis.lua timeExtensionOnDeath, megaBossOnDeath). The names are the mob scripts that call those.
+auto extensionMob(const CBattleEntity* PMob) -> bool
+{
+    if (PMob == nullptr)
+    {
+        return false;
+    }
+    static constexpr std::array<std::string_view, 23> names = {
+        "adamantking_image", "angra_mainyu", "antaeus", "apocalyptic_beast", "avatar_idol", "cirrate_christelle", "diabolos_club",
+        "diabolos_diamond", "diabolos_heart", "diabolos_spade", "dynamis_lord", "effigy_prototype", "goblin_golem", "goblin_statue",
+        "gudha_effigy", "icon_prototype", "overlords_tombstone", "prototype_eye", "rearguard_eye", "statue_prototype", "tombstone_prototype",
+        "tzee_xicu_idol", "warchief_tombstone",
+    };
+    const auto named = [](const std::string& text)
+    {
+        std::string key;
+        key.reserve(text.size());
+        for (const unsigned char c : text)
+        {
+            if (c == '\'' || c == '"')
+            {
+                continue;
+            }
+            key.push_back(static_cast<char>(std::tolower(c == ' ' || c == '-' ? '_' : c)));
+        }
+        return std::ranges::find(names, key) != names.end();
     };
     return named(PMob->getName()) || named(PMob->packetName);
 }
@@ -245,7 +279,8 @@ void finishEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     auto* end      = packet->as<GP_CLI_COMMAND_EVENTEND>();
     end->UniqueNo  = PTarget ? PTarget->id : PChar->id;
     end->ActIndex  = PTarget ? PTarget->targid : PChar->targid;
-    end->EndPara   = 0; // option 0. Ru'Aun, Shrine, Hu'Xzoi, Ru'Hmet, and Al'Taieu optional scenes do not setPos for that option.
+    end->EndPara   = 0; // option 0. Sky and Sea optional scenes do not setPos for that option.
+                         // Dynamis Trail Markings: option 0 enters. Cutscene 100, no Dynamis status, ejects.
     end->Mode      = static_cast<uint16_t>(GP_CLI_COMMAND_EVENTEND_MODE::End);
     end->EventNum  = static_cast<uint16_t>(PChar->getZone());
     end->EventPara = static_cast<uint16_t>(PChar->currentEvent->eventId);
@@ -2495,7 +2530,16 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
         const auto qm     = [](const std::string& name) { return name == "???" || name.starts_with("qm"); };
         if (qm(script) || qm(packet))
         {
-            stopGather(bot, packets, tick, seaZone(PChar->getZone()) ? "a ??? trade" : "a god spawn");
+            const char* why = "a god spawn";
+            if (seaZone(PChar->getZone()))
+            {
+                why = "a ??? trade";
+            }
+            else if (dynamisZone(PChar->getZone()))
+            {
+                why = "a dynamis pop";
+            }
+            stopGather(bot, packets, tick, why);
             return false;
         }
     }
@@ -3393,18 +3437,26 @@ auto canHunt(const CCharEntity* PChar) -> bool
 // Passes and lots this path recorded. Party bots never reach noteCensus, so think() calls this too.
 int gLootPasses = 0;
 int gLootLots   = 0;
-int gSkyFollows = 0;
-int gSkyEngages = 0;
-int gSkyWaits   = 0;
-int gSeaFollows = 0;
-int gSeaEngages = 0;
-int gSeaWaits   = 0;
+int gSkyFollows  = 0;
+int gSkyEngages  = 0;
+int gSkyWaits    = 0;
+int gSeaFollows  = 0;
+int gSeaEngages  = 0;
+int gSeaWaits    = 0;
+int gDynaEnters  = 0;
+int gDynaEngages = 0;
+int gDynaWaits   = 0;
+int gDynaLeaves  = 0;
 
-void countEvent(const xi::ZoneId zone, int& skyCount, int& seaCount)
+void countEvent(const xi::ZoneId zone, int& skyCount, int& seaCount, int& dynaCount)
 {
     if (seaZone(zone))
     {
         ++seaCount;
+    }
+    else if (dynamisZone(zone))
+    {
+        ++dynaCount;
     }
     else if (skyZone(zone))
     {
@@ -3416,12 +3468,16 @@ void eventCensus(const timer::time_point tick)
 {
     if (!allianceOn())
     {
-        gSkyFollows = 0;
-        gSkyEngages = 0;
-        gSkyWaits   = 0;
-        gSeaFollows = 0;
-        gSeaEngages = 0;
-        gSeaWaits   = 0;
+        gSkyFollows  = 0;
+        gSkyEngages  = 0;
+        gSkyWaits    = 0;
+        gSeaFollows  = 0;
+        gSeaEngages  = 0;
+        gSeaWaits    = 0;
+        gDynaEnters  = 0;
+        gDynaEngages = 0;
+        gDynaWaits   = 0;
+        gDynaLeaves  = 0;
         return;
     }
     static timer::time_point next{};
@@ -3435,14 +3491,18 @@ void eventCensus(const timer::time_point tick)
         return;
     }
     next = tick + kCensusEvery;
-    ShowInfoFmt("bots: events: sky follows {} engages {} waits {}; sea follows {} engages {} waits {}", gSkyFollows, gSkyEngages, gSkyWaits, gSeaFollows,
-                gSeaEngages, gSeaWaits);
-    gSkyFollows = 0;
-    gSkyEngages = 0;
-    gSkyWaits   = 0;
-    gSeaFollows = 0;
-    gSeaEngages = 0;
-    gSeaWaits   = 0;
+    ShowInfoFmt("bots: events: sky follows {} engages {} waits {}; sea follows {} engages {} waits {}; dynamis enters {} engages {} waits {} leaves {}",
+                gSkyFollows, gSkyEngages, gSkyWaits, gSeaFollows, gSeaEngages, gSeaWaits, gDynaEnters, gDynaEngages, gDynaWaits, gDynaLeaves);
+    gSkyFollows  = 0;
+    gSkyEngages  = 0;
+    gSkyWaits    = 0;
+    gSeaFollows  = 0;
+    gSeaEngages  = 0;
+    gSeaWaits    = 0;
+    gDynaEnters  = 0;
+    gDynaEngages = 0;
+    gDynaWaits   = 0;
+    gDynaLeaves  = 0;
 }
 
 void lootPassCensus(const timer::time_point tick)
@@ -4363,8 +4423,38 @@ auto partyLeaderName(CParty* PParty) -> std::string
     return {};
 }
 
+// One bit per classic Dynamis zone, set when a real alliance member is standing in it.
+auto dynamisBit(const xi::ZoneId zone) -> uint16
+{
+    switch (zone)
+    {
+        case xi::ZoneId::DynamisSanDoria:
+            return 1u << 0;
+        case xi::ZoneId::DynamisBastok:
+            return 1u << 1;
+        case xi::ZoneId::DynamisWindurst:
+            return 1u << 2;
+        case xi::ZoneId::DynamisJeuno:
+            return 1u << 3;
+        case xi::ZoneId::DynamisBeaucedine:
+            return 1u << 4;
+        case xi::ZoneId::DynamisXarcabard:
+            return 1u << 5;
+        case xi::ZoneId::DynamisValkurm:
+            return 1u << 6;
+        case xi::ZoneId::DynamisBuburimu:
+            return 1u << 7;
+        case xi::ZoneId::DynamisQufim:
+            return 1u << 8;
+        case xi::ZoneId::DynamisTavnazia:
+            return 1u << 9;
+        default:
+            return 0;
+    }
+}
+
 // One walk of this bot's alliance. Empty when ALLIANCE is off, or this party is not in one.
-// In Sky or Sea, the same walk records the mob a real member is already fighting.
+// In an allowed event zone, the same walk records the mob a real member is already fighting.
 struct AllianceLook
 {
     bool           player{};
@@ -4373,6 +4463,8 @@ struct AllianceLook
     CCharEntity*   mainLeader{};
     CBattleEntity* eventMob{};
     std::string    eventWith;
+    uint16         dynamisReal{}; // classic Dynamis zones a real member is standing in
+    std::string    dynamisWith;   // a real member inside one of those zones
 };
 
 uint32            gLookId{};
@@ -4437,10 +4529,22 @@ auto lookAlliance(CCharEntity* PChar) -> AllianceLook
             {
                 ++seen.bots;
             }
-            else if (!seen.player)
+            else
             {
-                seen.player = true;
-                seen.name   = PMember->getName();
+                if (!seen.player)
+                {
+                    seen.player = true;
+                    seen.name   = PMember->getName();
+                }
+                if (const auto bit = dynamisBit(PMember->getZone()); bit != 0)
+                {
+                    seen.dynamisReal |= bit;
+                    const bool lead = seen.mainLeader != nullptr && PMember->id == seen.mainLeader->id;
+                    if (seen.dynamisWith.empty() || lead)
+                    {
+                        seen.dynamisWith = PMember->getName();
+                    }
+                }
             }
             if (!watchFight || isPoolChar(PMember->id) || PMember->PAI == nullptr || !PMember->PAI->IsEngaged() || PMember->isDead() ||
                 PMember->getZone() != PChar->getZone())
@@ -4508,7 +4612,8 @@ auto lookAlliance(CCharEntity* PChar) -> AllianceLook
     return seen;
 }
 
-// True when this think must not zone into Sky or Sea. Staying put is the hold: no new path.
+// True when this think must not zone into Sky, Sea, or Dynamis. Staying put is the hold: no new path.
+// Dynamis is never a travel destination while a real ally is in the alliance. The Trail Markings are the entry.
 auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
 {
     if (PChar == nullptr || PChar->getZone() == dest || !eventZone(dest))
@@ -4516,8 +4621,8 @@ auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
         bot.eventWaitZone = 0;
         return false;
     }
-    // Homepointed out of Sky or Sea. Follow again only once the leader is in this zone, including a later entry together.
-    // The hold blocks a destination whose own switch is on. SKY off still waits outside Sky below, and SEA off waits outside Sea.
+    // Homepointed out of an allowed event zone. Follow again only once the leader is in this zone, including a later entry together.
+    // The hold blocks a destination whose own switch is on. A switch that is off still waits outside that family below.
     if (bot.eventHold && eventZoneOn(dest))
     {
         if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
@@ -4531,6 +4636,25 @@ auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
         return false;
     }
     const auto look = lookAlliance(PChar);
+    // travel() is not how anyone enters Dynamis. With the switch on, approachDynamis walks to the markings instead.
+    if (dynamisZone(dest) && look.player)
+    {
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        if (!dynamisOn())
+        {
+            const auto id = static_cast<uint16>(dest);
+            if (bot.eventWaitZone != id)
+            {
+                bot.eventWaitZone = id;
+                ShowInfoFmt("bots: {} waits outside {} (DYNAMIS off)", bot.name, campZoneText(PChar, dest));
+                ++gDynaWaits;
+            }
+        }
+        return true;
+    }
     if (!look.player || eventZoneOn(dest))
     {
         bot.eventWaitZone = 0;
@@ -4552,7 +4676,7 @@ auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
         {
             ShowInfoFmt("bots: {} waits outside {} (SKY off)", bot.name, campZoneText(PChar, dest));
         }
-        countEvent(dest, gSkyWaits, gSeaWaits);
+        countEvent(dest, gSkyWaits, gSeaWaits, gDynaWaits);
     }
     return true;
 }
@@ -4564,7 +4688,8 @@ void noteEventFollow(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader)
         return;
     }
     const auto dest = PLeader->getZone();
-    if (!eventZoneOn(dest) || !lookAlliance(PChar).player)
+    // Dynamis is not a follow-in. The enter log is written once the bot is inside with the status.
+    if (!eventZoneOn(dest) || dynamisZone(dest) || !lookAlliance(PChar).player)
     {
         return;
     }
@@ -4575,7 +4700,7 @@ void noteEventFollow(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader)
     }
     bot.eventFollowZone = id;
     ShowInfoFmt("bots: {} follows {} into {}", bot.name, PLeader->getName(), campZoneText(PChar, dest));
-    countEvent(dest, gSkyFollows, gSeaFollows);
+    countEvent(dest, gSkyFollows, gSeaFollows, gDynaEnters);
 }
 
 // Talk to a pincerstone only when the follow target is standing on that stone. Anything else is not sent.
@@ -4657,6 +4782,183 @@ auto eventClaims(CCharEntity* PChar) -> bool
         return false;
     }
     return lookAlliance(PChar).player;
+}
+
+// What the Trail Markings menu also requires, besides the Prismatic Hourglass (dynamis.lua entryNpcOnTrigger).
+enum class DynaReq : uint8
+{
+    None,
+    Beaucedine,
+    Xarcabard,
+    Cop,
+    Tavnazia,
+};
+
+struct DynaGate
+{
+    xi::ZoneId inside;
+    xi::ZoneId entry;
+    uint32     npc;
+    position_t at;
+    uint16     menu;  // csMenu. option 0 enters (entryNpcOnEventFinish)
+    uint16     first; // csFirst. finishing it also enters
+    DynaReq    req;
+    bool       vial; // a city shrouded-sand cutscene can play instead of the menu
+    uint16     bit;
+};
+
+// Positions and ids are the Trail Markings / Hieroglyphics rows in each entry zone's npcs.yaml.
+// Dreamland zones name that NPC Hieroglyphics. It calls the same entry function.
+const DynaGate kDynaGates[] = {
+    { xi::ZoneId::DynamisSanDoria, xi::ZoneId::SouthernSanDoria, 17719536, { 137.208f, -2.121f, 122.202f, 0, 137 }, 961, 692, DynaReq::None, true, 1u << 0 },
+    { xi::ZoneId::DynamisBastok, xi::ZoneId::BastokMines, 17735798, { 98.655f, 0.996f, -66.299f, 0, 254 }, 597, 209, DynaReq::None, true, 1u << 1 },
+    { xi::ZoneId::DynamisWindurst, xi::ZoneId::WindurstWalls, 17756306, { -217.534f, -0.363f, -92.010f, 0, 68 }, 513, 459, DynaReq::None, true, 1u << 2 },
+    { xi::ZoneId::DynamisJeuno, xi::ZoneId::RuludeGardens, 17772629, { 34.945f, 9.000f, -49.667f, 0, 111 }, 10176, 10020, DynaReq::None, true, 1u << 3 },
+    { xi::ZoneId::DynamisBeaucedine, xi::ZoneId::BeaucedineGlacier, 17232242, { -279.424f, -40.059f, -415.980f, 0, 57 }, 229, 128, DynaReq::Beaucedine, false, 1u << 4 },
+    { xi::ZoneId::DynamisXarcabard, xi::ZoneId::Xarcabard, 17236333, { 572.933f, -2.023f, -273.348f, 0, 179 }, 205, 26, DynaReq::Xarcabard, false, 1u << 5 },
+    { xi::ZoneId::DynamisValkurm, xi::ZoneId::ValkurmDunes, 17199743, { 115.965f, -10.015f, 133.359f, 0, 181 }, 58, 33, DynaReq::Cop, false, 1u << 6 },
+    { xi::ZoneId::DynamisBuburimu, xi::ZoneId::BuburimuPeninsula, 17261191, { 164.238f, 0.464f, -175.149f, 0, 215 }, 64, 40, DynaReq::Cop, false, 1u << 7 },
+    { xi::ZoneId::DynamisQufim, xi::ZoneId::QufimIsland, 17293763, { 14.622f, -20.532f, 163.894f, 0, 170 }, 48, 22, DynaReq::Cop, false, 1u << 8 },
+    { xi::ZoneId::DynamisTavnazia, xi::ZoneId::TavnazianSafehold, 16883868, { 3.674f, -7.278f, -27.856f, 0, 0 }, 624, 614, DynaReq::Tavnazia, false, 1u << 9 },
+};
+
+constexpr float  kDynaNear = 4.0f;   // standing at the markings; the client accepts a talk from here
+constexpr uint32 kDynaTalk = 0xD2000;
+
+auto dynaByInside(const xi::ZoneId zone) -> const DynaGate*
+{
+    for (const auto& gate : kDynaGates)
+    {
+        if (gate.inside == zone)
+        {
+            return &gate;
+        }
+    }
+    return nullptr;
+}
+
+// The menu opens only when dynamis.lua's checks pass. Talking otherwise prints a message and does not enter.
+// The shrouded-sand cutscene is not finished here: that finish grants a key item, and this job does not.
+auto dynaMenu(const CCharEntity* PChar, const DynaGate& gate) -> bool
+{
+    const auto floor = settings::get<uint32>("main.DYNA_LEVEL_MIN");
+    if (floor != 0 && PChar->GetMLevel() < floor)
+    {
+        return false;
+    }
+    const auto hours = settings::get<uint32>("main.BETWEEN_2DYNA_WAIT_TIME");
+    const auto stamp = static_cast<int64>(PChar->getCharVar("dynaWaitxDay"));
+    const auto now   = static_cast<int64>(earth_time::timestamp());
+    if (stamp + static_cast<int64>(hours) * 60 * 60 >= now)
+    {
+        return false;
+    }
+    if (gate.vial && (PChar->getCharVar("Dynamis_Status") & 1) != 0 && !charutils::hasKeyItem(PChar, xi::KeyItem::VialOfShroudedSand))
+    {
+        return false;
+    }
+    const auto ki = [&](const xi::KeyItem id) { return charutils::hasKeyItem(PChar, id); };
+    switch (gate.req)
+    {
+        case DynaReq::Beaucedine:
+            return ki(xi::KeyItem::HydraCorpsCommandScepter) && ki(xi::KeyItem::HydraCorpsEyeglass) && ki(xi::KeyItem::HydraCorpsLantern) &&
+                   ki(xi::KeyItem::HydraCorpsTacticalMap);
+        case DynaReq::Xarcabard:
+            return ki(xi::KeyItem::HydraCorpsInsignia);
+        case DynaReq::Cop:
+            // hasCompletedMission(CoP, DARKNESS_NAMED): current > 358 (missions.lua, lua_base_entity.cpp).
+            return settings::get<uint32>("main.FREE_COP_DYNAMIS") == 1 ||
+                   PChar->m_missionLog[static_cast<uint8_t>(MissionLog::CoP)].current > 358;
+        case DynaReq::Tavnazia:
+            return ki(xi::KeyItem::DynamisBuburimuSliver) && ki(xi::KeyItem::DynamisQufimSliver) && ki(xi::KeyItem::DynamisValkurmSliver);
+        case DynaReq::None:
+            return true;
+    }
+    return false;
+}
+
+// The follow target is already inside. Walk to that zone's markings and talk. Never travel into the zone.
+// A bot does not enter before a real member is inside, and does not start a run, even when it leads the alliance
+// and holds the hourglass. Each character enters on their own hourglass.
+void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick)
+{
+    const auto* gate = PLeader != nullptr ? dynaByInside(PLeader->getZone()) : nullptr;
+    if (gate == nullptr || PChar == nullptr || PChar->isDead() || PChar->isInEvent())
+    {
+        return;
+    }
+    const auto clear = [&]()
+    {
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+    };
+    if (bot.eventHold)
+    {
+        clear();
+        return;
+    }
+    const auto look = lookAlliance(PChar);
+    if (!look.player || (look.dynamisReal & gate->bit) == 0)
+    {
+        clear();
+        return;
+    }
+    if (!charutils::hasKeyItem(PChar, xi::KeyItem::PrismaticHourglass))
+    {
+        clear();
+        const auto id = static_cast<uint16>(gate->inside);
+        if (bot.dynamisNoGlass != id)
+        {
+            bot.dynamisNoGlass = id;
+            ShowInfoFmt("bots: {} waits outside Dynamis (no hourglass)", bot.name);
+            ++gDynaWaits;
+        }
+        return;
+    }
+    bot.dynamisNoGlass = 0;
+    if (PChar->getZone() != gate->entry)
+    {
+        travel(PChar, gate->entry, gate->at);
+        return;
+    }
+    if (distance(PChar->loc.p, gate->at) > kDynaNear)
+    {
+        walkTo(PChar, gate->at, kDynaNear, tick, "dynamis", &bot, &packets);
+        return;
+    }
+    if (!dynaMenu(PChar, *gate))
+    {
+        clear();
+        return;
+    }
+    auto* PNpc = dynamic_cast<CNpcEntity*>(zoneutils::GetEntity(gate->npc, TYPE_NPC));
+    if (PNpc == nullptr || PNpc->loc.zone == nullptr || PNpc->getZone() != PChar->getZone())
+    {
+        return;
+    }
+    clear();
+    if (!throttle(bot, kDynaTalk, PNpc->id, std::chrono::seconds(5), tick))
+    {
+        return;
+    }
+    sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::Talk, PNpc);
+}
+
+// Follow, unless the guide is in classic Dynamis: that zone is the markings, not a travel.
+void followOrDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PGuide, const timer::time_point tick)
+{
+    if (PGuide == nullptr)
+    {
+        return;
+    }
+    if (dynamisOn() && PGuide->loc.zone != nullptr && dynamisZone(PGuide->getZone()) && PGuide->getZone() != PChar->getZone())
+    {
+        approachDynamis(bot, packets, PChar, PGuide, tick);
+        return;
+    }
+    follow(PChar, PGuide, tick);
 }
 
 // The client's Release: talk to the trust (0x01A Talk). The server removes it about two seconds later.
@@ -5728,7 +6030,8 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos)
         return;
     }
 
-    // SKY or SEA off: an allied bot stays where it is instead of zoning into that event.
+    // SKY, SEA, or DYNAMIS off: an allied bot stays where it is instead of zoning into that event.
+    // DYNAMIS on still refuses travel. The Trail Markings are the only way in.
     // After a homepoint, the same hold applies while that switch is on until the leader is reachable outside.
     if (gEventBot != nullptr && gEventBot->entity() == PChar && refuseEvent(*gEventBot, PChar, zone))
     {
@@ -6149,7 +6452,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 startReturn(bot, PChar, botIds, tick);
             }
-            // The raise wait above is unchanged. Once it homepoints, follow must not zone back into Sky or Sea alone.
+            // The raise wait above is unchanged. Once it homepoints, follow must not zone back into Sky, Sea, or Dynamis alone.
             if (eventZoneOn(PChar->getZone()))
             {
                 bot.eventHold = true;
@@ -6197,6 +6500,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         if (!answerEntry(bot, packets, PChar))
         {
+            // Option 0. On the Trail Markings menu that enters (dynamis.lua entryNpcOnEventFinish).
+            // Cutscene 100, the zone-in with no Dynamis status, ejects on that same option (zoneOnEventFinish).
             finishEvent(bot, packets, PChar);
         }
         return;
@@ -6661,11 +6966,33 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         bot.focusTarget = 0;
     }
+    // Arrived through the markings: the zone-in added the Dynamis status. Logged once per visit.
+    if (dynamisOn() && PChar->loc.zone != nullptr && dynamisZone(PChar->getZone()) && PChar->StatusEffectContainer != nullptr &&
+        PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Dynamis))
+    {
+        const auto id = static_cast<uint16>(PChar->getZone());
+        if (bot.dynamisEntered != id && company.player)
+        {
+            const auto& who = !company.dynamisWith.empty() ? company.dynamisWith : company.name;
+            if (!who.empty())
+            {
+                bot.dynamisEntered = id;
+                ShowInfoFmt("bots: {} enters {} with {}", bot.name, campZoneText(PChar, PChar->getZone()), who);
+                ++gDynaEnters;
+            }
+        }
+    }
+    else if (PChar->loc.zone == nullptr || !dynamisZone(PChar->getZone()))
+    {
+        bot.dynamisEntered = 0;
+    }
+
     auto* PTarget = combatTarget(bot, PChar, partner(PChar, bot.assistId, PLeader));
-    // Inside Sky or Sea the alliance walk picked the mob a real member is already fighting. Without one, PTarget is
-    // only combatTarget's self-defence pick (a mob already attacking this party); nothing new is started.
-    // A noted mob is kept while standing in Sky, as before, and while Sea's switch is on. Anywhere else it clears.
-    const bool keepNoted = PChar->loc.zone != nullptr && (skyZone(PChar->getZone()) || (seaOn() && seaZone(PChar->getZone())));
+    // Inside an allowed event zone the alliance walk picked the mob a real member is already fighting. Without one,
+    // PTarget is only combatTarget's self-defence pick (a mob already attacking this party); nothing new is started.
+    // A noted mob is kept while that zone's switch is on. Anywhere else it clears.
+    const bool keepNoted = PChar->loc.zone != nullptr && (skyZone(PChar->getZone()) || (seaOn() && seaZone(PChar->getZone())) ||
+                                                          (dynamisOn() && dynamisZone(PChar->getZone())));
     if (company.player && PChar->loc.zone != nullptr && eventZoneOn(PChar->getZone()))
     {
         if (company.eventMob != nullptr)
@@ -6676,7 +7003,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             bot.eventNotedMob = PTarget->id;
             ShowInfoFmt("bots: {} engages {} with {}", bot.name, prettyName(PTarget->getName()), company.eventWith);
-            countEvent(PChar->getZone(), gSkyEngages, gSeaEngages);
+            countEvent(PChar->getZone(), gSkyEngages, gSeaEngages, gDynaEngages);
         }
     }
     else if (!keepNoted)
@@ -6686,6 +7013,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Absolute Virtue and Jailer of Love are not a self-defence fight. The walk above is the only way onto them.
     // SEA only (reviewer change, laptop): with the key off, a bot's target is exactly as before.
     const bool virtueBack = seaOn() && virtueMob(PTarget) && (company.eventMob == nullptr || company.eventMob->id != PTarget->id);
+    // Below 25% a time-extension or mega-boss kill would give the minutes, or the win key item, to this bot.
+    // DYNAMIS only: with the key off the target is unchanged.
+    const bool yieldTime = dynamisOn() && PChar->loc.zone != nullptr && dynamisZone(PChar->getZone()) && PTarget != nullptr && extensionMob(PTarget) &&
+                           PTarget->GetHPP() < 25;
     if (virtueBack)
     {
         PTarget = nullptr;
@@ -6978,6 +7309,27 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
+    // Leave the killing blow on a time-extension or mega-boss mob to a real player.
+    if (yieldTime)
+    {
+        if (bot.dynamisLeft != PTarget->id)
+        {
+            bot.dynamisLeft = PTarget->id;
+            const auto& who = !company.eventWith.empty() ? company.eventWith : company.name;
+            ShowInfoFmt("bots: {} leaves {} for {} (time extension)", bot.name, prettyName(PTarget->getName()), who);
+            ++gDynaLeaves;
+        }
+        if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+        {
+            sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
+        }
+        if (!bot.stay && PGuide != nullptr)
+        {
+            follow(PChar, PGuide, tick);
+        }
+        return;
+    }
+
     if (PTarget != nullptr)
     {
         if (bot.gather)
@@ -7149,12 +7501,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             else if (!bot.stay)
             {
-                follow(PChar, PGuide, tick);
+                followOrDynamis(bot, packets, PChar, PGuide, tick);
             }
         }
         else if (!bot.stay)
         {
-            follow(PChar, PGuide, tick);
+            followOrDynamis(bot, packets, PChar, PGuide, tick);
         }
     }
     else if (!company.player && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && (campSpot(PChar) || partyReady(PChar)) && autoCamp(PChar, bot.withPlayer))

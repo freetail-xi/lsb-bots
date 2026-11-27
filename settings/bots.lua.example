@@ -124,6 +124,7 @@ xi.settings.bots =
     ALLIANCE             = false, -- A bot party may join a real player's alliance and stay when that player leaves. false rewrites the invite into a party invite
     SKY                  = false, -- Follow that alliance's leader into Hall of the Gods, Ru'Aun Gardens, and the Shrine of Ru'Avitau. false waits outside
     SEA                  = false, -- Follow that alliance's leader into Al'Taieu, the Grand Palace of Hu'Xzoi, and the Garden of Ru'Hmet. false waits outside
+    DYNAMIS              = false, -- Enter classic Dynamis with that alliance through the Trail Markings, after a real player is already inside. false waits outside
     LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
 
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.

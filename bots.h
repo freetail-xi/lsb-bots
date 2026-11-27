@@ -82,6 +82,33 @@ inline auto seaOn() -> bool
     return allianceOn() && settingOr<bool>("bots.SEA", false);
 }
 
+// Enter classic Dynamis with that alliance. Independent of SKY and SEA. Does nothing unless ALLIANCE is also on.
+inline auto dynamisOn() -> bool
+{
+    return allianceOn() && settingOr<bool>("bots.DYNAMIS", false);
+}
+
+// The ten classic Dynamis zones. Divergence (294 and up) is not one of them.
+inline auto dynamisZone(const xi::ZoneId zone) -> bool
+{
+    switch (zone)
+    {
+        case xi::ZoneId::DynamisValkurm: // 39
+        case xi::ZoneId::DynamisBuburimu: // 40
+        case xi::ZoneId::DynamisQufim: // 41
+        case xi::ZoneId::DynamisTavnazia: // 42
+        case xi::ZoneId::DynamisBeaucedine: // 134
+        case xi::ZoneId::DynamisXarcabard: // 135
+        case xi::ZoneId::DynamisSanDoria: // 185
+        case xi::ZoneId::DynamisBastok: // 186
+        case xi::ZoneId::DynamisWindurst: // 187
+        case xi::ZoneId::DynamisJeuno: // 188
+            return true;
+        default:
+            return false;
+    }
+}
+
 struct PoolEntry
 {
     std::string name;
@@ -444,10 +471,13 @@ struct Bot
     timer::time_point           foughtAt{};      // last tick it was in a fight
     timer::time_point           playerGoneAt{};  // when its party last had no real player in it
     timer::time_point           allianceTrustsAt{}; // alliance invite: first tick trusts were asked to leave; unset when none are out
-    bool                        eventHold{};        // homepointed in Sky or Sea; do not travel back into an event zone whose switch is on until the follow target shares this zone
+    bool                        eventHold{};        // homepointed in Sky, Sea, or Dynamis; do not travel back into an event zone whose switch is on until the follow target shares this zone
     uint16                      eventFollowZone{};  // event zone already logged for this entry
     uint16                      eventWaitZone{};    // event zone already logged as a wait (that switch off)
     uint32                      eventNotedMob{};    // mob already logged as an engage
+    uint16                      dynamisEntered{};   // Dynamis zone already logged for this visit
+    uint16                      dynamisNoGlass{};   // Dynamis zone already logged as a wait with no hourglass
+    uint32                      dynamisLeft{};      // time-extension or mega-boss mob already logged as a backoff
     timer::time_point           leaderAwayAt{};  // party leader not on this map since; leave after a wait
     timer::time_point           arrivedAt{};     // logged in from a handoff; the cap waits before dropping them
     timer::time_point           nextChatter{};   // when it may next start a conversation
