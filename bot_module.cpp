@@ -1745,7 +1745,8 @@ class BotModule : public CPPModule
             const auto eligible = [&](bots::Bot& candidate, const bool otherZone)
             {
                 auto* PCand = candidate.entity();
-                if (PCand == nullptr || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || candidate.mission || !sameSide(candidate, PChar->id) ||
+                if (PCand == nullptr || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || candidate.mission ||
+                    bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) ||
                     PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
                     bots::recruitByLeader(candidate.charId) != nullptr || pending.contains(candidate.name) ||
                     !bots::fitsBand(rec->center, lo, hi, static_cast<int>(PCand->GetMLevel())))

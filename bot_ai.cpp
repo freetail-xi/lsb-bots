@@ -86,6 +86,8 @@
 namespace bots
 {
 
+auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*;
+
 namespace
 {
 
@@ -801,6 +803,15 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
 
     if (PLeader->getZone() != PChar->getZone())
     {
+        // The camp row owns this cross. Following the leader back to town while rec->zone is still
+        // the field is what turns one head-out into a zone loop (town, field, town, field).
+        if (isPoolChar(PLeader->id))
+        {
+            if (const auto* rec = recruitFor(PChar); rec != nullptr && rec->campAvg > 0 && PLeader->getZone() != rec->zone)
+            {
+                return;
+            }
+        }
         if (gEventBot != nullptr && gEventBot->entity() == PChar)
         {
             if (refuseEvent(*gEventBot, PChar, PLeader->getZone()))
@@ -2079,6 +2090,11 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
     {
         tableStays.erase(PChar->id);
         ShowInfoFmt("bots: {}'s party has no camp to head to (avg {})", PChar->getName(), average);
+        return;
+    }
+    if (zoneLoopAvoids(bot, 0, camp->zone, tick))
+    {
+        bot.nextHeadOut = bot.zoneAvoidUntil;
         return;
     }
 
@@ -6375,6 +6391,30 @@ auto keepPosition(CCharEntity* PChar, position_t& pos, xi::ZoneId& zone, const c
     return true;
 }
 
+// The hold was just logged. think() drops the party, the recruiter, and the camp on the next pass.
+// Keystone and JP parties are left alone: their travel chains are not this loop.
+void noteZoneLoop(CCharEntity* PChar)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    Bot* bot = missionBot(PChar->id);
+    if (bot == nullptr && gEventBot != nullptr && gEventBot->entity() == PChar)
+    {
+        bot = gEventBot;
+    }
+    if (bot == nullptr || bot->keyBot || bot->jpBot || bot->zoneLoopDrop)
+    {
+        return;
+    }
+    if (bot->zoneAvoidUntil != timer::time_point{} && timer::now() < bot->zoneAvoidUntil)
+    {
+        return;
+    }
+    bot->zoneLoopDrop = true;
+}
+
 void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, const char* source)
 {
     auto       dest = zone;
@@ -6431,6 +6471,7 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, co
             // Five zone changes in 30 seconds is a loop. Stay here for a minute instead of zoning again.
             if (zoneLoopBlocked(PChar, dest))
             {
+                noteZoneLoop(PChar);
                 return;
             }
             PChar->loc.p           = at;
@@ -6443,6 +6484,7 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, co
     // Five zone changes in 30 seconds is a loop. Stay here for a minute instead of zoning again.
     if (zoneLoopBlocked(PChar, dest))
     {
+        noteZoneLoop(PChar);
         return;
     }
 
@@ -7107,6 +7149,102 @@ auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         }
     }
     return false;
+}
+
+auto zoneLoopAvoids(const Bot& bot, const uint32 otherId, const xi::ZoneId camp, const timer::time_point now) -> bool
+{
+    if (bot.zoneAvoidUntil == timer::time_point{} || now >= bot.zoneAvoidUntil)
+    {
+        return false;
+    }
+    if (otherId != 0 && bot.zoneAvoidId != 0 && otherId == bot.zoneAvoidId)
+    {
+        return true;
+    }
+    return camp != xi::ZoneId{} && bot.zoneAvoidCamp != xi::ZoneId{} && camp == bot.zoneAvoidCamp;
+}
+
+// True when this yank would send a member somewhere the leader is not going, or back to a dropped camp.
+auto yankHeld(const Bot& bot, CCharEntity* PChar, const xi::ZoneId camp, const timer::time_point tick) -> bool
+{
+    if (zoneLoopAvoids(bot, 0, camp, tick))
+    {
+        return true;
+    }
+    if (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar)
+    {
+        return false;
+    }
+    auto* PLead = leaderOf(PChar);
+    if (PLead != nullptr && PLead->loc.zone != nullptr && PLead->getZone() == camp)
+    {
+        return false;
+    }
+    if (PLead != nullptr)
+    {
+        if (const auto* leadBot = missionBot(PLead->id); leadBot != nullptr && leadBot->returnUntil != timer::time_point{})
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void dropZoneLoop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    bot.zoneLoopDrop = false;
+    if (bot.keyBot || bot.jpBot || PChar == nullptr)
+    {
+        return;
+    }
+
+    uint32 toward = 0;
+    if (PChar->PParty != nullptr)
+    {
+        if (auto* lead = PChar->PParty->GetLeader(); lead != nullptr && lead != PChar)
+        {
+            toward = lead->id;
+        }
+    }
+    xi::ZoneId camp{};
+    if (bot.returnCamp)
+    {
+        camp = bot.returnCamp->zone;
+    }
+    if (auto* rec = recruitFor(PChar))
+    {
+        if (toward == 0 && rec->leaderId != 0 && rec->leaderId != PChar->id)
+        {
+            toward = rec->leaderId;
+        }
+        if (camp == xi::ZoneId{})
+        {
+            camp = rec->zone;
+        }
+        if (rec->leaderId == PChar->id)
+        {
+            endRecruit(PChar->id, tick);
+        }
+    }
+    bot.zoneAvoidUntil = tick + std::chrono::minutes(30);
+    bot.zoneAvoidId    = toward;
+    bot.zoneAvoidCamp  = camp;
+    bot.returnCamp.reset();
+    bot.returnUntil = {};
+    bot.headingOut  = false;
+    dropOuting(PChar->id);
+    if (PChar->PParty != nullptr)
+    {
+        if (PChar->PParty->GetLeader() == PChar)
+        {
+            disbandParty(bot, packets);
+        }
+        else
+        {
+            leaveParty(bot, packets);
+        }
+    }
+    ShowInfoFmt("bots: {} drops the zone loop for 30 minutes", bot.name);
 }
 
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
@@ -7837,6 +7975,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 return;
             }
+            if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
+                PFrom != nullptr && zoneLoopAvoids(bot, PFrom->id, xi::ZoneId{}, tick))
+            {
+                declineInvite(bot, packets);
+                return;
+            }
             acceptInvite(bot, packets);
         }
     }
@@ -8190,6 +8334,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     const bool missionHolds = !hourglassReal && (bot.mission.has_value() || leadMission);
 
+    if (bot.zoneLoopDrop)
+    {
+        dropZoneLoop(bot, packets, PChar, tick);
+    }
+
     if (!bot.citizen && !company.player && !keyGather && !missionHolds)
     {
         joinOuting(bot, PChar, botIds, tick);
@@ -8225,7 +8374,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 setResting(bot, packets, false);
             }
             // A camp on another map is that process's recruit. Zoning at it here would repeat every tick.
-            if (!(splitMode() && !zoneLocal(rec->zone)))
+            // A member is not sent to a camp the leader is neither in nor walking to: that yank against
+            // follow() is the pool zone loop.
+            if (!(splitMode() && !zoneLocal(rec->zone)) && !yankHeld(bot, PChar, rec->zone, tick))
             {
                 const auto pos = spotNear(rec->zone, rec->spot, 2.0f, 8.0f);
                 travel(PChar, rec->zone, pos);

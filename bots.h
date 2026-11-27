@@ -796,6 +796,14 @@ struct Bot
     timer::time_point           hourglassNext{};  // next eligibility check, or the end of a failure cooldown
     std::optional<MissionTrip>  mission;          // empty when this bot is not walking a nation mission
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
+    uint8                       missionFails{};   // failures of missionFailFact: wait 5, 10, 20, then 40 minutes
+    uint8                       missionFailNation{ 0xFF };
+    uint8                       missionFailStep{ 0xFF };
+    uint16                      missionFailFact{ 0xFFFF };
+    bool                        zoneLoopDrop{};   // the zone-loop guard fired; think drops party, recruiter, and camp
+    timer::time_point           zoneAvoidUntil{}; // do not pick zoneAvoidId or zoneAvoidCamp again until this
+    uint32                      zoneAvoidId{};    // party leader or recruiter the loop was chasing
+    xi::ZoneId                  zoneAvoidCamp{};  // camp zone the loop was heading to
     uint16                      bcnmLossId{};     // battlefield id the loss window belongs to
     uint8                       bcnmLosses{};     // losses of that battlefield inside the hour, including the first
     timer::time_point           bcnmLossAt{};     // the first of those losses; two retries, then not until an hour later
@@ -1290,6 +1298,8 @@ auto ringAround(CCharEntity* PChar, const position_t& around) -> position_t;
 auto guardWalk(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what) -> std::optional<position_t>;
 auto takeStuck(uint32 charId) -> bool; // true once, the tick after a give-up
 void clearStuck(uint32 charId);        // the errand was dropped; a later walk to a new place may try
+// True while the pool zone-loop drop is in effect for this leader or this camp zone.
+auto zoneLoopAvoids(const Bot& bot, uint32 otherId, xi::ZoneId camp, timer::time_point now) -> bool;
 // A step to the side while a real player has been facing this bot, or empty when there is nothing to do.
 auto asideStep(CCharEntity* PChar, timer::time_point tick) -> std::optional<position_t>;
 void notePathCensus(timer::time_point tick);

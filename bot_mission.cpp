@@ -321,11 +321,41 @@ void dropTrip(Bot& bot)
     bot.mission.reset();
 }
 
+// A failed Walk, Farm, or Bcnm step waits 5, 10, 20, then 40 minutes. Follow and rank keep the short gap.
+// The line is one per failure. missionNext stops the step being started again on the next tick.
+void armMissionWait(Bot& bot, const timer::time_point tick)
+{
+    const bool step = moveMissionsOn() && bot.mission && !bot.mission->rank && bot.mission->act != MissionAct::Follow;
+    if (!step)
+    {
+        bot.missionNext = tick + checkGap();
+        return;
+    }
+    const auto nation  = bot.mission->nation;
+    const auto mission = bot.mission->mission;
+    const auto fact    = bot.mission->fact;
+    if (bot.missionFails > 0 && bot.missionFailNation == nation && bot.missionFailStep == mission && bot.missionFailFact == fact)
+    {
+        bot.missionFails = std::min<uint8>(static_cast<uint8>(bot.missionFails + 1), 4);
+    }
+    else
+    {
+        bot.missionFails      = 1;
+        bot.missionFailNation = nation;
+        bot.missionFailStep   = mission;
+        bot.missionFailFact   = fact;
+    }
+    static constexpr uint8 kWaitMin[] = { 5, 10, 20, 40 };
+    const auto             minutes    = kWaitMin[bot.missionFails - 1];
+    bot.missionNext                   = tick + std::chrono::minutes(minutes);
+    ShowInfoFmt("bots: {} waits {} minutes before this mission step", bot.name, minutes);
+}
+
 void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why)
 {
     ShowInfoFmt("bots: {} mission stopped: {}", bot.name, why);
+    armMissionWait(bot, tick);
     dropTrip(bot);
-    bot.missionNext = tick + checkGap();
 }
 
 void backoff(Bot& bot, const timer::time_point tick)
@@ -828,6 +858,10 @@ void noteMission(Bot& bot, CCharEntity* PChar)
     if (cur == ms::kMissionNone && prev != ms::kMissionNone && prev < 64 && missionLog(PChar, trip.nation).complete[prev])
     {
         ShowInfoFmt("bots: {} mission complete {} {}", bot.name, nationWord(trip.nation), prev);
+        bot.missionFails      = 0;
+        bot.missionFailNation = 0xFF;
+        bot.missionFailStep   = 0xFF;
+        bot.missionFailFact   = 0xFFFF;
         if (prev == 15 && PChar->profile.rank[trip.nation] == 6)
         {
             ShowInfoFmt("bots: {} rank 6", bot.name);

@@ -29,6 +29,7 @@
 
 #include "map/item_container.h"
 #include "map/items/item.h"
+#include "map/navmesh/navmesh.h"
 #include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x05b_eventend.h"
 #include "map/packets/c2s/0x0e8_camp.h"
@@ -45,6 +46,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -213,6 +215,12 @@ struct Walk
     std::unique_ptr<Search> search;
     Touch                   touch{};
     WarpRun                 warp{};
+    std::vector<uint32>     blocked; // line indexes that could not be walked or crossed
+    bool                    escaped{}; // already walked out of a zone that cannot reach the goal
+    bool                    meshSet{};
+    bool                    meshOk{};
+    uint32                  meshLine{};
+    position_t              meshAt{};
 };
 
 struct ZoneHop
@@ -326,6 +334,11 @@ void loadZone(const uint16 id)
         gExits[id].push_back(static_cast<uint32>(gEdges.size()));
         gEdges.push_back(std::move(edge));
     }
+    // Same files LoadZoneLines reads (data/zones/<zone>/zone.yaml). Mog and same-zone lines are not edges.
+    if (gExits[id].empty())
+    {
+        ShowInfoFmt("bots: {} has no zone lines", zoneLabel(zone));
+    }
 }
 
 auto yalmsPerSecond(const CCharEntity* PChar) -> float
@@ -424,14 +437,35 @@ auto hopPoint(const Planned& hop) -> position_t
     return hop.warp.stand;
 }
 
+auto lineBlocked(const Walk& walk, const uint32 index) -> bool
+{
+    return std::find(walk.blocked.begin(), walk.blocked.end(), index) != walk.blocked.end();
+}
+
+void markBlocked(Walk& walk, const uint32 index)
+{
+    if (!lineBlocked(walk, index))
+    {
+        walk.blocked.push_back(index);
+    }
+}
+
 auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point tick) -> PlanResult
 {
-    if (walk.hadFailure && !hops.empty() && hops.front().kind == walk.failedKind && distance(hopPoint(hops.front()), walk.failedAt, true) <= kSameHop)
+    // A line is the same hop when its index was already unreachable. A nearby origin can be a different line.
+    // A warp keeps the old 2-yalm check.
+    if (walk.hadFailure && !hops.empty() && hops.front().kind == walk.failedKind)
     {
-        walk.search.reset();
-        return PlanResult::Same;
+        const bool same = hops.front().kind == HopKind::Line ? lineBlocked(walk, hops.front().line)
+                                                              : distance(hopPoint(hops.front()), walk.failedAt, true) <= kSameHop;
+        if (same)
+        {
+            walk.search.reset();
+            return PlanResult::Same;
+        }
     }
     walk.hadFailure = false;
+    walk.meshSet    = false;
     walk.hops       = std::move(hops);
     walk.at         = 0;
     walk.announced  = false;
@@ -637,7 +671,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         }
         for (const auto ei : exits)
         {
-            if (ei >= gEdges.size())
+            if (ei >= gEdges.size() || lineBlocked(walk, ei))
             {
                 continue;
             }
@@ -684,7 +718,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     return PlanResult::Pending;
 }
 
-auto replan(const uint32 id, const std::string_view name, const position_t& at, const HopKind kind = HopKind::Line) -> RouteMove
+auto replan(const uint32 id, const std::string_view name, const position_t& at, const HopKind kind = HopKind::Line, const uint32 line = static_cast<uint32>(-1)) -> RouteMove
 {
     const auto it = gWalks.find(id);
     if (it == gWalks.end())
@@ -696,6 +730,10 @@ auto replan(const uint32 id, const std::string_view name, const position_t& at, 
     {
         return failRoute(id, name, "same hop");
     }
+    if (kind == HopKind::Line && line != static_cast<uint32>(-1))
+    {
+        markBlocked(walk, line);
+    }
     walk.replanned  = true;
     walk.hadFailure = true;
     walk.failedKind = kind;
@@ -705,6 +743,7 @@ auto replan(const uint32 id, const std::string_view name, const position_t& at, 
     walk.announced = false;
     walk.refusals  = 0;
     walk.backing   = false;
+    walk.meshSet   = false;
     walk.search.reset();
     resetTouch(walk);
     resetWarp(walk);
@@ -1983,6 +2022,7 @@ void dropPaidPlan(Walk& walk)
     walk.started    = {};
     walk.replanned  = false;
     walk.hadFailure = false;
+    walk.meshSet    = false;
     walk.search.reset();
     resetTouch(walk);
     resetWarp(walk);
@@ -2133,6 +2173,121 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
     return RouteMove::Moving;
 }
 
+// A line origin that sits off the mesh. guardWalk only snaps 5 yalms, so passing the origin
+// drops the point and the next plan is the same hop. The cross still uses the real origin
+// and the 40-yalm check, so a mesh point farther than that can never be crossed.
+constexpr float kMeshGap = 8.0f;
+
+auto lineMeshPoint(CZone* zone, const position_t& origin) -> std::optional<position_t>
+{
+    if (!positionOk(origin))
+    {
+        return std::nullopt;
+    }
+    auto* mesh = zone != nullptr ? zone->navMesh() : nullptr;
+    if (mesh == nullptr || mesh->validPosition(origin))
+    {
+        return origin;
+    }
+    const auto near = mesh->findClosestValidPoint(origin);
+    if (!near || !positionOk(*near) || distance(*near, origin, true) > kLineRange || std::fabs(near->y - origin.y) > kMeshGap)
+    {
+        return std::nullopt;
+    }
+    auto snapped     = *near;
+    snapped.rotation = origin.rotation;
+    return snapped;
+}
+
+// Nearest unblocked exit. onlyTo set means another line to that same destination zone.
+auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId from, const std::optional<xi::ZoneId> onlyTo) -> std::optional<uint32>
+{
+    const auto zone = zoneIndex(from);
+    if (PChar == nullptr || zone < 0 || static_cast<std::size_t>(zone) >= gExits.size())
+    {
+        return std::nullopt;
+    }
+    std::optional<uint32> best;
+    float                 bestSec = std::numeric_limits<float>::infinity();
+    for (const auto ei : gExits[static_cast<std::size_t>(zone)])
+    {
+        if (ei >= gEdges.size() || lineBlocked(walk, ei))
+        {
+            continue;
+        }
+        const auto& edge = gEdges[ei];
+        if (onlyTo && edge.to != *onlyTo)
+        {
+            continue;
+        }
+        const float sec = walkSeconds(PChar, PChar->loc.p, edge.origin);
+        if (sec < bestSec)
+        {
+            bestSec = sec;
+            best    = ei;
+        }
+    }
+    return best;
+}
+
+void adoptLine(Walk& walk, CCharEntity* PChar, const uint32 index)
+{
+    if (walk.at >= walk.hops.size() || index >= gEdges.size())
+    {
+        return;
+    }
+    walk.hops[walk.at].line = index;
+    walk.announced          = false;
+    walk.refusals           = 0;
+    walk.backing            = false;
+    walk.meshSet            = false;
+    clearStuck(PChar->id);
+    const auto& edge = gEdges[index];
+    ShowInfoFmt("bots: {} tries zone line {} toward {}", PChar->getName(), edge.tag, zoneLabel(edge.to));
+}
+
+// The next line to the same destination, or any other exit once this walk is already leaving a disconnected zone.
+auto takeNextLine(Walk& walk, CCharEntity* PChar, const Edge& failed, const uint32 index) -> bool
+{
+    markBlocked(walk, index);
+    const auto next = walk.escaped ? nearestExit(walk, PChar, failed.from, std::nullopt) : nearestExit(walk, PChar, failed.from, failed.to);
+    if (!next)
+    {
+        return false;
+    }
+    adoptLine(walk, PChar, *next);
+    return true;
+}
+
+// One walk through an exit that exists, then the search runs again from the arrival. A second miss fails.
+auto installEscape(Walk& walk, CCharEntity* PChar) -> bool
+{
+    if (walk.escaped || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    const auto next = nearestExit(walk, PChar, PChar->getZone(), std::nullopt);
+    if (!next)
+    {
+        return false;
+    }
+    const auto& edge = gEdges[*next];
+    Planned     hop;
+    hop.kind = HopKind::Line;
+    hop.line = *next;
+    walk.hops.clear();
+    walk.hops.push_back(hop);
+    walk.at        = 0;
+    walk.announced = false;
+    walk.refusals  = 0;
+    walk.backing   = false;
+    walk.meshSet   = false;
+    walk.escaped   = true;
+    walk.search.reset();
+    ShowInfoFmt("bots: {} walks out of {} toward {} (no line to the goal)", PChar->getName(), zoneLabel(edge.from), zoneLabel(edge.to));
+    return true;
+}
+
 } // namespace
 
 void dropRoute(const uint32 charId)
@@ -2257,7 +2412,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         }
         if (result == PlanResult::None)
         {
-            return failRoute(PChar->id, PChar->getName(), "no zone line");
+            if (!installEscape(walk, PChar))
+            {
+                return failRoute(PChar->id, PChar->getName(), "no zone line");
+            }
         }
     }
 
@@ -2312,7 +2470,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         {
             return failRoute(PChar->id, PChar->getName(), "no zone line");
         }
-        const Edge hop = gEdges[planned.line];
+        const auto lineIndex = planned.line;
+        const Edge hop       = gEdges[lineIndex];
         if (PChar->getZone() == hop.to)
         {
             ++walk.at;
@@ -2359,7 +2518,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 ++walk.refusals;
                 if (walk.refusals >= 2)
                 {
-                    return replan(PChar->id, PChar->getName(), hop.origin);
+                    if (takeNextLine(walk, PChar, hop, lineIndex))
+                    {
+                        continue;
+                    }
+                    return replan(PChar->id, PChar->getName(), hop.origin, HopKind::Line, lineIndex);
                 }
                 walk.backing = true;
                 stepBack(PChar, hop.origin, tick, what);
@@ -2373,16 +2536,58 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             return RouteMove::Zoning;
         }
 
+        if (!walk.meshSet || walk.meshLine != lineIndex)
+        {
+            walk.meshSet  = true;
+            walk.meshLine = lineIndex;
+            if (const auto at = lineMeshPoint(PChar->loc.zone, hop.origin))
+            {
+                walk.meshOk = true;
+                walk.meshAt = *at;
+                // Once per line. Clearing every tick would reset guardWalk's stuck timer.
+                clearStuck(PChar->id);
+            }
+            else
+            {
+                walk.meshOk = false;
+            }
+        }
+        if (!walk.meshOk)
+        {
+            if (takeNextLine(walk, PChar, hop, lineIndex))
+            {
+                continue;
+            }
+            return replan(PChar->id, PChar->getName(), hop.origin, HopKind::Line, lineIndex);
+        }
+
         const auto label = what.empty() ? std::string_view("a zone line") : what;
-        const auto goal  = guardWalk(PChar, hop.origin, kLineStand, tick, label);
+        const auto goal  = guardWalk(PChar, walk.meshAt, kLineStand, tick, label);
         if (!goal)
         {
-            return replan(PChar->id, PChar->getName(), hop.origin);
+            if (takeNextLine(walk, PChar, hop, lineIndex))
+            {
+                continue;
+            }
+            return replan(PChar->id, PChar->getName(), hop.origin, HopKind::Line, lineIndex);
         }
         moveToward(PChar, *goal, kLineStand, tick);
         return RouteMove::Moving;
     }
 
+    // The escape hop landed. Search again from here. A second miss fails below on the next plan.
+    if (walk.escaped)
+    {
+        walk.hops.clear();
+        walk.at        = 0;
+        walk.announced = false;
+        walk.refusals  = 0;
+        walk.backing   = false;
+        walk.meshSet   = false;
+        walk.search.reset();
+        beginSearch(walk, PChar);
+        return RouteMove::Moving;
+    }
     return failRoute(PChar->id, PChar->getName(), "no zone line");
 }
 
