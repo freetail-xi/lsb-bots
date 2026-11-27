@@ -174,6 +174,12 @@ inline auto keyAllianceIdleMinutes() -> uint32
     return settingOr<uint32>("bots.KEY_ALLIANCE_IDLE_MINUTES", 30);
 }
 
+// Key bots do nation missions 1-1 through 1-3 by talking, trading, and fighting. false does nothing.
+inline auto missionsOn() -> bool
+{
+    return settingOr<bool>("bots.MISSIONS", false);
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {
@@ -546,6 +552,55 @@ enum class HourglassPhase : uint8
     Buy    = 3,
 };
 
+// One nation-mission step. Walk is a talk, a trade, a trigger, or a zone-in. Farm and Bcnm yield the tick
+// once a target is set so the existing combat runs. Follow is a party member who is not the one talking.
+enum class MissionAct : uint8
+{
+    Walk   = 1,
+    Farm   = 2,
+    Bcnm   = 3,
+    Follow = 4,
+};
+
+struct MissionTrip
+{
+    MissionAct        act{ MissionAct::Walk };
+    uint8             nation{};
+    uint8             mission{};
+    uint16            fact{ 0xFFFF };
+    uint16            guard{ 0xFFFF }; // index into the generated guard table; 0xFFFF until one is chosen
+    xi::ZoneId        zone{};
+    position_t        at{};
+    uint32            npcId{};
+    uint16            targid{};
+    uint16            expectCsid{};
+    uint32            option{};
+    uint16            farmItem{};
+    uint32            mobId{};
+    uint16            seenCurrent{ 65535 };
+    bool              seenInit{};
+    bool              acted{};
+    bool              looked{};
+    bool              registered{}; // 0x05C has been sent for the Ghelsba menu
+    bool              acceptLogged{};
+    bool              completeLogged{};
+    bool              farmNoted{};
+    uint8             hops{};
+    timer::time_point leftAt{};
+    timer::time_point actedAt{};
+    timer::time_point playerAt{};
+    xi::ZoneId        lookedZone{};
+};
+
+// A loaded field mob that drops a mission item. The solo level window is not applied: a level-75 key bot
+// still has to kill the low-level orcs and quadav that drop the 1-1 and 1-3 items.
+struct MissionFarmSpot
+{
+    xi::ZoneId zone{};
+    position_t pos{};
+    uint32     mobId{};
+};
+
 struct HourglassTrip
 {
     HourglassPhase    phase{ HourglassPhase::Vial };
@@ -629,6 +684,8 @@ struct Bot
     uint32                      dynamisLeft{};      // time-extension or mega-boss mob already logged as a backoff
     std::optional<HourglassTrip> hourglass;       // empty when this bot is not on the vial or the purchase
     timer::time_point           hourglassNext{};  // next eligibility check, or the end of a failure cooldown
+    std::optional<MissionTrip>  mission;          // empty when this bot is not walking a nation mission
+    timer::time_point           missionNext{};    // next eligibility check when no trip is active
     timer::time_point           hourglassSaveAt{}; // last "saving for hourglass" log
     timer::time_point           leaderAwayAt{};  // party leader not on this map since; leave after a wait
     timer::time_point           arrivedAt{};     // logged in from a handoff; the cap waits before dropping them
@@ -868,6 +925,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, bool
 auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 auto hourglassFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto hourglassWantsVial(const CCharEntity* PChar) -> bool;
+
+// bot_mission.cpp. True while the trip owns this tick. missionFinish claims a mission cutscene before finishEvent.
+auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto missionFarmSpot(CCharEntity* PChar, uint16 itemId) -> std::optional<MissionFarmSpot>;
+auto missionBot(uint32 charId) -> Bot*; // this tick's online bot, or null. Valid only while setLootBots is in effect.
 void setLootBots(std::vector<Bot>& online); // this tick's online bots, so one of them can lot a passed drop
 void clearLootBots();                       // drop that pointer when the tick's think loop ends
 auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob in this bot's farm window drops it

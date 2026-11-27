@@ -3094,6 +3094,7 @@ struct FarmSpawn
     uint8       minLevel{};
     uint8       maxLevel{};
     position_t  pos{};
+    uint32      id{};
     std::string name;
 };
 
@@ -3190,6 +3191,7 @@ auto farmIndex() -> const FarmIndex&
                 spot.minLevel = PMob->m_minLevel;
                 spot.maxLevel = PMob->m_maxLevel;
                 spot.pos      = PMob->m_SpawnPoint;
+                spot.id       = PMob->id;
                 spot.name     = std::move(name);
                 for (const auto itemId : items)
                 {
@@ -5166,6 +5168,44 @@ auto spareBot(CCharEntity* PChar) -> CCharEntity*
 
 } // namespace
 
+// A field mob that drops this item, ignoring the solo level window. The current zone wins. Otherwise the first
+// loaded field spawn this process actually runs. No zone is walked to find one: the farm index is the cache.
+auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId) -> std::optional<MissionFarmSpot>
+{
+    if (PChar == nullptr || itemId == 0)
+    {
+        return std::nullopt;
+    }
+    const auto& spawns = farmSpawns(itemId);
+    const auto  here   = PChar->loc.zone != nullptr ? PChar->getZone() : xi::ZoneId::Unknown;
+    const FarmSpawn* best = nullptr;
+    for (const auto& spawn : spawns)
+    {
+        if (!fieldZone(spawn.zone) || !zoneLocal(spawn.zone))
+        {
+            continue;
+        }
+        if (spawn.zone == here)
+        {
+            best = &spawn;
+            break;
+        }
+        if (best == nullptr)
+        {
+            best = &spawn;
+        }
+    }
+    if (best == nullptr || best->id == 0)
+    {
+        return std::nullopt;
+    }
+    MissionFarmSpot spot;
+    spot.zone  = best->zone;
+    spot.pos   = best->pos;
+    spot.mobId = best->id;
+    return spot;
+}
+
 // Counts for the interactions census. One line every ten minutes, from the first bot of that tick.
 struct InteractCounts
 {
@@ -5423,6 +5463,22 @@ auto lowestLotter(CTreasurePool* PPool, const uint16 id) -> uint32
 void setLootBots(std::vector<Bot>& online)
 {
     gOnline = &online;
+}
+
+auto missionBot(const uint32 charId) -> Bot*
+{
+    if (gOnline == nullptr)
+    {
+        return nullptr;
+    }
+    for (auto& other : *gOnline)
+    {
+        if (other.charId == charId)
+        {
+            return &other;
+        }
+    }
+    return nullptr;
 }
 
 void clearLootBots()
@@ -6578,6 +6634,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             return;
         }
+        if (missionFinish(bot, packets, PChar, tick))
+        {
+            return;
+        }
         // A gather trade opened this. End it the same way as any other cutscene, then count the yield.
         // A battlefield menu, and any event the bot did not just trade for, stays on the path below.
         if (bot.gather && bot.gather->waiting && PChar->currentEvent->eventId != kEntryEvent)
@@ -7236,6 +7296,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         return;
     }
+    if (onMission(bot, packets, PChar, hourglassReal, tick))
+    {
+        return;
+    }
 
         if (!bot.citizen && !company.player && !keyGather)
     {
@@ -7324,7 +7388,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
     // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
-    if (!virtueBack && !active && !keyGather && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
+    if (!virtueBack && !active && !keyGather && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         if (bot.citizen)
         {

@@ -1,0 +1,1655 @@
+//
+// Key bots do their nation's missions 1-1, 1-2, and 1-3 by talking, trading, and fighting.
+//
+//   Mission state is only read. Gil, key items, and rank change inside the event finishes
+//   the client packets reach. Nothing is granted from here. MISSIONS false drops a trip
+//   and leaves every other bot alone.
+//
+
+#include "bots.h"
+
+#include "bot_mission_data.h"
+
+#include "common/logging.h"
+#include "common/utils.h"
+
+#include "data/enums/key_item.h"
+
+#include "map/ai/ai_container.h"
+#include "map/ai/helpers/pathfind.h"
+#include "map/entities/battle_entity.h"
+#include "map/entities/char_entity.h"
+#include "map/entities/npc_entity.h"
+#include "map/item_container.h"
+#include "map/items/item.h"
+#include "map/packet_system.h"
+#include "map/packets/c2s/0x01a_action.h"
+#include "map/packets/c2s/0x036_item_transfer.h"
+#include "map/packets/c2s/0x041_trophy_entry.h"
+#include "map/packets/c2s/0x042_trophy_absence.h"
+#include "map/packets/c2s/0x05b_eventend.h"
+#include "map/packets/c2s/0x05c_eventendxzy.h"
+#include "map/packets/c2s/0x0e8_camp.h"
+#include "map/party.h"
+#include "map/status_effect_container.h"
+#include "map/treasure_pool.h"
+#include "map/utils/charutils.h"
+#include "map/utils/zoneutils.h"
+
+#include <chrono>
+#include <iterator>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace bots
+{
+
+namespace
+{
+
+constexpr uint32 kCancelOption = 1u << 30; // utils.EVENT_CANCELLED_OPTION
+constexpr float  kStand        = 4.0f;
+constexpr float  kPlayerGap    = 6.0f;
+constexpr auto   kEventWait    = std::chrono::seconds(30);
+constexpr auto   kPlayerWait   = std::chrono::seconds(60);
+constexpr auto   kCheckGap     = std::chrono::minutes(1);
+constexpr auto   kEntryGrace   = std::chrono::seconds(60);
+
+// The order is the chain. The header only holds facts.
+constexpr ms::FactId kSandy[] = {
+    ms::FactId::SandyAccept11, ms::FactId::SandyFarm11,    ms::FactId::SandyTrade11,  ms::FactId::SandyAccept12,
+    ms::FactId::SandyTomb12,   ms::FactId::SandyFarm12,    ms::FactId::SandyTrade12,  ms::FactId::SandyAccept13,
+    ms::FactId::SandyArnau13,  ms::FactId::SandyBcnm13,    ms::FactId::SandyDoor13,   ms::FactId::SandyFinish13,
+};
+
+constexpr ms::FactId kBastok[] = {
+    ms::FactId::BastokAccept11, ms::FactId::BastokReport11, ms::FactId::BastokNaji11,   ms::FactId::BastokAccept12,
+    ms::FactId::BastokCid12,    ms::FactId::BastokGeyser12, ms::FactId::BastokCidDone12, ms::FactId::BastokAccept13,
+    ms::FactId::BastokFarm13,   ms::FactId::BastokTrade13,
+};
+
+constexpr ms::FactId kWindy[] = {
+    ms::FactId::WindyAccept11, ms::FactId::WindyHakkuru11, ms::FactId::WindyGate11,   ms::FactId::WindyGizmo11,
+    ms::FactId::WindyOrb11,    ms::FactId::WindyAccept12,  ms::FactId::WindyApururu12, ms::FactId::WindyPore12,
+    ms::FactId::WindyPlace12,  ms::FactId::WindyStar12,    ms::FactId::WindyCollect12, ms::FactId::WindyZone12,
+    ms::FactId::WindyDone12,   ms::FactId::WindyAccept13,  ms::FactId::WindyLeepe13,   ms::FactId::WindyFood13,
+    ms::FactId::WindyDrink13,  ms::FactId::WindyRoof13,    ms::FactId::WindyFinish13,
+};
+
+enum class Step : uint8
+{
+    Moving  = 1,
+    Arrived = 2,
+    Stopped = 3,
+};
+
+auto nationId(const CCharEntity* PChar) -> uint8
+{
+    return static_cast<uint8>(PChar->profile.nation);
+}
+
+auto nationWord(const uint8 nation) -> const char*
+{
+    switch (nation)
+    {
+        case 0: return "sandoria";
+        case 1: return "bastok";
+        case 2: return "windurst";
+        default: return "sandoria";
+    }
+}
+
+auto eventArea(const xi::ZoneId zone) -> bool
+{
+    switch (zone)
+    {
+        case xi::ZoneId::HallOfTheGods:
+        case xi::ZoneId::RuaunGardens:
+        case xi::ZoneId::TheShrineOfRuavitau:
+        case xi::ZoneId::Altaieu:
+        case xi::ZoneId::GrandPalaceOfHuxzoi:
+        case xi::ZoneId::TheGardenOfRuhmet:
+            return true;
+        default:
+            return dynamisZone(zone);
+    }
+}
+
+// Horlais, Waughroon, Balgas, Throne Room, Qu'Bia. Ghelsba is a normal zone and is not here.
+auto battlefieldMap(const xi::ZoneId zone) -> bool
+{
+    switch (static_cast<uint16>(zone))
+    {
+        case 139:
+        case 144:
+        case 146:
+        case 165:
+        case 206:
+            return true;
+        default:
+            return false;
+    }
+}
+
+auto spotAt(const float x, const float y, const float z) -> position_t
+{
+    return position_t{ x, y, z, 0, 0 };
+}
+
+auto fighting(const CCharEntity* PChar) -> bool
+{
+    return (PChar->PAI != nullptr && PChar->PAI->IsEngaged()) || PChar->GetBattleTarget() != nullptr;
+}
+
+auto zoning(const CCharEntity* PChar) -> bool
+{
+    return PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+}
+
+auto usable(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && PChar->loc.zone != nullptr && !PChar->isDead() && !zoning(PChar) && PChar->status == xi::Status::Normal && !PChar->inMogHouse();
+}
+
+void dropFocus(Bot& bot)
+{
+    bot.focusTarget = 0;
+    bot.farmItem    = 0;
+    bot.farmGoal    = 0;
+}
+
+void dropTrip(Bot& bot)
+{
+    dropFocus(bot);
+    bot.mission.reset();
+}
+
+void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why)
+{
+    ShowInfoFmt("bots: {} mission stopped: {}", bot.name, why);
+    dropTrip(bot);
+    bot.missionNext = tick + kCheckGap;
+}
+
+void backoff(Bot& bot, const timer::time_point tick)
+{
+    dropTrip(bot);
+    bot.missionNext = tick + kCheckGap;
+}
+
+auto missionLog(const CCharEntity* PChar, const uint8 nation) -> const missionlog_t&
+{
+    return PChar->m_missionLog[nation];
+}
+
+auto missionStatus(const CCharEntity* PChar, const uint8 nation) -> uint32
+{
+    const auto& log = missionLog(PChar, nation);
+    return (static_cast<uint32>(log.statusUpper) << 16) | log.statusLower;
+}
+
+auto inventoryCount(CCharEntity* PChar, const uint16 itemId) -> uint32
+{
+    auto* bag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    if (bag == nullptr || itemId == 0)
+    {
+        return 0;
+    }
+    uint32 total = 0;
+    for (const auto slot : bag->SearchItems(itemId))
+    {
+        if (const auto* item = bag->GetItem(slot); item != nullptr)
+        {
+            total += item->getQuantity();
+        }
+    }
+    return total;
+}
+
+auto holding(CCharEntity* PChar, const ms::Fact& fact) -> bool
+{
+    if (fact.nItems == 0)
+    {
+        return false;
+    }
+    for (uint8 i = 0; i < fact.nItems; ++i)
+    {
+        if (inventoryCount(PChar, fact.items[i]) < fact.counts[i])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+auto hasKi(const CCharEntity* PChar, const uint16 id) -> bool
+{
+    return id != 0 && charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(id));
+}
+
+auto charVar(const CCharEntity* PChar, const ms::Fact& fact) -> int32
+{
+    if (fact.var == nullptr)
+    {
+        return 0;
+    }
+    return PChar->getCharVar(fmt::format("Mission[{}][{}]{}", fact.nation, fact.mission, fact.var));
+}
+
+auto ready(CCharEntity* PChar, const ms::Fact& fact) -> bool
+{
+    if (fact.nation >= 3 || fact.mission >= 64)
+    {
+        return false;
+    }
+    const auto& log = missionLog(PChar, fact.nation);
+    if (fact.whenNone != 0)
+    {
+        if (log.current != ms::kMissionNone || log.complete[fact.mission])
+        {
+            return false;
+        }
+        for (uint8 i = 0; i < fact.mission; ++i)
+        {
+            if (!log.complete[i])
+            {
+                return false;
+            }
+        }
+    }
+    else if (log.current != fact.mission)
+    {
+        return false;
+    }
+
+    const auto status = missionStatus(PChar, fact.nation);
+    if (fact.statusEq != 255 && status != fact.statusEq)
+    {
+        return false;
+    }
+    if (fact.statusLt != 0 && status >= fact.statusLt)
+    {
+        return false;
+    }
+    if (fact.needKi != 0 && !hasKi(PChar, fact.needKi))
+    {
+        return false;
+    }
+    if (fact.lackKi != 0 && hasKi(PChar, fact.lackKi))
+    {
+        return false;
+    }
+    if (fact.lackKi2 != 0 && hasKi(PChar, fact.lackKi2))
+    {
+        return false;
+    }
+    if (fact.var != nullptr)
+    {
+        const auto value = charVar(PChar, fact);
+        if (fact.varEq >= 0 && value != fact.varEq)
+        {
+            return false;
+        }
+        if (fact.varLt >= 0 && value >= fact.varLt)
+        {
+            return false;
+        }
+    }
+    if (fact.kind == ms::Kind::Farm && holding(PChar, fact))
+    {
+        return false;
+    }
+    if ((fact.kind == ms::Kind::GuardTrade) && !holding(PChar, fact))
+    {
+        return false;
+    }
+    return true;
+}
+
+auto chainFor(const uint8 nation) -> std::pair<const ms::FactId*, std::size_t>
+{
+    switch (nation)
+    {
+        case 0: return { kSandy, std::size(kSandy) };
+        case 1: return { kBastok, std::size(kBastok) };
+        case 2: return { kWindy, std::size(kWindy) };
+        default: return { nullptr, 0 };
+    }
+}
+
+auto factAt(const ms::FactId id) -> const ms::Fact&
+{
+    return ms::kFacts[static_cast<std::size_t>(id)];
+}
+
+auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
+{
+    const auto [chain, count] = chainFor(nation);
+    if (chain == nullptr)
+    {
+        return nullptr;
+    }
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const auto& fact = factAt(chain[i]);
+        if (ready(PChar, fact))
+        {
+            return &fact;
+        }
+    }
+    return nullptr;
+}
+
+auto factIndex(const ms::Fact* fact) -> uint16
+{
+    if (fact == nullptr)
+    {
+        return 0xFFFF;
+    }
+    return static_cast<uint16>(fact - ms::kFacts);
+}
+
+auto missingItem(CCharEntity* PChar, const ms::Fact& fact) -> uint16
+{
+    for (uint8 i = 0; i < fact.nItems; ++i)
+    {
+        if (inventoryCount(PChar, fact.items[i]) < fact.counts[i])
+        {
+            return fact.items[i];
+        }
+    }
+    return 0;
+}
+
+auto missionDrop(const uint16 id) -> bool
+{
+    return id == ms::kItemAxe || id == ms::kItemScales || id == ms::kItemFetichHead || id == ms::kItemFetichTorso || id == ms::kItemFetichArms ||
+           id == ms::kItemFetichLegs;
+}
+
+auto shortOf(CCharEntity* PChar, const uint16 itemId) -> bool
+{
+    const auto nation = nationId(PChar);
+    if (nation > 2 || itemId == 0)
+    {
+        return false;
+    }
+    const auto current = missionLog(PChar, nation).current;
+    if (current == ms::kMissionNone || current > 2)
+    {
+        return false;
+    }
+    const auto [chain, count] = chainFor(nation);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const auto& fact = factAt(chain[i]);
+        if (fact.kind != ms::Kind::Farm || fact.mission != current)
+        {
+            continue;
+        }
+        for (uint8 slot = 0; slot < fact.nItems; ++slot)
+        {
+            if (fact.items[slot] == itemId && inventoryCount(PChar, itemId) < fact.counts[slot])
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    auto* pool = PChar->PTreasurePool;
+    if (pool == nullptr || PChar->isInEvent() || PChar->isDead())
+    {
+        return;
+    }
+    const bool party = PChar->PParty != nullptr && PChar->PParty->members.size() > 1;
+    const auto& items = pool->getItems();
+    for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
+    {
+        const auto id = items[slot].ID;
+        if (id == 0 || !missionDrop(id) || pool->hasLottedItem(PChar, slot) || pool->hasPassedItem(PChar, slot))
+        {
+            continue;
+        }
+        if (shortOf(PChar, id))
+        {
+            auto* bag = PChar->getStorage(LOC_INVENTORY);
+            if (bag == nullptr || bag->GetFreeSlotsCount() == 0)
+            {
+                continue;
+            }
+            auto  packet = makePacket<GP_CLI_COMMAND_TROPHY_ENTRY>();
+            auto* lot    = packet->as<GP_CLI_COMMAND_TROPHY_ENTRY>();
+            lot->TrophyItemIndex   = slot;
+            lot->PropertyItemIndex = 0;
+            send(bot, packets, *packet);
+            return;
+        }
+        if (party)
+        {
+            auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
+            packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
+            send(bot, packets, *packet);
+            return;
+        }
+    }
+}
+
+void noteMission(Bot& bot, CCharEntity* PChar)
+{
+    if (!bot.mission || bot.mission->act == MissionAct::Follow)
+    {
+        return;
+    }
+    auto&      trip = *bot.mission;
+    const auto cur  = missionLog(PChar, trip.nation).current;
+    if (!trip.seenInit)
+    {
+        trip.seenCurrent = cur;
+        trip.seenInit    = true;
+        return;
+    }
+    if (trip.seenCurrent == cur)
+    {
+        return;
+    }
+    const auto prev  = trip.seenCurrent;
+    trip.seenCurrent = cur;
+    if (prev == ms::kMissionNone && cur != ms::kMissionNone)
+    {
+        ShowInfoFmt("bots: {} mission accepted {} {}", bot.name, nationWord(trip.nation), cur);
+        return;
+    }
+    if (cur == ms::kMissionNone && prev != ms::kMissionNone && prev < 64 && missionLog(PChar, trip.nation).complete[prev])
+    {
+        ShowInfoFmt("bots: {} mission complete {} {}", bot.name, nationWord(trip.nation), prev);
+    }
+}
+
+void endCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option)
+{
+    const auto* target = PChar->currentEvent != nullptr ? PChar->currentEvent->targetEntity : nullptr;
+    auto        packet = makePacket<GP_CLI_COMMAND_EVENTEND>();
+    auto*       end    = packet->as<GP_CLI_COMMAND_EVENTEND>();
+    end->UniqueNo      = target != nullptr ? target->id : PChar->id;
+    end->ActIndex      = target != nullptr ? target->targid : PChar->targid;
+    end->EndPara       = option;
+    end->Mode          = static_cast<uint16_t>(GP_CLI_COMMAND_EVENTEND_MODE::End);
+    end->EventNum      = static_cast<uint16_t>(PChar->getZone());
+    end->EventPara     = static_cast<uint16_t>(PChar->currentEvent->eventId);
+    send(bot, packets, *packet);
+}
+
+void sendTalk(Bot& bot, PacketSystem& packets, const uint32 id, const uint16 targid)
+{
+    auto  packet     = makePacket<GP_CLI_COMMAND_ACTION>();
+    auto* action     = packet->as<GP_CLI_COMMAND_ACTION>();
+    action->UniqueNo = id;
+    action->ActIndex = targid;
+    action->ActionID = GP_CLI_COMMAND_ACTION_ACTIONID::Talk;
+    send(bot, packets, *packet);
+}
+
+void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 id, const uint16 targid, const ms::Fact& fact)
+{
+    auto* bag = PChar->getStorage(LOC_INVENTORY);
+    if (bag == nullptr)
+    {
+        return;
+    }
+    auto  packet = makePacket<GP_CLI_COMMAND_ITEM_TRANSFER>();
+    auto* trade  = packet->as<GP_CLI_COMMAND_ITEM_TRANSFER>();
+    trade->UniqueNo = id;
+    trade->ActIndex = targid;
+    for (uint8 i = 0; i < 10; ++i)
+    {
+        trade->ItemNumTbl[i]           = 0;
+        trade->PropertyItemIndexTbl[i] = 0;
+    }
+    uint8 used[4] = {};
+    uint8 count   = 0;
+    for (uint8 i = 0; i < fact.nItems && count < 4; ++i)
+    {
+        const auto slot = bag->SearchItem(fact.items[i]);
+        if (slot == ERROR_SLOTID)
+        {
+            return;
+        }
+        bool repeat = false;
+        for (uint8 j = 0; j < count; ++j)
+        {
+            if (used[j] == slot)
+            {
+                repeat = true;
+            }
+        }
+        if (repeat)
+        {
+            return;
+        }
+        used[count]                        = slot;
+        trade->ItemNumTbl[count]           = fact.counts[i];
+        trade->PropertyItemIndexTbl[count] = slot;
+        ++count;
+    }
+    if (count == 0)
+    {
+        return;
+    }
+    trade->ItemNum = count;
+    send(bot, packets, *packet);
+}
+
+// Arena in the low nibble, menu index in bits 4-8. Save the Children is index 0, area 1.
+void sendRegister(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    const auto* target = PChar->currentEvent != nullptr ? PChar->currentEvent->targetEntity : nullptr;
+    const auto  at     = target != nullptr ? target->loc.p : PChar->loc.p;
+    auto        packet = makePacket<GP_CLI_COMMAND_EVENTENDXZY>();
+    auto*       answer = packet->as<GP_CLI_COMMAND_EVENTENDXZY>();
+    answer->x          = at.x;
+    answer->y          = at.y;
+    answer->z          = at.z;
+    answer->dir        = static_cast<int8_t>(at.rotation);
+    answer->UniqueNo   = target != nullptr ? target->id : PChar->id;
+    answer->ActIndex   = target != nullptr ? target->targid : PChar->targid;
+    answer->EndPara    = ms::kEntryOption;
+    answer->EventNum   = static_cast<uint16_t>(PChar->getZone());
+    answer->EventPara  = ms::kEntryEvent;
+    answer->Mode       = 1;
+    send(bot, packets, *packet);
+}
+
+auto realPlayerNear(CCharEntity* PChar, const position_t& at) -> bool
+{
+    if (PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    bool near = false;
+    PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
+        if (near || other == nullptr || other->id == PChar->id || isPoolChar(other->id) || other->isDead() || other->status != xi::Status::Normal)
+        {
+            return;
+        }
+        if (distance(other->loc.p, at) <= kPlayerGap)
+        {
+            near = true;
+        }
+    });
+    return near;
+}
+
+// A real player's party is on the battlefield menu, or someone is standing on the door.
+auto playerRegistering(CCharEntity* PChar, const position_t& door) -> bool
+{
+    if (PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    bool hit = false;
+    PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
+        if (hit || other == nullptr || other->id == PChar->id || isPoolChar(other->id) || other->isDead())
+        {
+            return;
+        }
+        const bool menu = other->isInEvent() && other->currentEvent != nullptr && other->currentEvent->eventId == ms::kEntryEvent;
+        if (menu || distance(other->loc.p, door) <= kPlayerGap)
+        {
+            hit = true;
+        }
+    });
+    return hit;
+}
+
+auto otherBotNear(CCharEntity* PChar, const position_t& at) -> bool
+{
+    if (PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    bool near = false;
+    PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
+        if (near || other == nullptr || other->id == PChar->id || !isPoolChar(other->id) || other->isDead())
+        {
+            return;
+        }
+        if (PChar->PParty != nullptr && other->PParty == PChar->PParty)
+        {
+            return;
+        }
+        if (distance(other->loc.p, at) <= kPlayerGap)
+        {
+            near = true;
+        }
+    });
+    return near;
+}
+
+void standUp(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (bot.sitting)
+    {
+        setSitting(bot, packets, false);
+    }
+    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+    {
+        auto  packet = makePacket<GP_CLI_COMMAND_CAMP>();
+        packet->as<GP_CLI_COMMAND_CAMP>()->Mode = static_cast<uint32_t>(GP_CLI_COMMAND_CAMP_MODE::Off);
+        send(bot, packets, *packet);
+    }
+}
+
+void dropSide(Bot& bot, PacketSystem& packets, const timer::time_point tick)
+{
+    if (bot.bazaar || bot.auction)
+    {
+        return;
+    }
+    if (bot.fishing)
+    {
+        stopFishing(bot, packets, tick, "mission");
+    }
+    if (bot.crafting)
+    {
+        stopCrafting(bot, tick, "mission");
+    }
+    bot.gather.reset();
+    bot.shop.reset();
+    bot.activity = Activity::None;
+}
+
+auto goTo(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const uint16 zoneId, const position_t& pos, const float within) -> Step
+{
+    auto& trip = *bot.mission;
+    const auto zone = static_cast<xi::ZoneId>(zoneId);
+    if (battlefieldMap(zone) || (pos.x == 0.0f && pos.z == 0.0f))
+    {
+        stopTrip(bot, tick, "no path");
+        return Step::Stopped;
+    }
+    if (zoning(PChar))
+    {
+        if (trip.leftAt != timer::time_point{} && tick - trip.leftAt > kEventWait)
+        {
+            stopTrip(bot, tick, "no path");
+            return Step::Stopped;
+        }
+        return Step::Moving;
+    }
+    if (PChar->getZone() != zone)
+    {
+        if (trip.leftAt == timer::time_point{})
+        {
+            travel(PChar, zone, pos);
+            trip.leftAt  = tick;
+            trip.actedAt = {};
+            return Step::Moving;
+        }
+        if (tick - trip.leftAt > kEventWait)
+        {
+            if (trip.hops < 1)
+            {
+                trip.hops++;
+                trip.leftAt = {};
+                return Step::Moving;
+            }
+            stopTrip(bot, tick, "no path");
+            return Step::Stopped;
+        }
+        return Step::Moving;
+    }
+    trip.leftAt = {};
+    trip.hops   = 0;
+    if (distance(PChar->loc.p, pos) > within)
+    {
+        walkTo(PChar, pos, within, tick, "mission");
+        return Step::Moving;
+    }
+    if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+    return Step::Arrived;
+}
+
+auto resolveNpc(MissionTrip& trip, CCharEntity* PChar, const uint32 npc) -> bool
+{
+    if (trip.looked && trip.lookedZone == PChar->getZone() && trip.npcId == npc)
+    {
+        return trip.targid != 0;
+    }
+    trip.looked     = true;
+    trip.lookedZone = PChar->getZone();
+    trip.npcId      = 0;
+    trip.targid     = 0;
+    auto* entity    = dynamic_cast<CNpcEntity*>(zoneutils::GetEntity(npc, TYPE_NPC));
+    if (entity == nullptr || entity->loc.zone == nullptr || entity->getZone() != PChar->getZone() || entity->PAI == nullptr || !entity->PAI->IsSpawned() ||
+        entity->status != xi::Status::Normal || entity->contentDisabled())
+    {
+        return false;
+    }
+    trip.npcId  = entity->id;
+    trip.targid = entity->targid;
+    trip.at     = entity->loc.p;
+    return true;
+}
+
+auto chooseGuard(MissionTrip& trip, CCharEntity* PChar, const uint8 nation) -> const ms::Guard*
+{
+    if (trip.guard != 0xFFFF && trip.guard < std::size(ms::kGuards) && ms::kGuards[trip.guard].nation == nation)
+    {
+        return &ms::kGuards[trip.guard];
+    }
+    int best      = -1;
+    int bestScore = 0;
+    for (std::size_t i = 0; i < std::size(ms::kGuards); ++i)
+    {
+        const auto& guard = ms::kGuards[i];
+        if (guard.nation != nation)
+        {
+            continue;
+        }
+        const auto zone = static_cast<xi::ZoneId>(guard.zone);
+        int        score = 100000;
+        if (PChar->getZone() == zone)
+        {
+            score = static_cast<int>(distance(PChar->loc.p, spotAt(guard.x, guard.y, guard.z)));
+        }
+        if (!zoneLocal(zone))
+        {
+            score += 100000;
+        }
+        if (guard.home != 0)
+        {
+            score -= 20000;
+        }
+        if (best < 0 || score < bestScore)
+        {
+            best      = static_cast<int>(i);
+            bestScore = score;
+        }
+    }
+    if (best < 0)
+    {
+        return nullptr;
+    }
+    trip.guard = static_cast<uint16>(best);
+    return &ms::kGuards[static_cast<std::size_t>(best)];
+}
+
+auto guardCs(const ms::Guard& guard, const ms::Role role) -> uint16
+{
+    switch (role)
+    {
+        case ms::Role::First: return guard.firstCs;
+        case ms::Role::List: return guard.listCs;
+        case ms::Role::Trade11: return guard.trade11;
+        case ms::Role::Trade12: return guard.trade12;
+        case ms::Role::Finish: return guard.finishCs;
+        default: return 0;
+    }
+}
+
+void retarget(MissionTrip& trip, const ms::Fact& fact)
+{
+    const auto index = factIndex(&fact);
+    if (trip.fact == index)
+    {
+        return;
+    }
+    trip.fact       = index;
+    trip.acted      = false;
+    trip.looked     = false;
+    trip.registered = false;
+    trip.leftAt     = {};
+    trip.actedAt    = {};
+    trip.playerAt   = {};
+    trip.expectCsid = fact.csid;
+    trip.option     = fact.option;
+    trip.hops       = 0;
+    trip.farmNoted  = false;
+    trip.npcId      = 0;
+    trip.mobId      = 0;
+    trip.farmItem   = 0;
+}
+
+void armDoor(Bot& bot, CCharEntity* PChar)
+{
+    if (PChar->getZone() != static_cast<xi::ZoneId>(ms::kZoneGhelsba))
+    {
+        return;
+    }
+    const auto& door = factAt(ms::FactId::SandyBcnm13);
+    auto*       entity = zoneutils::GetEntity(door.npc, TYPE_NPC);
+    if (entity == nullptr || entity->loc.zone == nullptr || entity->getZone() != PChar->getZone())
+    {
+        return;
+    }
+    bot.entranceId     = entity->id;
+    bot.entranceTargid = entity->targid;
+}
+
+struct Peer
+{
+    Bot*             bot{};
+    CCharEntity*     ch{};
+    const ms::Fact*  fact{};
+    bool             alive{};
+};
+
+auto sameCohort(const Bot& a, const Bot& b) -> bool
+{
+    if (keyBotsOn() && a.keyBot && b.keyBot)
+    {
+        return true;
+    }
+    return jpBotsOn() && a.jpBot && b.jpBot;
+}
+
+auto collectPeers(Bot& bot, CCharEntity* PChar) -> std::vector<Peer>
+{
+    std::vector<Peer> peers;
+    const auto        nation = nationId(PChar);
+    auto              add    = [&](Bot& who, CCharEntity* ch) {
+        if (ch == nullptr || nationId(ch) != nation || !endgameBot(who) || who.citizen || !sameCohort(bot, who))
+        {
+            return;
+        }
+        Peer peer;
+        peer.bot   = &who;
+        peer.ch    = ch;
+        peer.fact  = nextFact(ch, nation);
+        peer.alive = usable(ch);
+        peers.push_back(peer);
+    };
+    add(bot, PChar);
+    if (PChar->PParty == nullptr)
+    {
+        return peers;
+    }
+    for (auto* member : PChar->PParty->members)
+    {
+        auto* ch = dynamic_cast<CCharEntity*>(member);
+        if (ch == nullptr || ch == PChar)
+        {
+            continue;
+        }
+        auto* who = missionBot(ch->id);
+        if (who == nullptr)
+        {
+            continue;
+        }
+        add(*who, ch);
+    }
+    return peers;
+}
+
+// Leader walks a farm or the Ghelsba entry. A talk is one bot at a time: the leader if they are
+// still on that step, otherwise the lowest id member who is.
+auto pickActor(const std::vector<Peer>& peers, CCharEntity* leader, const Peer*& stepPeer) -> const Peer*
+{
+    stepPeer          = nullptr;
+    uint16    earliest = 0xFFFF;
+    const Peer* lead   = nullptr;
+    for (const auto& peer : peers)
+    {
+        if (peer.ch == leader)
+        {
+            lead = &peer;
+        }
+        if (peer.fact != nullptr && factIndex(peer.fact) < earliest)
+        {
+            earliest = factIndex(peer.fact);
+            stepPeer = &peer;
+        }
+    }
+    if (stepPeer == nullptr)
+    {
+        return nullptr;
+    }
+    const bool fight = stepPeer->fact->kind == ms::Kind::Farm || stepPeer->fact->kind == ms::Kind::Bcnm;
+    if (fight)
+    {
+        if (lead != nullptr && lead->alive)
+        {
+            return lead;
+        }
+    }
+    else if (lead != nullptr && lead->alive && lead->fact != nullptr && factIndex(lead->fact) == earliest)
+    {
+        return lead;
+    }
+    const Peer* actor = nullptr;
+    for (const auto& peer : peers)
+    {
+        if (!peer.alive || peer.fact == nullptr || factIndex(peer.fact) != earliest)
+        {
+            continue;
+        }
+        if (actor == nullptr || peer.ch->id < actor->ch->id)
+        {
+            actor = &peer;
+        }
+    }
+    return actor;
+}
+
+auto finishKnown(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option) -> bool
+{
+    endCutscene(bot, packets, PChar, option);
+    if (bot.mission)
+    {
+        bot.mission->acted      = false;
+        bot.mission->actedAt    = {};
+        bot.mission->looked     = false;
+        bot.mission->expectCsid = 0;
+        noteMission(bot, PChar);
+    }
+    return true;
+}
+
+auto livingMob(CCharEntity* PChar, const uint32 id) -> CBattleEntity*
+{
+    auto* mob = dynamic_cast<CBattleEntity*>(zoneutils::GetEntity(id, TYPE_MOB));
+    if (mob == nullptr || mob->isDead() || mob->PAI == nullptr || !mob->PAI->IsSpawned() || mob->getZone() != PChar->getZone())
+    {
+        return nullptr;
+    }
+    return mob;
+}
+
+} // namespace
+
+auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || PChar->currentEvent == nullptr)
+    {
+        return false;
+    }
+    if (!missionsOn())
+    {
+        if (!bot.mission)
+        {
+            return false;
+        }
+        endCutscene(bot, packets, PChar, kCancelOption);
+        dropTrip(bot);
+        return true;
+    }
+
+    const auto eventId = PChar->currentEvent->eventId;
+    const bool sandyWin = eventId == ms::kWinEvent && PChar->getZone() == static_cast<xi::ZoneId>(ms::kZoneGhelsba) && nationId(PChar) == 0 &&
+                          missionLog(PChar, 0).current == 2;
+    if (sandyWin)
+    {
+        // BattlefieldMission:onEventFinishWin does not read the option. Neither does the mission's 32001 handler.
+        return finishKnown(bot, packets, PChar, ms::kWinOption);
+    }
+    if (!bot.mission || bot.mission->act == MissionAct::Follow)
+    {
+        return false;
+    }
+
+    auto& trip = *bot.mission;
+    if (eventId == ms::kEntryEvent)
+    {
+        if (trip.act != MissionAct::Bcnm)
+        {
+            return false;
+        }
+        if (!trip.registered)
+        {
+            sendRegister(bot, packets, PChar);
+            trip.registered = true;
+        }
+        if (PChar->PBattlefield != nullptr)
+        {
+            endCutscene(bot, packets, PChar, 0);
+            trip.acted   = false;
+            trip.actedAt = tick;
+            return true;
+        }
+        endCutscene(bot, packets, PChar, 0);
+        stopTrip(bot, tick, "event not started");
+        return true;
+    }
+
+    if (trip.expectCsid != 0 && eventId == trip.expectCsid)
+    {
+        return finishKnown(bot, packets, PChar, trip.option);
+    }
+    if (trip.acted && trip.expectCsid != 0 && eventId != trip.expectCsid)
+    {
+        endCutscene(bot, packets, PChar, kCancelOption);
+        stopTrip(bot, tick, fmt::format("cutscene {} unknown", eventId));
+        return true;
+    }
+    return false;
+}
+
+namespace
+{
+
+auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const position_t& at, const uint32 npc, const uint16 targid, const ms::Fact& fact, const bool trade) -> bool
+{
+    auto& trip = *bot.mission;
+    if (realPlayerNear(PChar, at) || (fact.kind == ms::Kind::Bcnm && playerRegistering(PChar, at)))
+    {
+        if (trip.playerAt == timer::time_point{})
+        {
+            trip.playerAt = tick;
+        }
+        else if (tick - trip.playerAt >= kPlayerWait)
+        {
+            backoff(bot, tick);
+            return true;
+        }
+        return true;
+    }
+    trip.playerAt = {};
+    if (otherBotNear(PChar, at))
+    {
+        return true;
+    }
+    if (!trip.acted)
+    {
+        trip.expectCsid = fact.csid;
+        trip.option     = fact.option;
+        if (trade)
+        {
+            sendTrade(bot, packets, PChar, npc, targid, fact);
+        }
+        else
+        {
+            sendTalk(bot, packets, npc, targid);
+        }
+        trip.acted   = true;
+        trip.actedAt = tick;
+        if (PChar->isInEvent() && PChar->currentEvent != nullptr)
+        {
+            return missionFinish(bot, packets, PChar, tick);
+        }
+        return true;
+    }
+    if (tick - trip.actedAt > kEventWait)
+    {
+        stopTrip(bot, tick, "event not started");
+        return true;
+    }
+    return true;
+}
+
+auto walkNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const uint16 zone, const position_t& at, const uint32 npc, const bool trade) -> bool
+{
+    auto& trip = *bot.mission;
+    trip.expectCsid = fact.csid;
+    trip.option     = fact.option;
+    const auto step = goTo(bot, PChar, tick, zone, at, kStand);
+    if (step != Step::Arrived)
+    {
+        return true;
+    }
+    if (npc != 0 && !resolveNpc(trip, PChar, npc))
+    {
+        stopTrip(bot, tick, "NPC not found");
+        return true;
+    }
+    const auto where = npc != 0 ? trip.at : at;
+    const auto id    = npc != 0 ? trip.npcId : PChar->id;
+    const auto targ  = npc != 0 ? trip.targid : PChar->targid;
+    return talkAt(bot, packets, PChar, tick, where, id, targ, fact, trade);
+}
+
+auto walkGuard(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    auto* guard = chooseGuard(*bot.mission, PChar, fact.nation);
+    if (guard == nullptr)
+    {
+        stopTrip(bot, tick, "NPC not found");
+        return true;
+    }
+    ms::Fact asNpc = fact;
+    asNpc.csid     = guardCs(*guard, fact.role);
+    const bool trade = fact.kind == ms::Kind::GuardTrade || (fact.role == ms::Role::Finish && guard->finishTrade != 0);
+    return walkNpc(bot, packets, PChar, tick, asNpc, guard->zone, spotAt(guard->x, guard->y, guard->z), guard->npc, trade);
+}
+
+auto walkArea(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    auto& trip = *bot.mission;
+    trip.expectCsid = fact.csid;
+    trip.option     = fact.option;
+    auto outside = spotAt(fact.x, fact.y, fact.z + 12.0f);
+    if (!trip.registered)
+    {
+        const auto step = goTo(bot, PChar, tick, fact.zone, outside, kStand);
+        if (step == Step::Arrived)
+        {
+            trip.registered = true;
+            trip.actedAt    = {};
+        }
+        return true;
+    }
+    const auto step = goTo(bot, PChar, tick, fact.zone, spotAt(fact.x, fact.y, fact.z), kStand);
+    if (step != Step::Arrived)
+    {
+        return true;
+    }
+    if (trip.actedAt == timer::time_point{})
+    {
+        trip.actedAt = tick;
+        trip.acted   = true;
+    }
+    else if (tick - trip.actedAt > kEventWait)
+    {
+        stopTrip(bot, tick, "event not started");
+    }
+    return true;
+}
+
+auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    auto& trip = *bot.mission;
+    trip.expectCsid = fact.csid;
+    trip.option     = fact.option;
+    const auto dest = static_cast<xi::ZoneId>(fact.zone);
+    const auto at   = spotAt(fact.x, fact.y, fact.z);
+    if (!trip.looked)
+    {
+        // onZoneIn is what starts the cutscene, including for a bot already standing in the zone.
+        if (battlefieldMap(dest) || (at.x == 0.0f && at.z == 0.0f))
+        {
+            stopTrip(bot, tick, "no path");
+            return true;
+        }
+        travel(PChar, dest, at);
+        trip.looked  = true;
+        trip.leftAt  = tick;
+        trip.actedAt = {};
+        if (PChar->isInEvent() && PChar->currentEvent != nullptr)
+        {
+            return missionFinish(bot, packets, PChar, tick);
+        }
+        return true;
+    }
+    if (zoning(PChar))
+    {
+        if (trip.leftAt != timer::time_point{} && tick - trip.leftAt > kEventWait)
+        {
+            stopTrip(bot, tick, "no path");
+        }
+        return true;
+    }
+    if (PChar->getZone() != dest)
+    {
+        goTo(bot, PChar, tick, fact.zone, at, kStand);
+        return true;
+    }
+    trip.leftAt = {};
+    if (trip.actedAt == timer::time_point{})
+    {
+        trip.actedAt = tick;
+        trip.acted   = true;
+    }
+    else if (tick - trip.actedAt > kEventWait)
+    {
+        stopTrip(bot, tick, "event not started");
+    }
+    return true;
+}
+
+auto gizmoRow(const ms::Fact& fact, CCharEntity* PChar) -> const ms::Gizmo*
+{
+    const auto value = charVar(PChar, fact);
+    if (fact.kind == ms::Kind::Gizmo)
+    {
+        if (value < 1 || value > static_cast<int32>(std::size(ms::kInnerGizmos)))
+        {
+            return nullptr;
+        }
+        return &ms::kInnerGizmos[static_cast<std::size_t>(value - 1)];
+    }
+    if (value < 0 || value >= static_cast<int32>(std::size(ms::kOuterGizmos)))
+    {
+        return nullptr;
+    }
+    return &ms::kOuterGizmos[static_cast<std::size_t>(value)];
+}
+
+auto walkGizmo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    const auto* row = gizmoRow(fact, PChar);
+    if (row == nullptr)
+    {
+        return true;
+    }
+    ms::Fact asNpc = fact;
+    asNpc.csid     = fact.kind == ms::Kind::CollectOrbs ? row->cs2 : row->cs;
+    return walkNpc(bot, packets, PChar, tick, asNpc, static_cast<uint16>(row->zone), spotAt(row->x, row->y, row->z), row->npc, false);
+}
+
+auto peersOutside(const std::vector<Peer>& peers) -> bool
+{
+    for (const auto& peer : peers)
+    {
+        if (peer.fact != nullptr && peer.fact->kind == ms::Kind::Bcnm && peer.ch->getZone() != static_cast<xi::ZoneId>(ms::kZoneGhelsba))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto peersNotInside(const std::vector<Peer>& peers, CCharEntity* self) -> bool
+{
+    for (const auto& peer : peers)
+    {
+        if (peer.ch == self || peer.ch->getZone() != static_cast<xi::ZoneId>(ms::kZoneGhelsba))
+        {
+            continue;
+        }
+        if (missionLog(peer.ch, 0).current == 2 && missionStatus(peer.ch, 0) == 2 && peer.ch->PBattlefield == nullptr)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto walkBcnm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const std::vector<Peer>& peers) -> bool
+{
+    auto& trip = *bot.mission;
+    if (PChar->PBattlefield != nullptr)
+    {
+        if (peersNotInside(peers, PChar) && trip.actedAt != timer::time_point{} && tick - trip.actedAt < kEntryGrace)
+        {
+            return true;
+        }
+        if (fighting(PChar))
+        {
+            return false;
+        }
+        if (bot.focusTarget != 0)
+        {
+            return false;
+        }
+        for (const auto& mob : ms::kSaveMobs)
+        {
+            if (auto* living = livingMob(PChar, mob.id); living != nullptr)
+            {
+                bot.focusTarget = living->id;
+                return true;
+            }
+        }
+        return true;
+    }
+
+    if (fighting(PChar))
+    {
+        return false;
+    }
+    const auto step = goTo(bot, PChar, tick, fact.zone, spotAt(fact.x, fact.y, fact.z), kStand);
+    if (step != Step::Arrived)
+    {
+        return true;
+    }
+    // Members follow the leader to the door. Register once each of them is in Ghelsba, so the
+    // battlefield effect copied at entry can reach them. A minute at the door is enough of a wait.
+    // playerAt is free here: the talk below clears it when a real player is not the reason.
+    if (!trip.acted && peersOutside(peers))
+    {
+        if (trip.playerAt == timer::time_point{})
+        {
+            trip.playerAt = tick;
+        }
+        if (tick - trip.playerAt < kEntryGrace)
+        {
+            return true;
+        }
+        trip.playerAt = {};
+    }
+    if (!resolveNpc(trip, PChar, fact.npc))
+    {
+        stopTrip(bot, tick, "NPC not found");
+        return true;
+    }
+    ms::Fact menu = fact;
+    menu.csid     = ms::kEntryEvent;
+    return talkAt(bot, packets, PChar, tick, trip.at, trip.npcId, trip.targid, menu, false);
+}
+
+auto walkFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, CCharEntity* needy) -> bool
+{
+    auto& trip = *bot.mission;
+    const auto item = missingItem(needy != nullptr ? needy : PChar, fact);
+    if (item == 0)
+    {
+        return true;
+    }
+    if (shortOf(PChar, item))
+    {
+        bot.farmItem = item;
+        bot.farmGoal = 1;
+        for (uint8 i = 0; i < fact.nItems; ++i)
+        {
+            if (fact.items[i] == item)
+            {
+                bot.farmGoal = fact.counts[i];
+            }
+        }
+    }
+    else
+    {
+        bot.farmItem = 0;
+        bot.farmGoal = 0;
+    }
+    if (fighting(PChar))
+    {
+        return false;
+    }
+    if (bot.focusTarget != 0)
+    {
+        return false;
+    }
+    const auto spot = missionFarmSpot(PChar, item);
+    if (!spot)
+    {
+        if (!trip.farmNoted)
+        {
+            ShowInfoFmt("bots: {} mission waiting on farm {}", bot.name, item);
+            trip.farmNoted = true;
+        }
+        return true;
+    }
+    trip.farmNoted = false;
+    const auto step = goTo(bot, PChar, tick, static_cast<uint16>(spot->zone), spot->pos, 20.0f);
+    if (step != Step::Arrived)
+    {
+        return true;
+    }
+    if (auto* mob = livingMob(PChar, spot->mobId); mob != nullptr)
+    {
+        bot.focusTarget = mob->id;
+        trip.mobId      = mob->id;
+        return true;
+    }
+    return true;
+}
+
+auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const std::vector<Peer>& peers) -> bool
+{
+    auto& trip = *bot.mission;
+    if (trip.act != MissionAct::Walk && fact.kind != ms::Kind::Farm && fact.kind != ms::Kind::Bcnm)
+    {
+        trip.seenInit = false;
+    }
+    if (fact.kind == ms::Kind::Farm)
+    {
+        trip.act = MissionAct::Farm;
+    }
+    else if (fact.kind == ms::Kind::Bcnm)
+    {
+        trip.act = MissionAct::Bcnm;
+    }
+    else
+    {
+        if (trip.act == MissionAct::Farm || trip.act == MissionAct::Bcnm)
+        {
+            dropFocus(bot);
+        }
+        trip.act = MissionAct::Walk;
+    }
+    retarget(trip, fact);
+    noteMission(bot, PChar);
+
+    if (bot.bazaar || bot.auction)
+    {
+        return false;
+    }
+    if (!zoning(PChar))
+    {
+        standUp(bot, packets, PChar);
+        if (bot.sitting || (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing)))
+        {
+            return true;
+        }
+    }
+    dropSide(bot, packets, tick);
+
+    if (fact.kind == ms::Kind::Farm)
+    {
+        CCharEntity* needy = PChar;
+        for (const auto& peer : peers)
+        {
+            if (peer.fact != nullptr && factIndex(peer.fact) == factIndex(&fact) && missingItem(peer.ch, fact) != 0)
+            {
+                needy = peer.ch;
+                break;
+            }
+        }
+        return walkFarm(bot, PChar, tick, fact, needy);
+    }
+    if (fact.kind == ms::Kind::Bcnm)
+    {
+        return walkBcnm(bot, packets, PChar, tick, fact, peers);
+    }
+    if (PChar->PBattlefield != nullptr)
+    {
+        return true;
+    }
+    switch (fact.kind)
+    {
+        case ms::Kind::GuardTalk:
+        case ms::Kind::GuardTrade:
+            return walkGuard(bot, packets, PChar, tick, fact);
+        case ms::Kind::Npc:
+            return walkNpc(bot, packets, PChar, tick, fact, fact.zone, spotAt(fact.x, fact.y, fact.z), fact.npc, false);
+        case ms::Kind::Area:
+            return walkArea(bot, PChar, tick, fact);
+        case ms::Kind::ZoneIn:
+            return walkZoneIn(bot, packets, PChar, tick, fact);
+        case ms::Kind::Gizmo:
+        case ms::Kind::PlaceOrbs:
+        case ms::Kind::CollectOrbs:
+            return walkGizmo(bot, packets, PChar, tick, fact);
+        default:
+            return true;
+    }
+}
+
+void markFollow(Bot& bot, const uint8 nation)
+{
+    if (!bot.mission)
+    {
+        MissionTrip trip;
+        trip.act    = MissionAct::Follow;
+        trip.nation = nation;
+        bot.mission = trip;
+        return;
+    }
+    if (bot.mission->act != MissionAct::Follow)
+    {
+        bot.mission->act      = MissionAct::Follow;
+        bot.mission->seenInit = false;
+        bot.mission->acted    = false;
+        dropFocus(bot);
+    }
+}
+
+auto leaderChar(CCharEntity* PChar) -> CCharEntity*
+{
+    if (PChar->PParty == nullptr)
+    {
+        return PChar;
+    }
+    auto* leader = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
+    return leader != nullptr ? leader : PChar;
+}
+
+auto partyAllows(Bot& bot, CCharEntity* PChar) -> bool
+{
+    if (PChar->PParty == nullptr)
+    {
+        return true;
+    }
+    auto* leader = leaderChar(PChar);
+    if (leader == PChar)
+    {
+        return true;
+    }
+    auto* leadBot = missionBot(leader->id);
+    if (leadBot == nullptr || !endgameBot(*leadBot) || !sameCohort(bot, *leadBot) || nationId(leader) != nationId(PChar))
+    {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+{
+    if (!missionsOn())
+    {
+        if (bot.mission)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (!endgameBot(bot) || bot.citizen)
+    {
+        if (bot.mission)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (bot.hourglass)
+    {
+        return false;
+    }
+    if (withRealPlayer)
+    {
+        return false;
+    }
+    if (eventArea(PChar->getZone()))
+    {
+        if (bot.mission)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (!partyAllows(bot, PChar))
+    {
+        if (bot.mission)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+
+    const auto nation = nationId(PChar);
+    if (nation > 2)
+    {
+        if (bot.mission)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+
+    bool peerBusy = false;
+    if (PChar->PParty != nullptr)
+    {
+        for (auto* member : PChar->PParty->members)
+        {
+            if (member == nullptr || member->id == PChar->id)
+            {
+                continue;
+            }
+            if (const auto* other = missionBot(member->id); other != nullptr && other->mission)
+            {
+                peerBusy = true;
+            }
+        }
+    }
+    if (!bot.mission && !peerBusy && bot.missionNext != timer::time_point{} && tick < bot.missionNext)
+    {
+        return false;
+    }
+
+    if (!bot.mission)
+    {
+        if (!usable(PChar) || fighting(PChar) || bot.bazaar || bot.auction)
+        {
+            bot.missionNext = tick + kCheckGap;
+            return false;
+        }
+    }
+
+    auto peers = collectPeers(bot, PChar);
+    const Peer* stepPeer = nullptr;
+    const auto* actor    = pickActor(peers, leaderChar(PChar), stepPeer);
+    if (actor == nullptr || stepPeer == nullptr || stepPeer->fact == nullptr)
+    {
+        if (bot.mission)
+        {
+            dropTrip(bot);
+        }
+        bot.missionNext = tick + kCheckGap;
+        return false;
+    }
+
+    lotMission(bot, packets, PChar);
+
+    if (actor->bot != &bot)
+    {
+        markFollow(bot, nation);
+        if (stepPeer->fact->kind == ms::Kind::Bcnm)
+        {
+            armDoor(bot, PChar);
+        }
+        if (fighting(PChar))
+        {
+            return false;
+        }
+        // A member is the one talking. The leader stays put so the party is not standing on that NPC.
+        if (leaderChar(PChar) == PChar && stepPeer->fact->kind != ms::Kind::Farm && stepPeer->fact->kind != ms::Kind::Bcnm)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    if (!bot.mission)
+    {
+        MissionTrip trip;
+        trip.nation = nation;
+        trip.act    = MissionAct::Walk;
+        bot.mission = trip;
+    }
+    else if (bot.mission->act == MissionAct::Follow)
+    {
+        bot.mission->act      = MissionAct::Walk;
+        bot.mission->seenInit = false;
+    }
+
+    if (fighting(PChar) && stepPeer->fact->kind != ms::Kind::Farm && stepPeer->fact->kind != ms::Kind::Bcnm)
+    {
+        return false;
+    }
+    return runFact(bot, packets, PChar, tick, *stepPeer->fact, peers);
+}
+
+} // namespace bots

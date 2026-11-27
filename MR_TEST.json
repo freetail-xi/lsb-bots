@@ -1,0 +1,22 @@
+{
+  "name": "MR stage a: a San d'Orian key bot takes and finishes mission 1-1",
+  "vars": {
+    "bot": "a San d'Orian key bot at rank 1 who has not done Smash the Orcish Scouts"
+  },
+  "steps": [
+    {
+      "name": "The bot accepts 1-1 from a Sandy gate guard",
+      "do": "server_log",
+      "expect": "bots: .+ mission accepted sandoria 0",
+      "timeout": 600,
+      "on_fail": "stop"
+    },
+    {
+      "name": "The bot trades an Orcish Axe and the mission completes",
+      "do": "server_log",
+      "expect": "bots: .+ mission complete sandoria 0",
+      "timeout": 1200,
+      "on_fail": "stop"
+    }
+  ]
+}

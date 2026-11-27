@@ -1,0 +1,80 @@
+{
+  "name": "MR stage a: San d'Oria 1-1 through 1-3, and Bastok and Windurst 1-1",
+  "vars": {
+    "bot": "a San d'Orian key bot at rank 1 who has not done Smash the Orcish Scouts",
+    "bastok": "a Bastokan key bot at rank 1 who has not done The Zeruhn Report",
+    "windurst": "a Windurstian key bot at rank 1 who has not done The Horutoto Ruins Experiment"
+  },
+  "steps": [
+    {
+      "name": "Sandy accepts 1-1",
+      "do": "server_log",
+      "expect": "bots: .+ mission accepted sandoria 0",
+      "timeout": 600,
+      "on_fail": "stop"
+    },
+    {
+      "name": "Sandy completes 1-1",
+      "do": "server_log",
+      "expect": "bots: .+ mission complete sandoria 0",
+      "timeout": 1800,
+      "on_fail": "stop"
+    },
+    {
+      "name": "Sandy accepts 1-2",
+      "do": "server_log",
+      "expect": "bots: .+ mission accepted sandoria 1",
+      "timeout": 600,
+      "on_fail": "stop"
+    },
+    {
+      "name": "Sandy completes 1-2",
+      "do": "server_log",
+      "expect": "bots: .+ mission complete sandoria 1",
+      "timeout": 1800,
+      "on_fail": "stop"
+    },
+    {
+      "name": "Sandy accepts 1-3",
+      "do": "server_log",
+      "expect": "bots: .+ mission accepted sandoria 2",
+      "timeout": 600,
+      "on_fail": "stop"
+    },
+    {
+      "name": "Sandy completes 1-3",
+      "do": "server_log",
+      "expect": "bots: .+ mission complete sandoria 2",
+      "timeout": 2400,
+      "on_fail": "stop"
+    },
+    {
+      "name": "Bastok accepts 1-1 (may already have scrolled past)",
+      "do": "server_log",
+      "expect": "bots: .+ mission accepted bastok 0",
+      "timeout": 600,
+      "on_fail": "continue"
+    },
+    {
+      "name": "Bastok completes 1-1 (may already have scrolled past)",
+      "do": "server_log",
+      "expect": "bots: .+ mission complete bastok 0",
+      "timeout": 1800,
+      "on_fail": "continue"
+    },
+    {
+      "name": "Windurst accepts 1-1 (may already have scrolled past)",
+      "do": "server_log",
+      "expect": "bots: .+ mission accepted windurst 0",
+      "timeout": 600,
+      "on_fail": "continue"
+    },
+    {
+      "name": "Windurst completes 1-1 (may already have scrolled past)",
+      "do": "server_log",
+      "expect": "bots: .+ mission complete windurst 0",
+      "timeout": 2400,
+      "on_fail": "continue"
+    }
+  ]
+}
