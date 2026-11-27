@@ -502,6 +502,7 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
+        bot.shopNoSell = true;
         bot.shop.reset();
         return false;
     }
@@ -510,7 +511,7 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     for (uint8 at = trip.sellFrom; at <= PBag->GetSize(); ++at)
     {
         const auto* PItem = PBag->GetItem(at);
-        if (PItem == nullptr || keepItem(bot, PChar, PItem))
+        if (PItem == nullptr || PItem->isBusy() || keepItem(bot, PChar, PItem))
         {
             continue;
         }
@@ -884,7 +885,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         if (PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
         {
-            travel(PChar, trip.zone, trip.spot);
+            travel(PChar, trip.zone, trip.spot, "shop");
         }
         return true;
     }
@@ -911,6 +912,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     if (PNpc == nullptr)
     {
         ShowInfoFmt("bots: {} skips shopping: no vendor", bot.name);
+        bot.shopNoSell = true;
         bot.shop.reset();
         return false;
     }
@@ -1038,6 +1040,19 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         return false;
     }
     beginTrip(bot, PChar, static_cast<uint16>(best), true, tick);
+    if (!bot.shop)
+    {
+        return false;
+    }
+    // A solo, seeking, farm, or gather spot is already set. The first home-nation vendor is the
+    // city next to that field (Windurst Waters, Southern San d'Oria). Leaving for it and coming
+    // straight back is the pool zone loop. A vendor in this zone can still buy the stack.
+    const bool field = bot.activity == Activity::Solo || bot.activity == Activity::Seeking || bot.activity == Activity::Farm || bot.activity == Activity::Gather;
+    if (field && bot.shop->zone != PChar->getZone())
+    {
+        bot.shop.reset();
+        return false;
+    }
     ShowInfoFmt("bots: {} goes shopping at {} in {}", bot.name, prettyName(bot.shop->npcName), zoneLabel(bot.shop->zone));
     return true;
 }
@@ -1953,7 +1968,7 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
             {
                 return endSit(bot, packets, "zone unloaded");
             }
-            travel(PChar, bot.activitySpot->zone, bot.activitySpot->pos);
+            travel(PChar, bot.activitySpot->zone, bot.activitySpot->pos, "bazaar");
             return true;
         }
         if (distance(PChar->loc.p, bot.activitySpot->pos) > kStandNear)

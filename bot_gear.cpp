@@ -1231,7 +1231,7 @@ void prepare(Bot& bot, sol::state& lua)
             // Equip it only when the bag already holds it. Otherwise the current piece stays. Nothing is created.
             const auto* POwned = PChar->getEquip(static_cast<SLOTTYPE>(slot));
             const bool  keep   = POwned != nullptr && (tradeKept(POwned->getID()) || auctionHoldsReplaced(bot, POwned));
-            const auto  drop   = keep ? std::string() : fmt::format("if old ~= 0 then p:delItem(old, 1) end ");
+            const auto  drop   = keep ? std::string() : fmt::format("if old ~= 0 and p:getEquipID({}) == {} then p:delItem(old, 1) end ", slot, plan[slot]);
             script += fmt::format("do local old = p:getEquipID({0}); if old ~= {1} and p:hasItem({1}) then p:equipItem({1}, nil, {0}); {2}end end\n",
                                   slot, plan[slot], drop);
             continue;
@@ -1350,10 +1350,24 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         static const std::set<uint16> kKept = { kEchoDrops, kSilentOil, kPrismPowder, kAutomatonOil, static_cast<uint16>(ITEMID::SHIHEI) };
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
-            if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) &&
+            if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isBusy() && PItem->getCharPrice() == 0 &&
+                                                         !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) &&
                                                          !tradeKept(PItem->getID()) && !bazaarProtects(bot, PChar, PItem) && !auctionProtects(bot, PChar, PItem))
             {
-                script += fmt::format("p:delItem({}, {})\n", PItem->getID(), PItem->getQuantity());
+                bool worn = false;
+                for (uint8 eq = 0; eq < EquipSlotCount; ++eq)
+                {
+                    if (PChar->getEquip(static_cast<SLOTTYPE>(eq)) == PItem)
+                    {
+                        worn = true;
+                    }
+                }
+                // delItem(id, qty) deletes the first slot of that id. A smaller earlier stack makes take()
+                // fail and log "kept item in slot". This slot is the one that was checked.
+                if (!worn && PItem->getQuantity() > 0)
+                {
+                    script += fmt::format("p:delItemAt({}, {}, 0, {})\n", PItem->getID(), PItem->getQuantity(), slot);
+                }
             }
         }
     }

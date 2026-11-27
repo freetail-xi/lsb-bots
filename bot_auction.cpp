@@ -1435,7 +1435,7 @@ auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
             bot.tripReason = "zone";
             return false;
         }
-        travel(PChar, trip.zone, trip.counter);
+        travel(PChar, trip.zone, trip.counter, "auction");
         return true;
     }
 

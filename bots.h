@@ -699,6 +699,7 @@ struct MissionTrip
     timer::time_point rankPause{};     // a real player joined during the hunt; the clock waits
     timer::time_point farmScan{};      // last missionFarmSpot lookup; the spawn is reused until this ages out
     uint8             hops{};
+    uint8             talkTries{}; // talks sent that did not open the event; two retries, then the trip stops
     timer::time_point leftAt{};
     timer::time_point actedAt{};
     timer::time_point playerAt{};
@@ -1136,6 +1137,7 @@ void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
 // route and packets are set for a guild, shop, bazaar, or auction walk. DOORS false ignores them.
 void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {}, Bot* route = nullptr, PacketSystem* packets = nullptr);
 void moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick);
+auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS)
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();

@@ -688,6 +688,7 @@ struct ZoneHop
 {
     xi::ZoneId        zone{};
     timer::time_point when{};
+    const char*       source{}; // the travel() caller, a string literal
 };
 
 struct ZoneGuard
@@ -698,6 +699,30 @@ struct ZoneGuard
 };
 
 std::map<uint32, ZoneGuard> zoneGuards;
+
+// Set when a loop is dropped. travel() itself refuses every caller until this passes, including
+// balance and a starter move, which run before the bot is in gOnline. Keystone and JP never set it.
+std::map<uint32, timer::time_point> zoneTravelHold;
+
+void holdZoneTravel(const uint32 id, const timer::time_point until)
+{
+    zoneTravelHold[id] = until;
+}
+
+auto zoneTravelHeld(const uint32 id) -> bool
+{
+    const auto it = zoneTravelHold.find(id);
+    if (it == zoneTravelHold.end())
+    {
+        return false;
+    }
+    if (timer::now() < it->second)
+    {
+        return true;
+    }
+    zoneTravelHold.erase(it);
+    return false;
+}
 
 auto zonePlaceName(const xi::ZoneId zone) -> std::string
 {
@@ -720,7 +745,7 @@ auto zoneLoopHolding(const CCharEntity* PChar) -> bool
 
 // True when this change is the fifth (or more) in 30 seconds, or the hold is still running.
 // The bot is not moved. The line is logged once per hold.
-auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest) -> bool
+auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest, const char* source) -> bool
 {
     if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->getZone() == dest)
     {
@@ -739,8 +764,9 @@ auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest) -> bool
         guard.logged    = false;
     }
     const auto window = std::chrono::seconds(30);
+    const char* who   = source != nullptr && source[0] != '\0' ? source : "travel";
     std::erase_if(guard.hops, [&](const ZoneHop& hop) { return now - hop.when > window; });
-    guard.hops.push_back(ZoneHop{ dest, now });
+    guard.hops.push_back(ZoneHop{ dest, now, who });
     if (guard.hops.size() <= 4)
     {
         return false;
@@ -748,6 +774,7 @@ auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest) -> bool
     if (!guard.logged)
     {
         std::string zones;
+        std::string callers;
         for (const auto& hop : guard.hops)
         {
             const auto name = zonePlaceName(hop.zone);
@@ -761,7 +788,31 @@ auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest) -> bool
             }
             zones += name;
         }
-        ShowInfoFmt("bots: {} zone loop ({})", PChar->getName(), zones);
+        std::vector<const char*> seen;
+        for (const auto& hop : guard.hops)
+        {
+            const char* call = hop.source != nullptr ? hop.source : "travel";
+            bool        have = false;
+            for (const char* one : seen)
+            {
+                if (std::strcmp(one, call) == 0)
+                {
+                    have = true;
+                    break;
+                }
+            }
+            if (have)
+            {
+                continue;
+            }
+            seen.push_back(call);
+            if (!callers.empty())
+            {
+                callers += ", ";
+            }
+            callers += call;
+        }
+        ShowInfoFmt("bots: {} zone loop ({}) {}", PChar->getName(), zones, callers);
         guard.logged = true;
     }
     guard.holdUntil = now + std::chrono::seconds(60);
@@ -2205,7 +2256,7 @@ auto seekPrey(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
     {
         if (PChar->getZone() != bot.preySpot->zone)
         {
-            travel(PChar, bot.preySpot->zone, bot.preySpot->pos);
+            travel(PChar, bot.preySpot->zone, bot.preySpot->pos, "prey");
             bot.preySpot.reset();
             return true;
         }
@@ -2258,7 +2309,7 @@ auto seekPrey(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
 
     if (picked->zone != PChar->getZone())
     {
-        travel(PChar, picked->zone, picked->pos);
+        travel(PChar, picked->zone, picked->pos, "prey");
         bot.preyDrySince = {};
         return true;
     }
@@ -3601,8 +3652,14 @@ auto goToSpot(Bot& bot, CCharEntity* PChar, const Place& spot, const timer::time
         {
             return false;
         }
+        // A shop, a fish, a craft, or an auction trip already called travel(). Zoning back to the
+        // field spot on the same tick is the other half of the city/field loop.
+        if (bot.shop || bot.fishing || bot.crafting || bot.auction)
+        {
+            return true;
+        }
         bot.focusTarget = 0;
-        travel(PChar, spot.zone, spot.pos);
+        travel(PChar, spot.zone, spot.pos, activityName(bot.activity));
         return true;
     }
     if (distance(PChar->loc.p, spot.pos) > kPreyNear)
@@ -3922,7 +3979,7 @@ auto roamStarting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     {
         if (PChar->getZone() != bot.preySpot->zone)
         {
-            travel(PChar, bot.preySpot->zone, bot.preySpot->pos);
+            travel(PChar, bot.preySpot->zone, bot.preySpot->pos, "roam");
             bot.preySpot.reset();
             return true;
         }
@@ -3969,7 +4026,7 @@ auto roamStarting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     bot.preyDrySince = tick;
     if (picked->zone != PChar->getZone())
     {
-        travel(PChar, picked->zone, picked->pos);
+        travel(PChar, picked->zone, picked->pos, "roam");
         bot.preyDrySince = {};
         return true;
     }
@@ -5160,7 +5217,7 @@ void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharE
     bot.dynamisNoGlass = 0;
     if (PChar->getZone() != gate->entry)
     {
-        travel(PChar, gate->entry, gate->at);
+        travel(PChar, gate->entry, gate->at, "dynamis");
         return;
     }
     if (distance(PChar->loc.p, gate->at) > kDynaNear)
@@ -5357,6 +5414,20 @@ auto spareBot(CCharEntity* PChar) -> CCharEntity*
 
 } // namespace
 
+// A bot on a zone-line or warp walk gets one navmesh path query a second. FollowPath between those
+// is the cached plan. Everyone else, including follow and combat with the move switches off, is unchanged.
+auto meshDue(const uint32 id, const timer::time_point tick) -> bool
+{
+    static std::map<uint32, timer::time_point> last;
+    auto&                                      at = last[id];
+    if (at != timer::time_point{} && tick - at < std::chrono::seconds(1))
+    {
+        return false;
+    }
+    at = tick;
+    return true;
+}
+
 void moveToward(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick)
 {
     if (PChar == nullptr || PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
@@ -5367,7 +5438,9 @@ void moveToward(CCharEntity* PChar, const position_t& pos, const float within, c
 
     if (distance(PChar->loc.p, pos) > within)
     {
-        if ((!path.IsFollowingPath() || distance(path.GetDestination(), pos) > within) && !pathNear(PChar, pos, within * 0.75f))
+        const bool need  = !path.IsFollowingPath() || distance(path.GetDestination(), pos) > within;
+        const bool query = need && (!routeActive(PChar->id) || meshDue(PChar->id, tick));
+        if (query && !pathNear(PChar, pos, within * 0.75f))
         {
             stepSafely(PChar, pos);
         }
@@ -6431,6 +6504,13 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, co
         return;
     }
 
+    // A dropped zone loop blocks every caller for 30 minutes. The old avoid only matched one leader
+    // and one camp, so a bot in neither party kept zoning as soon as the 60 second hold ended.
+    if (zoneTravelHeld(PChar->id))
+    {
+        return;
+    }
+
     // The mission trip is the only instant zone move while it is set. Follow, a camp head-out,
     // the party gather, an alliance follow, a wipe return, rescue, and a logout relocation all
     // come through here. The trip passes "mission". The hourglass errand passes "hourglass".
@@ -6469,7 +6549,7 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, co
         if (toPort != 0 && toPort != mapPort())
         {
             // Five zone changes in 30 seconds is a loop. Stay here for a minute instead of zoning again.
-            if (zoneLoopBlocked(PChar, dest))
+            if (zoneLoopBlocked(PChar, dest, source))
             {
                 noteZoneLoop(PChar);
                 return;
@@ -6482,7 +6562,7 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, co
     }
 
     // Five zone changes in 30 seconds is a loop. Stay here for a minute instead of zoning again.
-    if (zoneLoopBlocked(PChar, dest))
+    if (zoneLoopBlocked(PChar, dest, source))
     {
         noteZoneLoop(PChar);
         return;
@@ -7245,6 +7325,7 @@ void dropZoneLoop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
         }
     }
     bot.zoneAvoidUntil = tick + std::chrono::minutes(30);
+    holdZoneTravel(bot.charId, bot.zoneAvoidUntil);
     bot.zoneAvoidId    = toward;
     bot.zoneAvoidCamp  = camp;
     bot.returnCamp.reset();
@@ -8411,7 +8492,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (!(splitMode() && !zoneLocal(rec->zone)) && !yankHeld(bot, PChar, rec->zone, tick))
             {
                 const auto pos = spotNear(rec->zone, rec->spot, 2.0f, 8.0f);
-                travel(PChar, rec->zone, pos);
+                travel(PChar, rec->zone, pos, "recruit");
                 return;
             }
         }

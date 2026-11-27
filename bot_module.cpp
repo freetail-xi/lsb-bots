@@ -1075,7 +1075,7 @@ class BotModule : public CPPModule
                         if (const auto place = bots::soloPlace(PChar->GetMLevel(), nation))
                         {
                             ShowInfoFmt("bots: {} goes to {} to level (level {})", bot.name, zoneText(place->zone), static_cast<int>(PChar->GetMLevel()));
-                            bots::travel(PChar, place->zone, place->pos);
+                            bots::travel(PChar, place->zone, place->pos, "starter");
                         }
                     }
                 }
@@ -2286,7 +2286,7 @@ class BotModule : public CPPModule
             if (best != nullptr && gap(best->entity()->GetMLevel()) <= window)
             {
                 ShowInfoFmt("bots: {} heads to {}", best->name, zone);
-                bots::travel(best->entity(), place.zone, place.pos);
+                bots::travel(best->entity(), place.zone, place.pos, "balance");
             }
         }
     }
