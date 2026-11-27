@@ -20,6 +20,7 @@
 #include "common/database.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/sjis.h"
 #include "common/utils.h"
 #include "common/xirand.h"
 
@@ -72,6 +73,7 @@ struct Request
     std::string body; // JSON for /v1/chat/completions
     std::string name; // the bot's, to strip it if the model signs its line
     uint32      stamp{}; // 0 for lines that aren't an answer; a newer answer cancels an older one
+    bool        japanese{}; // JP bot: keep UTF-8, and don't send a reply that isn't Japanese
 };
 
 struct Reply
@@ -107,6 +109,10 @@ std::map<std::string, std::pair<uint32, timer::time_point>> partners;
 std::map<std::string, int>                                   botRuns;
 std::map<uint32, timer::time_point>                          quietUntil;
 std::set<uint32>                                             inviteRefused; // told a bot "no invites"; kept until the process ends
+std::map<uint32, timer::time_point>                          jpOnlyAt;      // real player char id -> when "jp only" was last said
+std::map<uint32, timer::time_point>                          jpOkUntil;     // real player char id -> Japanese ask expires
+
+auto queueJpInvite(std::vector<Bot>& online, const std::string& name) -> bool;
 
 constexpr auto kConversationWindow = std::chrono::seconds(90);
 constexpr int  kMaxBotRun          = 3;
@@ -304,6 +310,21 @@ auto wantsParty(const std::string& text) -> bool
                                });
 }
 
+// Join words a Japanese player actually types. Auto-translate braces are not these.
+auto wantsJpParty(const std::string& text) -> bool
+{
+    static constexpr std::array<std::string_view, 8> phrases = {
+        "入れて", "参加", "パーティ", "パーティー", "誘って", "いいですか", "招待", "一緒に",
+    };
+    return std::ranges::any_of(phrases, [&](const std::string_view phrase) { return text.find(phrase) != std::string::npos; });
+}
+
+auto wantsJpPearl(const std::string& text) -> bool
+{
+    static constexpr std::array<std::string_view, 4> phrases = { "パール", "真珠", "リンクシェル", "リンクスシェル" };
+    return std::ranges::any_of(phrases, [&](const std::string_view phrase) { return text.find(phrase) != std::string::npos; });
+}
+
 auto mentions(const std::string& text, const std::string& name) -> bool
 {
     const auto haystack = lower(text);
@@ -357,8 +378,49 @@ auto jsonEscape(const std::string& text) -> std::string
     return out;
 }
 
-// The string value after "key": in a JSON body, unescaped. Non-ASCII is dropped; the client is Shift-JIS.
-auto jsonString(const std::string& body, const std::string& key, const std::size_t from = 0) -> std::optional<std::string>
+auto appendUtf8(std::string& out, const uint32 cp) -> void
+{
+    if (cp == 0)
+    {
+        return;
+    }
+    if (cp < 0x80)
+    {
+        out += static_cast<char>(cp);
+    }
+    else if (cp < 0x800)
+    {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+    else if (cp < 0x10000)
+    {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
+auto hexNibble(const char c) -> int
+{
+    if (c >= '0' && c <= '9')
+    {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f')
+    {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F')
+    {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+// The string value after "key": in a JSON body, unescaped.
+// keepUtf8 is for a JP bot: the model writes UTF-8 (or \u escapes). Otherwise non-ASCII is dropped.
+auto jsonString(const std::string& body, const std::string& key, const std::size_t from = 0, const bool keepUtf8 = false) -> std::optional<std::string>
 {
     const auto keyAt = body.find("\"" + key + "\"", from);
     if (keyAt == std::string::npos)
@@ -377,7 +439,7 @@ auto jsonString(const std::string& body, const std::string& key, const std::size
     {
         if (body[at] != '\\')
         {
-            if (static_cast<unsigned char>(body[at]) < 0x80)
+            if (keepUtf8 || static_cast<unsigned char>(body[at]) < 0x80)
             {
                 out += body[at];
             }
@@ -394,7 +456,28 @@ auto jsonString(const std::string& body, const std::string& key, const std::size
             case 'n':
             case 'r':
             case 't': out += ' '; break;
-            case 'u': at += 4; break; // non-ASCII escapes are dropped too
+            case 'u':
+                if (keepUtf8 && at + 4 < body.size())
+                {
+                    uint32 cp = 0;
+                    bool   ok = true;
+                    for (int n = 1; n <= 4; ++n)
+                    {
+                        const int h = hexNibble(body[at + n]);
+                        if (h < 0)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        cp = (cp << 4) | static_cast<uint32>(h);
+                    }
+                    if (ok)
+                    {
+                        appendUtf8(out, cp);
+                    }
+                }
+                at += 4; // the for-loop steps past the last hex digit
+                break;
             default: out += body[at]; break;
         }
     }
@@ -479,9 +562,47 @@ auto dropAsides(std::string text) -> std::string
     return out;
 }
 
-auto tidy(std::string text, const std::string& name) -> std::string
+auto trimUtf8(std::string text, const std::size_t maxBytes) -> std::string
 {
-    text = toAscii(text);
+    if (text.size() <= maxBytes)
+    {
+        return text;
+    }
+    std::size_t i    = 0;
+    std::size_t last = 0;
+    while (i < text.size() && i < maxBytes)
+    {
+        const auto c = static_cast<unsigned char>(text[i]);
+        std::size_t n = 1;
+        if ((c & 0xE0) == 0xC0)
+        {
+            n = 2;
+        }
+        else if ((c & 0xF0) == 0xE0)
+        {
+            n = 3;
+        }
+        else if ((c & 0xF8) == 0xF0)
+        {
+            n = 4;
+        }
+        if (i + n > maxBytes)
+        {
+            break;
+        }
+        i += n;
+        last = i;
+    }
+    text.resize(last);
+    return text;
+}
+
+auto tidy(std::string text, const std::string& name, const bool keep = false) -> std::string
+{
+    if (!keep)
+    {
+        text = toAscii(text);
+    }
     std::ranges::replace(text, '\n', ' ');
     std::erase(text, '"');
 
@@ -506,10 +627,17 @@ auto tidy(std::string text, const std::string& name) -> std::string
     }
     if (text.size() > kMaxReplyChars)
     {
-        text.resize(kMaxReplyChars);
-        if (const auto space = text.rfind(' '); space != std::string::npos && space > kMaxReplyChars / 2)
+        if (keep)
         {
-            text.resize(space);
+            text = trimUtf8(text, kMaxReplyChars);
+        }
+        else
+        {
+            text.resize(kMaxReplyChars);
+            if (const auto space = text.rfind(' '); space != std::string::npos && space > kMaxReplyChars / 2)
+            {
+                text.resize(space);
+            }
         }
     }
     return text;
@@ -535,38 +663,58 @@ void worker()
 
         try
         {
-            const auto result  = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), request.body,
-                                          std::max(5, settings::get<int32>("bots.LLM_TIMEOUT")));
-            const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\"")) : std::nullopt;
-            if (!content)
+            const int tries = request.japanese ? 2 : 1;
+            std::optional<std::string> text;
+            for (int attempt = 0; attempt < tries; ++attempt)
             {
-                if (timer::now() - lastWarning > std::chrono::minutes(1))
+                const auto result  = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), request.body,
+                                              std::max(5, settings::get<int32>("bots.LLM_TIMEOUT")));
+                const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), request.japanese) : std::nullopt;
+                if (!content)
                 {
-                    lastWarning = timer::now();
-                    ShowWarningFmt("bots: no reply from the chat model at {} (HTTP {}): {}", settings::get<std::string>("bots.LLM_URL"), result.status,
-                                   result.body.substr(0, 300));
+                    if (timer::now() - lastWarning > std::chrono::minutes(1))
+                    {
+                        lastWarning = timer::now();
+                        ShowWarningFmt("bots: no reply from the chat model at {} (HTTP {}): {}", settings::get<std::string>("bots.LLM_URL"), result.status,
+                                       result.body.substr(0, 300));
+                    }
+                    break;
                 }
-                continue;
-            }
 
-            // The stay-quiet answer, however it's spaced or punctuated: "PASS", "pass.", or the older "(none)".
-            std::string letters;
-            std::ranges::copy_if(lower(*content), std::back_inserter(letters), [](const unsigned char c) { return std::isalpha(c); });
-            auto text = tidy(*content, request.name);
-            if (text.empty() || letters == "pass" || letters == "none")
+                // The stay-quiet answer, however it's spaced or punctuated: "PASS", "pass.", or the older "(none)".
+                std::string letters;
+                std::ranges::copy_if(lower(*content), std::back_inserter(letters), [](const unsigned char c) { return std::isalpha(c); });
+                auto cleaned = tidy(*content, request.name, request.japanese);
+                if (cleaned.empty() || letters == "pass" || letters == "none")
+                {
+                    break;
+                }
+                // A JP bot that answers in English is retried once, then dropped.
+                if (request.japanese && !containsJapanese(cleaned))
+                {
+                    if (attempt + 1 < tries)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                text = std::move(cleaned);
+                break;
+            }
+            if (!text)
             {
                 continue;
             }
 
             // Roughly typing speed.
-            const auto delay = std::chrono::milliseconds(std::min(4000, 400 + 35 * static_cast<int>(text.size())));
+            const auto delay = std::chrono::milliseconds(std::min(4000, 400 + 35 * static_cast<int>(text->size())));
 
             std::lock_guard lock(shared.mutex);
             if (request.stamp != 0 && shared.dropped.erase(request.stamp) > 0)
             {
                 continue;
             }
-            shared.replies.push_back(Reply{ request.charId, request.kind, std::move(request.to), std::move(text), timer::now() + delay, false, false, request.stamp });
+            shared.replies.push_back(Reply{ request.charId, request.kind, std::move(request.to), std::move(*text), timer::now() + delay, false, false, request.stamp });
         }
         catch (const std::exception& err)
         {
@@ -594,7 +742,20 @@ auto personalityOf(const Bot& bot) -> const std::string&
     }
 
     // A starting personality for rows that have none; it's saved so it can be edited.
-    if (text.empty())
+    if (text.empty() && jpBotsOn() && bot.jpBot)
+    {
+        static constexpr std::array<const char*, 6> traits = {
+            "Friendly. You write only in Japanese, casual FFXI party Japanese.",
+            "Quiet. You write only in Japanese, and keep it to a few words.",
+            "Playful. You write only in Japanese, and tease friends a little.",
+            "Has played a long time. You write only in Japanese, and sometimes offer a short tip.",
+            "Laid back. You write only in Japanese.",
+            "Polite. You write only in Japanese, a little more formal.",
+        };
+        text = traits[bot.charId % traits.size()];
+        db::preparedStmt("UPDATE bot_pool SET personality = ? WHERE charid = ?", text, bot.charId);
+    }
+    else if (text.empty())
     {
         static constexpr std::array<const char*, 10> traits = {
             "Friendly and easygoing; likes a bit of small talk.",
@@ -867,6 +1028,12 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
     {
         prompt += "\nYou are a resident of this city. You do not adventure.";
     }
+    if (jpBotsOn() && bot.jpBot)
+    {
+        prompt += "\nYou write only in Japanese from here on, including linkshell chatter: natural, casual FFXI player Japanese "
+                  "(hiragana, katakana, and kanji), the way people actually type. Never English, never romaji. "
+                  "The English style notes above do not apply. If you would stay quiet, reply PASS.";
+    }
     return prompt;
 }
 
@@ -936,7 +1103,7 @@ auto request(const Bot& bot, const uint8 kind, const std::string& to, const bool
             shared.dropped.emplace(cancelStamp, now);
         }
     }
-    shared.requests.push_back(Request{ bot.charId, kind, to, optional, body, bot.name, stamp });
+    shared.requests.push_back(Request{ bot.charId, kind, to, optional, body, bot.name, stamp, jpBotsOn() && bot.jpBot });
     shared.wake.notify_one();
     return true;
 }
@@ -1013,6 +1180,25 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
         }
     }
 
+    // JP bots speak Japanese. "jp only" is the one ASCII line they send. Anything else that isn't
+    // Japanese is dropped. The wire bytes are Shift-JIS, which is what the client packet carries.
+    std::string wire = reply.text;
+    if (jpBotsOn() && bot.jpBot)
+    {
+        if (reply.text != "jp only" && !containsJapanese(reply.text))
+        {
+            return false;
+        }
+        try
+        {
+            wire = encoding::utf8ToShiftJis(reply.text);
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+    }
+
     const auto where = isTell(reply.kind) ? fmt::format("tell to {}", reply.to) : std::string(channelName(reply.kind));
     if (bot.citizen && (reply.kind == MESSAGE_SAY || reply.kind == MESSAGE_NS_SAY))
     {
@@ -1029,7 +1215,7 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
         auto* tell         = packet->as<GP_CLI_COMMAND_CHAT_NAME>();
         tell->unknown04    = 3;
         std::memcpy(tell->sName, reply.to.data(), std::min(reply.to.size(), sizeof(tell->sName) - 1));
-        std::memcpy(tell->Mes, reply.text.data(), std::min(reply.text.size(), sizeof(tell->Mes) - 1));
+        std::memcpy(tell->Mes, wire.data(), std::min(wire.size(), sizeof(tell->Mes) - 1));
         send(bot, packets, *packet);
     }
     else
@@ -1037,7 +1223,7 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
         auto  packet = makePacket<GP_CLI_COMMAND_CHAT_STD>();
         auto* chat   = packet->as<GP_CLI_COMMAND_CHAT_STD>();
         chat->Kind   = static_cast<uint8_t>(replyKind(reply.kind));
-        std::memcpy(chat->Str, reply.text.data(), std::min(reply.text.size(), sizeof(chat->Str) - 1));
+        std::memcpy(chat->Str, wire.data(), std::min(wire.size(), sizeof(chat->Str) - 1));
         send(bot, packets, *packet);
         if (reply.callout)
         {
@@ -1230,6 +1416,18 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         if (isBroadcast(kind) && (botNames.contains(from) || (PSender != nullptr && isPoolChar(PSender->id))))
         {
             continue;
+        }
+
+        // A real player who asked a JP bot to join, in Japanese, is JP-ok for 30 minutes. A leader with room invites.
+        if (jpBotsOn() && PSender != nullptr && !isPoolChar(PSender->id) &&
+            std::ranges::any_of(listeners, [](const Listener& listener) { return listener.bot->jpBot; }))
+        {
+            const auto& said = listeners.front().heard.text;
+            if ((wantsJpParty(said) || wantsParty(said)) && !saysNoInvites(said))
+            {
+                markJpOk(PSender->id);
+                queueJpInvite(online, from);
+            }
         }
 
         // Bots answer each other too, but only now and then, one at a time, and a run of bot-only lines ends
@@ -1620,6 +1818,48 @@ auto levelNear(const CCharEntity* PChar, const std::string& name) -> bool
     return fitsBand(center, lo, hi, level);
 }
 
+// A JP leader who already has a party and room, otherwise a solo JP bot. One invite.
+auto queueJpInvite(std::vector<Bot>& online, const std::string& name) -> bool
+{
+    Bot* solo = nullptr;
+    for (auto& bot : online)
+    {
+        if (!jpBotsOn() || !bot.jpBot)
+        {
+            continue;
+        }
+        auto* PChar = bot.entity();
+        if (PChar == nullptr || !levelNear(PChar, name))
+        {
+            continue;
+        }
+        const bool room = PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && !PChar->PParty->IsFull() && PChar->PParty->members.size() < 6);
+        if (!room)
+        {
+            continue;
+        }
+        if (std::ranges::find(bot.invites, name) != bot.invites.end())
+        {
+            return true;
+        }
+        if (PChar->PParty != nullptr)
+        {
+            bot.invites.push_back(name);
+            return true;
+        }
+        if (solo == nullptr)
+        {
+            solo = &bot;
+        }
+    }
+    if (solo == nullptr)
+    {
+        return false;
+    }
+    solo->invites.push_back(name);
+    return true;
+}
+
 // The usual answer to a line nobody gave an order in.
 void respond(std::vector<Listener>& listeners)
 {
@@ -1690,10 +1930,10 @@ void respond(std::vector<Listener>& listeners)
                 }
                 continue;
             }
-            if (isTell(kind) && wantsPearl(listener.heard.text))
+            if (isTell(kind) && (wantsPearl(listener.heard.text) || (jpBotsOn() && listener.bot->jpBot && wantsJpPearl(listener.heard.text))))
             {
-                // A key bot gives Keystone. Anyone else still gives Wanderers.
-                if (offersKeystone(*listener.bot) || offersPearls(*listener.bot))
+                // A JP bot gives Yamato, a key bot gives Keystone. Anyone else still gives Wanderers.
+                if (offersYamato(*listener.bot) || offersKeystone(*listener.bot) || offersPearls(*listener.bot))
                 {
                     listener.bot->pearlFor.push_back(listener.heard.from);
                     ask(*listener.bot, listener.heard, false, "They asked to join your linkshell. You're giving them a linkpearl now; it's in their inventory to equip.");
@@ -1709,7 +1949,8 @@ void respond(std::vector<Listener>& listeners)
                 answer(listener, false, "", false, false);
                 continue;
             }
-            const bool party  = wantsParty(listener.heard.text) && !saysNoInvites(listener.heard.text);
+            // A JP bot's invite was already queued above, onto a leader with room. Don't also invite from this listener.
+            const bool party  = !(jpBotsOn() && listener.bot->jpBot) && wantsParty(listener.heard.text) && !saysNoInvites(listener.heard.text);
             const bool invite = party && levelNear(listener.bot->entity(), listener.heard.from);
             answer(listener, false, party && !invite ? "You have not sent them an invite." : "", !party || invite, party);
             if (invite)
@@ -1748,7 +1989,8 @@ void respond(std::vector<Listener>& listeners)
     {
         // Someone looking for a group out loud gets one invite, from a bot without a party whose level is in the band.
         // A bot outside PARTY_LEVEL_SPREAD does not take that invite, and does not block one who is close enough.
-        const bool party   = wantsParty(listeners.front().heard.text) && !saysNoInvites(listeners.front().heard.text);
+        const bool party   = !(jpBotsOn() && std::ranges::any_of(listeners, [](const Listener& listener) { return listener.bot->jpBot; })) &&
+                           wantsParty(listeners.front().heard.text) && !saysNoInvites(listeners.front().heard.text);
         auto       free    = listeners.end();
         bool       anyFree = false;
         if (party)
@@ -1922,6 +2164,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
 
     static timer::time_point nextLinkshell{};
     static timer::time_point nextKeystone{};
+    static timer::time_point nextYamato{};
     uint32                   spoke = 0;
     if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextLinkshell)
     {
@@ -1961,6 +2204,36 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                            spoke);
             }
             nextKeystone = tick + jitter(lsMinutes);
+        }
+    }
+    if (jpBotsOn())
+    {
+        if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextYamato)
+        {
+            if (nextYamato != timer::time_point{} && !yamatoPlayers().empty())
+            {
+                std::vector<Bot*> wearers;
+                for (auto& bot : online)
+                {
+                    if (offersYamato(bot) && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead() && bot.charId != spoke)
+                    {
+                        wearers.push_back(&bot);
+                    }
+                }
+                if (!wearers.empty())
+                {
+                    static constexpr std::array<const char*, 4> topics = {
+                        "今いる場所",
+                        "一緒にやりたいこと",
+                        "さっきあったこと",
+                        "リンクシェルへの挨拶",
+                    };
+                    auto* speaker = wearers[xirand::GetRandomNumber<std::size_t>(wearers.size())];
+                    speakUp(*speaker, static_cast<uint8>(yamatoSecondSlot(speaker->entity()) ? MESSAGE_LINKSHELL2 : MESSAGE_LINKSHELL),
+                            fmt::format("リンクシェルで短く話して。話題は{}。", topics[xirand::GetRandomNumber<std::size_t>(topics.size())]));
+                }
+            }
+            nextYamato = tick + jitter(lsMinutes);
         }
     }
 
@@ -2119,6 +2392,127 @@ void greet(const Bot& bot)
     }
     request(bot, MESSAGE_PARTY, {}, false,
             fmt::format("{}\nNobody is talking right now. You just joined this party. Say hello in party chat the way a player does on joining: short, maybe your job.", describe(bot)), {});
+}
+
+auto shiftJisToUtf8(const std::string& text) -> std::string
+{
+    // Inverse of encoding::UnicodeToSjis (CP932). Built once. 0 stays unmapped.
+    static const auto rev = []
+    {
+        std::array<uint16_t, 65536> table{};
+        for (uint32 cp = 1; cp < 65536; ++cp)
+        {
+            const auto sj = encoding::UnicodeToSjis[cp];
+            if (sj != 0 && table[sj] == 0)
+            {
+                table[sj] = static_cast<uint16_t>(cp);
+            }
+        }
+        return table;
+    }();
+
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();)
+    {
+        const auto b1   = static_cast<unsigned char>(text[i]);
+        const bool lead = (b1 >= 0x81 && b1 <= 0x9F) || (b1 >= 0xE0 && b1 <= 0xFC);
+        if (lead && i + 1 < text.size())
+        {
+            const auto b2 = static_cast<unsigned char>(text[i + 1]);
+            const auto cp = rev[(static_cast<uint16_t>(b1) << 8) | b2];
+            if (cp != 0)
+            {
+                appendUtf8(out, cp);
+            }
+            i += 2;
+            continue;
+        }
+        const auto cp = rev[b1];
+        appendUtf8(out, cp != 0 ? cp : b1);
+        ++i;
+    }
+    return out;
+}
+
+auto containsJapanese(const std::string& text) -> bool
+{
+    for (std::size_t i = 0; i < text.size();)
+    {
+        const auto c  = static_cast<unsigned char>(text[i]);
+        uint32     cp = 0;
+        std::size_t n = 1;
+        if (c < 0x80)
+        {
+            cp = c;
+        }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < text.size())
+        {
+            cp = (c & 0x1F) << 6 | (static_cast<unsigned char>(text[i + 1]) & 0x3F);
+            n  = 2;
+        }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < text.size())
+        {
+            cp = (c & 0x0F) << 12 | (static_cast<unsigned char>(text[i + 1]) & 0x3F) << 6 | (static_cast<unsigned char>(text[i + 2]) & 0x3F);
+            n  = 3;
+        }
+        else if ((c & 0xF8) == 0xF0 && i + 3 < text.size())
+        {
+            i += 4;
+            continue;
+        }
+        else
+        {
+            ++i;
+            continue;
+        }
+        i += n;
+        const bool kana = (cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) ||
+                          (cp >= 0xFF66 && cp <= 0xFF9D);
+        const bool cjk = (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF);
+        if (kana || cjk)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto noteJpOnly(const uint32 charId) -> bool
+{
+    const auto now = timer::now();
+    if (const auto it = jpOnlyAt.find(charId); it != jpOnlyAt.end() && now - it->second < std::chrono::minutes(jpOnlyMinutes()))
+    {
+        return false;
+    }
+    jpOnlyAt[charId] = now;
+    return true;
+}
+
+void markJpOk(const uint32 charId)
+{
+    jpOkUntil[charId] = timer::now() + std::chrono::minutes(30);
+}
+
+auto jpOk(const uint32 charId) -> bool
+{
+    const auto it = jpOkUntil.find(charId);
+    if (it == jpOkUntil.end())
+    {
+        return false;
+    }
+    if (timer::now() >= it->second)
+    {
+        jpOkUntil.erase(it);
+        return false;
+    }
+    return true;
+}
+
+void replyJpOnly(const Bot& bot, const uint8 kind, const std::string& to)
+{
+    std::lock_guard lock(shared.mutex);
+    shared.replies.push_back(Reply{ bot.charId, kind, isTell(kind) ? to : std::string{}, "jp only", timer::now(), false, true });
 }
 
 // A fixed line by tell, for things that shouldn't wait on the model.

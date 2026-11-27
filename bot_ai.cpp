@@ -26,6 +26,7 @@
 #include "map/entities/npc_entity.h"
 #include "map/entities/trust_entity.h"
 #include "map/items/transactions/npc_trade.h"
+#include "map/enums/chat_message_type.h"
 #include "map/enums/mission_log.h"
 #include "map/enums/party_kind.h"
 #include "map/event_info.h"
@@ -4623,7 +4624,7 @@ auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
     }
     // KEY_BOTS: a normal pool bot does not follow into Sky, Sea, or Dynamis while that switch is on.
     // A switch that is off still takes the wait-outside path below.
-    if (keyBotsOn() && !bot.keyBot && eventZoneOn(dest))
+    if (keyBotsOn() && !endgameBot(bot) && eventZoneOn(dest))
     {
         if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
         {
@@ -4892,7 +4893,7 @@ auto dynaMenu(const CCharEntity* PChar, const DynaGate& gate) -> bool
 // and holds the hourglass. Each character enters on their own hourglass.
 void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick)
 {
-    if (keyBotsOn() && !bot.keyBot)
+    if (keyBotsOn() && !endgameBot(bot))
     {
         return;
     }
@@ -4967,7 +4968,7 @@ void followOrDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharE
     {
         return;
     }
-    if (keyBotsOn() && !bot.keyBot && PGuide->loc.zone != nullptr && eventZoneOn(PGuide->getZone()) && PGuide->getZone() != PChar->getZone())
+    if (keyBotsOn() && !endgameBot(bot) && PGuide->loc.zone != nullptr && eventZoneOn(PGuide->getZone()) && PGuide->getZone() != PChar->getZone())
     {
         return;
     }
@@ -6274,17 +6275,37 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             const auto*    text    = reinterpret_cast<const char*>(&packet->ref<uint8>(payload + offsetof(Data, Mes)));
 
             // Auto-translate phrases (0xFD ... 0xFD) become their English text in braces, "{ White Mage }", through
-            // LSB's own table, so the model can read them. Any other non-ASCII byte is dropped.
+            // LSB's own table. Those braces are not Japanese. The client sends the rest as Shift-JIS and the
+            // server forwards the bytes unchanged (0x0b5 raw, 0x017 memcpy).
+            const auto kind     = packet->ref<uint8>(payload + offsetof(Data, Kind));
+            const auto fromName = std::string(from, strnlen(from, sizeof(Data::sName)));
+            const auto replaced = autotranslate::replaceBytes(std::string(text, strnlen(text, sizeof(Data::Mes))));
             std::string message;
-            for (const char c : autotranslate::replaceBytes(std::string(text, strnlen(text, sizeof(Data::Mes)))))
+            if (jpBotsOn() && bot.jpBot)
             {
-                if (std::isprint(static_cast<unsigned char>(c)))
+                message = shiftJisToUtf8(replaced);
+                if (auto* PFrom = zoneutils::GetCharByName(fromName); PFrom != nullptr && !isPoolChar(PFrom->id) && !containsJapanese(message))
                 {
-                    message += c;
+                    // Not Japanese: one "jp only", then ignore. No LLM, no invite, no trade, no follow.
+                    if (noteJpOnly(PFrom->id))
+                    {
+                        replyJpOnly(bot, kind, fromName);
+                    }
+                    continue;
+                }
+            }
+            else
+            {
+                for (const char c : replaced)
+                {
+                    if (std::isprint(static_cast<unsigned char>(c)))
+                    {
+                        message += c;
+                    }
                 }
             }
 
-            bot.heard.push_back(Heard{ packet->ref<uint8>(payload + offsetof(Data, Kind)), std::string(from, strnlen(from, sizeof(Data::sName))), std::move(message) });
+            bot.heard.push_back(Heard{ kind, fromName, std::move(message) });
         }
         else if (packet->getType() == static_cast<uint16>(PacketS2C::GP_SERV_COMMAND_MOTIONMES))
         {
@@ -6787,7 +6808,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             declineInvite(bot, packets);
         }
     }
-    else if (keyBotsOn() && !bot.keyBot && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance)
+    else if (keyBotsOn() && !endgameBot(bot) && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance)
     {
         // Once per login. A later invite is still declined, without another line.
         if (!bot.keyDeclineNoted)
@@ -6797,14 +6818,32 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         declineInvite(bot, packets);
     }
-    else if (keyBotsOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Party && PChar->PParty == nullptr &&
+    else if ((keyBotsOn() || jpBotsOn()) && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Party && PChar->PParty == nullptr &&
              [&]()
              {
                  auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
-                 return PFrom != nullptr && isPoolChar(PFrom->id) && isKeyChar(PFrom->id) != bot.keyBot;
+                 return PFrom != nullptr && isPoolChar(PFrom->id) && poolCohort(PFrom->id) != botCohort(bot);
              }())
     {
-        // A key bot does not join a normal pool bot, and a normal bot does not join a key bot. A real player still does.
+        // Keystone, JP, and the pool do not join each other. A real player still does.
+        declineInvite(bot, packets);
+    }
+    else if (jpBotsOn() && bot.jpBot && PChar->InvitePending.entity.UniqueNo != 0 &&
+             [&]()
+             {
+                 auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
+                 if (PFrom == nullptr || isPoolChar(PFrom->id) || jpOk(PFrom->id))
+                 {
+                     return false;
+                 }
+                 if (noteJpOnly(PFrom->id))
+                 {
+                     replyJpOnly(bot, MESSAGE_TELL, PFrom->getName());
+                 }
+                 return true;
+             }())
+    {
+        // A party or alliance invite from a real player who has not asked in Japanese.
         declineInvite(bot, packets);
     }
     else if (const bool allianceInvite = allianceOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance &&
@@ -6911,7 +6950,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         const auto* PAsk   = zoneutils::GetChar(joinRequest->first);
         const bool  inBand = PAsk == nullptr || fitsBand(center, lo, hi, static_cast<int>(PAsk->GetMLevel()));
-        if (inBand)
+        const bool  botAsk = PAsk != nullptr && isPoolChar(PAsk->id);
+        const bool  realAsk = PAsk != nullptr && !isPoolChar(PAsk->id);
+        if (botAsk && (keyBotsOn() || jpBotsOn()) && poolCohort(PAsk->id) != botCohort(bot))
+        {
+            // A join request from the other cohort is ignored.
+        }
+        else if (jpBotsOn() && bot.jpBot && realAsk && !jpOk(PAsk->id))
+        {
+            if (noteJpOnly(PAsk->id))
+            {
+                replyJpOnly(bot, MESSAGE_TELL, PAsk->getName());
+            }
+        }
+        else if (inBand)
         {
             // A full bot party in an alliance gives its slot to a real player, then invites them.
             const bool full = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
@@ -6953,7 +7005,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     hi = std::max(hi, static_cast<int>(PMember->GetMLevel()));
                 }
             }
-            if (fitsBand(center, lo, hi, static_cast<int>(PTarget->GetMLevel())))
+            const bool jpReal = jpBotsOn() && bot.jpBot && !isPoolChar(PTarget->id);
+            if ((!jpReal || jpOk(PTarget->id)) && fitsBand(center, lo, hi, static_cast<int>(PTarget->GetMLevel())))
             {
                 invite(bot, packets, PTarget->id, PTarget->getZone() == PChar->getZone() ? PTarget->targid : 0);
             }

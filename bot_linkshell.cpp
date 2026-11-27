@@ -2,7 +2,8 @@
 // The bots' linkshells. LINKSHELL (Wanderers): every other pool character wears its pearl, and a
 // player who asks one of them for a pearl by tell gets one of their own. KEY_LINKSHELL (Keystone):
 // every key bot wears that pearl, in slot 2 when Wanderers is already in slot 1, and a player who
-// asks a key bot gets a Keystone pearl the same way.
+// asks a key bot gets a Keystone pearl the same way. JP_LINKSHELL (Yamato): every JP bot wears that
+// pearl the same way, and a real player who asks in Japanese gets one.
 //
 
 #include "bots.h"
@@ -29,9 +30,11 @@ namespace
 
 constexpr uint16 kColor    = 0xF5A3; // Wanderers
 constexpr uint16 kKeyColor = 0x3A7E; // Keystone
+constexpr uint16 kJpColor  = 0xC218; // Yamato
 
 uint32 shellId    = 0;
 uint32 keyShellId = 0;
+uint32 jpShellId  = 0;
 
 // Every other pool character, so the same ones carry Wanderers from one start to the next.
 auto member(const uint32 charId) -> bool
@@ -130,13 +133,28 @@ void ensureLinkshell()
     if (!keyBotsOn())
     {
         keyShellId = 0;
+    }
+    else
+    {
+        const auto name = keyLinkshell();
+        keyShellId      = openShell(name, kKeyColor);
+        if (lettersOnly(name))
+        {
+            ShowInfoFmt("bots: linkshell {} is {}", name, keyShellId != 0 ? fmt::format("id {}", keyShellId) : std::string("unavailable"));
+        }
+    }
+
+    // Yamato only exists while the JP group is on. Off, this start does not create it or hand pearls out.
+    if (!jpBotsOn())
+    {
+        jpShellId = 0;
         return;
     }
-    const auto name = keyLinkshell();
-    keyShellId      = openShell(name, kKeyColor);
-    if (lettersOnly(name))
+    const auto jpName = jpLinkshell();
+    jpShellId         = openShell(jpName, kJpColor);
+    if (lettersOnly(jpName))
     {
-        ShowInfoFmt("bots: linkshell {} is {}", name, keyShellId != 0 ? fmt::format("id {}", keyShellId) : std::string("unavailable"));
+        ShowInfoFmt("bots: linkshell {} is {}", jpName, jpShellId != 0 ? fmt::format("id {}", jpShellId) : std::string("unavailable"));
     }
 }
 
@@ -152,14 +170,30 @@ auto offersKeystone(const Bot& bot) -> bool
     return keyBotsOn() && bot.keyBot && PChar != nullptr && wearingId(PChar, keyShellId);
 }
 
+auto offersYamato(const Bot& bot) -> bool
+{
+    const auto* PChar = bot.entity();
+    return jpBotsOn() && bot.jpBot && PChar != nullptr && wearingId(PChar, jpShellId);
+}
+
 auto wearsKeystone(const CCharEntity* PChar) -> bool
 {
     return PChar != nullptr && wearingId(PChar, keyShellId);
 }
 
+auto wearsYamato(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && wearingId(PChar, jpShellId);
+}
+
 auto keystoneSecondSlot(const CCharEntity* PChar) -> bool
 {
     return PChar != nullptr && keyShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == keyShellId;
+}
+
+auto yamatoSecondSlot(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && jpShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == jpShellId;
 }
 
 // Real players in the Wanderers linkshell right now, by name.
@@ -173,19 +207,26 @@ auto keystonePlayers() -> std::vector<std::string>
     return realMembers(keyShellId);
 }
 
+auto yamatoPlayers() -> std::vector<std::string>
+{
+    return realMembers(jpShellId);
+}
+
 void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
 {
     auto* PChar = bot.entity();
-    if ((shellId == 0 && keyShellId == 0) || PChar == nullptr || !throttle(bot, 0x90000, 0, std::chrono::seconds(30), tick))
+    if ((shellId == 0 && keyShellId == 0 && jpShellId == 0) || PChar == nullptr || !throttle(bot, 0x90000, 0, std::chrono::seconds(30), tick))
     {
         return;
     }
 
     const auto  wanderers = settings::get<std::string>("bots.LINKSHELL");
     const auto  keyName   = keyLinkshell();
+    const auto  jpName    = jpLinkshell();
     std::string script;
     const bool  wantWanderers = shellId != 0 && member(bot.charId) && PChar->PLinkshell1 == nullptr;
     const bool  wantKey       = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
+    const bool  wantJp        = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
     if (wantWanderers && lettersOnly(wanderers) && findPearl(PChar, shellId) == nullptr)
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, wanderers);
@@ -194,12 +235,17 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, keyName);
     }
+    if (wantJp && lettersOnly(jpName) && findPearl(PChar, jpShellId) == nullptr)
+    {
+        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, jpName);
+    }
 
-    // Players who asked for one. A key bot hands out Keystone; anyone else, Wanderers.
+    // Players who asked for one. A JP bot hands out Yamato, a key bot Keystone, anyone else Wanderers.
     // Names are letters only, so they go into the script as they are.
-    const bool giveKey = offersKeystone(bot);
-    const auto giveId   = giveKey ? keyShellId : shellId;
-    const auto giveName = giveKey ? keyName : wanderers;
+    const bool giveJp  = offersYamato(bot);
+    const bool giveKey = !giveJp && offersKeystone(bot);
+    const auto giveId   = giveJp ? jpShellId : giveKey ? keyShellId : shellId;
+    const auto giveName = giveJp ? jpName : giveKey ? keyName : wanderers;
     std::vector<std::string> given;
     if (giveId != 0 && lettersOnly(giveName))
     {
@@ -245,6 +291,13 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
         equipPearl(PChar, findPearl(PChar, keyShellId), wanderersOn ? 2 : 1);
+    }
+
+    // Same slot rule for Yamato. A JP bot is not a key bot, so the two pearls are never both equipped here.
+    if (wantJp)
+    {
+        const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
+        equipPearl(PChar, findPearl(PChar, jpShellId), wanderersOn ? 2 : 1);
     }
 }
 

@@ -554,7 +554,8 @@ class BotModule : public CPPModule
         }
         bots::ensureLinkshell();
 
-        std::size_t flagged = 0;
+        std::size_t flagged   = 0;
+        std::size_t jpFlagged = 0;
         for (const auto& entry : pool_)
         {
             poolIds_.insert(entry.charId);
@@ -563,6 +564,14 @@ class BotModule : public CPPModule
             {
                 bots::registerKeyChar(entry.charId);
                 ++flagged;
+            }
+            if (entry.cohort == 2)
+            {
+                ++jpFlagged;
+                if (bots::jpBotsOn())
+                {
+                    bots::registerJpChar(entry.charId);
+                }
             }
             poolNames_.insert(entry.name);
         }
@@ -598,6 +607,10 @@ class BotModule : public CPPModule
         if (bots::keyBotsOn())
         {
             ShowInfoFmt("bots: key bots: 0/{} online, keystone 0 wearing", flagged);
+        }
+        if (bots::jpBotsOn())
+        {
+            ShowInfoFmt("bots: jp bots: 0/{} online, yamato 0 wearing", jpFlagged);
         }
     }
 
@@ -648,8 +661,8 @@ class BotModule : public CPPModule
         // when the inviter is a real player or their party has one. A full alliance loses one bot party first.
         if (invite->Kind == PartyKind::Alliance)
         {
-            // Left as an alliance invite. think() declines it once for a bot who is not in the Keystone group.
-            if (bots::keyBotsOn() && !it->keyBot)
+            // Left as an alliance invite. think() declines it once for a bot who is not Keystone or JP.
+            if (bots::keyBotsOn() && !bots::endgameBot(*it))
             {
                 return false;
             }
@@ -759,28 +772,32 @@ class BotModule : public CPPModule
         // KEEP_ONLINE (test servers): the pool stays logged in with no real player on, so overnight watches keep running.
         static const bool keepOnline = bots::settingOr<bool>("bots.KEEP_ONLINE", false);
         const bool        wanted     = keepOnline || (lastRealPlayer_ != timer::time_point{} && now - lastRealPlayer_ <= kPresenceInterval + grace);
-        // Key bots sit beside the normal cap. They are not part of MAX_ONLINE, and they do not take its slots.
+        // Key bots and JP bots sit beside the normal cap. Neither is part of MAX_ONLINE, and neither takes its slots.
         const bool keys = bots::keyBotsOn();
-        std::size_t plain = pool_.size();
-        std::size_t keyed = 0;
-        if (keys)
+        const bool jps  = bots::jpBotsOn();
+        std::size_t plain  = 0;
+        std::size_t keyed  = 0;
+        std::size_t jpRows = 0;
+        for (const auto& entry : pool_)
         {
-            plain = 0;
-            for (const auto& entry : pool_)
+            if (entry.cohort == 2)
             {
-                if (entry.keyBot)
-                {
-                    ++keyed;
-                }
-                else
-                {
-                    ++plain;
-                }
+                ++jpRows;
+                continue;
+            }
+            if (keys && entry.keyBot)
+            {
+                ++keyed;
+            }
+            else
+            {
+                ++plain;
             }
         }
-        poolTarget_ = wanted ? std::min<std::size_t>(bots::localOnlineCap(), plain) : 0;
-        keyTarget_  = wanted && keys ? std::min<std::size_t>(bots::keyBotsOnline(), keyed) : 0;
-        drainTarget_ = poolTarget_ + keyTarget_;
+        poolTarget_  = wanted ? std::min<std::size_t>(bots::localOnlineCap(), plain) : 0;
+        keyTarget_   = wanted && keys ? std::min<std::size_t>(bots::keyBotsOnline(), keyed) : 0;
+        jpTarget_    = wanted && jps ? std::min<std::size_t>(bots::jpBotsOnline(), jpRows) : 0;
+        drainTarget_ = poolTarget_ + keyTarget_ + jpTarget_;
 
         // A player came back before an empty-server drain finished. Those bots stay.
         if (drainTarget_ != 0)
@@ -798,7 +815,8 @@ class BotModule : public CPPModule
         // (reviewer change, laptop): counting only spawned entities would start extra logins while some load.
         const auto live   = online_.size();
         const auto keyOn  = keys ? countOnline(true) : 0;
-        const auto poolOn = live - keyOn;
+        const auto jpOn   = jps ? countJp() : 0;
+        const auto poolOn = live - keyOn - jpOn;
         if (!wanted)
         {
             // An empty server queues everyone. The saves themselves run later, under the logout budget.
@@ -816,15 +834,15 @@ class BotModule : public CPPModule
                 enqueueLogout(bot, LogoutWhy::Empty, false, false);
             }
         }
-        else if ((poolOn < poolTarget_ || keyOn < keyTarget_) && poolOn <= poolTarget_ && keyOn <= keyTarget_ && now >= nextLogin_)
+        else if ((poolOn < poolTarget_ || keyOn < keyTarget_ || jpOn < jpTarget_) && poolOn <= poolTarget_ && keyOn <= keyTarget_ && jpOn <= jpTarget_ && now >= nextLogin_)
         {
             nextLogin_ = now + std::chrono::seconds(settings::get<uint32>("bots.LOGIN_INTERVAL"));
             loginNext();
         }
-        else if ((poolOn > poolTarget_ || keyOn > keyTarget_) && now >= nextLogout_)
+        else if ((poolOn > poolTarget_ || keyOn > keyTarget_ || jpOn > jpTarget_) && now >= nextLogout_)
         {
             // Over the cap with players still on: only bots outside a party go, one name a second.
-            // A key bot is not dropped to make room for the normal pool, or the other way around.
+            // A key bot is not dropped to make room for the normal pool, or the other way around. JP bots are a third side.
             nextLogout_    = now + std::chrono::seconds(1);
             const auto drop = [&](const bots::Bot& bot)
             {
@@ -832,7 +850,7 @@ class BotModule : public CPPModule
                 const bool justArrived = bot.arrivedAt != timer::time_point{} && now - bot.arrivedAt < std::chrono::seconds(60);
                 return !justArrived && isFree(bot);
             };
-            const auto poolBot = [&](const bots::Bot& bot) { return !keys || !bot.keyBot; };
+            const auto poolBot = [&](const bots::Bot& bot) { return (!jps || !bot.jpBot) && (!keys || !bot.keyBot); };
             auto       it      = online_.rend();
             if (poolOn > poolTarget_)
             {
@@ -845,6 +863,10 @@ class BotModule : public CPPModule
             if (it == online_.rend() && keyOn > keyTarget_)
             {
                 it = std::ranges::find_if(online_.rbegin(), online_.rend(), [&](const bots::Bot& bot) { return drop(bot) && bot.keyBot && !inCutscene(bot); });
+            }
+            if (it == online_.rend() && jpOn > jpTarget_)
+            {
+                it = std::ranges::find_if(online_.rbegin(), online_.rend(), [&](const bots::Bot& bot) { return drop(bot) && bot.jpBot && !inCutscene(bot); });
             }
             if (it != online_.rend())
             {
@@ -870,6 +892,27 @@ class BotModule : public CPPModule
                     }
                 }
                 ShowInfoFmt("bots: key bots: {}/{} online, keystone {} wearing", keyOn, keyed, wearing);
+            }
+        }
+
+        if (jps)
+        {
+            if (nextJpCensus_ == timer::time_point{})
+            {
+                nextJpCensus_ = now + std::chrono::minutes(10);
+            }
+            else if (now >= nextJpCensus_)
+            {
+                nextJpCensus_ = now + std::chrono::minutes(10);
+                std::size_t wearing = 0;
+                for (const auto& bot : online_)
+                {
+                    if (bot.jpBot && bots::wearsYamato(bot.entity()))
+                    {
+                        ++wearing;
+                    }
+                }
+                ShowInfoFmt("bots: jp bots: {}/{} online, yamato {} wearing", jpOn, jpRows, wearing);
             }
         }
 
@@ -1157,18 +1200,34 @@ class BotModule : public CPPModule
     auto countOnline(const bool key) const -> std::size_t
     {
         return static_cast<std::size_t>(std::ranges::count_if(online_, [&](const bots::Bot& bot)
-                                                              { return bot.keyBot == key; })); // loading bots count too, see live
+                                                              {
+                                                                  // JP bots are their own side. Loading bots count too, see live.
+                                                                  if (bots::jpBotsOn() && bot.jpBot)
+                                                                  {
+                                                                      return false;
+                                                                  }
+                                                                  return bot.keyBot == key;
+                                                              }));
     }
 
-    // A key slot: the role furthest under the 4/5/5 mix, close in level to whoever is already on.
-    auto loginKey() -> bool
+    auto countJp() const -> std::size_t
+    {
+        if (!bots::jpBotsOn())
+        {
+            return 0;
+        }
+        return static_cast<std::size_t>(std::ranges::count_if(online_, [](const bots::Bot& bot) { return bot.jpBot; }));
+    }
+
+    // A key or JP slot: the role furthest under the 4/5/5 mix, close in level to whoever is already on.
+    auto loginGroup(const bool jp) -> bool
     {
         std::array<std::size_t, 4> roles{};
         int                        levelSum = 0;
         int                        levelN   = 0;
         for (const auto& bot : online_)
         {
-            if (!bot.keyBot || bot.entity() == nullptr)
+            if ((jp ? !bot.jpBot : !bot.keyBot) || bot.entity() == nullptr)
             {
                 continue;
             }
@@ -1181,7 +1240,7 @@ class BotModule : public CPPModule
             ++levelN;
         }
 
-        const auto cap = bots::keyBotsOnline();
+        const auto cap = jp ? bots::jpBotsOnline() : bots::keyBotsOnline();
         int        bestRole = 3;
         int        bestDef  = 0;
         for (int role = 0; role < 3; ++role)
@@ -1211,7 +1270,7 @@ class BotModule : public CPPModule
             std::vector<const bots::PoolEntry*> any;
             for (const auto& entry : pool_)
             {
-                if (!entry.keyBot || !available(entry) || bots::keyRole(entry.job) != static_cast<uint8>(role))
+                if ((jp ? entry.cohort != 2 : !entry.keyBot) || !available(entry) || bots::keyRole(entry.job) != static_cast<uint8>(role))
                 {
                     continue;
                 }
@@ -1260,9 +1319,16 @@ class BotModule : public CPPModule
     // Citizens (lowest char ids) log in before anyone else, and never at a camp.
     void loginNext()
     {
+        if (bots::jpBotsOn() && countJp() < jpTarget_)
+        {
+            if (loginGroup(true))
+            {
+                return;
+            }
+        }
         if (bots::keyBotsOn() && countOnline(true) < keyTarget_)
         {
-            if (loginKey())
+            if (loginGroup(false))
             {
                 return;
             }
@@ -1315,7 +1381,7 @@ class BotModule : public CPPModule
         bool                                bestNear = false;
         for (const auto& entry : pool_)
         {
-            if (!available(entry) || citizens.contains(entry.charId) || (bots::keyBotsOn() && entry.keyBot))
+            if (!available(entry) || citizens.contains(entry.charId) || entry.cohort == 2 || (bots::keyBotsOn() && entry.keyBot))
             {
                 continue;
             }
@@ -1369,12 +1435,21 @@ class BotModule : public CPPModule
             return;
         }
 
-        if (bots::keyBotsOn())
+        if (bots::keyBotsOn() || bots::jpBotsOn())
         {
             static std::set<std::pair<uint32, std::size_t>> noted;
             for (const auto& bot : online_)
             {
-                if (!bot.keyBot)
+                const char* label = nullptr;
+                if (bots::keyBotsOn() && bot.keyBot)
+                {
+                    label = "keystone";
+                }
+                else if (bots::jpBotsOn() && bot.jpBot)
+                {
+                    label = "yamato";
+                }
+                if (label == nullptr)
                 {
                     continue;
                 }
@@ -1400,7 +1475,7 @@ class BotModule : public CPPModule
                     }
                     names += PMember->getName();
                 }
-                ShowInfoFmt("bots: keystone party {}: {}", bot.name, names);
+                ShowInfoFmt("bots: {} party {}: {}", label, bot.name, names);
             }
         }
 
@@ -1465,15 +1540,16 @@ class BotModule : public CPPModule
             }
             return found->second.open && bots::fitsBand(static_cast<int>(row.center), found->second.lo, found->second.hi, level);
         };
-        // Key bots only party with key bots. Normal bots only party with normal bots. A real player is neither.
+        // Key bots only party with key bots. JP bots only party with JP bots. Normal bots only party with normal bots.
+        // A real player is none of those, so this filter does not apply to them.
         const auto sameSide = [&](const bots::Bot& candidate, const uint32 leaderId) -> bool
         {
-            if (!bots::keyBotsOn())
+            if (!bots::keyBotsOn() && !bots::jpBotsOn())
             {
                 return true;
             }
             const auto leader = std::ranges::find_if(online_, [&](const bots::Bot& bot) { return bot.charId == leaderId; });
-            return leader != online_.end() && leader->keyBot == candidate.keyBot;
+            return leader != online_.end() && bots::botCohort(*leader) == bots::botCohort(candidate);
         };
         // Same zone as this bot, and that party would still invite them. Left for it, not pulled across zones.
         const auto held = [&](const bots::Bot& candidate, const uint32 exceptId) -> bool
@@ -1750,7 +1826,7 @@ class BotModule : public CPPModule
             {
                 continue;
             }
-            const uint8 side = bots::keyBotsOn() && bot.keyBot ? 1 : 0;
+            const uint8 side = bots::botCohort(bot);
             byZone[{ static_cast<uint16>(PChar->getZone()), side }].push_back(&bot);
         }
 
@@ -1840,7 +1916,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             auto* PChar = bot.entity();
-            if (PChar == nullptr || bot.citizen || bot.egFarm || PChar->loc.zone == nullptr || !bot.invites.empty())
+            if (PChar == nullptr || bot.citizen || bot.egFarm || bots::botCohort(bot) == 2 || PChar->loc.zone == nullptr || !bot.invites.empty())
             {
                 continue;
             }
@@ -2102,7 +2178,7 @@ class BotModule : public CPPModule
                                                     [&](const auto& bot)
                                                     {
                                                         auto* PChar = bot.entity();
-                                                        return PChar != nullptr && !bot.citizen && !bot.withPlayer && !(bots::keyBotsOn() && bot.keyBot) &&
+                                                        return PChar != nullptr && !bot.citizen && !bot.withPlayer && !bot.jpBot && !(bots::keyBotsOn() && bot.keyBot) &&
                                                                PChar->getZone() == zone && !leveling(PChar->GetMLevel());
                                                     });
             if (static_cast<uint32>(here) >= wantedPerZone)
@@ -2131,14 +2207,27 @@ class BotModule : public CPPModule
                 return std::abs(static_cast<int>(level) - static_cast<int>(players.level));
             };
 
-            const auto poolOn = bots::keyBotsOn() ? countOnline(false)
-                                                 : static_cast<std::size_t>(std::ranges::count_if(online_, [](const bots::Bot& bot) { return bot.entity() != nullptr; }));
-            if (!citizenWaiting && poolOn < (bots::keyBotsOn() ? poolTarget_ : bots::localOnlineCap()))
+            const auto poolOn = bots::keyBotsOn() || bots::jpBotsOn()
+                                    ? static_cast<std::size_t>(std::ranges::count_if(online_,
+                                                                                     [](const bots::Bot& bot)
+                                                                                     {
+                                                                                         if (bots::jpBotsOn() && bot.jpBot)
+                                                                                         {
+                                                                                             return false;
+                                                                                         }
+                                                                                         if (bots::keyBotsOn() && bot.keyBot)
+                                                                                         {
+                                                                                             return false;
+                                                                                         }
+                                                                                         return true; // loading bots count too, see live
+                                                                                     }))
+                                    : static_cast<std::size_t>(std::ranges::count_if(online_, [](const bots::Bot& bot) { return bot.entity() != nullptr; }));
+            if (!citizenWaiting && poolOn < ((bots::keyBotsOn() || bots::jpBotsOn()) ? poolTarget_ : bots::localOnlineCap()))
             {
                 const bots::PoolEntry* best = nullptr;
                 for (const auto& entry : pool_)
                 {
-                    if (available(entry) && !citizens.contains(entry.charId) && !(bots::keyBotsOn() && entry.keyBot) && !leveling(entry.level) &&
+                    if (available(entry) && !citizens.contains(entry.charId) && entry.cohort != 2 && !(bots::keyBotsOn() && entry.keyBot) && !leveling(entry.level) &&
                         (best == nullptr || gap(entry.level) < gap(best->level)))
                     {
                         best = &entry;
@@ -2158,7 +2247,7 @@ class BotModule : public CPPModule
             for (auto& bot : online_)
             {
                 auto* PChar = bot.entity();
-                if (isFree(bot) && !bot.citizen && !(bots::keyBotsOn() && bot.keyBot) && !inCutscene(bot) && !leveling(PChar->GetMLevel()) && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal && !zones.contains(PChar->getZone()) &&
+                if (isFree(bot) && !bot.citizen && !bot.jpBot && !(bots::keyBotsOn() && bot.keyBot) && !inCutscene(bot) && !leveling(PChar->GetMLevel()) && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal && !zones.contains(PChar->getZone()) &&
                     (best == nullptr || gap(PChar->GetMLevel()) < gap(best->entity()->GetMLevel())))
                 {
                     best = &bot;
@@ -2192,6 +2281,7 @@ class BotModule : public CPPModule
         if (const auto pooled = std::ranges::find(pool_, entry->charId, &bots::PoolEntry::charId); pooled != pool_.end())
         {
             bot.keyBot = pooled->keyBot;
+            bot.jpBot  = pooled->cohort == 2;
         }
         if (bot.citizen)
         {
@@ -2228,7 +2318,8 @@ class BotModule : public CPPModule
             bots::prepare(bot, lua);
         }
 
-        const auto minutes = bot.citizen ? std::optional<uint32>{} : sessionMinutes();
+        // Citizens and JP bots stay up. JP has no spare roster, so a session logout would leave the group short.
+        const auto minutes = bot.citizen || bot.jpBot ? std::optional<uint32>{} : sessionMinutes();
         if (minutes)
         {
             bot.sessionEnds = timer::now() + std::chrono::minutes(*minutes);
@@ -2591,8 +2682,17 @@ class BotModule : public CPPModule
             // Still in the vector until the end of the tick, so count characters that are actually in a zone.
             // Each side has its own cap: a key bot over KEY_BOTS_ONLINE, or a pool bot over MAX_ONLINE.
             const bool keys = bots::keyBotsOn();
-            const auto on   = keys && bot.keyBot ? countOnline(true) : (keys ? countOnline(false) : static_cast<std::size_t>(std::ranges::count_if(online_, [](const bots::Bot& other) { return other.entity() != nullptr; })));
-            const auto cap  = keys && bot.keyBot ? keyTarget_ : poolTarget_;
+            const bool jps  = bots::jpBotsOn();
+            const auto on   = jps && bot.jpBot    ? countJp()
+                              : keys && bot.keyBot ? countOnline(true)
+                              : keys               ? countOnline(false)
+                              : jps                ? static_cast<std::size_t>(std::ranges::count_if(online_,
+                                                                                            [](const bots::Bot& other)
+                                                                                            {
+                                                                                                return !other.jpBot && other.entity() != nullptr;
+                                                                                            }))
+                                                   : static_cast<std::size_t>(std::ranges::count_if(online_, [](const bots::Bot& other) { return other.entity() != nullptr; }));
+            const auto cap  = jps && bot.jpBot ? jpTarget_ : keys && bot.keyBot ? keyTarget_ : poolTarget_;
             if (cap == 0 || on <= cap || !isFree(bot))
             {
                 return DrainStep::Drop;
@@ -2863,6 +2963,10 @@ class BotModule : public CPPModule
         return std::ranges::any_of(pool_,
                                    [&](const auto& entry)
                                    {
+                                       if (entry.cohort == 2)
+                                       {
+                                           return false;
+                                       }
                                        if (split && entry.keyBot != key)
                                        {
                                            return false;
@@ -2879,7 +2983,7 @@ class BotModule : public CPPModule
         std::vector<bots::Bot*> free;
         for (auto& bot : online_)
         {
-            if (isFree(bot) && !bot.citizen && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
+            if (isFree(bot) && !bot.citizen && !bot.jpBot && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
             {
                 free.push_back(&bot);
             }
@@ -2980,7 +3084,9 @@ class BotModule : public CPPModule
     std::size_t                     drainTarget_{};
     std::size_t                     poolTarget_{};
     std::size_t                     keyTarget_{};
+    std::size_t                     jpTarget_{};
     timer::time_point               nextKeyCensus_{};
+    timer::time_point               nextJpCensus_{};
     bool                            drainOpen_{ false };
     timer::time_point               drainBegan_{};
     std::size_t                     drainDone_{};

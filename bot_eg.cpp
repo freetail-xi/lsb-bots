@@ -624,7 +624,7 @@ auto supportJob(const xi::Job job) -> bool
 auto free75(const Bot& bot) -> bool
 {
     // Key bots party through formParties, not the farm roster.
-    if (keyBotsOn() && bot.keyBot)
+    if (endgameBot(bot))
     {
         return false;
     }

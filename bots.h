@@ -109,6 +109,28 @@ inline auto keyLinkshell() -> std::string
     return settingOr<std::string>("bots.KEY_LINKSHELL", std::string("Keystone"));
 }
 
+// Japanese endgame group. false leaves Keystone and the pool as they are.
+inline auto jpBotsOn() -> bool
+{
+    return settingOr<bool>("bots.JP_BOTS", false);
+}
+
+inline auto jpBotsOnline() -> uint32
+{
+    return settingOr<uint32>("bots.JP_BOTS_ONLINE", 18);
+}
+
+inline auto jpLinkshell() -> std::string
+{
+    return settingOr<std::string>("bots.JP_LINKSHELL", std::string("Yamato"));
+}
+
+// How often one real player hears "jp only". Other lines from them are ignored until this passes.
+inline auto jpOnlyMinutes() -> uint32
+{
+    return settingOr<uint32>("bots.JP_ONLY_MINUTES", 10);
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {
@@ -169,7 +191,8 @@ struct PoolEntry
     uint32      accId{};
     uint8       job{};
     uint8       level{};
-    bool        keyBot{};
+    bool        keyBot{}; // key_bot == 1. Keystone. Ignored while KEY_BOTS is off
+    uint8       cohort{}; // key_bot column: 0 pool, 1 Keystone, 2 JP
 };
 
 // One true thing that happened to a bot. Newest last in the diary, at most 8.
@@ -501,7 +524,8 @@ struct Bot
     JobPlan                     plan{};          // empty until JOB_CHANGE builds it
     position_t                  home{};          // where it logged in, for idle wandering
     bool                        citizen{};       // townsfolk: one city, no parties, hunts, or camps
-    bool                        keyBot{};        // Keystone group. Ignored while KEY_BOTS is off
+    bool                        keyBot{};        // Keystone group (cohort 1). Ignored while KEY_BOTS is off
+    bool                        jpBot{};         // Yamato group (cohort 2). Ignored while JP_BOTS is off
     bool                        keyDeclineNoted{}; // an alliance decline for not being a key bot is already logged this login
     timer::time_point           nextWander{};
     position_t                  leaderLast{};    // leader position last tick, to tell when they stop
@@ -603,6 +627,12 @@ struct Bot
 
     auto entity() const -> CCharEntity*;
 };
+
+// Keystone or the JP group, and only while that group's switch is on.
+inline auto endgameBot(const Bot& bot) -> bool
+{
+    return (keyBotsOn() && bot.keyBot) || (jpBotsOn() && bot.jpBot);
+}
 
 // A bot party filling to six, then the camp it left for. Keyed by the leader's character id.
 // The band is centred on `center` (the leader's level when recruiting started).
@@ -717,7 +747,36 @@ void registerPoolChar(uint32 charId);
 auto isPoolChar(uint32 charId) -> bool;
 void registerKeyChar(uint32 charId);
 auto isKeyChar(uint32 charId) -> bool;
+void registerJpChar(uint32 charId);
+auto isJpChar(uint32 charId) -> bool;
 void flagKeyBots(std::vector<PoolEntry>& pool); // KEY_BOTS: flag rows up to KEY_BOTS_POOL. Never clears a flag
+
+// 0 pool, 1 Keystone, 2 JP. A switch that is off makes that group look like the pool.
+inline auto poolCohort(const uint32 charId) -> uint8
+{
+    if (jpBotsOn() && isJpChar(charId))
+    {
+        return 2;
+    }
+    if (keyBotsOn() && isKeyChar(charId))
+    {
+        return 1;
+    }
+    return 0;
+}
+
+inline auto botCohort(const Bot& bot) -> uint8
+{
+    if (jpBotsOn() && bot.jpBot)
+    {
+        return 2;
+    }
+    if (keyBotsOn() && bot.keyBot)
+    {
+        return 1;
+    }
+    return 0;
+}
 void loadDiary(Bot& bot);                  // the column loadPool read, onto this bot
 void noteEvent(Bot& bot, std::string fact); // one short line, newest last, saved to bot_pool.diary
 auto recentEvents(const Bot& bot) -> std::string; // newest 2-3 lines for the prompt; empty when there are none
@@ -989,6 +1048,12 @@ void callout(const Bot& bot, const std::string& text, bool macro);
 void partySay(const Bot& bot, const std::string& text); // a fixed party line, bot party or not; other bots don't answer it
 auto lfmLine(const CCharEntity* PChar, uint8 center) -> std::string; // "LFM 18-24, need WHM + 2 DD"
 void tell(const Bot& bot, const std::string& to, const std::string& text);
+void replyJpOnly(const Bot& bot, uint8 kind, const std::string& to); // fixed "jp only", same channel
+auto noteJpOnly(uint32 charId) -> bool;                              // true the first time inside JP_ONLY_MINUTES
+void markJpOk(uint32 charId);                                        // this real player may group with JP bots for 30 minutes
+auto jpOk(uint32 charId) -> bool;
+auto shiftJisToUtf8(const std::string& text) -> std::string; // FFXI chat bytes (CP932) to UTF-8
+auto containsJapanese(const std::string& text) -> bool;      // hiragana, katakana, or CJK. Auto-translate braces do not count
 auto sayCanned(const Bot& bot, const std::string& text) -> bool; // a fixed /say, logged by say()
 void refuseInvites(uint32 charId);       // a tell of "no invites": not asked again until the server restarts
 auto invitesRefused(uint32 charId) -> bool;
@@ -999,10 +1064,14 @@ auto partyChat(uint32 partyId) -> std::vector<std::string>; // the party's recen
 void ensureLinkshell();
 auto offersPearls(const Bot& bot) -> bool;
 auto offersKeystone(const Bot& bot) -> bool;
+auto offersYamato(const Bot& bot) -> bool;
 auto linkshellPlayers() -> std::vector<std::string>;
 auto keystonePlayers() -> std::vector<std::string>;
+auto yamatoPlayers() -> std::vector<std::string>;
 auto wearsKeystone(const CCharEntity* PChar) -> bool;
+auto wearsYamato(const CCharEntity* PChar) -> bool;
 auto keystoneSecondSlot(const CCharEntity* PChar) -> bool; // Keystone is equipped in linkshell slot 2
+auto yamatoSecondSlot(const CCharEntity* PChar) -> bool;   // Yamato is equipped in linkshell slot 2
 void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
 
 // bot_gear.cpp

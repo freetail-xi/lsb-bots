@@ -239,13 +239,15 @@ auto loadPool() -> std::vector<PoolEntry>
         {
             const auto charId = rset->template get<uint32>("charid");
             diaryStored[charId] = rset->isNull("diary") ? std::string{} : rset->template get<std::string>("diary");
+            const auto cohort = rset->template get<uint8>("key_bot"); // 0 pool, 1 Keystone, 2 JP
             pool.push_back(PoolEntry{
                 .name   = rset->template get<std::string>("name"),
                 .charId = charId,
                 .accId  = rset->template get<uint32>("accid"),
                 .job    = rset->template get<uint8>("mjob"),
                 .level  = rset->template get<uint8>("mlvl"),
-                .keyBot = rset->template get<uint8>("key_bot") != 0,
+                .keyBot = cohort == 1,
+                .cohort = cohort,
             });
         }
     };
@@ -651,6 +653,7 @@ namespace
 {
 std::set<uint32> poolChars;
 std::set<uint32> keyChars;
+std::set<uint32> jpChars;
 } // namespace
 
 void registerPoolChar(const uint32 charId)
@@ -671,6 +674,16 @@ void registerKeyChar(const uint32 charId)
 auto isKeyChar(const uint32 charId) -> bool
 {
     return keyChars.contains(charId);
+}
+
+void registerJpChar(const uint32 charId)
+{
+    jpChars.insert(charId);
+}
+
+auto isJpChar(const uint32 charId) -> bool
+{
+    return jpChars.contains(charId);
 }
 
 void flagKeyBots(std::vector<PoolEntry>& pool)
@@ -699,7 +712,9 @@ void flagKeyBots(std::vector<PoolEntry>& pool)
     std::vector<PoolEntry*> open;
     for (auto& entry : pool)
     {
-        if (entry.keyBot || entry.charId == 0 || citizens.contains(entry.charId))
+        // Cohort 2 is the JP group. Never flag those rows as Keystone, and the UPDATE below
+        // also requires key_bot = 0 so a re-run cannot change a 2 into a 1.
+        if (entry.cohort != 0 || entry.keyBot || entry.charId == 0 || citizens.contains(entry.charId))
         {
             continue;
         }
@@ -787,6 +802,7 @@ void flagKeyBots(std::vector<PoolEntry>& pool)
             continue;
         }
         entry->keyBot = true;
+        entry->cohort = 1;
         const auto jobName = entry->job < jobColumns.size() && !jobColumns[entry->job].empty() ? std::string(jobColumns[entry->job])
                                                                                                 : std::to_string(entry->job);
         ShowInfoFmt("bots: key bot {} ({} {})", entry->name, jobName, static_cast<int>(entry->level));
