@@ -7114,35 +7114,96 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             invite(bot, packets, joinRequest->first, joinRequest->second);
         }
     }
-    else if (!bot.invites.empty() && (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && !PChar->PParty->IsFull())))
+    else if (!bot.invites.empty() && (PChar->PParty == nullptr ||
+                                      (PChar->PParty->GetLeader() == PChar &&
+                                       (!PChar->PParty->IsFull() || (jpBotsOn() && bot.jpBot && jpRoomPending(bot.charId, bot.invites.front()))))))
+    {
+        const auto name     = bot.invites.front();
+        const bool jpQueued = jpBotsOn() && bot.jpBot && jpInviteQueued(bot.charId, name);
+        bot.invites.erase(bot.invites.begin());
+        // A full JP party drops its lowest-level, last-joined bot, never a real player, then invites.
+        // A slot that opened on its own does not need the kick.
+        bool open = true;
+        if (jpQueued && jpTakeRoom(bot.charId, name) && PChar->PParty != nullptr &&
+            (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6))
+        {
+            if (auto* PDrop = spareBot(PChar))
+            {
+                kickFromParty(bot, packets, PDrop);
+                ShowInfoFmt("bots: {} makes room for {}", bot.name, name);
+            }
+            else
+            {
+                open = false;
+                jpClearInvite(bot.charId, name);
+                ShowInfoFmt("bots: jp no invite for {}: no bot to drop", name);
+            }
+        }
+        if (open)
+        {
+            if (auto* PTarget = zoneutils::GetCharByName(name); PTarget != nullptr && PTarget->PParty == nullptr && PTarget != PChar)
+            {
+                int lo     = static_cast<int>(PChar->GetMLevel());
+                int hi     = lo;
+                int center = lo;
+                if (const auto* rec = recruitFor(PChar))
+                {
+                    center = static_cast<int>(rec->center);
+                }
+                if (PChar->PParty != nullptr)
+                {
+                    lo = 255;
+                    hi = 0;
+                    for (const auto* PMember : PChar->PParty->members)
+                    {
+                        lo = std::min(lo, static_cast<int>(PMember->GetMLevel()));
+                        hi = std::max(hi, static_cast<int>(PMember->GetMLevel()));
+                    }
+                }
+                // A real player who asked in Japanese skips the level band. Ddd is 99; JP bots are 75.
+                if (jpQueued)
+                {
+                    if (jpOk(PTarget->id))
+                    {
+                        invite(bot, packets, PTarget->id, PTarget->getZone() == PChar->getZone() ? PTarget->targid : 0);
+                        ShowInfoFmt("bots: jp invite {} by {}", PTarget->getName(), bot.name);
+                    }
+                    else
+                    {
+                        ShowInfoFmt("bots: jp no invite for {}: not jp-ok", name);
+                    }
+                    jpClearInvite(bot.charId, name);
+                }
+                else
+                {
+                    const bool jpReal = jpBotsOn() && bot.jpBot && !isPoolChar(PTarget->id);
+                    if ((!jpReal || jpOk(PTarget->id)) && fitsBand(center, lo, hi, static_cast<int>(PTarget->GetMLevel())))
+                    {
+                        invite(bot, packets, PTarget->id, PTarget->getZone() == PChar->getZone() ? PTarget->targid : 0);
+                    }
+                }
+            }
+            else if (jpQueued)
+            {
+                if (const auto* PTarget = zoneutils::GetCharByName(name); PTarget != nullptr && PTarget->PParty != nullptr)
+                {
+                    ShowInfoFmt("bots: jp no invite for {}: already in a party", name);
+                }
+                else
+                {
+                    ShowInfoFmt("bots: jp no invite for {}: not online", name);
+                }
+                jpClearInvite(bot.charId, name);
+            }
+        }
+    }
+    else if (!bot.invites.empty() && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->IsFull() && jpBotsOn() && bot.jpBot &&
+             jpInviteQueued(bot.charId, bot.invites.front()))
     {
         const auto name = bot.invites.front();
         bot.invites.erase(bot.invites.begin());
-        if (auto* PTarget = zoneutils::GetCharByName(name); PTarget != nullptr && PTarget->PParty == nullptr && PTarget != PChar)
-        {
-            int lo     = static_cast<int>(PChar->GetMLevel());
-            int hi     = lo;
-            int center = lo;
-            if (const auto* rec = recruitFor(PChar))
-            {
-                center = static_cast<int>(rec->center);
-            }
-            if (PChar->PParty != nullptr)
-            {
-                lo = 255;
-                hi = 0;
-                for (const auto* PMember : PChar->PParty->members)
-                {
-                    lo = std::min(lo, static_cast<int>(PMember->GetMLevel()));
-                    hi = std::max(hi, static_cast<int>(PMember->GetMLevel()));
-                }
-            }
-            const bool jpReal = jpBotsOn() && bot.jpBot && !isPoolChar(PTarget->id);
-            if ((!jpReal || jpOk(PTarget->id)) && fitsBand(center, lo, hi, static_cast<int>(PTarget->GetMLevel())))
-            {
-                invite(bot, packets, PTarget->id, PTarget->getZone() == PChar->getZone() ? PTarget->targid : 0);
-            }
-        }
+        jpClearInvite(bot.charId, name);
+        ShowInfoFmt("bots: jp no invite for {}: party filled", name);
     }
     else if (PChar->PParty != nullptr && PChar->PParty->GetLeader() != PChar)
     {

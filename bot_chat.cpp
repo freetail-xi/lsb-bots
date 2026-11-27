@@ -74,6 +74,7 @@ struct Request
     std::string name; // the bot's, to strip it if the model signs its line
     uint32      stamp{}; // 0 for lines that aren't an answer; a newer answer cancels an older one
     bool        japanese{}; // JP bot: keep UTF-8, and don't send a reply that isn't Japanese
+    uint8       jpSituation{}; // 0 chat, 1 an invite is coming, 2 every party is full. Picks the fallback line.
 };
 
 struct Reply
@@ -111,8 +112,17 @@ std::map<uint32, timer::time_point>                          quietUntil;
 std::set<uint32>                                             inviteRefused; // told a bot "no invites"; kept until the process ends
 std::map<uint32, timer::time_point>                          jpOnlyAt;      // real player char id -> when "jp only" was last said
 std::map<uint32, timer::time_point>                          jpOkUntil;     // real player char id -> Japanese ask expires
+std::map<uint32, std::set<std::string>>                      jpOutgoing;    // leader char id -> real players waiting on a JP invite
+std::map<uint32, std::string>                                jpRoomFor;     // leader char id -> player to kick a bot for
+std::map<uint32, uint8>                                      jpReplyKind;   // asked bot -> 1 invite coming, 2 party full
 
-auto queueJpInvite(std::vector<Bot>& online, const std::string& name) -> bool;
+struct JpInvitePlan
+{
+    bool invite{}; // a JP leader will send it
+    bool full{};   // nowhere to put them, and no bot to drop
+};
+
+auto queueJpInvite(std::vector<Bot>& online, Bot& asked, const std::string& player) -> JpInvitePlan;
 
 constexpr auto kConversationWindow = std::chrono::seconds(90);
 constexpr int  kMaxBotRun          = 3;
@@ -643,6 +653,135 @@ auto tidy(std::string text, const std::string& name, const bool keep = false) ->
     return text;
 }
 
+auto isJpLetter(const uint32 cp) -> bool
+{
+    const bool kana = (cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) ||
+                      (cp >= 0xFF66 && cp <= 0xFF9D);
+    const bool cjk = (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF);
+    return kana || cjk;
+}
+
+// The kana/kanji run is one syllable, or a pair of them, said again and again.
+auto repeatedSyllables(const std::vector<uint32>& cps) -> bool
+{
+    if (cps.size() < 4)
+    {
+        return false;
+    }
+    for (std::size_t unit = 1; unit <= 2; ++unit)
+    {
+        bool same = true;
+        for (std::size_t i = unit; i < cps.size(); ++i)
+        {
+            if (cps[i] != cps[i % unit])
+            {
+                same = false;
+                break;
+            }
+        }
+        if (same)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Empty when the line is natural enough to send. Otherwise a short reason for the fallback log.
+auto jpLineProblem(const std::string& text) -> std::string
+{
+    std::vector<uint32> syllables;
+    int                 nonspace = 0;
+    int                 letters  = 0;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        const auto c  = static_cast<unsigned char>(text[i]);
+        uint32     cp = 0;
+        std::size_t n = 1;
+        if (c < 0x80)
+        {
+            cp = c;
+        }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < text.size())
+        {
+            cp = (c & 0x1F) << 6 | (static_cast<unsigned char>(text[i + 1]) & 0x3F);
+            n  = 2;
+        }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < text.size())
+        {
+            cp = (c & 0x0F) << 12 | (static_cast<unsigned char>(text[i + 1]) & 0x3F) << 6 | (static_cast<unsigned char>(text[i + 2]) & 0x3F);
+            n  = 3;
+        }
+        else if ((c & 0xF8) == 0xF0 && i + 3 < text.size())
+        {
+            i += 4;
+            continue;
+        }
+        else
+        {
+            ++i;
+            continue;
+        }
+        i += n;
+        if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x3000 || cp == 0x00A0)
+        {
+            continue;
+        }
+        ++nonspace;
+        if (isJpLetter(cp))
+        {
+            ++letters;
+            syllables.push_back(cp);
+        }
+    }
+    if (nonspace < 4)
+    {
+        return "too short";
+    }
+    // 60% of the non-space characters. Equality passes.
+    if (letters * 5 < nonspace * 3)
+    {
+        return "under 60% kana";
+    }
+    if (repeatedSyllables(syllables))
+    {
+        return "repeated syllables";
+    }
+    static constexpr std::array<std::string_view, 15> words = {
+        "よろしく", "お願い", "です", "ます", "パーティ", "誘", "入", "了解", "ありがとう", "の", "に", "を", "は", "が", "て",
+    };
+    if (std::ranges::none_of(words, [&](const std::string_view word) { return text.find(word) != std::string::npos; }))
+    {
+        return "no common words";
+    }
+    return {};
+}
+
+auto jpFallback(const uint8 situation) -> const char*
+{
+    if (situation == 1)
+    {
+        return "了解です、招待しますね";
+    }
+    if (situation == 2)
+    {
+        return "今PTいっぱいです、ごめんなさい";
+    }
+    return "よろしくお願いします";
+}
+
+// Second try: one more user turn, so the model is told to write real Japanese.
+auto withNaturalJapanese(std::string body) -> std::string
+{
+    const auto at = body.find(R"(],"max_tokens":)");
+    if (at == std::string::npos)
+    {
+        return body;
+    }
+    body.insert(at, R"(,{"role":"user","content":"write natural casual Japanese"})");
+    return body;
+}
+
 void worker()
 {
     timer::time_point lastWarning{};
@@ -665,13 +804,17 @@ void worker()
         {
             const int tries = request.japanese ? 2 : 1;
             std::optional<std::string> text;
+            std::string                problem;
+            bool                       suspicious = false;
             for (int attempt = 0; attempt < tries; ++attempt)
             {
-                const auto result  = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), request.body,
+                const auto posted  = attempt == 0 ? request.body : withNaturalJapanese(request.body);
+                const auto result  = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), posted,
                                               std::max(5, settings::get<int32>("bots.LLM_TIMEOUT")));
                 const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), request.japanese) : std::nullopt;
                 if (!content)
                 {
+                    suspicious = false;
                     if (timer::now() - lastWarning > std::chrono::minutes(1))
                     {
                         lastWarning = timer::now();
@@ -687,19 +830,43 @@ void worker()
                 auto cleaned = tidy(*content, request.name, request.japanese);
                 if (cleaned.empty() || letters == "pass" || letters == "none")
                 {
-                    break;
-                }
-                // A JP bot that answers in English is retried once, then dropped.
-                if (request.japanese && !containsJapanese(cleaned))
-                {
-                    if (attempt + 1 < tries)
+                    // A join ask has to say an invite is coming, or that the party is full. Quiet is not that.
+                    if (request.japanese && request.jpSituation != 0)
                     {
-                        continue;
+                        suspicious = true;
+                        problem    = cleaned.empty() ? "empty" : "stayed quiet";
+                        if (attempt + 1 < tries)
+                        {
+                            continue;
+                        }
+                        break;
                     }
+                    suspicious = false;
                     break;
                 }
-                text = std::move(cleaned);
+                // Too short, not really Japanese, a repeated syllable, or none of the usual chat words.
+                // Retry once with a plain instruction. Still bad: a fixed line for this situation.
+                if (request.japanese)
+                {
+                    problem = jpLineProblem(cleaned);
+                    if (!problem.empty())
+                    {
+                        suspicious = true;
+                        if (attempt + 1 < tries)
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                text       = std::move(cleaned);
+                suspicious = false;
                 break;
+            }
+            if (!text && suspicious)
+            {
+                text = jpFallback(request.jpSituation);
+                ShowInfoFmt("bots: jp reply fallback ({}): {}", request.name, problem);
             }
             if (!text)
             {
@@ -1038,7 +1205,7 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
 }
 
 auto request(const Bot& bot, const uint8 kind, const std::string& to, const bool optional, const std::string& system, const std::string& prompt,
-             const uint32 stamp = 0, const uint32 cancelStamp = 0) -> bool
+             const uint32 stamp = 0, const uint32 cancelStamp = 0, const uint8 jpSituation = 0) -> bool
 {
     // The bot's own lines go back as its turns, everyone else's as the other side; the newest is the one being answered.
     // Lines in a row from one side are one turn, and the last turn is always the other side's: chat templates refuse
@@ -1076,10 +1243,20 @@ auto request(const Bot& bot, const uint8 kind, const std::string& to, const bool
     }
 
     // Hosted APIs need a model name; llama-server ignores it.
-    std::string model;
-    if (const auto name = settings::get<std::string>("bots.LLM_MODEL"); !name.empty())
+    // JP_LLM_MODEL sends JP chat to another name on the same router. Empty keeps LLM_MODEL, including leaving it out.
+    std::string modelName;
+    if (jpBotsOn() && bot.jpBot)
     {
-        model = fmt::format(R"("model":"{}",)", jsonEscape(name));
+        modelName = jpLlmModel();
+    }
+    if (modelName.empty())
+    {
+        modelName = settings::get<std::string>("bots.LLM_MODEL");
+    }
+    std::string model;
+    if (!modelName.empty())
+    {
+        model = fmt::format(R"("model":"{}",)", jsonEscape(modelName));
     }
 
     const auto body = fmt::format(R"({{{}"messages":[{}],"max_tokens":{},"temperature":0.8,"top_p":0.9,"min_p":0.05,"presence_penalty":0.3}})", model, messages,
@@ -1103,7 +1280,7 @@ auto request(const Bot& bot, const uint8 kind, const std::string& to, const bool
             shared.dropped.emplace(cancelStamp, now);
         }
     }
-    shared.requests.push_back(Request{ bot.charId, kind, to, optional, body, bot.name, stamp, jpBotsOn() && bot.jpBot });
+    shared.requests.push_back(Request{ bot.charId, kind, to, optional, body, bot.name, stamp, jpBotsOn() && bot.jpBot, jpSituation });
     shared.wake.notify_one();
     return true;
 }
@@ -1120,7 +1297,31 @@ void ask(const Bot& bot, const Heard& heard, const bool optional, const std::str
         return;
     }
 
-    auto system = describe(bot, asksAboutPlaces(heard.text), sentInvite);
+    // Set while handling the Japanese join ask. The first reply from this bot carries it.
+    uint8 situation = 0;
+    if (const auto it = jpReplyKind.find(bot.charId); it != jpReplyKind.end())
+    {
+        situation  = it->second;
+        jpReplyKind.erase(it);
+    }
+    auto toldInvite = sentInvite;
+    auto jpNote     = std::string{};
+    if (situation == 1)
+    {
+        toldInvite = true;
+        jpNote     = "An invite is on its way to them. Say that in one short casual Japanese line.";
+    }
+    else if (situation == 2)
+    {
+        toldInvite = false;
+        jpNote     = "Every party is full, so you cannot invite them. Say that in one short casual Japanese line.";
+    }
+
+    auto system = describe(bot, asksAboutPlaces(heard.text), toldInvite);
+    if (!jpNote.empty())
+    {
+        system += "\n" + jpNote;
+    }
     if (!note.empty())
     {
         system += "\n" + note;
@@ -1141,7 +1342,7 @@ void ask(const Bot& bot, const Heard& heard, const bool optional, const std::str
     {
         askStamp = 1;
     }
-    if (request(bot, heard.kind, heard.from, optional, system, {}, stamp, cancel))
+    if (request(bot, heard.kind, heard.from, optional, system, {}, stamp, cancel, situation))
     {
         if (bot.citizen)
         {
@@ -1418,15 +1619,45 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
             continue;
         }
 
-        // A real player who asked a JP bot to join, in Japanese, is JP-ok for 30 minutes. A leader with room invites.
+        // A real player who asked a JP bot to join, in Japanese, is JP-ok for 30 minutes.
+        // Their own party invites when it has room. A full party asks any other JP leader, then makes room.
         if (jpBotsOn() && PSender != nullptr && !isPoolChar(PSender->id) &&
             std::ranges::any_of(listeners, [](const Listener& listener) { return listener.bot->jpBot; }))
         {
             const auto& said = listeners.front().heard.text;
             if ((wantsJpParty(said) || wantsParty(said)) && !saysNoInvites(said))
             {
-                markJpOk(PSender->id);
-                queueJpInvite(online, from);
+                const Listener* asked = nullptr;
+                for (const auto& listener : listeners)
+                {
+                    if (!listener.bot->jpBot)
+                    {
+                        continue;
+                    }
+                    if (isTell(kind) || mentions(said, listener.bot->name))
+                    {
+                        asked = &listener;
+                        break;
+                    }
+                    if (asked == nullptr)
+                    {
+                        asked = &listener;
+                    }
+                }
+                if (asked != nullptr)
+                {
+                    markJpOk(PSender->id);
+                    ShowInfoFmt("bots: jp {} asked to join ({})", from, asked->bot->name);
+                    const auto plan = queueJpInvite(online, *asked->bot, from);
+                    if (plan.invite)
+                    {
+                        jpReplyKind[asked->bot->charId] = 1;
+                    }
+                    else if (plan.full)
+                    {
+                        jpReplyKind[asked->bot->charId] = 2;
+                    }
+                }
             }
         }
 
@@ -1570,6 +1801,8 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 
         respond(listeners);
     }
+
+    jpReplyKind.clear();
 }
 
 namespace
@@ -1818,46 +2051,168 @@ auto levelNear(const CCharEntity* PChar, const std::string& name) -> bool
     return fitsBand(center, lo, hi, level);
 }
 
-// A JP leader who already has a party and room, otherwise a solo JP bot. One invite.
-auto queueJpInvite(std::vector<Bot>& online, const std::string& name) -> bool
+auto partyIsFull(const CCharEntity* PChar) -> bool
 {
-    Bot* solo = nullptr;
+    return PChar != nullptr && PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
+}
+
+// Solo, or the leader of a party that still has a slot. Trusts and a sixth member both count as full.
+auto canLeadInvite(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (PChar->PParty == nullptr)
+    {
+        return true;
+    }
+    return PChar->PParty->GetLeader() == PChar && !partyIsFull(PChar);
+}
+
+// AL's spare: some pool character in the party who is not the leader. A real player is never that.
+auto hasSpareBot(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    const auto* leader = PChar->PParty->GetLeader();
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        if (PMember == nullptr || PMember == leader || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+        {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+auto findOnlineBot(std::vector<Bot>& online, const uint32 charId) -> Bot*
+{
+    const auto it = std::ranges::find_if(online, [&](const Bot& bot) { return bot.charId == charId; });
+    return it == online.end() ? nullptr : &*it;
+}
+
+// Real players go to the front of that leader's invite list. One leader only.
+void queueOn(std::vector<Bot>& online, Bot& leader, const std::string& player, const bool makeRoom)
+{
     for (auto& bot : online)
     {
-        if (!jpBotsOn() || !bot.jpBot)
+        if (bot.charId == leader.charId)
+        {
+            continue;
+        }
+        const auto queued = jpOutgoing.find(bot.charId);
+        if (queued == jpOutgoing.end() || queued->second.find(player) == queued->second.end())
+        {
+            continue;
+        }
+        if (const auto at = std::ranges::find(bot.invites, player); at != bot.invites.end())
+        {
+            bot.invites.erase(at);
+        }
+        queued->second.erase(player);
+        if (const auto room = jpRoomFor.find(bot.charId); room != jpRoomFor.end() && room->second == player)
+        {
+            jpRoomFor.erase(room);
+        }
+    }
+    if (const auto at = std::ranges::find(leader.invites, player); at != leader.invites.end())
+    {
+        leader.invites.erase(at);
+    }
+    leader.invites.insert(leader.invites.begin(), player);
+    jpOutgoing[leader.charId].insert(player);
+    if (makeRoom)
+    {
+        jpRoomFor[leader.charId] = player;
+    }
+}
+
+// The asked party invites when it has a slot. Otherwise any JP leader with room, any zone on this
+// process. When every party is full, the asked leader drops a bot and then invites. A real player
+// who asked in Japanese is not held to PARTY_LEVEL_SPREAD: the tester is 99 and these bots are 75.
+auto queueJpInvite(std::vector<Bot>& online, Bot& asked, const std::string& player) -> JpInvitePlan
+{
+    if (const auto* PPlayer = zoneutils::GetCharByName(player); PPlayer != nullptr && PPlayer->PParty != nullptr)
+    {
+        ShowInfoFmt("bots: jp no invite for {}: already in a party", player);
+        return {};
+    }
+
+    auto* PAsked      = asked.entity();
+    Bot*  askedLeader = &asked;
+    if (PAsked != nullptr && PAsked->PParty != nullptr)
+    {
+        askedLeader = nullptr;
+        if (const auto* PLead = dynamic_cast<CCharEntity*>(PAsked->PParty->GetLeader()))
+        {
+            if (auto* found = findOnlineBot(online, PLead->id); found != nullptr && found->jpBot)
+            {
+                askedLeader = found;
+            }
+        }
+    }
+
+    const bool askedFull = partyIsFull(PAsked);
+    if (!askedFull && askedLeader != nullptr && canLeadInvite(askedLeader->entity()))
+    {
+        queueOn(online, *askedLeader, player, false);
+        return JpInvitePlan{ true, false };
+    }
+
+    Bot* withParty = nullptr;
+    Bot* solo      = nullptr;
+    for (auto& bot : online)
+    {
+        if (!bot.jpBot)
+        {
+            continue;
+        }
+        if (askedFull && askedLeader != nullptr && bot.charId == askedLeader->charId)
         {
             continue;
         }
         auto* PChar = bot.entity();
-        if (PChar == nullptr || !levelNear(PChar, name))
+        if (!canLeadInvite(PChar))
         {
             continue;
-        }
-        const bool room = PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && !PChar->PParty->IsFull() && PChar->PParty->members.size() < 6);
-        if (!room)
-        {
-            continue;
-        }
-        if (std::ranges::find(bot.invites, name) != bot.invites.end())
-        {
-            return true;
         }
         if (PChar->PParty != nullptr)
         {
-            bot.invites.push_back(name);
-            return true;
+            withParty = &bot;
+            break;
         }
         if (solo == nullptr)
         {
             solo = &bot;
         }
     }
-    if (solo == nullptr)
+    if (Bot* pick = withParty != nullptr ? withParty : solo)
     {
-        return false;
+        queueOn(online, *pick, player, false);
+        return JpInvitePlan{ true, false };
     }
-    solo->invites.push_back(name);
-    return true;
+
+    if (askedLeader != nullptr && hasSpareBot(askedLeader->entity()))
+    {
+        queueOn(online, *askedLeader, player, true);
+        return JpInvitePlan{ true, false };
+    }
+
+    const char* reason = "every jp party is full";
+    if (askedLeader == nullptr)
+    {
+        reason = "leader not here";
+    }
+    else if (!hasSpareBot(askedLeader->entity()))
+    {
+        reason = "no bot to drop";
+    }
+    ShowInfoFmt("bots: jp no invite for {}: {}", player, reason);
+    return JpInvitePlan{ false, true };
 }
 
 // The usual answer to a line nobody gave an order in.
@@ -2487,6 +2842,45 @@ auto noteJpOnly(const uint32 charId) -> bool
     }
     jpOnlyAt[charId] = now;
     return true;
+}
+
+auto jpInviteQueued(const uint32 charId, const std::string& name) -> bool
+{
+    const auto it = jpOutgoing.find(charId);
+    return it != jpOutgoing.end() && it->second.find(name) != it->second.end();
+}
+
+auto jpRoomPending(const uint32 charId, const std::string& name) -> bool
+{
+    const auto it = jpRoomFor.find(charId);
+    return it != jpRoomFor.end() && it->second == name;
+}
+
+auto jpTakeRoom(const uint32 charId, const std::string& name) -> bool
+{
+    const auto it = jpRoomFor.find(charId);
+    if (it == jpRoomFor.end() || it->second != name)
+    {
+        return false;
+    }
+    jpRoomFor.erase(it);
+    return true;
+}
+
+void jpClearInvite(const uint32 charId, const std::string& name)
+{
+    if (const auto it = jpOutgoing.find(charId); it != jpOutgoing.end())
+    {
+        it->second.erase(name);
+        if (it->second.empty())
+        {
+            jpOutgoing.erase(it);
+        }
+    }
+    if (const auto it = jpRoomFor.find(charId); it != jpRoomFor.end() && it->second == name)
+    {
+        jpRoomFor.erase(it);
+    }
 }
 
 void markJpOk(const uint32 charId)

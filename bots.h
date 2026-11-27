@@ -156,6 +156,12 @@ inline auto jpOnlyMinutes() -> uint32
     return settingOr<uint32>("bots.JP_ONLY_MINUTES", 10);
 }
 
+// JP bots' chat model on the router. Empty uses LLM_MODEL, and the request is unchanged.
+inline auto jpLlmModel() -> std::string
+{
+    return settingOr<std::string>("bots.JP_LLM_MODEL", std::string{});
+}
+
 // Keystone or JP parties ally on their own. false leaves alliances as they were. Needs ALLIANCE, and KEY_BOTS or JP_BOTS.
 inline auto keyAllianceOn() -> bool
 {
@@ -1199,6 +1205,10 @@ void replyJpOnly(const Bot& bot, uint8 kind, const std::string& to); // fixed "j
 auto noteJpOnly(uint32 charId) -> bool;                              // true the first time inside JP_ONLY_MINUTES
 void markJpOk(uint32 charId);                                        // this real player may group with JP bots for 30 minutes
 auto jpOk(uint32 charId) -> bool;
+auto jpInviteQueued(uint32 charId, const std::string& name) -> bool; // this leader owes this real player a JP invite
+auto jpRoomPending(uint32 charId, const std::string& name) -> bool;  // kick a bot before that invite
+auto jpTakeRoom(uint32 charId, const std::string& name) -> bool;     // true once, then the kick flag is gone
+void jpClearInvite(uint32 charId, const std::string& name);
 auto shiftJisToUtf8(const std::string& text) -> std::string; // FFXI chat bytes (CP932) to UTF-8
 auto containsJapanese(const std::string& text) -> bool;      // hiragana, katakana, or CJK. Auto-translate braces do not count
 auto sayCanned(const Bot& bot, const std::string& text) -> bool; // a fixed /say, logged by say()
