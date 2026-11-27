@@ -10,6 +10,7 @@
 
 #include "bots.h"
 
+#include "bot_route.h"
 #include "common/logging.h"
 #include "common/utils.h"
 
@@ -107,6 +108,7 @@ void remember(const Bot& bot)
 
 void release(Bot& bot)
 {
+    dropRoute(bot.charId);
     gErrand.erase(bot.charId);
     gVial.erase(bot.charId);
     bot.hourglass.reset();
@@ -521,20 +523,55 @@ auto runTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
 
     // Cutscene 13 plays from onZoneIn only. A bot already in Xarcabard has to zone again.
     // travel() is that request, same zone included. enterZone's login runs the cutscene.
+    // From another zone the line crossing is the zone-in, so this does not travel.
     if (trip.phase == HourglassPhase::Unlock && !trip.entered)
     {
-        return leaveThen([&]()
+        if (PChar->getZone() == trip.zone || !moveMissionsOn())
         {
-            travel(PChar, trip.zone, trip.at);
-            trip.entered = true;
-            trip.leftAt  = tick;
-            trip.actedAt = {};
-            trip.acted   = false;
-        });
+            return leaveThen([&]()
+            {
+                travel(PChar, trip.zone, trip.at);
+                trip.entered = true;
+                trip.leftAt  = tick;
+                trip.actedAt = {};
+                trip.acted   = false;
+            });
+        }
+        trip.entered = true;
     }
 
     if (PChar->getZone() != trip.zone)
     {
+        if (moveMissionsOn())
+        {
+            if (PChar->PParty != nullptr)
+            {
+                leaveParty(bot, packets);
+                if (PChar->PParty != nullptr)
+                {
+                    return true;
+                }
+            }
+            // The 30 second wait above is only the zone change. The walk may take the hop cap.
+            const auto step = routeToZone(PChar, trip.zone, tick, "hourglass");
+            if (step == RouteMove::Failed)
+            {
+                fail(bot, tick, "no path");
+                return false;
+            }
+            if (step == RouteMove::Zoning)
+            {
+                if (trip.leftAt == timer::time_point{})
+                {
+                    trip.leftAt = tick;
+                }
+            }
+            else
+            {
+                trip.leftAt = {};
+            }
+            return true;
+        }
         if (trip.leftAt == timer::time_point{})
         {
             return leaveThen([&]()

@@ -619,28 +619,6 @@ void stepSafely(CCharEntity* PChar, const position_t& pos)
     path.StepTo(pos, true);
 }
 
-void moveToward(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick)
-{
-    auto& path = *PChar->PAI->PathFind;
-
-    if (distance(PChar->loc.p, pos) > within)
-    {
-        if ((!path.IsFollowingPath() || distance(path.GetDestination(), pos) > within) && !pathNear(PChar, pos, within * 0.75f))
-        {
-            stepSafely(PChar, pos);
-        }
-    }
-    else if (path.IsFollowingPath())
-    {
-        path.Clear();
-    }
-
-    if (path.IsFollowingPath())
-    {
-        path.FollowPath(tick);
-    }
-}
-
 // Walks to an exact spot, repathing only when the spot has moved on (the target turned or moved).
 void moveToSpot(CCharEntity* PChar, const position_t& spot, const timer::time_point tick)
 {
@@ -5362,6 +5340,32 @@ auto spareBot(CCharEntity* PChar) -> CCharEntity*
 }
 
 } // namespace
+
+void moveToward(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick)
+{
+    if (PChar == nullptr || PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
+    {
+        return;
+    }
+    auto& path = *PChar->PAI->PathFind;
+
+    if (distance(PChar->loc.p, pos) > within)
+    {
+        if ((!path.IsFollowingPath() || distance(path.GetDestination(), pos) > within) && !pathNear(PChar, pos, within * 0.75f))
+        {
+            stepSafely(PChar, pos);
+        }
+    }
+    else if (path.IsFollowingPath())
+    {
+        path.Clear();
+    }
+
+    if (path.IsFollowingPath())
+    {
+        path.FollowPath(tick);
+    }
+}
 
 // A field mob that drops this item, ignoring the solo level window. The current zone wins. Otherwise the first
 // loaded field spawn this process actually runs. No zone is walked to find one: the farm index is the cache.
