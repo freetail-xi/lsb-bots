@@ -1693,6 +1693,22 @@ auto groupedWith(const CCharEntity* PLeader, uint32 charId) -> bool;
 auto partyRow(uint32 charId) -> bool;
 void dropOuting(uint32 charId); // the head-out stored under this leader; cleared when they log out
 
+// MP a healer keeps for an emergency cure. Other spells wait. Cures, -na, and Raise still spend it.
+// Cached for a second so a tick isn't a settings lookup on every cast.
+inline auto healerMpReserve() -> uint8
+{
+    static uint8             cached = 20;
+    static timer::time_point until{};
+    const auto               now = timer::now();
+    if (now >= until)
+    {
+        const auto pct = settingOr<uint32>("bots.HEALER_MP_RESERVE_PCT", 20);
+        cached         = static_cast<uint8>(pct > 100 ? 100 : pct);
+        until          = now + std::chrono::seconds(1);
+    }
+    return cached;
+}
+
 // Party level band. LEVEL_WINDOW is logins and balance only; invites use this.
 auto partySpread() -> int;
 auto fitsBand(int center, int lo, int hi, int level) -> bool; // lo > hi when there is no other member yet
