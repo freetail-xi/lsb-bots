@@ -969,7 +969,19 @@ void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32
                 continue;
             }
             const auto* item = bag->GetItem(slot);
-            if (item == nullptr || item->getQuantity() == 0)
+            if (item == nullptr || item->getQuantity() == 0 || item->isBusy())
+            {
+                continue;
+            }
+            bool worn = false;
+            for (uint8 eq = 0; eq < EquipSlotCount; ++eq)
+            {
+                if (static_cast<const CItem*>(PChar->getEquip(static_cast<SLOTTYPE>(eq))) == item)
+                {
+                    worn = true;
+                }
+            }
+            if (worn)
             {
                 continue;
             }
@@ -2227,6 +2239,40 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
 namespace
 {
 
+// The talk was sent and nothing opened. Two more tries, then the trip stops. Switches off keep the single try.
+auto eventMissed(Bot& bot, const timer::time_point tick, MissionTrip& trip) -> bool
+{
+    if (moveMissionsOn() && trip.talkTries < 2)
+    {
+        ++trip.talkTries;
+        trip.acted   = false;
+        trip.actedAt = {};
+        trip.looked  = false;
+        return true;
+    }
+    stopTrip(bot, tick, "event not started");
+    return true;
+}
+
+// Fully zoned, and within the 6 yalm talk range when this step has an NPC. Empty when the talk should wait.
+auto talkTarget(CCharEntity* PChar, const uint32 npc, const uint16 targid) -> const CBaseEntity*
+{
+    if (PChar == nullptr || !usable(PChar))
+    {
+        return nullptr;
+    }
+    if (npc == 0)
+    {
+        return PChar;
+    }
+    const auto* entity = PChar->GetEntity(targid, TYPE_NPC);
+    if (entity == nullptr || entity->id != npc || distance(PChar->loc.p, entity->loc.p) > 6.0f)
+    {
+        return nullptr;
+    }
+    return entity;
+}
+
 auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const position_t& at, const uint32 npc, const uint16 targid, const ms::Fact& fact, const bool trade) -> bool
 {
     auto& trip = *bot.mission;
@@ -2247,6 +2293,30 @@ auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     if (otherBotNear(PChar, at))
     {
         return true;
+    }
+    // Arriving mid-zone, or talking from past 6 yalms, is dropped by the server and the event never starts.
+    if (moveMissionsOn())
+    {
+        const auto* entity = talkTarget(PChar, npc, targid);
+        if (entity == nullptr)
+        {
+            if (usable(PChar) && npc != 0)
+            {
+                if (const auto* far = PChar->GetEntity(targid, TYPE_NPC); far != nullptr && far->id == npc && distance(PChar->loc.p, far->loc.p) > 6.0f)
+                {
+                    walkTo(PChar, far->loc.p, kStand, tick, "mission");
+                }
+            }
+            if (trip.actedAt == timer::time_point{})
+            {
+                trip.actedAt = tick;
+            }
+            else if (tick - trip.actedAt > kEventWait)
+            {
+                return eventMissed(bot, tick, trip);
+            }
+            return true;
+        }
     }
     if (!trip.acted)
     {
@@ -2276,8 +2346,7 @@ auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
             trip.acted = false;
             return true;
         }
-        stopTrip(bot, tick, "event not started");
-        return true;
+        return eventMissed(bot, tick, trip);
     }
     return true;
 }
@@ -2359,6 +2428,10 @@ auto walkArea(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     {
         return true;
     }
+    if (moveMissionsOn() && !usable(PChar))
+    {
+        return true;
+    }
     if (trip.actedAt == timer::time_point{})
     {
         trip.actedAt = tick;
@@ -2366,7 +2439,7 @@ auto walkArea(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     }
     else if (tick - trip.actedAt > kEventWait)
     {
-        stopTrip(bot, tick, "event not started");
+        return eventMissed(bot, tick, trip);
     }
     return true;
 }
@@ -2388,6 +2461,10 @@ auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             {
                 return missionFinish(bot, packets, PChar, tick);
             }
+            if (moveMissionsOn() && !usable(PChar))
+            {
+                return true;
+            }
             if (trip.actedAt == timer::time_point{})
             {
                 trip.actedAt = tick;
@@ -2395,7 +2472,7 @@ auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             }
             else if (tick - trip.actedAt > kEventWait)
             {
-                stopTrip(bot, tick, "event not started");
+                return eventMissed(bot, tick, trip);
             }
             return true;
         }
@@ -2446,6 +2523,10 @@ auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         return true;
     }
     trip.leftAt = {};
+    if (moveMissionsOn() && !usable(PChar))
+    {
+        return true;
+    }
     if (trip.actedAt == timer::time_point{})
     {
         trip.actedAt = tick;
@@ -2453,7 +2534,7 @@ auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     else if (tick - trip.actedAt > kEventWait)
     {
-        stopTrip(bot, tick, "event not started");
+        return eventMissed(bot, tick, trip);
     }
     return true;
 }
@@ -3904,6 +3985,25 @@ auto walkRank(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
         }
         return true;
     }
+    if (moveMissionsOn() && talkTarget(PChar, live.npcId, live.targid) == nullptr)
+    {
+        if (usable(PChar) && live.npcId != 0)
+        {
+            if (const auto* far = PChar->GetEntity(live.targid, TYPE_NPC); far != nullptr && far->id == live.npcId && distance(PChar->loc.p, far->loc.p) > 6.0f)
+            {
+                walkTo(PChar, far->loc.p, kStand, tick, "mission");
+            }
+        }
+        if (live.actedAt == timer::time_point{})
+        {
+            live.actedAt = tick;
+        }
+        else if (tick - live.actedAt > kEventWait)
+        {
+            return eventMissed(bot, tick, live);
+        }
+        return true;
+    }
     if (!live.acted)
     {
         sendTalk(bot, packets, live.npcId, live.targid);
@@ -3917,8 +4017,7 @@ auto walkRank(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     }
     if (tick - live.actedAt > kEventWait)
     {
-        stopTrip(bot, tick, "event not started");
-        return true;
+        return eventMissed(bot, tick, live);
     }
     return true;
 }

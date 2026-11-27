@@ -2560,7 +2560,7 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
     {
         if (PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
         {
-            travel(PChar, trip.zone, trip.spot);
+            travel(PChar, trip.zone, trip.spot, "fish");
         }
         return true;
     }
@@ -3025,7 +3025,7 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     {
         if (PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
         {
-            travel(PChar, trip.zone, trip.placed ? trip.spot : trip.anchor);
+            travel(PChar, trip.zone, trip.placed ? trip.spot : trip.anchor, "craft");
         }
         return true;
     }

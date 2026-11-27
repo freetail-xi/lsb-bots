@@ -47,7 +47,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -175,6 +177,8 @@ struct Touch
     timer::time_point talked{};
     location_t        home{};
     bool              wasZoning{};
+    bool              aimed{}; // the guide walk target is the mesh point, worked out once
+    position_t        aim{};
 };
 
 enum class WarpPhase : uint8
@@ -196,6 +200,8 @@ struct WarpRun
     location_t        home{};
     bool              wasZoning{};
     timer::time_point sent{};
+    bool              aimed{};
+    position_t        aim{};
 };
 
 struct Walk
@@ -240,6 +246,7 @@ std::vector<Edge>                 gEdges;
 std::vector<std::vector<uint32>>  gExits;
 std::vector<uint8>                gLoaded;
 std::map<uint32, Walk>            gWalks;
+std::set<uint16>                  gGuideMiss; // a survival guide in this zone could not be walked to
 std::map<uint32, ZoneGuard>       gZoneGuards;
 timer::time_point                 gSlotTick{};
 uint32                            gPlans{};
@@ -1553,7 +1560,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
         }
     }
 
-    if (const auto* here = guideRow(zone))
+    if (const auto* here = guideRow(zone); here != nullptr && !gGuideMiss.contains(zone))
     {
         const auto cost = guideCost(rhyme);
         if (gil >= cost)
@@ -1777,7 +1784,7 @@ void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
         }
         else
         {
-            if (PGuide == nullptr || holdsBit(PChar->teleport.survival.access, PGuide->bit, PGuide->set))
+            if (PGuide == nullptr || gGuideMiss.contains(zone) || holdsBit(PChar->teleport.survival.access, PGuide->bit, PGuide->set))
             {
                 return;
             }
@@ -1822,7 +1829,36 @@ void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
     walk.touch.set    = picked->set;
 }
 
+// A guide the mesh cannot put inside talk range. Remembered per zone so the next hop does not try it again.
+void missGuide(const uint16 zone)
+{
+    gGuideMiss.insert(zone);
+}
+
+// The nearest navmesh point still inside talk range. Empty when standing there could not open the guide.
+auto guideStand(CZone* zone, const position_t& npc) -> std::optional<position_t>
+{
+    if (!positionOk(npc))
+    {
+        return std::nullopt;
+    }
+    auto* mesh = zone != nullptr ? zone->navMesh() : nullptr;
+    if (mesh == nullptr || mesh->validPosition(npc))
+    {
+        return npc;
+    }
+    const auto near = mesh->findClosestValidPoint(npc);
+    if (!near || !positionOk(*near) || distance(*near, npc, true) > (kCrowd - 1.0f) || std::fabs(near->y - npc.y) > 8.0f)
+    {
+        return std::nullopt;
+    }
+    auto at       = *near;
+    at.rotation   = npc.rotation;
+    return at;
+}
+
 // True while this tick belongs to the detour. A give-up or a missed menu returns false and the hop continues.
+// A survival guide that cannot be reached returns false on that try, so the mission hop is not held.
 auto detour(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, const Edge& hop, const timer::time_point tick) -> bool
 {
     if (walk.touch.at != walk.at)
@@ -1894,17 +1930,50 @@ auto detour(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, con
         walk.touch.phase = TouchPhase::Done;
         return false;
     }
-    if (distance(PChar->loc.p, PNpc->loc.p) > kCrowd)
+    const bool atGuide = walk.touch.guide && walk.touch.aimed && distance(PChar->loc.p, walk.touch.aim) <= kLineStand;
+    if (!atGuide && distance(PChar->loc.p, PNpc->loc.p) > kCrowd)
     {
         const auto label = walk.touch.guide ? std::string_view("a survival guide") : std::string_view("a crystal");
-        const auto goal  = guardWalk(PChar, PNpc->loc.p, kLineStand, tick, label);
+        position_t stand = PNpc->loc.p;
+        if (walk.touch.guide)
+        {
+            if (gGuideMiss.contains(static_cast<uint16>(PChar->getZone())))
+            {
+                walk.touch.phase = TouchPhase::Done;
+                return false;
+            }
+            if (!walk.touch.aimed)
+            {
+                walk.touch.aimed = true;
+                const auto mesh  = guideStand(PChar->loc.zone, PNpc->loc.p);
+                if (!mesh)
+                {
+                    missGuide(static_cast<uint16>(PChar->getZone()));
+                    walk.touch.phase = TouchPhase::Done;
+                    return false;
+                }
+                walk.touch.aim = *mesh;
+            }
+            stand = walk.touch.aim;
+        }
+        const auto goal = guardWalk(PChar, stand, kLineStand, tick, label);
         if (!goal)
         {
+            if (walk.touch.guide)
+            {
+                missGuide(static_cast<uint16>(PChar->getZone()));
+            }
             walk.touch.phase = TouchPhase::Done;
             return false;
         }
         moveToward(PChar, *goal, kLineStand, tick);
         return true;
+    }
+    if (walk.touch.guide && distance(PChar->loc.p, PNpc->loc.p) > kCrowd)
+    {
+        missGuide(static_cast<uint16>(PChar->getZone()));
+        walk.touch.phase = TouchPhase::Done;
+        return false;
     }
 
     const bool had = holdsBit(access, walk.touch.bit, walk.touch.set);
@@ -2123,16 +2192,47 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
         stand(PChar);
         return RouteMove::Moving;
     }
-    if (distance(PChar->loc.p, npc->loc.p) > kCrowd)
+    const bool atGuide = link.kind == HopKind::Guide && walk.warp.aimed && distance(PChar->loc.p, walk.warp.aim) <= kLineStand;
+    if (!atGuide && distance(PChar->loc.p, npc->loc.p) > kCrowd)
     {
         const auto label = link.kind == HopKind::Home ? std::string_view("a home point") : std::string_view("a survival guide");
-        const auto goal  = guardWalk(PChar, npc->loc.p, kLineStand, tick, label);
+        position_t stand = npc->loc.p;
+        if (link.kind == HopKind::Guide)
+        {
+            const auto zone = static_cast<uint16>(PChar->getZone());
+            if (gGuideMiss.contains(zone))
+            {
+                return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
+            }
+            if (!walk.warp.aimed)
+            {
+                walk.warp.aimed = true;
+                const auto mesh = guideStand(PChar->loc.zone, npc->loc.p);
+                if (!mesh)
+                {
+                    missGuide(zone);
+                    return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
+                }
+                walk.warp.aim = *mesh;
+            }
+            stand = walk.warp.aim;
+        }
+        const auto goal = guardWalk(PChar, stand, kLineStand, tick, label);
         if (!goal)
         {
+            if (link.kind == HopKind::Guide)
+            {
+                missGuide(static_cast<uint16>(PChar->getZone()));
+            }
             return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
         }
         moveToward(PChar, *goal, kLineStand, tick);
         return RouteMove::Moving;
+    }
+    if (link.kind == HopKind::Guide && distance(PChar->loc.p, npc->loc.p) > kCrowd)
+    {
+        missGuide(static_cast<uint16>(PChar->getZone()));
+        return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
     }
     if (gilOf(PChar) < link.gil)
     {
@@ -2230,6 +2330,13 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
     return best;
 }
 
+// Once per bot per kind per key. The snap, next-best, and route-out lines are one each, not one per tick.
+auto routeNoted(const uint32 id, const char kind, const uint32 key) -> bool
+{
+    static std::set<std::tuple<uint32, char, uint32>> seen;
+    return seen.emplace(id, kind, key).second;
+}
+
 void adoptLine(Walk& walk, CCharEntity* PChar, const uint32 index)
 {
     if (walk.at >= walk.hops.size() || index >= gEdges.size())
@@ -2243,7 +2350,10 @@ void adoptLine(Walk& walk, CCharEntity* PChar, const uint32 index)
     walk.meshSet            = false;
     clearStuck(PChar->id);
     const auto& edge = gEdges[index];
-    ShowInfoFmt("bots: {} tries zone line {} toward {}", PChar->getName(), edge.tag, zoneLabel(edge.to));
+    if (routeNoted(PChar->id, 'n', index))
+    {
+        ShowInfoFmt("bots: {} next-best zone line {} toward {}", PChar->getName(), edge.tag, zoneLabel(edge.to));
+    }
 }
 
 // The next line to the same destination, or any other exit once this walk is already leaving a disconnected zone.
@@ -2284,7 +2394,10 @@ auto installEscape(Walk& walk, CCharEntity* PChar) -> bool
     walk.meshSet   = false;
     walk.escaped   = true;
     walk.search.reset();
-    ShowInfoFmt("bots: {} walks out of {} toward {} (no line to the goal)", PChar->getName(), zoneLabel(edge.from), zoneLabel(edge.to));
+    if (routeNoted(PChar->id, 'o', static_cast<uint32>(edge.from)))
+    {
+        ShowInfoFmt("bots: {} route out of {} toward {} (no line to the goal)", PChar->getName(), zoneLabel(edge.from), zoneLabel(edge.to));
+    }
     return true;
 }
 
@@ -2293,6 +2406,11 @@ auto installEscape(Walk& walk, CCharEntity* PChar) -> bool
 void dropRoute(const uint32 charId)
 {
     gWalks.erase(charId);
+}
+
+auto routeActive(const uint32 charId) -> bool
+{
+    return gWalks.find(charId) != gWalks.end();
 }
 
 auto routeTouchMenu(const CCharEntity* PChar) -> bool
@@ -2544,6 +2662,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             {
                 walk.meshOk = true;
                 walk.meshAt = *at;
+                if (distance(*at, hop.origin) > 0.05f && routeNoted(PChar->id, 's', lineIndex))
+                {
+                    ShowInfoFmt("bots: {} snap zone line {} to the mesh at {:.1f},{:.1f},{:.1f}", PChar->getName(), hop.tag, at->x, at->y, at->z);
+                }
                 // Once per line. Clearing every tick would reset guardWalk's stuck timer.
                 clearStuck(PChar->id);
             }

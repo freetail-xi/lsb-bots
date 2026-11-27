@@ -15,6 +15,7 @@
 #include "map/entities/char_entity.h"
 #include "map/item_container.h"
 #include "map/items.h"
+#include "map/items/item_equipment.h"
 #include "map/items/item_linkshell.h"
 #include "map/linkshell.h"
 #include "map/utils/charutils.h"
@@ -125,7 +126,21 @@ auto ensureRoom(CCharEntity* PChar, sol::state& lua) -> bool
         {
             continue;
         }
-        const auto script = fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:delItem({}, {}) end end\n", PChar->id, PItem->getID(), PItem->getQuantity());
+        bool worn = false;
+        for (uint8 eq = 0; eq < EquipSlotCount; ++eq)
+        {
+            if (static_cast<const CItem*>(PChar->getEquip(static_cast<SLOTTYPE>(eq))) == PItem)
+            {
+                worn = true;
+            }
+        }
+        if (worn)
+        {
+            continue;
+        }
+        // The slot that was checked, not the first stack of this id. A shorter earlier stack makes delItem keep the item.
+        const auto script = fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:delItemAt({}, {}, 0, {}) end end\n", PChar->id, PItem->getID(),
+                                        PItem->getQuantity(), slot);
         if (const auto result = lua.safe_script(script, sol::script_pass_on_error); !result.valid())
         {
             const sol::error err = result;
