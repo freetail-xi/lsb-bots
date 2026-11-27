@@ -1574,6 +1574,15 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         {
             plans = planOrder(listeners.front().heard.text, PSpeaker, hearing);
         }
+        // The model treats "are you coming here?" as a question and calls no_action, then chat says
+        // the bot is on its way. These lines are a follow even when the model did nothing.
+        // Bare "follow" and "come on" are not. "don't follow me" and "where are you from" are not.
+        else if (const auto lower = lowerCase(listeners.front().heard.text);
+                 plans.empty() && !followLineNegated(lower) && !whereAreYouFrom(lower) &&
+                     saysPhrase(lower, { "follow me", "come here", "come to me", "coming here", "where are you" }))
+        {
+            plans = planOrder(listeners.front().heard.text, PSpeaker, hearing);
+        }
         if (plans.empty())
         {
             plans = pullerAnswer(listeners.front().heard.text, PSpeaker, hearing);

@@ -5,6 +5,7 @@
 #include "bots.h"
 #include "bot_camps_data.h"
 #include "bot_helm_data.h"
+#include "bot_route.h"
 
 #include "common/database.h"
 #include "common/earth_time.h"
@@ -15,6 +16,7 @@
 
 #include "data/enums/item_flag.h"
 #include "data/enums/key_item.h"
+#include "data/enums/msg_basic.h"
 #include "data/enums/skill_type.h"
 
 #include "map/ai/ai_container.h"
@@ -55,6 +57,7 @@
 #include "map/packets/c2s/0x0e8_camp.h"
 #include "map/packets/c2s/0x0ea_sit.h"
 #include "map/packets/s2c/0x017_chat_std.h"
+#include "map/packets/s2c/0x029_battle_message.h"
 #include "map/packets/s2c/0x05a_motionmes.h"
 #include "map/packets/s2c/0x11d_partyreq.h"
 #include "map/party.h"
@@ -489,6 +492,12 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
             if (interactionsOn() && PFocus->objtype == TYPE_MOB)
             {
                 auto*       PMob = static_cast<CMobEntity*>(PFocus);
+                // Call for Help cleared the claim so anyone may join (mob_entity.cpp SetCallForHelpFlag).
+                // Yielding here is what left the caller standing alone.
+                if (PMob->GetCallForHelpFlag())
+                {
+                    return PFocus;
+                }
                 const auto  owner = PMob->m_OwnerID.isSet() ? PMob->m_OwnerID.UniqueNo : 0;
                 const auto  ours  = [&](const uint32 id) -> bool
                 {
@@ -722,6 +731,11 @@ std::map<uint32, timer::time_point> zoneTravelHold;
 void holdZoneTravel(const uint32 id, const timer::time_point until)
 {
     zoneTravelHold[id] = until;
+}
+
+void releaseZoneTravel(const uint32 id)
+{
+    zoneTravelHold.erase(id);
 }
 
 auto zoneTravelHeld(const uint32 id) -> bool
@@ -5761,6 +5775,88 @@ auto lowestLotter(CTreasurePool* PPool, const uint16 id) -> uint32
     return best;
 }
 
+// Drops of the mob a call for help is about. The pool itself does not remember which mob put an item there.
+struct HelpKill
+{
+    uint32                                callerId{};
+    std::array<uint16, TREASUREPOOL_SIZE> seen{};
+    std::vector<uint16>                   drops;
+};
+
+std::map<uint32, HelpKill> gHelpKills;
+
+void noteHelpKill(const Bot& bot, CMobEntity* PMob, CCharEntity* PChar)
+{
+    HelpKill row;
+    row.callerId = bot.helpCaller;
+    if (PChar != nullptr && PChar->PTreasurePool != nullptr)
+    {
+        const auto& items = PChar->PTreasurePool->getItems();
+        for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
+        {
+            row.seen[slot] = items[slot].ID;
+        }
+    }
+    if (PMob != nullptr)
+    {
+        if (const auto* list = PMob->dropList())
+        {
+            for (const auto& item : list->Items)
+            {
+                if (item.ItemID != 0)
+                {
+                    row.drops.push_back(item.ItemID);
+                }
+            }
+            for (const auto& group : list->Groups)
+            {
+                for (const auto& item : group.Items)
+                {
+                    if (item.ItemID != 0)
+                    {
+                        row.drops.push_back(item.ItemID);
+                    }
+                }
+            }
+        }
+        for (const auto seal : PMob->GetEligibleSeals())
+        {
+            if (seal != 0 && std::ranges::find(row.drops, seal) == row.drops.end())
+            {
+                row.drops.push_back(seal);
+            }
+        }
+    }
+    gHelpKills[bot.charId] = std::move(row);
+}
+
+void forgetHelpKill(const uint32 charId)
+{
+    gHelpKills.erase(charId);
+}
+
+// True for a slot that showed up during this call and is one of that mob's drops.
+// No drop list: only a new slot in the caller's own pool, never the helper's other loot.
+auto helpKillItem(const Bot& bot, CCharEntity* PChar, CTreasurePool* PPool, const uint8 slot, const uint16 id) -> bool
+{
+    if (id == 0 || PPool == nullptr || slot >= TREASUREPOOL_SIZE)
+    {
+        return false;
+    }
+    const auto it = gHelpKills.find(bot.charId);
+    if (it == gHelpKills.end() || it->second.seen[slot] == id)
+    {
+        return false;
+    }
+    const bool listed = std::ranges::find(it->second.drops, id) != it->second.drops.end();
+    if (!it->second.drops.empty())
+    {
+        return listed;
+    }
+    auto* PCaller = zoneutils::GetChar(it->second.callerId);
+    return PCaller != nullptr && PCaller->PTreasurePool == PPool && PPool->isMember(PChar);
+}
+
 } // namespace
 
 void setLootBots(std::vector<Bot>& online)
@@ -5837,7 +5933,9 @@ void passLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
                     continue;
                 }
             }
-            if (answer == RealAnswer::Passed && wantsDrop(bot, id) && canHoldDrop(PChar, id) && bot.charId == lowestLotter(PPool, id))
+            // A help-mob drop is passed below. Anything else still lots once the real players have passed.
+            if (!helpKillItem(bot, PChar, PPool, slot, id) && answer == RealAnswer::Passed && wantsDrop(bot, id) && canHoldDrop(PChar, id) &&
+                bot.charId == lowestLotter(PPool, id))
             {
                 auto  packet = makePacket<GP_CLI_COMMAND_TROPHY_ENTRY>();
                 auto* lot    = packet->as<GP_CLI_COMMAND_TROPHY_ENTRY>();
@@ -7371,6 +7469,607 @@ void dropZoneLoop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     ShowInfoFmt("bots: {} drops the zone loop for 30 minutes", bot.name);
 }
 
+// The mob a call for help just flagged. The battle message names the player, not the mob
+// (0x01a_action.cpp Help: both ends of the message are the caller). The battle target is the one
+// SetCallForHelpFlag marked. A nearby flagged mob covers a target that changed before this tick.
+auto calledMob(CCharEntity* PCaller) -> CMobEntity*
+{
+    if (PCaller == nullptr || PCaller->loc.zone == nullptr)
+    {
+        return nullptr;
+    }
+    if (auto* PTarget = dynamic_cast<CMobEntity*>(PCaller->GetBattleTarget()); PTarget != nullptr && !PTarget->isDead() && PTarget->GetCallForHelpFlag())
+    {
+        return PTarget;
+    }
+    CMobEntity* found = nullptr;
+    float       best  = 30.0f;
+    PCaller->loc.zone->ForEachMob([&](CMobEntity* PMob) {
+        if (PMob == nullptr || PMob->isDead() || !PMob->GetCallForHelpFlag())
+        {
+            return;
+        }
+        const float away = distance(PMob->loc.p, PCaller->loc.p);
+        if (away < best)
+        {
+            best  = away;
+            found = PMob;
+        }
+    });
+    return found;
+}
+
+struct HelpCall
+{
+    uint32            callerId{};
+    uint32            mobId{};
+    uint16            targid{};
+    xi::ZoneId        zone{};
+    std::string       callerName;
+    std::string       mobName;
+    timer::time_point seen{};
+};
+
+std::vector<HelpCall> gHelpCalls;
+
+void noteHelpCall(const uint32 callerId, const timer::time_point tick)
+{
+    if (callerId == 0 || isPoolChar(callerId))
+    {
+        return;
+    }
+    std::erase_if(gHelpCalls, [&](const HelpCall& call) { return tick - call.seen > std::chrono::minutes(3); });
+    HelpCall* slot = nullptr;
+    for (auto& call : gHelpCalls)
+    {
+        if (call.callerId == callerId)
+        {
+            slot = &call;
+            break;
+        }
+    }
+    // The first bot in range finds the mob. The rest of this burst only refreshes the stamp.
+    if (slot != nullptr && tick - slot->seen < std::chrono::seconds(5))
+    {
+        slot->seen = tick;
+        return;
+    }
+    auto* PCaller = zoneutils::GetChar(callerId);
+    if (PCaller == nullptr || PCaller->loc.zone == nullptr)
+    {
+        return;
+    }
+    auto* PMob = calledMob(PCaller);
+    if (PMob == nullptr)
+    {
+        return;
+    }
+    HelpCall fresh;
+    fresh.callerId   = callerId;
+    fresh.mobId      = PMob->id;
+    fresh.targid     = PMob->targid;
+    fresh.zone       = PCaller->getZone();
+    fresh.callerName = PCaller->getName();
+    fresh.mobName    = prettyName(PMob->getName());
+    fresh.seen       = tick;
+    if (slot != nullptr)
+    {
+        *slot = std::move(fresh);
+    }
+    else
+    {
+        gHelpCalls.push_back(std::move(fresh));
+    }
+}
+
+auto helpersOn(const uint32 mobId, const uint32 self) -> int
+{
+    if (gOnline == nullptr || mobId == 0)
+    {
+        return 0;
+    }
+    int count = 0;
+    for (const auto& other : *gOnline)
+    {
+        if (other.charId != self && other.helpMob == mobId)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+auto helpMobOf(CCharEntity* PChar, const Bot& bot) -> CMobEntity*
+{
+    if (PChar == nullptr || bot.helpTargid == 0)
+    {
+        return nullptr;
+    }
+    auto* PMob = dynamic_cast<CMobEntity*>(PChar->GetEntity(bot.helpTargid, TYPE_MOB));
+    if (PMob == nullptr || PMob->id != bot.helpMob)
+    {
+        return nullptr;
+    }
+    return PMob;
+}
+
+void stopHelp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (bot.helpMob == 0)
+    {
+        return;
+    }
+    if (PChar != nullptr && PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        if (auto* PCur = PChar->GetBattleTarget(); PCur != nullptr && PCur->id == bot.helpMob)
+        {
+            disengage(bot, packets);
+        }
+    }
+    if (bot.focusTarget == bot.helpMob)
+    {
+        bot.focusTarget = 0;
+    }
+    bot.helpLootUntil = tick + std::chrono::seconds(90);
+    bot.helpMob       = 0;
+    bot.helpTargid    = 0;
+}
+
+// A real player's /callforhelp. Join when close, free, and not about to be destroyed. A few bots, then stop.
+void considerHelp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& botIds, const bool companyBusy, const timer::time_point tick)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    if (bot.helpMob == 0 && bot.helpLootUntil != timer::time_point{} && tick >= bot.helpLootUntil)
+    {
+        bot.helpLootUntil = {};
+        bot.helpCaller    = 0;
+        forgetHelpKill(bot.charId);
+    }
+    if (bot.helpMob != 0)
+    {
+        auto*       PMob     = helpMobOf(PChar, bot);
+        auto*       PCaller  = zoneutils::GetChar(bot.helpCaller);
+        const bool  callerOk = PCaller != nullptr && !PCaller->isDead() && PCaller->loc.zone != nullptr && PCaller->getZone() == PChar->getZone();
+        bool        left     = !callerOk;
+        const bool  mobOk    = PMob != nullptr && !PMob->isDead() && PMob->GetCallForHelpFlag() && PMob->getZone() == PChar->getZone();
+        if (callerOk && mobOk)
+        {
+            const bool onIt = PCaller->PAI != nullptr && PCaller->PAI->IsEngaged() && PCaller->GetBattleTarget() == PMob;
+            if (!onIt && distance(PCaller->loc.p, PMob->loc.p) > 40.0f)
+            {
+                left = true;
+            }
+        }
+        if (!mobOk || left || PChar->isDead() || charZoning(PChar))
+        {
+            stopHelp(bot, packets, PChar, tick);
+        }
+        else
+        {
+            bot.focusTarget = bot.helpMob;
+        }
+        return;
+    }
+    if (bot.playerFollowParty != 0 || bot.withPlayer || companyBusy || PChar->isInEvent() || PChar->PBattlefield != nullptr || PChar->isDead() ||
+        PChar->status != xi::Status::Normal || charZoning(PChar) || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    if (PChar->PParty != nullptr && hasRealPlayer(PChar->PParty, botIds))
+    {
+        return;
+    }
+    if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        if (auto* PCur = PChar->GetBattleTarget(); PCur != nullptr && !PCur->isDead())
+        {
+            return;
+        }
+    }
+    for (const auto& call : gHelpCalls)
+    {
+        if (call.callerId == PChar->id || call.zone != PChar->getZone() || tick - call.seen > std::chrono::seconds(30))
+        {
+            continue;
+        }
+        auto* PMob = dynamic_cast<CMobEntity*>(PChar->GetEntity(call.targid, TYPE_MOB));
+        if (PMob == nullptr || PMob->id != call.mobId || PMob->isDead() || !PMob->GetCallForHelpFlag())
+        {
+            continue;
+        }
+        if (distance(PChar->loc.p, PMob->loc.p) > 20.0f)
+        {
+            continue;
+        }
+        // TooWeak through VeryTough still helps. IncrediblyTough is a bot that would be destroyed.
+        const auto diff = static_cast<uint8>(charutils::CheckMob(static_cast<uint8>(PChar->GetMLevel()), PMob));
+        if (diff >= static_cast<uint8>(EMobDifficulty::IncrediblyTough))
+        {
+            continue;
+        }
+        if (helpersOn(call.mobId, bot.charId) >= 3)
+        {
+            continue;
+        }
+        if (bot.fishing)
+        {
+            stopFishing(bot, packets, tick, "call for help");
+        }
+        if (bot.crafting)
+        {
+            stopCrafting(bot, tick, "call for help");
+        }
+        if (bot.gather)
+        {
+            stopGather(bot, packets, tick, "call for help");
+        }
+        if (bot.shop)
+        {
+            stopShopTrip(bot, packets, PChar, "call for help");
+        }
+        stopAuctionTrip(bot, packets, PChar, "call for help");
+        if (bot.activity != Activity::None)
+        {
+            stopActivity(bot, tick, "call for help");
+        }
+        endRoute(bot.charId);
+        bot.helpMob     = call.mobId;
+        bot.helpTargid  = call.targid;
+        bot.helpCaller  = call.callerId;
+        bot.focusTarget = call.mobId;
+        noteHelpKill(bot, PMob, PChar);
+        const auto who = call.callerName.empty() ? std::string("a player") : call.callerName;
+        ShowInfoFmt("bots: {} answers {}'s call for help on {}", bot.name, who, call.mobName.empty() ? prettyName(PMob->getName()) : call.mobName);
+        return;
+    }
+}
+
+// That kill's drops, while the caller is a real player. One pass a tick, including the minute after the mob dies.
+// LOOT_PASS off leaves the pool to passForPlayer. Other slots stay with passLoot, including LOOT_AFTER_PASS.
+auto passHelpLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    const bool open = bot.helpMob != 0 || (bot.helpLootUntil != timer::time_point{} && tick < bot.helpLootUntil);
+    if (!open || !settingOr<bool>("bots.LOOT_PASS", false) || bot.helpCaller == 0 || isPoolChar(bot.helpCaller) || PChar == nullptr ||
+        PChar->PTreasurePool == nullptr || PChar->isInEvent())
+    {
+        return false;
+    }
+    std::string who = "a player";
+    if (auto* PCaller = zoneutils::GetChar(bot.helpCaller); PCaller != nullptr && !PCaller->getName().empty())
+    {
+        who = PCaller->getName();
+    }
+    auto*       PPool = PChar->PTreasurePool;
+    const auto& items = PPool->getItems();
+    for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
+    {
+        const auto id = items[slot].ID;
+        if (id == 0 || PPool->hasLottedItem(PChar, slot) || PPool->hasPassedItem(PChar, slot) || !helpKillItem(bot, PChar, PPool, slot, id))
+        {
+            continue;
+        }
+        auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
+        packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
+        send(bot, packets, *packet);
+        if (!PPool->hasPassedItem(PChar, slot) && items[slot].ID == id)
+        {
+            return true;
+        }
+        const auto* PItem = xi::items::lookup(id);
+        const auto  item  = PItem != nullptr && !PItem->getName().empty() ? prettyName(PItem->getName()) : std::to_string(id);
+        ShowInfoFmt("bots: {} passes {} for {}", bot.name, item, who);
+        ++gLootPasses;
+        return true;
+    }
+    return false;
+}
+
+// The party leader when that leader is a real player. Loaded on this process, or the accounts_parties
+// row when they zoned onto another map (PopMember nulls GetLeader). The row is cached for a few
+// seconds. The character pointer is resolved again every call and is never cached.
+struct LeadRow
+{
+    uint32            id{};
+    std::string       name;
+    xi::ZoneId        zone{};
+    position_t        pos{};
+    bool              real{};
+    timer::time_point at{};
+};
+
+struct RealLead
+{
+    CCharEntity* who{};
+    uint32       id{};
+    std::string  name;
+    xi::ZoneId   zone{};
+    position_t   pos{};
+};
+
+std::map<uint32, LeadRow> gLeadRows;
+
+auto playerLeadOf(CCharEntity* PChar) -> std::optional<RealLead>
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar)
+    {
+        return std::nullopt;
+    }
+    if (auto* PLead = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader()))
+    {
+        if (isPoolChar(PLead->id))
+        {
+            return std::nullopt;
+        }
+        RealLead lead;
+        lead.who  = PLead;
+        lead.id   = PLead->id;
+        lead.name = PLead->getName();
+        lead.zone = PLead->loc.zone != nullptr ? PLead->getZone() : xi::ZoneId{};
+        lead.pos  = PLead->loc.p;
+        if (lead.name.empty())
+        {
+            lead.name = "a player";
+        }
+        return lead;
+    }
+    if (PChar->PParty->GetLeader() != nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto partyId = PChar->PParty->GetPartyID();
+    if (partyId == 0)
+    {
+        return std::nullopt;
+    }
+    const auto now = timer::now();
+    auto       it  = gLeadRows.find(partyId);
+    if (it == gLeadRows.end() || now - it->second.at >= std::chrono::seconds(5))
+    {
+        LeadRow row;
+        row.at          = now;
+        const auto rset = db::preparedStmt("SELECT chars.charid, chars.charname, chars.pos_zone, chars.pos_x, chars.pos_y, chars.pos_z, chars.pos_rot "
+                                           "FROM accounts_parties "
+                                           "JOIN chars ON chars.charid = accounts_parties.charid "
+                                           "WHERE accounts_parties.partyid = ? AND (accounts_parties.partyflag & ?) != 0 LIMIT 1",
+                                           partyId, PARTY_LEADER);
+        if (rset && rset->rowsCount() && rset->next())
+        {
+            row.id           = rset->get<uint32>("charid");
+            row.name         = rset->get<std::string>("charname");
+            row.zone         = static_cast<xi::ZoneId>(rset->get<uint16>("pos_zone"));
+            row.pos.x        = rset->get<float>("pos_x");
+            row.pos.y        = rset->get<float>("pos_y");
+            row.pos.z        = rset->get<float>("pos_z");
+            row.pos.rotation = rset->get<uint8>("pos_rot");
+            row.real         = row.id != 0 && !isPoolChar(row.id);
+        }
+        it = gLeadRows.insert_or_assign(partyId, std::move(row)).first;
+    }
+    if (!it->second.real)
+    {
+        return std::nullopt;
+    }
+    RealLead lead;
+    lead.id   = it->second.id;
+    lead.name = it->second.name.empty() ? "a player" : it->second.name;
+    lead.zone = it->second.zone;
+    lead.pos  = it->second.pos;
+    if (auto* PLive = zoneutils::GetChar(lead.id); PLive != nullptr && !isPoolChar(PLive->id))
+    {
+        lead.who = PLive;
+        if (!PLive->getName().empty())
+        {
+            lead.name = PLive->getName();
+        }
+        if (PLive->loc.zone != nullptr)
+        {
+            lead.zone = PLive->getZone();
+            lead.pos  = PLive->loc.p;
+        }
+    }
+    return lead;
+}
+
+auto usableSpot(const position_t& pos) -> bool
+{
+    return positionOk(pos) && !(pos.x == 0.0f && pos.z == 0.0f);
+}
+
+// Once per party: drop the trips that would keep owning movement, then log the walk.
+void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    const auto lead = playerLeadOf(PChar);
+    if (!lead)
+    {
+        if (bot.playerFollowParty != 0)
+        {
+            endRoute(bot.charId);
+            bot.playerFollowParty = 0;
+            bot.playerFollowDrop  = 0;
+        }
+        return;
+    }
+    const auto partyId = PChar->PParty->GetPartyID();
+    if (partyId == 0)
+    {
+        return;
+    }
+    const bool greeted = bot.withPlayer;
+    bot.withPlayer     = true;
+    bot.playerGoneAt   = {};
+    if (bot.playerFollowParty == partyId)
+    {
+        return;
+    }
+    dropMissionTrip(bot);
+    dropHourglassErrand(bot);
+    dropBagErrand(bot);
+    bot.shop.reset();
+    bot.auction.reset();
+    bazaarShut(bot, packets, PChar);
+    dropRecruit(PChar->id);
+    endHeadOut(bot, PChar);
+    bot.returnCamp.reset();
+    bot.returnUntil = {};
+    bot.headingOut  = false;
+    dropOuting(PChar->id);
+    bot.order.reset();
+    bot.queued.clear();
+    bot.stay        = false;
+    bot.followId    = 0;
+    bot.assistId    = 0;
+    bot.holdTarget  = 0;
+    bot.focusTarget = 0;
+    bot.egSit      = false;
+    bot.egFarm     = false;
+    bot.eventHold  = false;
+    if (bot.sitting)
+    {
+        setSitting(bot, packets, false);
+    }
+    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+    {
+        setResting(bot, packets, false);
+    }
+    if (bot.helpMob != 0)
+    {
+        bot.helpLootUntil = timer::now() + std::chrono::seconds(90);
+        bot.helpMob       = 0;
+        bot.helpTargid    = 0;
+    }
+    endRoute(bot.charId);
+    bot.playerFollowParty = partyId;
+    bot.playerFollowDrop  = 0;
+    if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        if (auto* POld = PChar->GetBattleTarget(); POld != nullptr)
+        {
+            bot.playerFollowDrop = POld->id;
+        }
+    }
+    if (!greeted)
+    {
+        noteEvent(bot, fmt::format("joined a party with {}", lead->name));
+        greet(bot);
+    }
+    ShowInfoFmt("bots: {} joins {} and heads to them ({})", bot.name, lead->name, campZoneText(PChar, lead->zone));
+}
+
+// Same zone: the ordinary follow. Another zone: the zone-line walk when MOVE_MISSIONS is on
+// (the 60 s stall lives in the walker). No path falls back to travel(). Holding does not.
+void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    const auto lead = playerLeadOf(PChar);
+    if (!lead || PChar->loc.zone == nullptr || PChar->isDead() || charZoning(PChar) || PChar->status != xi::Status::Normal || PChar->isInEvent())
+    {
+        return;
+    }
+    // Stay, a named partner, the camp spot, and Dynamis markings are the same branches follow used.
+    auto*       PPartyLead = leaderOf(PChar);
+    auto*       PGuide     = partner(PChar, bot.followId, PPartyLead);
+    const auto  company    = lookAlliance(PChar);
+    const bool  keyGather  = keyAllianceGather(bot, PChar);
+    if ((company.player || keyGather) && PGuide == nullptr && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && company.mainLeader != nullptr &&
+        company.mainLeader != PChar)
+    {
+        PGuide = company.mainLeader;
+    }
+    const bool allianceLead = (company.player || keyGather) && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar;
+    if (!allianceLead)
+    {
+        if (const auto camp = campSpot(PChar))
+        {
+            if (distance(PChar->loc.p, *camp) > kCampSpread)
+            {
+                moveToSpot(PChar, spotNear(PChar->getZone(), *camp, 1.5f, kCampSpread - 1.0f), tick);
+            }
+            return;
+        }
+    }
+    if (bot.stay)
+    {
+        return;
+    }
+    if (bot.followId != 0 && PGuide != nullptr)
+    {
+        followOrDynamis(bot, packets, PChar, PGuide, tick);
+        return;
+    }
+    CCharEntity* toward = lead->who != nullptr && lead->who->loc.zone != nullptr ? lead->who : PGuide;
+    if (toward != nullptr && toward->loc.zone != nullptr && dynamisOn() && dynamisZone(toward->getZone()) && toward->getZone() != PChar->getZone())
+    {
+        followOrDynamis(bot, packets, PChar, toward, tick);
+        return;
+    }
+    const bool loadedHere = lead->who != nullptr && lead->who->loc.zone != nullptr && lead->who->getZone() == PChar->getZone();
+    if (loadedHere)
+    {
+        if (lead->who->inMogHouse() || lead->who->status != xi::Status::Normal || lead->who->isDead())
+        {
+            return;
+        }
+        if (routeActive(PChar->id))
+        {
+            endRoute(PChar->id);
+        }
+        follow(PChar, lead->who, tick);
+        return;
+    }
+    const auto  dest = lead->who != nullptr && lead->who->loc.zone != nullptr ? lead->who->getZone() : lead->zone;
+    const auto& at   = lead->who != nullptr && lead->who->loc.zone != nullptr ? lead->who->loc.p : lead->pos;
+    if (static_cast<uint16>(dest) == 0)
+    {
+        return;
+    }
+    if (dest == PChar->getZone())
+    {
+        if (lead->who != nullptr && lead->who->inMogHouse())
+        {
+            return;
+        }
+        if (routeActive(PChar->id))
+        {
+            endRoute(PChar->id);
+        }
+        if (usableSpot(at))
+        {
+            moveToward(PChar, at, kFollowDistance, tick);
+        }
+        return;
+    }
+    // A zone loop's 30 minute hold must not keep a follower off a leader who changed zone.
+    // The 60 second loop block inside travel() still applies.
+    releaseZoneTravel(PChar->id);
+    if (moveMissionsOn())
+    {
+        const auto step = routeToZone(PChar, dest, tick, "follow", &bot, &packets, usableSpot(at) ? at : position_t{});
+        if (step == RouteMove::Arrived)
+        {
+            if (lead->who != nullptr && lead->who->loc.zone != nullptr && lead->who->getZone() == PChar->getZone() && lead->who->status == xi::Status::Normal &&
+                !lead->who->inMogHouse() && !lead->who->isDead())
+            {
+                follow(PChar, lead->who, tick);
+            }
+            else if (usableSpot(at))
+            {
+                moveToward(PChar, at, kFollowDistance, tick);
+            }
+        }
+        else if (step == RouteMove::Failed && usableSpot(at))
+        {
+            travel(PChar, dest, at, "follow");
+        }
+        return;
+    }
+    if (usableSpot(at))
+    {
+        travel(PChar, dest, at, "follow");
+    }
+}
+
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
 {
     [[maybe_unused]] const EventScope eventThink(bot, tick);
@@ -7379,7 +8078,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     eventCensus(tick);
     auto* PChar = bot.entity();
 
-    // Only chat and join requests are read; drop the rest without clearPacketList, which also resets the spawn lists.
+    // Chat, a join request, and a call for help. The rest is dropped without clearPacketList, which also resets the spawn lists.
     std::optional<std::pair<uint32, uint16>> joinRequest;
     while (!PChar->isPacketListEmpty())
     {
@@ -7504,6 +8203,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (packet->ref<uint8>(payload + offsetof(Data, Status)) == static_cast<uint8>(GP_SERV_COMMAND_PARTYREQ_STATUS::Requesting))
             {
                 joinRequest = { packet->ref<uint32>(payload + offsetof(Data, UniqueNo)), packet->ref<uint16>(payload + offsetof(Data, ActIndex)) };
+            }
+        }
+        else if (packet->getType() == static_cast<uint16>(PacketS2C::GP_SERV_COMMAND_BATTLE_MESSAGE))
+        {
+            using Data             = GP_SERV_COMMAND_BATTLE_MESSAGE::PacketData;
+            constexpr auto payload = sizeof(GP_SERV_HEADER);
+            // MessageNum 19 is CallForHelp. Both ends of that message are the player, not the mob.
+            if (packet->ref<uint16>(payload + offsetof(Data, MessageNum)) == static_cast<uint16>(xi::MsgBasic::CallForHelp))
+            {
+                noteHelpCall(packet->ref<uint32>(payload + offsetof(Data, UniqueNoCas)), tick);
             }
         }
     }
@@ -7661,6 +8370,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             return;
         }
+        // These finish a trade or a trip before option 0. A real leader used to close the event first, so a gather yield was never counted.
         if (hourglassFinish(bot, packets, PChar, tick))
         {
             return;
@@ -7750,7 +8460,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (bot.withPlayer)
     {
-        if (bot.playerGoneAt == timer::time_point{})
+        // Zoned off this process: not in the member list, still the leader in accounts_parties. Do not break up.
+        if (playerLeadOf(PChar))
+        {
+            bot.playerGoneAt = {};
+        }
+        else if (bot.playerGoneAt == timer::time_point{})
         {
             bot.playerGoneAt = tick;
         }
@@ -7933,6 +8648,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             stopActivity(bot, tick, "joined a party");
         }
     }
+
+    // A real party leader, including one on another map. Drop trips once, then walk to them later this tick.
+    notePlayerFollow(bot, packets, PChar);
 
     // Each bot releases its own trusts. Only the master can, and the server drops the trust a couple of seconds later.
     if (allianceOn() && PChar->PParty != nullptr && !PChar->PTrusts.empty())
@@ -8314,10 +9032,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     abandonStuck(bot, packets, tick);
 
+    considerHelp(bot, packets, PChar, botIds, company.player || keyGather, tick);
+    // A help fight, or a walk to a real leader, owns the tick. The loot window only passes that kill's drops.
+    const bool ownMove = bot.playerFollowParty == 0 && bot.helpMob == 0;
+
     // Farm lot, yield, and the Jeuno sit. True means this tick does not fight, head out, or hunt.
     // Invites above have already gone out, so a party that is still filling keeps sending them.
     // Pass before the farm lot, so a real player's drop is not also lotted.
-    // LOOT_PASS reads the pool. Off, the own-party pass is unchanged, and this sends nothing.
+    // LOOT_PASS reads the pool. Off, the own-party pass is unchanged, and the help pass sends nothing.
+    // A help drop is passed as well as the ordinary pass. It does not replace it.
+    passHelpLoot(bot, packets, PChar, tick);
     if (settingOr<bool>("bots.LOOT_PASS", false))
     {
         passLoot(bot, packets, PChar);
@@ -8326,7 +9050,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         passForPlayer(bot, packets, PChar);
     }
-    if (egAct(bot, packets, PChar, tick))
+    if (ownMove && egAct(bot, packets, PChar, tick))
     {
         return;
     }
@@ -8339,7 +9063,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         PGuide = company.mainLeader;
     }
-    if (bot.citizen)
+    if (bot.citizen && bot.helpMob == 0)
     {
         bot.focusTarget = 0;
     }
@@ -8446,26 +9170,26 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     const bool hourglassReal = company.player || (PChar->PParty != nullptr && hasRealPlayer(PChar->PParty, botIds));
-    if (onHourglass(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && onHourglass(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
     // A walk already underway keeps the tick. Starting one waits until the mission runner has nothing to do.
-    if (bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
     // A turn-in trip already started. A mission can wait until that shop, synth, or hunt finishes.
     // A job unlock uses the same runner. It goes first, and a job trip is not a nation mission.
-    if (playerJobsOn() && onJobUnlock(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && playerJobsOn() && onJobUnlock(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
-    if (bot.bagSeek == 0 && !(bot.mission && bot.mission->job) && onMission(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && bot.bagSeek == 0 && !(bot.mission && bot.mission->job) && onMission(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
-    if (!bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && !bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
@@ -8486,10 +9210,28 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     if (bot.zoneLoopDrop)
     {
-        dropZoneLoop(bot, packets, PChar, tick);
+        // Following a real player must not leave the party. The loop block is the 60 seconds
+        // zoneLoopBlocked already set. A leader in another zone is not held for 30 minutes.
+        if (bot.playerFollowParty != 0)
+        {
+            bot.zoneLoopDrop = false;
+            const auto lead = playerLeadOf(PChar);
+            if (lead && static_cast<uint16>(lead->zone) != 0 && PChar->loc.zone != nullptr && lead->zone != PChar->getZone())
+            {
+                releaseZoneTravel(bot.charId);
+            }
+            if (bot.zoneAvoidUntil == timer::time_point{} || bot.zoneAvoidUntil > tick + std::chrono::seconds(60))
+            {
+                bot.zoneAvoidUntil = tick + std::chrono::seconds(60);
+            }
+        }
+        else
+        {
+            dropZoneLoop(bot, packets, PChar, tick);
+        }
     }
 
-    if (!bot.citizen && !company.player && !keyGather && !missionHolds)
+    if (ownMove && !bot.citizen && !company.player && !keyGather && !missionHolds)
     {
         joinOuting(bot, PChar, botIds, tick);
         // The camp was picked at an average the party has since left behind. Between fights, pick another.
@@ -8513,7 +9255,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Still in the wrong zone for the party being built, or for the camp it is recruiting at. Zone, then walk.
     // Never while walking out or back (returnUntil set): startHeadOut has already set rec->zone to the camp's,
     // and the walk is the point. Only a walk that hit its cap, or a recruit from elsewhere, is zoned.
-    if (const auto* rec = recruitFor(PChar); !missionHolds && !company.player && !keyGather && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
+    if (const auto* rec = recruitFor(PChar); ownMove && !missionHolds && !company.player && !keyGather && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
                                              !(bot.gather && bot.gather->waiting) && PChar->status == xi::Status::Normal)
     {
         const bool attacked = PTarget != nullptr && PTarget->GetBattleTarget() == PChar;
@@ -8547,7 +9289,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     const bool holdGather = gathering != nullptr && !gathering->atCamp && bot.returnUntil == timer::time_point{};
 
     // The leader zoned onto another map process. Follow cannot see them. Wait, then leave; never chase every tick.
-    if (splitMode() && PChar->PParty != nullptr && PChar->PParty->GetLeader() != PChar && PChar->loc.zone != nullptr &&
+    if (bot.playerFollowParty == 0 && splitMode() && PChar->PParty != nullptr && PChar->PParty->GetLeader() != PChar && PChar->loc.zone != nullptr &&
         bot.returnUntil == timer::time_point{} && !PChar->isDead() && !PChar->isInEvent())
     {
         auto*      PLead      = PChar->PParty->GetLeader();
@@ -8578,7 +9320,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
     // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
-    if (!virtueBack && !active && !keyGather && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
+    if (ownMove && !virtueBack && !active && !keyGather && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
         bot.bagSeek == 0 && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         if (bot.citizen)
@@ -8606,7 +9348,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // The leader zones to the copied camp. Members follow, which zones to the leader once the leader is there.
-    if (!missionHolds && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() != bot.returnCamp->zone)
+    if (ownMove && !missionHolds && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() != bot.returnCamp->zone)
     {
         if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
         {
@@ -8630,7 +9372,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // In the camp's zone, but not at the spot yet. A wipe return stops at the zone line, above.
-    if (bot.headingOut && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() == bot.returnCamp->zone &&
+    if (ownMove && bot.headingOut && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() == bot.returnCamp->zone &&
         distance(PChar->loc.p, bot.returnCamp->pos) > kHeadOutNear)
     {
         if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
@@ -8703,13 +9445,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    if (!bot.citizen && !company.player && !keyGather && pull(bot, packets, PChar, PLeader, tick))
+    if (ownMove && !bot.citizen && !company.player && !keyGather && pull(bot, packets, PChar, PLeader, tick))
     {
         return;
     }
 
     // Filling the party: no hunting. Something that is actually on the party is still fought.
-    if (holdGather && PTarget != nullptr && (PTarget->GetBattleTarget() == nullptr || !inParty(PChar, PTarget->GetBattleTarget())))
+    if (bot.helpMob == 0 && holdGather && PTarget != nullptr && (PTarget->GetBattleTarget() == nullptr || !inParty(PChar, PTarget->GetBattleTarget())))
     {
         bot.focusTarget = 0;
         if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
@@ -8754,6 +9496,33 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
+    // The mob it was already fighting when it joined, dropped once so follow can start.
+    // A later mob on the bot or the party, or an assist target, stays. A nearly dead mob is finished.
+    if (bot.playerFollowDrop != 0)
+    {
+        if (PTarget != nullptr && PTarget->id == bot.playerFollowDrop)
+        {
+            const auto lead      = playerLeadOf(PChar);
+            const bool leaders   = lead && lead->who != nullptr && lead->who->PAI != nullptr && lead->who->PAI->IsEngaged() && lead->who->GetBattleTarget() != nullptr &&
+                                 lead->who->GetBattleTarget()->id == PTarget->id;
+            const bool finishing = PTarget->GetHPP() < 25 && PChar->PAI != nullptr && PChar->PAI->IsEngaged() && PChar->GetBattleTarget() != nullptr &&
+                                   PChar->GetBattleTarget()->id == PTarget->id;
+            if (!leaders && !finishing)
+            {
+                if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+                {
+                    disengage(bot, packets);
+                }
+                if (bot.focusTarget == PTarget->id)
+                {
+                    bot.focusTarget = 0;
+                }
+                PTarget = nullptr;
+            }
+        }
+        bot.playerFollowDrop = 0;
+    }
+
     if (PTarget != nullptr)
     {
         if (bot.gather)
@@ -8776,7 +9545,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
 
         // Camped: a monster still on its way in is waited for, not met. The tank opens on it from here.
-        if (const auto camp = campSpot(PChar); camp && distance(PTarget->loc.p, *camp) > kCampHold && PTarget->GetBattleTarget() != nullptr &&
+        if (const auto camp = campSpot(PChar); bot.helpMob == 0 && camp && distance(PTarget->loc.p, *camp) > kCampHold && PTarget->GetBattleTarget() != nullptr &&
                                                PTarget->GetBattleTarget()->GetHPP() >= kHelpBelowHPP)
         {
             if (PChar->PAI->IsEngaged())
@@ -8866,7 +9635,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // A real player standing on the bot in a city: step aside before the routine, the follow, or the errand.
-    if (pathGuard() && PTarget == nullptr && !PChar->PAI->IsEngaged())
+    if (bot.playerFollowParty == 0 && pathGuard() && PTarget == nullptr && !PChar->PAI->IsEngaged())
     {
         if (const auto step = asideStep(PChar, tick))
         {
@@ -8876,7 +9645,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // Townsfolk: the city routine instead of hunt, wander, camp, and follow. A fight above still runs.
-    if (bot.citizen)
+    // A real leader, or a call for help, still owns the rest of the tick.
+    if (bot.citizen && bot.playerFollowParty == 0 && bot.helpMob == 0)
     {
         citizenAct(bot, packets, tick);
         return;
@@ -8886,12 +9656,21 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     const bool travelling = PGuide != nullptr && !campSpot(PChar) && (tick - bot.leaderMovedAt < kSettleTime ||
                                                   distance(PChar->loc.p, PGuide->loc.p) > kFollowDistance + 3.0f || PGuide->getZone() != PChar->getZone());
 
-    if (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)) || rest(bot, packets, PChar, PLeader, tick))
+    // Catching a real leader: no cast or rest that would stand still while they are in another zone.
+    const bool catchingLeader = bot.playerFollowParty != 0 && (PGuide == nullptr || PGuide->loc.zone == nullptr || PGuide->getZone() != PChar->getZone() ||
+                                                               distance(PChar->loc.p, PGuide->loc.p) > kFollowDistance + 3.0f);
+    if (!catchingLeader && (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)) || rest(bot, packets, PChar, PLeader, tick)))
     {
         if (bot.gather && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
         {
             stopGather(bot, packets, tick, "resting");
         }
+        return;
+    }
+
+    if (bot.playerFollowParty != 0)
+    {
+        walkToRealLeader(bot, packets, PChar, tick);
         return;
     }
 

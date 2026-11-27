@@ -622,6 +622,13 @@ auto keyAllianceTakeLead(Bot& bot, PacketSystem& packets, const uint8 kind, cons
     {
         return false;
     }
+    // Soak turns the switch on for everyone. An ordinary bot does not hand a party over.
+    // In a party a Keystone or JP bot leads, it still swallows the line so only that leader sends 0x077.
+    if (botCohort(bot) == 0)
+    {
+        auto* PLead = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
+        return PLead != nullptr && isPoolChar(PLead->id) && poolCohort(PLead->id) != 0;
+    }
     // The whole party swallows the line. Only the leader sends 0x077. A JP member does not answer "jp only".
     if (PChar->PParty->GetLeader() == PChar)
     {

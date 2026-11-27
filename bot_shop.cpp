@@ -947,6 +947,26 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     return buyOne(bot, packets, PChar);
 }
 
+// Close the vendor menu and drop the trip. A zone-line walk is ended by the caller.
+void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason)
+{
+    if (!bot.shop)
+    {
+        return;
+    }
+    if (PChar != nullptr)
+    {
+        endEvent(bot, packets, PChar);
+        if (PChar->Container != nullptr)
+        {
+            PChar->Container->Clean();
+        }
+        PChar->guildShopNpc_.clean();
+    }
+    ShowInfoFmt("bots: {} stops shopping: {}", bot.name, reason != nullptr ? reason : "stopped");
+    bot.shop.reset();
+}
+
 auto bazaarCanReach(const Bot& bot, CCharEntity* PChar) -> bool;
 
 // Stacks a vendor would take. Each one is one inventory slot.

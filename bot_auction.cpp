@@ -1490,6 +1490,30 @@ auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     return false;
 }
 
+// Close the delivery box or the auction container and drop the trip.
+// An auction activity is left for stopActivity, which logs and clears it.
+void stopAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason)
+{
+    if (PChar != nullptr && PChar->UContainer != nullptr)
+    {
+        const auto kind = PChar->UContainer->GetType();
+        if (kind == UCONTAINER_RECV_DELIVERYBOX || kind == UCONTAINER_SEND_DELIVERYBOX)
+        {
+            sendPbx(bot, packets, static_cast<uint8>(GP_CLI_COMMAND_PBX_COMMAND::PostClose), -1, -1, -1, -1);
+        }
+        else if (kind == UCONTAINER_AUCTION)
+        {
+            PChar->UContainer->Clean();
+        }
+    }
+    if (!bot.auction || bot.activity == Activity::Auction)
+    {
+        return;
+    }
+    ShowInfoFmt("bots: {} stops auction: {}", bot.name, reason != nullptr ? reason : "stopped");
+    bot.auction.reset();
+}
+
 void auctionCensus(const timer::time_point tick)
 {
     static timer::time_point next{};
