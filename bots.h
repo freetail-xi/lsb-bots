@@ -192,6 +192,18 @@ inline auto moveMissionsOn() -> bool
     return missionsOn() && settingOr<bool>("bots.MOVE_MISSIONS", false);
 }
 
+// Register one Home Point or Survival Guide while a mission walk is already moving. Needs MOVE_MISSIONS.
+inline auto moveTouchOn() -> bool
+{
+    return moveMissionsOn() && settingOr<bool>("bots.MOVE_TOUCH", false);
+}
+
+// Extra minutes a registration may add to the current hop. A missing key stays at 2.
+inline auto moveDetourMinutes() -> uint32
+{
+    return settingOr<uint32>("bots.MOVE_DETOUR_MINUTES", 2);
+}
+
 // A mission walk longer than this is not started. 30 so a 1-1 that crosses a nation still finishes.
 inline auto moveHopMinutes() -> uint32
 {

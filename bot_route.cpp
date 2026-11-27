@@ -1,10 +1,13 @@
 //
 // Stage 1 of walking like a player: mission trips, and the hourglass crossing, use zone lines.
+// Stage 2 (MOVE_TOUCH) registers one Home Point or Survival Guide on a hop that is already walking.
 //
 //   The zone graph is built the first time a plan needs a zone, from the same zone.yaml lines
 //   LoadZoneLines stored. m_zoneLineList is private, so the list is not walked in place. The
 //   cross itself uses the live line (GetZoneLine, nextSpawnPosition) and the fields 0x05E writes.
 //   A failed walk does not call travel(). Warp, ship, and chocobo edges are not in this stage.
+//   The registration is a talk packet. The stock script writes the teleport bit. This file only reads it.
+//   The Home Point menu is then ended with option 0, which is not "set home point" and not a warp.
 //
 
 #include "bots.h"
@@ -19,6 +22,9 @@
 #include "map/data/datasets/zones/settings/dataset.h"
 #include "map/data/loader.h"
 #include "map/entities/char_entity.h"
+#include "map/entities/npc_entity.h"
+#include "map/packets/c2s/0x01a_action.h"
+#include "map/packets/c2s/0x05b_eventend.h"
 #include "map/status_effect.h"
 #include "map/status_effect_container.h"
 #include "map/utils/charutils.h"
@@ -51,6 +57,10 @@ constexpr float kYalmsPerSpeed = 1.0f / 17.0f;
 constexpr float kSameHop = 2.0f;
 constexpr int   kFilesPerPlan = 2;
 constexpr int   kExpandPerPlan = 48;
+// 0x01a_action.cpp talks within 6 yalms. A real player that close is a crowd, so the detour is skipped.
+constexpr float kCrowd = 6.0f;
+// A menu that never opens. The same 30 seconds goTo uses for a zone change.
+constexpr auto kTouchWait = std::chrono::seconds(30);
 
 using ZoneSettingsDataset = xi::data::datasets::zones::settings::Dataset;
 
@@ -84,6 +94,33 @@ enum class PlanResult : uint8
     Same,
 };
 
+enum class TouchPhase : uint8
+{
+    None = 0,
+    Going,
+    Waiting,
+    Done,
+};
+
+// One registration for the hop in `at`. The scan runs when the phase is None, then not again until the hop changes.
+struct Touch
+{
+    TouchPhase        phase{TouchPhase::None};
+    std::size_t       at{};
+    bool              guide{};
+    bool              noted{};
+    uint32            npcId{};
+    uint16            targid{};
+    uint8             index{};
+    uint8             bit{};
+    uint8             set{};
+    bool              held{};
+    bool              menu{};
+    timer::time_point talked{};
+    location_t        home{};
+    bool              wasZoning{};
+};
+
 struct Walk
 {
     bool                   used{};
@@ -98,6 +135,7 @@ struct Walk
     uint8                  refusals{};
     bool                   backing{};
     std::unique_ptr<Search> search;
+    Touch                  touch{};
 };
 
 struct ZoneHop
@@ -286,6 +324,11 @@ void beginSearch(Walk& walk, CCharEntity* PChar)
     walk.search = std::move(search);
 }
 
+void resetTouch(Walk& walk)
+{
+    walk.touch = Touch{};
+}
+
 auto installHops(Walk& walk, std::vector<uint32> hops, const timer::time_point tick) -> PlanResult
 {
     if (walk.hadFailure && !hops.empty() && hops.front() < gEdges.size() && distance(gEdges[hops.front()].origin, walk.failedAt, true) <= kSameHop)
@@ -305,6 +348,7 @@ auto installHops(Walk& walk, std::vector<uint32> hops, const timer::time_point t
         walk.started = tick;
     }
     walk.search.reset();
+    resetTouch(walk);
     return PlanResult::Ready;
 }
 
@@ -464,6 +508,7 @@ auto replan(const uint32 id, const std::string_view name, const position_t& at) 
     walk.refusals  = 0;
     walk.backing   = false;
     walk.search.reset();
+    resetTouch(walk);
     ShowInfoFmt("bots: {} route replanned", name);
     return RouteMove::Moving;
 }
@@ -617,6 +662,615 @@ auto paused(const CCharEntity* PChar) -> bool
     return PChar->GetBattleTarget() != nullptr;
 }
 
+struct CrystalRow
+{
+    uint16 zone;
+    uint8  local;
+    uint8  index;
+};
+
+struct GuideRow
+{
+    uint16 zone;
+    uint8  bit;
+    uint8  set;
+};
+
+// zone, HomePoint#N, hpIndex. Built from the zone scripts' hpIndex. 67 is omitted.
+constexpr CrystalRow kCrystals[] = {
+    { 5, 1, 76 },
+    { 5, 2, 77 },
+    { 5, 3, 78 },
+    { 5, 4, 79 },
+    { 5, 5, 80 },
+    { 7, 1, 81 },
+    { 10, 1, 82 },
+    { 12, 1, 83 },
+    { 25, 1, 117 },
+    { 26, 1, 64 },
+    { 26, 2, 120 },
+    { 26, 3, 121 },
+    { 29, 1, 73 },
+    { 30, 1, 84 },
+    { 33, 1, 85 },
+    { 33, 2, 86 },
+    { 33, 3, 87 },
+    { 34, 1, 88 },
+    { 35, 1, 89 },
+    { 50, 1, 65 },
+    { 50, 2, 106 },
+    { 50, 3, 107 },
+    { 50, 4, 108 },
+    { 52, 1, 74 },
+    { 53, 1, 66 },
+    { 61, 1, 90 },
+    { 79, 1, 75 },
+    { 80, 1, 68 },
+    { 87, 1, 69 },
+    { 94, 1, 70 },
+    { 113, 1, 91 },
+    { 126, 1, 114 },
+    { 130, 1, 59 },
+    { 130, 2, 60 },
+    { 130, 3, 61 },
+    { 130, 4, 62 },
+    { 130, 5, 63 },
+    { 137, 1, 111 },
+    { 142, 1, 52 },
+    { 143, 1, 53 },
+    { 145, 1, 54 },
+    { 153, 1, 92 },
+    { 155, 1, 113 },
+    { 158, 1, 71 },
+    { 160, 1, 57 },
+    { 160, 2, 93 },
+    { 162, 1, 58 },
+    { 169, 1, 115 },
+    { 178, 1, 72 },
+    { 204, 1, 55 },
+    { 204, 2, 94 },
+    { 205, 1, 95 },
+    { 208, 1, 56 },
+    { 208, 2, 96 },
+    { 230, 1, 0 },
+    { 230, 2, 1 },
+    { 230, 3, 2 },
+    { 230, 4, 97 },
+    { 231, 1, 3 },
+    { 231, 2, 4 },
+    { 231, 3, 5 },
+    { 231, 4, 98 },
+    { 232, 1, 6 },
+    { 232, 2, 7 },
+    { 232, 3, 8 },
+    { 234, 1, 9 },
+    { 234, 2, 10 },
+    { 234, 3, 99 },
+    { 235, 1, 11 },
+    { 235, 2, 12 },
+    { 235, 3, 13 },
+    { 235, 4, 100 },
+    { 236, 1, 14 },
+    { 236, 2, 15 },
+    { 236, 3, 101 },
+    { 237, 1, 16 },
+    { 237, 2, 102 },
+    { 238, 1, 17 },
+    { 238, 2, 18 },
+    { 238, 3, 103 },
+    { 238, 4, 118 },
+    { 239, 1, 19 },
+    { 239, 2, 20 },
+    { 239, 3, 21 },
+    { 240, 1, 22 },
+    { 240, 2, 23 },
+    { 240, 3, 24 },
+    { 241, 1, 25 },
+    { 241, 2, 26 },
+    { 241, 3, 27 },
+    { 241, 4, 28 },
+    { 241, 5, 119 },
+    { 243, 1, 29 },
+    { 243, 2, 30 },
+    { 243, 3, 31 },
+    { 244, 1, 32 },
+    { 244, 2, 33 },
+    { 244, 3, 34 },
+    { 245, 1, 35 },
+    { 245, 2, 36 },
+    { 246, 1, 37 },
+    { 246, 2, 38 },
+    { 247, 1, 42 },
+    { 247, 2, 105 },
+    { 248, 1, 43 },
+    { 249, 1, 40 },
+    { 250, 1, 39 },
+    { 252, 1, 41 },
+    { 252, 2, 104 },
+    { 256, 1, 44 },
+    { 256, 2, 109 },
+    { 257, 1, 45 },
+    { 257, 2, 110 },
+    { 261, 1, 46 },
+    { 262, 1, 47 },
+    { 263, 1, 49 },
+    { 265, 1, 48 },
+    { 266, 1, 50 },
+    { 267, 1, 51 },
+    { 276, 1, 116 },
+    { 281, 1, 112 },
+};
+
+// zone, bit (groupIndex - 1), set (group - 1). survival_guide_map.lua.
+constexpr GuideRow kGuides[] = {
+    { 2, 23, 1 },
+    { 4, 24, 1 },
+    { 11, 18, 0 },
+    { 24, 16, 0 },
+    { 25, 25, 1 },
+    { 26, 19, 2 },
+    { 27, 26, 1 },
+    { 28, 27, 1 },
+    { 50, 20, 2 },
+    { 51, 28, 1 },
+    { 53, 21, 2 },
+    { 54, 26, 2 },
+    { 62, 27, 2 },
+    { 65, 29, 1 },
+    { 68, 30, 1 },
+    { 79, 25, 2 },
+    { 80, 22, 2 },
+    { 81, 31, 1 },
+    { 82, 0, 2 },
+    { 83, 1, 2 },
+    { 84, 2, 2 },
+    { 87, 23, 2 },
+    { 88, 3, 2 },
+    { 89, 4, 2 },
+    { 90, 5, 2 },
+    { 91, 6, 2 },
+    { 94, 24, 2 },
+    { 95, 7, 2 },
+    { 96, 8, 2 },
+    { 97, 9, 2 },
+    { 98, 10, 2 },
+    { 100, 0, 0 },
+    { 102, 28, 0 },
+    { 103, 1, 0 },
+    { 104, 2, 0 },
+    { 105, 29, 0 },
+    { 106, 3, 0 },
+    { 108, 30, 0 },
+    { 109, 4, 0 },
+    { 110, 31, 0 },
+    { 111, 7, 0 },
+    { 112, 8, 0 },
+    { 113, 13, 0 },
+    { 114, 12, 0 },
+    { 115, 5, 0 },
+    { 117, 0, 1 },
+    { 118, 6, 0 },
+    { 119, 10, 0 },
+    { 120, 1, 1 },
+    { 121, 11, 0 },
+    { 122, 15, 1 },
+    { 123, 14, 0 },
+    { 124, 15, 0 },
+    { 125, 16, 1 },
+    { 126, 9, 0 },
+    { 127, 28, 2 },
+    { 128, 30, 2 },
+    { 130, 17, 0 },
+    { 136, 11, 2 },
+    { 138, 12, 2 },
+    { 141, 2, 1 },
+    { 147, 3, 1 },
+    { 149, 4, 1 },
+    { 151, 5, 1 },
+    { 154, 29, 2 },
+    { 159, 17, 1 },
+    { 161, 6, 1 },
+    { 164, 13, 2 },
+    { 166, 7, 1 },
+    { 167, 19, 0 },
+    { 169, 20, 0 },
+    { 171, 14, 2 },
+    { 172, 0, 3 },
+    { 173, 18, 1 },
+    { 174, 19, 1 },
+    { 175, 15, 2 },
+    { 176, 20, 1 },
+    { 184, 8, 1 },
+    { 190, 9, 1 },
+    { 191, 10, 1 },
+    { 192, 11, 1 },
+    { 193, 12, 1 },
+    { 195, 21, 0 },
+    { 196, 13, 1 },
+    { 197, 22, 0 },
+    { 198, 14, 1 },
+    { 200, 23, 0 },
+    { 205, 31, 2 },
+    { 212, 21, 1 },
+    { 213, 22, 1 },
+    { 231, 24, 0 },
+    { 234, 25, 0 },
+    { 240, 26, 0 },
+    { 243, 27, 0 },
+    { 247, 18, 2 },
+    { 250, 16, 2 },
+    { 252, 17, 2 },
+    { 257, 1, 3 },
+};
+
+
+auto crystalIndex(const uint16 zone, const int local) -> int
+{
+    if (local <= 0 || local > 255)
+    {
+        return -1;
+    }
+    const auto number = static_cast<uint8>(local);
+    for (const auto& row : kCrystals)
+    {
+        if (row.zone == zone && row.local == number)
+        {
+            return row.index;
+        }
+    }
+    return -1;
+}
+
+auto guideRow(const uint16 zone) -> const GuideRow*
+{
+    for (const auto& row : kGuides)
+    {
+        if (row.zone == zone)
+        {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+// "HomePoint#3" -> 3. Anything else is not a crystal. The script name is the NPC's internal name.
+auto homeNumber(const std::string& name) -> int
+{
+    if (name.compare(0, 10, "HomePoint#") != 0)
+    {
+        return -1;
+    }
+    int number = 0;
+    for (std::size_t i = 10; i < name.size(); ++i)
+    {
+        const auto c = static_cast<unsigned char>(name[i]);
+        if (c < '0' || c > '9')
+        {
+            return -1;
+        }
+        number = number * 10 + static_cast<int>(c - '0');
+    }
+    return number > 0 ? number : -1;
+}
+
+auto holdsBit(const uint32 access[4], const uint8 bit, const uint8 set) -> bool
+{
+    if (set > 3 || bit > 31)
+    {
+        return true;
+    }
+    return (access[set] & (1u << bit)) != 0;
+}
+
+auto sameHome(const location_t& saved, const location_t& now) -> bool
+{
+    return saved.destination == now.destination && saved.p.x == now.p.x && saved.p.y == now.p.y && saved.p.z == now.p.z &&
+           saved.p.rotation == now.p.rotation;
+}
+
+// A real player, not another bot. Dead and vanished characters are not standing on the crystal.
+auto crowded(CCharEntity* PChar, const position_t& at) -> bool
+{
+    if (PChar->loc.zone == nullptr)
+    {
+        return true;
+    }
+    bool near = false;
+    PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
+        if (near || other == nullptr || other == PChar || isPoolChar(other->id) || other->isDead() || other->status != xi::Status::Normal)
+        {
+            return;
+        }
+        if (distance(other->loc.p, at) <= kCrowd)
+        {
+            near = true;
+        }
+    });
+    return near;
+}
+
+void sendTouchTalk(Bot& bot, PacketSystem& packets, const CBaseEntity* PNpc)
+{
+    auto  packet     = makePacket<GP_CLI_COMMAND_ACTION>();
+    auto* action     = packet->as<GP_CLI_COMMAND_ACTION>();
+    action->UniqueNo = PNpc->id;
+    action->ActIndex = PNpc->targid;
+    action->ActionID = GP_CLI_COMMAND_ACTION_ACTIONID::Talk;
+    send(bot, packets, *packet);
+}
+
+// Option 0. scripts/globals/homepoint.lua selection.SET_HOMEPOINT is 1 and TELEPORT is 2.
+// onEventFinish ignores every other choice, so the death homepoint is left alone and goToHP does not run.
+void declineTouchMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (PChar->currentEvent == nullptr || !PChar->isInEvent())
+    {
+        return;
+    }
+    const auto* target = PChar->currentEvent->targetEntity;
+    auto        packet = makePacket<GP_CLI_COMMAND_EVENTEND>();
+    auto*       end    = packet->as<GP_CLI_COMMAND_EVENTEND>();
+    end->UniqueNo      = target != nullptr ? target->id : PChar->id;
+    end->ActIndex      = target != nullptr ? target->targid : PChar->targid;
+    end->EndPara       = 0;
+    end->Mode          = static_cast<uint16_t>(GP_CLI_COMMAND_EVENTEND_MODE::End);
+    end->EventNum      = static_cast<uint16_t>(PChar->getZone());
+    end->EventPara     = static_cast<uint16_t>(PChar->currentEvent->eventId);
+    send(bot, packets, *packet);
+}
+
+void noteTouch(CCharEntity* PChar, Touch& touch, const bool registered)
+{
+    if (touch.noted)
+    {
+        return;
+    }
+    touch.noted = true;
+    if (registered)
+    {
+        if (touch.guide)
+        {
+            ShowInfoFmt("bots: {} registers survival guide in {}", PChar->getName(), zoneLabel(PChar->getZone()));
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} registers home point {} in {}", PChar->getName(), touch.index, zoneLabel(PChar->getZone()));
+        }
+    }
+    if (!sameHome(touch.home, PChar->profile.home_point))
+    {
+        ShowInfoFmt("bots: {} home point changed", PChar->getName());
+    }
+    if (!touch.wasZoning && PChar->requestedZoneChange)
+    {
+        ShowInfoFmt("bots: {} warped from the home point", PChar->getName());
+    }
+}
+
+auto touchBits(const CCharEntity* PChar, const Touch& touch) -> const uint32*
+{
+    return touch.guide ? PChar->teleport.survival.access : PChar->teleport.homepoint.access;
+}
+
+// Once per hop. A Home Point inside the cap wins over a guide, so a city walk spends its one detour on the crystal.
+// The guide is chosen when no unregistered crystal fits. The extra time is a straight line, same as the hop estimate.
+void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
+{
+    walk.touch.phase = TouchPhase::Done;
+    if (PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    const auto  zone = static_cast<uint16>(PChar->getZone());
+    const float cap  = static_cast<float>(moveDetourMinutes()) * 60.0f;
+    const auto* PGuide = guideRow(zone);
+
+    struct Best
+    {
+        bool   ok{};
+        float  extra{};
+        uint32 id{};
+        uint16 targid{};
+        uint8  index{};
+        uint8  bit{};
+        uint8  set{};
+    };
+    Best crystal;
+    Best guide;
+
+    PChar->loc.zone->ForEachNpc([&](CNpcEntity* PNpc) {
+        if (PNpc == nullptr || PNpc->status != xi::Status::Normal || PNpc->contentDisabled() || PNpc->PAI == nullptr || !PNpc->PAI->IsSpawned())
+        {
+            return;
+        }
+        const auto& name = PNpc->getName();
+        const auto  local = homeNumber(name);
+        const bool  isGuide = name == "Survival_Guide";
+        if (local < 0 && !isGuide)
+        {
+            return;
+        }
+        uint8 index = 0;
+        uint8 bit   = 0;
+        uint8 set   = 0;
+        if (local >= 0)
+        {
+            const auto found = crystalIndex(zone, local);
+            if (found < 0)
+            {
+                return;
+            }
+            index = static_cast<uint8>(found);
+            bit   = static_cast<uint8>(index % 32);
+            set   = static_cast<uint8>(index / 32);
+            if (holdsBit(PChar->teleport.homepoint.access, bit, set))
+            {
+                return;
+            }
+        }
+        else
+        {
+            if (PGuide == nullptr || holdsBit(PChar->teleport.survival.access, PGuide->bit, PGuide->set))
+            {
+                return;
+            }
+            bit = PGuide->bit;
+            set = PGuide->set;
+        }
+        if (crowded(PChar, PNpc->loc.p))
+        {
+            return;
+        }
+        const float extra = walkSeconds(PChar, PChar->loc.p, PNpc->loc.p) + walkSeconds(PChar, PNpc->loc.p, hop.origin) -
+                            walkSeconds(PChar, PChar->loc.p, hop.origin);
+        if (extra > cap)
+        {
+            return;
+        }
+        auto& best = local >= 0 ? crystal : guide;
+        if (best.ok && extra >= best.extra)
+        {
+            return;
+        }
+        best.ok      = true;
+        best.extra   = extra;
+        best.id      = PNpc->id;
+        best.targid  = PNpc->targid;
+        best.index   = index;
+        best.bit     = bit;
+        best.set     = set;
+    });
+
+    const Best* picked = crystal.ok ? &crystal : (guide.ok ? &guide : nullptr);
+    if (picked == nullptr)
+    {
+        return;
+    }
+    walk.touch.phase  = TouchPhase::Going;
+    walk.touch.guide  = !crystal.ok;
+    walk.touch.npcId  = picked->id;
+    walk.touch.targid = picked->targid;
+    walk.touch.index  = picked->index;
+    walk.touch.bit    = picked->bit;
+    walk.touch.set    = picked->set;
+}
+
+// True while this tick belongs to the detour. A give-up or a missed menu returns false and the hop continues.
+auto detour(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, const Edge& hop, const timer::time_point tick) -> bool
+{
+    if (walk.touch.at != walk.at)
+    {
+        const auto hopAt = walk.at;
+        walk.touch       = Touch{};
+        walk.touch.at    = hopAt;
+    }
+    if (walk.touch.phase == TouchPhase::None)
+    {
+        if (!moveTouchOn() || bot == nullptr || packets == nullptr)
+        {
+            walk.touch.phase = TouchPhase::Done;
+        }
+        else
+        {
+            chooseTouch(walk, PChar, hop);
+        }
+    }
+    if (walk.touch.phase == TouchPhase::Done || bot == nullptr || packets == nullptr)
+    {
+        return false;
+    }
+
+    auto* PNpc = dynamic_cast<CNpcEntity*>(PChar->GetEntity(walk.touch.targid, TYPE_NPC));
+    if (PNpc == nullptr || PNpc->id != walk.touch.npcId)
+    {
+        walk.touch.phase = TouchPhase::Done;
+        return false;
+    }
+
+    const auto* access = touchBits(PChar, walk.touch);
+    if (walk.touch.phase == TouchPhase::Waiting)
+    {
+        // The menu has to be closed before the home-point check. Option 0 is what closes it.
+        if (PChar->isInEvent())
+        {
+            declineTouchMenu(*bot, *packets, PChar);
+            if (PChar->isInEvent())
+            {
+                if (walk.touch.talked != timer::time_point{} && tick - walk.touch.talked >= kTouchWait)
+                {
+                    walk.touch.phase = TouchPhase::Done;
+                    return false;
+                }
+                stand(PChar);
+                return true;
+            }
+        }
+        // The menu is closed. Log a registration only when this talk set the bit.
+        const bool registered = !walk.touch.held && holdsBit(access, walk.touch.bit, walk.touch.set);
+        if (registered || walk.touch.menu)
+        {
+            noteTouch(PChar, walk.touch, registered);
+            walk.touch.phase = TouchPhase::Done;
+            return false;
+        }
+        if (walk.touch.talked != timer::time_point{} && tick - walk.touch.talked >= kTouchWait)
+        {
+            walk.touch.phase = TouchPhase::Done;
+            return false;
+        }
+        stand(PChar);
+        return true;
+    }
+
+    if (crowded(PChar, PNpc->loc.p))
+    {
+        walk.touch.phase = TouchPhase::Done;
+        return false;
+    }
+    if (distance(PChar->loc.p, PNpc->loc.p) > kCrowd)
+    {
+        const auto label = walk.touch.guide ? std::string_view("a survival guide") : std::string_view("a crystal");
+        const auto goal  = guardWalk(PChar, PNpc->loc.p, kLineStand, tick, label);
+        if (!goal)
+        {
+            walk.touch.phase = TouchPhase::Done;
+            return false;
+        }
+        moveToward(PChar, *goal, kLineStand, tick);
+        return true;
+    }
+
+    const bool had = holdsBit(access, walk.touch.bit, walk.touch.set);
+    walk.touch.held      = had;
+    walk.touch.home      = PChar->profile.home_point;
+    walk.touch.wasZoning = PChar->requestedZoneChange;
+    walk.touch.talked    = tick;
+    sendTouchTalk(*bot, *packets, PNpc);
+    const bool opened = PChar->isInEvent();
+    walk.touch.menu   = opened;
+    if (opened)
+    {
+        declineTouchMenu(*bot, *packets, PChar);
+    }
+    // Still inside the menu: stand. The next think's event hook answers option 0, then this hop notices the bit.
+    if (PChar->isInEvent())
+    {
+        walk.touch.phase = TouchPhase::Waiting;
+        stand(PChar);
+        return true;
+    }
+    const bool registered = !had && holdsBit(touchBits(PChar, walk.touch), walk.touch.bit, walk.touch.set);
+    if (registered || opened)
+    {
+        noteTouch(PChar, walk.touch, registered);
+        walk.touch.phase = TouchPhase::Done;
+        return false;
+    }
+    walk.touch.phase = TouchPhase::Waiting;
+    stand(PChar);
+    return true;
+}
+
 } // namespace
 
 void dropRoute(const uint32 charId)
@@ -624,7 +1278,17 @@ void dropRoute(const uint32 charId)
     gWalks.erase(charId);
 }
 
-auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_point tick, const std::string_view what) -> RouteMove
+auto routeTouchMenu(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->currentEvent == nullptr || PChar->currentEvent->targetEntity == nullptr)
+    {
+        return false;
+    }
+    const auto& name = PChar->currentEvent->targetEntity->getName();
+    return name == "Survival_Guide" || name.compare(0, 10, "HomePoint#") == 0;
+}
+
+auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_point tick, const std::string_view what, Bot* bot, PacketSystem* packets) -> RouteMove
 {
     if (PChar == nullptr)
     {
@@ -715,6 +1379,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             walk.replanned  = false;
             walk.hadFailure = false;
             walk.search.reset();
+            resetTouch(walk);
             return RouteMove::Moving;
         }
 
@@ -726,6 +1391,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             {
                 walk.started = tick;
             }
+        }
+        if (detour(walk, PChar, bot, packets, hop, tick))
+        {
+            return RouteMove::Moving;
         }
         if (walk.backing)
         {

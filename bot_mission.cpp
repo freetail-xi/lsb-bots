@@ -1043,7 +1043,7 @@ void dropSide(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     bot.activity = Activity::None;
 }
 
-auto goTo(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const uint16 zoneId, const position_t& pos, const float within) -> Step
+auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint16 zoneId, const position_t& pos, const float within) -> Step
 {
     auto& trip = *bot.mission;
     const auto zone = static_cast<xi::ZoneId>(zoneId);
@@ -1066,7 +1066,7 @@ auto goTo(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const uint
         if (moveMissionsOn())
         {
             // The 30 second wait below is only the zone change. The walk may take the hop cap.
-            const auto step = routeToZone(PChar, zone, tick, "mission");
+            const auto step = routeToZone(PChar, zone, tick, "mission", &bot, &packets);
             if (step == RouteMove::Failed)
             {
                 stopTrip(bot, tick, "no path");
@@ -1808,13 +1808,13 @@ auto approachCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     }
     if (circle.parent == 0)
     {
-        return goTo(bot, PChar, tick, circle.zone, door, kStand);
+        return goTo(bot, packets, PChar, tick, circle.zone, door, kStand);
     }
     const auto parent = static_cast<xi::ZoneId>(circle.parent);
     const auto line   = spotAt(circle.lx, circle.ly, circle.lz);
     if (PChar->getZone() != parent)
     {
-        return goTo(bot, PChar, tick, circle.parent, line, 4.0f);
+        return goTo(bot, packets, PChar, tick, circle.parent, line, 4.0f);
     }
     if (zoning(PChar))
     {
@@ -1868,7 +1868,7 @@ auto approachMap(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     const auto line   = spotAt(map.lx, map.ly, map.lz);
     if (PChar->getZone() != parent)
     {
-        return goTo(bot, PChar, tick, map.parent, line, 4.0f);
+        return goTo(bot, packets, PChar, tick, map.parent, line, 4.0f);
     }
     if (zoning(PChar))
     {
@@ -1973,6 +1973,12 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     }
 
     const auto eventId = PChar->currentEvent->eventId;
+    // A crystal or guide the walk talked to. Option 0 is not "set home point" and not a warp.
+    if (moveTouchOn() && routeTouchMenu(PChar))
+    {
+        endCutscene(bot, packets, PChar, 0);
+        return true;
+    }
     // 32001: Battlefield:onEventFinishWin (battlefield.lua:952) and BattlefieldMission:onEventFinishWin
     // (:1488) do not read the option. The mission handlers check battlefieldWin and the status.
     // 32002: onEventFinishLeave (:980) calls leaveBattlefield(1) and does not read the option.
@@ -2177,7 +2183,7 @@ auto walkNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     trip.option     = fact.option;
     const auto within = fact.gate == 6 ? 0.8f : kStand;
     const auto* map   = mapFor(zone);
-    const auto  step  = map != nullptr ? approachMap(bot, packets, PChar, tick, *map, at) : goTo(bot, PChar, tick, zone, at, within);
+    const auto  step  = map != nullptr ? approachMap(bot, packets, PChar, tick, *map, at) : goTo(bot, packets, PChar, tick, zone, at, within);
     if (step != Step::Arrived)
     {
         return true;
@@ -2207,7 +2213,7 @@ auto walkGuard(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     return walkNpc(bot, packets, PChar, tick, asNpc, guard->zone, spotAt(guard->x, guard->y, guard->z), guard->npc, trade);
 }
 
-auto walkArea(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+auto walkArea(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
 {
     auto& trip = *bot.mission;
     trip.expectCsid = fact.csid;
@@ -2215,7 +2221,7 @@ auto walkArea(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const 
     auto outside = spotAt(fact.x, fact.y, fact.z + 12.0f);
     if (!trip.registered)
     {
-        const auto step = goTo(bot, PChar, tick, fact.zone, outside, kStand);
+        const auto step = goTo(bot, packets, PChar, tick, fact.zone, outside, kStand);
         if (step == Step::Arrived)
         {
             trip.registered = true;
@@ -2223,7 +2229,7 @@ auto walkArea(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const 
         }
         return true;
     }
-    const auto step = goTo(bot, PChar, tick, fact.zone, spotAt(fact.x, fact.y, fact.z), kStand);
+    const auto step = goTo(bot, packets, PChar, tick, fact.zone, spotAt(fact.x, fact.y, fact.z), kStand);
     if (step != Step::Arrived)
     {
         return true;
@@ -2311,7 +2317,7 @@ auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     if (PChar->getZone() != dest)
     {
-        goTo(bot, PChar, tick, fact.zone, at, kStand);
+        goTo(bot, packets, PChar, tick, fact.zone, at, kStand);
         return true;
     }
     trip.leftAt = {};
@@ -2515,7 +2521,7 @@ auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         {
             return true;
         }
-        const auto step = goTo(bot, PChar, tick, fact.zone, spotAt(fact.x, fact.y, fact.z), kStand);
+        const auto step = goTo(bot, packets, PChar, tick, fact.zone, spotAt(fact.x, fact.y, fact.z), kStand);
         if (step == Step::Arrived && !trip.farmNoted)
         {
             ShowInfoFmt("bots: {} mission waiting on battlefield", bot.name);
@@ -2612,7 +2618,7 @@ auto shadowCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     return false;
 }
 
-auto walkFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, CCharEntity* needy) -> bool
+auto walkFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, CCharEntity* needy) -> bool
 {
     auto& trip = *bot.mission;
     const auto item = missingItem(needy != nullptr ? needy : PChar, fact);
@@ -2674,7 +2680,7 @@ auto walkFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const 
         trip.mobId = spot->mobId;
     }
     trip.farmNoted = false;
-    const auto step = goTo(bot, PChar, tick, static_cast<uint16>(spot->zone), spot->pos, 20.0f);
+    const auto step = goTo(bot, packets, PChar, tick, static_cast<uint16>(spot->zone), spot->pos, 20.0f);
     if (step != Step::Arrived)
     {
         return true;
@@ -2732,7 +2738,7 @@ auto outsiderOn(CCharEntity* PChar, CBattleEntity* mob) -> bool
     return false;
 }
 
-auto walkNm(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+auto walkNm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
 {
     auto&      trip = *bot.mission;
     const auto camp = spotAt(fact.x, fact.y, fact.z);
@@ -2743,7 +2749,7 @@ auto walkNm(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms
         {
             return false;
         }
-        goTo(bot, PChar, tick, fact.zone, camp, 20.0f);
+        goTo(bot, packets, PChar, tick, fact.zone, camp, 20.0f);
         return true;
     }
     auto*      mob    = livingMob(PChar, fact.npc);
@@ -2758,14 +2764,14 @@ auto walkNm(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms
         }
         auto away = camp;
         away.x += 20.0f;
-        goTo(bot, PChar, tick, fact.zone, away, kStand);
+        goTo(bot, packets, PChar, tick, fact.zone, away, kStand);
         return true;
     }
     if (fighting(PChar) || bot.focusTarget != 0)
     {
         return false;
     }
-    const auto step = goTo(bot, PChar, tick, fact.zone, camp, 20.0f);
+    const auto step = goTo(bot, packets, PChar, tick, fact.zone, camp, 20.0f);
     if (step != Step::Arrived)
     {
         return true;
@@ -2815,7 +2821,7 @@ auto copperQuadav(CCharEntity* PChar) -> CMobEntity*
     return best;
 }
 
-auto walkSlay(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+auto walkSlay(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
 {
     auto&      trip = *bot.mission;
     const auto camp = spotAt(fact.x, fact.y, fact.z);
@@ -2826,7 +2832,7 @@ auto walkSlay(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const 
         {
             return false;
         }
-        goTo(bot, PChar, tick, fact.zone, camp, 20.0f);
+        goTo(bot, packets, PChar, tick, fact.zone, camp, 20.0f);
         return true;
     }
     auto*      mob    = copperQuadav(PChar);
@@ -2841,14 +2847,14 @@ auto walkSlay(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const 
         }
         auto away = camp;
         away.x += 20.0f;
-        goTo(bot, PChar, tick, fact.zone, away, kStand);
+        goTo(bot, packets, PChar, tick, fact.zone, away, kStand);
         return true;
     }
     if (fighting(PChar) || bot.focusTarget != 0)
     {
         return false;
     }
-    const auto step = goTo(bot, PChar, tick, fact.zone, camp, 20.0f);
+    const auto step = goTo(bot, packets, PChar, tick, fact.zone, camp, 20.0f);
     if (step != Step::Arrived)
     {
         return true;
@@ -2909,7 +2915,7 @@ auto walkShop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
 {
     auto& trip = *bot.mission;
     const auto at = spotAt(fact.x, fact.y, fact.z);
-    const auto step = goTo(bot, PChar, tick, fact.zone, at, kStand);
+    const auto step = goTo(bot, packets, PChar, tick, fact.zone, at, kStand);
     if (step != Step::Arrived)
     {
         return true;
@@ -3069,11 +3075,11 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
 
     if (fact.kind == ms::Kind::Nm)
     {
-        return walkNm(bot, PChar, tick, fact);
+        return walkNm(bot, packets, PChar, tick, fact);
     }
     if (fact.kind == ms::Kind::Slay)
     {
-        return walkSlay(bot, PChar, tick, fact);
+        return walkSlay(bot, packets, PChar, tick, fact);
     }
     if (fact.kind == ms::Kind::Farm)
     {
@@ -3086,7 +3092,7 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 break;
             }
         }
-        return walkFarm(bot, PChar, tick, fact, needy);
+        return walkFarm(bot, packets, PChar, tick, fact, needy);
     }
     if (fact.kind == ms::Kind::Bcnm || (fact.kind == ms::Kind::Wait && circleOn))
     {
@@ -3110,7 +3116,7 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         case ms::Kind::Shop:
             return walkShop(bot, packets, PChar, tick, fact);
         case ms::Kind::Area:
-            return walkArea(bot, PChar, tick, fact);
+            return walkArea(bot, packets, PChar, tick, fact);
         case ms::Kind::ZoneIn:
             return walkZoneIn(bot, packets, PChar, tick, fact);
         case ms::Kind::Gizmo:
@@ -3694,7 +3700,7 @@ auto walkRank(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
         return true;
     }
     dropSide(bot, packets, tick);
-    const auto step = goTo(bot, PChar, tick, guard->zone, spotAt(guard->x, guard->y, guard->z), kStand);
+    const auto step = goTo(bot, packets, PChar, tick, guard->zone, spotAt(guard->x, guard->y, guard->z), kStand);
     if (step != Step::Arrived || !bot.mission)
     {
         return true;

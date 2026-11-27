@@ -553,7 +553,7 @@ auto runTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 }
             }
             // The 30 second wait above is only the zone change. The walk may take the hop cap.
-            const auto step = routeToZone(PChar, trip.zone, tick, "hourglass");
+            const auto step = routeToZone(PChar, trip.zone, tick, "hourglass", &bot, &packets);
             if (step == RouteMove::Failed)
             {
                 fail(bot, tick, "no path");
@@ -700,6 +700,12 @@ auto hourglassFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
     }
     const auto zone    = PChar->getZone();
     const auto eventId = PChar->currentEvent->eventId;
+    // A crystal or guide the walk talked to. Option 0 leaves the death homepoint where it was.
+    if (moveTouchOn() && routeTouchMenu(PChar))
+    {
+        endCutscene(bot, packets, PChar, 0);
+        return true;
+    }
     const bool unlock  = zone == xi::ZoneId::Xarcabard && eventId == kXarcabardCs;
     const bool vial    = eventId != 0 && eventId == vialEvent(zone);
     const bool buy     = eventId != 0 && eventId == buyEvent(zone);
