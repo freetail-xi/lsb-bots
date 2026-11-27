@@ -151,6 +151,7 @@ xi.settings.bots =
     MISSION_ABROAD         = false, -- 2-1 and Journey Abroad talks and trades, stopping at the foreign BCNM. Needs MISSIONS and MISSION_RANK
     MISSION_CHECK_SECONDS = 30, -- How often a key bot looks for its next mission step. A trip already walking still moves every tick
     MISSION_BCNM           = false, -- Burning-circle registration, the fight, and the win. Needs MISSIONS. With MISSION_ABROAD, 2-3 can finish
+    MISSION_TO_RANK6       = false, -- 3-1 through 5-2, through rank 6. Needs MISSIONS, MISSION_RANK, MISSION_ABROAD, and MISSION_BCNM
     LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
 
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.
