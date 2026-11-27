@@ -114,6 +114,7 @@ std::map<uint32, timer::time_point>                          jpOnlyAt;      // r
 std::map<uint32, timer::time_point>                          jpOkUntil;     // real player char id -> Japanese ask expires
 std::map<uint32, std::set<std::string>>                      jpOutgoing;    // leader char id -> real players waiting on a JP invite
 std::map<uint32, std::string>                                jpRoomFor;     // leader char id -> player to kick a bot for
+std::map<uint32, timer::time_point>                          jpRoomSince;   // leader char id -> when that kick went out
 std::map<uint32, uint8>                                      jpReplyKind;   // asked bot -> 1 invite coming, 2 party full
 
 struct JpInvitePlan
@@ -871,6 +872,16 @@ void worker()
             if (!text)
             {
                 continue;
+            }
+            // The line has to match the invite. A promise to invite when nobody was queued, or a
+            // "party is full" line when an invite is queued, is the wrong outcome.
+            if (request.japanese && request.jpSituation == 1 && text->find("いっぱい") != std::string::npos)
+            {
+                text = jpFallback(1);
+            }
+            else if (request.japanese && request.jpSituation == 2 && text->find("招待") != std::string::npos)
+            {
+                text = jpFallback(2);
             }
 
             // Roughly typing speed.
@@ -2051,25 +2062,6 @@ auto levelNear(const CCharEntity* PChar, const std::string& name) -> bool
     return fitsBand(center, lo, hi, level);
 }
 
-auto partyIsFull(const CCharEntity* PChar) -> bool
-{
-    return PChar != nullptr && PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
-}
-
-// Solo, or the leader of a party that still has a slot. Trusts and a sixth member both count as full.
-auto canLeadInvite(const CCharEntity* PChar) -> bool
-{
-    if (PChar == nullptr)
-    {
-        return false;
-    }
-    if (PChar->PParty == nullptr)
-    {
-        return true;
-    }
-    return PChar->PParty->GetLeader() == PChar && !partyIsFull(PChar);
-}
-
 // AL's spare: some pool character in the party who is not the leader. A real player is never that.
 auto hasSpareBot(const CCharEntity* PChar) -> bool
 {
@@ -2128,6 +2120,13 @@ void queueOn(std::vector<Bot>& online, Bot& leader, const std::string& player, c
     if (makeRoom)
     {
         jpRoomFor[leader.charId] = player;
+        // The 10s wait starts when this kick goes out, not from an earlier one.
+        jpRoomSince.erase(leader.charId);
+    }
+    else if (const auto room = jpRoomFor.find(leader.charId); room != jpRoomFor.end() && room->second == player)
+    {
+        jpRoomFor.erase(room);
+        jpRoomSince.erase(leader.charId);
     }
 }
 
@@ -2156,58 +2155,53 @@ auto queueJpInvite(std::vector<Bot>& online, Bot& asked, const std::string& play
         }
     }
 
-    const bool askedFull = partyIsFull(PAsked);
-    if (!askedFull && askedLeader != nullptr && canLeadInvite(askedLeader->entity()))
+    // Own party first, when it has a free slot. Zoning still does not count. An event zone does:
+    // only a handoff target is skipped for standing in one.
+    if (askedLeader != nullptr && jpOpenSlots(*askedLeader, true) > 0)
     {
         queueOn(online, *askedLeader, player, false);
         return JpInvitePlan{ true, false };
     }
 
-    Bot* withParty = nullptr;
-    Bot* solo      = nullptr;
+    Bot* best  = nullptr;
+    int  slots = 0;
     for (auto& bot : online)
     {
-        if (!bot.jpBot)
+        if (askedLeader != nullptr && bot.charId == askedLeader->charId)
         {
             continue;
         }
-        if (askedFull && askedLeader != nullptr && bot.charId == askedLeader->charId)
+        const int open = jpOpenSlots(bot);
+        if (open > slots)
         {
-            continue;
-        }
-        auto* PChar = bot.entity();
-        if (!canLeadInvite(PChar))
-        {
-            continue;
-        }
-        if (PChar->PParty != nullptr)
-        {
-            withParty = &bot;
-            break;
-        }
-        if (solo == nullptr)
-        {
-            solo = &bot;
+            slots = open;
+            best  = &bot;
         }
     }
-    if (Bot* pick = withParty != nullptr ? withParty : solo)
+    if (best != nullptr)
     {
-        queueOn(online, *pick, player, false);
+        queueOn(online, *best, player, false);
+        ShowInfoFmt("bots: jp {} handed to {}", player, best->name);
         return JpInvitePlan{ true, false };
     }
 
-    if (askedLeader != nullptr && hasSpareBot(askedLeader->entity()))
+    auto* PLead = askedLeader != nullptr ? askedLeader->entity() : nullptr;
+    if (askedLeader != nullptr && PLead != nullptr && !charZoning(PLead) && hasSpareBot(PLead))
     {
         queueOn(online, *askedLeader, player, true);
         return JpInvitePlan{ true, false };
     }
 
     const char* reason = "every jp party is full";
-    if (askedLeader == nullptr)
+    if (askedLeader == nullptr || PLead == nullptr)
     {
         reason = "leader not here";
     }
-    else if (!hasSpareBot(askedLeader->entity()))
+    else if (charZoning(PLead))
+    {
+        reason = "leader is zoning";
+    }
+    else if (!hasSpareBot(PLead))
     {
         reason = "no bot to drop";
     }
@@ -2867,8 +2861,58 @@ auto jpTakeRoom(const uint32 charId, const std::string& name) -> bool
     return true;
 }
 
+void jpHoldRoom(const uint32 charId, const std::string& name)
+{
+    jpRoomFor[charId]   = name;
+    jpRoomSince[charId] = timer::now();
+}
+
+auto jpRoomWaiting(const uint32 charId, const std::string& name) -> bool
+{
+    return jpRoomSince.contains(charId) && jpRoomPending(charId, name);
+}
+
+auto jpRoomWaitOver(const uint32 charId) -> bool
+{
+    const auto it = jpRoomSince.find(charId);
+    return it != jpRoomSince.end() && timer::now() - it->second >= std::chrono::seconds(10);
+}
+
+void jpEndRoomWait(const uint32 charId)
+{
+    jpRoomSince.erase(charId);
+}
+
+auto passJpInvite(std::vector<Bot>& online, Bot& from, const std::string& player) -> bool
+{
+    Bot* best  = nullptr;
+    int  slots = 0;
+    for (auto& bot : online)
+    {
+        if (bot.charId == from.charId)
+        {
+            continue;
+        }
+        const int open = jpOpenSlots(bot);
+        if (open > slots)
+        {
+            slots = open;
+            best  = &bot;
+        }
+    }
+    if (best == nullptr)
+    {
+        return false;
+    }
+    queueOn(online, *best, player, false);
+    jpEndRoomWait(from.charId);
+    ShowInfoFmt("bots: jp {} handed to {}", player, best->name);
+    return true;
+}
+
 void jpClearInvite(const uint32 charId, const std::string& name)
 {
+    jpEndRoomWait(charId);
     if (const auto it = jpOutgoing.find(charId); it != jpOutgoing.end())
     {
         it->second.erase(name);

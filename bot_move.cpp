@@ -250,13 +250,17 @@ auto clearPath(CCharEntity* PChar) -> void
 // On the mesh, or the nearest mesh point within 5 yalms and on this floor. Empty when it should be dropped.
 auto snapPoint(CZone* PZone, position_t pos) -> std::optional<position_t>
 {
+    if (!positionOk(pos))
+    {
+        return std::nullopt;
+    }
     auto* mesh = PZone != nullptr ? PZone->navMesh() : nullptr;
     if (mesh == nullptr || mesh->validPosition(pos))
     {
         return pos;
     }
     const auto near = mesh->findClosestValidPoint(pos);
-    if (!near || distance(*near, pos) > kSnapWithin || std::fabs(near->y - pos.y) > 4.0f)
+    if (!near || !positionOk(*near) || distance(*near, pos) > kSnapWithin || std::fabs(near->y - pos.y) > 4.0f)
     {
         return std::nullopt;
     }
@@ -323,8 +327,26 @@ void settle(Bot& bot)
         return;
     }
 
-    PChar->loc.p.y = pathGuard() ? groundNearest(PChar->loc.zone, PChar->loc.p) : groundBelow(PChar->loc.zone, PChar->loc.p);
-    bot.settledAt  = PChar->loc.p;
+    const float y = pathGuard() ? groundNearest(PChar->loc.zone, PChar->loc.p) : groundBelow(PChar->loc.zone, PChar->loc.p);
+    position_t  next = PChar->loc.p;
+    next.y           = y;
+    if (!positionOk(next))
+    {
+        noteBadPosition(PChar, next, "ground");
+        if (positionOk(bot.home))
+        {
+            PChar->loc.p.y = bot.home.y;
+        }
+        else if (positionOk(PChar->profile.home_point.p))
+        {
+            PChar->loc.p.y = PChar->profile.home_point.p.y;
+        }
+    }
+    else
+    {
+        PChar->loc.p.y = y;
+    }
+    bot.settledAt = PChar->loc.p;
     PChar->updatemask |= UPDATE_POS;
 }
 
@@ -356,7 +378,7 @@ auto ringAround(CCharEntity* PChar, const position_t& around) -> position_t
         if (mesh != nullptr && !mesh->validPosition(spot))
         {
             const auto near = mesh->findClosestValidPoint(spot);
-            if (!near || distance(*near, spot) > kSnapWithin || std::fabs(near->y - around.y) > 4.0f)
+            if (!near || !positionOk(*near) || distance(*near, spot) > kSnapWithin || std::fabs(near->y - around.y) > 4.0f)
             {
                 continue;
             }

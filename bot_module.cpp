@@ -2491,16 +2491,24 @@ class BotModule : public CPPModule
             return false;
         }
 
-        // Published only after this process has dropped the character, so the other map cannot load them twice.
-        const auto toPort = bots::zonePort(zone);
-        if (toPort == 0 || toPort == bots::mapPort())
+        auto       dest = zone;
+        position_t at   = pos;
+        if (!bots::keepPosition(PChar, at, dest, "handoff"))
         {
-            ShowErrorFmt("bots: could not hand {} to map {} (zone {})", bot.name, toPort, static_cast<uint16>(zone));
+            ShowErrorFmt("bots: could not hand {} off (bad position)", bot.name);
             return false;
         }
 
-        PChar->loc.p           = pos;
-        PChar->loc.destination = zone;
+        // Published only after this process has dropped the character, so the other map cannot load them twice.
+        const auto toPort = bots::zonePort(dest);
+        if (toPort == 0 || toPort == bots::mapPort())
+        {
+            ShowErrorFmt("bots: could not hand {} to map {} (zone {})", bot.name, toPort, static_cast<uint16>(dest));
+            return false;
+        }
+
+        PChar->loc.p           = at;
+        PChar->loc.destination = dest;
         PChar->m_moghouseID    = 0;
         if (PChar->status != xi::Status::Disappear)
         {
@@ -2517,7 +2525,7 @@ class BotModule : public CPPModule
             petutils::DespawnPet(PChar);
         }
 
-        const auto prev = PChar->loc.zone != nullptr ? PChar->getZone() : zone;
+        const auto prev = PChar->loc.zone != nullptr ? PChar->getZone() : dest;
         // Not Shutdown: a logout would delete the party row. Zoning keeps it for the other map.
         if (PChar->loc.zone != nullptr)
         {
@@ -2526,7 +2534,7 @@ class BotModule : public CPPModule
 
         db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
                          "WHERE charid = ?",
-                         zone, prev, pos.x, pos.y, pos.z, pos.rotation, bot.charId);
+                         dest, prev, at.x, at.y, at.z, at.rotation, bot.charId);
 
         bots::breakCamp(PChar);
         bots::dropOuting(bot.charId);
@@ -2559,20 +2567,20 @@ class BotModule : public CPPModule
         // Then retarget the row. A delete would cascade accounts_parties before the other map can reload it.
         bot.session->PChar.reset();
 
-        const auto ipp = IPP(zoneutils::GetZoneIPP(zone));
+        const auto ipp = IPP(zoneutils::GetZoneIPP(dest));
         db::preparedStmt("UPDATE accounts_sessions SET server_addr = ?, server_port = ? WHERE charid = ?",
                          ipp.getIP(), ipp.getPort(), bot.charId);
 
-        if (!bots::noteHandoff(bot.charId, zone, toPort))
+        if (!bots::noteHandoff(bot.charId, dest, toPort))
         {
             // Not published. Drop the session (that cascade is wanted) and the claim.
             db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
-            ShowErrorFmt("bots: could not hand {} to map {} (zone {})", bot.name, toPort, static_cast<uint16>(zone));
+            ShowErrorFmt("bots: could not hand {} to map {} (zone {})", bot.name, toPort, static_cast<uint16>(dest));
             bots::releaseBot(bot.charId);
             return true;
         }
 
-        ShowInfoFmt("bots: {} handed to map {} (zone {})", bot.name, toPort, static_cast<uint16>(zone));
+        ShowInfoFmt("bots: {} handed to map {} (zone {})", bot.name, toPort, static_cast<uint16>(dest));
         return true;
     }
 
