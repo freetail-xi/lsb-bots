@@ -1731,8 +1731,8 @@ class BotModule : public CPPModule
             const auto eligible = [&](bots::Bot& candidate, const bool otherZone)
             {
                 auto* PCand = candidate.entity();
-                if (PCand == nullptr || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || !sameSide(candidate, PChar->id) ||
-                    PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
+                if (PCand == nullptr || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || candidate.mission || !sameSide(candidate, PChar->id) ||
+                    PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
                     bots::recruitByLeader(candidate.charId) != nullptr || pending.contains(candidate.name) ||
                     !bots::fitsBand(rec->center, lo, hi, static_cast<int>(PCand->GetMLevel())))
                 {
@@ -1816,6 +1816,11 @@ class BotModule : public CPPModule
                     pick = pickRole(folded, away, static_cast<int>(rec->center), lo, hi);
                 }
             }
+            if (pick != nullptr && (pick->mission || bots::charZoning(pick->entity()) || bots::groupedWith(PChar, pick->charId)))
+            {
+                // Already in this party (including mid-zone, when PParty is null) or still on a mission trip.
+                pick = nullptr;
+            }
             if (pick != nullptr)
             {
                 bot->invites.push_back(pick->name);
@@ -1830,8 +1835,8 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             auto* PChar = bot.entity();
-            if (PChar == nullptr || bot.citizen || bot.egFarm || bot.withPlayer || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
-                PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
+            if (PChar == nullptr || bot.citizen || bot.egFarm || bot.withPlayer || bot.mission || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
+                PChar->requestedZoneChange || PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {
                 continue;
             }

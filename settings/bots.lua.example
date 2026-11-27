@@ -144,6 +144,7 @@ xi.settings.bots =
     MISSION_RANK           = false, -- After rank 2, key bots trade crystals to the home gate guard until the next mission's rank bar. Needs MISSIONS
     MISSION_RANK_FARM_MINUTES = 60, -- Minutes to hunt for a crystal before a key bot goes back to normal play for an hour
     MISSION_ABROAD         = false, -- 2-1 and Journey Abroad talks and trades, stopping at the foreign BCNM. Needs MISSIONS and MISSION_RANK
+    MISSION_CHECK_SECONDS = 30, -- How often a key bot looks for its next mission step. A trip already walking still moves every tick
     LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
 
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.

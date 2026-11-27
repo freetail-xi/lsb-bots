@@ -47,6 +47,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,7 +64,10 @@ constexpr float  kStand        = 4.0f;
 constexpr float  kPlayerGap    = 6.0f;
 constexpr auto   kEventWait    = std::chrono::seconds(30);
 constexpr auto   kPlayerWait   = std::chrono::seconds(60);
-constexpr auto   kCheckGap     = std::chrono::minutes(1);
+auto checkGap() -> std::chrono::seconds
+{
+    return std::chrono::seconds(missionCheckSeconds());
+}
 constexpr auto   kEntryGrace   = std::chrono::seconds(60);
 
 // The order is the chain. The header only holds facts.
@@ -223,13 +228,13 @@ void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why
 {
     ShowInfoFmt("bots: {} mission stopped: {}", bot.name, why);
     dropTrip(bot);
-    bot.missionNext = tick + kCheckGap;
+    bot.missionNext = tick + checkGap();
 }
 
 void backoff(Bot& bot, const timer::time_point tick)
 {
     dropTrip(bot);
-    bot.missionNext = tick + kCheckGap;
+    bot.missionNext = tick + checkGap();
 }
 
 auto missionLog(const CCharEntity* PChar, const uint8 nation) -> const missionlog_t&
@@ -486,7 +491,7 @@ auto factAt(const ms::FactId id) -> const ms::Fact&
     return ms::kFacts[static_cast<std::size_t>(id)];
 }
 
-auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
+auto nextFactRaw(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
 {
     const auto [chain, count] = chainFor(nation);
     if (chain == nullptr)
@@ -529,6 +534,46 @@ auto factIndex(const ms::Fact* fact) -> uint16
         return 0xFFFF;
     }
     return static_cast<uint16>(fact - ms::kFacts);
+}
+
+// The chain walk reads char vars. A zone change loads a new character and would do that again
+// every tick. Same mission and status: reuse the answer until MISSION_CHECK_SECONDS.
+auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
+{
+    struct Slot
+    {
+        uint16            current{ 65535 };
+        uint8             nation{ 255 };
+        uint32            status{ 0xFFFFFFFFu };
+        uint16            fact{ 0xFFFF };
+        bool              none{ true };
+        timer::time_point at{};
+    };
+    static std::map<uint32, Slot> slots;
+    if (PChar == nullptr)
+    {
+        return nullptr;
+    }
+    const auto cur    = missionLog(PChar, nation).current;
+    const auto status = missionStatus(PChar, nation);
+    auto&      slot   = slots[PChar->id];
+    const auto now    = timer::now();
+    if (slot.at != timer::time_point{} && now < slot.at + checkGap() && slot.nation == nation && slot.current == cur && slot.status == status)
+    {
+        if (slot.none || slot.fact >= std::size(ms::kFacts))
+        {
+            return nullptr;
+        }
+        return &ms::kFacts[slot.fact];
+    }
+    const auto* fact = nextFactRaw(PChar, nation);
+    slot.at          = now;
+    slot.nation      = nation;
+    slot.current     = cur;
+    slot.status      = status;
+    slot.none        = fact == nullptr;
+    slot.fact        = factIndex(fact);
+    return fact;
 }
 
 auto missingItem(CCharEntity* PChar, const ms::Fact& fact) -> uint16
@@ -1572,15 +1617,33 @@ auto walkFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const 
     {
         return false;
     }
-    const auto spot = missionFarmSpot(PChar, item);
-    if (!spot)
+    // The spawn list is walked at most once per MISSION_CHECK_SECONDS, or when that mob is gone.
+    // The walk to the saved spot still happens every tick. Only the lookup is gated.
+    const bool cached = trip.mobId != 0 && trip.farmScan != timer::time_point{};
+    const bool mobUp  = cached && livingMob(PChar, trip.mobId) != nullptr;
+    const bool reuse  = mobUp || (cached && tick < trip.farmScan + checkGap());
+    std::optional<MissionFarmSpot> spot;
+    if (reuse)
     {
-        if (!trip.farmNoted)
+        spot = MissionFarmSpot{ trip.zone, trip.at, trip.mobId };
+    }
+    else
+    {
+        trip.farmScan = tick;
+        spot          = missionFarmSpot(PChar, item);
+        if (!spot)
         {
-            ShowInfoFmt("bots: {} mission waiting on farm {}", bot.name, item);
-            trip.farmNoted = true;
+            trip.mobId = 0;
+            if (!trip.farmNoted)
+            {
+                ShowInfoFmt("bots: {} mission waiting on farm {}", bot.name, item);
+                trip.farmNoted = true;
+            }
+            return true;
         }
-        return true;
+        trip.zone  = spot->zone;
+        trip.at    = spot->pos;
+        trip.mobId = spot->mobId;
     }
     trip.farmNoted = false;
     const auto step = goTo(bot, PChar, tick, static_cast<uint16>(spot->zone), spot->pos, 20.0f);
@@ -2553,7 +2616,7 @@ auto walkRank(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
         if (after >= need || after >= kRankFull)
         {
             dropTrip(bot);
-            bot.missionNext = tick + kCheckGap;
+            bot.missionNext = tick + checkGap();
         }
         return true;
     }
@@ -2587,7 +2650,7 @@ auto onRankPoints(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
         }
         if (!bot.mission)
         {
-            bot.missionNext = tick + kCheckGap;
+            bot.missionNext = tick + checkGap();
         }
         return false;
     }
@@ -2610,7 +2673,7 @@ auto onRankPoints(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
         }
         if (!bot.mission)
         {
-            bot.missionNext = tick + kCheckGap;
+            bot.missionNext = tick + checkGap();
         }
         return false;
     }
@@ -2742,22 +2805,9 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
-    bool peerBusy = false;
-    if (PChar->PParty != nullptr)
-    {
-        for (auto* member : PChar->PParty->members)
-        {
-            if (member == nullptr || member->id == PChar->id)
-            {
-                continue;
-            }
-            if (const auto* other = missionBot(member->id); other != nullptr && other->mission)
-            {
-                peerBusy = true;
-            }
-        }
-    }
-    if (!bot.mission && !peerBusy && bot.missionNext != timer::time_point{} && tick < bot.missionNext)
+    // No trip: one eligibility check per MISSION_CHECK_SECONDS. A party member's trip does not
+    // pull this bot through the chain every tick. The leader's trip already owns that party's zoning.
+    if (!bot.mission && bot.missionNext != timer::time_point{} && tick < bot.missionNext)
     {
         return false;
     }
@@ -2768,7 +2818,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         const bool rankOpen = bar > 0 && PChar->profile.rankpoints < bar && PChar->profile.rankpoints < kRankFull;
         if (!rankOpen && (!usable(PChar) || fighting(PChar) || bot.bazaar || bot.auction))
         {
-            bot.missionNext = tick + kCheckGap;
+            bot.missionNext = tick + checkGap();
             return false;
         }
     }

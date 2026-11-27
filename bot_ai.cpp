@@ -638,10 +638,149 @@ void moveToSpot(CCharEntity* PChar, const position_t& spot, const timer::time_po
     }
 }
 
+// A real player in this party or its alliance. A mission trip yields to them.
+auto realNear(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    const auto person = [](const CParty* PParty)
+    {
+        if (PParty == nullptr)
+        {
+            return false;
+        }
+        for (const auto* PMember : PParty->members)
+        {
+            if (PMember != nullptr && PMember->objtype == TYPE_PC && !isPoolChar(PMember->id))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (person(PChar->PParty))
+    {
+        return true;
+    }
+    if (const auto* PAlliance = PChar->PParty->m_PAlliance)
+    {
+        for (const auto* PParty : PAlliance->partyList)
+        {
+            if (person(PParty))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Zone changes in the last 30 seconds. More than four starts a 60 second hold.
+struct ZoneHop
+{
+    xi::ZoneId        zone{};
+    timer::time_point when{};
+};
+
+struct ZoneGuard
+{
+    std::vector<ZoneHop> hops;
+    timer::time_point    holdUntil{};
+    bool                 logged{};
+};
+
+std::map<uint32, ZoneGuard> zoneGuards;
+
+auto zonePlaceName(const xi::ZoneId zone) -> std::string
+{
+    if (auto* PZone = zoneutils::GetZone(zone))
+    {
+        return prettyName(PZone->getName());
+    }
+    return fmt::format("zone {}", static_cast<uint16>(zone));
+}
+
+auto zoneLoopHolding(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    const auto it = zoneGuards.find(PChar->id);
+    return it != zoneGuards.end() && it->second.holdUntil != timer::time_point{} && timer::now() < it->second.holdUntil;
+}
+
+// True when this change is the fifth (or more) in 30 seconds, or the hold is still running.
+// The bot is not moved. The line is logged once per hold.
+auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest) -> bool
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->getZone() == dest)
+    {
+        return false;
+    }
+    const auto now   = timer::now();
+    auto&      guard = zoneGuards[PChar->id];
+    if (guard.holdUntil != timer::time_point{})
+    {
+        if (now < guard.holdUntil)
+        {
+            return true;
+        }
+        guard.hops.clear();
+        guard.holdUntil = {};
+        guard.logged    = false;
+    }
+    const auto window = std::chrono::seconds(30);
+    std::erase_if(guard.hops, [&](const ZoneHop& hop) { return now - hop.when > window; });
+    guard.hops.push_back(ZoneHop{ dest, now });
+    if (guard.hops.size() <= 4)
+    {
+        return false;
+    }
+    if (!guard.logged)
+    {
+        std::string zones;
+        for (const auto& hop : guard.hops)
+        {
+            const auto name = zonePlaceName(hop.zone);
+            if (zones == name || zones.ends_with(", " + name) || zones.find(", " + name + ",") != std::string::npos)
+            {
+                continue;
+            }
+            if (!zones.empty())
+            {
+                zones += ", ";
+            }
+            zones += name;
+        }
+        ShowInfoFmt("bots: {} zone loop ({})", PChar->getName(), zones);
+        guard.logged = true;
+    }
+    guard.holdUntil = now + std::chrono::seconds(60);
+    return true;
+}
+
 void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick)
 {
     if (PLeader == nullptr || PLeader->loc.zone == nullptr || PLeader->status != xi::Status::Normal || PLeader->inMogHouse())
     {
+        return;
+    }
+
+    // A nation-mission trip owns movement until it ends. Following the party, including across a zone, waits.
+    // Follow act is the member who is not the one talking: they still follow. A real player still wins.
+    if (gEventBot != nullptr && gEventBot->entity() == PChar && gEventBot->mission && gEventBot->mission->act != MissionAct::Follow && !realNear(PChar))
+    {
+        return;
+    }
+    if (zoneLoopHolding(PChar))
+    {
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
         return;
     }
 
@@ -3103,6 +3242,7 @@ struct FarmIndex
 {
     bool                                     ready{ false };
     std::size_t                              zones{ 0 };
+    timer::time_point                        built{};
     std::map<uint16, std::vector<FarmSpawn>> byItem;
 };
 
@@ -3112,8 +3252,8 @@ auto farmDrop(const DropItem_t& item) -> bool
     return item.ItemID != 0 && item.DropRate != 0 && (item.DropType == DROP_NORMAL || item.DropType == DROP_GROUPED);
 }
 
-// Built on the first farm lookup, then again only when g_PZoneList's size changes. A later tick just compares that count.
-// A zone lazy-loading has not loaded is not in the list, so it has no mobs and is not a candidate.
+// Built on the first farm lookup. A later tick reuses it until MISSION_CHECK_SECONDS, even when a zone
+// loads and the list grows. A zone that has not loaded is not in the list, so it has no mobs and is not a candidate.
 auto farmIndex() -> const FarmIndex&
 {
     static FarmIndex index;
@@ -3122,10 +3262,16 @@ auto farmIndex() -> const FarmIndex&
     {
         return index;
     }
+    // A zone loop used to rebuild this on every tick, once per newly loaded zone. At most one rebuild per check.
+    if (index.ready && timer::now() < index.built + std::chrono::seconds(missionCheckSeconds()))
+    {
+        return index;
+    }
 
     index.byItem.clear();
     index.zones = zones;
     index.ready = true;
+    index.built = timer::now();
 
     for (auto& [zoneId, PZone] : g_PZoneList)
     {
@@ -6130,6 +6276,8 @@ void weaponSkill(Bot& bot, PacketSystem& packets, const uint16 skillId, const CB
 
 // The same request setPos makes; the zone hands the bot over on its next tick.
 // A zone another map process runs is not zoned here: that would disappear the bot with nowhere to land.
+// This does not walk to a zone line and it is not a teleport spell. The character is placed at `pos`
+// and the map moves them on the next zone tick (enterZone loads them there). Same path for a mission.
 void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos)
 {
     // (0, 0) is the default of an unset position and is usually outside the playable map. Refuse it.
@@ -6158,11 +6306,22 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos)
         const auto toPort = zonePort(zone);
         if (toPort != 0 && toPort != mapPort())
         {
+            // Five zone changes in 30 seconds is a loop. Stay here for a minute instead of zoning again.
+            if (zoneLoopBlocked(PChar, zone))
+            {
+                return;
+            }
             PChar->loc.p           = pos;
             PChar->loc.destination = zone;
             queueHandoff(PChar->id, zone, pos);
             return;
         }
+    }
+
+    // Five zone changes in 30 seconds is a loop. Stay here for a minute instead of zoning again.
+    if (zoneLoopBlocked(PChar, zone))
+    {
+        return;
     }
 
     PChar->loc.p               = pos;
@@ -6176,6 +6335,82 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos)
     {
         PChar->setPetZoningInfo();
     }
+}
+
+auto charZoning(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    return PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->status == xi::Status::Shutdown || PChar->requestedZoneChange;
+}
+
+auto groupedWith(const CCharEntity* PLeader, const uint32 charId) -> bool
+{
+    if (PLeader == nullptr || charId == 0 || PLeader->id == charId)
+    {
+        return charId != 0 && PLeader != nullptr && PLeader->id == charId;
+    }
+    const auto listed = [](const CParty* PParty, const uint32 id)
+    {
+        if (PParty == nullptr)
+        {
+            return false;
+        }
+        for (const auto* PMember : PParty->members)
+        {
+            if (PMember != nullptr && PMember->id == id)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (PLeader->PParty != nullptr)
+    {
+        if (listed(PLeader->PParty, charId))
+        {
+            return true;
+        }
+        if (const auto* PAlliance = PLeader->PParty->m_PAlliance)
+        {
+            for (const auto* PParty : PAlliance->partyList)
+            {
+                if (listed(PParty, charId))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    // Zone-in destroys the character and PopMember drops the in-memory slot. The row stays,
+    // so AddMember's INSERT hits the primary key. Any row is already a party.
+    const auto rset = db::preparedStmt("SELECT partyid, allianceid FROM accounts_parties WHERE charid = ? LIMIT 1", charId);
+    if (!rset || rset->rowsCount() == 0 || !rset->next())
+    {
+        return false;
+    }
+    const auto partyId    = rset->get<uint32>("partyid");
+    const auto allianceId = rset->get<uint32>("allianceid");
+    if (partyId == 0 && allianceId == 0)
+    {
+        return false;
+    }
+    if (PLeader->PParty == nullptr)
+    {
+        return true;
+    }
+    if (partyId != 0 && partyId == PLeader->PParty->GetPartyID())
+    {
+        return true;
+    }
+    if (allianceId != 0 && PLeader->PParty->m_PAlliance != nullptr && allianceId == PLeader->PParty->m_PAlliance->m_AllianceID)
+    {
+        return true;
+    }
+    // A row for any other party still uses this charid as the primary key, so the insert would fail the same way.
+    return true;
 }
 
 // !bot <name>: what a bot is up to and why, a line each.
@@ -6962,6 +7197,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A bot's alliance invite is accepted only from the same cohort, and only while KEY_ALLIANCE is on.
         // A real player's invite is unchanged. Trusts still have to clear before the accept below.
         bool cohortOk = true;
+        // A mission trip is not recruited into a bot party. A real player's invite still lands.
+        if (bot.mission)
+        {
+            if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); PFrom != nullptr && isPoolChar(PFrom->id))
+            {
+                cohortOk = false;
+                declineInvite(bot, packets);
+            }
+        }
+        // Accepting while this character is mid-zone inserts a party row that is already there.
+        if (charZoning(PChar))
+        {
+            cohortOk = false;
+        }
         if (allianceInvite)
         {
             const auto fromId = PChar->InvitePending.entity.UniqueNo;
@@ -7097,6 +7346,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         else if (inBand || raidSpot)
         {
+            const bool askZoning = PAsk != nullptr && charZoning(PAsk);
+            const bool askTrip   = [&]()
+            {
+                const auto* who = missionBot(joinRequest->first);
+                return who != nullptr && who->mission.has_value();
+            }();
+            if (charZoning(PChar) || askZoning || askTrip || groupedWith(PChar, joinRequest->first))
+            {
+                // Already in this party or alliance, mid-zone, or walking a mission. The invite would duplicate the row.
+            }
+            else
+            {
             // A full bot party in an alliance gives its slot to a real player, then invites them.
             const bool full = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
             const bool free = PAsk == nullptr || PAsk->PParty == nullptr;
@@ -7112,6 +7373,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
             }
             invite(bot, packets, joinRequest->first, joinRequest->second);
+            }
         }
     }
     else if (!bot.invites.empty() && (PChar->PParty == nullptr ||
@@ -7141,7 +7403,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         if (open)
         {
-            if (auto* PTarget = zoneutils::GetCharByName(name); PTarget != nullptr && PTarget->PParty == nullptr && PTarget != PChar)
+            if (auto* PTarget = zoneutils::GetCharByName(name);
+                PTarget != nullptr && PTarget != PChar && PTarget->PParty == nullptr && !charZoning(PChar) && !charZoning(PTarget) && !groupedWith(PChar, PTarget->id) &&
+                !(missionBot(PTarget->id) != nullptr && missionBot(PTarget->id)->mission))
             {
                 int lo     = static_cast<int>(PChar->GetMLevel());
                 int hi     = lo;
@@ -7185,7 +7449,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             else if (jpQueued)
             {
-                if (const auto* PTarget = zoneutils::GetCharByName(name); PTarget != nullptr && PTarget->PParty != nullptr)
+                if (const auto* PTarget = zoneutils::GetCharByName(name);
+                    PTarget != nullptr && (PTarget->PParty != nullptr || charZoning(PTarget) || groupedWith(PChar, PTarget->id) ||
+                                           (missionBot(PTarget->id) != nullptr && missionBot(PTarget->id)->mission)))
                 {
                     ShowInfoFmt("bots: jp no invite for {}: already in a party", name);
                 }
@@ -7362,7 +7628,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-        if (!bot.citizen && !company.player && !keyGather)
+    // A mission trip is the only thing that may zone this bot. The camp recruit and a head-out wait.
+    // A member whose leader is on a trip follows that leader instead of being yanked back to the camp.
+    // A real player in the party leaves this as it was: the trip already returned above.
+    bool leadMission = false;
+    if (!hourglassReal && PLeader != nullptr && PLeader != PChar)
+    {
+        if (const auto* leadBot = missionBot(PLeader->id); leadBot != nullptr && leadBot->mission && leadBot->mission->act != MissionAct::Follow)
+        {
+            leadMission = true;
+        }
+    }
+    const bool missionHolds = !hourglassReal && (bot.mission.has_value() || leadMission);
+
+    if (!bot.citizen && !company.player && !keyGather && !missionHolds)
     {
         joinOuting(bot, PChar, botIds, tick);
         // The camp was picked at an average the party has since left behind. Between fights, pick another.
@@ -7386,7 +7665,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Still in the wrong zone for the party being built, or for the camp it is recruiting at. Zone, then walk.
     // Never while walking out or back (returnUntil set): startHeadOut has already set rec->zone to the camp's,
     // and the walk is the point. Only a walk that hit its cap, or a recruit from elsewhere, is zoned.
-    if (const auto* rec = recruitFor(PChar); !company.player && !keyGather && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
+    if (const auto* rec = recruitFor(PChar); !missionHolds && !company.player && !keyGather && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
                                              !(bot.gather && bot.gather->waiting) && PChar->status == xi::Status::Normal)
     {
         const bool attacked = PTarget != nullptr && PTarget->GetBattleTarget() == PChar;
@@ -7476,7 +7755,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // The leader zones to the copied camp. Members follow, which zones to the leader once the leader is there.
-    if (bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() != bot.returnCamp->zone)
+    if (!missionHolds && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() != bot.returnCamp->zone)
     {
         if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
         {

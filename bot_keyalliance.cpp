@@ -463,7 +463,7 @@ void formAlliance(const uint8 cohort, Bot& holder, std::vector<Bot>& online, Pac
             continue;
         }
         auto* POther = bot.entity();
-        if (POther == nullptr || POther->PParty == nullptr || POther->PParty->GetLeader() != POther || POther->PParty->m_PAlliance != nullptr)
+        if (POther == nullptr || charZoning(POther) || POther->PParty == nullptr || POther->PParty->GetLeader() != POther || POther->PParty->m_PAlliance != nullptr || bot.mission)
         {
             continue;
         }
