@@ -80,7 +80,7 @@ auto shoppingOn() -> bool
 
 auto gilOf(CCharEntity* PChar) -> uint32
 {
-    auto* PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    auto* PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     const auto* PGil = PBag != nullptr ? PBag->GetItem(0) : nullptr;
     return PGil != nullptr ? PGil->getQuantity() : 0;
 }
@@ -193,7 +193,7 @@ auto fishingPiece(const uint16 id, const uint8 level, const bool rod) -> bool
 
 auto holdingFishing(CCharEntity* PChar, const bool rod) -> bool
 {
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         return false;
@@ -331,7 +331,7 @@ auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
 
 auto freeRoom(CCharEntity* PChar) -> int
 {
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     return PBag != nullptr ? static_cast<int>(PBag->GetFreeSlotsCount()) : -1;
 }
 
@@ -499,7 +499,7 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         return false;
     }
 
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         bot.shop.reset();
@@ -780,7 +780,7 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
         {
             return false;
         }
-        auto* PBag = PChar->getStorage(LOC_INVENTORY);
+        auto* PBag = PChar->getStorage(xi::Container::Inventory);
         if (PBag != nullptr)
         {
             for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
@@ -949,7 +949,7 @@ auto bazaarCanReach(const Bot& bot, CCharEntity* PChar) -> bool;
 // Stacks a vendor would take. Each one is one inventory slot.
 auto sellableSlots(const Bot& bot, CCharEntity* PChar) -> int
 {
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         return -1;
@@ -1063,7 +1063,7 @@ auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool
     // The house is holding the bag, so the purge may delete what an NPC would not buy. Off, this is the old "bag is full" hold.
     if (settingOr<bool>("bots.AH_ENABLED", false))
     {
-        auto* PBag = PChar->getStorage(LOC_INVENTORY);
+        auto* PBag = PChar->getStorage(xi::Container::Inventory);
         if (PBag == nullptr)
         {
             return false;
@@ -1317,7 +1317,7 @@ auto quoteOf(const uint16 itemId, const uint32 floor) -> uint32
 
 void fillQuotes(Bot& bot, CCharEntity* PChar)
 {
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         return;
@@ -1353,7 +1353,7 @@ void scanOthers(const Bot& bot, CCharEntity* PChar)
             {
                 return;
             }
-            auto* PBag = POther->getStorage(LOC_INVENTORY);
+            auto* PBag = POther->getStorage(xi::Container::Inventory);
             if (PBag == nullptr)
             {
                 return;
@@ -1584,7 +1584,7 @@ auto sitLength() -> timer::duration
 
 auto holdsItem(CCharEntity* PChar, const uint16 itemId) -> bool
 {
-    auto* PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    auto* PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     if (PBag == nullptr)
     {
         return false;
@@ -1653,7 +1653,7 @@ auto buyerName(CCharEntity* PSeller, const uint16 itemId) -> std::string
 void watchSales(Bot& bot, CCharEntity* PChar)
 {
     auto& trip = *bot.bazaar;
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         return;
@@ -1710,7 +1710,7 @@ void armWatch(Bot& bot, CCharEntity* PChar)
 {
     auto& trip = *bot.bazaar;
     trip.watched.clear();
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         return;
@@ -1769,7 +1769,7 @@ void noteBazaarStock(Bot& bot, const Activity which, const char* reason)
     bot.bazaarQuote.clear();
     bot.bazaarOffer  = false;
     bot.bazaarRicher = false;
-    auto* PBag       = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag       = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         return;
@@ -2025,7 +2025,7 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
             scanOthers(bot, PChar);
             trip.scanned = true;
         }
-        auto* PBag = PChar->getStorage(LOC_INVENTORY);
+        auto* PBag = PChar->getStorage(xi::Container::Inventory);
         if (PBag == nullptr)
         {
             return endSit(bot, packets, "no inventory");
@@ -2165,7 +2165,7 @@ void bazaarShut(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     {
         sendMenu(bot, packets);
     }
-    if (auto* PBag = PChar->getStorage(LOC_INVENTORY); PBag != nullptr)
+    if (auto* PBag = PChar->getStorage(xi::Container::Inventory); PBag != nullptr)
     {
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
@@ -2242,7 +2242,7 @@ auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -
     {
         sendMenu(bot, packets);
     }
-    if (auto* PBag = PChar->getStorage(LOC_INVENTORY); PBag != nullptr)
+    if (auto* PBag = PChar->getStorage(xi::Container::Inventory); PBag != nullptr)
     {
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {

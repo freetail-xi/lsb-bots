@@ -1132,9 +1132,9 @@ void prepare(Bot& bot, sol::state& lua)
     std::string script = fmt::format("local p = GetPlayerByID({})\nif p == nil then return end\np:capAllSkills()\np:setNewPlayer(false)\n", PChar->id);
 
     // A full bag fails every addItem below without a word: a samurai never got its bow.
-    if (const auto size = PChar->getStorage(LOC_INVENTORY)->GetSize(); size < kBagSize)
+    if (const auto size = PChar->getStorage(xi::Container::Inventory)->GetSize(); size < kBagSize)
     {
-        script += fmt::format("p:changeContainerSize({}, {})\n", static_cast<uint8>(LOC_INVENTORY), kBagSize - size);
+        script += fmt::format("p:changeContainerSize({}, {})\n", static_cast<uint8>(xi::Container::Inventory), kBagSize - size);
     }
 
     // The dice for each roll; the game hands out a roll only once its level comes.
@@ -1206,7 +1206,7 @@ void sortBags(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     }
     bot.nextSort = tick + std::chrono::minutes(3);
 
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         return;
@@ -1231,7 +1231,7 @@ void sortBags(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     nextAnySort = tick + std::chrono::seconds(3);
 
     auto packet                                  = makePacket<GP_CLI_COMMAND_ITEM_STACK>();
-    packet->as<GP_CLI_COMMAND_ITEM_STACK>()->Category = LOC_INVENTORY;
+    packet->as<GP_CLI_COMMAND_ITEM_STACK>()->Category = static_cast<uint32>(xi::Container::Inventory);
     send(bot, packets, *packet);
 }
 
@@ -1272,7 +1272,7 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     // A free bot with shopping on keeps it too, long enough to walk the loot to a vendor. Fish, rods, and bait stay after that.
     // BAZAAR on also keeps a priced stack, and fish, craft, or gather goods waiting for a sit.
     // An auction trip about to list a stack keeps that stack too, including the craft reserve it is not posting.
-    if (auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    if (auto* PBag = PChar->getStorage(xi::Container::Inventory);
         PBag != nullptr && !bot.gather && !bot.fishing && !bot.crafting && !auctionBusy(bot) && !shopHoldsLoot(bot, PChar) && PBag->GetFreeSlotsCount() < kBagSpare)
     {
         static const std::set<uint16> kKept = { kEchoDrops, kSilentOil, kPrismPowder, kAutomatonOil, static_cast<uint16>(ITEMID::SHIHEI) };

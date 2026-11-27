@@ -558,7 +558,7 @@ auto zoneTaken(const uint16 zone, const EgRun& self) -> bool
 
 auto holdingLoot(CCharEntity* PChar) -> bool
 {
-    auto* PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    auto* PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     if (PBag == nullptr)
     {
         return false;
@@ -586,7 +586,7 @@ auto bagsTight(const CCharEntity* PChar) -> bool
             continue;
         }
         auto* PWho = static_cast<CCharEntity*>(PMember);
-        auto* PBag = PWho->getStorage(LOC_INVENTORY);
+        auto* PBag = PWho->getStorage(xi::Container::Inventory);
         if (PBag != nullptr && static_cast<int>(PBag->GetFreeSlotsCount()) < kBagLeave && holdingLoot(PWho))
         {
             return true;

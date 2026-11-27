@@ -368,14 +368,14 @@ auto isCrystal(const uint16 id) -> bool
 
 auto freeSlots(CCharEntity* PChar) -> int
 {
-    auto* PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    auto* PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     return PBag != nullptr ? static_cast<int>(PBag->GetFreeSlotsCount()) : -1;
 }
 
 // Inventory only. getItemCount sums every container, which would let a mog safe "pay" for a synth.
 auto held(CCharEntity* PChar, const uint16 itemId) -> uint32
 {
-    auto* PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    auto* PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     if (PBag == nullptr || itemId == 0)
     {
         return 0;
@@ -788,7 +788,7 @@ auto usableBait(CItem* PItem, const uint8 level) -> bool
 
 auto gearSlot(CCharEntity* PChar, const bool rod, const uint16 prefer = 0) -> uint8
 {
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         return ERROR_SLOTID;
@@ -826,7 +826,7 @@ void sendEquip(Bot& bot, PacketSystem& packets, const uint8 slot, const SLOTTYPE
     auto* gear   = packet->as<GP_CLI_COMMAND_EQUIP_SET>();
     gear->PropertyItemIndex = slot;
     gear->EquipKind         = static_cast<uint8>(equip);
-    gear->Category          = static_cast<uint8>(LOC_INVENTORY);
+    gear->Category          = static_cast<uint8>(xi::Container::Inventory);
     send(bot, packets, *packet);
 }
 
@@ -1308,7 +1308,7 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
 
 auto assignSlots(CCharEntity* PChar, const Recipe& recipe, uint8& crystalSlot, uint8* itemSlots, uint8& itemCount) -> bool
 {
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         return false;

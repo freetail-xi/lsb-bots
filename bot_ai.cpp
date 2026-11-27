@@ -2254,7 +2254,7 @@ auto toolCount(CCharEntity* PChar, const uint16 itemId) -> int32
 // -1 when the bag isn't there (a character mid zone-in). Callers stop or skip rather than dereference it.
 auto freeSlots(CCharEntity* PChar) -> int
 {
-    auto* PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    auto* PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     return PBag != nullptr ? static_cast<int>(PBag->GetFreeSlotsCount()) : -1;
 }
 
@@ -2660,7 +2660,7 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     }
 
     // Slot index for the trade, the same one useItem sends from SearchItem.
-    auto*      PBag = PChar->getStorage(LOC_INVENTORY);
+    auto*      PBag = PChar->getStorage(xi::Container::Inventory);
     const auto slot = PBag != nullptr ? PBag->SearchItem(trip.tool) : ERROR_SLOTID;
     if (slot == ERROR_SLOTID)
     {
@@ -3849,7 +3849,7 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
         weights.auction = 0;
     }
     // A listing costs a fee up front. M1RV: broke bots (0-115 gil) took the trips and all failed on the fee.
-    else if (const auto* PBag = PChar->getStorage(LOC_INVENTORY); PBag != nullptr)
+    else if (const auto* PBag = PChar->getStorage(xi::Container::Inventory); PBag != nullptr)
     {
         const auto* PGil = PBag->GetItem(0);
         const auto  gil  = PGil != nullptr ? PGil->getQuantity() : 0u;
@@ -6121,7 +6121,7 @@ void useAbility(Bot& bot, PacketSystem& packets, const uint16 abilityId, const C
 auto useItem(Bot& bot, PacketSystem& packets, const uint16 itemId, const CBaseEntity* PTarget) -> bool
 {
     auto*      PChar = bot.entity();
-    const auto slot  = PChar->getStorage(LOC_INVENTORY)->SearchItem(itemId);
+    const auto slot  = PChar->getStorage(xi::Container::Inventory)->SearchItem(itemId);
     if (slot == ERROR_SLOTID)
     {
         return false;
@@ -6132,7 +6132,7 @@ auto useItem(Bot& bot, PacketSystem& packets, const uint16 itemId, const CBaseEn
     use->UniqueNo           = PTarget->id;
     use->ActIndex           = PTarget->targid;
     use->PropertyItemIndex  = slot;
-    use->Category           = LOC_INVENTORY;
+    use->Category           = static_cast<uint32>(xi::Container::Inventory);
     send(bot, packets, *packet);
     return true;
 }

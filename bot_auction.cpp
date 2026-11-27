@@ -156,7 +156,7 @@ auto buying() -> bool
 
 auto gilOf(CCharEntity* PChar) -> uint32
 {
-    auto*       PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    auto*       PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     const auto* PGil = PBag != nullptr ? PBag->GetItem(0) : nullptr;
     return PGil != nullptr ? PGil->getQuantity() : 0;
 }
@@ -600,7 +600,7 @@ auto canPost(const Bot& bot, CCharEntity* PChar, const CItem* PItem, const bool 
 
 auto hasSurplus(const Bot& bot, CCharEntity* PChar) -> bool
 {
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr || !selling())
     {
         return false;
@@ -650,7 +650,7 @@ auto emptyBox(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         }
         const auto* PItem = PChar->UContainer->GetItem(static_cast<uint8>(cell));
         const bool  gil   = PItem != nullptr && PItem->getID() == static_cast<uint16>(ITEMID::GIL);
-        auto*       PBag  = PChar->getStorage(LOC_INVENTORY);
+        auto*       PBag  = PChar->getStorage(xi::Container::Inventory);
         if (PBag == nullptr || (!gil && PBag->GetFreeSlotsCount() == 0))
         {
             return false;
@@ -680,7 +680,7 @@ auto emptyBox(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         {
             break;
         }
-        auto* PBag = PChar->getStorage(LOC_INVENTORY);
+        auto* PBag = PChar->getStorage(xi::Container::Inventory);
         if (PBag == nullptr || (item != static_cast<uint16>(ITEMID::GIL) && PBag->GetFreeSlotsCount() == 0))
         {
             blocked = true;
@@ -716,7 +716,7 @@ auto emptyBox(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 auto choosePost(Bot& bot, CCharEntity* PChar) -> Post
 {
     Post best;
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
     {
         return best;
@@ -816,7 +816,7 @@ void listOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     }
     bot.ahFeeNoted = false;
 
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     auto* PItem = PBag != nullptr ? PBag->GetItem(post.slot) : nullptr;
     if (PItem == nullptr || PItem->getID() != post.item)
     {
@@ -962,7 +962,7 @@ auto offerFor(CCharEntity* PChar, const uint16 id, const bool wantStack, const u
     {
         return std::nullopt;
     }
-    auto* PBag = PChar->getStorage(LOC_INVENTORY);
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr || PBag->GetFreeSlotsCount() == 0)
     {
         return std::nullopt;

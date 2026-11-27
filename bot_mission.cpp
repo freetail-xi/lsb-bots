@@ -22,6 +22,7 @@
 #include "map/ai/ai_container.h"
 #include "map/ai/helpers/pathfind.h"
 #include "map/conquest_system.h"
+#include "map/trade_container.h"
 #include "map/entities/battle_entity.h"
 #include "map/entities/char_entity.h"
 #include "map/entities/mob_entity.h"
@@ -250,7 +251,7 @@ auto missionStatus(const CCharEntity* PChar, const uint8 nation) -> uint32
 
 auto inventoryCount(CCharEntity* PChar, const uint16 itemId) -> uint32
 {
-    auto* bag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    auto* bag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     if (bag == nullptr || itemId == 0)
     {
         return 0;
@@ -643,7 +644,7 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         }
         if (shortOf(PChar, id))
         {
-            auto* bag = PChar->getStorage(LOC_INVENTORY);
+            auto* bag = PChar->getStorage(xi::Container::Inventory);
             if (bag == nullptr || bag->GetFreeSlotsCount() == 0)
             {
                 continue;
@@ -722,7 +723,7 @@ void sendTalk(Bot& bot, PacketSystem& packets, const uint32 id, const uint16 tar
 
 void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 id, const uint16 targid, const ms::Fact& fact)
 {
-    auto* bag = PChar->getStorage(LOC_INVENTORY);
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
     if (bag == nullptr)
     {
         return;
@@ -1783,7 +1784,7 @@ auto walkCrystal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
 
 auto gilCount(CCharEntity* PChar) -> uint32
 {
-    auto*       bag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    auto*       bag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     const auto* gil = bag != nullptr ? bag->GetItem(0) : nullptr;
     return gil != nullptr ? gil->getQuantity() : 0;
 }
@@ -1851,7 +1852,7 @@ auto walkShop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     }
     const auto price = box->getQuantity(static_cast<uint8>(slot));
     const auto gil   = gilCount(PChar);
-    auto*      bag   = PChar->getStorage(LOC_INVENTORY);
+    auto*      bag   = PChar->getStorage(xi::Container::Inventory);
     const auto room  = bag != nullptr ? bag->GetFreeSlotsCount() : 0;
     if (price == 0 || gil < price)
     {
@@ -2213,7 +2214,7 @@ auto donationQty(const uint16 have, const uint16 need, const uint32 each, const 
 auto findDonation(CCharEntity* PChar, const uint16 have, const uint16 need) -> Donation
 {
     Donation none;
-    auto*    bag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    auto*    bag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     if (bag == nullptr || have >= need || have >= kRankFull)
     {
         return none;
@@ -2268,7 +2269,7 @@ void noteRank(Bot& bot, const uint16 have, const uint16 need)
 
 auto sendDonation(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Overseer& guard, const Donation& gift) -> bool
 {
-    auto* bag = PChar->getStorage(LOC_INVENTORY);
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
     if (bag == nullptr || gift.qty == 0 || gift.slot == 0xFF)
     {
         return false;
@@ -2302,7 +2303,7 @@ auto sendDonation(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Ove
 
 auto stackRoom(CCharEntity* PChar, const uint16 id) -> bool
 {
-    auto* bag = PChar->getStorage(LOC_INVENTORY);
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
     if (bag == nullptr)
     {
         return false;
@@ -2331,7 +2332,7 @@ auto canTakeCrystal(CCharEntity* PChar) -> bool
             return true;
         }
     }
-    auto* bag = PChar->getStorage(LOC_INVENTORY);
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
     return bag != nullptr && bag->GetFreeSlotsCount() > 0;
 }
 

@@ -121,7 +121,7 @@ void fail(Bot& bot, const timer::time_point tick, const std::string_view why)
 
 auto gilOf(const CCharEntity* PChar) -> uint32
 {
-    const auto* PBag = PChar != nullptr ? PChar->getStorage(LOC_INVENTORY) : nullptr;
+    const auto* PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
     const auto* PGil = PBag != nullptr ? PBag->GetItem(0) : nullptr;
     return PGil != nullptr ? PGil->getQuantity() : 0;
 }
