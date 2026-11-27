@@ -31,12 +31,11 @@ namespace
 {
 
 constexpr uint16 kColor    = 0xF5A3; // Wanderers
-constexpr uint16 kKeyColor = 0x3A7E; // Keystone
-constexpr uint16 kJpColor  = 0xC218; // Yamato
 
 uint32 shellId    = 0;
 uint32 keyShellId = 0;
 uint32 jpShellId  = 0;
+uint32 windyShellId = 0;
 
 // Every other pool character, so the same ones carry Wanderers from one start to the next.
 auto member(const uint32 charId) -> bool
@@ -179,32 +178,33 @@ void ensureLinkshell()
         ShowInfoFmt("bots: linkshell {} is {}", wanderers, shellId != 0 ? fmt::format("id {}", shellId) : std::string("unavailable"));
     }
 
-    // Keystone only exists while the group is on. Off, this start does not create it or hand pearls out.
-    if (!keyBotsOn())
+    // A cohort shell only exists while that group is on. Off, this start does not create it or hand pearls out.
+    keyShellId   = 0;
+    jpShellId    = 0;
+    windyShellId = 0;
+    for (const auto& row : cohortRows())
     {
-        keyShellId = 0;
-    }
-    else
-    {
-        const auto name = keyLinkshell();
-        keyShellId      = openShell(name, kKeyColor);
-        if (lettersOnly(name))
+        if (!row.on)
         {
-            ShowInfoFmt("bots: linkshell {} is {}", name, keyShellId != 0 ? fmt::format("id {}", keyShellId) : std::string("unavailable"));
+            continue;
         }
-    }
-
-    // Yamato only exists while the JP group is on. Off, this start does not create it or hand pearls out.
-    if (!jpBotsOn())
-    {
-        jpShellId = 0;
-        return;
-    }
-    const auto jpName = jpLinkshell();
-    jpShellId         = openShell(jpName, kJpColor);
-    if (lettersOnly(jpName))
-    {
-        ShowInfoFmt("bots: linkshell {} is {}", jpName, jpShellId != 0 ? fmt::format("id {}", jpShellId) : std::string("unavailable"));
+        const auto id = openShell(row.shell, row.color);
+        if (row.id == 1)
+        {
+            keyShellId = id;
+        }
+        else if (row.id == 2)
+        {
+            jpShellId = id;
+        }
+        else if (row.id == 3)
+        {
+            windyShellId = id;
+        }
+        if (lettersOnly(row.shell))
+        {
+            ShowInfoFmt("bots: linkshell {} is {}", row.shell, id != 0 ? fmt::format("id {}", id) : std::string("unavailable"));
+        }
     }
 }
 
@@ -226,6 +226,12 @@ auto offersYamato(const Bot& bot) -> bool
     return jpBotsOn() && bot.jpBot && PChar != nullptr && wearingId(PChar, jpShellId);
 }
 
+auto offersFamiglia(const Bot& bot) -> bool
+{
+    const auto* PChar = bot.entity();
+    return windyBotsOn() && bot.windyBot && PChar != nullptr && wearingId(PChar, windyShellId);
+}
+
 auto wearsKeystone(const CCharEntity* PChar) -> bool
 {
     return PChar != nullptr && wearingId(PChar, keyShellId);
@@ -236,6 +242,26 @@ auto wearsYamato(const CCharEntity* PChar) -> bool
     return PChar != nullptr && wearingId(PChar, jpShellId);
 }
 
+auto wearsFamiglia(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && wearingId(PChar, windyShellId);
+}
+
+auto wearsCohortShell(const CCharEntity* PChar, const uint8 cohort) -> bool
+{
+    switch (cohort)
+    {
+        case 1:
+            return wearsKeystone(PChar);
+        case 2:
+            return wearsYamato(PChar);
+        case 3:
+            return wearsFamiglia(PChar);
+        default:
+            return false;
+    }
+}
+
 auto keystoneSecondSlot(const CCharEntity* PChar) -> bool
 {
     return PChar != nullptr && keyShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == keyShellId;
@@ -244,6 +270,11 @@ auto keystoneSecondSlot(const CCharEntity* PChar) -> bool
 auto yamatoSecondSlot(const CCharEntity* PChar) -> bool
 {
     return PChar != nullptr && jpShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == jpShellId;
+}
+
+auto famigliaSecondSlot(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && windyShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == windyShellId;
 }
 
 // Real players in the Wanderers linkshell right now, by name.
@@ -262,12 +293,17 @@ auto yamatoPlayers() -> std::vector<std::string>
     return realMembers(jpShellId);
 }
 
+auto famigliaPlayers() -> std::vector<std::string>
+{
+    return realMembers(windyShellId);
+}
+
 void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
 {
     auto* PChar = bot.entity();
     // A zone change has no inventory to take a pearl, and must not burn the 30 second gap.
     // The first tick back in a zone tries again, then SaveCharEquip keeps it across the next zone.
-    if ((shellId == 0 && keyShellId == 0 && jpShellId == 0) || PChar == nullptr || charZoning(PChar))
+    if ((shellId == 0 && keyShellId == 0 && jpShellId == 0 && windyShellId == 0) || PChar == nullptr || charZoning(PChar))
     {
         return;
     }
@@ -279,10 +315,12 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     const auto  wanderers = settings::get<std::string>("bots.LINKSHELL");
     const auto  keyName   = keyLinkshell();
     const auto  jpName    = jpLinkshell();
+    const auto  windyName = windyLinkshell();
     std::string script;
     const bool  wantWanderers = shellId != 0 && member(bot.charId) && PChar->PLinkshell1 == nullptr;
     const bool  wantKey       = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
     const bool  wantJp        = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
+    const bool  wantWindy     = windyBotsOn() && bot.windyBot && windyShellId != 0 && !wearingId(PChar, windyShellId);
     if (wantWanderers && lettersOnly(wanderers) && findPearl(PChar, shellId) == nullptr)
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, wanderers);
@@ -295,13 +333,18 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, jpName);
     }
+    if (wantWindy && lettersOnly(windyName) && findPearl(PChar, windyShellId) == nullptr && ensureRoom(PChar, lua))
+    {
+        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, windyName);
+    }
 
-    // Players who asked for one. A JP bot hands out Yamato, a key bot Keystone, anyone else Wanderers.
+    // Players who asked for one. A JP bot hands out Yamato, a Famiglia bot Famiglia, a key bot Keystone, anyone else Wanderers.
     // Names are letters only, so they go into the script as they are.
-    const bool giveJp  = offersYamato(bot);
-    const bool giveKey = !giveJp && offersKeystone(bot);
-    const auto giveId   = giveJp ? jpShellId : giveKey ? keyShellId : shellId;
-    const auto giveName = giveJp ? jpName : giveKey ? keyName : wanderers;
+    const bool giveJp    = offersYamato(bot);
+    const bool giveWindy = !giveJp && offersFamiglia(bot);
+    const bool giveKey   = !giveJp && !giveWindy && offersKeystone(bot);
+    const auto giveId    = giveJp ? jpShellId : giveWindy ? windyShellId : giveKey ? keyShellId : shellId;
+    const auto giveName  = giveJp ? jpName : giveWindy ? windyName : giveKey ? keyName : wanderers;
     std::vector<std::string> given;
     if (giveId != 0 && lettersOnly(giveName))
     {
@@ -355,6 +398,13 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
         const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
         equipPearl(PChar, findPearl(PChar, jpShellId), wanderersOn ? 2 : 1);
     }
+
+    // Same slot rule for Famiglia.
+    if (wantWindy)
+    {
+        const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
+        equipPearl(PChar, findPearl(PChar, windyShellId), wanderersOn ? 2 : 1);
+    }
 }
 
 void retryCohortPearl(Bot& bot, sol::state& lua)
@@ -364,15 +414,16 @@ void retryCohortPearl(Bot& bot, sol::state& lua)
     {
         return;
     }
-    const bool key = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
-    const bool jp  = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
-    if (!key && !jp)
+    const bool key   = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
+    const bool jp    = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
+    const bool windy = windyBotsOn() && bot.windyBot && windyShellId != 0 && !wearingId(PChar, windyShellId);
+    if (!key && !jp && !windy)
     {
         return;
     }
-    const auto  id    = jp ? jpShellId : keyShellId;
-    const auto  name  = jp ? jpLinkshell() : keyLinkshell();
-    const char* which = jp ? "yamato" : "keystone";
+    const auto  id    = jp ? jpShellId : windy ? windyShellId : keyShellId;
+    const auto  name  = jp ? jpLinkshell() : windy ? windyLinkshell() : keyLinkshell();
+    const char* which = jp ? "yamato" : windy ? "famiglia" : "keystone";
     if (!lettersOnly(name))
     {
         ShowInfoFmt("bots: {} retries {} pearl (no shell)", bot.name, which);

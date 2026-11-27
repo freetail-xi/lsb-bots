@@ -1205,12 +1205,18 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
     if (bot.citizen)
     {
         prompt += "\nYou are a resident of this city. You do not adventure.";
+        if (PChar->loc.zone != nullptr)
+        {
+            if (const auto group = cityGroupLine(PChar->getZone()); !group.empty())
+            {
+                prompt += "\n" + group;
+            }
+        }
     }
-    if (jpBotsOn() && bot.jpBot)
+    if (const char* voice = cohortVoice(bot); voice != nullptr && voice[0] != '\0')
     {
-        prompt += "\nYou write only in Japanese from here on, including linkshell chatter: natural, casual FFXI player Japanese "
-                  "(hiragana, katakana, and kanji), the way people actually type. Never English, never romaji. "
-                  "The English style notes above do not apply. If you would stay quiet, reply PASS.";
+        prompt += "\n";
+        prompt += voice;
     }
     return prompt;
 }
@@ -2282,7 +2288,7 @@ void respond(std::vector<Listener>& listeners)
             if (isTell(kind) && (wantsPearl(listener.heard.text) || (jpBotsOn() && listener.bot->jpBot && wantsJpPearl(listener.heard.text))))
             {
                 // A JP bot gives Yamato, a key bot gives Keystone. Anyone else still gives Wanderers.
-                if (offersYamato(*listener.bot) || offersKeystone(*listener.bot) || offersPearls(*listener.bot))
+                if (offersYamato(*listener.bot) || offersFamiglia(*listener.bot) || offersKeystone(*listener.bot) || offersPearls(*listener.bot))
                 {
                     listener.bot->pearlFor.push_back(listener.heard.from);
                     ask(*listener.bot, listener.heard, false, "They asked to join your linkshell. You're giving them a linkpearl now; it's in their inventory to equip.");
@@ -2514,6 +2520,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
     static timer::time_point nextLinkshell{};
     static timer::time_point nextKeystone{};
     static timer::time_point nextYamato{};
+    static timer::time_point nextFamiglia{};
     uint32                   spoke = 0;
     if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextLinkshell)
     {
@@ -2583,6 +2590,30 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                 }
             }
             nextYamato = tick + jitter(lsMinutes);
+        }
+    }
+    if (windyBotsOn())
+    {
+        if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextFamiglia)
+        {
+            if (nextFamiglia != timer::time_point{} && !famigliaPlayers().empty())
+            {
+                std::vector<Bot*> wearers;
+                for (auto& bot : online)
+                {
+                    if (offersFamiglia(bot) && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
+                    {
+                        wearers.push_back(&bot);
+                    }
+                }
+                sayInShell(wearers,
+                           [](const Bot& bot)
+                           {
+                               return static_cast<uint8>(famigliaSecondSlot(bot.entity()) ? MESSAGE_LINKSHELL2 : MESSAGE_LINKSHELL);
+                           },
+                           spoke);
+            }
+            nextFamiglia = tick + jitter(lsMinutes);
         }
     }
 

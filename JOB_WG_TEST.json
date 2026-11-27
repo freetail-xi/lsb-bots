@@ -1,0 +1,34 @@
+{
+  "name": "windurst-famiglia",
+  "note": "Before the run: WINDY_BOTS, BOT_PARTIES, and KEEP_ONLINE or a real player online. KEY_BOTS and JP_BOTS may also be on; Famiglia must not be in those parties. Apply freetail/new-windy-bots-18.sql only after freetail/check-windy-names.sql returns no rows. The 18 log in at Windurst Woods and party there. The first step allows time for logins and one party.",
+  "vars": {
+    "city": "Windurst Woods"
+  },
+  "steps": [
+    {
+      "name": "famiglia recruits in Windurst Woods",
+      "do": "server_log",
+      "expect": "bots: famiglia recruiting \\(band .+\\) in zone Windurst Woods",
+      "timeout": 720,
+      "on_fail": "stop"
+    },
+    {
+      "name": "a famiglia party forms, and the log names that cohort",
+      "do": "server_log",
+      "expect": "bots: famiglia party .+: .+",
+      "timeout": 180,
+      "on_fail": "stop"
+    },
+    {
+      "name": "the census counts famiglia on its own, not inside MAX_ONLINE",
+      "do": "server_log",
+      "expect": "bots: famiglia bots: .+/.+ online, famiglia .+ wearing",
+      "timeout": 720,
+      "on_fail": "continue"
+    },
+    {
+      "name": "windurst-famiglia",
+      "do": "screenshot"
+    }
+  ]
+}

@@ -1328,11 +1328,8 @@ struct Peer
 
 auto sameCohort(const Bot& a, const Bot& b) -> bool
 {
-    if (keyBotsOn() && a.keyBot && b.keyBot)
-    {
-        return true;
-    }
-    return jpBotsOn() && a.jpBot && b.jpBot;
+    const auto side = botCohort(a);
+    return side != 0 && side == botCohort(b);
 }
 
 auto collectPeers(Bot& bot, CCharEntity* PChar) -> std::vector<Peer>

@@ -351,7 +351,7 @@ auto loadPool() -> std::vector<PoolEntry>
         {
             const auto charId = rset->template get<uint32>("charid");
             diaryStored[charId] = rset->isNull("diary") ? std::string{} : rset->template get<std::string>("diary");
-            const auto cohort = rset->template get<uint8>("key_bot"); // 0 pool, 1 Keystone, 2 JP
+            const auto cohort = rset->template get<uint8>("key_bot"); // 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia
             pool.push_back(PoolEntry{
                 .name   = rset->template get<std::string>("name"),
                 .charId = charId,
@@ -766,6 +766,7 @@ namespace
 std::set<uint32> poolChars;
 std::set<uint32> keyChars;
 std::set<uint32> jpChars;
+std::set<uint32> windyChars;
 } // namespace
 
 void registerPoolChar(const uint32 charId)
@@ -798,6 +799,16 @@ auto isJpChar(const uint32 charId) -> bool
     return jpChars.contains(charId);
 }
 
+void registerWindyChar(const uint32 charId)
+{
+    windyChars.insert(charId);
+}
+
+auto isWindyChar(const uint32 charId) -> bool
+{
+    return windyChars.contains(charId);
+}
+
 void flagKeyBots(std::vector<PoolEntry>& pool)
 {
     if (!keyBotsOn())
@@ -824,8 +835,8 @@ void flagKeyBots(std::vector<PoolEntry>& pool)
     std::vector<PoolEntry*> open;
     for (auto& entry : pool)
     {
-        // Cohort 2 is the JP group. Never flag those rows as Keystone, and the UPDATE below
-        // also requires key_bot = 0 so a re-run cannot change a 2 into a 1.
+        // Cohort 2 is Yamato and 3 is Famiglia. Never flag those rows as Keystone, and the UPDATE
+        // below also requires key_bot = 0 so a re-run cannot change a 2 or a 3 into a 1.
         if (entry.cohort != 0 || entry.keyBot || entry.charId == 0 || citizens.contains(entry.charId))
         {
             continue;

@@ -9,6 +9,7 @@
 #include "bots.h"
 
 #include "common/database.h"
+#include "common/logging.h"
 #include "common/settings.h"
 #include "common/utils.h"
 #include "common/xirand.h"
@@ -458,6 +459,118 @@ auto occupiedZones(const std::set<uint32>& botIds) -> std::set<xi::ZoneId>
             });
     }
     return zones;
+}
+
+namespace
+{
+
+std::array<std::string, 4> cohortDeeds{};
+
+auto zoneLabel(const xi::ZoneId zone) -> std::string
+{
+    if (auto* PZone = zoneutils::GetZone(zone))
+    {
+        return prettyName(PZone->getName());
+    }
+    return fmt::format("zone {}", static_cast<uint16>(zone));
+}
+
+// Prefer the meeting zone. Any other zone of that city this process runs is the fallback.
+auto placeIn(const uint16 id) -> std::optional<Place>
+{
+    const auto zone = static_cast<xi::ZoneId>(id);
+    if (splitMode() && !zoneLocal(zone))
+    {
+        return std::nullopt;
+    }
+    if (zoneutils::GetZone(zone) == nullptr)
+    {
+        return std::nullopt;
+    }
+    if (const auto spot = homeSpot(zone))
+    {
+        return Place{ zone, *spot };
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+auto cohortLoginPlace(const uint8 cohort) -> std::optional<Place>
+{
+    const auto* city = cohortCity(cohort);
+    if (city == nullptr || !cohortOn(cohort))
+    {
+        return std::nullopt;
+    }
+    if (const auto place = placeIn(city->gather))
+    {
+        return place;
+    }
+    for (uint8 i = 0; i < city->count; ++i)
+    {
+        if (city->zones[i] == city->gather)
+        {
+            continue;
+        }
+        if (const auto place = placeIn(city->zones[i]))
+        {
+            return place;
+        }
+    }
+    return std::nullopt;
+}
+
+// True when this idle bot should be standing in the meeting zone (or another zone of the city, if that zone is not here).
+auto cohortGathered(const uint8 cohort, const xi::ZoneId zone) -> bool
+{
+    const auto* city = cohortCity(cohort);
+    if (city == nullptr)
+    {
+        return false;
+    }
+    const auto gather = static_cast<xi::ZoneId>(city->gather);
+    if (!splitMode() || zoneLocal(gather))
+    {
+        return zone == gather;
+    }
+    return inCohortCity(cohort, zone);
+}
+
+void noteCohortReturn(const Bot& bot, CCharEntity* PChar)
+{
+    const auto cohort = botCohort(bot);
+    if (cohort == 0 || cohort >= cohortDeeds.size() || PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar ||
+        PChar->PParty->members.size() < 2 || !inCohortCity(cohort, PChar->getZone()))
+    {
+        return;
+    }
+    const auto prev = PChar->loc.prevzone;
+    if (prev == xi::ZoneId{} || prev == PChar->getZone() || inCohortCity(cohort, prev))
+    {
+        return;
+    }
+    cohortDeeds[cohort] = fmt::format("Their party just came back from {}.", zoneLabel(prev));
+}
+
+auto cityGroupLine(const xi::ZoneId zone) -> std::string
+{
+    for (const auto& row : cohortRows())
+    {
+        if (!row.on || !inCohortCity(row.id, zone))
+        {
+            continue;
+        }
+        const auto shell = row.shell.empty() ? row.title : row.shell;
+        auto       line  = fmt::format("{} (linkshell {}) is this city's adventuring group.", row.title, shell);
+        if (row.id < cohortDeeds.size() && !cohortDeeds[row.id].empty())
+        {
+            line += " ";
+            line += cohortDeeds[row.id];
+        }
+        return line;
+    }
+    return {};
 }
 
 } // namespace bots

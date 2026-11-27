@@ -60,12 +60,16 @@ struct Run
     bool              sawDynamis{};
 };
 
-Clock                   gClock[3]{};
-std::map<uint32, Run>   gRuns[3]{};
+Clock                   gClock[4]{};
+std::map<uint32, Run>   gRuns[4]{};
 
 auto cohortName(const uint8 cohort) -> const char*
 {
-    return cohort == 2 ? "yamato" : "keystone";
+    if (const char* word = cohortWord(cohort))
+    {
+        return word;
+    }
+    return "keystone";
 }
 
 auto eventZone(const xi::ZoneId zone) -> bool
@@ -561,13 +565,12 @@ void keyAllianceTick(std::vector<Bot>& online, PacketSystem& packets, const time
     {
         return;
     }
-    if (keyBotsOn())
+    for (const auto& row : cohortRows())
     {
-        cohortPass(1, online, packets, tick);
-    }
-    if (jpBotsOn())
-    {
-        cohortPass(2, online, packets, tick);
+        if (row.on)
+        {
+            cohortPass(row.id, online, packets, tick);
+        }
     }
 }
 

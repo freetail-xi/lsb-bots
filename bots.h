@@ -20,6 +20,7 @@
 #include "map/lua/luautils.h"
 #include "map/packets/basic.h"
 
+#include <array>
 #include <cctype>
 #include <deque>
 #include <map>
@@ -134,6 +135,12 @@ inline auto keyLinkshell() -> std::string
     return settingOr<std::string>("bots.KEY_LINKSHELL", std::string("Keystone"));
 }
 
+// Idle Keystone bots gather in this city's zones. bastok, sandoria, or windurst.
+inline auto keyHome() -> std::string
+{
+    return settingOr<std::string>("bots.KEY_HOME", std::string("bastok"));
+}
+
 // Japanese endgame group. false leaves Keystone and the pool as they are.
 inline auto jpBotsOn() -> bool
 {
@@ -150,6 +157,12 @@ inline auto jpLinkshell() -> std::string
     return settingOr<std::string>("bots.JP_LINKSHELL", std::string("Yamato"));
 }
 
+// Idle Yamato bots gather in this city's zones. bastok, sandoria, or windurst.
+inline auto jpHome() -> std::string
+{
+    return settingOr<std::string>("bots.JP_HOME", std::string("sandoria"));
+}
+
 // How often one real player hears "jp only". Other lines from them are ignored until this passes.
 inline auto jpOnlyMinutes() -> uint32
 {
@@ -162,10 +175,53 @@ inline auto jpLlmModel() -> std::string
     return settingOr<std::string>("bots.JP_LLM_MODEL", std::string{});
 }
 
-// Keystone or JP parties ally on their own. false leaves alliances as they were. Needs ALLIANCE, and KEY_BOTS or JP_BOTS.
+// Windurst group, Famiglia. false leaves Keystone, Yamato, and the pool as they are.
+inline auto windyBotsOn() -> bool
+{
+    return settingOr<bool>("bots.WINDY_BOTS", false);
+}
+
+inline auto windyBotsOnline() -> uint32
+{
+    return settingOr<uint32>("bots.WINDY_BOTS_ONLINE", 18);
+}
+
+inline auto windyLinkshell() -> std::string
+{
+    return settingOr<std::string>("bots.WINDY_LINKSHELL", std::string("Famiglia"));
+}
+
+// Idle Famiglia bots gather in this city's zones. bastok, sandoria, or windurst.
+inline auto windyHome() -> std::string
+{
+    return settingOr<std::string>("bots.WINDY_HOME", std::string("windurst"));
+}
+
+inline auto anyCohortOn() -> bool
+{
+    return keyBotsOn() || jpBotsOn() || windyBotsOn();
+}
+
+inline auto cohortOn(const uint8 id) -> bool
+{
+    switch (id)
+    {
+        case 1:
+            return keyBotsOn();
+        case 2:
+            return jpBotsOn();
+        case 3:
+            return windyBotsOn();
+        default:
+            return false;
+    }
+}
+
+// Keystone, Yamato, or Famiglia parties ally on their own. false leaves alliances as they were.
+// Needs ALLIANCE, and that cohort's switch.
 inline auto keyAllianceOn() -> bool
 {
-    return allianceOn() && settingOr<bool>("bots.KEY_ALLIANCE", false) && (keyBotsOn() || jpBotsOn());
+    return allianceOn() && settingOr<bool>("bots.KEY_ALLIANCE", false) && anyCohortOn();
 }
 
 // How often the entry-item holder's party looks for other parties of the same cohort.
@@ -396,7 +452,7 @@ struct PoolEntry
     uint8       job{};
     uint8       level{};
     bool        keyBot{}; // key_bot == 1. Keystone. Ignored while KEY_BOTS is off
-    uint8       cohort{}; // key_bot column: 0 pool, 1 Keystone, 2 JP
+    uint8       cohort{}; // key_bot column: 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia
 };
 
 // One true thing that happened to a bot. Newest last in the diary, at most 8.
@@ -847,6 +903,7 @@ struct Bot
     bool                        citizen{};       // townsfolk: one city, no parties, hunts, or camps
     bool                        keyBot{};        // Keystone group (cohort 1). Ignored while KEY_BOTS is off
     bool                        jpBot{};         // Yamato group (cohort 2). Ignored while JP_BOTS is off
+    bool                        windyBot{};      // Famiglia (cohort 3). Ignored while WINDY_BOTS is off
     bool                        keyDeclineNoted{}; // an alliance decline for not being a key bot is already logged this login
     timer::time_point           nextWander{};
     position_t                  leaderLast{};    // leader position last tick, to tell when they stop
@@ -986,10 +1043,10 @@ struct Bot
     auto entity() const -> CCharEntity*;
 };
 
-// Keystone or the JP group, and only while that group's switch is on.
+// Keystone, Yamato, or Famiglia, and only while that group's switch is on.
 inline auto endgameBot(const Bot& bot) -> bool
 {
-    return (keyBotsOn() && bot.keyBot) || (jpBotsOn() && bot.jpBot);
+    return (keyBotsOn() && bot.keyBot) || (jpBotsOn() && bot.jpBot) || (windyBotsOn() && bot.windyBot);
 }
 
 // Same as endgameBot (Keystone or JP while that switch is on). Kept for bot_hourglass.cpp.
@@ -1113,9 +1170,11 @@ void registerKeyChar(uint32 charId);
 auto isKeyChar(uint32 charId) -> bool;
 void registerJpChar(uint32 charId);
 auto isJpChar(uint32 charId) -> bool;
+void registerWindyChar(uint32 charId);
+auto isWindyChar(uint32 charId) -> bool;
 void flagKeyBots(std::vector<PoolEntry>& pool); // KEY_BOTS: flag rows up to KEY_BOTS_POOL. Never clears a flag
 
-// 0 pool, 1 Keystone, 2 JP. A switch that is off makes that group look like the pool.
+// 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia. A switch that is off makes that group look like the pool.
 inline auto poolCohort(const uint32 charId) -> uint8
 {
     if (jpBotsOn() && isJpChar(charId))
@@ -1125,6 +1184,10 @@ inline auto poolCohort(const uint32 charId) -> uint8
     if (keyBotsOn() && isKeyChar(charId))
     {
         return 1;
+    }
+    if (windyBotsOn() && isWindyChar(charId))
+    {
+        return 3;
     }
     return 0;
 }
@@ -1139,8 +1202,260 @@ inline auto botCohort(const Bot& bot) -> uint8
     {
         return 1;
     }
+    if (windyBotsOn() && bot.windyBot)
+    {
+        return 3;
+    }
     return 0;
 }
+
+// One city a cohort can call home. gather is where idle members meet so a party can form.
+struct CityAreas
+{
+    const char* name{};
+    uint16      gather{};
+    uint16      zones[5]{};
+    uint8       count{};
+};
+
+inline auto cityAreas() -> const std::array<CityAreas, 3>&
+{
+    static constexpr std::array<CityAreas, 3> cities{ {
+        { "bastok", 235, { 235, 234, 236, 237, 0 }, 4 },       // Markets, Mines, Port, Metalworks
+        { "sandoria", 230, { 230, 231, 232, 233, 0 }, 4 },     // Southern, Northern, Port, Chateau
+        { "windurst", 241, { 241, 238, 239, 240, 242 }, 5 },   // Woods, Waters, Walls, Port, Heavens Tower
+    } };
+    return cities;
+}
+
+inline auto lowerCity(std::string name) -> std::string
+{
+    for (auto& c : name)
+    {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return name;
+}
+
+inline auto cityByName(const std::string& name) -> const CityAreas*
+{
+    const auto key = lowerCity(name);
+    for (const auto& city : cityAreas())
+    {
+        if (key == city.name)
+        {
+            return &city;
+        }
+    }
+    return nullptr;
+}
+
+// The cohort's home setting, or its default when the setting is empty or not a city name.
+inline auto cohortHomeName(const uint8 id) -> std::string
+{
+    std::string name;
+    const char* fallback = "bastok";
+    switch (id)
+    {
+        case 1:
+            name     = keyHome();
+            fallback = "bastok";
+            break;
+        case 2:
+            name     = jpHome();
+            fallback = "sandoria";
+            break;
+        case 3:
+            name     = windyHome();
+            fallback = "windurst";
+            break;
+        default:
+            return {};
+    }
+    if (cityByName(name) == nullptr)
+    {
+        name = fallback;
+    }
+    return name;
+}
+
+inline auto cohortCity(const uint8 id) -> const CityAreas*
+{
+    return cityByName(cohortHomeName(id));
+}
+
+inline auto inCohortCity(const uint8 id, const xi::ZoneId zone) -> bool
+{
+    const auto* city = cohortCity(id);
+    if (city == nullptr)
+    {
+        return false;
+    }
+    const auto id16 = static_cast<uint16>(zone);
+    for (uint8 i = 0; i < city->count; ++i)
+    {
+        if (city->zones[i] == id16)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Log word. keystone, yamato, famiglia. Null for the pool.
+inline auto cohortWord(const uint8 id) -> const char*
+{
+    switch (id)
+    {
+        case 1:
+            return "keystone";
+        case 2:
+            return "yamato";
+        case 3:
+            return "famiglia";
+        default:
+            return nullptr;
+    }
+}
+
+// Display name, also the default linkshell.
+inline auto cohortTitle(const uint8 id) -> const char*
+{
+    switch (id)
+    {
+        case 1:
+            return "Keystone";
+        case 2:
+            return "Yamato";
+        case 3:
+            return "Famiglia";
+        default:
+            return nullptr;
+    }
+}
+
+inline auto cohortShell(const uint8 id) -> std::string
+{
+    switch (id)
+    {
+        case 1:
+            return keyLinkshell();
+        case 2:
+            return jpLinkshell();
+        case 3:
+            return windyLinkshell();
+        default:
+            return {};
+    }
+}
+
+inline auto cohortOnlineCap(const uint8 id) -> uint32
+{
+    switch (id)
+    {
+        case 1:
+            return keyBotsOnline();
+        case 2:
+            return jpBotsOnline();
+        case 3:
+            return windyBotsOnline();
+        default:
+            return 0;
+    }
+}
+
+inline auto cohortColor(const uint8 id) -> uint16
+{
+    switch (id)
+    {
+        case 1:
+            return 0x3A7E; // Keystone
+        case 2:
+            return 0xC218; // Yamato
+        case 3:
+            return 0x6008; // Famiglia
+        default:
+            return 0;
+    }
+}
+
+// Census prefix. The wearing word is cohortWord.
+inline auto cohortCensus(const uint8 id) -> const char*
+{
+    switch (id)
+    {
+        case 1:
+            return "key bots";
+        case 2:
+            return "jp bots";
+        case 3:
+            return "famiglia bots";
+        default:
+            return nullptr;
+    }
+}
+
+// Yamato stays up: there is no spare roster. Famiglia is the same 18 of 18. Keystone rotates.
+inline auto cohortStaysUp(const uint8 id) -> bool
+{
+    return id == 2 || id == 3;
+}
+
+// Sent with that cohort's chat requests. Empty for Keystone, so its prompt is unchanged.
+// Yamato's text is the Japanese-only instruction it already sent.
+inline constexpr const char* kJpVoice =
+    "You write only in Japanese from here on, including linkshell chatter: natural, casual FFXI player Japanese "
+    "(hiragana, katakana, and kanji), the way people actually type. Never English, never romaji. "
+    "The English style notes above do not apply. If you would stay quiet, reply PASS.";
+
+inline constexpr const char* kWindyVoice =
+    "You are a Tarutaru who grew up on too many mob-family dramas. Talk about the family, loyalty, respect, sit-downs and favours. "
+    "Give rivals a nickname. You are dramatically touchy when someone disrespects you, and you are three feet tall and very polite to Windurst's guards.";
+
+inline auto cohortVoice(const Bot& bot) -> const char*
+{
+    switch (botCohort(bot))
+    {
+        case 2:
+            return kJpVoice;
+        case 3:
+            return kWindyVoice;
+        default:
+            return nullptr;
+    }
+}
+
+// One cohort row. The settings are read again on each call.
+struct CohortRow
+{
+    uint8       id{};
+    const char* word{};
+    const char* title{};
+    const char* census{};
+    bool        on{};
+    uint32      online{};
+    std::string shell;
+    std::string home;
+    uint16      color{};
+    const char* voice{};
+    bool        stayUp{};
+    bool        japanese{};
+};
+
+inline auto cohortRows() -> std::array<CohortRow, 3>
+{
+    return { {
+        { 1, "keystone", "Keystone", "key bots", keyBotsOn(), keyBotsOnline(), keyLinkshell(), cohortHomeName(1), cohortColor(1), nullptr, false, false },
+        { 2, "yamato", "Yamato", "jp bots", jpBotsOn(), jpBotsOnline(), jpLinkshell(), cohortHomeName(2), cohortColor(2), kJpVoice, true, true },
+        { 3, "famiglia", "Famiglia", "famiglia bots", windyBotsOn(), windyBotsOnline(), windyLinkshell(), cohortHomeName(3), cohortColor(3), kWindyVoice, true, false },
+    } };
+}
+
+// bot_world.cpp. A spot in a home-city zone this process runs. Empty when another map owns the city.
+auto cohortLoginPlace(uint8 cohort) -> std::optional<Place>;
+auto cohortGathered(uint8 cohort, xi::ZoneId zone) -> bool; // standing where idle members of this cohort meet
+void noteCohortReturn(const Bot& bot, CCharEntity* PChar);  // a party zoned back into its home city
+auto cityGroupLine(xi::ZoneId zone) -> std::string;         // one line for a citizen of that city, or empty
 void loadDiary(Bot& bot);                  // the column loadPool read, onto this bot
 void noteEvent(Bot& bot, std::string fact); // one short line, newest last, saved to bot_pool.diary
 auto recentEvents(const Bot& bot) -> std::string; // newest 2-3 lines for the prompt; empty when there are none
@@ -1498,13 +1813,18 @@ void ensureLinkshell();
 auto offersPearls(const Bot& bot) -> bool;
 auto offersKeystone(const Bot& bot) -> bool;
 auto offersYamato(const Bot& bot) -> bool;
+auto offersFamiglia(const Bot& bot) -> bool;
 auto linkshellPlayers() -> std::vector<std::string>;
 auto keystonePlayers() -> std::vector<std::string>;
 auto yamatoPlayers() -> std::vector<std::string>;
+auto famigliaPlayers() -> std::vector<std::string>;
 auto wearsKeystone(const CCharEntity* PChar) -> bool;
 auto wearsYamato(const CCharEntity* PChar) -> bool;
+auto wearsFamiglia(const CCharEntity* PChar) -> bool;
+auto wearsCohortShell(const CCharEntity* PChar, uint8 cohort) -> bool;
 auto keystoneSecondSlot(const CCharEntity* PChar) -> bool; // Keystone is equipped in linkshell slot 2
 auto yamatoSecondSlot(const CCharEntity* PChar) -> bool;   // Yamato is equipped in linkshell slot 2
+auto famigliaSecondSlot(const CCharEntity* PChar) -> bool; // Famiglia is equipped in linkshell slot 2
 void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
 void retryCohortPearl(Bot& bot, sol::state& lua); // census: one more handout if this key or JP bot is not wearing its pearl
 

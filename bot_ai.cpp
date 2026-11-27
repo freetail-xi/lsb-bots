@@ -6492,7 +6492,7 @@ void noteZoneLoop(CCharEntity* PChar)
     {
         bot = gEventBot;
     }
-    if (bot == nullptr || bot->keyBot || bot->jpBot || bot->zoneLoopDrop)
+    if (bot == nullptr || bot->keyBot || bot->jpBot || bot->windyBot || bot->zoneLoopDrop)
     {
         return;
     }
@@ -7316,7 +7316,7 @@ auto yankHeld(const Bot& bot, CCharEntity* PChar, const xi::ZoneId camp, const t
 void dropZoneLoop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
     bot.zoneLoopDrop = false;
-    if (bot.keyBot || bot.jpBot || PChar == nullptr)
+    if (bot.keyBot || bot.jpBot || bot.windyBot || PChar == nullptr)
     {
         return;
     }
@@ -7962,7 +7962,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         declineInvite(bot, packets);
     }
-    else if ((keyBotsOn() || jpBotsOn()) && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Party && PChar->PParty == nullptr &&
+    else if (anyCohortOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Party && PChar->PParty == nullptr &&
              [&]()
              {
                  auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
@@ -8146,7 +8146,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A real player always gets a spot in a key alliance. Keystone parties are 75 and the tester is 99,
         // outside PARTY_LEVEL_SPREAD. The kick and the log below are still AL's. The key off leaves the band as it was.
         const bool raidSpot = keyAllianceOn() && realAsk && PChar->PParty != nullptr && PChar->PParty->m_PAlliance != nullptr;
-        if (botAsk && (keyBotsOn() || jpBotsOn()) && poolCohort(PAsk->id) != botCohort(bot))
+        if (botAsk && anyCohortOn() && poolCohort(PAsk->id) != botCohort(bot))
         {
             // A join request from the other cohort is ignored.
         }
@@ -8950,6 +8950,26 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (!company.player && !keyGather && (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && partyReady(PChar))))
     {
+        // Idle cohort members walk to their home city and wait there for a party. travel() is the same zone change any other bot uses.
+        if (PChar->PParty == nullptr && botCohort(bot) != 0 && !bot.citizen && !bot.mission && !bot.hourglass && !bot.bag && !bot.withPlayer &&
+            !bot.headingOut && bot.returnUntil == timer::time_point{} && !bot.egFarm && !bot.egSit && recruitByLeader(bot.charId) == nullptr &&
+            PChar->status == xi::Status::Normal && !PChar->isDead() && !PChar->isInEvent() && !charZoning(PChar) &&
+            (PChar->PAI == nullptr || !PChar->PAI->IsEngaged()))
+        {
+            if (bot.activity != Activity::None)
+            {
+                stopActivity(bot, tick, "home city");
+            }
+            if (!cohortGathered(botCohort(bot), PChar->getZone()))
+            {
+                if (const auto place = cohortLoginPlace(botCohort(bot)))
+                {
+                    travel(PChar, place->zone, place->pos, "home");
+                }
+            }
+            return;
+        }
+
         // A farm bot waits on its invites, or on the camp walk. It does not hunt or start a solo trip.
         if (bot.egFarm)
         {
