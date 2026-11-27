@@ -240,7 +240,7 @@ auto rentalChocobo(const CCharEntity* PChar) -> bool
         return false;
     }
     const auto* effect = PChar->StatusEffectContainer->GetStatusEffect(xi::StatusEffect::Mounted);
-    return effect != nullptr && effect->GetPower() == MOUNT_CHOCOBO && effect->GetSubPower() == 0;
+    return effect != nullptr && effect->GetPower() == static_cast<uint16>(xi::Mount::Chocobo) && effect->GetSubPower() == 0;
 }
 
 auto takePlanSlot(const timer::time_point tick) -> bool
