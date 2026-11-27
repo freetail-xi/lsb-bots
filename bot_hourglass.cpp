@@ -108,7 +108,7 @@ void remember(const Bot& bot)
 
 void release(Bot& bot)
 {
-    dropRoute(bot.charId);
+    endRoute(bot.charId);
     gErrand.erase(bot.charId);
     gVial.erase(bot.charId);
     bot.hourglass.reset();
@@ -553,7 +553,7 @@ auto runTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 }
             }
             // The 30 second wait above is only the zone change. The walk may take the hop cap.
-            const auto step = routeToZone(PChar, trip.zone, tick, "hourglass", &bot, &packets);
+            const auto step = routeToZone(PChar, trip.zone, tick, "hourglass", &bot, &packets, trip.at);
             if (step == RouteMove::Failed)
             {
                 fail(bot, tick, "no path");

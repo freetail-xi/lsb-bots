@@ -326,7 +326,7 @@ void dropFocus(Bot& bot)
 
 void dropTrip(Bot& bot)
 {
-    dropRoute(bot.charId);
+    endRoute(bot.charId);
     dropFocus(bot);
     bot.mission.reset();
 }
@@ -339,12 +339,16 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
     {
         bot.missionNext = tick + checkGap();
         bot.jobNext     = tick + checkGap();
+        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
         return;
     }
     const bool step = moveMissionsOn() && bot.mission && !bot.mission->rank && bot.mission->act != MissionAct::Follow;
     if (!step)
     {
+        // Rank, follow, and a switch that is off keep the short gap. The line was only on the long wait,
+        // so a stop on those trips never printed and the backoff looked like it had not run.
         bot.missionNext = tick + checkGap();
+        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
         return;
     }
     const auto nation  = bot.mission->nation;
@@ -364,7 +368,7 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
     static constexpr uint8 kWaitMin[] = { 5, 10, 20, 40 };
     const auto             minutes    = kWaitMin[bot.missionFails - 1];
     bot.missionNext                   = tick + std::chrono::minutes(minutes);
-    ShowInfoFmt("bots: {} waits {} minutes before this mission step", bot.name, minutes);
+    ShowInfoFmt("bots: {} backoff {} minutes before this mission step", bot.name, minutes);
 }
 
 void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why)
@@ -378,6 +382,7 @@ void backoff(Bot& bot, const timer::time_point tick)
 {
     dropTrip(bot);
     bot.missionNext = tick + checkGap();
+    ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
 }
 
 auto missionLog(const CCharEntity* PChar, const uint8 nation) -> const missionlog_t&
@@ -1147,7 +1152,7 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
         if (moveMissionsOn())
         {
             // The 30 second wait below is only the zone change. The walk may take the hop cap.
-            const auto step = routeToZone(PChar, zone, tick, "mission", &bot, &packets);
+            const auto step = routeToZone(PChar, zone, tick, "mission", &bot, &packets, pos);
             if (step == RouteMove::Failed)
             {
                 stopTrip(bot, tick, "no path");
@@ -1295,8 +1300,10 @@ void retarget(MissionTrip& trip, const ms::Fact& fact)
     trip.playerAt   = {};
     trip.expectCsid = fact.csid;
     trip.option     = fact.option;
-    trip.hops       = 0;
-    trip.farmNoted  = false;
+    trip.hops           = 0;
+    trip.talkTries      = 0;
+    trip.talkWaitLogged = false;
+    trip.farmNoted      = false;
     trip.bcnmLogged = false;
     trip.npcId      = 0;
     trip.mobId      = 0;
@@ -2245,9 +2252,11 @@ auto eventMissed(Bot& bot, const timer::time_point tick, MissionTrip& trip) -> b
     if (moveMissionsOn() && trip.talkTries < 2)
     {
         ++trip.talkTries;
-        trip.acted   = false;
-        trip.actedAt = {};
-        trip.looked  = false;
+        ShowInfoFmt("bots: {} retries talk ({})", bot.name, trip.talkTries);
+        trip.acted          = false;
+        trip.actedAt        = {};
+        trip.looked         = false;
+        trip.talkWaitLogged = false;
         return true;
     }
     stopTrip(bot, tick, "event not started");
@@ -2295,16 +2304,33 @@ auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
         return true;
     }
     // Arriving mid-zone, or talking from past 6 yalms, is dropped by the server and the event never starts.
+    // That wait is not a missed talk. Counting it used up both retries before a talk was sent, so the
+    // stop was the first line and the retry never logged.
     if (moveMissionsOn())
     {
+        if (!usable(PChar))
+        {
+            if (!trip.talkWaitLogged)
+            {
+                trip.talkWaitLogged = true;
+                ShowInfoFmt("bots: {} waits to talk (zone)", bot.name);
+            }
+            return true;
+        }
         const auto* entity = talkTarget(PChar, npc, targid);
         if (entity == nullptr)
         {
-            if (usable(PChar) && npc != 0)
+            if (npc != 0)
             {
                 if (const auto* far = PChar->GetEntity(targid, TYPE_NPC); far != nullptr && far->id == npc && distance(PChar->loc.p, far->loc.p) > 6.0f)
                 {
+                    if (!trip.talkWaitLogged)
+                    {
+                        trip.talkWaitLogged = true;
+                        ShowInfoFmt("bots: {} waits to talk (range)", bot.name);
+                    }
                     walkTo(PChar, far->loc.p, kStand, tick, "mission");
+                    return true;
                 }
             }
             if (trip.actedAt == timer::time_point{})
@@ -2317,6 +2343,7 @@ auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
             }
             return true;
         }
+        trip.talkWaitLogged = false;
     }
     if (!trip.acted)
     {
@@ -3987,11 +4014,26 @@ auto walkRank(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     }
     if (moveMissionsOn() && talkTarget(PChar, live.npcId, live.targid) == nullptr)
     {
-        if (usable(PChar) && live.npcId != 0)
+        if (!usable(PChar))
+        {
+            if (!live.talkWaitLogged)
+            {
+                live.talkWaitLogged = true;
+                ShowInfoFmt("bots: {} waits to talk (zone)", bot.name);
+            }
+            return true;
+        }
+        if (live.npcId != 0)
         {
             if (const auto* far = PChar->GetEntity(live.targid, TYPE_NPC); far != nullptr && far->id == live.npcId && distance(PChar->loc.p, far->loc.p) > 6.0f)
             {
+                if (!live.talkWaitLogged)
+                {
+                    live.talkWaitLogged = true;
+                    ShowInfoFmt("bots: {} waits to talk (range)", bot.name);
+                }
                 walkTo(PChar, far->loc.p, kStand, tick, "mission");
+                return true;
             }
         }
         if (live.actedAt == timer::time_point{})

@@ -241,7 +241,7 @@ auto seeking(const Bot& bot) -> bool
 
 void release(Bot& bot)
 {
-    dropRoute(bot.charId);
+    endRoute(bot.charId);
     bot.bag.reset();
 }
 
@@ -591,7 +591,7 @@ auto runTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     {
         if (moveMissionsOn())
         {
-            const auto step = routeToZone(PChar, trip.zone, tick, "bag", &bot, &packets);
+            const auto step = routeToZone(PChar, trip.zone, tick, "bag", &bot, &packets, trip.at);
             if (step == RouteMove::Failed)
             {
                 stopTrip(bot, tick, "no path");

@@ -237,6 +237,13 @@ inline auto movePlanMs() -> uint32
     return ms == 0 ? 1 : ms;
 }
 
+// Seconds a mission, hourglass, or bag walk may go without getting closer before it warps or takes one instant hop.
+// 0 leaves a failed walk as a stop, which is the behaviour without this switch.
+inline auto moveFallbackSeconds() -> uint32
+{
+    return settingOr<uint32>("bots.MOVE_FALLBACK_SECONDS", 60);
+}
+
 // After rank 2, key bots trade crystals until the next mission's rank bar. false skips that. Needs MISSIONS.
 inline auto missionRankOn() -> bool
 {
@@ -710,6 +717,7 @@ struct MissionTrip
     timer::time_point farmScan{};      // last missionFarmSpot lookup; the spawn is reused until this ages out
     uint8             hops{};
     uint8             talkTries{}; // talks sent that did not open the event; two retries, then the trip stops
+    bool              talkWaitLogged{}; // the zone or range wait for this talk has been logged
     timer::time_point leftAt{};
     timer::time_point actedAt{};
     timer::time_point playerAt{};
@@ -1330,6 +1338,9 @@ auto charZoning(const CCharEntity* PChar) -> bool;
 // True when charId is already in the leader's party or alliance. The in-memory list drops a
 // member for the zone change; accounts_parties still has the row, and that row is checked too.
 auto groupedWith(const CCharEntity* PLeader, uint32 charId) -> bool;
+// Any accounts_parties row for this character. groupedWith(self) does not look, and a leftover row
+// still makes the next party insert fail.
+auto partyRow(uint32 charId) -> bool;
 void dropOuting(uint32 charId); // the head-out stored under this leader; cleared when they log out
 
 // Party level band. LEVEL_WINDOW is logins and balance only; invites use this.

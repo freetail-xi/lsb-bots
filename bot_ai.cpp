@@ -308,6 +308,21 @@ void solicit(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 
 // Answers a join request (the newer /prcmd system) with a normal invite.
 void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId)
 {
+    auto* PChar = bot.entity();
+    // A zone-loop drop clears PParty and leaves the leader's row. The next recruit creates a party
+    // and that insert is the duplicate. Alliance invites do not come through here.
+    if (PChar == nullptr || groupedWith(PChar, charId) || charZoning(PChar) || charId == 0)
+    {
+        return;
+    }
+    if (PChar->PParty == nullptr && partyRow(PChar->id))
+    {
+        return;
+    }
+    if (auto* PTarget = zoneutils::GetChar(charId); PTarget != nullptr && charZoning(PTarget))
+    {
+        return;
+    }
     solicit(bot, packets, charId, targId, PartyKind::Party);
 }
 
@@ -6657,6 +6672,16 @@ auto groupedWith(const CCharEntity* PLeader, const uint32 charId) -> bool
     return true;
 }
 
+auto partyRow(const uint32 charId) -> bool
+{
+    if (charId == 0)
+    {
+        return false;
+    }
+    const auto rset = db::preparedStmt("SELECT charid FROM accounts_parties WHERE charid = ? LIMIT 1", charId);
+    return rset && rset->rowsCount() > 0;
+}
+
 // !bot <name>: what a bot is up to and why, a line each.
 auto inspect(const Bot& bot) -> std::vector<std::string>
 {
@@ -8080,6 +8105,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
                 PFrom != nullptr && zoneLoopAvoids(bot, PFrom->id, xi::ZoneId{}, tick))
+            {
+                declineInvite(bot, packets);
+                return;
+            }
+            // PopMember already dropped the pointer. The row is still there until reload, and accepting
+            // a party while it is there inserts a second one.
+            if (PChar->PParty == nullptr && partyRow(PChar->id))
             {
                 declineInvite(bot, packets);
                 return;
