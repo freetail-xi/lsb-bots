@@ -875,4 +875,10 @@ auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool with
     return runTrip(bot, packets, PChar, tick);
 }
 
+void dropBagErrand(Bot& bot)
+{
+    release(bot);
+    bot.bagSeek = 0;
+}
+
 } // namespace bots

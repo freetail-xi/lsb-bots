@@ -888,6 +888,8 @@ struct Bot
     bool                        headingOut{};    // this trip ends near the camp spot, not merely in its zone
     timer::time_point           nextHeadOut{};   // don't look for a camp to leave town again before this
     bool                        withPlayer{};    // its party has had a real player in it
+    uint32                      playerFollowParty{}; // that real player's party; own trips dropped, walking to them until it leaves
+    uint32                      playerFollowDrop{};  // mob it was already fighting at that join; dropped once, then fights again
     uint8                       preparedLevel{}; // level its spells and gear were set for
     bool                        levelSeenSet{};  // the main job's level has been read on a tick; that first read is not a level-up
     uint8                       levelSeen{};     // last jobs.job level for levelJob, read on a tick
@@ -924,6 +926,10 @@ struct Bot
     bool                        restNow{};       // asked to rest
     uint32                      holdTarget{};    // asked to stop attacking this monster
     uint32                      focusTarget{};   // asked to attack this monster
+    uint32                      helpMob{};       // mob this bot answered a call for help on; 0 when it is not helping
+    uint16                      helpTargid{};    // that mob's index, so the next tick can resolve it
+    uint32                      helpCaller{};    // the real player who called; kept through the pass window
+    timer::time_point           helpLootUntil{}; // pass that kill's drops until this, then lot again
     uint32                      followId{};      // told to follow this party member instead of the leader
     uint32                      assistId{};      // told to fight this party member's target instead of the leader's
     timer::time_point           foughtAt{};      // last tick it was in a fight
@@ -1108,6 +1114,37 @@ inline auto saysPhrase(const std::string& text, const std::initializer_list<std:
             {
                 return true;
             }
+        }
+    }
+    return false;
+}
+
+// "don't follow me", "come on, seriously?", "not coming". A follow phrase in one of these is not an order.
+inline auto followLineNegated(const std::string& text) -> bool
+{
+    return saysPhrase(text, { "don't", "dont", "do not", "stop", "not" });
+}
+
+// "where are you from" asks where someone is from. "where are you" asks the party to come.
+inline auto whereAreYouFrom(const std::string& text) -> bool
+{
+    constexpr std::string_view phrase = "where are you";
+    for (auto at = text.find(phrase); at != std::string::npos; at = text.find(phrase, at + 1))
+    {
+        const auto end = at + phrase.size();
+        if ((at != 0 && std::isalpha(static_cast<unsigned char>(text[at - 1]))) ||
+            (end < text.size() && std::isalpha(static_cast<unsigned char>(text[end]))))
+        {
+            continue;
+        }
+        auto i = end;
+        while (i < text.size() && !std::isalpha(static_cast<unsigned char>(text[i])))
+        {
+            ++i;
+        }
+        if (text.compare(i, 4, "from") == 0 && (i + 4 >= text.size() || !std::isalpha(static_cast<unsigned char>(text[i + 4]))))
+        {
+            return true;
         }
     }
     return false;
@@ -1478,6 +1515,9 @@ auto seekPlayerItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint16 
 
 // bot_mission.cpp. True while the trip owns this tick. missionFinish claims a mission cutscene before finishEvent.
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+void dropMissionTrip(Bot& bot);   // a real player's party: end the nation or job trip and its walk
+void dropHourglassErrand(Bot& bot); // same, for the vial or the hourglass purchase
+void dropBagErrand(Bot& bot);     // same, for the Gobbiebag walk
 auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 // True when this character must not talk their way into the party's battlefield. followIn stays put.
@@ -1545,6 +1585,7 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, uint16 preferRod = 0, uint16 p
 auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, bool playerWant = false) -> bool;
 auto shopSells(uint16 itemId) -> bool; // an NPC in the shop table stocks it
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the menu and drop the walk
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool; // the bag purge waits while a sell can still happen
 
@@ -1586,6 +1627,7 @@ auto auctionBusy(const Bot& bot) -> bool; // a trip is in progress, so the bag p
 auto auctionTripOpen() -> bool; // under AH_TRIPS_PER_MINUTE
 auto startAuction(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+void stopAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the counter and drop the walk
 void auctionCensus(timer::time_point tick); // the ah line, including while the switch is off
 auto matListed(CCharEntity* PChar, uint16 itemId) -> bool; // AH_BUY, AH_BUY_MATS, and a bid matOffer would place
 

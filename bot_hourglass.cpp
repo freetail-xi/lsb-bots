@@ -836,4 +836,9 @@ auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool
     return runTrip(bot, packets, PChar, tick);
 }
 
+void dropHourglassErrand(Bot& bot)
+{
+    release(bot);
+}
+
 } // namespace bots

@@ -179,7 +179,9 @@ auto parse(const std::string& text) -> std::optional<Request>
     {
         return Request{ OrderKind::HeadOut, {}, false, "head out to a camp" };
     }
-    if (saysAny(t, { "follow", "follow me", "come here", "lets go", "let's go", "come on" }))
+    // "don't follow me" and "where are you from" are not a follow. Bare "follow" and "come on" stay here for a direct order.
+    if (!followLineNegated(t) && !whereAreYouFrom(t) &&
+        (saysAny(t, { "follow", "follow me", "come here", "come to me", "coming here", "lets go", "let's go", "come on" }) || says(t, "where are you")))
     {
         return Request{ OrderKind::Follow, {}, false, "follow" };
     }

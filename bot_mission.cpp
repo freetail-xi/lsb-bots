@@ -4794,6 +4794,11 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
 
 } // namespace
 
+void dropMissionTrip(Bot& bot)
+{
+    dropTrip(bot);
+}
+
 auto missionHoldsEntry(CCharEntity* PChar) -> bool
 {
     return holdsEntry(PChar);
