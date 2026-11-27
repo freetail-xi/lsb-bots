@@ -73,6 +73,8 @@
 #include <cmath>
 #include <cctype>
 #include <cstring>
+#include <set>
+#include <string>
 #include <string_view>
 #include <cstddef>
 #include <optional>
@@ -568,6 +570,11 @@ auto pathNear(CCharEntity* PChar, const position_t& pos, const float within) -> 
     }
     const auto* mesh = navMeshOf(PChar);
     const auto  near = mesh != nullptr ? mesh->findClosestValidPoint(pos) : std::nullopt;
+    if (near && !positionOk(*near))
+    {
+        noteBadPosition(PChar, *near, "navmesh");
+        return false;
+    }
     return near && distance(*near, pos) > 0.5f && start(*near);
 }
 
@@ -579,6 +586,13 @@ void stepSafely(CCharEntity* PChar, const position_t& pos)
     const auto* mesh = navMeshOf(PChar);
     if (position_t reached{}; mesh != nullptr && mesh->moveAlongSurface(PChar->loc.p, pos, reached))
     {
+        // moveAlongSurface then getPolyHeight. A zero-length off-mesh link makes that height NaN,
+        // and a bad poly can come back huge. StepTo would write it onto loc.p, and the next zone save fails.
+        if (!positionOk(reached))
+        {
+            noteBadPosition(PChar, reached, "navmesh");
+            return;
+        }
         if (distance(reached, PChar->loc.p) > 0.1f)
         {
             path.StepTo(reached, true);
@@ -587,7 +601,17 @@ void stepSafely(CCharEntity* PChar, const position_t& pos)
     }
     if (const auto back = mesh != nullptr ? mesh->findClosestValidPoint(PChar->loc.p) : std::nullopt)
     {
+        if (!positionOk(*back))
+        {
+            noteBadPosition(PChar, *back, "unstuck");
+            return;
+        }
         path.WarpTo(*back, 0.0f);
+        return;
+    }
+    if (!positionOk(pos))
+    {
+        noteBadPosition(PChar, pos, "navmesh");
         return;
     }
     path.StepTo(pos, true);
@@ -805,17 +829,27 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
             }
             noteEventFollow(*gEventBot, PChar, PLeader);
         }
-        travel(PChar, PLeader->getZone(), PLeader->loc.p);
+        travel(PChar, PLeader->getZone(), PLeader->loc.p, "follow");
         return;
     }
 
     if (distance(PChar->loc.p, PLeader->loc.p) > kRegroupDistance)
     {
         // Behind the leader, on the navmesh: the spot behind them can be inside a wall.
+        if (!positionOk(PLeader->loc.p))
+        {
+            noteBadPosition(PChar, PLeader->loc.p, "follow");
+            return;
+        }
         PChar->PAI->PathFind->WarpTo(PLeader->loc.p, kFollowDistance);
         const auto* mesh = navMeshOf(PChar);
         if (const auto onMesh = mesh != nullptr ? mesh->findClosestValidPoint(PChar->loc.p) : std::nullopt; onMesh && distance(*onMesh, PChar->loc.p) > 1.0f)
         {
+            if (!positionOk(*onMesh))
+            {
+                noteBadPosition(PChar, *onMesh, "unstuck");
+                return;
+            }
             PChar->PAI->PathFind->WarpTo(*onMesh, 0.0f);
         }
         return;
@@ -6278,54 +6312,105 @@ void weaponSkill(Bot& bot, PacketSystem& packets, const uint16 skillId, const CB
 // A zone another map process runs is not zoned here: that would disappear the bot with nowhere to land.
 // This does not walk to a zone line and it is not a teleport spell. The character is placed at `pos`
 // and the map moves them on the next zone tick (enterZone loads them there). Same path for a mission.
-void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos)
+auto positionOk(const position_t& pos) -> bool
 {
-    // (0, 0) is the default of an unset position and is usually outside the playable map. Refuse it.
-    if (pos.x == 0.0f && pos.z == 0.0f)
+    return std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z) && std::fabs(pos.x) <= 100000.0f && std::fabs(pos.y) <= 100000.0f &&
+           std::fabs(pos.z) <= 100000.0f;
+}
+
+void noteBadPosition(CCharEntity* PChar, const position_t& pos, const char* source)
+{
+    if (PChar == nullptr || source == nullptr)
     {
-        ShowWarningFmt("bots: {} not sent to zone {} at the origin (no real spot)", PChar->getName(), static_cast<uint16>(zone));
+        return;
+    }
+    static std::set<std::pair<uint32, std::string>> seen;
+    if (!seen.emplace(PChar->id, source).second)
+    {
+        return;
+    }
+    ShowInfoFmt("bots: {} bad position <{},{},{}> from {}", PChar->getName(), pos.x, pos.y, pos.z, source);
+}
+
+auto keepPosition(CCharEntity* PChar, position_t& pos, xi::ZoneId& zone, const char* source) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (positionOk(pos))
+    {
+        return true;
+    }
+    noteBadPosition(PChar, pos, source);
+    const auto& home = PChar->profile.home_point;
+    if (!positionOk(home.p))
+    {
+        return false;
+    }
+    pos = home.p;
+    if (home.destination != xi::ZoneId::Unknown && static_cast<uint16>(home.destination) != 0)
+    {
+        zone = home.destination;
+    }
+    return true;
+}
+
+void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, const char* source)
+{
+    auto       dest = zone;
+    position_t at   = pos;
+    if (!keepPosition(PChar, at, dest, source != nullptr ? source : "travel"))
+    {
+        return;
+    }
+
+    // (0, 0) is the default of an unset position and is usually outside the playable map. Refuse it.
+    if (at.x == 0.0f && at.z == 0.0f)
+    {
+        ShowWarningFmt("bots: {} not sent to zone {} at the origin (no real spot)", PChar->getName(), static_cast<uint16>(dest));
         return;
     }
 
     // SKY, SEA, or DYNAMIS off: an allied bot stays where it is instead of zoning into that event.
     // DYNAMIS on still refuses travel. The Trail Markings are the only way in.
     // After a homepoint, the same hold applies while that switch is on until the leader is reachable outside.
-    if (gEventBot != nullptr && gEventBot->entity() == PChar && refuseEvent(*gEventBot, PChar, zone))
+    if (gEventBot != nullptr && gEventBot->entity() == PChar && refuseEvent(*gEventBot, PChar, dest))
     {
         return;
     }
 
     // A priced bazaar is cleared with the same packets before the zone change. travel() is called again once that is done.
-    if (bazaarHoldZone(PChar, zone, pos))
+    if (bazaarHoldZone(PChar, dest, at))
     {
         return;
     }
 
-    if (splitMode() && !zoneLocal(zone))
+    if (splitMode() && !zoneLocal(dest))
     {
-        const auto toPort = zonePort(zone);
+        const auto toPort = zonePort(dest);
         if (toPort != 0 && toPort != mapPort())
         {
             // Five zone changes in 30 seconds is a loop. Stay here for a minute instead of zoning again.
-            if (zoneLoopBlocked(PChar, zone))
+            if (zoneLoopBlocked(PChar, dest))
             {
                 return;
             }
-            PChar->loc.p           = pos;
-            PChar->loc.destination = zone;
-            queueHandoff(PChar->id, zone, pos);
+            PChar->loc.p           = at;
+            PChar->loc.destination = dest;
+            queueHandoff(PChar->id, dest, at);
             return;
         }
     }
 
     // Five zone changes in 30 seconds is a loop. Stay here for a minute instead of zoning again.
-    if (zoneLoopBlocked(PChar, zone))
+    if (zoneLoopBlocked(PChar, dest))
     {
         return;
     }
 
-    PChar->loc.p               = pos;
-    PChar->loc.destination     = zone;
+    PChar->loc.p               = at;
+    PChar->loc.destination     = dest;
     PChar->loc.boundary        = 0;
     PChar->m_moghouseID        = 0;
     PChar->status              = xi::Status::Disappear;
@@ -6582,6 +6667,38 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     {
         bot.nextActivity = tick + std::chrono::minutes(3);
     }
+}
+
+// Free slots on a JP leader this process can ask to invite. Mid-zone and event zones are not a place to hand a player.
+auto jpOpenSlots(const Bot& bot, const bool skipEvent) -> int
+{
+    if (!bot.jpBot)
+    {
+        return -1;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || charZoning(PChar))
+    {
+        return -1;
+    }
+    if (!skipEvent && PChar->loc.zone != nullptr && eventZone(PChar->getZone()))
+    {
+        return -1;
+    }
+    if (PChar->PParty == nullptr)
+    {
+        return 5;
+    }
+    if (PChar->PParty->GetLeader() != PChar || PChar->PParty->members.size() >= 6)
+    {
+        return -1;
+    }
+    const auto size = std::max(static_cast<uint32>(PChar->PParty->members.size()), PChar->PParty->LoadPartySize());
+    if (size >= 6)
+    {
+        return -1;
+    }
+    return static_cast<int>(6 - size);
 }
 
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
@@ -7378,31 +7495,53 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (!bot.invites.empty() && (PChar->PParty == nullptr ||
                                       (PChar->PParty->GetLeader() == PChar &&
-                                       (!PChar->PParty->IsFull() || (jpBotsOn() && bot.jpBot && jpRoomPending(bot.charId, bot.invites.front()))))))
+                                       (!PChar->PParty->IsFull() || (jpBotsOn() && bot.jpBot && jpInviteQueued(bot.charId, bot.invites.front()))))))
     {
         const auto name     = bot.invites.front();
         const bool jpQueued = jpBotsOn() && bot.jpBot && jpInviteQueued(bot.charId, name);
-        bot.invites.erase(bot.invites.begin());
-        // A full JP party drops its lowest-level, last-joined bot, never a real player, then invites.
-        // A slot that opened on its own does not need the kick.
-        bool open = true;
-        if (jpQueued && jpTakeRoom(bot.charId, name) && PChar->PParty != nullptr &&
-            (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6))
+        const bool full     = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
+        // A full JP party does not invite on the kick tick. Another leader with room takes the
+        // player; otherwise this leader drops a bot and waits until the party shows five members.
+        bool hold = false;
+        if (jpQueued && full)
         {
-            if (auto* PDrop = spareBot(PChar))
+            hold = true;
+            if (charZoning(PChar))
+            {
+                bot.invites.erase(bot.invites.begin());
+                jpClearInvite(bot.charId, name);
+                ShowInfoFmt("bots: jp no invite for {}: leader is zoning", name);
+            }
+            else if (jpRoomWaiting(bot.charId, name))
+            {
+                if (jpRoomWaitOver(bot.charId))
+                {
+                    bot.invites.erase(bot.invites.begin());
+                    jpClearInvite(bot.charId, name);
+                    ShowInfoFmt("bots: jp no invite for {}: room did not open", name);
+                }
+            }
+            else if (!jpRoomPending(bot.charId, name) && gOnline != nullptr && passJpInvite(*gOnline, bot, name))
+            {
+                // Queued on the leader with the most room. Their think sends the invite.
+            }
+            else if (auto* PDrop = spareBot(PChar))
             {
                 kickFromParty(bot, packets, PDrop);
+                jpHoldRoom(bot.charId, name);
                 ShowInfoFmt("bots: {} makes room for {}", bot.name, name);
+                ShowInfoFmt("bots: jp {} waits for a slot ({})", name, bot.name);
             }
             else
             {
-                open = false;
+                bot.invites.erase(bot.invites.begin());
                 jpClearInvite(bot.charId, name);
                 ShowInfoFmt("bots: jp no invite for {}: no bot to drop", name);
             }
         }
-        if (open)
+        if (!hold)
         {
+            bot.invites.erase(bot.invites.begin());
             if (auto* PTarget = zoneutils::GetCharByName(name);
                 PTarget != nullptr && PTarget != PChar && PTarget->PParty == nullptr && !charZoning(PChar) && !charZoning(PTarget) && !groupedWith(PChar, PTarget->id) &&
                 !(missionBot(PTarget->id) != nullptr && missionBot(PTarget->id)->mission))
@@ -7462,14 +7601,6 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 jpClearInvite(bot.charId, name);
             }
         }
-    }
-    else if (!bot.invites.empty() && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->IsFull() && jpBotsOn() && bot.jpBot &&
-             jpInviteQueued(bot.charId, bot.invites.front()))
-    {
-        const auto name = bot.invites.front();
-        bot.invites.erase(bot.invites.begin());
-        jpClearInvite(bot.charId, name);
-        ShowInfoFmt("bots: jp no invite for {}: party filled", name);
     }
     else if (PChar->PParty != nullptr && PChar->PParty->GetLeader() != PChar)
     {
@@ -7759,7 +7890,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
         {
-            travel(PChar, bot.returnCamp->zone, bot.returnCamp->pos);
+            travel(PChar, bot.returnCamp->zone, bot.returnCamp->pos, "camp");
         }
         else if (auto* PLead = leaderOf(PChar);
                  PLead != nullptr && PLead->loc.zone != nullptr && !PLead->isDead() &&
@@ -7769,7 +7900,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         else if (splitMode() && !zoneLocal(bot.returnCamp->zone))
         {
-            travel(PChar, bot.returnCamp->zone, bot.returnCamp->pos);
+            travel(PChar, bot.returnCamp->zone, bot.returnCamp->pos, "camp");
         }
         else if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
         {

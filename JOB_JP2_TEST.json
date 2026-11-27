@@ -1,6 +1,6 @@
 {
   "name": "jp-invite-from-a-leader-with-room",
-  "note": "JP_BOTS on before the run. {bot} is a JP bot whose party is already full. {bot2} is a JP party leader with a free slot, any zone, same server. Ddd is level 99, not in a party. An English tell gets exactly jp only once. A Japanese 入れてください is invited by some JP leader within 60s (not necessarily {bot}), the log contains bots: jp invite Ddd by, and {bot}'s tell back is natural Japanese.",
+  "note": "JP_BOTS on before the run. {bot} is a JP bot whose party is already full. {bot2} is a JP party leader with a free slot, any zone, same server. Ddd is level 99, not in a party. An English tell gets exactly jp only once. A Japanese 入れてください is handed to the JP leader with the most room (log bots: jp Ddd handed to) and invited within 60s. The invite log is bots: jp invite Ddd by. {bot}'s tell promises an invite only because one was queued, and the line is natural Japanese.",
   "vars": {
     "bot": "Akichi",
     "bot2": "Tomoho",
@@ -58,6 +58,13 @@
       "name": "server log shows the invite",
       "do": "server_log",
       "expect": "bots: jp invite Ddd by",
+      "timeout": 60,
+      "on_fail": "stop"
+    },
+    {
+      "name": "full party was handed to a leader with room",
+      "do": "server_log",
+      "expect": "bots: jp Ddd handed to",
       "timeout": 60,
       "on_fail": "stop"
     },

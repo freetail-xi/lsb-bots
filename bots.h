@@ -1143,7 +1143,15 @@ auto canAct(CCharEntity* PChar) -> bool;
 auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, bool travelling, timer::time_point tick) -> bool;
 auto followOrder(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
 
-void travel(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos);
+void travel(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos, const char* source = "travel");
+
+// Finite, and each axis inside ±100000. chars.pos_y is float(7,3); a NaN or a huge y fails that UPDATE.
+auto positionOk(const position_t& pos) -> bool;
+// Once per bot per source: `bots: <name> bad position <x,y,z> from <source>`.
+void noteBadPosition(CCharEntity* PChar, const position_t& pos, const char* source);
+// Bad pos: log once and replace pos (and zone, when the home point names one) with the home point.
+// False when the home point is unusable too, so the caller must not write the position.
+auto keepPosition(CCharEntity* PChar, position_t& pos, xi::ZoneId& zone, const char* source) -> bool;
 
 // Disappear, a zone request, or no zone yet. A character in that state is not invited.
 auto charZoning(const CCharEntity* PChar) -> bool;
@@ -1250,6 +1258,14 @@ auto jpInviteQueued(uint32 charId, const std::string& name) -> bool; // this lea
 auto jpRoomPending(uint32 charId, const std::string& name) -> bool;  // kick a bot before that invite
 auto jpTakeRoom(uint32 charId, const std::string& name) -> bool;     // true once, then the kick flag is gone
 void jpClearInvite(uint32 charId, const std::string& name);
+// Free party slots for a JP leader who can invite. Mid-zone never counts. An event zone counts only when
+// skipEvent is set (the asked party inviting its own ask). A handoff target passes skipEvent false. -1 when they cannot.
+auto jpOpenSlots(const Bot& bot, bool skipEvent = false) -> int;
+// Move this leader's queued JP invite onto the JP leader with the most free slots. Logs the handoff.
+auto passJpInvite(std::vector<Bot>& online, Bot& from, const std::string& player) -> bool;
+void jpHoldRoom(uint32 charId, const std::string& name);                 // kick sent; invite waits for 5 members
+auto jpRoomWaiting(uint32 charId, const std::string& name) -> bool;      // that wait is still running
+auto jpRoomWaitOver(uint32 charId) -> bool;                              // the wait has reached 10 seconds
 auto shiftJisToUtf8(const std::string& text) -> std::string; // FFXI chat bytes (CP932) to UTF-8
 auto containsJapanese(const std::string& text) -> bool;      // hiragana, katakana, or CJK. Auto-translate braces do not count
 auto sayCanned(const Bot& bot, const std::string& text) -> bool; // a fixed /say, logged by say()

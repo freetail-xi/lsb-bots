@@ -246,7 +246,8 @@ auto spotNear(const xi::ZoneId zone, const position_t& around, const float minRa
     {
         for (int attempt = 0; attempt < 8; ++attempt)
         {
-            if (const auto spot = PZone->navMesh()->findRandomPosition(around, maxRadius); spot && distance(*spot, around) >= minRadius)
+            if (const auto spot = PZone->navMesh()->findRandomPosition(around, maxRadius);
+                spot && positionOk(*spot) && distance(*spot, around) >= minRadius)
             {
                 auto pos     = *spot;
                 pos.rotation = xirand::GetRandomNumber<uint8>(255);
@@ -254,7 +255,7 @@ auto spotNear(const xi::ZoneId zone, const position_t& around, const float minRa
             }
         }
     }
-    return around;
+    return positionOk(around) ? around : position_t{};
 }
 
 // A real player (not a pool bot, and not in a Mog House) standing within leeway of pos.
@@ -345,9 +346,10 @@ auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
 void placeAt(const uint32 charId, const Place& place)
 {
     // (0,0,0) is no real spot: a mob or pool row without a position. Keep wherever the character already is.
-    if (place.pos.x == 0.0f && place.pos.z == 0.0f)
+    if (!positionOk(place.pos) || (place.pos.x == 0.0f && place.pos.z == 0.0f))
     {
-        ShowWarningFmt("bots: char {} not placed in zone {} at the origin (no real spot)", charId, static_cast<uint16>(place.zone));
+        ShowWarningFmt("bots: char {} not placed in zone {} at {:.1f},{:.1f},{:.1f} (no real spot)", charId, static_cast<uint16>(place.zone), place.pos.x,
+                       place.pos.y, place.pos.z);
         return;
     }
     db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
