@@ -676,6 +676,7 @@ struct MissionTrip
     bool              completeLogged{};
     bool              farmNoted{};
     bool              rank{};          // crystal donation, not a mission step
+    bool              yieldLogged{};   // the paused line for this trip has been printed
     timer::time_point rankFarm{};      // when this crystal hunt started; unset while walking to the guard
     timer::time_point rankPause{};     // a real player joined during the hunt; the clock waits
     timer::time_point farmScan{};      // last missionFarmSpot lookup; the spawn is reused until this ages out
@@ -1120,8 +1121,9 @@ void bazaarRelease(uint32 charId);
 auto bazaarSitting(const Bot& bot, const CCharEntity* PChar) -> bool; // on the row, with a price set
 void bazaarCloseMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // 0x109, so a party invite can land
 void bazaarShut(Bot& bot, PacketSystem& packets, CCharEntity* PChar);      // zero prices and leave the menu, the packets a client sends to close
-auto bazaarHoldZone(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos) -> bool; // true: travel waits while prices are cleared
+auto bazaarHoldZone(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos, const char* source = "travel") -> bool; // true: travel waits while prices are cleared
 auto bazaarHeldZone(const CCharEntity* PChar) -> std::optional<Place>;
+auto bazaarHeldSource(uint32 charId) -> const char*; // the source travel() passed in; "travel" when none was stored
 void bazaarDropHold(uint32 charId);
 auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;
 auto beginFarmSit(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool; // Lower Jeuno row. EG farm parties only
@@ -1376,6 +1378,7 @@ auto wearsYamato(const CCharEntity* PChar) -> bool;
 auto keystoneSecondSlot(const CCharEntity* PChar) -> bool; // Keystone is equipped in linkshell slot 2
 auto yamatoSecondSlot(const CCharEntity* PChar) -> bool;   // Yamato is equipped in linkshell slot 2
 void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
+void retryCohortPearl(Bot& bot, sol::state& lua); // census: one more handout if this key or JP bot is not wearing its pearl
 
 // bot_gear.cpp
 auto nextGearBuy(CCharEntity* PChar) -> uint16; // first planned piece it does not hold; the ammo slot is a separate bid

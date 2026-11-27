@@ -1156,6 +1156,7 @@ struct SpotHold
 std::vector<SpotHold>                    gHolds;
 std::set<uint32>                         gPriced;
 std::map<uint32, Place>                  gLeave;
+std::map<uint32, const char*>            gLeaveWhy;
 std::map<uint32, std::map<uint16, uint32>> gOthers;
 
 auto rowPos(const RowSpot& row) -> position_t
@@ -2193,7 +2194,7 @@ void bazaarCloseMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     sendPublish(bot, packets);
 }
 
-auto bazaarHoldZone(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos) -> bool
+auto bazaarHoldZone(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, const char* source) -> bool
 {
     // gPriced is empty unless a sit priced something, so a server with BAZAAR off never waits here.
     // A sit that was turned off still clears on the next zone change.
@@ -2210,7 +2211,8 @@ auto bazaarHoldZone(CCharEntity* PChar, const xi::ZoneId zone, const position_t&
     {
         return false;
     }
-    gLeave[PChar->id] = Place{ zone, pos };
+    gLeave[PChar->id]    = Place{ zone, pos };
+    gLeaveWhy[PChar->id] = source != nullptr ? source : "travel";
     return true;
 }
 
@@ -2228,9 +2230,16 @@ auto bazaarHeldZone(const CCharEntity* PChar) -> std::optional<Place>
     return it->second;
 }
 
+auto bazaarHeldSource(const uint32 charId) -> const char*
+{
+    const auto it = gLeaveWhy.find(charId);
+    return it != gLeaveWhy.end() && it->second != nullptr ? it->second : "travel";
+}
+
 void bazaarDropHold(const uint32 charId)
 {
     gLeave.erase(charId);
+    gLeaveWhy.erase(charId);
 }
 
 auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool

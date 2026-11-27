@@ -773,8 +773,8 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
         return;
     }
 
-    // A nation-mission trip owns movement until it ends. Following the party, including across a zone, waits.
-    // Follow act is the member who is not the one talking: they still follow. A real player still wins.
+    // A nation-mission trip owns movement until it ends, including Follow act. Same-zone walking
+    // still happens for Follow. A cross-zone travel() is refused for every act. A real player still wins.
     if (gEventBot != nullptr && gEventBot->entity() == PChar && gEventBot->mission && gEventBot->mission->act != MissionAct::Follow && !realNear(PChar))
     {
         return;
@@ -6391,6 +6391,24 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, co
         return;
     }
 
+    // The mission trip is the only instant zone move while it is set. Follow, a camp head-out,
+    // the party gather, an alliance follow, a wipe return, rescue, and a logout relocation all
+    // come through here. The trip passes "mission". The hourglass errand passes "hourglass".
+    // A real player in the party or alliance still wins.
+    const auto tripMove = source != nullptr && (std::strcmp(source, "mission") == 0 || std::strcmp(source, "hourglass") == 0);
+    if (!tripMove && !realNear(PChar))
+    {
+        Bot* owner = missionBot(PChar->id);
+        if (owner == nullptr && gEventBot != nullptr && gEventBot->entity() == PChar)
+        {
+            owner = gEventBot;
+        }
+        if (owner != nullptr && owner->mission)
+        {
+            return;
+        }
+    }
+
     // SKY, SEA, or DYNAMIS off: an allied bot stays where it is instead of zoning into that event.
     // DYNAMIS on still refuses travel. The Trail Markings are the only way in.
     // After a homepoint, the same hold applies while that switch is on until the leader is reachable outside.
@@ -6400,7 +6418,7 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, co
     }
 
     // A priced bazaar is cleared with the same packets before the zone change. travel() is called again once that is done.
-    if (bazaarHoldZone(PChar, dest, at))
+    if (bazaarHoldZone(PChar, dest, at, source != nullptr ? source : "travel"))
     {
         return;
     }
@@ -7275,8 +7293,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         if (bazaarClearForTravel(bot, packets, PChar))
         {
             const auto place = *held;
+            const auto why   = bazaarHeldSource(PChar->id);
             bazaarDropHold(PChar->id);
-            travel(PChar, place.zone, place.pos);
+            travel(PChar, place.zone, place.pos, why);
         }
         return;
     }
@@ -8157,7 +8176,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    // A mission trip is the only thing that may zone this bot. The camp recruit and a head-out wait.
+    // travel() refuses every other instant zone move while this trip is set, including Follow.
+    // The blocks below still skip the camp recruit and a head-out on the ticks the trip did not take.
     // A member whose leader is on a trip follows that leader instead of being yanked back to the camp.
     // A real player in the party leaves this as it was: the trip already returned above.
     bool leadMission = false;

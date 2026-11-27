@@ -1087,7 +1087,7 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
         }
         if (trip.leftAt == timer::time_point{})
         {
-            travel(PChar, zone, pos);
+            travel(PChar, zone, pos, "mission");
             trip.leftAt  = tick;
             trip.actedAt = {};
             return Step::Moving;
@@ -2295,7 +2295,7 @@ auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         // From another zone the line crossing is the zone-in, so this does not travel.
         if (PChar->getZone() == dest || !moveMissionsOn())
         {
-            travel(PChar, dest, at);
+            travel(PChar, dest, at, "mission");
             trip.looked  = true;
             trip.leftAt  = tick;
             trip.actedAt = {};
@@ -3128,6 +3128,8 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
 }
 
+void logStarted(Bot& bot, const char* reason);
+
 void markFollow(Bot& bot, const uint8 nation)
 {
     if (!bot.mission)
@@ -3136,6 +3138,7 @@ void markFollow(Bot& bot, const uint8 nation)
         trip.act    = MissionAct::Follow;
         trip.nation = nation;
         bot.mission = trip;
+        logStarted(bot, "following");
         return;
     }
     if (bot.mission->act != MissionAct::Follow)
@@ -3645,6 +3648,21 @@ auto rankRole(Bot& bot, const std::vector<RankMate>& mates) -> RankRole
     return RankRole::Farm;
 }
 
+void logPaused(Bot& bot, const char* reason)
+{
+    if (!bot.mission || bot.mission->yieldLogged || reason == nullptr)
+    {
+        return;
+    }
+    bot.mission->yieldLogged = true;
+    ShowInfoFmt("bots: {} mission trip paused ({})", bot.name, reason);
+}
+
+void logStarted(Bot& bot, const char* reason)
+{
+    ShowInfoFmt("bots: {} mission trip started ({})", bot.name, reason != nullptr ? reason : "owns movement");
+}
+
 void ensureRank(Bot& bot, const uint8 nation)
 {
     if (!bot.mission || !bot.mission->rank)
@@ -3658,6 +3676,7 @@ void ensureRank(Bot& bot, const uint8 nation)
         trip.nation = nation;
         trip.act    = MissionAct::Walk;
         bot.mission = trip;
+        logStarted(bot, "rank");
         return;
     }
     bot.mission->nation = nation;
@@ -3920,12 +3939,14 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         {
             bot.mission->rankPause = tick;
         }
+        logPaused(bot, "real player");
         return false;
     }
     if (eventArea(PChar->getZone()))
     {
         if (bot.mission)
         {
+            logPaused(bot, "event area");
             dropTrip(bot);
         }
         return false;
@@ -3964,6 +3985,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
         if (bot.mission)
         {
+            logPaused(bot, "party");
             dropTrip(bot);
         }
         return false;
@@ -4054,6 +4076,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         trip.nation = nation;
         trip.act    = MissionAct::Walk;
         bot.mission = trip;
+        logStarted(bot, "owns movement");
     }
     else if (bot.mission->act == MissionAct::Follow)
     {

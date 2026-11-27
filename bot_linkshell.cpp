@@ -14,6 +14,7 @@
 
 #include "map/entities/char_entity.h"
 #include "map/item_container.h"
+#include "map/items.h"
 #include "map/items/item_linkshell.h"
 #include "map/linkshell.h"
 #include "map/utils/charutils.h"
@@ -88,10 +89,12 @@ auto findPearl(CCharEntity* PChar, const uint32 id) -> CItemLinkshell*
 
 auto equipPearl(CCharEntity* PChar, CItemLinkshell* PPearl, const uint8 lsNum) -> bool
 {
-    if (PPearl == nullptr || !linkshell::AddOnlineMember(PChar, PPearl, lsNum))
+    if (PPearl == nullptr)
     {
         return false;
     }
+    // AddOnlineMember always returns false. Membership (and PLinkshell) is the side effect.
+    linkshell::AddOnlineMember(PChar, PPearl, lsNum);
     const auto slot = lsNum == 2 ? SLOT_LINK2 : SLOT_LINK1;
     if (PChar->bindEquip(slot, PPearl))
     {
@@ -99,6 +102,38 @@ auto equipPearl(CCharEntity* PChar, CItemLinkshell* PPearl, const uint8 lsNum) -
         return true;
     }
     linkshell::DelOnlineMember(PChar, PPearl);
+    return false;
+}
+
+// addLinkpearl needs one free inventory slot. Equipment and pearls stay. One other stack is dropped.
+auto ensureRoom(CCharEntity* PChar, sol::state& lua) -> bool
+{
+    auto* PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
+    if (PBag == nullptr)
+    {
+        return false;
+    }
+    if (PBag->GetFreeSlotsCount() > 0)
+    {
+        return true;
+    }
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* PItem = PBag->GetItem(slot);
+        if (PItem == nullptr || PItem->isBusy() || PItem->getCharPrice() != 0 || PItem->isType(ITEM_EQUIPMENT) || PItem->isType(ITEM_WEAPON) ||
+            PItem->isType(ITEM_LINKSHELL) || PItem->getQuantity() == 0)
+        {
+            continue;
+        }
+        const auto script = fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:delItem({}, {}) end end\n", PChar->id, PItem->getID(), PItem->getQuantity());
+        if (const auto result = lua.safe_script(script, sol::script_pass_on_error); !result.valid())
+        {
+            const sol::error err = result;
+            ShowErrorFmt("bots: linkpearl room for {} failed: {}", PChar->getName(), err.what());
+            return false;
+        }
+        return PBag->GetFreeSlotsCount() > 0;
+    }
     return false;
 }
 
@@ -215,7 +250,13 @@ auto yamatoPlayers() -> std::vector<std::string>
 void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
 {
     auto* PChar = bot.entity();
-    if ((shellId == 0 && keyShellId == 0 && jpShellId == 0) || PChar == nullptr || !throttle(bot, 0x90000, 0, std::chrono::seconds(30), tick))
+    // A zone change has no inventory to take a pearl, and must not burn the 30 second gap.
+    // The first tick back in a zone tries again, then SaveCharEquip keeps it across the next zone.
+    if ((shellId == 0 && keyShellId == 0 && jpShellId == 0) || PChar == nullptr || charZoning(PChar))
+    {
+        return;
+    }
+    if (!throttle(bot, 0x90000, 0, std::chrono::seconds(30), tick))
     {
         return;
     }
@@ -231,11 +272,11 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, wanderers);
     }
-    if (wantKey && lettersOnly(keyName) && findPearl(PChar, keyShellId) == nullptr)
+    if (wantKey && lettersOnly(keyName) && findPearl(PChar, keyShellId) == nullptr && ensureRoom(PChar, lua))
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, keyName);
     }
-    if (wantJp && lettersOnly(jpName) && findPearl(PChar, jpShellId) == nullptr)
+    if (wantJp && lettersOnly(jpName) && findPearl(PChar, jpShellId) == nullptr && ensureRoom(PChar, lua))
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, jpName);
     }
@@ -299,6 +340,47 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
         const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
         equipPearl(PChar, findPearl(PChar, jpShellId), wanderersOn ? 2 : 1);
     }
+}
+
+void retryCohortPearl(Bot& bot, sol::state& lua)
+{
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || charZoning(PChar))
+    {
+        return;
+    }
+    const bool key = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
+    const bool jp  = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
+    if (!key && !jp)
+    {
+        return;
+    }
+    const auto  id    = jp ? jpShellId : keyShellId;
+    const auto  name  = jp ? jpLinkshell() : keyLinkshell();
+    const char* which = jp ? "yamato" : "keystone";
+    if (!lettersOnly(name))
+    {
+        ShowInfoFmt("bots: {} retries {} pearl (no shell)", bot.name, which);
+        return;
+    }
+    if (findPearl(PChar, id) == nullptr)
+    {
+        if (!ensureRoom(PChar, lua))
+        {
+            ShowInfoFmt("bots: {} retries {} pearl (inventory full)", bot.name, which);
+            return;
+        }
+        const auto script = fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, name);
+        if (const auto result = lua.safe_script(script, sol::script_pass_on_error); !result.valid())
+        {
+            const sol::error err = result;
+            ShowErrorFmt("bots: {} retries {} pearl failed: {}", bot.name, which, err.what());
+            return;
+        }
+    }
+    const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
+    const bool wore        = equipPearl(PChar, findPearl(PChar, id), wanderersOn ? 2 : 1) && wearingId(PChar, id);
+    ShowInfoFmt("bots: {} retries {} pearl ({})", bot.name, which, wore ? "wearing" : "still off");
 }
 
 } // namespace bots

@@ -530,7 +530,7 @@ auto runTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         {
             return leaveThen([&]()
             {
-                travel(PChar, trip.zone, trip.at);
+                travel(PChar, trip.zone, trip.at, "hourglass");
                 trip.entered = true;
                 trip.leftAt  = tick;
                 trip.actedAt = {};
@@ -576,7 +576,7 @@ auto runTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         {
             return leaveThen([&]()
             {
-                travel(PChar, trip.zone, trip.at);
+                travel(PChar, trip.zone, trip.at, "hourglass");
                 trip.leftAt  = tick;
                 trip.actedAt = {};
                 trip.acted   = false;

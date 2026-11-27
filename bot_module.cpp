@@ -890,6 +890,13 @@ class BotModule : public CPPModule
             else if (now >= nextKeyCensus_)
             {
                 nextKeyCensus_ = now + std::chrono::minutes(10);
+                for (auto& bot : online_)
+                {
+                    if (bot.keyBot)
+                    {
+                        bots::retryCohortPearl(bot, lua);
+                    }
+                }
                 std::size_t wearing = 0;
                 for (const auto& bot : online_)
                 {
@@ -911,6 +918,13 @@ class BotModule : public CPPModule
             else if (now >= nextJpCensus_)
             {
                 nextJpCensus_ = now + std::chrono::minutes(10);
+                for (auto& bot : online_)
+                {
+                    if (bot.jpBot)
+                    {
+                        bots::retryCohortPearl(bot, lua);
+                    }
+                }
                 std::size_t wearing = 0;
                 for (const auto& bot : online_)
                 {
@@ -1054,7 +1068,7 @@ class BotModule : public CPPModule
                 if (bot.toStarter)
                 {
                     bot.toStarter = false;
-                    if (soloBelow > 0 && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal &&
+                    if (!bot.mission && soloBelow > 0 && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal &&
                         static_cast<uint32>(PChar->GetMLevel()) < soloBelow && !bots::inStartingArea(PChar->getZone()))
                     {
                         const auto nation = static_cast<uint8>(PChar->profile.nation);
@@ -2261,7 +2275,7 @@ class BotModule : public CPPModule
             for (auto& bot : online_)
             {
                 auto* PChar = bot.entity();
-                if (isFree(bot) && !bot.citizen && !bot.jpBot && !(bots::keyBotsOn() && bot.keyBot) && !inCutscene(bot) && !leveling(PChar->GetMLevel()) && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal && !zones.contains(PChar->getZone()) &&
+                if (isFree(bot) && !bot.mission && !bot.citizen && !bot.jpBot && !(bots::keyBotsOn() && bot.keyBot) && !inCutscene(bot) && !leveling(PChar->GetMLevel()) && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal && !zones.contains(PChar->getZone()) &&
                     (best == nullptr || gap(PChar->GetMLevel()) < gap(best->entity()->GetMLevel())))
                 {
                     best = &bot;
