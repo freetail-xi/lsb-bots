@@ -700,6 +700,13 @@ auto hourglassFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
     }
     const auto zone    = PChar->getZone();
     const auto eventId = PChar->currentEvent->eventId;
+    // A warp menu is answered with the teleport option. Option 0 would close it without paying.
+    if (const auto warp = routeWarpOption(PChar))
+    {
+        endCutscene(bot, packets, PChar, *warp);
+        routeWarpNote(PChar);
+        return true;
+    }
     // A crystal or guide the walk talked to. Option 0 leaves the death homepoint where it was.
     if (moveTouchOn() && routeTouchMenu(PChar))
     {

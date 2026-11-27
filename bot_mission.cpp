@@ -1973,6 +1973,13 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     }
 
     const auto eventId = PChar->currentEvent->eventId;
+    // A warp menu is answered with the teleport option. Option 0 would close it without paying.
+    if (const auto warp = routeWarpOption(PChar))
+    {
+        endCutscene(bot, packets, PChar, *warp);
+        routeWarpNote(PChar);
+        return true;
+    }
     // A crystal or guide the walk talked to. Option 0 is not "set home point" and not a warp.
     if (moveTouchOn() && routeTouchMenu(PChar))
     {

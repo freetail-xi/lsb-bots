@@ -4,6 +4,7 @@
 #include "common/timer.h"
 #include "data/enums/zone.h"
 
+#include <optional>
 #include <string_view>
 
 class CCharEntity;
@@ -34,5 +35,12 @@ void dropRoute(uint32 charId);
 // The open event is a Home Point or Survival Guide menu from a MOVE_TOUCH talk.
 // The caller ends it with option 0. That is not "set home point" and not a warp.
 auto routeTouchMenu(const CCharEntity* PChar) -> bool;
+
+// The open event is a Home Point or Survival Guide menu this walk is paying to use.
+// The value is the stock option (teleport, not "set home point"). Empty means this event is not that menu.
+auto routeWarpOption(const CCharEntity* PChar) -> std::optional<uint32>;
+
+// After that option is sent. Logs the gil the script took, and a changed death homepoint.
+void routeWarpNote(CCharEntity* PChar);
 
 } // namespace bots

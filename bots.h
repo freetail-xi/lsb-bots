@@ -198,6 +198,18 @@ inline auto moveTouchOn() -> bool
     return moveMissionsOn() && settingOr<bool>("bots.MOVE_TOUCH", false);
 }
 
+// One paid Home Point, Survival Guide, or Warp on a mission walk. Needs MOVE_MISSIONS.
+inline auto moveWarpsOn() -> bool
+{
+    return moveMissionsOn() && settingOr<bool>("bots.MOVE_WARPS", false);
+}
+
+// Two routes this close, in seconds, are the same trip: take the one that spends less gil.
+inline auto moveTieSeconds() -> uint32
+{
+    return settingOr<uint32>("bots.MOVE_TIE_SECONDS", 60);
+}
+
 // Extra minutes a registration may add to the current hop. A missing key stays at 2.
 inline auto moveDetourMinutes() -> uint32
 {

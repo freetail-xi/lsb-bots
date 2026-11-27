@@ -1,13 +1,15 @@
 //
 // Stage 1 of walking like a player: mission trips, and the hourglass crossing, use zone lines.
 // Stage 2 (MOVE_TOUCH) registers one Home Point or Survival Guide on a hop that is already walking.
+// Stage 3 (MOVE_WARPS) may replace a long line route with one Home Point, Survival Guide, or Warp.
 //
 //   The zone graph is built the first time a plan needs a zone, from the same zone.yaml lines
 //   LoadZoneLines stored. m_zoneLineList is private, so the list is not walked in place. The
 //   cross itself uses the live line (GetZoneLine, nextSpawnPosition) and the fields 0x05E writes.
-//   A failed walk does not call travel(). Warp, ship, and chocobo edges are not in this stage.
+//   A failed walk does not call travel(). Ships, chocobos, and outposts are not in this stage.
 //   The registration is a talk packet. The stock script writes the teleport bit. This file only reads it.
 //   The Home Point menu is then ended with option 0, which is not "set home point" and not a warp.
+//   A paid warp sends the stock teleport option. The script deletes the gil and setPos.
 //
 
 #include "bots.h"
@@ -23,8 +25,14 @@
 #include "map/data/loader.h"
 #include "map/entities/char_entity.h"
 #include "map/entities/npc_entity.h"
+#include "data/enums/key_item.h"
+
+#include "map/item_container.h"
+#include "map/items/item.h"
 #include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x05b_eventend.h"
+#include "map/packets/c2s/0x0e8_camp.h"
+#include "map/spell.h"
 #include "map/status_effect.h"
 #include "map/status_effect_container.h"
 #include "map/utils/charutils.h"
@@ -33,6 +41,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -61,6 +70,12 @@ constexpr int   kExpandPerPlan = 48;
 constexpr float kCrowd = 6.0f;
 // A menu that never opens. The same 30 seconds goTo uses for a zone change.
 constexpr auto kTouchWait = std::chrono::seconds(30);
+// enhancing_teleport.lua: Warp and Warp II apply TELEPORT for 3 seconds, then player:warp().
+constexpr float kWarpEffect = 3.0f;
+// homepoint.lua selection.TELEPORT. The destination index is the high 16 bits (onEventFinish).
+constexpr uint32 kHomeTeleport = 2;
+// survival_guide.lua optionMap.TELEPORT. The menu id is the high 16 bits. Bits 8 and 9 stay 0 (gil, not valor).
+constexpr uint32 kGuideTeleport = 1;
 
 using ZoneSettingsDataset = xi::data::datasets::zones::settings::Dataset;
 
@@ -74,15 +89,54 @@ struct Edge
     position_t  destination{};
 };
 
+// One paid shortcut. A route holds at most one: layer 0 walks lines, a warp lands on layer 1.
+enum class HopKind : uint8
+{
+    Line = 0,
+    Home,
+    Guide,
+    Spell,
+};
+
+struct WarpLink
+{
+    HopKind    kind{HopKind::Home};
+    uint8      index{};
+    uint8      local{};
+    uint8      menu{};
+    uint16     spell{};
+    uint16     waitSec{};
+    uint32     gil{};
+    uint32     option{};
+    xi::ZoneId from{};
+    xi::ZoneId to{};
+    position_t stand{};
+    position_t land{};
+};
+
+struct Planned
+{
+    HopKind  kind{HopKind::Line};
+    uint32   line{};
+    WarpLink warp{};
+};
+
 struct Search
 {
-    uint16                 start{};
-    uint16                 goal{};
-    std::vector<float>     dist;
-    std::vector<int32>     via;
-    std::vector<uint16>    prev;
+    uint16                  start{};
+    uint16                  goal{};
+    uint16                  width{MAX_ZONEID};
+    bool                    warps{};
+    std::vector<float>      dist;
+    std::vector<uint32>     gil;
+    std::vector<int32>      via;
+    std::vector<uint16>     prev;
     std::vector<position_t> entry;
-    std::vector<uint8>     settled;
+    std::vector<uint8>      settled;
+    std::vector<WarpLink>   links;
+    int                     bestGoal{-1};
+    float                   bestGoalTime{std::numeric_limits<float>::infinity()};
+    uint32                  bestGoalGil{};
 };
 
 enum class PlanResult : uint8
@@ -121,21 +175,44 @@ struct Touch
     bool              wasZoning{};
 };
 
+enum class WarpPhase : uint8
+{
+    Idle = 0,
+    Going,
+    Menu,
+    Casting,
+};
+
+// The paid hop in `at`. Menu is waiting on the event hook to send the teleport option.
+struct WarpRun
+{
+    WarpPhase         phase{WarpPhase::Idle};
+    std::size_t       at{static_cast<std::size_t>(-1)};
+    bool              noted{};
+    bool              counted{};
+    uint32            gilBefore{};
+    location_t        home{};
+    bool              wasZoning{};
+    timer::time_point sent{};
+};
+
 struct Walk
 {
-    bool                   used{};
-    xi::ZoneId             goal{};
-    std::vector<uint32>    hops;
-    std::size_t            at{};
-    timer::time_point      started{};
-    bool                   announced{};
-    bool                   replanned{};
-    bool                   hadFailure{};
-    position_t             failedAt{};
-    uint8                  refusals{};
-    bool                   backing{};
+    bool                    used{};
+    xi::ZoneId              goal{};
+    std::vector<Planned>    hops;
+    std::size_t             at{};
+    timer::time_point       started{};
+    bool                    announced{};
+    bool                    replanned{};
+    bool                    hadFailure{};
+    HopKind                 failedKind{HopKind::Line};
+    position_t              failedAt{};
+    uint8                   refusals{};
+    bool                    backing{};
     std::unique_ptr<Search> search;
-    Touch                  touch{};
+    Touch                   touch{};
+    WarpRun                 warp{};
 };
 
 struct ZoneHop
@@ -307,11 +384,14 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
 
 void beginSearch(Walk& walk, CCharEntity* PChar)
 {
-    auto search     = std::make_unique<Search>();
-    search->start   = static_cast<uint16>(PChar->getZone());
-    search->goal    = static_cast<uint16>(walk.goal);
-    const auto wide = static_cast<std::size_t>(MAX_ZONEID);
+    auto search    = std::make_unique<Search>();
+    search->start  = static_cast<uint16>(PChar->getZone());
+    search->goal   = static_cast<uint16>(walk.goal);
+    search->warps  = moveWarpsOn();
+    search->width  = search->warps ? static_cast<uint16>(MAX_ZONEID * 2) : static_cast<uint16>(MAX_ZONEID);
+    const auto wide = static_cast<std::size_t>(search->width);
     search->dist.assign(wide, std::numeric_limits<float>::infinity());
+    search->gil.assign(wide, 0);
     search->via.assign(wide, -1);
     search->prev.assign(wide, 0);
     search->entry.assign(wide, position_t{});
@@ -329,9 +409,24 @@ void resetTouch(Walk& walk)
     walk.touch = Touch{};
 }
 
-auto installHops(Walk& walk, std::vector<uint32> hops, const timer::time_point tick) -> PlanResult
+void resetWarp(Walk& walk)
 {
-    if (walk.hadFailure && !hops.empty() && hops.front() < gEdges.size() && distance(gEdges[hops.front()].origin, walk.failedAt, true) <= kSameHop)
+    walk.warp    = WarpRun{};
+    walk.warp.at = static_cast<std::size_t>(-1);
+}
+
+auto hopPoint(const Planned& hop) -> position_t
+{
+    if (hop.kind == HopKind::Line && hop.line < gEdges.size())
+    {
+        return gEdges[hop.line].origin;
+    }
+    return hop.warp.stand;
+}
+
+auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point tick) -> PlanResult
+{
+    if (walk.hadFailure && !hops.empty() && hops.front().kind == walk.failedKind && distance(hopPoint(hops.front()), walk.failedAt, true) <= kSameHop)
     {
         walk.search.reset();
         return PlanResult::Same;
@@ -349,7 +444,97 @@ auto installHops(Walk& walk, std::vector<uint32> hops, const timer::time_point t
     }
     walk.search.reset();
     resetTouch(walk);
+    resetWarp(walk);
     return PlanResult::Ready;
+}
+
+// Defined after the crystal and guide tables. Adds one Home Point, Survival Guide, or Warp out of a layer-0 zone.
+void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental, float cap, float tie);
+
+// Take the new label when it is faster by more than the tie band, or faster without costing more gil,
+// or within the band and cheaper. A settled node is left alone. An over-cap label does not replace a legal one.
+void relaxNode(Search& search, uint16 v, float next, uint32 gil, int32 via, uint16 prevNode, const position_t& entry, float cap, float tie)
+{
+    if (v >= search.width || search.settled[v] != 0)
+    {
+        return;
+    }
+    const float  old    = search.dist[v];
+    const uint32 oldGil = search.gil[v];
+    const bool   have   = old < std::numeric_limits<float>::infinity();
+    bool         take   = !have;
+    if (have && old <= cap && next > cap)
+    {
+        take = false;
+    }
+    else if (have && next + tie < old)
+    {
+        take = true;
+    }
+    else if (have && next < old && gil <= oldGil)
+    {
+        take = true;
+    }
+    else if (have && gil < oldGil && next <= old + tie)
+    {
+        take = true;
+    }
+    if (!take)
+    {
+        return;
+    }
+    search.dist[v]  = next;
+    search.gil[v]   = gil;
+    search.via[v]   = via;
+    search.prev[v]  = prevNode;
+    search.entry[v] = entry;
+}
+
+// via >= 0 is a zone line. via <= -2 is an index into search.links (-2 is the first).
+auto chainOf(const Search& search, uint16 node) -> std::vector<Planned>
+{
+    std::vector<Planned> rev;
+    uint16               at = node;
+    for (int n = 0; n < 64 && at != search.start; ++n)
+    {
+        if (at >= search.width)
+        {
+            return {};
+        }
+        const auto via = search.via[at];
+        Planned    hop;
+        if (via >= 0)
+        {
+            if (static_cast<std::size_t>(via) >= gEdges.size())
+            {
+                return {};
+            }
+            hop.kind = HopKind::Line;
+            hop.line = static_cast<uint32>(via);
+        }
+        else if (via <= -2)
+        {
+            const auto li = static_cast<std::size_t>(-via - 2);
+            if (li >= search.links.size())
+            {
+                return {};
+            }
+            hop.kind = search.links[li].kind;
+            hop.warp = search.links[li];
+        }
+        else
+        {
+            return {};
+        }
+        rev.push_back(std::move(hop));
+        at = search.prev[at];
+    }
+    if (at != search.start)
+    {
+        return {};
+    }
+    std::reverse(rev.begin(), rev.end());
+    return rev;
 }
 
 auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> PlanResult
@@ -365,13 +550,12 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
 
     const bool rental = rentalChocobo(PChar);
     const auto cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
-    int        loads  = 0;
-    int        steps  = 0;
-    // Copied out before installHops drops the search.
-    std::vector<uint32> rev;
-    bool                found = false;
-    bool                over  = false;
-    bool                none  = false;
+    const auto tie    = walk.search->warps ? static_cast<float>(moveTieSeconds()) : 0.0f;
+    int  loads = 0;
+    int  steps = 0;
+    bool over  = false;
+    bool none  = false;
+    bool done  = false;
 
     while (steps < kExpandPerPlan && walk.search)
     {
@@ -382,7 +566,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         auto& search = *walk.search;
         int   best     = -1;
         float bestCost = std::numeric_limits<float>::infinity();
-        for (uint16 i = 0; i < MAX_ZONEID; ++i)
+        for (uint16 i = 0; i < search.width; ++i)
         {
             if (search.settled[i] != 0 || !(search.dist[i] < bestCost))
             {
@@ -393,54 +577,63 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         }
         if (best < 0)
         {
-            none = true;
+            none = search.bestGoal < 0;
+            done = true;
+            break;
+        }
+        // A legal route is already in hand, and everything left is outside the tie band.
+        if (search.bestGoal >= 0 && search.bestGoalTime <= cap && bestCost > search.bestGoalTime + tie)
+        {
+            done = true;
             break;
         }
         const auto u = static_cast<uint16>(best);
-        if (u == search.goal)
+        const bool layer1 = search.warps && u >= MAX_ZONEID;
+        const auto zone   = static_cast<uint16>(layer1 ? u - MAX_ZONEID : u);
+        const bool isGoal = zone == search.goal;
+        if (isGoal)
         {
-            if (search.dist[u] > cap)
+            if (search.dist[u] > cap && (search.bestGoal < 0 || search.bestGoalTime > cap))
             {
                 over = true;
                 break;
             }
-            uint16 at = u;
-            for (int n = 0; n < 64 && at != search.start; ++n)
+            const bool better = search.bestGoal < 0 || search.dist[u] + tie < search.bestGoalTime ||
+                                (search.dist[u] < search.bestGoalTime && search.gil[u] <= search.bestGoalGil) ||
+                                (search.gil[u] < search.bestGoalGil && search.dist[u] <= search.bestGoalTime + tie);
+            if (search.dist[u] <= cap && better)
             {
-                const auto edge = search.via[at];
-                if (edge < 0 || static_cast<std::size_t>(edge) >= gEdges.size())
-                {
-                    none = true;
-                    break;
-                }
-                rev.push_back(static_cast<uint32>(edge));
-                at = search.prev[at];
+                search.bestGoal     = static_cast<int>(u);
+                search.bestGoalTime = search.dist[u];
+                search.bestGoalGil  = search.gil[u];
             }
-            if (none || at != search.start || rev.empty())
+            search.settled[u] = 1;
+            if (!search.warps)
             {
-                none = true;
+                done = true;
+                break;
             }
-            else
-            {
-                found = true;
-            }
-            break;
+            continue;
         }
 
-        if (gLoaded.size() != MAX_ZONEID || gLoaded[u] == 0)
+        if (zone >= MAX_ZONEID || gLoaded.size() != MAX_ZONEID || gLoaded[zone] == 0)
         {
             if (loads >= kFilesPerPlan || timer::now() >= gPlanUntil)
             {
                 return PlanResult::Pending;
             }
-            loadZone(u);
+            loadZone(zone);
             ++loads;
         }
         search.settled[u] = 1;
-        std::vector<uint32> exits;
-        if (u < gExits.size())
+        if (search.warps && !layer1)
         {
-            exits = gExits[u];
+            considerWarps(search, PChar, zone, rental, cap, tie);
+        }
+        std::vector<uint32> exits;
+        if (zone < gExits.size())
+        {
+            exits = gExits[zone];
         }
         for (const auto ei : exits)
         {
@@ -449,8 +642,13 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
                 continue;
             }
             const auto& edge = gEdges[ei];
-            const auto  v    = zoneIndex(edge.to);
-            if (v < 0 || search.settled[static_cast<std::size_t>(v)] != 0)
+            const auto  dest = zoneIndex(edge.to);
+            if (dest < 0)
+            {
+                continue;
+            }
+            const auto v = static_cast<uint16>(layer1 ? dest + MAX_ZONEID : dest);
+            if (v >= search.width || search.settled[v] != 0)
             {
                 continue;
             }
@@ -459,35 +657,34 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
                 continue;
             }
             const float next = search.dist[u] + walkSeconds(PChar, search.entry[u], edge.origin) + kZoneSeconds;
-            if (next < search.dist[static_cast<std::size_t>(v)])
-            {
-                search.dist[static_cast<std::size_t>(v)]  = next;
-                search.via[static_cast<std::size_t>(v)]   = static_cast<int32>(ei);
-                search.prev[static_cast<std::size_t>(v)]  = u;
-                search.entry[static_cast<std::size_t>(v)] = edge.destination;
-            }
+            relaxNode(search, v, next, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
         }
         ++steps;
-    }
-    if (none)
-    {
-        walk.search.reset();
-        return PlanResult::None;
     }
     if (over)
     {
         walk.search.reset();
         return PlanResult::Over;
     }
-    if (found)
+    if (done && walk.search && walk.search->bestGoal >= 0 && walk.search->bestGoalTime <= cap)
     {
-        std::reverse(rev.begin(), rev.end());
-        return installHops(walk, std::move(rev), tick);
+        auto hops = chainOf(*walk.search, static_cast<uint16>(walk.search->bestGoal));
+        if (hops.empty())
+        {
+            walk.search.reset();
+            return PlanResult::None;
+        }
+        return installHops(walk, std::move(hops), tick);
+    }
+    if (done)
+    {
+        walk.search.reset();
+        return none ? PlanResult::None : PlanResult::Over;
     }
     return PlanResult::Pending;
 }
 
-auto replan(const uint32 id, const std::string_view name, const position_t& at) -> RouteMove
+auto replan(const uint32 id, const std::string_view name, const position_t& at, const HopKind kind = HopKind::Line) -> RouteMove
 {
     const auto it = gWalks.find(id);
     if (it == gWalks.end())
@@ -501,6 +698,7 @@ auto replan(const uint32 id, const std::string_view name, const position_t& at) 
     }
     walk.replanned  = true;
     walk.hadFailure = true;
+    walk.failedKind = kind;
     walk.failedAt   = at;
     walk.hops.clear();
     walk.at        = 0;
@@ -509,6 +707,7 @@ auto replan(const uint32 id, const std::string_view name, const position_t& at) 
     walk.backing   = false;
     walk.search.reset();
     resetTouch(walk);
+    resetWarp(walk);
     ShowInfoFmt("bots: {} route replanned", name);
     return RouteMove::Moving;
 }
@@ -674,6 +873,150 @@ struct GuideRow
     uint16 zone;
     uint8  bit;
     uint8  set;
+    uint8  menu;
+    float  x;
+    float  y;
+    float  z;
+    uint8  rot;
+};
+
+// homepoint.lua homepointData, index 0-121. live is 0 for Al Zahbi (index 67) and any 0,0 landing.
+struct HomeDef
+{
+    uint8  group;
+    uint8  fee;
+    uint16 zone;
+    float  x;
+    float  y;
+    float  z;
+    uint8  rot;
+    uint8  live;
+};
+
+// homepoint.lua homepointData, index 0-121. group, fee, zone, landing, rotation, live.
+constexpr HomeDef kHome[122] = {
+    { 1, 1, 230, -85.554f, 1.000f, -64.554f, 45, 1 }, // 0
+    { 1, 1, 230, 44.100f, 2.000f, -34.500f, 170, 1 }, // 1
+    { 1, 1, 230, 140.500f, -2.000f, 121.000f, 0, 1 }, // 2
+    { 1, 1, 231, -178.000f, 4.000f, 71.000f, 0, 1 }, // 3
+    { 1, 1, 231, 10.000f, -0.200f, 95.000f, 0, 1 }, // 4
+    { 1, 1, 231, 70.000f, -0.200f, 10.000f, 0, 1 }, // 5
+    { 1, 1, 232, -38.000f, -4.000f, -63.000f, 0, 1 }, // 6
+    { 1, 1, 232, 48.000f, -12.000f, -105.000f, 0, 1 }, // 7
+    { 1, 1, 232, -6.000f, -13.000f, -150.000f, 0, 1 }, // 8
+    { 2, 1, 234, 39.000f, 0.000f, -43.000f, 0, 1 }, // 9
+    { 2, 1, 234, 118.000f, 1.000f, -58.000f, 0, 1 }, // 10
+    { 2, 1, 235, -342.000f, -10.000f, -154.000f, 0, 1 }, // 11
+    { 2, 1, 235, -328.000f, -12.000f, -33.000f, 0, 1 }, // 12
+    { 2, 1, 235, -189.000f, -8.000f, 26.000f, 0, 1 }, // 13
+    { 2, 1, 236, 124.000f, 8.000f, 7.000f, 0, 1 }, // 14
+    { 2, 1, 236, 42.000f, 8.500f, -244.000f, 0, 1 }, // 15
+    { 2, 1, 237, 46.000f, -14.000f, -19.000f, 0, 1 }, // 16
+    { 3, 1, 238, -32.000f, -5.000f, 132.000f, 0, 1 }, // 17
+    { 3, 1, 238, 138.500f, 0.000f, -14.000f, 0, 1 }, // 18
+    { 3, 1, 239, -72.000f, -5.000f, 125.000f, 0, 1 }, // 19
+    { 3, 1, 239, -212.000f, 0.000f, -99.000f, 0, 1 }, // 20
+    { 3, 1, 239, 31.000f, -6.500f, -40.000f, 0, 1 }, // 21
+    { 3, 1, 240, -188.000f, -4.000f, 101.000f, 0, 1 }, // 22
+    { 3, 1, 240, -207.000f, -8.000f, 210.000f, 0, 1 }, // 23
+    { 3, 1, 240, 180.000f, -12.000f, 226.000f, 0, 1 }, // 24
+    { 3, 1, 241, 9.000f, -2.000f, 0.000f, 0, 1 }, // 25
+    { 3, 1, 241, 107.000f, -5.000f, -56.000f, 0, 1 }, // 26
+    { 3, 1, 241, -92.000f, -5.000f, 62.000f, 0, 1 }, // 27
+    { 3, 1, 241, 74.000f, -7.000f, -139.000f, 0, 1 }, // 28
+    { 4, 1, 243, -6.000f, 3.000f, 0.000f, 0, 1 }, // 29
+    { 4, 1, 243, 53.000f, 9.000f, -57.000f, 0, 1 }, // 30
+    { 4, 1, 243, -67.000f, 6.000f, -25.000f, 1, 1 }, // 31
+    { 4, 1, 244, -99.000f, 0.000f, 167.000f, 0, 1 }, // 32
+    { 4, 1, 244, 32.000f, -1.000f, -44.000f, 0, 1 }, // 33
+    { 4, 1, 244, -52.000f, 1.000f, 16.000f, 0, 1 }, // 34
+    { 4, 1, 245, -99.000f, 0.000f, -183.000f, 0, 1 }, // 35
+    { 4, 1, 245, 18.000f, -1.000f, 54.000f, 0, 1 }, // 36
+    { 4, 1, 246, 37.000f, 0.000f, 9.000f, 0, 1 }, // 37
+    { 4, 1, 246, -155.000f, -1.000f, -4.000f, 0, 1 }, // 38
+    { 0, 1, 250, 78.000f, -13.000f, -94.000f, 0, 1 }, // 39
+    { 0, 1, 249, -13.000f, -15.000f, 87.000f, 0, 1 }, // 40
+    { 8, 1, 252, -27.000f, 0.000f, -47.000f, 0, 1 }, // 41
+    { 9, 1, 247, -29.000f, 0.000f, -76.000f, 0, 1 }, // 42
+    { 0, 1, 248, 36.000f, -11.000f, 35.000f, 0, 1 }, // 43
+    { 5, 1, 256, -84.000f, 4.000f, -32.000f, 128, 1 }, // 44
+    { 5, 1, 257, -51.000f, 0.000f, 59.000f, 128, 1 }, // 45
+    { 0, 2, 261, -107.000f, 3.000f, 295.000f, 128, 1 }, // 46
+    { 0, 2, 262, -193.000f, -0.500f, -252.000f, 128, 1 }, // 47
+    { 0, 2, 265, -415.000f, -63.200f, 409.000f, 106, 1 }, // 48
+    { 0, 2, 263, -420.000f, 0.000f, -62.000f, 64, 1 }, // 49
+    { 0, 2, 266, -23.000f, 0.000f, 174.000f, 0, 1 }, // 50
+    { 0, 2, 267, 210.000f, 20.299f, 315.000f, 192, 1 }, // 51
+    { 0, 2, 142, 434.000f, -40.000f, 171.000f, 0, 1 }, // 52
+    { 0, 2, 143, 109.000f, -38.000f, -147.000f, 0, 1 }, // 53
+    { 0, 2, 145, -132.000f, -3.000f, -303.000f, 0, 1 }, // 54
+    { 0, 2, 204, 243.000f, -24.000f, 62.000f, 0, 1 }, // 55
+    { 0, 2, 208, -984.000f, 17.000f, -289.000f, 0, 1 }, // 56
+    { 0, 2, 160, -80.000f, 46.000f, 62.000f, 0, 1 }, // 57
+    { 0, 2, 162, -554.000f, -70.000f, 66.000f, 0, 1 }, // 58
+    { 0, 2, 130, 5.000f, -42.000f, 526.000f, 0, 1 }, // 59
+    { 0, 2, 130, -312.000f, -42.000f, -422.000f, 0, 1 }, // 60
+    { 0, 2, 130, -499.000f, -42.000f, 167.000f, 0, 1 }, // 61
+    { 0, 2, 130, 500.000f, -42.000f, 158.000f, 0, 1 }, // 62
+    { 0, 2, 130, 305.000f, -42.000f, -427.000f, 0, 1 }, // 63
+    { 6, 1, 26, -1.000f, -28.000f, 107.000f, 0, 1 }, // 64
+    { 7, 1, 50, -21.000f, 0.000f, -21.000f, 0, 1 }, // 65
+    { 0, 1, 53, -20.000f, 0.000f, -25.000f, 0, 1 }, // 66
+    { 0, 1, 48, 0.000f, 0.000f, 0.000f, 0, 0 }, // 67
+    { 0, 1, 80, -85.000f, 1.000f, -66.000f, 0, 1 }, // 68
+    { 0, 1, 87, -293.000f, -10.000f, -102.000f, 0, 1 }, // 69
+    { 0, 1, 94, -32.000f, -5.000f, 131.000f, 0, 1 }, // 70
+    { 0, 2, 158, -365.000f, -176.500f, -36.000f, 0, 1 }, // 71
+    { 0, 2, 178, -13.000f, 48.000f, 61.000f, 0, 1 }, // 72
+    { 0, 2, 29, -520.000f, -18.000f, 505.000f, 127, 1 }, // 73
+    { 0, 2, 52, -98.000f, -10.000f, -493.000f, 192, 1 }, // 74
+    { 0, 2, 79, -449.000f, 13.000f, -497.000f, 0, 1 }, // 75
+    { 0, 2, 5, 64.000f, -196.000f, 181.000f, 0, 1 }, // 76
+    { 0, 2, 5, 380.000f, 23.000f, -62.000f, 0, 1 }, // 77
+    { 0, 2, 5, 424.000f, -32.000f, 221.000f, 0, 1 }, // 78
+    { 0, 2, 5, 64.000f, -96.000f, 461.000f, 0, 1 }, // 79
+    { 0, 2, 5, -220.000f, -1.000f, -62.000f, 0, 1 }, // 80
+    { 0, 2, 7, -200.000f, -10.000f, 342.000f, 0, 1 }, // 81
+    { 0, 2, 9, -58.000f, 40.000f, 14.000f, 64, 1 }, // 82
+    { 0, 2, 12, 445.000f, 27.000f, -22.000f, 0, 1 }, // 83
+    { 0, 2, 30, 189.000f, 0.000f, 362.000f, 0, 1 }, // 84
+    { 0, 2, 33, 7.000f, 0.000f, 709.000f, 192, 1 }, // 85
+    { 0, 2, 33, -532.000f, 0.000f, 447.000f, 128, 1 }, // 86
+    { 0, 2, 33, 569.000f, 0.000f, 410.000f, 192, 1 }, // 87
+    { 0, 2, 34, -12.000f, 0.000f, -288.000f, 192, 1 }, // 88
+    { 0, 2, 35, -426.000f, 0.000f, 368.000f, 224, 1 }, // 89
+    { 0, 2, 61, -540.844f, -4.000f, 70.809f, 74, 1 }, // 90
+    { 0, 2, 113, -303.000f, -8.000f, 526.000f, 0, 1 }, // 91
+    { 0, 2, 153, 88.000f, -15.000f, -217.000f, 0, 1 }, // 92
+    { 0, 2, 160, 182.000f, 34.000f, -62.000f, 223, 1 }, // 93
+    { 0, 2, 204, 102.000f, 0.000f, 269.000f, 191, 1 }, // 94
+    { 0, 2, 205, -63.000f, 50.000f, 81.000f, 192, 1 }, // 95
+    { 0, 2, 208, 573.000f, 9.000f, -500.000f, 0, 1 }, // 96
+    { 1, 1, 230, -165.000f, -1.000f, 12.000f, 65, 1 }, // 97
+    { 1, 1, 231, -132.000f, 12.000f, 194.000f, 170, 1 }, // 98
+    { 2, 1, 234, 87.000f, 7.000f, 1.000f, 0, 1 }, // 99
+    { 2, 1, 235, -192.000f, -6.000f, -69.000f, 0, 1 }, // 100
+    { 2, 1, 236, -127.000f, -6.000f, 8.000f, 206, 1 }, // 101
+    { 2, 1, 237, -76.000f, 2.000f, 3.000f, 124, 1 }, // 102
+    { 3, 1, 238, 5.000f, -4.000f, -175.000f, 130, 1 }, // 103
+    { 8, 1, 252, -65.000f, -5.000f, 54.000f, 127, 1 }, // 104
+    { 9, 1, 247, -21.000f, 8.000f, 110.000f, 64, 1 }, // 105
+    { 7, 1, 50, 130.000f, 0.000f, -16.000f, 0, 1 }, // 106
+    { 7, 1, 50, -108.000f, -6.000f, 108.000f, 192, 1 }, // 107
+    { 7, 1, 50, -99.000f, 0.000f, -68.000f, 0, 1 }, // 108
+    { 5, 1, 256, 32.000f, 0.000f, -164.000f, 32, 1 }, // 109
+    { 5, 1, 257, -51.000f, 0.000f, -96.000f, 96, 1 }, // 110
+    { 0, 2, 137, 223.000f, -13.000f, -254.000f, 0, 1 }, // 111
+    { 0, 2, 281, 5.539f, -0.434f, 8.133f, 73, 1 }, // 112
+    { 0, 2, 155, -554.000f, -70.000f, 66.000f, 128, 1 }, // 113
+    { 0, 1, 126, -212.000f, -21.000f, 93.000f, 64, 1 }, // 114
+    { 0, 1, 169, -257.500f, 24.000f, 82.000f, 192, 1 }, // 115
+    { 0, 2, 276, 757.000f, 120.000f, 17.500f, 128, 1 }, // 116
+    { 0, 2, 25, -65.000f, -17.500f, 563.000f, 224, 1 }, // 117
+    { 3, 1, 238, -92.000f, -2.000f, 54.000f, 155, 1 }, // 118
+    { 3, 1, 241, -43.500f, 0.000f, -145.000f, 0, 1 }, // 119
+    { 6, 1, 26, 14.000f, -9.960f, -5.000f, 0, 1 }, // 120
+    { 6, 1, 26, 73.590f, -36.149f, 38.870f, 0, 1 }, // 121
 };
 
 // zone, HomePoint#N, hpIndex. Built from the zone scripts' hpIndex. 67 is omitted.
@@ -801,108 +1144,107 @@ constexpr CrystalRow kCrystals[] = {
     { 281, 1, 112 },
 };
 
-// zone, bit (groupIndex - 1), set (group - 1). survival_guide_map.lua.
+// zone, bit (groupIndex - 1), set (group - 1), menu id, stand. survival_guide_map.lua.
 constexpr GuideRow kGuides[] = {
-    { 2, 23, 1 },
-    { 4, 24, 1 },
-    { 11, 18, 0 },
-    { 24, 16, 0 },
-    { 25, 25, 1 },
-    { 26, 19, 2 },
-    { 27, 26, 1 },
-    { 28, 27, 1 },
-    { 50, 20, 2 },
-    { 51, 28, 1 },
-    { 53, 21, 2 },
-    { 54, 26, 2 },
-    { 62, 27, 2 },
-    { 65, 29, 1 },
-    { 68, 30, 1 },
-    { 79, 25, 2 },
-    { 80, 22, 2 },
-    { 81, 31, 1 },
-    { 82, 0, 2 },
-    { 83, 1, 2 },
-    { 84, 2, 2 },
-    { 87, 23, 2 },
-    { 88, 3, 2 },
-    { 89, 4, 2 },
-    { 90, 5, 2 },
-    { 91, 6, 2 },
-    { 94, 24, 2 },
-    { 95, 7, 2 },
-    { 96, 8, 2 },
-    { 97, 9, 2 },
-    { 98, 10, 2 },
-    { 100, 0, 0 },
-    { 102, 28, 0 },
-    { 103, 1, 0 },
-    { 104, 2, 0 },
-    { 105, 29, 0 },
-    { 106, 3, 0 },
-    { 108, 30, 0 },
-    { 109, 4, 0 },
-    { 110, 31, 0 },
-    { 111, 7, 0 },
-    { 112, 8, 0 },
-    { 113, 13, 0 },
-    { 114, 12, 0 },
-    { 115, 5, 0 },
-    { 117, 0, 1 },
-    { 118, 6, 0 },
-    { 119, 10, 0 },
-    { 120, 1, 1 },
-    { 121, 11, 0 },
-    { 122, 15, 1 },
-    { 123, 14, 0 },
-    { 124, 15, 0 },
-    { 125, 16, 1 },
-    { 126, 9, 0 },
-    { 127, 28, 2 },
-    { 128, 30, 2 },
-    { 130, 17, 0 },
-    { 136, 11, 2 },
-    { 138, 12, 2 },
-    { 141, 2, 1 },
-    { 147, 3, 1 },
-    { 149, 4, 1 },
-    { 151, 5, 1 },
-    { 154, 29, 2 },
-    { 159, 17, 1 },
-    { 161, 6, 1 },
-    { 164, 13, 2 },
-    { 166, 7, 1 },
-    { 167, 19, 0 },
-    { 169, 20, 0 },
-    { 171, 14, 2 },
-    { 172, 0, 3 },
-    { 173, 18, 1 },
-    { 174, 19, 1 },
-    { 175, 15, 2 },
-    { 176, 20, 1 },
-    { 184, 8, 1 },
-    { 190, 9, 1 },
-    { 191, 10, 1 },
-    { 192, 11, 1 },
-    { 193, 12, 1 },
-    { 195, 21, 0 },
-    { 196, 13, 1 },
-    { 197, 22, 0 },
-    { 198, 14, 1 },
-    { 200, 23, 0 },
-    { 205, 31, 2 },
-    { 212, 21, 1 },
-    { 213, 22, 1 },
-    { 231, 24, 0 },
-    { 234, 25, 0 },
-    { 240, 26, 0 },
-    { 243, 27, 0 },
-    { 247, 18, 2 },
-    { 250, 16, 2 },
-    { 252, 17, 2 },
-    { 257, 1, 3 },
+    { 2, 23, 1, 15, 224.99f, -2.00f, -529.26f, 192 },
+    { 4, 24, 1, 31, 493.72f, -3.04f, 728.05f, 0 },
+    { 11, 18, 0, 65, -260.78f, 8.00f, -54.00f, 128 },
+    { 24, 16, 0, 66, -554.00f, -6.20f, -57.11f, 192 },
+    { 25, 25, 1, 67, -60.98f, -29.96f, 262.22f, 64 },
+    { 26, 19, 2, 4, -4.99f, -28.08f, 103.10f, 64 },
+    { 27, 26, 1, 68, 253.18f, 0.00f, -266.02f, 128 },
+    { 28, 27, 1, 69, -219.99f, -12.00f, 58.27f, 64 },
+    { 50, 20, 2, 5, 133.13f, 0.00f, 16.17f, 224 },
+    { 51, 28, 1, 70, -838.97f, -20.00f, 99.19f, 64 },
+    { 53, 21, 2, 74, -18.80f, 0.00f, -33.01f, 128 },
+    { 54, 26, 2, 75, 475.97f, -15.64f, -20.00f, 128 },
+    { 62, 27, 2, 73, 503.23f, -0.17f, 241.76f, 32 },
+    { 65, 29, 1, 71, 217.16f, -23.84f, -103.14f, 32 },
+    { 68, 30, 1, 72, 5.00f, 20.67f, -89.98f, 128 },
+    { 79, 25, 2, 76, -660.00f, -13.36f, 342.78f, 64 },
+    { 80, 22, 2, 77, 82.02f, 1.00f, -66.79f, 64 },
+    { 81, 31, 1, 78, 662.02f, -18.96f, -595.91f, 64 },
+    { 82, 0, 2, 79, -193.97f, -7.75f, -493.80f, 64 },
+    { 83, 1, 2, 85, -521.01f, -32.36f, 205.91f, 192 },
+    { 84, 2, 2, 80, -404.00f, -16.02f, -164.28f, 192 },
+    { 87, 23, 2, 82, -246.17f, 0.00f, 94.13f, 160 },
+    { 88, 3, 2, 83, -289.00f, 38.64f, 531.99f, 192 },
+    { 89, 4, 2, 84, 794.00f, 71.48f, 773.16f, 64 },
+    { 90, 5, 2, 86, 547.80f, 25.00f, -341.00f, 0 },
+    { 91, 6, 2, 87, -38.00f, 0.50f, -866.97f, 224 },
+    { 94, 24, 2, 89, -57.08f, -5.71f, 215.99f, 128 },
+    { 95, 7, 2, 90, 83.00f, -24.65f, 566.09f, 192 },
+    { 96, 8, 2, 91, 125.37f, -20.91f, 605.38f, 224 },
+    { 97, 9, 2, 92, 732.90f, -33.50f, -10.00f, 0 },
+    { 98, 10, 2, 93, 475.97f, -8.04f, -438.29f, 192 },
+    { 100, 0, 0, 6, -451.40f, -19.75f, -218.00f, 128 },
+    { 102, 28, 0, 10, 774.35f, 29.00f, -18.57f, 224 },
+    { 103, 1, 0, 11, 137.90f, -7.50f, 97.00f, 162 },
+    { 104, 2, 0, 16, 62.99f, 0.00f, -12.75f, 65 },
+    { 105, 29, 0, 17, -67.00f, -1.70f, 448.25f, 192 },
+    { 106, 3, 0, 20, -581.84f, 40.00f, 53.14f, 96 },
+    { 108, 30, 0, 12, -223.00f, 71.07f, 828.00f, 32 },
+    { 109, 4, 0, 24, 466.06f, 24.00f, 410.91f, 32 },
+    { 110, 31, 0, 25, -227.97f, 4.54f, 386.94f, 64 },
+    { 111, 7, 0, 40, -28.92f, -59.00f, -124.07f, 32 },
+    { 112, 8, 0, 42, 203.98f, -24.27f, -204.31f, 192 },
+    { 113, 13, 0, 53, -186.67f, 7.90f, -67.00f, 128 },
+    { 114, 12, 0, 50, -258.88f, 8.60f, -265.00f, 128 },
+    { 115, 5, 0, 28, -14.75f, -12.00f, 315.75f, 0 },
+    { 117, 0, 1, 32, -160.00f, 47.25f, 647.11f, 192 },
+    { 118, 6, 0, 33, -485.74f, -32.00f, 47.32f, 64 },
+    { 119, 10, 0, 36, -297.76f, 17.00f, 422.22f, 224 },
+    { 120, 1, 1, 37, 344.83f, 6.22f, -255.30f, 96 },
+    { 121, 11, 0, 47, -44.98f, 0.27f, -149.86f, 64 },
+    { 122, 15, 1, 48, 13.75f, -28.25f, 54.04f, 32 },
+    { 123, 14, 0, 57, -239.51f, 0.00f, -402.77f, 64 },
+    { 124, 15, 0, 61, 197.82f, 0.00f, -81.82f, 160 },
+    { 125, 16, 1, 51, 419.33f, -3.12f, 11.68f, 32 },
+    { 126, 9, 0, 44, -251.98f, -19.96f, 298.21f, 64 },
+    { 127, 28, 2, 45, 337.41f, 26.63f, -73.95f, 128 },
+    { 128, 30, 2, 54, -163.30f, -8.29f, 23.04f, 0 },
+    { 130, 17, 0, 64, 12.99f, -54.16f, -594.21f, 192 },
+    { 136, 11, 2, 95, -144.01f, -80.13f, 232.59f, 192 },
+    { 138, 12, 2, 96, 372.00f, -12.05f, -23.78f, 64 },
+    { 141, 2, 1, 7, -142.24f, -19.93f, 7.75f, 96 },
+    { 147, 3, 1, 26, -263.99f, 1.59f, 105.86f, 192 },
+    { 149, 4, 1, 18, 221.75f, -1.00f, -10.00f, 0 },
+    { 151, 5, 1, 38, -221.00f, 0.25f, -14.25f, 192 },
+    { 154, 29, 2, 49, -60.33f, -1.17f, -33.69f, 160 },
+    { 159, 17, 1, 62, 60.01f, -8.00f, 58.19f, 64 },
+    { 161, 6, 1, 43, 372.00f, -12.05f, -23.85f, 64 },
+    { 164, 13, 2, 94, -301.80f, -6.08f, 127.37f, 128 },
+    { 166, 7, 1, 41, -145.24f, 4.37f, -298.79f, 160 },
+    { 167, 19, 0, 8, -12.88f, 0.10f, 25.45f, 0 },
+    { 169, 20, 0, 29, -308.25f, 15.00f, 260.78f, 192 },
+    { 171, 14, 2, 88, 363.99f, -32.20f, -22.07f, 64 },
+    { 172, 0, 3, 21, -10.05f, 0.00f, 5.81f, 192 },
+    { 173, 18, 1, 22, -463.82f, -10.08f, -22.20f, 32 },
+    { 174, 19, 1, 55, -16.84f, -20.47f, -237.00f, 0 },
+    { 175, 15, 2, 81, 419.29f, -52.25f, -99.41f, 128 },
+    { 176, 20, 1, 58, 223.97f, -23.71f, 334.99f, 128 },
+    { 184, 8, 1, 46, 462.73f, 0.00f, -51.00f, 0 },
+    { 190, 9, 1, 9, -120.23f, 0.00f, 248.57f, 0 },
+    { 191, 10, 1, 23, -23.16f, 0.35f, 0.15f, 160 },
+    { 192, 11, 1, 30, 452.94f, -8.00f, 181.07f, 192 },
+    { 193, 12, 1, 13, -102.91f, 0.10f, 632.90f, 128 },
+    { 195, 21, 0, 19, 419.21f, -52.25f, -99.50f, 128 },
+    { 196, 13, 1, 14, 59.91f, -67.93f, -267.18f, 192 },
+    { 197, 22, 0, 27, 364.00f, -32.20f, -22.03f, 64 },
+    { 198, 14, 1, 34, -338.99f, -12.21f, -179.00f, 0 },
+    { 200, 23, 0, 39, -381.75f, -6.00f, 363.50f, 128 },
+    { 205, 31, 2, 63, 89.00f, 0.32f, -298.11f, 192 },
+    { 212, 21, 1, 56, 296.68f, -40.42f, 64.68f, 96 },
+    { 213, 22, 1, 35, -62.30f, -20.10f, -280.69f, 160 },
+    { 231, 24, 0, 0, -175.21f, -4.00f, 80.00f, 0 },
+    { 234, 25, 0, 1, 18.82f, 0.00f, -115.00f, 0 },
+    { 240, 26, 0, 2, -220.00f, -8.09f, 180.15f, 64 },
+    { 243, 27, 0, 3, 44.25f, 10.00f, -69.00f, 128 },
+    { 247, 18, 2, 52, -3.41f, -2.70f, -93.60f, 64 },
+    { 250, 16, 2, 59, -41.21f, -10.00f, -93.00f, 0 },
+    { 252, 17, 2, 60, -13.84f, 1.10f, -33.14f, 32 },
+    { 257, 1, 3, 97, -53.50f, 0.15f, -116.93f, 64 },
 };
-
 
 auto crystalIndex(const uint16 zone, const int local) -> int
 {
@@ -966,6 +1308,292 @@ auto sameHome(const location_t& saved, const location_t& now) -> bool
 {
     return saved.destination == now.destination && saved.p.x == now.p.x && saved.p.y == now.p.y && saved.p.z == now.p.z &&
            saved.p.rotation == now.p.rotation;
+}
+
+auto homePos(const HomeDef& row) -> position_t
+{
+    position_t at{};
+    at.x        = row.x;
+    at.y        = row.y;
+    at.z        = row.z;
+    at.rotation = row.rot;
+    return at;
+}
+
+auto guidePos(const GuideRow& row) -> position_t
+{
+    position_t at{};
+    at.x        = row.x;
+    at.y        = row.y;
+    at.z        = row.z;
+    at.rotation = row.rot;
+    return at;
+}
+
+// Slot 0 is the gil the stock delGil reads. A missing stack is nothing to spend.
+auto gilOf(const CCharEntity* PChar) -> uint32
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    if (bag == nullptr)
+    {
+        return 0;
+    }
+    auto* item = bag->GetItem(0);
+    if (item == nullptr || !item->isType(ITEM_CURRENCY))
+    {
+        return 0;
+    }
+    return item->getQuantity();
+}
+
+// modules/custom/lua/homepoint.lua replaces the teleport menu when it is loaded and xi.pre(SOA) is true.
+// xi.pre is RESTRICT_CONTENT on and ENABLE_SOA off. A server that never lists the file keeps the stock menu.
+auto eraHomeMenu() -> bool
+{
+    static int listed = -1;
+    if (listed < 0)
+    {
+        bool              found = false;
+        std::ifstream     file("./modules/init.txt");
+        std::string       line;
+        const std::string target = "./modules/custom/lua/homepoint.lua";
+        while (std::getline(file, line))
+        {
+            if (line.empty() || line[0] == '#')
+            {
+                continue;
+            }
+            const auto path = trim("./modules/" + line, " \t\r\n");
+            if (path == target || (!path.empty() && target.starts_with(path.back() == '/' ? path : path + "/")))
+            {
+                found = true;
+            }
+        }
+        listed = found ? 1 : 0;
+    }
+    if (listed == 0)
+    {
+        return false;
+    }
+    // xi.pre(SOA): the override menu exists only while content is restricted and Seekers is off.
+    const bool restricted = settings::get<uint8>("main.RESTRICT_CONTENT") != 0;
+    const bool soa        = settings::get<uint8>("main.ENABLE_SOA") != 0;
+    return restricted && !soa;
+}
+
+// Stock onTrigger teleports only when HOMEPOINT_TELEPORT is 1. The era menu has no teleport option.
+auto homeWarpOpen() -> bool
+{
+    return settings::get<uint8>("main.HOMEPOINT_TELEPORT") == 1 && !eraHomeMenu();
+}
+
+// homepoint.lua getCost. Same non-zero group is free. Otherwise 500 * dest.fee, / 5 with Rhapsody in White.
+auto homeCost(const HomeDef& from, const HomeDef& to, const bool rhyme) -> uint32
+{
+    if (from.group != 0 && from.group == to.group)
+    {
+        return 0;
+    }
+    const uint32 raw = 500u * static_cast<uint32>(to.fee);
+    return rhyme ? raw / 5u : raw;
+}
+
+// survival_guide.lua: 1000 gil, or floor(1000/5) with Rhapsody in White. Valor and the tutorial bit are not used.
+auto guideCost(const bool rhyme) -> uint32
+{
+    return rhyme ? 200u : 1000u;
+}
+
+void offerWarp(Search& search, uint16 fromNode, WarpLink link, float seconds, float cap, float tie)
+{
+    const auto dest = zoneIndex(link.to);
+    if (dest < 0 || fromNode >= search.width)
+    {
+        return;
+    }
+    const auto v = static_cast<uint16>(dest + MAX_ZONEID);
+    if (v >= search.width)
+    {
+        return;
+    }
+    const auto idx = static_cast<int32>(search.links.size());
+    search.links.push_back(std::move(link));
+    const float next = search.dist[fromNode] + seconds;
+    relaxNode(search, v, next, search.links.back().gil, -2 - idx, fromNode, search.links.back().land, cap, tie);
+}
+
+// One warp out of this zone, onto layer 1. Later zones on that layer only walk lines.
+void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental, float cap, float tie)
+{
+    if (PChar == nullptr || zone >= MAX_ZONEID || zone >= search.width)
+    {
+        return;
+    }
+    const bool   rhyme = charutils::hasKeyItem(PChar, xi::KeyItem::RhapsodyInWhite);
+    const uint32 gil   = gilOf(PChar);
+    const auto   blockMount = [&](const xi::ZoneId dest) {
+        return rental && !zoneutils::CanZoneUseMisc(dest, xi::ZoneMisc::Mount);
+    };
+
+    if (homeWarpOpen())
+    {
+        struct Origin
+        {
+            uint8         index{};
+            uint8         local{};
+            position_t    at{};
+            const HomeDef* def{};
+        };
+        std::vector<Origin> origins;
+        for (const auto& row : kCrystals)
+        {
+            if (row.zone != zone || row.index >= 122)
+            {
+                continue;
+            }
+            const auto& def = kHome[row.index];
+            if (def.live == 0)
+            {
+                continue;
+            }
+            origins.push_back(Origin{ row.index, row.local, homePos(def), &def });
+        }
+        if (!origins.empty())
+        {
+            const auto* access = PChar->teleport.homepoint.access;
+            for (uint8 index = 0; index < 122; ++index)
+            {
+                const auto& dest = kHome[index];
+                if (dest.live == 0 || dest.zone == zone)
+                {
+                    continue;
+                }
+                if (!holdsBit(access, static_cast<uint8>(index % 32), static_cast<uint8>(index / 32)))
+                {
+                    continue;
+                }
+                const Origin* best     = nullptr;
+                float         bestWalk = std::numeric_limits<float>::infinity();
+                uint32        bestGil  = 0;
+                for (const auto& origin : origins)
+                {
+                    const auto cost = homeCost(*origin.def, dest, rhyme);
+                    if (gil < cost)
+                    {
+                        continue;
+                    }
+                    const auto walk = walkSeconds(PChar, search.entry[zone], origin.at);
+                    if (best != nullptr && (walk > bestWalk || (walk == bestWalk && cost >= bestGil)))
+                    {
+                        continue;
+                    }
+                    best     = &origin;
+                    bestWalk = walk;
+                    bestGil  = cost;
+                }
+                if (best == nullptr || blockMount(static_cast<xi::ZoneId>(dest.zone)))
+                {
+                    continue;
+                }
+                WarpLink link;
+                link.kind   = HopKind::Home;
+                link.index  = index;
+                link.local  = best->local;
+                link.gil    = bestGil;
+                link.option = kHomeTeleport | (static_cast<uint32>(index) << 16);
+                link.from   = static_cast<xi::ZoneId>(zone);
+                link.to     = static_cast<xi::ZoneId>(dest.zone);
+                link.stand  = best->at;
+                link.land   = homePos(dest);
+                offerWarp(search, zone, std::move(link), bestWalk + kZoneSeconds, cap, tie);
+            }
+        }
+    }
+
+    if (const auto* here = guideRow(zone))
+    {
+        const auto cost = guideCost(rhyme);
+        if (gil >= cost)
+        {
+            const auto* access = PChar->teleport.survival.access;
+            const auto  stand  = guidePos(*here);
+            const auto  walk   = walkSeconds(PChar, search.entry[zone], stand);
+            for (const auto& dest : kGuides)
+            {
+                if (dest.zone == zone || dest.menu > 97)
+                {
+                    continue;
+                }
+                if (!holdsBit(access, dest.bit, dest.set))
+                {
+                    continue;
+                }
+                if (blockMount(static_cast<xi::ZoneId>(dest.zone)))
+                {
+                    continue;
+                }
+                WarpLink link;
+                link.kind   = HopKind::Guide;
+                link.menu   = dest.menu;
+                link.gil    = cost;
+                link.option = kGuideTeleport | (static_cast<uint32>(dest.menu) << 16);
+                link.from   = static_cast<xi::ZoneId>(zone);
+                link.to     = static_cast<xi::ZoneId>(dest.zone);
+                link.stand  = stand;
+                link.land   = guidePos(dest);
+                offerWarp(search, zone, std::move(link), walk + kZoneSeconds, cap, tie);
+            }
+        }
+    }
+
+    const bool mounted = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Mounted);
+    const auto& home = PChar->profile.home_point;
+    if (!mounted && zoneIndex(home.destination) >= 0 && static_cast<uint16>(home.destination) != zone && !(home.p.x == 0.0f && home.p.z == 0.0f) &&
+        !blockMount(home.destination))
+    {
+        SpellID pick = SpellID::Warp;
+        float   best = std::numeric_limits<float>::infinity();
+        uint16  wait = 20;
+        for (const auto id : { SpellID::Warp, SpellID::Warp_II })
+        {
+            auto* spell = spell::GetSpell(id);
+            if (spell == nullptr)
+            {
+                continue;
+            }
+            const bool level = spell::CanUseSpellWith(id, PChar->GetMJob(), PChar->GetMLevel()) ||
+                               spell::CanUseSpellWith(id, PChar->GetSJob(), PChar->GetSLevel());
+            if (!level || !PChar->CanUseSpell(spell) || PChar->health.mp < static_cast<int32>(spell->getMPCost()))
+            {
+                continue;
+            }
+            const auto  ms   = std::chrono::duration_cast<std::chrono::milliseconds>(spell->getCastTime()).count();
+            const float cast = static_cast<float>(ms) / 1000.0f;
+            if (cast >= best)
+            {
+                continue;
+            }
+            best = cast;
+            pick = id;
+            wait = static_cast<uint16>(std::ceil(cast + kWarpEffect + 12.0f));
+        }
+        if (best < std::numeric_limits<float>::infinity())
+        {
+            WarpLink link;
+            link.kind    = HopKind::Spell;
+            link.spell   = static_cast<uint16>(pick);
+            link.waitSec = wait;
+            link.from    = static_cast<xi::ZoneId>(zone);
+            link.to      = home.destination;
+            link.stand   = search.entry[zone];
+            link.land    = home.p;
+            offerWarp(search, zone, std::move(link), best + kWarpEffect + kZoneSeconds, cap, tie);
+        }
+    }
 }
 
 // A real player, not another bot. Dead and vanished characters are not standing on the crystal.
@@ -1271,6 +1899,240 @@ auto detour(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, con
     return true;
 }
 
+auto findNamedNpc(CCharEntity* PChar, const std::string& name) -> CNpcEntity*
+{
+    if (PChar->loc.zone == nullptr)
+    {
+        return nullptr;
+    }
+    CNpcEntity* found = nullptr;
+    PChar->loc.zone->ForEachNpc([&](CNpcEntity* npc) {
+        if (found != nullptr || npc == nullptr || npc->status != xi::Status::Normal || npc->contentDisabled() || npc->PAI == nullptr || !npc->PAI->IsSpawned())
+        {
+            return;
+        }
+        if (npc->getName() == name)
+        {
+            found = npc;
+        }
+    });
+    return found;
+}
+
+void sendWarpMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option)
+{
+    if (PChar->currentEvent == nullptr || !PChar->isInEvent())
+    {
+        return;
+    }
+    const auto* target = PChar->currentEvent->targetEntity;
+    auto        packet = makePacket<GP_CLI_COMMAND_EVENTEND>();
+    auto*       end    = packet->as<GP_CLI_COMMAND_EVENTEND>();
+    end->UniqueNo      = target != nullptr ? target->id : PChar->id;
+    end->ActIndex      = target != nullptr ? target->targid : PChar->targid;
+    end->EndPara       = option;
+    end->Mode          = static_cast<uint16_t>(GP_CLI_COMMAND_EVENTEND_MODE::End);
+    end->EventNum      = static_cast<uint16_t>(PChar->getZone());
+    end->EventPara     = static_cast<uint16_t>(PChar->currentEvent->eventId);
+    send(bot, packets, *packet);
+}
+
+// The gil is what the script took, not the estimate. A changed death homepoint is the stage 2 failure line.
+void noteWarp(CCharEntity* PChar, Walk& walk, const WarpLink& link)
+{
+    if (walk.warp.noted)
+    {
+        return;
+    }
+    const bool zoned = PChar->getZone() == link.to || PChar->status == xi::Status::Disappear || (PChar->requestedZoneChange && !walk.warp.wasZoning);
+    const bool spell = link.kind == HopKind::Spell && (PChar->requestedWarp == WarpRequest::Warp || zoned);
+    if (!spell && !zoned)
+    {
+        return;
+    }
+    walk.warp.noted = true;
+    if (link.kind == HopKind::Home)
+    {
+        const auto now  = gilOf(PChar);
+        const auto paid = walk.warp.gilBefore >= now ? walk.warp.gilBefore - now : 0u;
+        ShowInfoFmt("bots: {} warps by home point {} to {} for {} gil", PChar->getName(), link.index, zoneLabel(link.to), paid);
+    }
+    else if (link.kind == HopKind::Guide)
+    {
+        const auto now  = gilOf(PChar);
+        const auto paid = walk.warp.gilBefore >= now ? walk.warp.gilBefore - now : 0u;
+        ShowInfoFmt("bots: {} warps by survival guide to {} for {} gil", PChar->getName(), zoneLabel(link.to), paid);
+    }
+    else if (link.kind == HopKind::Spell)
+    {
+        ShowInfoFmt("bots: {} casts {}", PChar->getName(), link.spell == static_cast<uint16>(SpellID::Warp_II) ? "warp II" : "warp");
+    }
+    if (!sameHome(walk.warp.home, PChar->profile.home_point))
+    {
+        ShowInfoFmt("bots: {} home point changed", PChar->getName());
+    }
+}
+
+void dropPaidPlan(Walk& walk)
+{
+    walk.hops.clear();
+    walk.at         = 0;
+    walk.announced  = false;
+    walk.refusals   = 0;
+    walk.backing    = false;
+    walk.started    = {};
+    walk.replanned  = false;
+    walk.hadFailure = false;
+    walk.search.reset();
+    resetTouch(walk);
+    resetWarp(walk);
+}
+
+auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, const Planned& hop, const timer::time_point tick) -> RouteMove
+{
+    if (bot == nullptr || packets == nullptr)
+    {
+        return failRoute(PChar->id, PChar->getName(), "no path");
+    }
+    const WarpLink link = hop.warp;
+    if (!moveWarpsOn())
+    {
+        if (PChar->isInEvent())
+        {
+            declineTouchMenu(*bot, *packets, PChar);
+        }
+        dropPaidPlan(walk);
+        return RouteMove::Moving;
+    }
+    if (walk.warp.at != walk.at)
+    {
+        walk.warp    = WarpRun{};
+        walk.warp.at = walk.at;
+    }
+    const bool committed = walk.warp.phase == WarpPhase::Menu || walk.warp.phase == WarpPhase::Casting;
+    const bool leaving   = committed && (PChar->status == xi::Status::Disappear || (PChar->requestedZoneChange && !walk.warp.wasZoning) ||
+                                       (link.kind == HopKind::Spell && PChar->requestedWarp == WarpRequest::Warp));
+    if (leaving || walk.warp.noted)
+    {
+        noteWarp(PChar, walk, link);
+        return RouteMove::Zoning;
+    }
+    if (walk.warp.phase == WarpPhase::Menu)
+    {
+        if (PChar->isInEvent())
+        {
+            stand(PChar);
+            return RouteMove::Moving;
+        }
+        return replan(PChar->id, PChar->getName(), PChar->loc.p, link.kind);
+    }
+    if (walk.warp.phase == WarpPhase::Casting)
+    {
+        const auto wait = std::chrono::seconds(link.waitSec == 0 ? 20 : link.waitSec);
+        if (walk.warp.sent != timer::time_point{} && tick - walk.warp.sent >= wait)
+        {
+            return replan(PChar->id, PChar->getName(), PChar->loc.p, HopKind::Spell);
+        }
+        stand(PChar);
+        return RouteMove::Moving;
+    }
+
+    if (PChar->isInEvent())
+    {
+        stand(PChar);
+        return RouteMove::Moving;
+    }
+
+    if (link.kind == HopKind::Spell)
+    {
+        if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+        {
+            auto  packet = makePacket<GP_CLI_COMMAND_CAMP>();
+            packet->as<GP_CLI_COMMAND_CAMP>()->Mode = static_cast<uint32_t>(GP_CLI_COMMAND_CAMP_MODE::Off);
+            send(*bot, *packets, *packet);
+            stand(PChar);
+            return RouteMove::Moving;
+        }
+        if (!walk.warp.counted)
+        {
+            if (zoneLoopBlocked(PChar, link.to))
+            {
+                stand(PChar);
+                return RouteMove::Holding;
+            }
+            walk.warp.counted = true;
+        }
+        walk.warp.home      = PChar->profile.home_point;
+        walk.warp.gilBefore = gilOf(PChar);
+        walk.warp.wasZoning = PChar->requestedZoneChange;
+        walk.warp.sent      = tick;
+        walk.warp.phase     = WarpPhase::Casting;
+        castSpell(*bot, *packets, static_cast<SpellID>(link.spell), PChar);
+        stand(PChar);
+        return RouteMove::Moving;
+    }
+
+    const auto name = link.kind == HopKind::Home ? fmt::format("HomePoint#{}", link.local) : std::string("Survival_Guide");
+    auto*      npc  = findNamedNpc(PChar, name);
+    if (npc == nullptr)
+    {
+        return replan(PChar->id, PChar->getName(), link.stand, link.kind);
+    }
+    if (crowded(PChar, npc->loc.p))
+    {
+        stand(PChar);
+        return RouteMove::Moving;
+    }
+    if (distance(PChar->loc.p, npc->loc.p) > kCrowd)
+    {
+        const auto label = link.kind == HopKind::Home ? std::string_view("a home point") : std::string_view("a survival guide");
+        const auto goal  = guardWalk(PChar, npc->loc.p, kLineStand, tick, label);
+        if (!goal)
+        {
+            return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
+        }
+        moveToward(PChar, *goal, kLineStand, tick);
+        return RouteMove::Moving;
+    }
+    if (gilOf(PChar) < link.gil)
+    {
+        return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
+    }
+    if (!walk.warp.counted)
+    {
+        if (zoneLoopBlocked(PChar, link.to))
+        {
+            stand(PChar);
+            return RouteMove::Holding;
+        }
+        walk.warp.counted = true;
+    }
+    walk.warp.home       = PChar->profile.home_point;
+    walk.warp.gilBefore  = gilOf(PChar);
+    walk.warp.wasZoning  = PChar->requestedZoneChange;
+    sendTouchTalk(*bot, *packets, npc);
+    if (!PChar->isInEvent())
+    {
+        // The first click on an unregistered guide only saves the bit. The menu is the next click.
+        if (link.kind == HopKind::Guide && walk.warp.sent == timer::time_point{})
+        {
+            walk.warp.sent = tick;
+            stand(PChar);
+            return RouteMove::Moving;
+        }
+        return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
+    }
+    walk.warp.phase = WarpPhase::Menu;
+    sendWarpMenu(*bot, *packets, PChar, link.option);
+    noteWarp(PChar, walk, link);
+    if (PChar->requestedZoneChange || PChar->status == xi::Status::Disappear)
+    {
+        return RouteMove::Zoning;
+    }
+    stand(PChar);
+    return RouteMove::Moving;
+}
+
 } // namespace
 
 void dropRoute(const uint32 charId)
@@ -1284,8 +2146,60 @@ auto routeTouchMenu(const CCharEntity* PChar) -> bool
     {
         return false;
     }
+    const auto it = gWalks.find(PChar->id);
+    if (it != gWalks.end() && it->second.warp.phase == WarpPhase::Menu)
+    {
+        return false;
+    }
     const auto& name = PChar->currentEvent->targetEntity->getName();
     return name == "Survival_Guide" || name.compare(0, 10, "HomePoint#") == 0;
+}
+
+auto routeWarpOption(const CCharEntity* PChar) -> std::optional<uint32>
+{
+    if (!moveWarpsOn() || PChar == nullptr || PChar->currentEvent == nullptr || PChar->currentEvent->targetEntity == nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end() || it->second.warp.phase != WarpPhase::Menu || it->second.at >= it->second.hops.size())
+    {
+        return std::nullopt;
+    }
+    const auto& hop = it->second.hops[it->second.at];
+    if (hop.kind != HopKind::Home && hop.kind != HopKind::Guide)
+    {
+        return std::nullopt;
+    }
+    const auto& name = PChar->currentEvent->targetEntity->getName();
+    if (hop.kind == HopKind::Home && name.compare(0, 10, "HomePoint#") != 0)
+    {
+        return std::nullopt;
+    }
+    if (hop.kind == HopKind::Guide && name != "Survival_Guide")
+    {
+        return std::nullopt;
+    }
+    return hop.warp.option;
+}
+
+void routeWarpNote(CCharEntity* PChar)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end() || it->second.at >= it->second.hops.size())
+    {
+        return;
+    }
+    const auto& hop = it->second.hops[it->second.at];
+    if (hop.kind != HopKind::Home && hop.kind != HopKind::Guide)
+    {
+        return;
+    }
+    noteWarp(PChar, it->second, hop.warp);
 }
 
 auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_point tick, const std::string_view what, Bot* bot, PacketSystem* packets) -> RouteMove
@@ -1354,11 +2268,51 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
 
     while (walk.at < walk.hops.size())
     {
-        if (walk.hops[walk.at] >= gEdges.size())
+        const auto& planned = walk.hops[walk.at];
+        if (planned.kind != HopKind::Line)
+        {
+            const auto& link = planned.warp;
+            if (PChar->getZone() == link.to)
+            {
+                if (walk.warp.at == walk.at && (walk.warp.counted || walk.warp.phase != WarpPhase::Idle))
+                {
+                    noteWarp(PChar, walk, link);
+                }
+                ++walk.at;
+                walk.announced = false;
+                walk.refusals  = 0;
+                walk.backing   = false;
+                resetWarp(walk);
+                continue;
+            }
+            if (PChar->getZone() != link.from)
+            {
+                dropPaidPlan(walk);
+                return RouteMove::Moving;
+            }
+            if (!walk.announced)
+            {
+                if (planned.kind == HopKind::Home)
+                {
+                    ShowInfoFmt("bots: {} walks to a home point toward {}", PChar->getName(), zoneLabel(link.to));
+                }
+                else if (planned.kind == HopKind::Guide)
+                {
+                    ShowInfoFmt("bots: {} walks to a survival guide toward {}", PChar->getName(), zoneLabel(link.to));
+                }
+                walk.announced = true;
+                if (walk.started == timer::time_point{})
+                {
+                    walk.started = tick;
+                }
+            }
+            return runWarp(walk, PChar, bot, packets, planned, tick);
+        }
+        if (planned.line >= gEdges.size())
         {
             return failRoute(PChar->id, PChar->getName(), "no zone line");
         }
-        const Edge hop = gEdges[walk.hops[walk.at]];
+        const Edge hop = gEdges[planned.line];
         if (PChar->getZone() == hop.to)
         {
             ++walk.at;
@@ -1370,16 +2324,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         if (PChar->getZone() != hop.from)
         {
             // Homepoint, or a zone this plan did not enter. A new plan from here, not the stuck replan.
-            walk.hops.clear();
-            walk.at         = 0;
-            walk.announced  = false;
-            walk.refusals   = 0;
-            walk.backing    = false;
-            walk.started    = {};
-            walk.replanned  = false;
-            walk.hadFailure = false;
-            walk.search.reset();
-            resetTouch(walk);
+            dropPaidPlan(walk);
             return RouteMove::Moving;
         }
 

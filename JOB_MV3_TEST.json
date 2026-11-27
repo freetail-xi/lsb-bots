@@ -1,0 +1,30 @@
+{
+  "name": "mission home point warp",
+  "note": "Before the run: KEY_BOTS, MISSIONS, MOVE_MISSIONS, and MOVE_WARPS on. MOVE_TOUCH may be either way. HOMEPOINT_TELEPORT is 1 and modules/init.txt does not load modules/custom/lua/homepoint.lua. One Bastok key bot is on the Giddeus step logged as bastok windurst uu (zone 145), standing in Bastok Mines, not already in Giddeus. Home point index 54 (Giddeus) is unlocked. The bot has at least 1000 gil and does not have Rhapsody in White, so Bastok group 2 to Giddeus fee 2 costs 1000 gil. Ddd stays logged in and does not stand within 6 yalms of the Bastok Mines home point crystals. The walk line, then the paid warp line, is the pass. The death-homepoint step is a negative check: it should time out. A match is a failure. If the runner treats that timeout as a failure, read the server log from the walk line through the warp line; `home point changed` should not appear. JOB_MV3_NOTES.md describes that.",
+  "vars": {
+    "me": "Ddd"
+  },
+  "steps": [
+    {
+      "name": "a key bot walks to a home point toward Giddeus",
+      "do": "server_log",
+      "expect": "bots: .+ walks to a home point toward .+",
+      "timeout": 300,
+      "on_fail": "stop"
+    },
+    {
+      "name": "that home point warp is paid",
+      "do": "server_log",
+      "expect": "bots: .+ warps by home point [0-9]+ to .+ for [1-9][0-9]* gil",
+      "timeout": 300,
+      "on_fail": "stop"
+    },
+    {
+      "name": "the death homepoint did not change",
+      "do": "server_log",
+      "expect": "bots: .+ home point changed",
+      "timeout": 60,
+      "on_fail": "continue"
+    }
+  ]
+}
