@@ -288,15 +288,21 @@ void finishEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     send(bot, packets, *packet);
 }
 
-// Answers a join request (the newer /prcmd system) with a normal invite.
-void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId)
+// 0x06E. Party invites and alliance invites are the same packet; Kind is the only difference.
+void solicit(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId, const PartyKind kind)
 {
     auto  packet      = makePacket<GP_CLI_COMMAND_GROUP_SOLICIT_REQ>();
     auto* request     = packet->as<GP_CLI_COMMAND_GROUP_SOLICIT_REQ>();
     request->UniqueNo = charId;
     request->ActIndex = targId;
-    request->Kind     = PartyKind::Party;
+    request->Kind     = kind;
     send(bot, packets, *packet);
+}
+
+// Answers a join request (the newer /prcmd system) with a normal invite.
+void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId)
+{
+    solicit(bot, packets, charId, targId, PartyKind::Party);
 }
 
 // Only the party leader may take the party out of an alliance (0x06f_group_leave.cpp).
@@ -4848,6 +4854,18 @@ auto dynaByInside(const xi::ZoneId zone) -> const DynaGate*
     return nullptr;
 }
 
+auto dynaByEntry(const xi::ZoneId zone) -> const DynaGate*
+{
+    for (const auto& gate : kDynaGates)
+    {
+        if (gate.entry == zone)
+        {
+            return &gate;
+        }
+    }
+    return nullptr;
+}
+
 // The menu opens only when dynamis.lua's checks pass. Talking otherwise prints a message and does not enter.
 // The shrouded-sand cutscene is not finished here: that finish grants a key item, and this job does not.
 auto dynaMenu(const CCharEntity* PChar, const DynaGate& gate) -> bool
@@ -4889,15 +4907,23 @@ auto dynaMenu(const CCharEntity* PChar, const DynaGate& gate) -> bool
 }
 
 // The follow target is already inside. Walk to that zone's markings and talk. Never travel into the zone.
-// A bot does not enter before a real member is inside, and does not start a run, even when it leads the alliance
-// and holds the hourglass. Each character enters on their own hourglass.
+// A bot does not enter before a real member is inside, except the key-alliance leader when no real player is
+// present (KEY_ALLIANCE). Each character still enters on their own hourglass.
 void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick)
 {
     if (keyBotsOn() && !endgameBot(bot))
     {
         return;
     }
-    const auto* gate = PLeader != nullptr ? dynaByInside(PLeader->getZone()) : nullptr;
+    const DynaGate* gate = nullptr;
+    if (PLeader != nullptr && PLeader->loc.zone != nullptr && dynamisZone(PLeader->getZone()))
+    {
+        gate = dynaByInside(PLeader->getZone());
+    }
+    else if (PLeader == PChar && keyAllianceOn() && PChar != nullptr && PChar->loc.zone != nullptr)
+    {
+        gate = dynaByEntry(PChar->getZone());
+    }
     if (gate == nullptr || PChar == nullptr || PChar->isDead() || PChar->isInEvent())
     {
         return;
@@ -4914,8 +4940,12 @@ void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharE
         clear();
         return;
     }
-    const auto look = lookAlliance(PChar);
-    if (!look.player || (look.dynamisReal & gate->bit) == 0)
+    const auto look       = lookAlliance(PChar);
+    const bool realInside = look.player && (look.dynamisReal & gate->bit) != 0;
+    // No real player: the alliance leader may open the markings, and everyone else only once that leader is inside.
+    const bool keyRun = keyAllianceOn() && !look.player && PLeader != nullptr &&
+                        (PLeader == PChar || (PLeader->loc.zone != nullptr && dynamisZone(PLeader->getZone())));
+    if (!realInside && !keyRun)
     {
         clear();
         return;
@@ -6172,6 +6202,11 @@ void leaveAlliance(Bot& bot, PacketSystem& packets)
     sendAllianceLeave(bot, packets);
 }
 
+void sendAllianceInvite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId)
+{
+    solicit(bot, packets, charId, targId, PartyKind::Alliance);
+}
+
 void disbandParty(Bot& bot, PacketSystem& packets)
 {
     if (bot.entity() != nullptr && bot.entity()->PParty != nullptr)
@@ -6280,6 +6315,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             const auto kind     = packet->ref<uint8>(payload + offsetof(Data, Kind));
             const auto fromName = std::string(from, strnlen(from, sizeof(Data::sName)));
             const auto replaced = autotranslate::replaceBytes(std::string(text, strnlen(text, sizeof(Data::Mes))));
+            // "lead" / "leader" in party chat. Handled before the Japanese gate, so those two words still reach a JP leader.
+            if (keyAllianceTakeLead(bot, packets, kind, fromName, replaced))
+            {
+                continue;
+            }
             std::string message;
             if (jpBotsOn() && bot.jpBot)
             {
@@ -6565,7 +6605,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Bots may party among themselves, but one a real player has left breaks up.
     // A zoning player drops out of the party's member list for a moment, so only a real absence counts.
     // ALLIANCE: one walk. A real player in any party of the alliance counts, the same as one in this party.
-    const auto company = lookAlliance(PChar);
+    const auto company   = lookAlliance(PChar);
+    const bool keyGather = keyAllianceGather(bot, PChar);
     if (PChar->PParty == nullptr)
     {
         bot.withPlayer   = false;
@@ -6850,6 +6891,26 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                                          PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->m_PAlliance == nullptr;
              (PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr) || allianceInvite)
     {
+        // A bot's alliance invite is accepted only from the same cohort, and only while KEY_ALLIANCE is on.
+        // A real player's invite is unchanged. Trusts still have to clear before the accept below.
+        bool cohortOk = true;
+        if (allianceInvite)
+        {
+            const auto fromId = PChar->InvitePending.entity.UniqueNo;
+            if (isPoolChar(fromId) && !keyAllianceAccepts(bot, fromId))
+            {
+                cohortOk = false;
+                if (const auto* PFrom = zoneutils::GetChar(fromId); PFrom != nullptr)
+                {
+                    ShowInfoFmt("bots: {} declines {}'s alliance", bot.name, PFrom->getName());
+                }
+                else
+                {
+                    ShowInfoFmt("bots: {} declines an alliance invite", bot.name);
+                }
+                declineInvite(bot, packets);
+            }
+        }
         // Finish a cast, synth, ability, or weapon skill, then take the invite. Auto-attack can change state, so it accepts as before.
         // INTERACTIONS also waits out a synth when ACTIVITIES is off, and reels in or closes the bazaar before the accept.
         const bool casting = PChar->PAI != nullptr && !PChar->PAI->CanChangeState();
@@ -6863,7 +6924,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 noteInteraction("invite");
             }
         }
-        if (!(casting && (activitiesOn() || interactionsOn())))
+        if (cohortOk && !(casting && (activitiesOn() || interactionsOn())))
         {
             if (interactionsOn())
             {
@@ -6948,10 +7009,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 hi = std::max(hi, static_cast<int>(PMember->GetMLevel()));
             }
         }
-        const auto* PAsk   = zoneutils::GetChar(joinRequest->first);
-        const bool  inBand = PAsk == nullptr || fitsBand(center, lo, hi, static_cast<int>(PAsk->GetMLevel()));
-        const bool  botAsk = PAsk != nullptr && isPoolChar(PAsk->id);
+        const auto* PAsk    = zoneutils::GetChar(joinRequest->first);
+        const bool  inBand  = PAsk == nullptr || fitsBand(center, lo, hi, static_cast<int>(PAsk->GetMLevel()));
+        const bool  botAsk  = PAsk != nullptr && isPoolChar(PAsk->id);
         const bool  realAsk = PAsk != nullptr && !isPoolChar(PAsk->id);
+        // A real player always gets a spot in a key alliance. Keystone parties are 75 and the tester is 99,
+        // outside PARTY_LEVEL_SPREAD. The kick and the log below are still AL's. The key off leaves the band as it was.
+        const bool raidSpot = keyAllianceOn() && realAsk && PChar->PParty != nullptr && PChar->PParty->m_PAlliance != nullptr;
         if (botAsk && (keyBotsOn() || jpBotsOn()) && poolCohort(PAsk->id) != botCohort(bot))
         {
             // A join request from the other cohort is ignored.
@@ -6963,7 +7027,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 replyJpOnly(bot, MESSAGE_TELL, PAsk->getName());
             }
         }
-        else if (inBand)
+        else if (inBand || raidSpot)
         {
             // A full bot party in an alliance gives its slot to a real player, then invites them.
             const bool full = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
@@ -7048,7 +7112,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     auto* PLeader = leaderOf(PChar);
     auto* PGuide  = partner(PChar, bot.followId, PLeader);
     // This party's leader follows the alliance's main-party leader. Everyone else still follows their own leader.
-    if (company.player && PGuide == nullptr && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && company.mainLeader != nullptr &&
+    if ((company.player || keyGather) && PGuide == nullptr && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && company.mainLeader != nullptr &&
         company.mainLeader != PChar)
     {
         PGuide = company.mainLeader;
@@ -7147,7 +7211,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         const bool capped  = tick >= bot.returnUntil;
         // A wipe-return stops when a real player is in the party. A head-out they asked for, or a full party, keeps going.
         // An alliance with a real player does not keep walking to a camp: that leader is followed instead.
-        if (capped || arrived || (bot.withPlayer && !bot.headingOut) || company.player || !bot.returnCamp)
+        if (capped || arrived || (bot.withPlayer && !bot.headingOut) || company.player || keyGather || !bot.returnCamp)
         {
             if (capped && !arrived && !bot.withPlayer && bot.returnCamp)
             {
@@ -7159,7 +7223,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
 
-    if (!bot.citizen && !company.player)
+    if (!bot.citizen && !company.player && !keyGather)
     {
         joinOuting(bot, PChar, botIds, tick);
         // The camp was picked at an average the party has since left behind. Between fights, pick another.
@@ -7183,7 +7247,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Still in the wrong zone for the party being built, or for the camp it is recruiting at. Zone, then walk.
     // Never while walking out or back (returnUntil set): startHeadOut has already set rec->zone to the camp's,
     // and the walk is the point. Only a walk that hit its cap, or a recruit from elsewhere, is zoned.
-    if (const auto* rec = recruitFor(PChar); !company.player && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
+    if (const auto* rec = recruitFor(PChar); !company.player && !keyGather && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
                                              !(bot.gather && bot.gather->waiting) && PChar->status == xi::Status::Normal)
     {
         const bool attacked = PTarget != nullptr && PTarget->GetBattleTarget() == PChar;
@@ -7246,7 +7310,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
     // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
-    if (!virtueBack && !active && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
+    if (!virtueBack && !active && !keyGather && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         if (bot.citizen)
         {
@@ -7370,7 +7434,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    if (!bot.citizen && !company.player && pull(bot, packets, PChar, PLeader, tick))
+    if (!bot.citizen && !company.player && !keyGather && pull(bot, packets, PChar, PLeader, tick))
     {
         return;
     }
@@ -7562,7 +7626,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    if (!company.player && holdGather && gathering != nullptr && PChar->getZone() == gathering->zone)
+    if (!company.player && !keyGather && holdGather && gathering != nullptr && PChar->getZone() == gathering->zone)
     {
         // The leader holds the spot they started at. Everyone else follows them there. Resting already returned above.
         if (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar)
@@ -7580,7 +7644,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     else if (PGuide != nullptr)
     {
         // The party leader in a real player's alliance follows that alliance leader, not the old camp.
-        const bool allianceLead = company.player && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar;
+        const bool allianceLead = (company.player || keyGather) && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar;
         if (!allianceLead)
         {
             if (const auto camp = campSpot(PChar))
@@ -7600,7 +7664,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             followOrDynamis(bot, packets, PChar, PGuide, tick);
         }
     }
-    else if (!company.player && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && (campSpot(PChar) || partyReady(PChar)) && autoCamp(PChar, bot.withPlayer))
+    else if (keyGather && !company.player && dynamisOn() && hasPrismaticHourglass(bot) && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
+             PChar->PParty->m_PAlliance != nullptr && PChar->PParty->m_PAlliance->getMainParty() == PChar->PParty &&
+             (PChar->loc.zone == nullptr || !dynamisZone(PChar->getZone())))
+    {
+        // No real player inside yet. The hourglass holder opens the markings; the others follow once that leader is in.
+        approachDynamis(bot, packets, PChar, PChar, tick);
+    }
+    else if (!company.player && !keyGather && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && (campSpot(PChar) || partyReady(PChar)) && autoCamp(PChar, bot.withPlayer))
     {
         // A bot-led party at its camp: the leader stays there and the puller brings the fights in.
         if (const auto camp = campSpot(PChar); camp && distance(PChar->loc.p, *camp) > kCampSpread)
@@ -7608,7 +7679,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             moveToSpot(PChar, spotNear(PChar->getZone(), *camp, 1.5f, kCampSpread - 1.0f), tick);
         }
     }
-    else if (!company.player && (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && partyReady(PChar))))
+    else if (!company.player && !keyGather && (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && partyReady(PChar))))
     {
         // A farm bot waits on its invites, or on the camp walk. It does not hunt or start a solo trip.
         if (bot.egFarm)

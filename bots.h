@@ -131,6 +131,24 @@ inline auto jpOnlyMinutes() -> uint32
     return settingOr<uint32>("bots.JP_ONLY_MINUTES", 10);
 }
 
+// Keystone or JP parties ally on their own. false leaves alliances as they were. Needs ALLIANCE, and KEY_BOTS or JP_BOTS.
+inline auto keyAllianceOn() -> bool
+{
+    return allianceOn() && settingOr<bool>("bots.KEY_ALLIANCE", false) && (keyBotsOn() || jpBotsOn());
+}
+
+// How often the entry-item holder's party looks for other parties of the same cohort.
+inline auto keyAllianceMinutes() -> uint32
+{
+    return settingOr<uint32>("bots.KEY_ALLIANCE_MINUTES", 5);
+}
+
+// Break a bot alliance that has not entered an event zone. 0 does not break on the clock.
+inline auto keyAllianceIdleMinutes() -> uint32
+{
+    return settingOr<uint32>("bots.KEY_ALLIANCE_IDLE_MINUTES", 30);
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {
@@ -794,6 +812,7 @@ void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
 void leaveParty(Bot& bot, PacketSystem& packets);
 void leaveAlliance(Bot& bot, PacketSystem& packets); // party leader only: 0x06F Kind Alliance, the party stays
 void disbandParty(Bot& bot, PacketSystem& packets); // leader breaks the party up; anyone else just leaves
+void sendAllianceInvite(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // 0x06E Kind Alliance, the same solicit as a party invite
 auto inspect(const Bot& bot) -> std::vector<std::string>;
 void castSpell(Bot& bot, PacketSystem& packets, SpellID spellId, const CBaseEntity* PTarget);
 void useAbility(Bot& bot, PacketSystem& packets, uint16 abilityId, const CBaseEntity* PTarget);
@@ -1084,6 +1103,13 @@ void reviewJob(Bot& bot); // a login, or the first stop of a stay in town. No-op
 auto partyJob(Bot& bot, uint8 role, int center, int lo, int hi) -> uint8;
 auto takeJob(Bot& bot, uint8 job, const char* reason) -> bool;
 auto otherLevelledJobs(const CCharEntity* PChar) -> std::string; // "also WHM 34, NIN 18", or empty
+
+// bot_keyalliance.cpp — key-bot alliances. KEY_ALLIANCE false leaves every one of these dormant.
+auto hasPrismaticHourglass(const Bot& bot) -> bool;
+void keyAllianceTick(std::vector<Bot>& online, PacketSystem& packets, timer::time_point tick);
+auto keyAllianceGather(const Bot& bot, CCharEntity* PChar) -> bool; // follow the bot alliance leader; no camp or pull
+auto keyAllianceAccepts(const Bot& bot, uint32 fromId) -> bool;     // same cohort, and the switch is on
+auto keyAllianceTakeLead(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& from, const std::string& text) -> bool;
 
 template <typename T>
 auto makePacket() -> std::unique_ptr<CBasicPacket>

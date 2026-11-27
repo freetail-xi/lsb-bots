@@ -133,6 +133,9 @@ xi.settings.bots =
     JP_BOTS_ONLINE       = 18, -- JP bots kept online. They do not count toward MAX_ONLINE or KEY_BOTS_ONLINE
     JP_LINKSHELL         = 'Yamato', -- Pearl every JP bot wears. Letters only; '' turns that shell off
     JP_ONLY_MINUTES      = 10, -- How often one player hears "jp only". Other lines from them are ignored until this passes
+    KEY_ALLIANCE         = false, -- Keystone or JP parties ally on their own, led by the bot holding the entry item. false leaves alliances as they are
+    KEY_ALLIANCE_MINUTES = 5, -- How often that leader looks for other full parties of the same cohort
+    KEY_ALLIANCE_IDLE_MINUTES = 30, -- Break that alliance if no event zone was entered. 0 does not break on the clock
     LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
 
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.

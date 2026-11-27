@@ -706,6 +706,13 @@ class BotModule : public CPPModule
                 return false;
             }
 
+            // KEY_ALLIANCE: a bot leader's alliance invite stays an alliance invite. think() accepts it only
+            // when the inviter is the same cohort, and declines the other cohort.
+            if (bots::keyAllianceOn() && leads && PBot->PParty->m_PAlliance == nullptr && bots::isPoolChar(PChar->id) && bots::endgameBot(*it))
+            {
+                return false;
+            }
+
             ShowInfoFmt("bots: {}'s alliance invite to {} is taken as a party invite", PChar->getName(), it->name);
             invite->Kind = PartyKind::Party;
         }
@@ -957,6 +964,8 @@ class BotModule : public CPPModule
 
         // passLoot picks one lotter from this list. Cleared before anyone erases a bot.
         bots::setLootBots(online_);
+        // One pass per cohort per KEY_ALLIANCE_MINUTES. Invites are pending before think() accepts them.
+        bots::keyAllianceTick(online_, *packets_, now);
         for (auto& bot : online_)
         {
             // Logged out this tick; a logout also leaves the session pending a zone, so check this first.

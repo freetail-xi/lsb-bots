@@ -1,0 +1,40 @@
+{
+  "name": "key-alliance",
+  "note": "Before the run: KEY_BOTS, JP_BOTS, ALLIANCE, KEY_ALLIANCE, DYNAMIS, and BOT_PARTIES on. Give Celie the Prismatic Hourglass key item, or set vars.holder to whichever Keystone bot has it. A JP party of 5 or more with no real player must be online. Celie's party should be full (6) and in the same zone as Ddd. Ddd must not already be in a party. KEY_ALLIANCE_MINUTES of 1 shortens the wait; the default is 5 and the first step allows two intervals.",
+  "vars": {
+    "holder": "Celie",
+    "me": "Ddd"
+  },
+  "steps": [
+    {
+      "name": "three keystone parties ally under the hourglass holder and a JP party is not invited",
+      "do": "server_log",
+      "expect": "bots: keystone alliance {holder} (invites .+|with [23] parties), skips the other cohort",
+      "timeout": 720,
+      "on_fail": "stop"
+    },
+    {
+      "name": "target the alliance leader",
+      "do": "run",
+      "line": "/target {holder}",
+      "on_fail": "stop"
+    },
+    {
+      "name": "Ddd asks to join the full alliance",
+      "do": "run",
+      "line": "/partyrequestcmd",
+      "on_fail": "stop"
+    },
+    {
+      "name": "a bot makes room",
+      "do": "server_log",
+      "expect": "bots: {holder} makes room for {me}",
+      "timeout": 90,
+      "on_fail": "stop"
+    },
+    {
+      "name": "key-alliance",
+      "do": "screenshot"
+    }
+  ]
+}
