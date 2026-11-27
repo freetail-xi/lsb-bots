@@ -69,6 +69,7 @@ using xi::StatusEffect;
 
 constexpr float kSpellRange      = 20.0f;
 constexpr uint8 kEmergencyHPP    = 40;
+constexpr uint8 kDangerHPP       = 35; // while the main healer can still cure, another bot steps in only this low
 constexpr int64 kHateMargin      = 80; // percent of the holder's enmity a damage dealer stays under
 constexpr uint8 kWhmCureHPP      = 75;
 constexpr uint8 kHasteTankMPP    = 50; // a healer hastes the tank down to this
@@ -187,6 +188,708 @@ auto dynamisMob(const CCharEntity* PChar, const CBattleEntity* PTarget) -> bool
     return dynamisFight(PChar) && PTarget != nullptr && PTarget->objtype == TYPE_MOB;
 }
 
+auto pretty(std::string name) -> std::string;
+
+// Party-local "I'm casting this on them", so two bots don't start the same spell in one tick.
+// A few seconds covers the cast; the mob's effect container is what lasts after that.
+constexpr uint16 kCureClaim  = 0xFFFE;
+constexpr uint32 kSkipLogKey = 0xA0000;
+constexpr auto   kClaimHold  = std::chrono::seconds(6);
+constexpr auto   kCureHold   = std::chrono::seconds(1); // added on top of the cast or the waltz animation
+constexpr auto   kBuffLead   = std::chrono::seconds(20);
+
+struct ClaimKey
+{
+    uint32 party{};
+    uint32 target{};
+    uint16 family{};
+
+    auto operator<(const ClaimKey& other) const -> bool
+    {
+        if (party != other.party)
+        {
+            return party < other.party;
+        }
+        if (target != other.target)
+        {
+            return target < other.target;
+        }
+        return family < other.family;
+    }
+};
+
+struct CastClaim
+{
+    uint32            casterId{};
+    std::string       casterName;
+    timer::time_point until{};
+};
+
+std::map<ClaimKey, CastClaim> castClaims;
+
+auto partyKey(const CCharEntity* PChar) -> uint32
+{
+    return PChar->PParty != nullptr ? PChar->PParty->GetPartyID() : PChar->id;
+}
+
+auto pruneClaims(const timer::time_point tick) -> void
+{
+    if (castClaims.size() < 64)
+    {
+        return;
+    }
+    std::erase_if(castClaims, [&](const auto& entry) { return tick >= entry.second.until; });
+}
+
+// Another party member's live claim, if they aren't us.
+auto claimedBy(CCharEntity* PChar, const uint32 targetId, const uint16 family, const timer::time_point tick) -> std::optional<std::string>
+{
+    pruneClaims(tick);
+    const auto it = castClaims.find(ClaimKey{ partyKey(PChar), targetId, family });
+    if (it == castClaims.end() || tick >= it->second.until || it->second.casterId == PChar->id)
+    {
+        return std::nullopt;
+    }
+    return it->second.casterName;
+}
+
+auto claimCast(CCharEntity* PChar, const uint32 targetId, const uint16 family, const timer::duration hold, const timer::time_point tick) -> void
+{
+    pruneClaims(tick);
+    castClaims[ClaimKey{ partyKey(PChar), targetId, family }] = CastClaim{ PChar->id, PChar->getName(), tick + hold };
+}
+
+// Dia and Bio are one slot: the spell scripts delete the other when the new tier is higher.
+// The six elemental DoTs are one slot too, so the party doesn't layer Burn and Shock.
+constexpr uint16 kDiaFamily = static_cast<uint16>(StatusEffect::Dia);
+constexpr uint16 kDotFamily = static_cast<uint16>(StatusEffect::Burn);
+
+auto debuffFamily(CSpell* PSpell) -> std::optional<uint16>
+{
+    const auto fromEffect = [](const StatusEffect effect) -> std::optional<uint16>
+    {
+        switch (effect)
+        {
+            case StatusEffect::Dia:
+            case StatusEffect::Bio:
+                return kDiaFamily;
+            case StatusEffect::Burn:
+            case StatusEffect::Frost:
+            case StatusEffect::Choke:
+            case StatusEffect::Rasp:
+            case StatusEffect::Shock:
+            case StatusEffect::Drown:
+                return kDotFamily;
+            case StatusEffect::Slow:
+            case StatusEffect::Paralysis:
+            case StatusEffect::Blindness:
+            case StatusEffect::Silence:
+            case StatusEffect::Weight:
+            case StatusEffect::Poison:
+            case StatusEffect::Addle:
+            case StatusEffect::Bind:
+            case StatusEffect::Elegy:
+            case StatusEffect::Requiem:
+                return static_cast<uint16>(effect);
+            default:
+                return std::nullopt;
+        }
+    };
+
+    switch (PSpell->getSpellFamily())
+    {
+        case SPELLFAMILY_DIA:
+        case SPELLFAMILY_DIAGA:
+        case SPELLFAMILY_BIO:
+            return kDiaFamily;
+        case SPELLFAMILY_ELE_DOT:
+            return kDotFamily;
+        case SPELLFAMILY_POISON:
+        case SPELLFAMILY_POISONGA:
+            return static_cast<uint16>(StatusEffect::Poison);
+        case SPELLFAMILY_SLOW:
+            return static_cast<uint16>(StatusEffect::Slow);
+        case SPELLFAMILY_PARALYZE:
+            return static_cast<uint16>(StatusEffect::Paralysis);
+        case SPELLFAMILY_BLIND:
+            return static_cast<uint16>(StatusEffect::Blindness);
+        case SPELLFAMILY_GRAVITY:
+            return static_cast<uint16>(StatusEffect::Weight);
+        default:
+            break;
+    }
+    if (const auto effect = keptEffect(PSpell->getID()))
+    {
+        return fromEffect(*effect);
+    }
+    return std::nullopt;
+}
+
+// Tiers the spell scripts pass to addStatusEffect. Dia/Bio share a ladder; a higher one deletes the lower.
+auto spellTier(CSpell* PSpell) -> uint16
+{
+    switch (PSpell->getID())
+    {
+        case SpellID::Dia:
+        case SpellID::Diaga:
+            return 1;
+        case SpellID::Bio:
+            return 2;
+        case SpellID::Dia_II:
+        case SpellID::Diaga_II:
+            return 3;
+        case SpellID::Bio_II:
+            return 4;
+        case SpellID::Dia_III:
+        case SpellID::Diaga_III:
+            return 5;
+        case SpellID::Bio_III:
+            return 6;
+        case SpellID::Dia_IV:
+        case SpellID::Diaga_IV:
+            return 7;
+        case SpellID::Bio_IV:
+            return 8;
+        case SpellID::Dia_V:
+        case SpellID::Diaga_V:
+            return 9;
+        case SpellID::Bio_V:
+            return 10;
+        case SpellID::Slow:
+            return 3;
+        case SpellID::Slow_II:
+            return 7;
+        case SpellID::Slowga:
+            return 8;
+        case SpellID::Paralyze:
+            return 1;
+        case SpellID::Paralyze_II:
+            return 3;
+        case SpellID::Paralyga:
+            return 2;
+        case SpellID::Blind:
+            return 1;
+        case SpellID::Blind_II:
+            return 3;
+        case SpellID::Blindga:
+            return 2;
+        case SpellID::Gravity:
+            return 1;
+        case SpellID::Gravity_II:
+            return 2;
+        default:
+            break;
+    }
+    const auto tier = PSpell->statusEffectTier();
+    return tier != 0 ? tier : 1;
+}
+
+// Poison, Silence, Addle, and Bind never overwrite, so a higher tier does not replace what's on.
+auto noOverwrite(const uint16 family) -> bool
+{
+    switch (static_cast<StatusEffect>(family))
+    {
+        case StatusEffect::Poison:
+        case StatusEffect::Silence:
+        case StatusEffect::Addle:
+        case StatusEffect::Bind:
+            return true;
+        default:
+            return false;
+    }
+}
+
+auto effectTier(CBattleEntity* PTarget, const StatusEffect effect) -> std::optional<uint16>
+{
+    auto* PEffect = PTarget->StatusEffectContainer->GetStatusEffect(effect);
+    if (PEffect == nullptr)
+    {
+        return std::nullopt;
+    }
+    return PEffect->GetTier();
+}
+
+auto dotLanded(CBattleEntity* PTarget) -> bool
+{
+    return PTarget->StatusEffectContainer->HasStatusEffect(
+        { StatusEffect::Burn, StatusEffect::Frost, StatusEffect::Choke, StatusEffect::Rasp, StatusEffect::Shock, StatusEffect::Drown });
+}
+
+// True when this tier would not land, or when a cheaper tier of the same job is already doing it.
+// A standing keep_up (directed) may still raise a weaker tier to the one it was told to keep.
+auto debuffBlocked(const Bot& bot, CSpell* PSpell, CBattleEntity* PTarget) -> bool
+{
+    const auto family = debuffFamily(PSpell);
+    if (!family)
+    {
+        return false;
+    }
+
+    const auto tier = spellTier(PSpell);
+    const auto blocks = [&](const std::optional<uint16>& have) -> bool
+    {
+        if (!have)
+        {
+            return false;
+        }
+        if (!bot.directed || noOverwrite(*family) || *have == 0)
+        {
+            return true;
+        }
+        return *have >= tier;
+    };
+
+    if (*family == kDiaFamily)
+    {
+        return blocks(effectTier(PTarget, StatusEffect::Dia)) || blocks(effectTier(PTarget, StatusEffect::Bio));
+    }
+    if (*family == kDotFamily)
+    {
+        if (!bot.directed)
+        {
+            return dotLanded(PTarget);
+        }
+        if (const auto effect = keptEffect(PSpell->getID()))
+        {
+            return PTarget->StatusEffectContainer->HasStatusEffect(*effect);
+        }
+        return dotLanded(PTarget);
+    }
+    if (const auto effect = keptEffect(PSpell->getID()))
+    {
+        return blocks(effectTier(PTarget, *effect));
+    }
+    return false;
+}
+
+auto castingName(CCharEntity* PChar, CBattleEntity* PTarget, const uint16 family) -> std::optional<std::string>
+{
+    for (auto* PMember : withTrusts(PChar))
+    {
+        if (PMember == PChar || PMember->PAI == nullptr || !PMember->PAI->IsCurrentState<CMagicState>())
+        {
+            continue;
+        }
+        auto* PState = static_cast<CMagicState*>(PMember->PAI->GetCurrentState());
+        auto* PSpell = PState->GetSpell();
+        if (PSpell == nullptr || PState->target() != PTarget)
+        {
+            continue;
+        }
+        if (const auto theirs = debuffFamily(PSpell); theirs && *theirs == family)
+        {
+            return std::string(PMember->getName());
+        }
+    }
+    return std::nullopt;
+}
+
+// Who already has this debuff covered: the mob, a caster mid-spell, or a party claim. Empty if it's free.
+auto redundantDebuff(const Bot& bot, CSpell* PSpell, CBattleEntity* PTarget, CCharEntity* PChar, const timer::time_point tick) -> std::optional<std::string>
+{
+    const auto family = debuffFamily(PSpell);
+    if (!family)
+    {
+        return std::nullopt;
+    }
+    if (debuffBlocked(bot, PSpell, PTarget))
+    {
+        return std::string("mob");
+    }
+    if (auto name = castingName(PChar, PTarget, *family))
+    {
+        return name;
+    }
+    return claimedBy(PChar, PTarget->id, *family, tick);
+}
+
+auto noteSkip(Bot& bot, CCharEntity* PChar, CSpell* PSpell, CBattleEntity* PTarget, const uint16 family, const std::string& who, const timer::time_point tick) -> void
+{
+    if (throttle(bot, kSkipLogKey | family, PTarget->id, std::chrono::seconds(30), tick))
+    {
+        ShowInfoFmt("bots: {} skips {} on {} ({} has it)", PChar->getName(), pretty(PSpell->getName()), PTarget->getName(), who);
+    }
+}
+
+// WHM, RDM, SCH, and a GEO with a cure sub keep MP back for an emergency cure.
+auto keepsCureMp(const CBattleEntity* PEntity) -> bool
+{
+    if (PEntity == nullptr || PEntity->GetMaxMP() == 0)
+    {
+        return false;
+    }
+    const auto job = PEntity->GetMJob();
+    if (job == Job::WHM || job == Job::RDM || job == Job::SCH)
+    {
+        return true;
+    }
+    return job == Job::GEO && (PEntity->GetSJob() == Job::WHM || PEntity->GetSJob() == Job::RDM);
+}
+
+auto savingCureMp(const Bot& bot) -> bool
+{
+    const auto* PChar = bot.entity();
+    return !bot.directed && keepsCureMp(PChar) && PChar->GetMPP() < healerMpReserve();
+}
+
+auto isCureSpell(CSpell* PSpell) -> bool
+{
+    const auto id = PSpell->getID();
+    return PSpell->isCure() || id == SpellID::Magic_Fruit || id == SpellID::Wild_Carrot || id == SpellID::Healing_Breeze || id == SpellID::Pollen;
+}
+
+// The reserve is for cures. A caster under it can still refresh its own MP, reraise itself, or sleep
+// whatever is about to kill it.
+auto reserveAllows(CSpell* PSpell, CBattleEntity* PTarget, CCharEntity* PChar) -> bool
+{
+    if (isCureSpell(PSpell) || PSpell->isNa() || PSpell->isRaise())
+    {
+        return true;
+    }
+    if (PTarget == PChar && (PSpell->getSpellFamily() == SPELLFAMILY_REFRESH || PSpell->getSpellFamily() == SPELLFAMILY_RERAISE))
+    {
+        return true;
+    }
+    return isSleep(familyName(PSpell->getName())) && PChar->GetHPP() < kEmergencyHPP && PTarget != nullptr && PTarget->GetBattleTarget() == PChar;
+}
+
+// A cure already spoken for: a party claim, or a member mid-cast on this target.
+auto cureIncoming(CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick) -> bool
+{
+    if (claimedBy(PChar, PTarget->id, kCureClaim, tick))
+    {
+        return true;
+    }
+    for (auto* PMember : withTrusts(PChar))
+    {
+        if (PMember == PChar || PMember->PAI == nullptr || !PMember->PAI->IsCurrentState<CMagicState>())
+        {
+            continue;
+        }
+        auto* PState = static_cast<CMagicState*>(PMember->PAI->GetCurrentState());
+        auto* PSpell = PState->GetSpell();
+        if (PSpell != nullptr && PState->target() == PTarget && isCureSpell(PSpell))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto partyBuffOf(CSpell* PSpell) -> std::optional<StatusEffect>
+{
+    switch (PSpell->getSpellFamily())
+    {
+        case SPELLFAMILY_PROTECT:
+        case SPELLFAMILY_PROTECTRA:
+            return StatusEffect::Protect;
+        case SPELLFAMILY_SHELL:
+        case SPELLFAMILY_SHELLRA:
+            return StatusEffect::Shell;
+        case SPELLFAMILY_HASTE:
+            return StatusEffect::Haste;
+        case SPELLFAMILY_REFRESH:
+            return StatusEffect::Refresh;
+        case SPELLFAMILY_REGEN:
+            return StatusEffect::Regen;
+        default:
+            return std::nullopt;
+    }
+}
+
+auto buffLadder(const StatusEffect effect) -> std::span<const SpellID>
+{
+    static constexpr SpellID protect[] = { SpellID::Protect_V, SpellID::Protect_IV, SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect };
+    static constexpr SpellID shell[]   = { SpellID::Shell_V, SpellID::Shell_IV, SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell };
+    static constexpr SpellID haste[]   = { SpellID::Haste_II, SpellID::Haste };
+    static constexpr SpellID refresh[] = { SpellID::Refresh_III, SpellID::Refresh_II, SpellID::Refresh };
+    static constexpr SpellID regen[]   = { SpellID::Regen_V, SpellID::Regen_IV, SpellID::Regen_III, SpellID::Regen_II, SpellID::Regen };
+    switch (effect)
+    {
+        case StatusEffect::Protect:
+            return protect;
+        case StatusEffect::Shell:
+            return shell;
+        case StatusEffect::Haste:
+            return haste;
+        case StatusEffect::Refresh:
+            return refresh;
+        case StatusEffect::Regen:
+            return regen;
+        default:
+            return std::span<const SpellID>{};
+    }
+}
+
+auto knowsBuff(CCharEntity* PChar, const StatusEffect effect) -> bool
+{
+    return std::ranges::any_of(buffLadder(effect), [&](const SpellID id)
+                               {
+                                   auto* PSpell = spell::GetSpell(id);
+                                   return PSpell != nullptr && spell::CanUseSpell(PChar, PSpell);
+                               });
+}
+
+auto ownerCanBuff(CBattleEntity* POwner, const StatusEffect effect) -> bool
+{
+    if (POwner == nullptr || POwner->isDead() || POwner->StatusEffectContainer->HasStatusEffect(StatusEffect::Silence))
+    {
+        return false;
+    }
+    if (keepsCureMp(POwner) && POwner->GetMPP() < healerMpReserve())
+    {
+        return false;
+    }
+    // CanUseSpell reads a trust's spell list. A trust without one is not an owner.
+    if (POwner->objtype == TYPE_TRUST && static_cast<CMobEntity*>(POwner)->m_SpellListContainer == nullptr)
+    {
+        return false;
+    }
+    return std::ranges::any_of(buffLadder(effect), [&](const SpellID id)
+                               {
+                                   auto* PSpell = spell::GetSpell(id);
+                                   return PSpell != nullptr && spell::CanUseSpell(POwner, PSpell) && POwner->health.mp >= PSpell->getMPCost();
+                               });
+}
+
+// A player or a trust white mage in this zone. A bot white mage is not one of these.
+auto outsideWhm(CBattleEntity* PMember, const CCharEntity* PChar) -> bool
+{
+    if (PMember->isDead() || PMember->getZone() != PChar->getZone() || PMember->GetMJob() != Job::WHM)
+    {
+        return false;
+    }
+    if (PMember->objtype == TYPE_TRUST)
+    {
+        return true;
+    }
+    const auto* PCaster = dynamic_cast<const CCharEntity*>(PMember);
+    return PCaster != nullptr && !isPoolChar(PCaster->id);
+}
+
+// One caster keeps each party buff. A living player or trust white mage here owns it when they can cast it.
+// Otherwise a bot: white mage, then scholar, then red mage, except Refresh (red mage, then scholar) and Regen.
+auto chooseBuffOwner(CCharEntity* PChar, const StatusEffect effect) -> CBattleEntity*
+{
+    CBattleEntity* PWhm = nullptr;
+    for (auto* PMember : withTrusts(PChar))
+    {
+        if (!outsideWhm(PMember, PChar) || !ownerCanBuff(PMember, effect))
+        {
+            continue;
+        }
+        if (PWhm == nullptr || PMember->GetMLevel() > PWhm->GetMLevel() || (PMember->GetMLevel() == PWhm->GetMLevel() && PMember->id < PWhm->id))
+        {
+            PWhm = PMember;
+        }
+    }
+    if (PWhm != nullptr)
+    {
+        return PWhm;
+    }
+
+    if (PChar->PParty == nullptr)
+    {
+        return PChar;
+    }
+
+    const auto rank = [&](const CCharEntity* PMember)
+    {
+        const auto job = PMember->GetMJob();
+        int        place = 0;
+        if (effect == StatusEffect::Refresh)
+        {
+            place = job == Job::RDM ? 3 : job == Job::SCH ? 2 : 0;
+        }
+        else if (effect == StatusEffect::Regen)
+        {
+            place = job == Job::WHM ? 3 : job == Job::SCH ? 2 : 0;
+        }
+        else
+        {
+            place = job == Job::WHM ? 3 : job == Job::SCH ? 2 : job == Job::RDM ? 1 : 0;
+        }
+        return std::tuple(place, static_cast<int>(PMember->GetMLevel()));
+    };
+
+    CCharEntity* PBest = nullptr;
+    for (auto* PMember : withTrusts(PChar))
+    {
+        auto* PCaster = dynamic_cast<CCharEntity*>(PMember);
+        if (PCaster == nullptr || PCaster->isDead() || PCaster->getZone() != PChar->getZone() || !isPoolChar(PCaster->id) || !knowsBuff(PCaster, effect))
+        {
+            continue;
+        }
+        if (PBest == nullptr || rank(PCaster) > rank(PBest) || (rank(PCaster) == rank(PBest) && PCaster->id < PBest->id))
+        {
+            PBest = PCaster;
+        }
+    }
+    return PBest != nullptr ? PBest : PChar;
+}
+
+struct BuffOwnerHit
+{
+    timer::time_point tick{};
+    uint32            party{};
+    StatusEffect      effect{};
+    CBattleEntity*    owner{};
+};
+
+std::vector<BuffOwnerHit> buffOwnerHits;
+
+// One answer per party, effect, and tick. The next tick looks again.
+auto buffOwner(CCharEntity* PChar, const StatusEffect effect, const timer::time_point tick) -> CBattleEntity*
+{
+    const auto party = partyKey(PChar);
+    if (!buffOwnerHits.empty() && buffOwnerHits.front().tick != tick)
+    {
+        buffOwnerHits.clear();
+    }
+    if (const auto it = std::ranges::find_if(buffOwnerHits, [&](const BuffOwnerHit& hit) { return hit.party == party && hit.effect == effect; });
+        it != buffOwnerHits.end())
+    {
+        return it->owner;
+    }
+    auto* POwner = chooseBuffOwner(PChar, effect);
+    buffOwnerHits.push_back(BuffOwnerHit{ tick, party, effect, POwner });
+    return POwner;
+}
+
+auto ownsBuff(const Bot& bot, const StatusEffect effect, const timer::time_point tick) -> bool
+{
+    if (bot.directed)
+    {
+        return true;
+    }
+    auto* POwner = buffOwner(bot.entity(), effect, tick);
+    return POwner == nullptr || POwner == bot.entity() || !ownerCanBuff(POwner, effect);
+}
+
+// buff() already decided this bot owns the effect. tryCast does not look the owner up again.
+struct BuffChecked
+{
+    const Bot*   bot;
+    StatusEffect effect;
+    BuffChecked* prev;
+
+    static auto stack() -> BuffChecked*&
+    {
+        static BuffChecked* top = nullptr;
+        return top;
+    }
+
+    BuffChecked(const Bot& who, const StatusEffect which)
+    : bot(&who)
+    , effect(which)
+    , prev(stack())
+    {
+        stack() = this;
+    }
+    ~BuffChecked()
+    {
+        stack() = prev;
+    }
+    BuffChecked(const BuffChecked&)            = delete;
+    BuffChecked& operator=(const BuffChecked&) = delete;
+
+    static auto covers(const Bot& who, const StatusEffect which) -> bool
+    {
+        for (auto* at = stack(); at != nullptr; at = at->prev)
+        {
+            if (at->bot == &who && at->effect == which)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+auto partyTarget(CCharEntity* PChar, const CBattleEntity* PTarget) -> bool
+{
+    if (PTarget == PChar)
+    {
+        return true;
+    }
+    return PChar->PParty != nullptr && std::ranges::any_of(withTrusts(PChar), [&](const CBattleEntity* PMember) { return PMember == PTarget; });
+}
+
+// Missing, or about to wear. A buff with no duration is left alone.
+auto buffFalling(CBattleEntity* PTarget, const StatusEffect effect, const timer::time_point tick) -> bool
+{
+    auto* PEffect = PTarget->StatusEffectContainer->GetStatusEffect(effect);
+    if (PEffect == nullptr)
+    {
+        return true;
+    }
+    if (PEffect->GetDuration() <= 0s)
+    {
+        return false;
+    }
+    return PEffect->GetStartTime() + PEffect->GetDuration() - tick < kBuffLead;
+}
+
+auto isPartyBuff(const StatusEffect effect) -> bool
+{
+    switch (effect)
+    {
+        case StatusEffect::Protect:
+        case StatusEffect::Shell:
+        case StatusEffect::Haste:
+        case StatusEffect::Refresh:
+        case StatusEffect::Regen:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// MP for the cheapest cure this healer can cast. Empty when it has no cure.
+auto cheapestCureMp(CBattleEntity* PHealer) -> std::optional<uint16>
+{
+    static constexpr std::array<SpellID, 6> cures = { SpellID::Cure, SpellID::Cure_II, SpellID::Cure_III, SpellID::Cure_IV, SpellID::Cure_V, SpellID::Cure_VI };
+    std::optional<uint16>       cheapest;
+    for (const auto id : cures)
+    {
+        auto* PSpell = spell::GetSpell(id);
+        if (PSpell == nullptr || !spell::CanUseSpell(PHealer, PSpell))
+        {
+            continue;
+        }
+        const auto cost = PSpell->getMPCost();
+        if (!cheapest || cost < *cheapest)
+        {
+            cheapest = cost;
+        }
+    }
+    return cheapest;
+}
+
+// The main healer can't take this cure: dead, short the MP for its cheapest cure, already casting, or unable to act.
+// The 20% reserve is MP it keeps so it can still cure, so that alone does not make it unavailable.
+auto healerUnavailable(CBattleEntity* PHealer) -> bool
+{
+    if (PHealer == nullptr || PHealer->isDead())
+    {
+        return true;
+    }
+    const auto cost = cheapestCureMp(PHealer);
+    if (!cost || PHealer->health.mp < *cost)
+    {
+        return true;
+    }
+    if (PHealer->PAI != nullptr && PHealer->PAI->IsCurrentState<CMagicState>())
+    {
+        return true;
+    }
+    if (auto* PChar = dynamic_cast<CCharEntity*>(PHealer); PChar != nullptr && !canAct(PChar))
+    {
+        return true;
+    }
+    return false;
+}
+
 auto tryCast(Bot& bot, PacketSystem& packets, const SpellID id, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
 {
     auto* PChar  = bot.entity();
@@ -199,12 +902,70 @@ auto tryCast(Bot& bot, PacketSystem& packets, const SpellID id, CBattleEntity* P
     }
 
     if (PSpell == nullptr || !spell::CanUseSpell(PChar, PSpell) || restrained(bot, PSpell) || PChar->health.mp < PSpell->getMPCost() ||
-        PChar->PRecastContainer->HasRecast(xi::RecastType::Magic, static_cast<xi::Recast>(id), 0s) || distance(PChar->loc.p, PTarget->loc.p) > kSpellRange ||
-        !throttle(bot, static_cast<uint32>(id), PTarget->id, cooldown, tick))
+        PChar->PRecastContainer->HasRecast(xi::RecastType::Magic, static_cast<xi::Recast>(id), 0s) || distance(PChar->loc.p, PTarget->loc.p) > kSpellRange)
     {
         return false;
     }
 
+    const bool cure = isCureSpell(PSpell);
+    if (!reserveAllows(PSpell, PTarget, PChar) && savingCureMp(bot))
+    {
+        return false;
+    }
+
+    uint16     claimFamily = 0;
+    auto       claimFor    = kClaimHold;
+    if (const auto buff = partyBuffOf(PSpell))
+    {
+        if (!buffFalling(PTarget, *buff, tick))
+        {
+            return false;
+        }
+        if (!bot.directed && partyTarget(PChar, PTarget) && !BuffChecked::covers(bot, *buff) && !ownsBuff(bot, *buff, tick))
+        {
+            return false;
+        }
+        if (claimedBy(PChar, PTarget->id, static_cast<uint16>(*buff), tick))
+        {
+            return false;
+        }
+        claimFamily = static_cast<uint16>(*buff);
+    }
+    else if (cure)
+    {
+        if (cureIncoming(PChar, PTarget, tick))
+        {
+            return false;
+        }
+        claimFamily = kCureClaim;
+        claimFor    = std::chrono::ceil<std::remove_cvref_t<decltype(claimFor)>>(PSpell->getCastTime() + kCureHold);
+    }
+    else if (const auto who = redundantDebuff(bot, PSpell, PTarget, PChar, tick))
+    {
+        // Already on the mob is not a line. Log when another member has claimed it or is casting it.
+        if (*who != "mob")
+        {
+            if (const auto family = debuffFamily(PSpell))
+            {
+                noteSkip(bot, PChar, PSpell, PTarget, *family, *who, tick);
+            }
+        }
+        return false;
+    }
+    else if (const auto family = debuffFamily(PSpell))
+    {
+        claimFamily = *family;
+    }
+
+    if (!throttle(bot, static_cast<uint32>(id), PTarget->id, cooldown, tick))
+    {
+        return false;
+    }
+
+    if (claimFamily != 0)
+    {
+        claimCast(PChar, PTarget->id, claimFamily, claimFor, tick);
+    }
     castSpell(bot, packets, id, PTarget);
     return true;
 }
@@ -222,6 +983,19 @@ auto castBest(Bot& bot, PacketSystem& packets, const std::initializer_list<Spell
 auto castLadder(Bot& bot, PacketSystem& packets, const std::vector<SpellID>& ladder, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
 {
     return std::ranges::any_of(ladder, [&](const SpellID id) { return tryCast(bot, packets, id, PTarget, cooldown, tick); });
+}
+
+// Cheapest tier first. A standing keep_up still walks the ladder it was given, asked spell first.
+auto castCheapest(Bot& bot, PacketSystem& packets, const std::vector<SpellID>& ladder, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
+{
+    for (auto it = ladder.rbegin(); it != ladder.rend(); ++it)
+    {
+        if (tryCast(bot, packets, *it, PTarget, cooldown, tick))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 auto tryAbility(Bot& bot, PacketSystem& packets, const uint16 id, CBattleEntity* PTarget, const timer::time_point tick) -> bool
@@ -653,18 +1427,23 @@ auto isSquishy(const Job job) -> bool
     }
 }
 
-auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& members, const uint8 threshold, const timer::time_point tick) -> bool
+auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& members, const uint8 threshold, const timer::time_point tick, const bool ownParty = true) -> bool
 {
-    // The party's healer also cures anyone who asked; after anyone in danger, they come first.
-    auto*      PChar   = bot.entity();
-    const bool healer  = partyHealer(PChar) == PChar;
-    const auto asked   = [&](const CBattleEntity* PMember) { return healer && PMember->GetHPP() < 100 && askedForCure(PMember->id, tick); };
-    const auto urgency = [&](const CBattleEntity* PMember) { return std::pair(PMember->GetHPP() < kEmergencyHPP ? 0 : asked(PMember) ? 1 : 2, PMember->GetHPP()); };
+    // The party's healer cures its own party. Anyone else there cures only when that healer is busy or
+    // can't pay for a cure, or someone is in danger. A stranger keeps the threshold the caller passed.
+    auto*       PChar    = bot.entity();
+    auto*       PHealer  = ownParty ? partyHealer(PChar) : nullptr;
+    const bool  answers  = ownParty && PHealer == PChar;
+    const bool  main     = !ownParty || answers || PHealer == nullptr;
+    const bool  cover    = ownParty && !main && healerUnavailable(PHealer);
+    const uint8 line     = (!main && !cover) ? kDangerHPP : threshold;
+    const auto  asked    = [&](const CBattleEntity* PMember) { return answers && PMember->GetHPP() < 100 && askedForCure(PMember->id, tick); };
+    const auto  urgency  = [&](const CBattleEntity* PMember) { return std::pair(PMember->GetHPP() < kEmergencyHPP ? 0 : asked(PMember) ? 1 : 2, PMember->GetHPP()); };
 
     CBattleEntity* PWorst = nullptr;
     for (auto* PMember : members)
     {
-        if ((PMember->GetHPP() < threshold || asked(PMember)) && (PWorst == nullptr || urgency(PMember) < urgency(PWorst)))
+        if ((PMember->GetHPP() < line || asked(PMember)) && (PWorst == nullptr || urgency(PMember) < urgency(PWorst)))
         {
             PWorst = PMember;
         }
@@ -709,10 +1488,17 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
 
 auto buff(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& members, const StatusEffect effect, const std::initializer_list<SpellID> ladder, const timer::time_point tick) -> bool
 {
+    if (!ownsBuff(bot, effect, tick))
+    {
+        return false;
+    }
+    // The owner was just checked. tryCast does not look it up again for each tier.
+    const BuffChecked checked(bot, effect);
+    // Refresh shortly before it wears. A second caster is claimed inside tryCast.
     return std::ranges::any_of(members,
                                [&](CBattleEntity* PMember)
                                {
-                                   return !PMember->StatusEffectContainer->HasStatusEffect(effect) && castBest(bot, packets, ladder, PMember, std::chrono::seconds(30), tick);
+                                   return buffFalling(PMember, effect, tick) && castBest(bot, packets, ladder, PMember, std::chrono::seconds(30), tick);
                                });
 }
 
@@ -737,8 +1523,18 @@ auto enfeeble(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const Sta
     auto& tries = enfeebleTries[(static_cast<uint64>(PTarget->id) << 16) | static_cast<uint16>(effect)];
     if (PTarget->StatusEffectContainer->HasStatusEffect(effect))
     {
-        tries.casts = 0;
-        return false;
+        // tryCast only blocks a family it knows. Sleep, Distract, and Break are not among them, so they
+        // would go out again on the 8s cooldown. A directed keep_up may still raise a weaker tier.
+        const bool upgrading = bot.directed && std::ranges::any_of(ladder, [&](const SpellID id)
+                                                                    {
+                                                                        auto* PSpell = spell::GetSpell(id);
+                                                                        return PSpell != nullptr && debuffFamily(PSpell) && !debuffBlocked(bot, PSpell, PTarget);
+                                                                    });
+        if (!upgrading)
+        {
+            tries.casts = 0;
+            return false;
+        }
     }
     if (tick - tries.last > std::chrono::minutes(2))
     {
@@ -749,7 +1545,10 @@ auto enfeeble(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const Sta
         return false;
     }
 
-    if (castLadder(bot, packets, ladder, PTarget, std::chrono::seconds(8), tick))
+    // keep_up walks the spell it was asked for first. On its own, the party uses the cheapest tier that lands the effect.
+    const auto cast = bot.directed ? castLadder(bot, packets, ladder, PTarget, std::chrono::seconds(8), tick)
+                                   : castCheapest(bot, packets, ladder, PTarget, std::chrono::seconds(8), tick);
+    if (cast)
     {
         ++tries.casts;
         tries.last = tick;
@@ -774,8 +1573,8 @@ auto buffed(CBattleEntity* PTarget) -> bool
                                                              StatusEffect::Defender, StatusEffect::Phalanx });
 }
 
-// The red mage's list: Silence a caster first, strip its buffs, then Dia (never Bio over it), Slow, Paralyze,
-// and Blind on monsters that only melee. Highest tier first; Dia III and the II's come at 75.
+// The red mage's list: Silence a caster first, strip its buffs, then Dia (Bio shares that slot), Slow, Paralyze,
+// and Blind on monsters that only melee. The cheapest tier that isn't already on; Dia III and the II's come at 75.
 auto debuff(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::time_point tick) -> bool
 {
     const auto* PMob   = dynamic_cast<CMobEntity*>(PTarget);
@@ -789,8 +1588,7 @@ auto debuff(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer
     {
         return true;
     }
-    if (!PTarget->StatusEffectContainer->HasStatusEffect(StatusEffect::Bio) &&
-        enfeeble(bot, packets, PTarget, StatusEffect::Dia, { SpellID::Dia_III, SpellID::Dia_II, SpellID::Dia }, tick))
+    if (enfeeble(bot, packets, PTarget, StatusEffect::Dia, { SpellID::Dia_III, SpellID::Dia_II, SpellID::Dia }, tick))
     {
         return true;
     }
@@ -803,11 +1601,66 @@ constexpr SpellID kNukes[] = { SpellID::Thunder_III, SpellID::Blizzard_III, Spel
                                SpellID::Thunder_II,  SpellID::Blizzard_II,  SpellID::Fire_II,  SpellID::Aero_II,  SpellID::Water_II,  SpellID::Stone_II,
                                SpellID::Thunder,     SpellID::Blizzard,     SpellID::Fire,     SpellID::Aero,     SpellID::Water,     SpellID::Stone };
 
+// The monster is hitting the tank. A fresh pull, or hate still on the puller, is not a time to nuke.
+auto tankHoldsHate(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
+{
+    auto* PTank = mainTank(PChar);
+    if (PTank == nullptr || PTank->isDead() || PTank->getZone() != PChar->getZone())
+    {
+        return true;
+    }
+    return PTarget->GetBattleTarget() == PTank;
+}
+
+auto magicDamageJob(const Job job) -> bool
+{
+    return job == Job::BLM || job == Job::SCH || job == Job::GEO;
+}
+
+// A damage spell in the air. A support geomancer's indi is not one.
+auto castingDamage(CBattleEntity* PMember) -> bool
+{
+    if (PMember->PAI == nullptr || !PMember->PAI->IsCurrentState<CMagicState>())
+    {
+        return false;
+    }
+    auto* PSpell = static_cast<CMagicState*>(PMember->PAI->GetCurrentState())->GetSpell();
+    return PSpell != nullptr && PSpell->dealsDamage();
+}
+
+// A red mage leaves the nukes to a black mage, scholar, or geomancer in this zone who is actually
+// casting damage: one of our bots, or anyone else mid-spell. Another zone, a player who isn't nuking,
+// or a support geomancer does not count.
+auto partyMagicDamage(CCharEntity* PChar) -> bool
+{
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    return std::ranges::any_of(withTrusts(PChar), [&](CBattleEntity* PMember)
+                               {
+                                   if (PMember->isDead() || PMember->getZone() != PChar->getZone() || !magicDamageJob(PMember->GetMJob()))
+                                   {
+                                       return false;
+                                   }
+                                   if (const auto* PCaster = dynamic_cast<CCharEntity*>(PMember); PCaster != nullptr && isPoolChar(PCaster->id))
+                                   {
+                                       return true;
+                                   }
+                                   return castingDamage(PMember);
+                               });
+}
+
 // Each nuke is the strongest whose enmity keeps the bot under whoever holds the monster, a burst included; when even
-// the weakest would pull it, the bot waits for the holder to get further ahead.
+// the weakest would pull it, the bot waits for the holder to get further ahead. Damage jobs nuke, and only once the tank has it.
 auto nuke(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
 {
-    if (pulledHate(bot.entity(), PTarget))
+    auto* PChar = bot.entity();
+    if (!bot.directed && ((!magicDamageJob(PChar->GetMJob()) && partyMagicDamage(PChar)) || !tankHoldsHate(PChar, PTarget)))
+    {
+        return false;
+    }
+    if (pulledHate(PChar, PTarget))
     {
         return false;
     }
@@ -1201,8 +2054,8 @@ auto directed(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>
         }
         for (auto* PMember : members)
         {
-            if (covers(keep, PMember, PChar) && !PMember->StatusEffectContainer->HasStatusEffect(*effect) &&
-                castLadder(bot, packets, keep.ladder, PMember, std::chrono::seconds(20), tick))
+            const bool needed = isPartyBuff(*effect) ? buffFalling(PMember, *effect, tick) : !PMember->StatusEffectContainer->HasStatusEffect(*effect);
+            if (covers(keep, PMember, PChar) && needed && castLadder(bot, packets, keep.ladder, PMember, std::chrono::seconds(20), tick))
             {
                 return true;
             }
@@ -1248,12 +2101,13 @@ auto cleanse(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
 }
 
 // Refresh on anyone with MP, Regen on the tank, Protect and Shell on everyone (in a fight too), Haste on the melee.
-// Protect and Shell are the White Mage's; a red mage or scholar covers them only without one.
+// One caster owns each of those. A player or trust white mage here owns it when they can cast it; a red mage or
+// scholar casts it when that mage, or the bot who would own it, cannot.
 auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& members, CBattleEntity* PTarget, const timer::time_point tick) -> bool
 {
     auto*      PChar  = bot.entity();
     const auto job    = PChar->GetMJob();
-    const bool covers = job == Job::WHM || ((job == Job::RDM || job == Job::SCH) && !partyHas(PChar, Job::WHM));
+    const bool covers = job == Job::WHM || job == Job::RDM || job == Job::SCH;
 
     std::vector<CBattleEntity*> melee;
     std::vector<CBattleEntity*> mana;
@@ -1282,10 +2136,14 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
         {
             PRegen = PTarget->GetBattleTarget();
         }
-        if (PRegen != nullptr && std::ranges::find(members, PRegen) != members.end() && !PRegen->StatusEffectContainer->HasStatusEffect(StatusEffect::Regen) &&
-            castBest(bot, packets, { SpellID::Regen_II, SpellID::Regen }, PRegen, std::chrono::seconds(20), tick))
+        if (PRegen != nullptr && std::ranges::find(members, PRegen) != members.end() && ownsBuff(bot, StatusEffect::Regen, tick) &&
+            buffFalling(PRegen, StatusEffect::Regen, tick))
         {
-            return true;
+            const BuffChecked checked(bot, StatusEffect::Regen);
+            if (castBest(bot, packets, { SpellID::Regen_II, SpellID::Regen }, PRegen, std::chrono::seconds(20), tick))
+            {
+                return true;
+            }
         }
     }
 
@@ -1295,7 +2153,7 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
         return true;
     }
 
-    if (PTarget == nullptr || (job != Job::WHM && job != Job::RDM))
+    if (PTarget == nullptr || (job != Job::WHM && job != Job::RDM && job != Job::SCH))
     {
         return false;
     }
@@ -2147,7 +3005,10 @@ auto dance(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer:
 auto waltz(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& members, const timer::time_point tick) -> bool
 {
     auto*       PChar     = bot.entity();
-    const uint8 threshold = PChar->GetMJob() == Job::DNC ? 55 : kEmergencyHPP;
+    auto*       PHealer   = partyHealer(PChar);
+    const bool  main      = PHealer == nullptr || PHealer == PChar;
+    const bool  cover     = !main && healerUnavailable(PHealer);
+    const uint8 threshold = (!main && !cover) ? kDangerHPP : (PChar->GetMJob() == Job::DNC ? 55 : kEmergencyHPP);
 
     CBattleEntity* PHurt = nullptr;
     for (auto* PMember : members)
@@ -2157,7 +3018,7 @@ auto waltz(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& m
             PHurt = PMember;
         }
     }
-    if (PHurt == nullptr)
+    if (PHurt == nullptr || cureIncoming(PChar, PHurt, tick))
     {
         return false;
     }
@@ -2167,7 +3028,18 @@ auto waltz(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& m
                                                                            { ABILITY_CURING_WALTZ_III, 500 },
                                                                            { ABILITY_CURING_WALTZ_II, 350 },
                                                                            { ABILITY_CURING_WALTZ, 200 } } };
-    return std::ranges::any_of(waltzes, [&](const auto& w) { return PChar->health.tp >= w.second && tryAbility(bot, packets, w.first, PHurt, tick); });
+    const auto used = std::ranges::find_if(waltzes, [&](const auto& w) { return PChar->health.tp >= w.second && tryAbility(bot, packets, w.first, PHurt, tick); });
+    if (used == waltzes.end())
+    {
+        return false;
+    }
+    auto hold = kCureHold;
+    if (auto* PAbility = ability::GetAbility(used->first))
+    {
+        hold = std::chrono::ceil<std::remove_cvref_t<decltype(hold)>>(PAbility->getCastTime() + PAbility->getAnimationTime() + kCureHold);
+    }
+    claimCast(PChar, PHurt->id, kCureClaim, hold, tick);
+    return true;
 }
 
 // Rune Fencer: as many runes as it can hold, then Swordplay, Vallation, Valiance, Pflug, Battuta, Liement or One for All
@@ -2371,7 +3243,7 @@ auto helpStrangers(Bot& bot, PacketSystem& packets, const timer::time_point tick
         }
     }
     // The party's MP comes first: passers-by get what is spare.
-    if (PChar->GetMPP() >= kStrangerCureMPP && heal(bot, packets, living, 50, tick))
+    if (PChar->GetMPP() >= kStrangerCureMPP && heal(bot, packets, living, 50, tick, false))
     {
         return true;
     }
@@ -2445,7 +3317,8 @@ auto openPull(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, const timer:
     return castBest(bot, packets, { SpellID::Carnage_Elegy, SpellID::Battlefield_Elegy, SpellID::Foe_Requiem_III, SpellID::Foe_Requiem_II, SpellID::Foe_Requiem },
                     PMob, std::chrono::seconds(5), tick) ||
            pullShot() || tryAbility(bot, packets, ABILITY_PROVOKE, PMob, tick) ||
-           castBest(bot, packets, { SpellID::Dia_II, SpellID::Dia }, PMob, std::chrono::seconds(5), tick);
+           tryCast(bot, packets, SpellID::Dia, PMob, std::chrono::seconds(5), tick) ||
+           tryCast(bot, packets, SpellID::Dia_II, PMob, std::chrono::seconds(5), tick);
 }
 
 // A link on the way back goes to sleep and the puller keeps running; Foe Lullaby when it's next to the pulled one.
@@ -2792,7 +3665,7 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             {
                 return true;
             }
-            if (holdDamage(PChar, PTarget) || PChar->GetMPP() < 25)
+            if (holdDamage(PChar, PTarget) || !tankHoldsHate(PChar, PTarget) || PChar->GetMPP() < 25)
             {
                 return false;
             }
@@ -2810,7 +3683,8 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             }
             const bool aspir = PChar->GetMPP() < 50 && PTarget->health.mp > 0;
             return (aspir && tryCast(bot, packets, SpellID::Aspir, PTarget, std::chrono::seconds(10), tick)) ||
-                   (PChar->GetHPP() < 70 && !holdDamage(PChar, PTarget) && tryCast(bot, packets, SpellID::Drain, PTarget, std::chrono::seconds(10), tick));
+                   (PChar->GetHPP() < 70 && !holdDamage(PChar, PTarget) && tankHoldsHate(PChar, PTarget) &&
+                    tryCast(bot, packets, SpellID::Drain, PTarget, std::chrono::seconds(10), tick));
         }
         default:
             return shoot(bot, packets, PTarget, tick);
@@ -2869,6 +3743,8 @@ auto followOrder(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
                 return true;
             }
 
+            // A spoken cast is what the bot was told to do, so the buff owner and the MP reserve don't refuse it.
+            const Directed directing(bot);
             const auto castAny = [&](CBattleEntity* PTarget)
             {
                 return std::ranges::any_of(order.spells,
