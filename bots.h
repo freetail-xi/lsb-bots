@@ -94,6 +94,31 @@ inline auto keyBotsOn() -> bool
     return settingOr<bool>("bots.KEY_BOTS", false);
 }
 
+// Key bots earn a Prismatic Hourglass in game. Does nothing unless KEY_BOTS and DYNAMIS are also on.
+inline auto hourglassOn() -> bool
+{
+    return keyBotsOn() && dynamisOn() && settingOr<bool>("bots.DYNA_HOURGLASS", false);
+}
+
+inline auto hourglassAtOnce() -> uint32
+{
+    return settingOr<uint32>("bots.DYNA_HOURGLASS_AT_ONCE", 2);
+}
+
+// main.PRISMATIC_HOURGLASS_COST when that setting is loaded, otherwise DYNA_HOURGLASS_COST.
+inline auto hourglassCost() -> uint32
+{
+    if (settings::settingsMap.find("main.PRISMATIC_HOURGLASS_COST") != settings::settingsMap.end())
+    {
+        const auto cost = settings::get<uint32>("main.PRISMATIC_HOURGLASS_COST");
+        if (cost != 0)
+        {
+            return cost;
+        }
+    }
+    return settingOr<uint32>("bots.DYNA_HOURGLASS_COST", 50000);
+}
+
 inline auto keyBotsPool() -> uint32
 {
     return settingOr<uint32>("bots.KEY_BOTS_POOL", 50);
@@ -513,6 +538,32 @@ struct AuctionTrip
     position_t counter{};
 };
 
+// One hourglass errand. Unlock is the Xarcabard zone-in. Vial is a city Trail Markings cutscene. Buy is the goblin trade.
+enum class HourglassPhase : uint8
+{
+    Unlock = 1,
+    Vial   = 2,
+    Buy    = 3,
+};
+
+struct HourglassTrip
+{
+    HourglassPhase    phase{ HourglassPhase::Vial };
+    xi::ZoneId        zone{};
+    uint32            npc{};
+    position_t        at{};
+    timer::time_point leftAt{};   // travel was requested; the zone should change within 30s
+    timer::time_point actedAt{};  // talk, trade, or Xarcabard arrival; the event should open within 30s
+    timer::time_point playerAt{}; // a real player has been standing on the NPC since this
+    bool              acted{};
+    bool              looked{};   // the target NPC was resolved once for lookedZone
+    bool              entered{};  // Unlock has called travel(), so Xarcabard onZoneIn can play cutscene 13
+    uint8             hops{};     // zone-change retries before "no path" (a homepoint lands somewhere else)
+    xi::ZoneId        lookedZone{};
+    uint32            npcId{};
+    uint16            targid{};
+};
+
 struct Bot
 {
     uint32                      charId{};
@@ -576,6 +627,9 @@ struct Bot
     uint16                      dynamisEntered{};   // Dynamis zone already logged for this visit
     uint16                      dynamisNoGlass{};   // Dynamis zone already logged as a wait with no hourglass
     uint32                      dynamisLeft{};      // time-extension or mega-boss mob already logged as a backoff
+    std::optional<HourglassTrip> hourglass;       // empty when this bot is not on the vial or the purchase
+    timer::time_point           hourglassNext{};  // next eligibility check, or the end of a failure cooldown
+    timer::time_point           hourglassSaveAt{}; // last "saving for hourglass" log
     timer::time_point           leaderAwayAt{};  // party leader not on this map since; leave after a wait
     timer::time_point           arrivedAt{};     // logged in from a handoff; the cap waits before dropping them
     timer::time_point           nextChatter{};   // when it may next start a conversation
@@ -650,6 +704,12 @@ struct Bot
 inline auto endgameBot(const Bot& bot) -> bool
 {
     return (keyBotsOn() && bot.keyBot) || (jpBotsOn() && bot.jpBot);
+}
+
+// Same as endgameBot (Keystone or JP while that switch is on). Kept for bot_hourglass.cpp.
+inline auto isEndgameBot(const Bot& bot) -> bool
+{
+    return endgameBot(bot);
 }
 
 // A bot party filling to six, then the camp it left for. Keyed by the leader's character id.
@@ -803,6 +863,11 @@ auto catchUp(Bot& bot) -> uint8;                  // levels gained while away; 0
 
 // bot_ai.cpp
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, bool active, timer::time_point tick);
+
+// bot_hourglass.cpp. True while the errand owns this tick (the bot is walking, talking, or trading).
+auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto hourglassFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto hourglassWantsVial(const CCharEntity* PChar) -> bool;
 void setLootBots(std::vector<Bot>& online); // this tick's online bots, so one of them can lot a passed drop
 void clearLootBots();                       // drop that pointer when the tick's think loop ends
 auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob in this bot's farm window drops it

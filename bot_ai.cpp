@@ -4884,7 +4884,11 @@ auto dynaMenu(const CCharEntity* PChar, const DynaGate& gate) -> bool
     }
     if (gate.vial && (PChar->getCharVar("Dynamis_Status") & 1) != 0 && !charutils::hasKeyItem(PChar, xi::KeyItem::VialOfShroudedSand))
     {
-        return false;
+        // That cutscene grants the vial. Only a bot already on the hourglass errand finishes it.
+        if (!hourglassWantsVial(PChar))
+        {
+            return false;
+        }
     }
     const auto ki = [&](const xi::KeyItem id) { return charutils::hasKeyItem(PChar, id); };
     switch (gate.req)
@@ -6570,6 +6574,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             return;
         }
+        if (hourglassFinish(bot, packets, PChar, tick))
+        {
+            return;
+        }
         // A gather trade opened this. End it the same way as any other cutscene, then count the yield.
         // A battlefield menu, and any event the bot did not just trade for, stays on the path below.
         if (bot.gather && bot.gather->waiting && PChar->currentEvent->eventId != kEntryEvent)
@@ -7223,7 +7231,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
 
-    if (!bot.citizen && !company.player && !keyGather)
+    const bool hourglassReal = company.player || (PChar->PParty != nullptr && hasRealPlayer(PChar->PParty, botIds));
+    if (onHourglass(bot, packets, PChar, hourglassReal, tick))
+    {
+        return;
+    }
+
+        if (!bot.citizen && !company.player && !keyGather)
     {
         joinOuting(bot, PChar, botIds, tick);
         // The camp was picked at an average the party has since left behind. Between fights, pick another.
@@ -7310,7 +7324,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
     // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
-    if (!virtueBack && !active && !keyGather && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
+    if (!virtueBack && !active && !keyGather && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         if (bot.citizen)
         {

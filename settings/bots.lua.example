@@ -136,6 +136,9 @@ xi.settings.bots =
     KEY_ALLIANCE         = false, -- Keystone or JP parties ally on their own, led by the bot holding the entry item. false leaves alliances as they are
     KEY_ALLIANCE_MINUTES = 5, -- How often that leader looks for other full parties of the same cohort
     KEY_ALLIANCE_IDLE_MINUTES = 30, -- Break that alliance if no event zone was entered. 0 does not break on the clock
+    DYNA_HOURGLASS         = false, -- Key bots earn a Prismatic Hourglass in game: the vial cutscene, then the goblin trade. Needs KEY_BOTS and DYNAMIS
+    DYNA_HOURGLASS_AT_ONCE = 2, -- How many of those errands may run at once, so a Keystone party is not emptied
+    DYNA_HOURGLASS_COST    = 50000, -- Gil for the hourglass when main.PRISMATIC_HOURGLASS_COST is not loaded. The bot spends its own gil
     LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
 
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.
