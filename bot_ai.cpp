@@ -4621,6 +4621,16 @@ auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
         bot.eventWaitZone = 0;
         return false;
     }
+    // KEY_BOTS: a normal pool bot does not follow into Sky, Sea, or Dynamis while that switch is on.
+    // A switch that is off still takes the wait-outside path below.
+    if (keyBotsOn() && !bot.keyBot && eventZoneOn(dest))
+    {
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        return true;
+    }
     // Homepointed out of an allowed event zone. Follow again only once the leader is in this zone, including a later entry together.
     // The hold blocks a destination whose own switch is on. A switch that is off still waits outside that family below.
     if (bot.eventHold && eventZoneOn(dest))
@@ -4882,6 +4892,10 @@ auto dynaMenu(const CCharEntity* PChar, const DynaGate& gate) -> bool
 // and holds the hourglass. Each character enters on their own hourglass.
 void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick)
 {
+    if (keyBotsOn() && !bot.keyBot)
+    {
+        return;
+    }
     const auto* gate = PLeader != nullptr ? dynaByInside(PLeader->getZone()) : nullptr;
     if (gate == nullptr || PChar == nullptr || PChar->isDead() || PChar->isInEvent())
     {
@@ -4950,6 +4964,10 @@ void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharE
 void followOrDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PGuide, const timer::time_point tick)
 {
     if (PGuide == nullptr)
+    {
+        return;
+    }
+    if (keyBotsOn() && !bot.keyBot && PGuide->loc.zone != nullptr && eventZoneOn(PGuide->getZone()) && PGuide->getZone() != PChar->getZone())
     {
         return;
     }
@@ -6768,6 +6786,26 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             declineInvite(bot, packets);
         }
+    }
+    else if (keyBotsOn() && !bot.keyBot && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance)
+    {
+        // Once per login. A later invite is still declined, without another line.
+        if (!bot.keyDeclineNoted)
+        {
+            bot.keyDeclineNoted = true;
+            ShowInfoFmt("bots: {} isn't a key bot", bot.name);
+        }
+        declineInvite(bot, packets);
+    }
+    else if (keyBotsOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Party && PChar->PParty == nullptr &&
+             [&]()
+             {
+                 auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
+                 return PFrom != nullptr && isPoolChar(PFrom->id) && isKeyChar(PFrom->id) != bot.keyBot;
+             }())
+    {
+        // A key bot does not join a normal pool bot, and a normal bot does not join a key bot. A real player still does.
+        declineInvite(bot, packets);
     }
     else if (const bool allianceInvite = allianceOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance &&
                                          PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->m_PAlliance == nullptr;

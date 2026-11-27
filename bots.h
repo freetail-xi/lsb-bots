@@ -88,6 +88,59 @@ inline auto dynamisOn() -> bool
     return allianceOn() && settingOr<bool>("bots.DYNAMIS", false);
 }
 
+// Keystone group. false leaves alliance, follow, parties, and the online cap as they are.
+inline auto keyBotsOn() -> bool
+{
+    return settingOr<bool>("bots.KEY_BOTS", false);
+}
+
+inline auto keyBotsPool() -> uint32
+{
+    return settingOr<uint32>("bots.KEY_BOTS_POOL", 50);
+}
+
+inline auto keyBotsOnline() -> uint32
+{
+    return settingOr<uint32>("bots.KEY_BOTS_ONLINE", 25);
+}
+
+inline auto keyLinkshell() -> std::string
+{
+    return settingOr<std::string>("bots.KEY_LINKSHELL", std::string("Keystone"));
+}
+
+// 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
+inline auto keyRole(const uint8 job) -> uint8
+{
+    switch (job)
+    {
+        case 1:  // WAR
+        case 7:  // PLD
+        case 13: // NIN
+            return 0;
+        case 3: // WHM
+            return 1;
+        case 5:  // RDM
+        case 10: // BRD
+        case 17: // COR
+            return 2;
+        default:
+            return 3;
+    }
+}
+
+// Tanks, healers, and support in a group of `cap`, at the 4/5/5 per 25 mix. Damage is whatever is left.
+inline auto keyQuota(const uint32 cap, const uint8 role) -> uint32
+{
+    switch (role)
+    {
+        case 0: return (cap * 4 + 12) / 25;
+        case 1: return (cap * 5 + 12) / 25;
+        case 2: return (cap * 5 + 12) / 25;
+        default: return 0;
+    }
+}
+
 // The ten classic Dynamis zones. Divergence (294 and up) is not one of them.
 inline auto dynamisZone(const xi::ZoneId zone) -> bool
 {
@@ -116,6 +169,7 @@ struct PoolEntry
     uint32      accId{};
     uint8       job{};
     uint8       level{};
+    bool        keyBot{};
 };
 
 // One true thing that happened to a bot. Newest last in the diary, at most 8.
@@ -447,6 +501,8 @@ struct Bot
     JobPlan                     plan{};          // empty until JOB_CHANGE builds it
     position_t                  home{};          // where it logged in, for idle wandering
     bool                        citizen{};       // townsfolk: one city, no parties, hunts, or camps
+    bool                        keyBot{};        // Keystone group. Ignored while KEY_BOTS is off
+    bool                        keyDeclineNoted{}; // an alliance decline for not being a key bot is already logged this login
     timer::time_point           nextWander{};
     position_t                  leaderLast{};    // leader position last tick, to tell when they stop
     bool                        seeking{};        // the /sea seeking-party flag is on
@@ -659,6 +715,9 @@ auto claimArrival(uint32 charId, xi::ZoneId zone) -> bool;
 auto countRealPlayers() -> uint32;
 void registerPoolChar(uint32 charId);
 auto isPoolChar(uint32 charId) -> bool;
+void registerKeyChar(uint32 charId);
+auto isKeyChar(uint32 charId) -> bool;
+void flagKeyBots(std::vector<PoolEntry>& pool); // KEY_BOTS: flag rows up to KEY_BOTS_POOL. Never clears a flag
 void loadDiary(Bot& bot);                  // the column loadPool read, onto this bot
 void noteEvent(Bot& bot, std::string fact); // one short line, newest last, saved to bot_pool.diary
 auto recentEvents(const Bot& bot) -> std::string; // newest 2-3 lines for the prompt; empty when there are none
@@ -939,7 +998,11 @@ auto partyChat(uint32 partyId) -> std::vector<std::string>; // the party's recen
 // bot_linkshell.cpp
 void ensureLinkshell();
 auto offersPearls(const Bot& bot) -> bool;
+auto offersKeystone(const Bot& bot) -> bool;
 auto linkshellPlayers() -> std::vector<std::string>;
+auto keystonePlayers() -> std::vector<std::string>;
+auto wearsKeystone(const CCharEntity* PChar) -> bool;
+auto keystoneSecondSlot(const CCharEntity* PChar) -> bool; // Keystone is equipped in linkshell slot 2
 void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
 
 // bot_gear.cpp

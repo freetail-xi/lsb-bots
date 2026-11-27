@@ -623,6 +623,11 @@ auto supportJob(const xi::Job job) -> bool
 
 auto free75(const Bot& bot) -> bool
 {
+    // Key bots party through formParties, not the farm roster.
+    if (keyBotsOn() && bot.keyBot)
+    {
+        return false;
+    }
     auto* PChar = bot.entity();
     return PChar != nullptr && !bot.citizen && !bot.egFarm && !bot.withPlayer && PChar->PParty == nullptr && PChar->loc.zone != nullptr &&
            !PChar->isDead() && PChar->status == xi::Status::Normal && !PChar->isInEvent() && PChar->GetMLevel() == 75 &&

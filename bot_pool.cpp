@@ -179,6 +179,7 @@ void ensureSchema()
                      "nation tinyint(1) unsigned NOT NULL DEFAULT 0, "
                      "job tinyint(2) unsigned NOT NULL DEFAULT 1, "
                      "level tinyint(2) unsigned NOT NULL DEFAULT 1, "
+                     "key_bot tinyint(1) unsigned NOT NULL DEFAULT 0, "
                      "zone smallint(3) unsigned NOT NULL DEFAULT 230, "
                      "pos_x float NOT NULL DEFAULT 0, "
                      "pos_y float NOT NULL DEFAULT 0, "
@@ -195,6 +196,7 @@ void ensureSchema()
     // Added after the table first shipped.
     db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS chattiness tinyint(3) unsigned NULL AFTER personality");
     db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS subjob tinyint(2) unsigned NULL AFTER level");
+    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS key_bot tinyint(1) unsigned NOT NULL DEFAULT 0 AFTER subjob");
     db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS diary text NULL AFTER chattiness");
     db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS last_seen int(10) unsigned NULL AFTER diary");
     db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS play_style tinyint(3) unsigned NULL AFTER last_seen");
@@ -243,13 +245,14 @@ auto loadPool() -> std::vector<PoolEntry>
                 .accId  = rset->template get<uint32>("accid"),
                 .job    = rset->template get<uint8>("mjob"),
                 .level  = rset->template get<uint8>("mlvl"),
+                .keyBot = rset->template get<uint8>("key_bot") != 0,
             });
         }
     };
     if (settings::get<bool>("bots.JOB_CHANGE"))
     {
         auto rset = db::preparedStmt(db::selected(db::Query(
-            "SELECT b.name, b.charid, b.accid, b.diary, b.job AS mjob, IF(s.mlvl > 0, s.mlvl, b.level) AS mlvl FROM bot_pool b "
+            "SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, b.job AS mjob, IF(s.mlvl > 0, s.mlvl, b.level) AS mlvl FROM bot_pool b "
             "JOIN chars c ON c.charid = b.charid "
             "JOIN char_stats s ON s.charid = b.charid "
             "WHERE b.enabled = 1")));
@@ -257,7 +260,7 @@ auto loadPool() -> std::vector<PoolEntry>
     }
     else
     {
-        auto rset = db::preparedStmt("SELECT b.name, b.charid, b.accid, b.diary, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl FROM bot_pool b "
+        auto rset = db::preparedStmt("SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl FROM bot_pool b "
                                      "JOIN chars c ON c.charid = b.charid "
                                      "JOIN char_stats s ON s.charid = b.charid "
                                      "WHERE b.enabled = 1");
@@ -647,6 +650,7 @@ auto countRealPlayers() -> uint32
 namespace
 {
 std::set<uint32> poolChars;
+std::set<uint32> keyChars;
 } // namespace
 
 void registerPoolChar(const uint32 charId)
@@ -657,6 +661,136 @@ void registerPoolChar(const uint32 charId)
 auto isPoolChar(const uint32 charId) -> bool
 {
     return poolChars.contains(charId);
+}
+
+void registerKeyChar(const uint32 charId)
+{
+    keyChars.insert(charId);
+}
+
+auto isKeyChar(const uint32 charId) -> bool
+{
+    return keyChars.contains(charId);
+}
+
+void flagKeyBots(std::vector<PoolEntry>& pool)
+{
+    if (!keyBotsOn())
+    {
+        return;
+    }
+
+    const auto cap = keyBotsPool();
+    std::size_t have = 0;
+    for (const auto& entry : pool)
+    {
+        if (entry.keyBot)
+        {
+            ++have;
+        }
+    }
+    if (have >= cap)
+    {
+        return;
+    }
+
+    // Townsfolk never party. Leave them out so a flagged bot can actually join Keystone.
+    const auto citizens = citizenIds(pool);
+    std::vector<PoolEntry*> open;
+    for (auto& entry : pool)
+    {
+        if (entry.keyBot || entry.charId == 0 || citizens.contains(entry.charId))
+        {
+            continue;
+        }
+        open.push_back(&entry);
+    }
+    std::ranges::sort(open, [](const PoolEntry* a, const PoolEntry* b)
+                      {
+                          if (a->level != b->level)
+                          {
+                              return a->level > b->level;
+                          }
+                          return a->name < b->name;
+                      });
+
+    const auto need = static_cast<uint32>(std::min<std::size_t>(cap - have, open.size()));
+    std::array<uint32, 4> want{};
+    want[0] = keyQuota(need, 0);
+    want[1] = keyQuota(need, 1);
+    want[2] = keyQuota(need, 2);
+    want[3] = need - std::min(need, want[0] + want[1] + want[2]);
+
+    std::vector<PoolEntry*> picked;
+    std::map<uint8, int>    damageJobs;
+    const auto taken = [&](const PoolEntry* entry)
+    {
+        return std::ranges::find(picked, entry) != picked.end();
+    };
+    const auto take = [&](const int role) -> bool
+    {
+        PoolEntry* best  = nullptr;
+        int        bestN = 0;
+        for (auto* entry : open)
+        {
+            if (taken(entry) || (role >= 0 && keyRole(entry->job) != static_cast<uint8>(role)))
+            {
+                continue;
+            }
+            if (role != 3)
+            {
+                best = entry;
+                break;
+            }
+            const int n = damageJobs[entry->job];
+            if (best == nullptr || n < bestN || (n == bestN && entry->level > best->level))
+            {
+                best  = entry;
+                bestN = n;
+            }
+        }
+        if (best == nullptr)
+        {
+            return false;
+        }
+        picked.push_back(best);
+        if (keyRole(best->job) == 3)
+        {
+            damageJobs[best->job]++;
+        }
+        return true;
+    };
+
+    for (uint8 role = 0; role < 4; ++role)
+    {
+        for (uint32 n = 0; n < want[role]; ++n)
+        {
+            if (!take(role))
+            {
+                break;
+            }
+        }
+    }
+    while (picked.size() < need)
+    {
+        if (!take(-1))
+        {
+            break;
+        }
+    }
+
+    for (auto* entry : picked)
+    {
+        if (!db::preparedStmt("UPDATE bot_pool SET key_bot = 1 WHERE name = ? AND key_bot = 0", entry->name))
+        {
+            ShowErrorFmt("bots: could not flag key bot {}", entry->name);
+            continue;
+        }
+        entry->keyBot = true;
+        const auto jobName = entry->job < jobColumns.size() && !jobColumns[entry->job].empty() ? std::string(jobColumns[entry->job])
+                                                                                                : std::to_string(entry->job);
+        ShowInfoFmt("bots: key bot {} ({} {})", entry->name, jobName, static_cast<int>(entry->level));
+    }
 }
 
 namespace

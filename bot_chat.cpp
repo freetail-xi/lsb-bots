@@ -245,9 +245,9 @@ auto replyKind(const uint8 kind) -> GP_CLI_COMMAND_CHAT_STD_KIND
         case MESSAGE_PARTY:
         case MESSAGE_NS_PARTY: return GP_CLI_COMMAND_CHAT_STD_KIND::Party;
         case MESSAGE_LINKSHELL:
-        case MESSAGE_NS_LINKSHELL:
+        case MESSAGE_NS_LINKSHELL: return GP_CLI_COMMAND_CHAT_STD_KIND::Linkshell1;
         case MESSAGE_LINKSHELL2:
-        case MESSAGE_NS_LINKSHELL2: return GP_CLI_COMMAND_CHAT_STD_KIND::Linkshell1;
+        case MESSAGE_NS_LINKSHELL2: return GP_CLI_COMMAND_CHAT_STD_KIND::Linkshell2;
         case MESSAGE_YELL: return GP_CLI_COMMAND_CHAT_STD_KIND::Yell;
         case MESSAGE_UNITY: return GP_CLI_COMMAND_CHAT_STD_KIND::Unity;
         case MESSAGE_JP_ASSIST: return GP_CLI_COMMAND_CHAT_STD_KIND::AssistJ;
@@ -1692,7 +1692,8 @@ void respond(std::vector<Listener>& listeners)
             }
             if (isTell(kind) && wantsPearl(listener.heard.text))
             {
-                if (offersPearls(*listener.bot))
+                // A key bot gives Keystone. Anyone else still gives Wanderers.
+                if (offersKeystone(*listener.bot) || offersPearls(*listener.bot))
                 {
                     listener.bot->pearlFor.push_back(listener.heard.from);
                     ask(*listener.bot, listener.heard, false, "They asked to join your linkshell. You're giving them a linkpearl now; it's in their inventory to equip.");
@@ -1893,8 +1894,35 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
 
     static std::map<uint32, timer::time_point> partyQuietUntil;
 
-    // Now and then someone in the linkshell says something, while a real player is in it.
+    // Now and then someone in a linkshell says something, while a real player is in that shell.
+    // One timer per shell, so Wanderers and Keystone do not both speak off the same tick.
+    static constexpr std::array<const char*, 8> lsTopics = {
+        "what you're doing right now and where",
+        "a drop or some gil you just got, or one you're hoping for",
+        "asking if anyone wants to group up",
+        "a question about a quest, mission or job",
+        "a real-life aside: food, being tired, work or school tomorrow",
+        "something funny or annoying that just happened in game",
+        "levelling: what level you just hit or are close to",
+        "greeting the linkshell",
+    };
+    // kindOf is per speaker: Keystone chat uses linkshell 2 when that pearl is in the second slot.
+    const auto sayInShell = [&](std::vector<Bot*> wearers, const auto& kindOf, const uint32 skipId) -> uint32
+    {
+        std::erase_if(wearers, [&](const Bot* bot) { return bot->charId == skipId; });
+        if (wearers.empty())
+        {
+            return 0;
+        }
+        auto* speaker = wearers[xirand::GetRandomNumber<std::size_t>(wearers.size())];
+        speakUp(*speaker, kindOf(*speaker),
+                fmt::format("Say something in linkshell chat about {}.", lsTopics[xirand::GetRandomNumber<std::size_t>(lsTopics.size())]));
+        return speaker->charId;
+    };
+
     static timer::time_point nextLinkshell{};
+    static timer::time_point nextKeystone{};
+    uint32                   spoke = 0;
     if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextLinkshell)
     {
         if (nextLinkshell != timer::time_point{} && !linkshellPlayers().empty())
@@ -1902,28 +1930,38 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
             std::vector<Bot*> wearers;
             for (auto& bot : online)
             {
-                if (offersPearls(bot) && !bot.citizen && !bot.entity()->isDead())
+                if (offersPearls(bot) && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
                 {
                     wearers.push_back(&bot);
                 }
             }
-            if (!wearers.empty())
-            {
-                static constexpr std::array<const char*, 8> topics = {
-                    "what you're doing right now and where",
-                    "a drop or some gil you just got, or one you're hoping for",
-                    "asking if anyone wants to group up",
-                    "a question about a quest, mission or job",
-                    "a real-life aside: food, being tired, work or school tomorrow",
-                    "something funny or annoying that just happened in game",
-                    "levelling: what level you just hit or are close to",
-                    "greeting the linkshell",
-                };
-                speakUp(*wearers[xirand::GetRandomNumber<std::size_t>(wearers.size())], MESSAGE_LINKSHELL,
-                        fmt::format("Say something in linkshell chat about {}.", topics[xirand::GetRandomNumber<std::size_t>(topics.size())]));
-            }
+            spoke = sayInShell(wearers, [](const Bot&) { return static_cast<uint8>(MESSAGE_LINKSHELL); }, 0);
         }
         nextLinkshell = tick + jitter(lsMinutes);
+    }
+    if (keyBotsOn())
+    {
+        if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextKeystone)
+        {
+            if (nextKeystone != timer::time_point{} && !keystonePlayers().empty())
+            {
+                std::vector<Bot*> wearers;
+                for (auto& bot : online)
+                {
+                    if (offersKeystone(bot) && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
+                    {
+                        wearers.push_back(&bot);
+                    }
+                }
+                sayInShell(wearers,
+                           [](const Bot& bot)
+                           {
+                               return static_cast<uint8>(keystoneSecondSlot(bot.entity()) ? MESSAGE_LINKSHELL2 : MESSAGE_LINKSHELL);
+                           },
+                           spoke);
+            }
+            nextKeystone = tick + jitter(lsMinutes);
+        }
     }
 
     for (auto& bot : online)

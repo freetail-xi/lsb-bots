@@ -1,6 +1,8 @@
 //
-// The bots' linkshell (settings LINKSHELL): every other pool character wears its pearl, and a player
-// who asks one of them for a pearl by tell gets one of their own.
+// The bots' linkshells. LINKSHELL (Wanderers): every other pool character wears its pearl, and a
+// player who asks one of them for a pearl by tell gets one of their own. KEY_LINKSHELL (Keystone):
+// every key bot wears that pearl, in slot 2 when Wanderers is already in slot 1, and a player who
+// asks a key bot gets a Keystone pearl the same way.
 //
 
 #include "bots.h"
@@ -25,29 +27,55 @@ namespace bots
 namespace
 {
 
-constexpr uint16 kColor = 0xF5A3; // the pearl's colour
+constexpr uint16 kColor    = 0xF5A3; // Wanderers
+constexpr uint16 kKeyColor = 0x3A7E; // Keystone
 
-uint32 shellId = 0;
+uint32 shellId    = 0;
+uint32 keyShellId = 0;
 
-// Every other pool character, so the same ones carry it from one start to the next.
+// Every other pool character, so the same ones carry Wanderers from one start to the next.
 auto member(const uint32 charId) -> bool
 {
     return charId % 2 == 0;
 }
 
-auto wearing(const CCharEntity* PChar) -> bool
+auto lettersOnly(const std::string& name) -> bool
 {
-    return shellId != 0 && ((PChar->PLinkshell1 != nullptr && PChar->PLinkshell1->getID() == shellId) ||
-                            (PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == shellId));
+    return !name.empty() && std::ranges::all_of(name, [](const char c) { return std::isalpha(static_cast<unsigned char>(c)); });
 }
 
-// A pearl of the bots' linkshell in the inventory.
-auto findPearl(CCharEntity* PChar) -> CItemLinkshell*
+auto openShell(const std::string& name, const uint16 color) -> uint32
+{
+    // Letters only, as the game allows; the name also goes into a Lua script as it is.
+    if (!lettersOnly(name))
+    {
+        if (!name.empty())
+        {
+            ShowWarningFmt("bots: linkshell name {} isn't letters only; no linkshell", name);
+        }
+        return 0;
+    }
+
+    if (const auto rset = db::preparedStmt("SELECT linkshellid FROM linkshells WHERE name = ? AND broken = 0", name); rset && rset->next())
+    {
+        return rset->get<uint32>("linkshellid");
+    }
+    return linkshell::RegisterNewLinkshell(name, color);
+}
+
+auto wearingId(const CCharEntity* PChar, const uint32 id) -> bool
+{
+    return id != 0 && ((PChar->PLinkshell1 != nullptr && PChar->PLinkshell1->getID() == id) ||
+                       (PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == id));
+}
+
+// A pearl of this linkshell in the inventory.
+auto findPearl(CCharEntity* PChar, const uint32 id) -> CItemLinkshell*
 {
     auto* PInventory = PChar->getStorage(LOC_INVENTORY);
     for (uint8 slot = 0; slot <= PInventory->GetSize(); ++slot)
     {
-        if (auto* PPearl = dynamic_cast<CItemLinkshell*>(PInventory->GetItem(slot)); PPearl != nullptr && PPearl->GetLSID() == shellId)
+        if (auto* PPearl = dynamic_cast<CItemLinkshell*>(PInventory->GetItem(slot)); PPearl != nullptr && PPearl->GetLSID() == id)
         {
             return PPearl;
         }
@@ -55,43 +83,26 @@ auto findPearl(CCharEntity* PChar) -> CItemLinkshell*
     return nullptr;
 }
 
-} // namespace
-
-void ensureLinkshell()
+auto equipPearl(CCharEntity* PChar, CItemLinkshell* PPearl, const uint8 lsNum) -> bool
 {
-    // Letters only, as the game allows; the name also goes into a Lua script as it is.
-    const auto name = settings::get<std::string>("bots.LINKSHELL");
-    if (name.empty() || !std::ranges::all_of(name, [](const char c) { return std::isalpha(static_cast<unsigned char>(c)); }))
+    if (PPearl == nullptr || !linkshell::AddOnlineMember(PChar, PPearl, lsNum))
     {
-        if (!name.empty())
-        {
-            ShowWarningFmt("bots: linkshell name {} isn't letters only; no linkshell", name);
-        }
-        return;
+        return false;
     }
-
-    if (const auto rset = db::preparedStmt("SELECT linkshellid FROM linkshells WHERE name = ? AND broken = 0", name); rset && rset->next())
+    const auto slot = lsNum == 2 ? SLOT_LINK2 : SLOT_LINK1;
+    if (PChar->bindEquip(slot, PPearl))
     {
-        shellId = rset->get<uint32>("linkshellid");
+        charutils::SaveCharEquip(PChar);
+        return true;
     }
-    else
-    {
-        shellId = linkshell::RegisterNewLinkshell(name, kColor);
-    }
-    ShowInfoFmt("bots: linkshell {} is {}", name, shellId != 0 ? fmt::format("id {}", shellId) : std::string("unavailable"));
+    linkshell::DelOnlineMember(PChar, PPearl);
+    return false;
 }
 
-auto offersPearls(const Bot& bot) -> bool
-{
-    const auto* PChar = bot.entity();
-    return PChar != nullptr && wearing(PChar);
-}
-
-// Real players in the linkshell right now, by name.
-auto linkshellPlayers() -> std::vector<std::string>
+auto realMembers(const uint32 id) -> std::vector<std::string>
 {
     std::vector<std::string> names;
-    if (auto* PShell = shellId != 0 ? linkshell::GetLinkshell(shellId) : nullptr)
+    if (auto* PShell = id != 0 ? linkshell::GetLinkshell(id) : nullptr)
     {
         for (const auto* PMember : PShell->members)
         {
@@ -104,65 +115,136 @@ auto linkshellPlayers() -> std::vector<std::string>
     return names;
 }
 
+} // namespace
+
+void ensureLinkshell()
+{
+    const auto wanderers = settings::get<std::string>("bots.LINKSHELL");
+    shellId              = openShell(wanderers, kColor);
+    if (lettersOnly(wanderers))
+    {
+        ShowInfoFmt("bots: linkshell {} is {}", wanderers, shellId != 0 ? fmt::format("id {}", shellId) : std::string("unavailable"));
+    }
+
+    // Keystone only exists while the group is on. Off, this start does not create it or hand pearls out.
+    if (!keyBotsOn())
+    {
+        keyShellId = 0;
+        return;
+    }
+    const auto name = keyLinkshell();
+    keyShellId      = openShell(name, kKeyColor);
+    if (lettersOnly(name))
+    {
+        ShowInfoFmt("bots: linkshell {} is {}", name, keyShellId != 0 ? fmt::format("id {}", keyShellId) : std::string("unavailable"));
+    }
+}
+
+auto offersPearls(const Bot& bot) -> bool
+{
+    const auto* PChar = bot.entity();
+    return PChar != nullptr && wearingId(PChar, shellId);
+}
+
+auto offersKeystone(const Bot& bot) -> bool
+{
+    const auto* PChar = bot.entity();
+    return keyBotsOn() && bot.keyBot && PChar != nullptr && wearingId(PChar, keyShellId);
+}
+
+auto wearsKeystone(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && wearingId(PChar, keyShellId);
+}
+
+auto keystoneSecondSlot(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && keyShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == keyShellId;
+}
+
+// Real players in the Wanderers linkshell right now, by name.
+auto linkshellPlayers() -> std::vector<std::string>
+{
+    return realMembers(shellId);
+}
+
+auto keystonePlayers() -> std::vector<std::string>
+{
+    return realMembers(keyShellId);
+}
+
 void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
 {
     auto* PChar = bot.entity();
-    if (shellId == 0 || PChar == nullptr || !throttle(bot, 0x90000, 0, std::chrono::seconds(30), tick))
+    if ((shellId == 0 && keyShellId == 0) || PChar == nullptr || !throttle(bot, 0x90000, 0, std::chrono::seconds(30), tick))
     {
         return;
     }
 
-    const auto  name   = settings::get<std::string>("bots.LINKSHELL");
-    std::string script = fmt::format("local ls = '{}'\n", name);
-    const bool  wanted = member(bot.charId) && PChar->PLinkshell1 == nullptr;
-    if (wanted && findPearl(PChar) == nullptr)
+    const auto  wanderers = settings::get<std::string>("bots.LINKSHELL");
+    const auto  keyName   = keyLinkshell();
+    std::string script;
+    const bool  wantWanderers = shellId != 0 && member(bot.charId) && PChar->PLinkshell1 == nullptr;
+    const bool  wantKey       = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
+    if (wantWanderers && lettersOnly(wanderers) && findPearl(PChar, shellId) == nullptr)
     {
-        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl(ls, false) end end\n", PChar->id);
+        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, wanderers);
+    }
+    if (wantKey && lettersOnly(keyName) && findPearl(PChar, keyShellId) == nullptr)
+    {
+        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, keyName);
     }
 
-    // Players who asked for one; names are letters only, so they go into the script as they are.
+    // Players who asked for one. A key bot hands out Keystone; anyone else, Wanderers.
+    // Names are letters only, so they go into the script as they are.
+    const bool giveKey = offersKeystone(bot);
+    const auto giveId   = giveKey ? keyShellId : shellId;
+    const auto giveName = giveKey ? keyName : wanderers;
     std::vector<std::string> given;
-    for (const auto& player : bot.pearlFor)
+    if (giveId != 0 && lettersOnly(giveName))
     {
-        auto* PPlayer = zoneutils::GetCharByName(player);
-        if (PPlayer == nullptr || isPoolChar(PPlayer->id) || wearing(PPlayer) || findPearl(PPlayer) != nullptr ||
-            !std::ranges::all_of(player, [](const char c) { return std::isalpha(static_cast<unsigned char>(c)); }))
+        for (const auto& player : bot.pearlFor)
         {
-            continue;
+            auto* PPlayer = zoneutils::GetCharByName(player);
+            if (PPlayer == nullptr || isPoolChar(PPlayer->id) || wearingId(PPlayer, giveId) || findPearl(PPlayer, giveId) != nullptr ||
+                !std::ranges::all_of(player, [](const char c) { return std::isalpha(static_cast<unsigned char>(c)); }))
+            {
+                continue;
+            }
+            script += fmt::format("do local p = GetPlayerByName('{}'); if p ~= nil then p:addLinkpearl('{}', false) end end\n", player, giveName);
+            ShowInfoFmt("bots: {} gives {} a linkpearl", bot.name, player);
+            given.push_back(player);
         }
-        script += fmt::format("do local p = GetPlayerByName('{}'); if p ~= nil then p:addLinkpearl(ls, false) end end\n", player);
-        ShowInfoFmt("bots: {} gives {} a linkpearl", bot.name, player);
-        given.push_back(player);
     }
     bot.pearlFor.clear();
 
-    if (const auto result = lua.safe_script(script, sol::script_pass_on_error); !result.valid())
+    if (!script.empty())
     {
-        const sol::error err = result;
-        ShowErrorFmt("bots: linkpearls for {} failed: {}", bot.name, err.what());
-    }
-    else
-    {
-        for (const auto& player : given)
+        if (const auto result = lua.safe_script(script, sol::script_pass_on_error); !result.valid())
         {
-            noteEvent(bot, fmt::format("gave {} a linkpearl", player));
+            const sol::error err = result;
+            ShowErrorFmt("bots: linkpearls for {} failed: {}", bot.name, err.what());
+        }
+        else
+        {
+            for (const auto& player : given)
+            {
+                noteEvent(bot, fmt::format("gave {} a linkpearl", player));
+            }
         }
     }
 
     // Worn in the first slot, the way addLinkpearl equips the second.
-    if (wanted)
+    if (wantWanderers)
     {
-        if (auto* PPearl = findPearl(PChar); PPearl != nullptr && linkshell::AddOnlineMember(PChar, PPearl, 1))
-        {
-            if (PChar->bindEquip(SLOT_LINK1, PPearl))
-            {
-                charutils::SaveCharEquip(PChar);
-            }
-            else
-            {
-                linkshell::DelOnlineMember(PChar, PPearl);
-            }
-        }
+        equipPearl(PChar, findPearl(PChar, shellId), 1);
+    }
+
+    // Slot 2 when Wanderers is already in slot 1. Otherwise Keystone takes slot 1.
+    if (wantKey)
+    {
+        const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
+        equipPearl(PChar, findPearl(PChar, keyShellId), wanderersOn ? 2 : 1);
     }
 }
 

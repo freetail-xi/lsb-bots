@@ -125,6 +125,10 @@ xi.settings.bots =
     SKY                  = false, -- Follow that alliance's leader into Hall of the Gods, Ru'Aun Gardens, and the Shrine of Ru'Avitau. false waits outside
     SEA                  = false, -- Follow that alliance's leader into Al'Taieu, the Grand Palace of Hu'Xzoi, and the Garden of Ru'Hmet. false waits outside
     DYNAMIS              = false, -- Enter classic Dynamis with that alliance through the Trail Markings, after a real player is already inside. false waits outside
+    KEY_BOTS             = false, -- Keystone group: 50 key bots, 25 online, the only bots that alliance, follow into Sky/Sea/Dynamis, and party together. false leaves every bot as it is
+    KEY_BOTS_POOL        = 50, -- How many bot_pool rows stay flagged key_bot. Missing ones are filled once, highest level first
+    KEY_BOTS_ONLINE      = 25, -- Key bots kept online. They do not count toward MAX_ONLINE, and a logout is replaced by another key bot
+    KEY_LINKSHELL        = 'Keystone', -- Pearl every key bot wears. Letters only; '' turns that shell off
     LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
 
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.
