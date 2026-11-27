@@ -491,6 +491,8 @@ def main() -> None:
     ki_sword_off = key("sword_offering")
     ki_dull = key("dull_sword")
     ki_dark = key("dark_key")
+    ki_crest = key("kindred_crest")
+    ki_kindred = key("kindred_report")
 
     # Rank-point formula from missions.lua, printed so a later edit of the formula is visible.
     # points = floor(4000 / (rank * 12 - worth)); worth 12 elemental, 16 light/dark.
@@ -767,9 +769,15 @@ def main() -> None:
     sandy23 = read(server, "scripts/missions/sandoria/2_3_0_Journey_Abroad.lua")
     sandy231 = read(server, "scripts/missions/sandoria/2_3_1_Journey_to_Bastok.lua")
     sandy232 = read(server, "scripts/missions/sandoria/2_3_2_Journey_to_Windurst.lua")
+    sandy233 = read(server, "scripts/missions/sandoria/2_3_3_Journey_to_Bastok2.lua")
+    sandy234 = read(server, "scripts/missions/sandoria/2_3_4_Journey_to_Windurst2.lua")
     bastok23 = read(server, "scripts/missions/bastok/2_3_0_The_Emissary.lua")
     bastok232 = read(server, "scripts/missions/bastok/2_3_2_The_Emissary_Windurst.lua")
+    bastok233 = read(server, "scripts/missions/bastok/2_3_3_The_Emissary_Sandoria2.lua")
+    bastok234 = read(server, "scripts/missions/bastok/2_3_4_The_Emissary_Windurst2.lua")
     windy23 = read(server, "scripts/missions/windurst/2_3_0_The_Three_Kingdoms.lua")
+    windy233 = read(server, "scripts/missions/windurst/2_3_3_The_Three_Kingdoms_Sandoria2.lua")
+    windy234 = read(server, "scripts/missions/windurst/2_3_4_The_Three_Kingdoms_Bastok2.lua")
     seam_lua = read(server, "scripts/zones/Palborough_Mines/npcs/Mythril_Seam.lua")
     lever_out_lua = read(server, "scripts/zones/Palborough_Mines/npcs/_3z9.lua")
     expect(sandy21, r"if option == 3 then", "sandy 2-1 accept")
@@ -808,6 +816,15 @@ def main() -> None:
     expect(read(server, "data/zones/giddeus/mobs.yaml"), r"item:\s+parana_shield", "zhuu shield")
     expect(read(server, "data/zones/giddeus/mobs.yaml"), r"item:\s+aspir_knife", "eyy knife")
     expect(read(server, "data/enums/drop_rate.yaml"), r"always:\s+1000", "always drop")
+    expect(sandy234, r"return mission:progressEvent\(467\)", "sandy balgas mourices")
+    expect(sandy233, r"return mission:progressEvent\(207\)", "sandy waughroon savae")
+    expect(sandy23, r"return mission:progressEvent\(507\)", "sandy 2-3 halver done")
+    expect(bastok234, r"return mission:progressEvent\(66\)", "bastok balgas melek")
+    expect(bastok233, r"return mission:progressEvent\(545\)", "bastok horlais helaku")
+    expect(bastok23, r"return mission:progressEvent\(714\)", "bastok 2-3 naji done")
+    expect(windy233, r"return mission:progressEvent\(551\)", "windy horlais kasaroro")
+    expect(windy234, r"return mission:progressEvent\(257\)", "windy waughroon patt")
+    expect(windy23, r"return mission:progressEvent\(101,", "windy 2-3 kupipi done")
 
     def place(row: dict) -> dict:
         return {"zone": row["zone"], "npc": row["id"], "x": row["x"], "y": row["y"], "z": row["z"]}
@@ -924,6 +941,7 @@ def main() -> None:
             {"id": "SandyMourices462", "kind": "Npc", "nation": 0, "mission": 5, "csid": 462, "statusEq": 6, "name": "sandy 2-3 to windurst", **place(mourices)},
             {"id": "SandyKupipi242", "kind": "Npc", "nation": 0, "mission": 9, "csid": 242, "statusEq": 7, "name": "sandy windurst2 kupipi", **place(kupipi)},
             {"id": "SandyWaitBalgas", "kind": "Wait", "nation": 0, "mission": 9, "statusEq": 8, "name": "sandy balgas"},
+            {"id": "SandyMourices467", "kind": "Npc", "nation": 0, "mission": 9, "csid": 467, "statusEq": 9, "name": "sandy balgas mourices", **place(mourices)},
             {"id": "SandyHeavens42", "kind": "ZoneIn", "nation": 0, "mission": 7, "csid": 42, "statusEq": 3, "name": "sandy windurst zone", **place(kupipi)},
             {"id": "SandyKupipi238", "kind": "Npc", "nation": 0, "mission": 7, "csid": 238, "statusEq": 4, "name": "sandy windurst kupipi", **place(kupipi)},
             {"id": "SandyUu42", "kind": "Npc", "nation": 0, "mission": 7, "csid": 42, "statusEq": 5, "needKi": ki_shield, "name": "sandy windurst uu", **place(uuzhou)},
@@ -933,6 +951,8 @@ def main() -> None:
             {"id": "SandyPius28", "kind": "Npc", "nation": 0, "mission": 8, "csid": 355, "statusEq": 8, "name": "sandy bastok2 pius", **place(pius)},
             {"id": "SandyGrohm426", "kind": "Npc", "nation": 0, "mission": 8, "csid": 426, "statusEq": 9, "name": "sandy bastok2 grohm", **place(grohm)},
             {"id": "SandyWaitWaugh", "kind": "Wait", "nation": 0, "mission": 8, "statusEq": 10, "name": "sandy waughroon"},
+            {"id": "SandySavae207", "kind": "Npc", "nation": 0, "mission": 8, "csid": 207, "statusEq": 11, "name": "sandy waughroon savae", **place(savae)},
+            {"id": "SandyHalver507", "kind": "Npc", "nation": 0, "mission": 5, "csid": 507, "statusEq": 11, "needKi": ki_kindred, "name": "sandy 2-3 halver done", **place(halver)},
             {"id": "BastokAccept23", "kind": "GuardTalk", "nation": 1, "mission": 5, "role": "List", "option": 5, "name": "bastok 2-3 accept", **none},
             {"id": "BastokNaji713", "kind": "Npc", "nation": 1, "mission": 5, "csid": 713, "statusEq": 0, "name": "bastok 2-3 naji", **place(naji)},
             {"id": "BastokBaraka581", "kind": "Npc", "nation": 1, "mission": 5, "csid": 581, "statusEq": 1, "fork": 2, "hintZone": ghel, "name": "bastok 2-3 sandoria", **place(baraka)},
@@ -944,6 +964,7 @@ def main() -> None:
             {"id": "BastokMelek61", "kind": "Npc", "nation": 1, "mission": 5, "csid": 61, "statusEq": 6, "name": "bastok 2-3 to windurst", **place(melek)},
             {"id": "BastokKupipi242", "kind": "Npc", "nation": 1, "mission": 9, "csid": 242, "statusEq": 7, "name": "bastok windurst2 kupipi", **place(kupipi)},
             {"id": "BastokWaitBalgas", "kind": "Wait", "nation": 1, "mission": 9, "statusEq": 8, "name": "bastok balgas"},
+            {"id": "BastokMelek66", "kind": "Npc", "nation": 1, "mission": 9, "csid": 66, "needKi": ki_crest, "name": "bastok balgas melek", **place(melek)},
             {"id": "BastokHeavens42", "kind": "ZoneIn", "nation": 1, "mission": 7, "csid": 42, "statusEq": 2, "name": "bastok windurst zone", **place(kupipi)},
             {"id": "BastokKupipi239", "kind": "Npc", "nation": 1, "mission": 7, "csid": 239, "statusEq": 3, "name": "bastok windurst kupipi", **place(kupipi)},
             {"id": "BastokGold53", "kind": "Npc", "nation": 1, "mission": 7, "csid": 53, "needKi": ki_sword_off, "lackKi": ki_dull, "name": "bastok windurst skull", **place(gold)},
@@ -954,6 +975,8 @@ def main() -> None:
             {"id": "BastokHelaku537", "kind": "Npc", "nation": 1, "mission": 5, "csid": 537, "statusEq": 7, "name": "bastok 2-3 to sandoria", **place(helaku)},
             {"id": "BastokHalver503", "kind": "Npc", "nation": 1, "mission": 8, "csid": 503, "statusEq": 8, "name": "bastok sandoria2 halver", **place(halver)},
             {"id": "BastokWaitHorlais", "kind": "Wait", "nation": 1, "mission": 8, "statusEq": 9, "name": "bastok horlais"},
+            {"id": "BastokHelaku545", "kind": "Npc", "nation": 1, "mission": 8, "csid": 545, "needKi": ki_crest, "name": "bastok horlais helaku", **place(helaku)},
+            {"id": "BastokNaji714", "kind": "Npc", "nation": 1, "mission": 5, "csid": 714, "needKi": ki_kindred, "name": "bastok 2-3 naji done", **place(naji)},
             {"id": "WindyAccept23", "kind": "GuardTalk", "nation": 2, "mission": 5, "role": "List", "option": 5, "name": "windy 2-3 accept", **none},
             {"id": "WindyKupipi95", "kind": "Npc", "nation": 2, "mission": 5, "csid": 95, "statusEq": 0, "name": "windy 2-3 kupipi", **place(kupipi)},
             {"id": "WindyPatt254", "kind": "Npc", "nation": 2, "mission": 5, "csid": 254, "statusEq": 1, "fork": 3, "hintZone": pal, "items": [(sand, 1)], "name": "windy 2-3 bastok", **place(patt)},
@@ -965,6 +988,7 @@ def main() -> None:
             {"id": "WindyKasaroro547", "kind": "Npc", "nation": 2, "mission": 5, "csid": 547, "statusEq": 7, "name": "windy 2-3 to sandoria", **place(kasaroro)},
             {"id": "WindyHalver504", "kind": "Npc", "nation": 2, "mission": 8, "csid": 504, "statusEq": 8, "name": "windy sandoria2 halver", **place(halver)},
             {"id": "WindyWaitHorlais", "kind": "Wait", "nation": 2, "mission": 8, "statusEq": 9, "name": "windy horlais"},
+            {"id": "WindyKasaroro551", "kind": "Npc", "nation": 2, "mission": 8, "csid": 551, "statusEq": 10, "name": "windy horlais kasaroro", **place(kasaroro)},
             {"id": "WindyKasaroro546", "kind": "Npc", "nation": 2, "mission": 5, "csid": 546, "statusEq": 2, "name": "windy sandoria kasaroro", **place(kasaroro)},
             {"id": "WindyHalver502", "kind": "Npc", "nation": 2, "mission": 6, "csid": 502, "statusEq": 3, "name": "windy sandoria halver", **place(halver)},
             nm("WindyVatgit", 2, 6, vat_id, vat_at, 4, 0, 0),
@@ -973,6 +997,8 @@ def main() -> None:
             {"id": "WindyPius28", "kind": "Npc", "nation": 2, "mission": 9, "csid": 355, "statusEq": 8, "name": "windy bastok2 pius", **place(pius)},
             {"id": "WindyGrohm426", "kind": "Npc", "nation": 2, "mission": 9, "csid": 426, "statusEq": 9, "name": "windy bastok2 grohm", **place(grohm)},
             {"id": "WindyWaitWaugh", "kind": "Wait", "nation": 2, "mission": 9, "statusEq": 10, "name": "windy waughroon"},
+            {"id": "WindyPatt257", "kind": "Npc", "nation": 2, "mission": 9, "csid": 257, "statusEq": 11, "name": "windy waughroon patt", **place(patt)},
+            {"id": "WindyKupipi101", "kind": "Npc", "nation": 2, "mission": 5, "csid": 101, "statusEq": 11, "needKi": ki_kindred, "name": "windy 2-3 kupipi done", **place(kupipi)},
         ]
     )
 
