@@ -502,7 +502,8 @@ auto defaultSubJob(const xi::Job job) -> xi::Job
 // JOB_CHANGE keeps each job's own level instead, and reviewJob sets the sub.
 auto subJobScript(const Bot& bot, CCharEntity* PChar) -> std::string
 {
-    if (settings::get<bool>("bots.JOB_CHANGE"))
+    // FRESH_START waits for the subjob quest. No unlock and no setsLevel, even when JOB_CHANGE is off.
+    if (freshStartOn() || settings::get<bool>("bots.JOB_CHANGE"))
     {
         return {};
     }
@@ -879,7 +880,7 @@ void ensureLevel(CCharEntity* PChar, const xi::Job job)
     }
     if (playerJobsOn())
     {
-        // The quest script sets the unlock bit. A bit that is already set with no level still needs level 1.
+        // FRESH_START forces playerJobsOn(). The quest script sets the unlock bit. A bit that is already set with no level still needs level 1.
         if ((PChar->jobs.unlocked & (1u << id)) == 0)
         {
             return;
@@ -1157,8 +1158,12 @@ void prepare(Bot& bot, sol::state& lua)
         }
     }
 
-    learnSpells(PChar);
-    setBlueMagic(PChar);
+    // FRESH_START does not hand out spells or blue magic. Scrolls are a later job.
+    if (!freshStartOn())
+    {
+        learnSpells(PChar);
+        setBlueMagic(PChar);
+    }
 
     // A Puppetmaster's maneuvers need an Animator, and Repair takes oil from the ammo slot.
     // PLAYER_ITEMS skips a piece with no player source and, once ammunition cannot be bought or crafted, a bow or a gun.
@@ -1191,7 +1196,12 @@ void prepare(Bot& bot, sol::state& lua)
     }
 
     // Items go through the Lua API, the same path GM commands use.
-    std::string script = fmt::format("local p = GetPlayerByID({})\nif p == nil then return end\np:capAllSkills()\np:setNewPlayer(false)\n", PChar->id);
+    // FRESH_START leaves skills for TrySkillUP and leaves the new-player flag charCreate set.
+    std::string script = fmt::format("local p = GetPlayerByID({})\nif p == nil then return end\n", PChar->id);
+    if (!freshStartOn())
+    {
+        script += "p:capAllSkills()\np:setNewPlayer(false)\n";
+    }
 
     // A full bag fails every addItem below without a word: a samurai never got its bow.
     // PLAYER_BAGS keeps whatever size the character already has. Nothing is grown or shrunk here.
@@ -1204,7 +1214,8 @@ void prepare(Bot& bot, sol::state& lua)
     }
 
     // The dice for each roll; the game hands out a roll only once its level comes.
-    if (PChar->GetMJob() == xi::Job::COR || PChar->GetSJob() == xi::Job::COR)
+    // FRESH_START does not grant them. A Corsair learns rolls the way a player does.
+    if (!freshStartOn() && (PChar->GetMJob() == xi::Job::COR || PChar->GetSJob() == xi::Job::COR))
     {
         for (const auto roll : kRolls)
         {
@@ -1324,7 +1335,7 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
 
     // A trip asked for a tool. Same addItem as the stacks below. think() runs after restock, so this is the next tick,
     // ahead of the 20s throttle. With no trip pending this block does not run.
-    // PLAYER_ITEMS does not create the tool. The want list buys, crafts, gathers, or hunts for it.
+    // PLAYER_ITEMS does not create the tool. FRESH_START forces that helper on. The want list buys, crafts, gathers, or hunts for it.
     if (bot.gather && bot.gather->giveTool != 0)
     {
         const auto tool = bot.gather->giveTool;

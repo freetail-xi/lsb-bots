@@ -186,22 +186,54 @@ inline auto missionsOn() -> bool
     return settingOr<bool>("bots.MISSIONS", false);
 }
 
+// Bots begin as new players. false leaves every path below as the individual keys set it.
+// On, it forces the player way: no creation at the pool level, no catch-up, no skill cap,
+// no granted spells or Corsair rolls, and the player-items, player-jobs, player-bags, and
+// move switches below. The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
+inline auto freshStartOn() -> bool
+{
+    return settingOr<bool>("bots.FRESH_START", false);
+}
+
+// Offline exp on the next login. FRESH_START forces this off, whatever bots.CATCH_UP says.
+inline auto catchUpOn() -> bool
+{
+    if (freshStartOn())
+    {
+        return false;
+    }
+    return settings::get<bool>("bots.CATCH_UP");
+}
+
 // Mission trips and the hourglass crossing walk zone lines. false keeps travel(). Needs MISSIONS.
+// FRESH_START walks zone lines even when MISSIONS is off, so a trip that does run does not teleport.
 inline auto moveMissionsOn() -> bool
 {
+    if (freshStartOn())
+    {
+        return true;
+    }
     return missionsOn() && settingOr<bool>("bots.MOVE_MISSIONS", false);
 }
 
 // Register one Home Point or Survival Guide while a mission walk is already moving. Needs MOVE_MISSIONS.
 inline auto moveTouchOn() -> bool
 {
-    return moveMissionsOn() && settingOr<bool>("bots.MOVE_TOUCH", false);
+    if (!moveMissionsOn())
+    {
+        return false;
+    }
+    return freshStartOn() || settingOr<bool>("bots.MOVE_TOUCH", false);
 }
 
 // One paid Home Point, Survival Guide, or Warp on a mission walk. Needs MOVE_MISSIONS.
 inline auto moveWarpsOn() -> bool
 {
-    return moveMissionsOn() && settingOr<bool>("bots.MOVE_WARPS", false);
+    if (!moveMissionsOn())
+    {
+        return false;
+    }
+    return freshStartOn() || settingOr<bool>("bots.MOVE_WARPS", false);
 }
 
 // Two routes this close, in seconds, are the same trip: take the one that spends less gil.
@@ -271,21 +303,24 @@ inline auto missionCheckSeconds() -> uint32
 }
 
 // Gear, ammo, and supplies come from a vendor, a synth, gathering, or a drop. false keeps the grants.
+// FRESH_START forces this on: prepare and restock do not create items.
 inline auto playerItemsOn() -> bool
 {
-    return settingOr<bool>("bots.PLAYER_ITEMS", false);
+    return freshStartOn() || settingOr<bool>("bots.PLAYER_ITEMS", false);
 }
 
 // A job the bot does not have is unlocked by that job's quest, not by the job change. false keeps the level-1 unlock.
+// FRESH_START forces this on, so a locked job is not granted.
 inline auto playerJobsOn() -> bool
 {
-    return settingOr<bool>("bots.PLAYER_JOBS", false);
+    return freshStartOn() || settingOr<bool>("bots.PLAYER_JOBS", false);
 }
 
 // Inventory stays the size the character already has. A key bot earns the rest from Gobbiebag. false keeps the grant to 80.
+// FRESH_START forces this on. Size stays 30 until Gobbiebag.
 inline auto playerBagsOn() -> bool
 {
-    return settingOr<bool>("bots.PLAYER_BAGS", false);
+    return freshStartOn() || settingOr<bool>("bots.PLAYER_BAGS", false);
 }
 
 // Battlefield registration and the fight. false sends no Ghelsba or burning-circle talk; Sandy 1-3 waits at the door. Needs MISSIONS.

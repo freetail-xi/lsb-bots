@@ -1168,7 +1168,8 @@ class BotModule : public CPPModule
         }
 
         const auto soloBelow  = settings::get<uint32>("bots.SOLO_BELOW");
-        const auto campChance = bots::settingOr<uint32>("bots.CAMP_CHANCE", 70);
+        // FRESH_START never places from the card level. A level under SOLO_BELOW still uses soloPlace below.
+        const auto campChance = bots::freshStartOn() ? 0u : bots::settingOr<uint32>("bots.CAMP_CHANCE", 70);
         if (soloBelow > 0 && chosen.level < soloBelow)
         {
             if (const auto place = bots::soloPlace(chosen.level, charNation(chosen.charId)))
@@ -2335,7 +2336,8 @@ class BotModule : public CPPModule
         }
 
         // After enterZone's prepare, never inside LoadChar. A gain re-gears for the new level.
-        if (bots::catchUp(bot) > 0)
+        // FRESH_START does not call catchUp. catchUpOn is false whatever bots.CATCH_UP says.
+        if (bots::catchUpOn() && bots::catchUp(bot) > 0)
         {
             if (const auto pooled = std::ranges::find(pool_, bot.charId, &bots::PoolEntry::charId); pooled != pool_.end())
             {
@@ -2375,6 +2377,8 @@ class BotModule : public CPPModule
         // LSB runs xi.player.charCreate on any login without the New Adventurer title. Its starter gear only covers
         // the six starting jobs, so a bot created as any other job errors there on every login and never gets the
         // title (issue #3). Those bots are marked set up before the login packet; starting jobs get the normal first login.
+        // FRESH_START bodies are a starting job at level 1. This does not add the title for them, so charCreate
+        // still grants the starter gear, the nation map, the job gestures, fame, and START_GIL.
         constexpr auto kNewAdventurer = xi::Title::NewAdventurer;
         const auto       mainJob        = PChar->GetMJob();
         const bool       startingJob    = mainJob == xi::Job::WAR || mainJob == xi::Job::MNK || mainJob == xi::Job::WHM || mainJob == xi::Job::BLM ||

@@ -19,6 +19,15 @@ xi.settings.bots =
     SESSION_MIN    = 20,  -- Minutes. Each login rolls a session at least this long
     SESSION_MAX    = 120, -- Minutes. And at most this long. At the end the bot logs out once it is free. 0 turns sessions off
     CATCH_UP       = true, -- Exp for time offline, granted once on the next login after at least an hour away. false turns it off
+    -- Bots begin as new players. false: nothing in this switch runs, and the keys below win.
+    -- true forces the player way, whatever those keys say: no creation at the pool level,
+    -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
+    -- PLAYER_BAGS, PLAYER_ITEMS, MOVE_MISSIONS, MOVE_TOUCH, and MOVE_WARPS treated as on.
+    -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
+    -- The character wipe is fresh-start-reset.sql, run by hand with the map stopped. Citizens
+    -- (the CITIZENS lowest char ids) are not in that wipe. The card is bot_pool.card_job,
+    -- card_level, card_subjob, and card_sublevel, copied once from the pool row and capped at 75.
+    FRESH_START    = false,
     ACTIVE_EVERYWHERE = false, -- Test: bots in zones with no real player hunt and fight too, instead of standing idle. Costs tick time
 
     BOTS_PER_PLAYER_ZONE = 10, -- Bots outside a party kept in every zone a real player is in. 0 turns it off

@@ -83,10 +83,63 @@ auto nameTaken(const std::string& name) -> bool
     return !rset || rset->rowsCount() > 0;
 }
 
+// Starting job for a fresh character. The same CASE is in fresh-start-reset.sql.
+// Jobs 1-6 are legal creation jobs. Anything else uses the role default: WAR, RDM, THF, or BLM.
+// A Galka (race 8) starts MNK for the melee cards (DRK, SAM, DRG, BST, PUP, BLU).
+auto freshStartJob(const uint8 cardJob, const uint8 race) -> uint8
+{
+    if (cardJob >= 1 && cardJob <= 6)
+    {
+        return cardJob;
+    }
+    const bool galka = race == 8;
+    switch (cardJob)
+    {
+        case 7:  // PLD
+        case 13: // NIN
+        case 22: // RUN
+            return 1; // WAR
+        case 8:  // DRK
+        case 9:  // BST
+        case 12: // SAM
+        case 14: // DRG
+        case 16: // BLU
+        case 18: // PUP
+            return galka ? static_cast<uint8>(2) : static_cast<uint8>(1);
+        case 10: // BRD
+        case 17: // COR
+        case 20: // SCH
+        case 21: // GEO
+            return 5; // RDM
+        case 11: // RNG
+        case 19: // DNC
+            return 6; // THF
+        case 15: // SMN
+            return 4; // BLM
+        default:
+            return 1;
+    }
+}
+
+// Nation 0 Southern San d'Oria (230), 1 Bastok Markets (235), 2 Windurst Woods (241).
+auto freshStartZone(const uint8 nation) -> uint16
+{
+    if (nation == 1)
+    {
+        return 235;
+    }
+    if (nation == 2)
+    {
+        return 241;
+    }
+    return 230;
+}
+
 // Mirrors loginHelpers::saveCharacter, plus the level, position and home point the pool row asks for.
 auto createCharacter(const std::string& name) -> bool
 {
-    const auto rset = db::preparedStmt("SELECT race, face, size, nation, job, level, zone, pos_x, pos_y, pos_z, pos_rot "
+    const auto rset = db::preparedStmt("SELECT race, face, size, nation, job, level, zone, pos_x, pos_y, pos_z, pos_rot, "
+                                       "start_job, start_zone "
                                        "FROM bot_pool WHERE name = ?",
                                        name);
     if (!rset || !rset->next())
@@ -105,6 +158,8 @@ auto createCharacter(const std::string& name) -> bool
     const auto y      = rset->get<float>("pos_y");
     const auto z      = rset->get<float>("pos_z");
     const auto rot    = rset->get<uint8>("pos_rot");
+    auto       startJob  = rset->get<uint8>("start_job");
+    auto       startZone = rset->get<uint16>("start_zone");
 
     if (job == 0 || job >= jobColumns.size())
     {
@@ -125,6 +180,43 @@ auto createCharacter(const std::string& name) -> bool
         return false;
     }
 
+    // FRESH_START creates the body at start_job level 1. The pool job and level stay the card.
+    // The trigger's char_jobs row is already the new-player default (jobs 1-6 at 1, genkai 50).
+    // jobLevelQueries would overwrite that with the card level and raise genkai, so it does not run.
+    uint8  useJob   = job;
+    uint8  useLevel = level;
+    uint16 useZone  = zone;
+    float  useX     = x;
+    float  useY     = y;
+    float  useZ     = z;
+    uint8  useRot   = rot;
+    if (freshStartOn())
+    {
+        // Once. A later create of the same name does not roll a different card. Level stops at 75.
+        db::preparedStmt("UPDATE bot_pool SET card_job = job, card_level = LEAST(level, 75), card_subjob = subjob, "
+                         "card_sublevel = NULL WHERE name = ? AND card_job = 0",
+                         name);
+        if (startJob == 0)
+        {
+            startJob  = freshStartJob(job, race);
+            startZone = freshStartZone(nation);
+            db::preparedStmt("UPDATE bot_pool SET start_job = ?, start_zone = ? WHERE name = ? AND start_job = 0",
+                             startJob, startZone, name);
+        }
+        useJob   = startJob;
+        useLevel = 1;
+        useZone  = startZone == 0 ? freshStartZone(nation) : startZone;
+        // Keep the pool spot only when the row is already in that start city. Otherwise the origin,
+        // and the login moves an origin point onto a real spot.
+        if (zone != useZone)
+        {
+            useX   = 0.0f;
+            useY   = 0.0f;
+            useZ   = 0.0f;
+            useRot = 0;
+        }
+    }
+
     // status 0 and an impossible hash: the login server refuses this account.
     if (!db::preparedStmt("INSERT INTO accounts (id, login, password, timecreate, status) VALUES (?, ?, '!', NOW(), 0)",
                           accId,
@@ -136,9 +228,9 @@ auto createCharacter(const std::string& name) -> bool
     const bool ok =
         db::preparedStmt("INSERT INTO chars (charid, accid, charname, pos_zone, nation, pos_x, pos_y, pos_z, pos_rot, "
                          "home_zone, home_x, home_y, home_z, home_rot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                         charId, accId, name, zone, nation, x, y, z, rot, zone, x, y, z, rot) &&
+                         charId, accId, name, useZone, nation, useX, useY, useZ, useRot, useZone, useX, useY, useZ, useRot) &&
         db::preparedStmt("INSERT INTO char_look (charid, face, race, size) VALUES (?, ?, ?, ?)", charId, face, race, size) &&
-        db::preparedStmt("INSERT INTO char_stats (charid, mjob) VALUES (?, ?)", charId, job) &&
+        db::preparedStmt("INSERT INTO char_stats (charid, mjob) VALUES (?, ?)", charId, useJob) &&
         // The chars insert trigger already made most of these rows.
         db::preparedStmt("INSERT INTO char_exp (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId) &&
         db::preparedStmt("INSERT INTO char_flags (charid) VALUES (?) ON DUPLICATE KEY UPDATE disconnecting = disconnecting", charId) &&
@@ -149,9 +241,10 @@ auto createCharacter(const std::string& name) -> bool
         db::preparedStmt("INSERT INTO char_storage (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId) &&
         db::preparedStmt("DELETE FROM char_inventory WHERE charid = ?", charId) &&
         db::preparedStmt("INSERT INTO char_inventory (charid) VALUES (?)", charId) &&
-        db::preparedStmt(db::selected(jobLevelQueries[job - 1]), 1u << job, level, charId) &&
+        // FRESH_START leaves the trigger default. Otherwise the card job and level are written now.
+        (freshStartOn() || db::preparedStmt(db::selected(jobLevelQueries[job - 1]), 1u << job, level, charId)) &&
         // char_stats.mlvl stays 1 until the first login saves it, and loadPool reads it: set it now.
-        db::preparedStmt("UPDATE char_stats SET mlvl = ? WHERE charid = ?", level, charId) &&
+        db::preparedStmt("UPDATE char_stats SET mlvl = ? WHERE charid = ?", useLevel, charId) &&
         db::preparedStmt("UPDATE bot_pool SET charid = ?, accid = ? WHERE name = ?", charId, accId, name);
 
     if (!ok)
@@ -160,7 +253,15 @@ auto createCharacter(const std::string& name) -> bool
         return false;
     }
 
-    ShowInfoFmt("bots: created {} (account {}, char {}, job {} level {})", name, accId, charId, jobColumns[job], level);
+    if (freshStartOn())
+    {
+        ShowInfoFmt("bots: created {} (account {}, char {}, start job {} level 1, card {} level {})", name, accId, charId,
+                    jobColumns[useJob], jobColumns[job], level);
+    }
+    else
+    {
+        ShowInfoFmt("bots: created {} (account {}, char {}, job {} level {})", name, accId, charId, jobColumns[job], level);
+    }
     return true;
 }
 
@@ -205,6 +306,16 @@ void ensureSchema()
     db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS handoff_zone smallint(3) unsigned NOT NULL DEFAULT 0 AFTER owner_port");
     db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS handoff_at int(10) unsigned NOT NULL DEFAULT 0 AFTER handoff_zone");
     db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS handoff_from smallint(5) unsigned NOT NULL DEFAULT 0 AFTER handoff_at");
+    // The card. Copied once from job, level, and subjob. The reset and a level-up do not write these.
+    // card_sublevel stays NULL: the pool has no sub level. 0 in card_job means the copy has not been taken.
+    // The level stored here stops at 75.
+    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_job tinyint(2) unsigned NOT NULL DEFAULT 0 AFTER level");
+    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_level tinyint(2) unsigned NOT NULL DEFAULT 0 AFTER card_job");
+    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_subjob tinyint(2) unsigned NULL AFTER card_level");
+    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_sublevel tinyint(2) unsigned NULL AFTER card_subjob");
+    // Where a fresh character starts. 0 means not chosen yet. A re-run does not roll these again.
+    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS start_job tinyint(2) unsigned NOT NULL DEFAULT 0 AFTER card_sublevel");
+    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS start_zone smallint(3) unsigned NOT NULL DEFAULT 0 AFTER start_job");
 }
 
 namespace
@@ -233,6 +344,7 @@ auto loadPool() -> std::vector<PoolEntry>
 
     // JOB_CHANGE: the pool row's job is the home job, and the level is the job they are on now.
     // GREATEST(mlvl, pool level) would hide a level-1 extra job behind the home level and skip the starting areas.
+    // FRESH_START uses that live mlvl either way, so a reset body is not put back at the card level.
     const auto readPool = [&](auto& rset)
     {
         FOR_DB_MULTIPLE_RESULTS(rset)
@@ -251,7 +363,7 @@ auto loadPool() -> std::vector<PoolEntry>
             });
         }
     };
-    if (settings::get<bool>("bots.JOB_CHANGE"))
+    if (settings::get<bool>("bots.JOB_CHANGE") || freshStartOn())
     {
         auto rset = db::preparedStmt(db::selected(db::Query(
             "SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, b.job AS mjob, IF(s.mlvl > 0, s.mlvl, b.level) AS mlvl FROM bot_pool b "
@@ -1012,7 +1124,7 @@ void noteLastSeen(const Bot& bot)
 // A NULL last_seen has never logged out and grants nothing.
 auto catchUp(Bot& bot) -> uint8
 {
-    if (!settings::get<bool>("bots.CATCH_UP"))
+    if (!catchUpOn())
     {
         return 0;
     }
