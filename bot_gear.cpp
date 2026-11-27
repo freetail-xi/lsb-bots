@@ -1180,9 +1180,13 @@ void prepare(Bot& bot, sol::state& lua)
     std::string script = fmt::format("local p = GetPlayerByID({})\nif p == nil then return end\np:capAllSkills()\np:setNewPlayer(false)\n", PChar->id);
 
     // A full bag fails every addItem below without a word: a samurai never got its bow.
-    if (const auto size = PChar->getStorage(xi::Container::Inventory)->GetSize(); size < kBagSize)
+    // PLAYER_BAGS keeps whatever size the character already has. Nothing is grown or shrunk here.
+    if (!playerBagsOn())
     {
-        script += fmt::format("p:changeContainerSize({}, {})\n", static_cast<uint8>(xi::Container::Inventory), kBagSize - size);
+        if (const auto size = PChar->getStorage(xi::Container::Inventory)->GetSize(); size < kBagSize)
+        {
+            script += fmt::format("p:changeContainerSize({}, {})\n", static_cast<uint8>(xi::Container::Inventory), kBagSize - size);
+        }
     }
 
     // The dice for each roll; the game hands out a roll only once its level comes.

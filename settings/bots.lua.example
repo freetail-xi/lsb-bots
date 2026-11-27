@@ -78,6 +78,7 @@ xi.settings.bots =
 
     -- Gear, ammo, tools, and medicine. Off, prepare and restock grant them. On, nothing is granted.
     PLAYER_ITEMS          = false, -- On: buy, craft, gather, or hunt. Off: prepare and restock grant gear and supplies
+    PLAYER_BAGS           = false, -- On: key bots earn inventory from Gobbiebag. Off: prepare grows every bag to 80
 
     -- Auction house. AH_ENABLED false means no trip and no packets.
     -- AH_BUY false means no bids. With PLAYER_ITEMS off, prepare and restock still grant gear and ammo.

@@ -6434,8 +6434,8 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, co
     // The mission trip is the only instant zone move while it is set. Follow, a camp head-out,
     // the party gather, an alliance follow, a wipe return, rescue, and a logout relocation all
     // come through here. The trip passes "mission". The hourglass errand passes "hourglass".
-    // A real player in the party or alliance still wins.
-    const auto tripMove = source != nullptr && (std::strcmp(source, "mission") == 0 || std::strcmp(source, "hourglass") == 0);
+    // The Gobbiebag walk passes "bag". A real player in the party or alliance still wins.
+    const auto tripMove = source != nullptr && (std::strcmp(source, "mission") == 0 || std::strcmp(source, "hourglass") == 0 || std::strcmp(source, "bag") == 0);
     if (!tripMove && !realNear(PChar))
     {
         Bot* owner = missionBot(PChar->id);
@@ -6953,6 +6953,24 @@ auto takeItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint16 
     return shopSells(item) ? Take::Later : Take::NoSource;
 }
 
+auto seekPlayerItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint16 itemId, const uint16 qty, const timer::time_point tick) -> int
+{
+    if (itemId == 0 || qty == 0 || PChar == nullptr)
+    {
+        return -1;
+    }
+    const auto took = takeItem(bot, packets, PChar, itemId, qty, false, tick, 0);
+    if (took == Take::Started)
+    {
+        return 1;
+    }
+    if (took == Take::Later)
+    {
+        return 0;
+    }
+    return -1;
+}
+
 auto takeAmmo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (bot.bareRanged)
@@ -7014,7 +7032,7 @@ auto takeAmmo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
 // Once per five minutes, and only while this bot is idle. One trip at a time, so a missing piece never stalls it.
 auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
-    if (!playerItemsOn() || PChar == nullptr || PChar->PParty != nullptr || bot.citizen)
+    if (!playerItemsOn() || PChar == nullptr || PChar->PParty != nullptr || bot.citizen || bot.bag || bot.bagSeek != 0)
     {
         return false;
     }
@@ -7545,6 +7563,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             return;
         }
+        if (bagFinish(bot, packets, PChar, tick))
+        {
+            return;
+        }
         // A gather trade opened this. End it the same way as any other cutscene, then count the yield.
         // A battlefield menu, and any event the bot did not just trade for, stays on the path below.
         if (bot.gather && bot.gather->waiting && PChar->currentEvent->eventId != kEntryEvent)
@@ -7869,8 +7891,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A bot's alliance invite is accepted only from the same cohort, and only while KEY_ALLIANCE is on.
         // A real player's invite is unchanged. Trusts still have to clear before the accept below.
         bool cohortOk = true;
-        // A mission trip is not recruited into a bot party. A real player's invite still lands.
-        if (bot.mission)
+        // A mission trip, or a Gobbiebag walk, is not recruited into a bot party. A real player's invite still lands.
+        if (bot.mission || bot.bag || bot.bagSeek != 0)
         {
             if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); PFrom != nullptr && isPoolChar(PFrom->id))
             {
@@ -8315,7 +8337,17 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         return;
     }
-    if (onMission(bot, packets, PChar, hourglassReal, tick))
+    // A walk already underway keeps the tick. Starting one waits until the mission runner has nothing to do.
+    if (bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
+    {
+        return;
+    }
+    // A turn-in trip already started. A mission can wait until that shop, synth, or hunt finishes.
+    if (bot.bagSeek == 0 && onMission(bot, packets, PChar, hourglassReal, tick))
+    {
+        return;
+    }
+    if (!bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
@@ -8428,7 +8460,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
     // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
-    if (!virtueBack && !active && !keyGather && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
+    if (!virtueBack && !active && !keyGather && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
+        bot.bagSeek == 0 && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         if (bot.citizen)
         {

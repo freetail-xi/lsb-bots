@@ -269,6 +269,12 @@ inline auto playerItemsOn() -> bool
     return settingOr<bool>("bots.PLAYER_ITEMS", false);
 }
 
+// Inventory stays the size the character already has. A key bot earns the rest from Gobbiebag. false keeps the grant to 80.
+inline auto playerBagsOn() -> bool
+{
+    return settingOr<bool>("bots.PLAYER_BAGS", false);
+}
+
 // Battlefield registration and the fight. false sends no Ghelsba or burning-circle talk; Sandy 1-3 waits at the door. Needs MISSIONS.
 inline auto missionBcnmOn() -> bool
 {
@@ -726,6 +732,33 @@ struct HourglassTrip
     uint16            targid{};
 };
 
+// One Gobbiebag step. Accept is the talk that starts the quest. Trade is the turn-in.
+enum class BagPhase : uint8
+{
+    Accept = 1,
+    Trade  = 2,
+    Fetch  = 3, // leave a bot party, then buy, craft, gather, or hunt the turn-in
+};
+
+struct BagTrip
+{
+    BagPhase          phase{ BagPhase::Accept };
+    uint8             index{}; // row in the Gobbiebag table
+    bool              stew{};  // the bowl, instead of the four pieces
+    xi::ZoneId        zone{};
+    position_t        at{};
+    uint32            npc{};
+    timer::time_point leftAt{};
+    timer::time_point actedAt{};
+    timer::time_point playerAt{};
+    bool              acted{};
+    bool              looked{};
+    uint8             hops{};
+    xi::ZoneId        lookedZone{};
+    uint32            npcId{};
+    uint16            targid{};
+};
+
 // How many "no player source" lines one bot remembers. A newer line does not replace one from the last hour.
 inline constexpr std::size_t kWantNoted = 32;
 
@@ -794,6 +827,11 @@ struct Bot
     uint32                      dynamisLeft{};      // time-extension or mega-boss mob already logged as a backoff
     std::optional<HourglassTrip> hourglass;       // empty when this bot is not on the vial or the purchase
     timer::time_point           hourglassNext{};  // next eligibility check, or the end of a failure cooldown
+    std::optional<BagTrip>      bag;              // empty when this bot is not walking to Bluffnix
+    timer::time_point           bagNext{};        // next Gobbiebag check, or the end of a failure cooldown
+    uint16                      bagSeek{};        // turn-in the player-item trip is after. 0 means none
+    uint16                      bagNotedItem{};   // the wait line already logged
+    timer::time_point           bagNotedAt{};
     std::optional<MissionTrip>  mission;          // empty when this bot is not walking a nation mission
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
     uint8                       missionFails{};   // failures of missionFailFact: wait 5, 10, 20, then 40 minutes
@@ -1059,6 +1097,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, bool
 auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 auto hourglassFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto hourglassWantsVial(const CCharEntity* PChar) -> bool;
+
+// bot_bags.cpp. True while the walk to Bluffnix owns this tick. PLAYER_BAGS false leaves it dormant.
+auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto bagFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+// 1: a vendor, synth, gather, or hunt started. 0: that source exists but not this tick. -1: none of them.
+auto seekPlayerItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint16 itemId, uint16 qty, timer::time_point tick) -> int;
 
 // bot_mission.cpp. True while the trip owns this tick. missionFinish claims a mission cutscene before finishEvent.
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
