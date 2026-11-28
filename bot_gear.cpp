@@ -503,8 +503,14 @@ auto defaultSubJob(const xi::Job job) -> xi::Job
 // JOB_CHANGE keeps each job's own level instead, and reviewJob sets the sub.
 auto subJobScript(const Bot& bot, CCharEntity* PChar) -> std::string
 {
-    // FRESH_START waits for the subjob quest. No unlock and no setsLevel, even when JOB_CHANGE is off.
-    if (freshStartOn() || settings::get<bool>("bots.JOB_CHANGE"))
+    // JOB_CHANGE sets the sub in takeJob. SUBJOB_QUEST does not unlock here: Vera or Isacio does.
+    // Once that script has set bit 0, and JOB_CHANGE is off, this is the only assign. It does not
+    // setsLevel the sub up to the main. That grant stays the switch-off path.
+    if (settings::get<bool>("bots.JOB_CHANGE"))
+    {
+        return {};
+    }
+    if (subjobQuestOn() && (PChar->jobs.unlocked & 1u) == 0)
     {
         return {};
     }
@@ -530,6 +536,11 @@ auto subJobScript(const Bot& bot, CCharEntity* PChar) -> std::string
     }
 
     // The sub job's own level is set to the main level; the game runs it at half that.
+    // With the quest switch on, the bit is already set. Assign the sub and leave its level.
+    if (subjobQuestOn())
+    {
+        return fmt::format("if p:getSubJob() ~= {0} then p:changesJob({0}) end\n", static_cast<uint8>(sub));
+    }
     return fmt::format("p:unlockJob(0)\nif p:getSubJob() ~= {0} then p:changesJob({0}) end\np:setsLevel({1})\n", static_cast<uint8>(sub), PChar->GetMLevel());
 }
 
@@ -987,11 +998,28 @@ void mirrorJobChange(CCharEntity* PChar, const uint8 mainIndex, const uint8 subI
 
         if (PChar->GetSJob() == PChar->GetMJob())
         {
-            PChar->SetSJob(static_cast<uint8>(prevMainJob));
+            // Bit 0 is the support-job unlock from the quest. Do not invent a sub before that.
+            // Skipping the swap left the two jobs equal, which the client handler never allows.
+            if (!subjobQuestOn() || (PChar->jobs.unlocked & 1u) != 0)
+            {
+                PChar->SetSJob(static_cast<uint8>(prevMainJob));
+            }
+            else
+            {
+                PChar->SetSJob(0);
+            }
         }
 
         PChar->SetMLevel(PChar->jobs.job[static_cast<uint8>(PChar->GetMJob())]);
-        PChar->SetSLevel(PChar->jobs.job[static_cast<uint8>(PChar->GetSJob())]);
+        // jobs.job[0] is not a loaded level. NONE has no sub level.
+        if (PChar->GetSJob() == xi::Job::NONE)
+        {
+            PChar->SetSLevel(0);
+        }
+        else
+        {
+            PChar->SetSLevel(PChar->jobs.job[static_cast<uint8>(PChar->GetSJob())]);
+        }
 
         puppetutils::LoadAutomaton(PChar);
 
@@ -1012,7 +1040,7 @@ void mirrorJobChange(CCharEntity* PChar, const uint8 mainIndex, const uint8 subI
     const bool changingSubJob    = subIndex > 0;
     const bool subJobMatchesMain = subIndex == static_cast<uint8>(PChar->GetMJob());
 
-    if (changingSubJob && !subJobMatchesMain)
+    if (changingSubJob && !subJobMatchesMain && (!subjobQuestOn() || (PChar->jobs.unlocked & 1u) != 0))
     {
         PChar->resetPetZoningInfo();
 
@@ -1617,6 +1645,16 @@ void prepare(Bot& bot, sol::state& lua)
             const sol::error err = result;
             ShowErrorFmt("bots: setting a subjob for {} failed: {}", bot.name, err.what());
         }
+        else if (subjobQuestOn() && PChar->GetSJob() != xi::Job::NONE && PChar->GetSLevel() == 0)
+        {
+            // changesJob assigns the sub and does not setsLevel it. A cleared sub level stays 0,
+            // so use the level that job already has. The main-level grant stays off.
+            const auto stored = PChar->jobs.job[static_cast<uint8>(PChar->GetSJob())];
+            if (stored > 0)
+            {
+                PChar->SetSLevel(stored);
+            }
+        }
     }
 
     // FRESH_START does not hand out spells or blue magic. Scrolls are a later job.
@@ -1997,6 +2035,11 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
     }
 
     auto wantSub = supportFor(PChar, bot.plan, job);
+    // The quest script sets bit 0. Until then a job change does not put a sub on the character.
+    if (subjobQuestOn() && (PChar->jobs.unlocked & 1u) == 0)
+    {
+        wantSub = 0;
+    }
     if (playerJobsOn())
     {
         const bool mainOpen = (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;

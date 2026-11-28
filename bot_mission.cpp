@@ -344,6 +344,13 @@ void dropTrip(Bot& bot)
 // The line is one per failure. missionNext stops the step being started again on the next tick.
 void armMissionWait(Bot& bot, const timer::time_point tick)
 {
+    // A subjob stop waits on subjobNext only. missionNext would also hold the nation walk.
+    if (bot.mission && bot.mission->subjob)
+    {
+        bot.subjobNext = tick + checkGap();
+        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
+        return;
+    }
     if (bot.mission && bot.mission->job)
     {
         bot.missionNext = tick + checkGap();
@@ -382,7 +389,16 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
 
 void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why)
 {
-    ShowInfoFmt("bots: {} {} stopped: {}", bot.name, bot.mission && bot.mission->job ? "job quest" : "mission", why);
+    const char* kind = "mission";
+    if (bot.mission && bot.mission->job)
+    {
+        kind = "job quest";
+    }
+    else if (bot.mission && bot.mission->subjob)
+    {
+        kind = "subjob quest";
+    }
+    ShowInfoFmt("bots: {} {} stopped: {}", bot.name, kind, why);
     armMissionWait(bot, tick);
     dropTrip(bot);
 }
@@ -748,6 +764,8 @@ auto nextFactRaw(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
     return best;
 }
 
+auto subjobFacts() -> const std::vector<ms::Fact>&;
+
 auto factIndex(const ms::Fact* fact) -> uint16
 {
     if (fact == nullptr)
@@ -771,6 +789,14 @@ auto factIndex(const ms::Fact* fact) -> uint16
         if (fact == &rows[i])
         {
             return static_cast<uint16>(1000 + i);
+        }
+    }
+    const auto& sub = subjobFacts();
+    for (std::size_t i = 0; i < sub.size(); ++i)
+    {
+        if (fact == &sub[i])
+        {
+            return static_cast<uint16>(2000 + i);
         }
     }
     return 0xFFFF;
@@ -1004,7 +1030,7 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 
 void noteMission(Bot& bot, CCharEntity* PChar)
 {
-    if (!bot.mission || bot.mission->act == MissionAct::Follow || bot.mission->job)
+    if (!bot.mission || bot.mission->act == MissionAct::Follow || bot.mission->job || bot.mission->subjob)
     {
         return;
     }
@@ -2263,7 +2289,7 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     {
         return false;
     }
-    if (!missionsOn())
+    if (!missionsOn() && !(bot.mission && bot.mission->subjob))
     {
         if (!bot.mission)
         {
@@ -4655,6 +4681,10 @@ auto wearMain(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint16 
 
 auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
+    if (bot.mission && bot.mission->subjob)
+    {
+        return false;
+    }
     if (!playerJobsOn() || PChar == nullptr || PChar->loc.zone == nullptr)
     {
         return false;
@@ -5001,6 +5031,456 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     return runFact(bot, packets, PChar, tick, jobFactRows()[at], peers);
 }
 
+// --- subjob quest. One of the two, never both. The NPC scripts write the log and call unlockJob(0). ---
+
+auto subjobFacts() -> const std::vector<ms::Fact>&
+{
+    static const auto rows = []() {
+        std::vector<ms::Fact> out;
+        out.reserve(std::size(sq::kSteps));
+        for (const auto& step : sq::kSteps)
+        {
+            ms::Fact fact{};
+            fact.kind     = ms::Kind::Npc;
+            fact.nation   = 255;
+            fact.mission  = 255;
+            fact.statusEq = 255;
+            fact.option   = step.option;
+            fact.csid     = step.csid;
+            fact.zone     = step.zone;
+            fact.npc      = step.npc;
+            fact.x        = step.x;
+            fact.y        = step.y;
+            fact.z        = step.z;
+            fact.name     = step.name;
+            if (step.item != 0)
+            {
+                fact.items[0]  = step.item;
+                fact.counts[0] = 1;
+                fact.nItems    = 1;
+            }
+            out.push_back(fact);
+        }
+        return out;
+    }();
+    return rows;
+}
+
+auto questState(CCharEntity* PChar, const uint8 quest) -> uint8
+{
+    return charutils::getQuestStatus(PChar, sq::kLog, quest);
+}
+
+auto questProg(CCharEntity* PChar, const uint8 quest) -> int32
+{
+    const auto key = fmt::format("Quest[{}][{}]Prog", sq::kLog, quest);
+    return charAt(PChar, key.c_str());
+}
+
+// 0 The Old Lady, 1 Elder Memories, -1 neither accepted or completed.
+auto startedWhich(CCharEntity* PChar) -> int
+{
+    if (PChar == nullptr)
+    {
+        return -1;
+    }
+    if (questState(PChar, sq::kOldLady) >= sq::kAccepted)
+    {
+        return 0;
+    }
+    if (questState(PChar, sq::kElder) >= sq::kAccepted)
+    {
+        return 1;
+    }
+    return -1;
+}
+
+// Windurst is next to Mhaura. San d'Oria and Bastok are next to Selbina.
+auto nearerWhich(const CCharEntity* PChar) -> int
+{
+    const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+    return nation == 2 ? 0 : 1;
+}
+
+auto chooseWhich(CCharEntity* PChar) -> int
+{
+    if (const auto own = startedWhich(PChar); own >= 0)
+    {
+        return own;
+    }
+    CCharEntity* nationFrom = PChar;
+    int          party      = -1;
+    if (PChar->PParty != nullptr)
+    {
+        if (auto* lead = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader()); lead != nullptr)
+        {
+            nationFrom = lead;
+        }
+        for (auto* member : PChar->PParty->members)
+        {
+            auto* who = dynamic_cast<CCharEntity*>(member);
+            if (who == nullptr || who == PChar)
+            {
+                continue;
+            }
+            if (const auto theirs = startedWhich(who); theirs >= 0)
+            {
+                party = theirs;
+                break;
+            }
+        }
+    }
+    if (party >= 0)
+    {
+        const auto quest = party == 0 ? sq::kOldLady : sq::kElder;
+        if (questState(PChar, quest) == sq::kAvailable)
+        {
+            return party;
+        }
+    }
+    return nearerWhich(nationFrom);
+}
+
+auto supportUnlocked(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && (PChar->jobs.unlocked & 1u) != 0;
+}
+
+void releaseSubjobFarm(Bot& bot, const uint16 item)
+{
+    if (bot.wantedItem == item)
+    {
+        bot.wantedItem = 0;
+    }
+    if (bot.wantItem == item)
+    {
+        bot.wantItem = 0;
+    }
+    if (bot.farmItem == item)
+    {
+        bot.farmItem = 0;
+        bot.farmGoal = 0;
+    }
+    if (bot.activity == Activity::Farm)
+    {
+        bot.activity      = Activity::None;
+        bot.activityUntil = {};
+        bot.activitySpot.reset();
+    }
+    bot.focusTarget = 0;
+}
+
+// The usual lot (wantsDrop) only runs when a real player is in the pool. A party of bots
+// never answers, so the timeout hands a rare drop to whoever has not passed.
+void lotSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint16 item)
+{
+    auto* pool = PChar->PTreasurePool;
+    if (pool == nullptr || item == 0 || PChar->isInEvent() || PChar->isDead() || inventoryCount(PChar, item) >= 1)
+    {
+        return;
+    }
+    const bool  party = PChar->PParty != nullptr && PChar->PParty->members.size() > 1;
+    const auto& items = pool->getItems();
+    for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
+    {
+        if (items[slot].ID != item || pool->hasLottedItem(PChar, slot) || pool->hasPassedItem(PChar, slot))
+        {
+            continue;
+        }
+        if (selfLotted(pool, PChar, item))
+        {
+            if (party)
+            {
+                auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
+                packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
+                send(bot, packets, *packet);
+                return;
+            }
+            continue;
+        }
+        if (party && realLot(items[slot], nullptr) && openCopy(pool, item))
+        {
+            continue;
+        }
+        auto* bag = PChar->getStorage(xi::Container::Inventory);
+        if (bag == nullptr || bag->GetFreeSlotsCount() == 0)
+        {
+            return;
+        }
+        auto  packet = makePacket<GP_CLI_COMMAND_TROPHY_ENTRY>();
+        auto* lot    = packet->as<GP_CLI_COMMAND_TROPHY_ENTRY>();
+        lot->TrophyItemIndex   = slot;
+        lot->PropertyItemIndex = 0;
+        send(bot, packets, *packet);
+        return;
+    }
+}
+
+// combatTarget already ran this tick. Sending the attack here, and keeping the tick, is what
+// stops the hunt from swapping the focus before the swing starts.
+void openSubjobFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, CBattleEntity* mob)
+{
+    standUp(bot, packets, PChar);
+    const bool healing = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
+    if (!healing && !bot.sitting)
+    {
+        engage(bot, packets, mob);
+    }
+    goTo(bot, packets, PChar, tick, static_cast<uint16>(PChar->getZone()), mob->loc.p, 4.0f);
+}
+
+void armSubjob(Bot& bot, const uint16 index)
+{
+    if (!bot.mission || !bot.mission->subjob || bot.mission->fact != index)
+    {
+        bot.mission         = MissionTrip{};
+        bot.mission->fact   = index;
+        bot.mission->subjob = true;
+    }
+    bot.mission->subjob = true;
+}
+
+// 1: this tick is the walk. 0: a farm or a fight has the tick. -1: nothing loaded drops it.
+auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint16 item, const uint16 preferZone) -> int
+{
+    // A shop walk has to finish. The activity farm only runs while the bot is alone, and only
+    // inside its level window. A party, or a drop a little outside that window, uses the mission
+    // farm below: the same loaded-mob index, stood on the spawn, and lotted.
+    if (bot.shop || bot.gather || bot.crafting || bot.fishing)
+    {
+        return 0;
+    }
+    if (PChar->PParty == nullptr && bot.activity == Activity::Farm && (bot.farmItem == item || bot.wantedItem == item))
+    {
+        return 0;
+    }
+    if (PChar->PParty == nullptr && canFarmItem(PChar, item))
+    {
+        const auto took = seekPlayerItem(bot, packets, PChar, item, 1, tick);
+        // took > 0 means the activity farm or a shop started. Later, with nothing started, falls
+        // through to the mission farm. That farm has no level window.
+        if (took > 0 || bot.shop || bot.gather || bot.crafting || bot.fishing)
+        {
+            return 0;
+        }
+    }
+
+    // Already swinging: the rest of think keeps the fight. A focus that is this quest mob,
+    // and not yet engaged, keeps the tick so the hunt and the camp walk cannot replace it.
+    if (fighting(PChar))
+    {
+        return 0;
+    }
+    if (bot.mission && bot.focusTarget != 0 && bot.focusTarget == bot.mission->mobId)
+    {
+        if (auto* held = livingMob(PChar, bot.focusTarget); held != nullptr)
+        {
+            openSubjobFight(bot, packets, PChar, tick, held);
+            return 1;
+        }
+    }
+    bot.focusTarget = 0;
+
+    auto&      trip   = *bot.mission;
+    const bool cached = trip.mobId != 0 && trip.farmScan != timer::time_point{};
+    const bool mobUp  = cached && livingMob(PChar, trip.mobId) != nullptr;
+    const bool reuse  = mobUp || (cached && tick < trip.farmScan + checkGap());
+    std::optional<MissionFarmSpot> spot;
+    if (reuse)
+    {
+        spot = MissionFarmSpot{ trip.zone, trip.at, trip.mobId };
+    }
+    else
+    {
+        trip.farmScan = tick;
+        spot          = farmSpotPrefer(PChar, item, preferZone);
+        if (!spot)
+        {
+            trip.mobId = 0;
+            ShowInfoFmt("bots: {} subjob quest stopped: no source for item {}", bot.name, item);
+            bot.subjobNext = tick + std::chrono::hours(1);
+            dropTrip(bot);
+            return -1;
+        }
+        trip.zone  = spot->zone;
+        trip.at    = spot->pos;
+        trip.mobId = spot->mobId;
+    }
+    trip.act      = MissionAct::Farm;
+    bot.farmItem  = item;
+    bot.farmGoal  = 1;
+    const auto step = goTo(bot, packets, PChar, tick, static_cast<uint16>(spot->zone), spot->pos, 20.0f);
+    if (step != Step::Arrived)
+    {
+        return 1;
+    }
+    if (auto* mob = livingMob(PChar, spot->mobId); mob != nullptr)
+    {
+        if (realPlayerAt(spot->zone, mob->loc.p, kPlayerGap) != nullptr)
+        {
+            bot.focusTarget = 0;
+            if (!trip.farmNoted)
+            {
+                ShowInfoFmt("bots: {} subjob quest yields camp", bot.name);
+                trip.farmNoted = true;
+            }
+            auto away = mob->loc.p;
+            away.x += 20.0f;
+            goTo(bot, packets, PChar, tick, static_cast<uint16>(spot->zone), away, kStand);
+            return 1;
+        }
+        trip.farmNoted  = false;
+        bot.focusTarget = mob->id;
+        trip.mobId      = mob->id;
+        openSubjobFight(bot, packets, PChar, tick, mob);
+        return 1;
+    }
+    return 1;
+}
+
+auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+{
+    if (!subjobQuestOn())
+    {
+        if (bot.mission && bot.mission->subjob)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (bot.citizen || bot.hourglass || bot.bag)
+    {
+        if (bot.mission && bot.mission->subjob)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (supportUnlocked(PChar))
+    {
+        if (bot.subjobQuest != 0 && !bot.subjobNoted)
+        {
+            const char* name = bot.subjobQuest == 1 ? "The Old Lady" : "Elder Memories";
+            ShowInfoFmt("bots: {} unlocks support jobs ({})", bot.name, name);
+            bot.subjobNoted = true;
+        }
+        if (bot.mission && bot.mission->subjob)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (withRealPlayer)
+    {
+        if (bot.mission && bot.mission->subjob && PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        return false;
+    }
+    if (PChar->isInEvent())
+    {
+        return bot.mission && bot.mission->subjob;
+    }
+    if (!usable(PChar))
+    {
+        return false;
+    }
+    // A nation trip started after a stop must not clear this wait. Only an open subjob trip continues.
+    if (!(bot.mission && bot.mission->subjob) && tick < bot.subjobNext)
+    {
+        return false;
+    }
+    if (bot.mission && bot.mission->job)
+    {
+        return false;
+    }
+
+    const auto which = chooseWhich(PChar);
+    const auto quest = which == 0 ? sq::kOldLady : sq::kElder;
+    const auto other = which == 0 ? sq::kElder : sq::kOldLady;
+    const auto status = questState(PChar, quest);
+    const auto prog   = questProg(PChar, quest);
+    const auto level  = settings::get<uint8>("main.SUBJOB_QUEST_LEVEL");
+    const sq::Row* row = nullptr;
+    std::size_t    at  = 0;
+    for (std::size_t i = 0; i < std::size(sq::kSteps); ++i)
+    {
+        const auto& step = sq::kSteps[i];
+        if (step.which != static_cast<uint8>(which) || step.status != status)
+        {
+            continue;
+        }
+        if (step.status == sq::kAvailable && (questState(PChar, other) != sq::kAvailable || PChar->GetMLevel() < level))
+        {
+            continue;
+        }
+        if (step.prog >= 0 && prog != step.prog)
+        {
+            continue;
+        }
+        row = &step;
+        at  = i;
+        break;
+    }
+    if (row == nullptr)
+    {
+        if (bot.mission && bot.mission->subjob)
+        {
+            dropTrip(bot);
+        }
+        // Under the quest level there is no row. The party scan is not an every-tick cost.
+        if (bot.subjobNext < tick + checkGap())
+        {
+            bot.subjobNext = tick + checkGap();
+        }
+        return false;
+    }
+
+    if (bot.mission && !bot.mission->subjob)
+    {
+        const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
+        const bool plain = bot.mission->act == MissionAct::Walk && !fighting(PChar) && !field;
+        if (!plain)
+        {
+            return false;
+        }
+        ShowInfoFmt("bots: {} pauses a mission walk for a subjob quest", bot.name);
+        dropTrip(bot);
+    }
+
+    if (row->status == sq::kAvailable && !bot.subjobStarted)
+    {
+        ShowInfoFmt("bots: {} starts {}", bot.name, row->name);
+        bot.subjobStarted = true;
+    }
+    bot.subjobQuest = static_cast<uint8>(row->which + 1);
+
+    const auto index = static_cast<uint16>(2000 + at);
+    armSubjob(bot, index);
+
+    if (row->item != 0 && inventoryCount(PChar, row->item) < 1)
+    {
+        lotSubjobItem(bot, packets, PChar, row->item);
+        const auto hunted = huntSubjobItem(bot, packets, PChar, tick, row->item, row->zonePrefer);
+        return hunted > 0;
+    }
+    if (row->item != 0)
+    {
+        releaseSubjobFarm(bot, row->item);
+    }
+    if (fighting(PChar))
+    {
+        return false;
+    }
+    const std::vector<Peer> peers;
+    return runFact(bot, packets, PChar, tick, subjobFacts()[at], peers);
+}
+
 } // namespace
 
 void dropMissionTrip(Bot& bot)
@@ -5016,6 +5496,11 @@ auto missionHoldsEntry(CCharEntity* PChar) -> bool
 auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
     return jobUnlock(bot, packets, PChar, withRealPlayer, tick);
+}
+
+auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+{
+    return subjobWalk(bot, packets, PChar, withRealPlayer, tick);
 }
 
 // Once per character, when the party is on a Beadeaux step and this character's own next step is one too.
@@ -5050,7 +5535,7 @@ void noteBeadeaux(Bot& bot, CCharEntity* PChar, const std::vector<Peer>& peers, 
 
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
-    if (bot.mission && bot.mission->job)
+    if (bot.mission && (bot.mission->job || bot.mission->subjob))
     {
         return false;
     }

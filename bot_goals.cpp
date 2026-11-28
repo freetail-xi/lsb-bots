@@ -271,6 +271,7 @@ auto missingRunner(const Bot& bot, const GoalStep& step) -> bool
     switch (step.kind)
     {
         case GoalKind::Subjob:
+            return !subjobQuestOn(); // Job SQ: The Old Lady / Elder Memories
         case GoalKind::Limit:
         case GoalKind::Maat:
             return true;

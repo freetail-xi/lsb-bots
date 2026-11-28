@@ -6485,6 +6485,70 @@ auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId) -> std::optional<M
     return spot;
 }
 
+// A living drop in the preferred zone, then any living drop, then a spawn point in that zone
+// (a night pop that is down). The solo level window is not applied: the quest names the item.
+auto farmSpotPrefer(CCharEntity* PChar, const uint16 itemId, const uint16 preferZone) -> std::optional<MissionFarmSpot>
+{
+    if (PChar == nullptr || itemId == 0)
+    {
+        return std::nullopt;
+    }
+    const auto& spawns = farmSpawns(itemId);
+    const auto  prefer = static_cast<xi::ZoneId>(preferZone);
+    const auto  here   = PChar->loc.zone != nullptr ? PChar->getZone() : xi::ZoneId::Unknown;
+    const FarmSpawn* best = nullptr;
+    int              rank = 99;
+    for (const auto& spawn : spawns)
+    {
+        if (!fieldZone(spawn.zone) || !zoneLocal(spawn.zone) || spawn.id == 0)
+        {
+            continue;
+        }
+        auto* mob = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(spawn.id, TYPE_MOB));
+        const bool up = mob != nullptr && !mob->isDead() && mob->PAI != nullptr && mob->PAI->IsSpawned();
+        int r = 4;
+        if (up && spawn.zone == prefer)
+        {
+            r = 0;
+        }
+        else if (up && spawn.zone == here)
+        {
+            r = 1;
+        }
+        else if (up)
+        {
+            r = 2;
+        }
+        else if (spawn.zone == prefer)
+        {
+            r = 3;
+        }
+        else
+        {
+            // Down, and not the preferred zone. A far dead spawn is not a camp.
+            continue;
+        }
+        if (best == nullptr || r < rank)
+        {
+            best = &spawn;
+            rank = r;
+            if (r == 0)
+            {
+                break;
+            }
+        }
+    }
+    if (best == nullptr)
+    {
+        return std::nullopt;
+    }
+    MissionFarmSpot spot;
+    spot.zone  = best->zone;
+    spot.pos   = best->pos;
+    spot.mobId = best->id;
+    return spot;
+}
+
 // Counts for the interactions census. One line every ten minutes, from the first bot of that tick.
 struct InteractCounts
 {
@@ -10799,7 +10863,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         prepareGoals(bot, PChar, tick);
     }
     // A turn-in trip already started. A mission can wait until that shop, synth, or hunt finishes.
-    // A job unlock uses the same runner. It goes first, and a job trip is not a nation mission.
+    // The subjob quest uses the same runner. It goes first. Job GB's planner calls subjobQuestStep
+    // for goal step 2; this is that hook, and it also runs while the switch is on without the planner.
+    // A job unlock is next, and a job trip is not a nation mission.
+    if (ownMove && subjobQuestStep(bot, packets, PChar, hourglassReal, tick))
+    {
+        return;
+    }
     if (ownMove && playerJobsOn() && goalUnlockRuns(bot) && onJobUnlock(bot, packets, PChar, hourglassReal, tick))
     {
         return;
@@ -10807,7 +10877,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A steered bot whose appetite gate is closed used to skip onMission entirely, so a nation
     // trip already in bot.mission was never dropped and pursueGoalJob would not change jobs.
     // An in-flight trip is cleared here. The gate still refuses to start a new one.
-    if (ownMove && bot.bagSeek == 0 && !(bot.mission && bot.mission->job))
+    if (ownMove && bot.bagSeek == 0 && !(bot.mission && (bot.mission->job || bot.mission->subjob)))
     {
         if (!goalMissionRuns(bot))
         {
@@ -10839,6 +10909,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
     const bool missionHolds = !hourglassReal && (bot.mission.has_value() || leadMission);
+    // The subjob farm set this focus. The hunt, a camp head-out, and the pool party must not take it.
+    const bool subjobFocus = bot.mission && bot.mission->subjob && bot.focusTarget != 0;
 
     if (bot.zoneLoopDrop)
     {
@@ -11002,7 +11074,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // In the camp's zone, but not at the spot yet. A wipe return stops at the zone line, above.
-    if (ownMove && bot.headingOut && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() == bot.returnCamp->zone &&
+    // A subjob focus is the quest mob. Walking to camp here is what dropped that fight.
+    if (ownMove && !subjobFocus && bot.headingOut && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() == bot.returnCamp->zone &&
         distance(PChar->loc.p, bot.returnCamp->pos) > kHeadOutNear)
     {
         if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
@@ -11075,13 +11148,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    if (ownMove && !bot.citizen && !company.player && !keyGather && !haremHunt && pull(bot, packets, PChar, PLeader, tick))
+    if (ownMove && !subjobFocus && !bot.citizen && !company.player && !keyGather && !haremHunt && pull(bot, packets, PChar, PLeader, tick))
     {
         return;
     }
 
     // Filling the party: no hunting. Something that is actually on the party is still fought.
-    if (bot.helpMob == 0 && holdGather && PTarget != nullptr && (PTarget->GetBattleTarget() == nullptr || !inParty(PChar, PTarget->GetBattleTarget())))
+    // A subjob focus is not that fill. Clearing it let the hunt pick a different mob.
+    if (bot.helpMob == 0 && holdGather && PTarget != nullptr && !(subjobFocus && PTarget->id == bot.focusTarget) &&
+        (PTarget->GetBattleTarget() == nullptr || !inParty(PChar, PTarget->GetBattleTarget())))
     {
         bot.focusTarget = 0;
         if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
@@ -11509,6 +11584,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             return;
         }
 
+        if (subjobFocus)
+        {
+            return;
+        }
         if (settings::get<bool>("bots.HUNT"))
         {
             const bool looked = tick >= bot.nextHunt;

@@ -1,0 +1,14 @@
+{
+  "name": "subjob-quest",
+  "note": "Before the run: SUBJOB_QUEST on, FRESH_START off. One non-citizen online at main level 18 or higher, char_jobs.unlocked bit 0 clear, Other Areas quests 10 and 24 both still available. No real player in the party. A Windurst bot logs The Old Lady and walks to Vera in Mhaura. A San d'Oria or Bastok bot logs Elder Memories and walks to Isacio in Selbina. A bot who has already accepted one is not offered the other. A separate run with SUBJOB_QUEST left off has no 'starts' line: with JOB_CHANGE off, prepare still grants the subjob at level 18.",
+  "vars": {},
+  "steps": [
+    {
+      "name": "a level 18 starter starts the nearer subjob quest",
+      "do": "server_log",
+      "expect": "bots: .+ starts (The Old Lady|Elder Memories)",
+      "timeout": 900,
+      "on_fail": "stop"
+    }
+  ]
+}

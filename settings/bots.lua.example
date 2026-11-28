@@ -22,7 +22,7 @@ xi.settings.bots =
     -- Bots begin as new players. false: nothing in this switch runs, and the keys below win.
     -- true forces the player way, whatever those keys say: no creation at the pool level,
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
-    -- PLAYER_BAGS, PLAYER_ITEMS, MOVE_MISSIONS, MOVE_TOUCH, and MOVE_WARPS treated as on.
+    -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, MOVE_MISSIONS, MOVE_TOUCH, and MOVE_WARPS treated as on.
     -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
     -- The character wipe is fresh-start-reset.sql, run by hand with the map stopped. Citizens
     -- (the CITIZENS lowest char ids) are not in that wipe. The card is bot_pool.card_job,
@@ -106,6 +106,11 @@ xi.settings.bots =
     PLAYER_ITEMS          = false, -- On: buy, craft, gather, or hunt. Off: prepare and restock grant gear and supplies
     PLAYER_BAGS           = false, -- On: key bots earn inventory from Gobbiebag. Off: prepare grows every bag to 80
     PLAYER_JOBS           = false, -- On: a key bot unlocks a job by its quest. Off: a job change unlocks it at level 1
+    -- Support jobs. Off: prepare still grants unlockJob(0) when JOB_CHANGE is off. On: one of the two
+    -- quests, never both. Windurst walks The Old Lady (Vera, Mhaura). San d'Oria and Bastok walk
+    -- Elder Memories (Isacio, Selbina). A party that has already started one stays on that one.
+    -- FRESH_START forces this on.
+    SUBJOB_QUEST          = false,
 
     -- Auction house. AH_ENABLED false means no trip and no packets.
     -- When freetail_storehouse_prices has rows, a deposit is paid immediately and a bid is that table's stock price.
