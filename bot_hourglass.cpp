@@ -770,6 +770,21 @@ auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool
         return false;
     }
 
+    // A cohort party stays together. An errand already started waits; joining does not drop it.
+    if (holdsCohortParty(bot, PChar))
+    {
+        // Releasing here used to end the route while the zone change was still in flight.
+        if (bot.hourglass && (PChar->status == xi::Status::Disappear || PChar->requestedZoneChange))
+        {
+            return true;
+        }
+        if (bot.hourglassNext < tick + kCheckGap)
+        {
+            bot.hourglassNext = tick + kCheckGap;
+        }
+        return false;
+    }
+
     if (bot.hourglass)
     {
         const bool zoning = PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;

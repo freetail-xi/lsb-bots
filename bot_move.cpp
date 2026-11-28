@@ -250,7 +250,7 @@ auto clearPath(CCharEntity* PChar) -> void
 // On the mesh, or the nearest mesh point within 5 yalms and on this floor. Empty when it should be dropped.
 auto snapPoint(CZone* PZone, position_t pos) -> std::optional<position_t>
 {
-    if (!positionOk(pos))
+    if (!charsPosOk(pos))
     {
         return std::nullopt;
     }
@@ -260,7 +260,7 @@ auto snapPoint(CZone* PZone, position_t pos) -> std::optional<position_t>
         return pos;
     }
     const auto near = mesh->findClosestValidPoint(pos);
-    if (!near || !positionOk(*near) || distance(*near, pos) > kSnapWithin || std::fabs(near->y - pos.y) > 4.0f)
+    if (!near || !charsPosOk(*near) || distance(*near, pos) > kSnapWithin || std::fabs(near->y - pos.y) > 4.0f)
     {
         return std::nullopt;
     }
@@ -330,17 +330,34 @@ void settle(Bot& bot)
     const float y = pathGuard() ? groundNearest(PChar->loc.zone, PChar->loc.p) : groundBelow(PChar->loc.zone, PChar->loc.p);
     position_t  next = PChar->loc.p;
     next.y           = y;
-    if (!positionOk(next))
+    if (!charsPosOk(next))
     {
-        noteBadPosition(PChar, next, "ground");
-        if (positionOk(bot.home))
+        noteSavePosition(PChar->getName(), PChar->id, next, static_cast<uint16>(PChar->getZone()), "ground");
+        const auto legalY = [](const float value) { return std::isfinite(value) && std::fabs(value) <= 9999.999f; };
+        // A mesh point in this zone, then the wander anchor from zone entry. The profile home point
+        // is another zone's height unless that point is in the zone the bot is standing in.
+        std::optional<float> grounded;
+        if (const auto* mesh = PChar->loc.zone->navMesh(); mesh != nullptr)
         {
-            PChar->loc.p.y = bot.home.y;
+            position_t query = PChar->loc.p;
+            if (!legalY(query.y))
+            {
+                query.y = 0.0f;
+            }
+            if (const auto near = mesh->findClosestValidPoint(query); near && legalY(near->y))
+            {
+                grounded = near->y;
+            }
         }
-        else if (positionOk(PChar->profile.home_point.p))
+        if (!grounded && legalY(bot.home.y))
         {
-            PChar->loc.p.y = PChar->profile.home_point.p.y;
+            grounded = bot.home.y;
         }
+        if (!grounded && PChar->profile.home_point.destination == PChar->getZone() && legalY(PChar->profile.home_point.p.y))
+        {
+            grounded = PChar->profile.home_point.p.y;
+        }
+        PChar->loc.p.y = grounded ? *grounded : 0.0f;
     }
     else
     {
@@ -378,7 +395,7 @@ auto ringAround(CCharEntity* PChar, const position_t& around) -> position_t
         if (mesh != nullptr && !mesh->validPosition(spot))
         {
             const auto near = mesh->findClosestValidPoint(spot);
-            if (!near || !positionOk(*near) || distance(*near, spot) > kSnapWithin || std::fabs(near->y - around.y) > 4.0f)
+            if (!near || !charsPosOk(*near) || distance(*near, spot) > kSnapWithin || std::fabs(near->y - around.y) > 4.0f)
             {
                 continue;
             }

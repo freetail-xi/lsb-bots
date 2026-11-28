@@ -169,6 +169,112 @@ auto moveSwapHeld(CCharEntity* PChar, const xi::ZoneId dest, const char* source)
     return true;
 }
 
+// chars.pos_x/y/z are float(7,3). A navmesh height can be finite and under the ±100000 walk
+// check and still be out of range for that column.
+auto charsPosOk(const position_t& pos) -> bool
+{
+    constexpr float kColumn = 9999.999f;
+    return std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z) && std::fabs(pos.x) <= kColumn && std::fabs(pos.y) <= kColumn &&
+           std::fabs(pos.z) <= kColumn;
+}
+
+void noteSavePosition(const std::string& name, const uint32 charId, const position_t& pos, const uint16 zone, const char* caller)
+{
+    if (caller == nullptr)
+    {
+        return;
+    }
+    static std::map<uint32, timer::time_point> nextLog;
+    const auto                                 now = timer::now();
+    auto&                                      at  = nextLog[charId];
+    if (at != timer::time_point{} && now < at)
+    {
+        return;
+    }
+    at = now + std::chrono::hours(1);
+    ShowInfoFmt("bots: {} bad position {} {} {} in {} from {}", name, pos.x, pos.y, pos.z, zone, caller);
+}
+
+// FollowPath and a bad warp write y onto loc.p. Put a column-legal value back before the zone save.
+// The profile home point belongs to the home zone. A mesh point in this zone, then the wander
+// anchor enterZone stored for this visit, come first. The home point is used only in its own zone.
+void scrubPosition(CCharEntity* PChar, const char* caller)
+{
+    if (PChar == nullptr || charsPosOk(PChar->loc.p))
+    {
+        return;
+    }
+    const auto zone = PChar->loc.zone != nullptr ? static_cast<uint16>(PChar->getZone()) : static_cast<uint16>(0);
+    noteSavePosition(PChar->getName(), PChar->id, PChar->loc.p, zone, caller);
+
+    constexpr float kColumn = 9999.999f;
+    const auto      axisOk  = [](const float value) { return std::isfinite(value) && std::fabs(value) <= kColumn; };
+    const auto      take    = [&](const float x, const float y, const float z)
+    {
+        if (!axisOk(PChar->loc.p.x))
+        {
+            PChar->loc.p.x = axisOk(x) ? x : 0.0f;
+        }
+        if (!axisOk(PChar->loc.p.y))
+        {
+            PChar->loc.p.y = axisOk(y) ? y : 0.0f;
+        }
+        if (!axisOk(PChar->loc.p.z))
+        {
+            PChar->loc.p.z = axisOk(z) ? z : 0.0f;
+        }
+    };
+
+    if (PChar->loc.zone != nullptr)
+    {
+        position_t query = PChar->loc.p;
+        if (!axisOk(query.x))
+        {
+            query.x = 0.0f;
+        }
+        if (!axisOk(query.y))
+        {
+            query.y = 0.0f;
+        }
+        if (!axisOk(query.z))
+        {
+            query.z = 0.0f;
+        }
+        if (const auto* mesh = PChar->loc.zone->navMesh(); mesh != nullptr)
+        {
+            if (const auto near = mesh->findClosestValidPoint(query); near && charsPosOk(*near))
+            {
+                take(near->x, near->y, near->z);
+                if (charsPosOk(PChar->loc.p))
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    // bot.home is rewritten from loc.p when this character enters a zone, so it is this zone's anchor.
+    if (const auto* bot = missionBot(PChar->id); bot != nullptr && PChar->loc.zone != nullptr && charsPosOk(bot->home))
+    {
+        take(bot->home.x, bot->home.y, bot->home.z);
+        if (charsPosOk(PChar->loc.p))
+        {
+            return;
+        }
+    }
+
+    const auto& home = PChar->profile.home_point;
+    if (PChar->loc.zone != nullptr && home.destination == PChar->getZone())
+    {
+        take(home.p.x, home.p.y, home.p.z);
+        if (charsPosOk(PChar->loc.p))
+        {
+            return;
+        }
+    }
+    take(0.0f, 0.0f, 0.0f);
+}
+
 namespace
 {
 
@@ -343,8 +449,14 @@ void sendAction(Bot& bot, PacketSystem& packets, const GP_CLI_COMMAND_ACTION_ACT
     send(bot, packets, *packet);
 }
 
+// An invite that was not accepted is not asked again for 10 minutes. The hold outlives the recruit.
+void noteInviteAsked(const std::string& name, timer::time_point now);
+void noteInviteAccepted(const std::string& name);
+
 void acceptInvite(Bot& bot, PacketSystem& packets)
 {
+    // They joined. A later leave (band, leader away) can be asked again.
+    noteInviteAccepted(bot.name);
     if (auto* PChar = bot.entity(); PChar != nullptr && PChar->loc.zone != nullptr)
     {
         bot.joinedFrom = PChar->getZone();
@@ -405,6 +517,11 @@ void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 t
         return;
     }
     solicit(bot, packets, charId, targId, PartyKind::Party);
+    // A bot who does not accept is not asked again for 10 minutes. Recorded when the invite goes out.
+    if (auto* PTarget = zoneutils::GetChar(charId); PTarget != nullptr && isPoolChar(PTarget->id))
+    {
+        noteInviteAsked(PTarget->getName(), timer::now());
+    }
 }
 
 // Only the party leader may take the party out of an alliance (0x06f_group_leave.cpp).
@@ -676,9 +793,9 @@ auto pathNear(CCharEntity* PChar, const position_t& pos, const float within) -> 
     }
     const auto* mesh = navMeshOf(PChar);
     const auto  near = mesh != nullptr ? mesh->findClosestValidPoint(pos) : std::nullopt;
-    if (near && !positionOk(*near))
+    if (near && !charsPosOk(*near))
     {
-        noteBadPosition(PChar, *near, "navmesh");
+        noteSavePosition(PChar->getName(), PChar->id, *near, static_cast<uint16>(PChar->getZone()), "navmesh");
         return false;
     }
     return near && distance(*near, pos) > 0.5f && start(*near);
@@ -693,10 +810,11 @@ void stepSafely(CCharEntity* PChar, const position_t& pos)
     if (position_t reached{}; mesh != nullptr && mesh->moveAlongSurface(PChar->loc.p, pos, reached))
     {
         // moveAlongSurface then getPolyHeight. A zero-length off-mesh link makes that height NaN,
-        // and a bad poly can come back huge. StepTo would write it onto loc.p, and the next zone save fails.
-        if (!positionOk(reached))
+        // and a bad poly can come back huge or just past the chars.pos_y column. StepTo would write
+        // it onto loc.p, and the next zone save fails.
+        if (!charsPosOk(reached))
         {
-            noteBadPosition(PChar, reached, "navmesh");
+            noteSavePosition(PChar->getName(), PChar->id, reached, static_cast<uint16>(PChar->getZone()), "navmesh");
             return;
         }
         if (distance(reached, PChar->loc.p) > 0.1f)
@@ -707,17 +825,17 @@ void stepSafely(CCharEntity* PChar, const position_t& pos)
     }
     if (const auto back = mesh != nullptr ? mesh->findClosestValidPoint(PChar->loc.p) : std::nullopt)
     {
-        if (!positionOk(*back))
+        if (!charsPosOk(*back))
         {
-            noteBadPosition(PChar, *back, "unstuck");
+            noteSavePosition(PChar->getName(), PChar->id, *back, static_cast<uint16>(PChar->getZone()), "unstuck");
             return;
         }
         path.WarpTo(*back, 0.0f);
         return;
     }
-    if (!positionOk(pos))
+    if (!charsPosOk(pos))
     {
-        noteBadPosition(PChar, pos, "navmesh");
+        noteSavePosition(PChar->getName(), PChar->id, pos, static_cast<uint16>(PChar->getZone()), "navmesh");
         return;
     }
     path.StepTo(pos, true);
@@ -743,6 +861,9 @@ void moveToSpot(CCharEntity* PChar, const position_t& spot, const timer::time_po
     if (path.IsFollowingPath())
     {
         path.FollowPath(tick);
+        // FollowPath copies each waypoint's y onto the character. A bad poly height is not finite
+        // or sits outside the chars column, and the next zone save would fail.
+        scrubPosition(PChar, "path");
     }
 }
 
@@ -1195,18 +1316,18 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
     if (distance(PChar->loc.p, PLeader->loc.p) > kRegroupDistance)
     {
         // Behind the leader, on the navmesh: the spot behind them can be inside a wall.
-        if (!positionOk(PLeader->loc.p))
+        if (!charsPosOk(PLeader->loc.p))
         {
-            noteBadPosition(PChar, PLeader->loc.p, "follow");
+            noteSavePosition(PChar->getName(), PChar->id, PLeader->loc.p, static_cast<uint16>(PChar->getZone()), "follow");
             return;
         }
         PChar->PAI->PathFind->WarpTo(PLeader->loc.p, kFollowDistance);
         const auto* mesh = navMeshOf(PChar);
         if (const auto onMesh = mesh != nullptr ? mesh->findClosestValidPoint(PChar->loc.p) : std::nullopt; onMesh && distance(*onMesh, PChar->loc.p) > 1.0f)
         {
-            if (!positionOk(*onMesh))
+            if (!charsPosOk(*onMesh))
             {
-                noteBadPosition(PChar, *onMesh, "unstuck");
+                noteSavePosition(PChar->getName(), PChar->id, *onMesh, static_cast<uint16>(PChar->getZone()), "unstuck");
                 return;
             }
             PChar->PAI->PathFind->WarpTo(*onMesh, 0.0f);
@@ -1344,6 +1465,7 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     if (path.IsFollowingPath())
     {
         path.FollowPath(tick);
+        scrubPosition(PChar, "path");
         return;
     }
 
@@ -1359,6 +1481,7 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
         if (path.RoamAround(bot.home, kWanderRadius, 1, 3))
         {
             path.FollowPath(tick);
+            scrubPosition(PChar, "path");
         }
         return;
     }
@@ -1404,6 +1527,7 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     if (path.PathAround(spots[xirand::GetRandomNumber<std::size_t>(spots.size())], 2.5f))
     {
         path.FollowPath(tick);
+        scrubPosition(PChar, "path");
     }
 }
 
@@ -1520,6 +1644,7 @@ void keepRange(CCharEntity* PChar, CBattleEntity* PTarget, const float range, co
         if (path.IsFollowingPath())
         {
             path.FollowPath(tick);
+            scrubPosition(PChar, "path");
         }
         else
         {
@@ -1767,6 +1892,30 @@ std::map<uint32, TableStay> tableStays;
 std::set<uint32>               bandLeft;   // leave packet already sent; the party list has not dropped them yet
 std::map<uint32, PartyRecruit> recruits;
 std::map<uint32, timer::time_point> leadCooldown;
+
+// By invitee name, so a new recruit (this leader or another) does not ask a no-show again.
+// inviteAskedAt is the send time. It becomes a 10 minute hold only when they never accept.
+std::map<std::string, timer::time_point> inviteAskedAt;
+std::map<std::string, timer::time_point> inviteBackoffUntil;
+
+void noteInviteAsked(const std::string& name, const timer::time_point now)
+{
+    if (name.empty())
+    {
+        return;
+    }
+    if (const auto hold = inviteBackoffUntil.find(name); hold != inviteBackoffUntil.end() && now < hold->second)
+    {
+        return;
+    }
+    inviteAskedAt[name] = now;
+}
+
+void noteInviteAccepted(const std::string& name)
+{
+    inviteAskedAt.erase(name);
+    inviteBackoffUntil.erase(name);
+}
 
 void endHeadOut(Bot& bot, CCharEntity* PChar)
 {
@@ -5826,6 +5975,27 @@ auto walkZoneHeld(CCharEntity* PChar, const xi::ZoneId dest, const char* source)
     return zoneLoopBlocked(PChar, dest, source);
 }
 
+// True while this name should not be invited: the ask is still open, or a no-show is inside 10 minutes.
+// Accepting clears both, so a member who then leaves can be asked again.
+auto inviteCooling(const std::string& name, const timer::time_point now) -> bool
+{
+    constexpr auto kAnswer = std::chrono::seconds(20);
+    if (const auto asked = inviteAskedAt.find(name); asked != inviteAskedAt.end() && now - asked->second >= kAnswer)
+    {
+        inviteBackoffUntil[name] = now + std::chrono::minutes(10);
+        inviteAskedAt.erase(asked);
+    }
+    if (const auto hold = inviteBackoffUntil.find(name); hold != inviteBackoffUntil.end())
+    {
+        if (now < hold->second)
+        {
+            return true;
+        }
+        inviteBackoffUntil.erase(hold);
+    }
+    return inviteAskedAt.contains(name);
+}
+
 // A bot on a zone-line or warp walk gets one navmesh path query a second. FollowPath between those
 // is the cached plan. Everyone else, including follow and combat with the move switches off, is unchanged.
 auto meshDue(const uint32 id, const timer::time_point tick) -> bool
@@ -5865,6 +6035,7 @@ void moveToward(CCharEntity* PChar, const position_t& pos, const float within, c
     if (path.IsFollowingPath())
     {
         path.FollowPath(tick);
+        scrubPosition(PChar, "path");
     }
 }
 
@@ -7077,13 +7248,15 @@ auto keepPosition(CCharEntity* PChar, position_t& pos, xi::ZoneId& zone, const c
     {
         return false;
     }
-    if (positionOk(pos))
+    // positionOk is the ±100000 walk check. A saved y has to fit the chars column, or the handoff
+    // and the zone save both refuse a height that check still allows.
+    if (charsPosOk(pos))
     {
         return true;
     }
     noteBadPosition(PChar, pos, source);
     const auto& home = PChar->profile.home_point;
-    if (!positionOk(home.p))
+    if (!charsPosOk(home.p))
     {
         return false;
     }
@@ -7365,6 +7538,27 @@ void leaveParty(Bot& bot, PacketSystem& packets)
         leaveOrBreakUp(bot, packets, false);
         bot.wearCheck = true;
     }
+}
+
+auto holdsCohortParty(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    const auto side = botCohort(bot);
+    if (side == 0 || PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->members.size() < 2)
+    {
+        return false;
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member == nullptr || member == PChar || member->objtype != TYPE_PC || !isPoolChar(member->id))
+        {
+            continue;
+        }
+        if (poolCohort(member->id) == side)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 void leaveAlliance(Bot& bot, PacketSystem& packets)
@@ -9390,8 +9584,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A bot's alliance invite is accepted only from the same cohort, and only while KEY_ALLIANCE is on.
         // A real player's invite is unchanged. Trusts still have to clear before the accept below.
         bool cohortOk = true;
-        // A mission trip, or a Gobbiebag walk, is not recruited into a bot party. A real player's invite still lands.
-        if (bot.mission || bot.bag || bot.bagSeek != 0)
+        // A mission, hourglass, or Gobbiebag trip is not recruited into a bot party. A real player's invite still lands.
+        if (bot.mission || bot.hourglass || bot.bag || bot.bagSeek != 0)
         {
             if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); PFrom != nullptr && isPoolChar(PFrom->id))
             {

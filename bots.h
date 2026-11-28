@@ -1586,6 +1586,8 @@ auto farmSupplyZone(CCharEntity* PChar, uint16 itemId) -> std::optional<xi::Zone
 auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot>;   // a loaded, safe HELM point that yields it
 void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
 void leaveParty(Bot& bot, PacketSystem& packets);
+// True when this bot is in a party with another member of the same cohort. Solo errands do not pull them out.
+auto holdsCohortParty(const Bot& bot, const CCharEntity* PChar) -> bool;
 void leaveAlliance(Bot& bot, PacketSystem& packets); // party leader only: 0x06F Kind Alliance, the party stays
 void disbandParty(Bot& bot, PacketSystem& packets); // leader breaks the party up; anyone else just leaves
 void sendAllianceInvite(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // 0x06E Kind Alliance, the same solicit as a party invite
@@ -1787,8 +1789,12 @@ auto walkZoneHeld(CCharEntity* PChar, xi::ZoneId dest, const char* source) -> bo
 
 // Finite, and each axis inside ±100000. chars.pos_y is float(7,3); a NaN or a huge y fails that UPDATE.
 auto positionOk(const position_t& pos) -> bool;
+// Finite and inside the chars.pos_* column, float(7,3), about ±9999.999. Wider values fail the UPDATE.
+auto charsPosOk(const position_t& pos) -> bool;
 // Once per bot per source: `bots: <name> bad position <x,y,z> from <source>`.
 void noteBadPosition(CCharEntity* PChar, const position_t& pos, const char* source);
+// Once per bot per hour: `bots: <name> bad position <x> <y> <z> in <zone> from <caller>`.
+void noteSavePosition(const std::string& name, uint32 charId, const position_t& pos, uint16 zone, const char* caller);
 // Bad pos: log once and replace pos (and zone, when the home point names one) with the home point.
 // False when the home point is unusable too, so the caller must not write the position.
 auto keepPosition(CCharEntity* PChar, position_t& pos, xi::ZoneId& zone, const char* source) -> bool;
@@ -1848,6 +1854,9 @@ auto recruitLeaderIds() -> std::vector<uint32>;
 auto recruitByLeader(uint32 leaderId) -> PartyRecruit*;
 auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*; // this leader, or the party's, retargeted when the lead moves
 void recruitInvited(uint32 leaderId, timer::time_point now);
+// True while this name was just invited, or did not accept and is inside the 10 minute hold.
+// The hold is by name and outlives the recruit. Accepting clears it.
+auto inviteCooling(const std::string& name, timer::time_point now) -> bool;
 void askHeadOut(CCharEntity* PMember); // a real player's "head out": leave for a camp even under six
 
 // bot_move.cpp

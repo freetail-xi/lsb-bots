@@ -299,7 +299,7 @@ auto spotNear(const xi::ZoneId zone, const position_t& around, const float minRa
         for (int attempt = 0; attempt < 8; ++attempt)
         {
             if (const auto spot = PZone->navMesh()->findRandomPosition(around, maxRadius);
-                spot && positionOk(*spot) && distance(*spot, around) >= minRadius)
+                spot && charsPosOk(*spot) && distance(*spot, around) >= minRadius)
             {
                 auto pos     = *spot;
                 pos.rotation = xirand::GetRandomNumber<uint8>(255);
@@ -307,7 +307,7 @@ auto spotNear(const xi::ZoneId zone, const position_t& around, const float minRa
             }
         }
     }
-    return positionOk(around) ? around : position_t{};
+    return charsPosOk(around) ? around : position_t{};
 }
 
 // A real player (not a pool bot, and not in a Mog House) standing within leeway of pos.
@@ -398,7 +398,18 @@ auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
 void placeAt(const uint32 charId, const Place& place)
 {
     // (0,0,0) is no real spot: a mob or pool row without a position. Keep wherever the character already is.
-    if (!positionOk(place.pos) || (place.pos.x == 0.0f && place.pos.z == 0.0f))
+    // chars.pos_y is float(7,3). A navmesh height can be finite and still out of that column.
+    if (!charsPosOk(place.pos))
+    {
+        std::string name = std::to_string(charId);
+        if (const auto rset = db::preparedStmt("SELECT charname FROM chars WHERE charid = ? LIMIT 1", charId); rset && rset->next() && !rset->isNull("charname"))
+        {
+            name = rset->get<std::string>("charname");
+        }
+        noteSavePosition(name, charId, place.pos, static_cast<uint16>(place.zone), "placeAt");
+        return;
+    }
+    if (place.pos.x == 0.0f && place.pos.z == 0.0f)
     {
         ShowWarningFmt("bots: char {} not placed in zone {} at {:.1f},{:.1f},{:.1f} (no real spot)", charId, static_cast<uint16>(place.zone), place.pos.x,
                        place.pos.y, place.pos.z);
@@ -451,10 +462,29 @@ auto homeSpot(const xi::ZoneId zone) -> std::optional<position_t>
 
 void placeAtHome(const uint32 charId)
 {
-    db::preparedStmt("UPDATE chars c JOIN bot_pool b ON b.charid = c.charid "
-                     "SET c.pos_zone = b.zone, c.pos_prevzone = b.zone, c.pos_x = b.pos_x, c.pos_y = b.pos_y, c.pos_z = b.pos_z, "
-                     "c.pos_rot = b.pos_rot, c.moghouse = 0, c.boundary = 0 WHERE c.charid = ? AND (b.pos_x <> 0 OR b.pos_z <> 0)",
-                     charId);
+    // bot_pool.pos_y is a plain float. Copying it straight into chars fails when it is NaN or past float(7,3).
+    const auto rset = db::preparedStmt("SELECT c.charname, b.zone, b.pos_x, b.pos_y, b.pos_z, b.pos_rot FROM bot_pool b "
+                                       "JOIN chars c ON c.charid = b.charid WHERE b.charid = ? AND (b.pos_x <> 0 OR b.pos_z <> 0) LIMIT 1",
+                                       charId);
+    if (!rset || !rset->next())
+    {
+        return;
+    }
+    position_t pos{};
+    pos.x        = rset->get<float>("pos_x");
+    pos.y        = rset->get<float>("pos_y");
+    pos.z        = rset->get<float>("pos_z");
+    pos.rotation = rset->get<uint8>("pos_rot");
+    const auto zone = rset->get<uint16>("zone");
+    if (!charsPosOk(pos))
+    {
+        const auto name = rset->isNull("charname") ? std::to_string(charId) : rset->get<std::string>("charname");
+        noteSavePosition(name, charId, pos, zone, "placeAtHome");
+        return;
+    }
+    db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
+                     "WHERE charid = ?",
+                     zone, zone, pos.x, pos.y, pos.z, pos.rotation, charId);
 }
 
 // Zones with real players in them, each with the highest of their levels.
