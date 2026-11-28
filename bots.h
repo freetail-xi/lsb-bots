@@ -1297,6 +1297,7 @@ struct FishTrip
     int32             reelPara2{}; // the fish's special, and only on a success
     bool              broke{};
     timer::time_point until{};
+    timer::time_point restockAt{}; // a vendor trip started here; until moves forward by that wait
     timer::time_point next{};
     bool              guide{};      // this trip came from FISH_GUIDE
     uint16            guideFish{};  // the guide's fish, for the log
