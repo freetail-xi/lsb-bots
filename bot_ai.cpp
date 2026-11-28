@@ -11708,10 +11708,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     // Idle, and no mob within threat range has this bot as its battle target. The scan cannot change that decision.
     // A party, a recruit, or an endgame runner still continues, and still scans: a mob on a member is not this bot's hate list.
+    // A citizen on a trip is not idle. standIdle here would freeze the walk until a player entered the zone.
     const auto* recIdle       = recruitFor(PChar);
     const bool  holdGatherNow = recIdle != nullptr && !recIdle->atCamp && bot.returnUntil == timer::time_point{};
     const bool  idleNow       = !active && !keyGather && !holdGatherNow && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass &&
-                          !bot.mission && !bot.bag && bot.bagSeek == 0;
+                          !bot.mission && !bot.bag && bot.bagSeek == 0 && !citizenTripActive(bot.charId);
     const bool struck = underAttack(PChar);
     if (idleNow && !struck && bot.focusTarget == 0 && !company.player && PChar->PParty == nullptr && recIdle == nullptr && !bot.egFarm && !bot.zoneLoopDrop &&
         !(endgameBot(bot) && (missionsOn() || hourglassOn() || playerBagsOn() || playerJobsOn())))
@@ -12011,8 +12012,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
     // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
+    // A citizen trip is exempt too, or routeToZone never advances through an empty field.
     if (ownMove && !virtueBack && !active && !keyGather && !holdGather && !bot.partyMeet && !haremHunt && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
-        bot.bagSeek == 0 && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
+        bot.bagSeek == 0 && !citizenTripActive(bot.charId) && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         standIdle();
         return;

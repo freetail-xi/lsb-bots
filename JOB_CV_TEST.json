@@ -1,0 +1,23 @@
+{
+  "name": "citizen visits another city",
+  "note": "Before the run: CITIZENS at least 2, CITIZEN_TRAVEL on, CITIZEN_TRAVEL_HOURS 1, CITIZEN_TRAVEL_MAX 2, CITIZEN_ZONE 230. MOVE_MISSIONS and MOVE_WARPS on (FRESH_START forces both). HOMEPOINT_TELEPORT is 1 and modules/init.txt does not load modules/custom/lua/homepoint.lua. The citizens are the lowest char ids, logged into Southern San d'Oria because Ddd is on this map. At least one of them has a home point registered in Bastok Markets, Windurst Woods, or Lower Jeuno, and enough gil for that warp. The first start is (charId % 48 + 1) / 48 of an hour after login, so the soonest is 75 seconds and the latest is the full hour, then the walk to the crystal. The visits line is arrival. The return line is after a stay of 10 to 20 minutes plus the walk home. With CITIZEN_TRAVEL off, neither line is logged.",
+  "vars": {
+    "me": "Ddd"
+  },
+  "steps": [
+    {
+      "name": "a citizen arrives in another city",
+      "do": "server_log",
+      "expect": "bots: .+ \\(citizen\\) visits .+",
+      "timeout": 5400,
+      "on_fail": "stop"
+    },
+    {
+      "name": "that citizen comes home",
+      "do": "server_log",
+      "expect": "bots: .+ \\(citizen\\) returns home",
+      "timeout": 2400,
+      "on_fail": "stop"
+    }
+  ]
+}

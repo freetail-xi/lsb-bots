@@ -584,6 +584,25 @@ inline auto citizenJeuno() -> uint32
     return settingOr<uint32>("bots.CITIZEN_JEUNO", 0);
 }
 
+// Citizens visit other cities. false leaves every citizen in their home zone.
+inline auto citizenTravelOn() -> bool
+{
+    return settingOr<bool>("bots.CITIZEN_TRAVEL", false);
+}
+
+// Real hours between one citizen's trips. 0 keeps the default of 4.
+inline auto citizenTravelHours() -> uint32
+{
+    const auto hours = settingOr<uint32>("bots.CITIZEN_TRAVEL_HOURS", 4);
+    return hours == 0 ? 4 : hours;
+}
+
+// How many citizens of one home city may be away at once. 0 lets none leave.
+inline auto citizenTravelMax() -> uint32
+{
+    return settingOr<uint32>("bots.CITIZEN_TRAVEL_MAX", 3);
+}
+
 inline auto anyCohortOn() -> bool
 {
     return keyBotsOn() || jpBotsOn() || windyBotsOn() || haremOn();
@@ -2505,7 +2524,19 @@ auto matListed(CCharEntity* PChar, uint16 itemId) -> bool; // AH_BUY, AH_BUY_MAT
 auto citizenIds(const std::vector<PoolEntry>& pool) -> std::set<uint32>; // lowest char ids, at most CITIZENS
 void placeCitizen(uint32 charId);                                        // CITIZEN_ZONE, beside a named NPC
 void noteCitizenLogin(uint32 charId);
+void noteCitizenLogout(uint32 charId); // drop the trip and its route; a citizen who has left does not hold a slot
+// None is between visits. Go and Back are the walks; Stay is the time in the other city.
+enum class CitizenTrip : uint8
+{
+    None,
+    Go,
+    Stay,
+    Back,
+};
+auto citizenTripPhase(uint32 charId) -> CitizenTrip;
+auto citizenTripActive(uint32 charId) -> bool; // Go, Stay, or Back: an empty zone must not freeze the walk
 void citizenAct(Bot& bot, PacketSystem& packets, timer::time_point tick);
+auto citizenVisitNote(const Bot& bot) -> std::string; // empty unless this citizen is on a trip
 void citizenSkip(Bot& bot); // PATH_GUARD: give up the current stop and pick another
 void citizenPause(Bot& bot); // a player left the zone: the next walk is staggered again
 void declineInvite(Bot& bot, PacketSystem& packets);
