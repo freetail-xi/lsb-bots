@@ -195,7 +195,10 @@ namespace
 struct MobAim
 {
     // Closest living mob that currently has this character as its battle target.
+    // Aggro sets a target before Attack, which is what mobTargetsChar wants.
     std::unordered_map<const void*, std::unordered_map<uint32, position_t>> ids;
+    // Someone an engaged mob is actually in Attack on. The rest rule used IsEngaged.
+    std::unordered_map<const void*, std::unordered_set<uint32>>             engaged;
     std::unordered_set<const void*>                                         ready;
 };
 
@@ -211,6 +214,7 @@ void clearMobTargets()
 {
     auto& aim = mobAim();
     aim.ids.clear();
+    aim.engaged.clear();
     aim.ready.clear();
 }
 
@@ -225,11 +229,16 @@ void noteMobTarget(const void* zone, CMobEntity* PMob)
     {
         return;
     }
-    auto&       at    = mobAim().ids[zone];
-    const auto  found = at.find(target->id);
+    auto&      aim   = mobAim();
+    auto&      at    = aim.ids[zone];
+    const auto found = at.find(target->id);
     if (found == at.end() || distance(target->loc.p, PMob->loc.p) < distance(target->loc.p, found->second))
     {
         at[target->id] = PMob->loc.p;
+    }
+    if (PMob->PAI != nullptr && PMob->PAI->IsEngaged())
+    {
+        aim.engaged[zone].insert(target->id);
     }
 }
 
@@ -663,11 +672,28 @@ auto partner(CCharEntity* PChar, uint32& id, CCharEntity* PLeader) -> CCharEntit
 
 auto inParty(const CCharEntity* PChar, const CBattleEntity* PEntity) -> bool
 {
+    if (PChar == nullptr || PEntity == nullptr)
+    {
+        return false;
+    }
     if (PEntity == PChar)
     {
         return true;
     }
-    return PChar->PParty != nullptr && std::ranges::contains(withTrusts(PChar), PEntity);
+    // The same set withTrusts builds, without a vector per mob on the combat walk.
+    if (PEntity->objtype == TYPE_TRUST && PEntity->PMaster == PChar)
+    {
+        return true;
+    }
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    if (PEntity->PParty == PChar->PParty)
+    {
+        return true;
+    }
+    return PEntity->objtype == TYPE_TRUST && PEntity->PMaster != nullptr && PEntity->PMaster->PParty == PChar->PParty;
 }
 
 // A fight already started, hate already recorded, or a mob that has this character as its battle
@@ -1877,19 +1903,45 @@ auto healWake(CCharEntity* PChar) -> CBattleEntity*
 }
 
 // A live engaged mob is on someone in this party. A tick with no target of our own is not "out of combat" while this is true.
+// The engaged set is the zone's one walk this tick (profiledMobs), not a second walk per bot.
 auto partyFighting(CCharEntity* PChar) -> bool
 {
-    if (PChar->loc.zone == nullptr)
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
     {
         return false;
     }
-    bool on = false;
-    PChar->loc.zone->ForEachMob(
-        [&](CMobEntity* PMob)
+    if (!mobTargetsReady(PChar->loc.zone))
+    {
+        profiledMobs(PChar->loc.zone, [](CMobEntity*) {});
+    }
+    const auto zone = mobAim().engaged.find(PChar->loc.zone);
+    if (zone == mobAim().engaged.end())
+    {
+        return false;
+    }
+    if (zone->second.contains(PChar->id))
+    {
+        return true;
+    }
+    for (const auto* trust : PChar->PTrusts)
+    {
+        if (trust != nullptr && zone->second.contains(trust->id))
         {
-            on = on || (PMob->isAlive() && PMob->PAI != nullptr && PMob->PAI->IsEngaged() && inParty(PChar, PMob->GetBattleTarget()));
-        });
-    return on;
+            return true;
+        }
+    }
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* member : withTrusts(PChar))
+    {
+        if (member != nullptr && member != PChar && zone->second.contains(member->id))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // /heal when MP is at or below REST_MP_PCT, or when HP is low, once the leader has stopped. Stand when both are full.
@@ -1901,6 +1953,7 @@ auto partyFighting(CCharEntity* PChar) -> bool
 // still stands them so they can follow. A pull never reaches here. A fight is restInFight, and think returns before this.
 auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick) -> bool
 {
+    tickprof::Span span(tickprof::Part::Rest);
     const bool resting = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
     if (!resting)
     {
@@ -1990,24 +2043,24 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
     return false;
 }
 
-// The mob this bot is fighting, or any other live mob, is on this bot.
+// The mob this bot is fighting, or any other live engaged mob, is on this bot.
+// Other mobs come from the zone's one target walk this tick, not a walk per caster.
 auto targetedInFight(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
 {
     if (PTarget != nullptr && PTarget->GetBattleTarget() == PChar)
     {
         return true;
     }
-    if (PChar->loc.zone == nullptr)
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
     {
         return false;
     }
-    bool on = false;
-    PChar->loc.zone->ForEachMob(
-        [&](CMobEntity* PMob)
-        {
-            on = on || (PMob->isAlive() && PMob->PAI != nullptr && PMob->PAI->IsEngaged() && PMob->GetBattleTarget() == PChar);
-        });
-    return on;
+    if (!mobTargetsReady(PChar->loc.zone))
+    {
+        profiledMobs(PChar->loc.zone, [](CMobEntity*) {});
+    }
+    const auto zone = mobAim().engaged.find(PChar->loc.zone);
+    return zone != mobAim().engaged.end() && zone->second.contains(PChar->id);
 }
 
 // In a fight, a magic user with no pet out sits once MP drops below REST_FIGHT_MP_PCT and stays down until it reaches
@@ -2017,6 +2070,7 @@ auto targetedInFight(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
 // Out of a fight, rest() is unchanged (30% or less, then until full).
 auto restInFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEntity* PTarget) -> bool
 {
+    tickprof::Span span(tickprof::Part::Rest);
     const bool resting = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
     if (!resting)
     {
@@ -9208,11 +9262,15 @@ auto playerLeadOf(CCharEntity* PChar) -> std::optional<RealLead>
     {
         LeadRow row;
         row.at          = now;
-        const auto rset = db::preparedStmt("SELECT chars.charid, chars.charname, chars.pos_zone, chars.pos_x, chars.pos_y, chars.pos_z, chars.pos_rot "
-                                           "FROM accounts_parties "
-                                           "JOIN chars ON chars.charid = accounts_parties.charid "
-                                           "WHERE accounts_parties.partyid = ? AND (accounts_parties.partyflag & ?) != 0 LIMIT 1",
-                                           partyId, PARTY_LEADER);
+        const auto rset = ([&]
+                           {
+                               bots::BotDbTimer t;
+                               return db::preparedStmt("SELECT chars.charid, chars.charname, chars.pos_zone, chars.pos_x, chars.pos_y, chars.pos_z, chars.pos_rot "
+                                                       "FROM accounts_parties "
+                                                       "JOIN chars ON chars.charid = accounts_parties.charid "
+                                                       "WHERE accounts_parties.partyid = ? AND (accounts_parties.partyflag & ?) != 0 LIMIT 1",
+                                                       partyId, PARTY_LEADER);
+                           }());
         if (rset && rset->rowsCount() && rset->next())
         {
             row.id           = rset->get<uint32>("charid");
@@ -9537,6 +9595,7 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
 
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
 {
+    tickprof::Gap gap;
     [[maybe_unused]] const EventScope eventThink(bot, tick);
     flushInteractions(tick);
     lootPassCensus(tick);
@@ -9544,6 +9603,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     auto* PChar = bot.entity();
     // A path step last tick can leave a NaN or a huge y. Fix it before a homepoint or a zone-out saves chars.
     repairPosition(PChar, "stood");
+    // Idle starts here, after the once-per-tick upkeep, so that work is not booked as idle.
+    // A bot who keeps going still counts it in the gap, which starts at the top of think.
     const auto idleBegan   = tickprof::clock();
     const auto idleCovered = tickprof::coverNs();
 
@@ -10724,9 +10785,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.dynamisEntered = 0;
     }
 
-    // The same stand the idle return below takes. Idle time is this think minus spans already in another section.
+    // The same stand the idle return below takes. Idle starts after the once-per-tick upkeep, not at the gap.
     const auto standIdle = [&]()
     {
+        gap.claimIdle();
         tickprof::addIdleSince(idleBegan, idleCovered);
         if (bot.citizen)
         {

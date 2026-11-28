@@ -1051,6 +1051,7 @@ auto skillRank(const xi::SkillType* prefer, const uint8 count, const xi::SkillTy
 // A lower price, then the nearer counter, breaks a tie. A slightly stronger weapon in another nation does not win.
 auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, const xi::SkillType* prefer, const uint8 preferCount) -> WeaponOffer
 {
+    tickprof::Span span(tickprof::Part::Gear);
     if (PChar == nullptr || job == 0)
     {
         return { 0, "no vendor" };
@@ -1127,6 +1128,7 @@ auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, con
 // Cheapest armour a vendor sells for each empty body slot. One trip buys what a single vendor covers.
 auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
 {
+    tickprof::Span span(tickprof::Part::Gear);
     std::vector<ShopBuy> wants;
     if (PChar == nullptr)
     {

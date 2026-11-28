@@ -779,8 +779,8 @@ class BotModule : public CPPModule
                     if (bots::tickprof::on)
                     {
                         const auto p = bots::tickprof::takeMs(ticks);
-                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f}",
-                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db);
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f}",
+                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet);
                     }
                     else
                     {
@@ -1065,6 +1065,8 @@ class BotModule : public CPPModule
                     bots::noteEvent(bot, fmt::format("logged in at {}", bots::prettyName(PChar->loc.zone->getName())));
                 }
 
+                {
+                bots::tickprof::Span upkeep(bots::tickprof::Part::Upkeep);
                 bots::reviewJob(bot);
                 bool prepared = false;
                 if ((PChar->GetMLevel() != bot.preparedLevel || bot.regear) && !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr)
@@ -1121,6 +1123,7 @@ class BotModule : public CPPModule
                 timed("sort", [&] { bots::sortBags(bot, *packets_, now); });
                 timed("restock", [&] { bots::restock(bot, lua, now); });
                 timed("linkshell", [&] { bots::linkshellUpkeep(bot, lua, now); });
+                }
                 // ACTIVE_EVERYWHERE (test): every bot plays as if a real player were in its zone, to measure what that costs.
                 // SOLO_ACTIVE: a bot below SOLO_BELOW, alone in a starting area, hunts with nobody else in the zone.
                 const bool soloHere = soloActive && soloBelow > 0 && !bot.citizen && !bot.withPlayer && PChar->PParty == nullptr &&
@@ -1527,6 +1530,7 @@ class BotModule : public CPPModule
     // The band is the leader's level at the start. A new party starts only at that gathering spot.
     void formParties()
     {
+        bots::tickprof::Span span(bots::tickprof::Part::Meet);
         if (!settings::get<bool>("bots.BOT_PARTIES"))
         {
             return;
@@ -1631,14 +1635,23 @@ class BotModule : public CPPModule
         };
         // Key bots only party with key bots. JP bots only party with JP bots. Normal bots only party with normal bots.
         // A real player is none of those, so this filter does not apply to them.
+        // Built once per pass. eligible() asks this for every candidate of every recruiting party.
+        std::map<uint32, uint8> sideOf;
+        if (bots::anyCohortOn())
+        {
+            for (const auto& one : online_)
+            {
+                sideOf.emplace(one.charId, bots::botCohort(one));
+            }
+        }
         const auto sameSide = [&](const bots::Bot& candidate, const uint32 leaderId) -> bool
         {
             if (!bots::anyCohortOn())
             {
                 return true;
             }
-            const auto leader = std::ranges::find_if(online_, [&](const bots::Bot& bot) { return bot.charId == leaderId; });
-            return leader != online_.end() && bots::botCohort(*leader) == bots::botCohort(candidate);
+            const auto leader = sideOf.find(leaderId);
+            return leader != sideOf.end() && leader->second == bots::botCohort(candidate);
         };
         // Same zone as this bot, and that party would still invite them. Left for it, not pulled across zones.
         const auto held = [&](const bots::Bot& candidate, const uint32 exceptId) -> bool

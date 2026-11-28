@@ -209,6 +209,7 @@ auto namesOf(const harem::Nm& nm) -> std::vector<std::string>
     return names;
 }
 
+// Live sight. A hunt reads this every tick. pickIndex uses sightCached.
 auto sightOf(CCharEntity* PChar, const harem::Nm& nm) -> Sight
 {
     Sight sight;
@@ -259,6 +260,43 @@ auto sightOf(CCharEntity* PChar, const harem::Nm& nm) -> Sight
                              sight.liveId = mob->id;
                          }
                      });
+    return sight;
+}
+
+// Claim depends on whose party is looking. Two leaders do not share one answer.
+// Only a pick uses this. A hunt has to see a kill, a pop, or a claim on the same tick.
+auto sightCached(CCharEntity* PChar, const harem::Nm& nm) -> Sight
+{
+    const auto now = timer::now();
+    const auto key = std::pair<const harem::Nm*, uint32>{ &nm, PChar != nullptr ? PChar->id : 0u };
+    static std::map<std::pair<const harem::Nm*, uint32>, std::pair<timer::time_point, Sight>> cached;
+    static timer::time_point                                                                  swept;
+    if (swept == timer::time_point{} || now >= swept + std::chrono::seconds(2))
+    {
+        swept = now;
+        for (auto it = cached.begin(); it != cached.end();)
+        {
+            if (now >= it->second.first + std::chrono::seconds(2))
+            {
+                it = cached.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
+    if (const auto it = cached.find(key); it != cached.end())
+    {
+        return it->second.second;
+    }
+    // An unloaded zone is not an answer. Caching it would hide the mobs when the zone loads.
+    if (zoneutils::GetZone(static_cast<xi::ZoneId>(nm.zone)) == nullptr)
+    {
+        return {};
+    }
+    const auto sight = sightOf(PChar, nm);
+    cached[key] = { now, sight };
     return sight;
 }
 
@@ -672,30 +710,83 @@ auto stillLeads(const uint32 leader) -> bool
     return true;
 }
 
+// Folded NM names in each zone, built once. The death scan matches these and does not copy every mob name.
+auto wantedByZone() -> const std::map<uint16, std::vector<std::string>>&
+{
+    static const auto held = []
+    {
+        std::map<uint16, std::vector<std::string>> out;
+        for (const auto& nm : harem::kNms)
+        {
+            auto&          list = out[nm.zone];
+            const auto     name = fold(nm.name);
+            if (std::ranges::find(list, name) == list.end())
+            {
+                list.push_back(name);
+            }
+        }
+        return out;
+    }();
+    return held;
+}
+
+auto foldedEqual(const std::string& mobName, const std::string& folded) -> bool
+{
+    if (mobName.size() != folded.size())
+    {
+        return false;
+    }
+    for (std::size_t i = 0; i < mobName.size(); ++i)
+    {
+        auto c = static_cast<unsigned char>(mobName[i]);
+        if (c == '_')
+        {
+            c = ' ';
+        }
+        if (std::tolower(c) != static_cast<unsigned char>(folded[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Any death of a named mob, including one a real player landed, opens the next ask window.
+// One pass of the loaded NM zones every few seconds. A death opens the window a moment later.
 void noteDeaths()
 {
-    std::set<uint16>                         scanned;
-    std::map<uint16, std::set<std::string>>  liveNames;
-    for (const auto& nm : harem::kNms)
+    static timer::time_point                    scannedAt{};
+    static std::map<uint16, std::set<std::string>> liveNames;
+    const auto now = timer::now();
+    if (scannedAt == timer::time_point{} || now >= scannedAt + std::chrono::seconds(3))
     {
-        if (!scanned.insert(nm.zone).second)
+        scannedAt = now;
+        liveNames.clear();
+        for (const auto& [zoneId, wanted] : wantedByZone())
         {
-            continue;
-        }
-        auto* zone = zoneutils::GetZone(static_cast<xi::ZoneId>(nm.zone));
-        if (zone == nullptr)
-        {
-            continue;
-        }
-        auto& names = liveNames[nm.zone];
-        zone->ForEachMob([&](CMobEntity* mob)
-                         {
-                             if (live(mob))
+            auto* zone = zoneutils::GetZone(static_cast<xi::ZoneId>(zoneId));
+            if (zone == nullptr)
+            {
+                continue;
+            }
+            auto& names = liveNames[zoneId];
+            zone->ForEachMob([&](CMobEntity* mob)
                              {
-                                 names.insert(fold(mob->getName()));
-                             }
-                         });
+                                 if (!live(mob))
+                                 {
+                                     return;
+                                 }
+                                 const auto& mobName = mob->getName();
+                                 for (const auto& want : wanted)
+                                 {
+                                     if (foldedEqual(mobName, want))
+                                     {
+                                         names.insert(want);
+                                         break;
+                                     }
+                                 }
+                             });
+        }
     }
 
     std::map<std::string, bool> up;
@@ -792,7 +883,7 @@ auto pickIndex(CCharEntity* PChar, const uint32 leader) -> std::optional<uint16>
         {
             continue;
         }
-        const auto sight = sightOf(PChar, nm);
+        const auto sight = sightCached(PChar, nm);
         if (!sight.placed || sight.claimed)
         {
             continue;
@@ -868,6 +959,7 @@ void haremTick(sol::state& lua, const timer::time_point tick)
     {
         return;
     }
+    tickprof::Span span(tickprof::Part::Harem);
     // The loader empties xi.module.registry after each file, so the module's enabled flag is gone.
     // The era script is on when its onMobDespawn override is the live function, or when it has
     // written a pop time. 2: era override, 1: the stock despawns are in place, 0: zones not loaded yet.
@@ -1063,6 +1155,7 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         return false;
     }
+    tickprof::Span span(tickprof::Part::Harem);
     // Logout, disband, or a new party leader. The hold would otherwise last until restart.
     if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
     {
@@ -1104,28 +1197,67 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     auto& hunt = hunts[bot.charId];
     if (hunt.index >= harem::kNms.size())
     {
-        if (const auto picked = pickIndex(PChar, bot.charId))
+        // A miss used to walk every fitting NM's zone on the next tick. The home walk still runs.
+        static std::map<uint32, timer::time_point> nextPick;
+        // A due time already in the past is the same as a missing entry: the next steer picks.
+        // Drop those so a leader who logged out does not stay in the map.
+        static timer::time_point swept;
+        if (swept == timer::time_point{} || tick >= swept + std::chrono::seconds(3))
         {
-            hunt           = Hunt{};
-            hunt.index     = *picked;
-            hunt.deadline  = timer::now() + kSoon + kHuntMargin;
-            held[harem::kNms[*picked].name] = bot.charId;
-            const auto sight = sightOf(PChar, harem::kNms[*picked]);
-            hunt.spot      = sight.spot;
-            askPlayers(bot, hunt, harem::kNms[*picked], sight);
+            swept = tick;
+            for (auto it = nextPick.begin(); it != nextPick.end();)
+            {
+                if (it->second <= tick)
+                {
+                    it = nextPick.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        auto&      at  = nextPick[bot.charId];
+        const bool due = at == timer::time_point{} || tick >= at;
+        if (due)
+        {
+            at = tick + std::chrono::seconds(3);
+            if (const auto picked = pickIndex(PChar, bot.charId))
+            {
+                hunt           = Hunt{};
+                hunt.index     = *picked;
+                hunt.deadline  = timer::now() + kSoon + kHuntMargin;
+                held[harem::kNms[*picked].name] = bot.charId;
+                const auto sight = sightOf(PChar, harem::kNms[*picked]);
+                hunt.spot      = sight.spot;
+                askPlayers(bot, hunt, harem::kNms[*picked], sight);
+            }
+            else
+            {
+                hunts.erase(bot.charId);
+                pointHome(bot.charId);
+                if (!attacked)
+                {
+                    if (const auto place = cohortLoginPlace(4); place && PChar->getZone() != place->zone)
+                    {
+                        travel(PChar, place->zone, place->pos, "harem");
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        else if (!attacked)
+        {
+            if (const auto place = cohortLoginPlace(4); place && PChar->getZone() != place->zone)
+            {
+                travel(PChar, place->zone, place->pos, "harem");
+                return true;
+            }
+            return false;
         }
         else
         {
-            hunts.erase(bot.charId);
-            pointHome(bot.charId);
-            if (!attacked)
-            {
-                if (const auto place = cohortLoginPlace(4); place && PChar->getZone() != place->zone)
-                {
-                    travel(PChar, place->zone, place->pos, "harem");
-                    return true;
-                }
-            }
             return false;
         }
     }

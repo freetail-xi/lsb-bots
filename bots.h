@@ -77,6 +77,12 @@ enum class Part : uint8_t
     Settle,
     Party,
     Db,
+    Rest,   // rest rule: sit, stand, and the shared mob-target lookup
+    Harem,  // harem tick, hunt pick, and zone sight
+    Gear,   // vendor and bag scans for a weapon or worn piece
+    Body,   // think time no other span took
+    Upkeep, // per-bot work in the module tick before think
+    Meet,   // formParties
 };
 
 struct Ms
@@ -88,6 +94,12 @@ struct Ms
     double settle{};
     double party{};
     double db{};
+    double rest{};
+    double harem{};
+    double gear{};
+    double body{};
+    double upkeep{};
+    double meet{};
 };
 
 struct Totals
@@ -99,6 +111,12 @@ struct Totals
     int64 settle{};
     int64 party{};
     int64 db{};
+    int64 rest{};
+    int64 harem{};
+    int64 gear{};
+    int64 body{};
+    int64 upkeep{};
+    int64 meet{};
 };
 
 inline bool    on = false;
@@ -139,6 +157,24 @@ inline void add(const Part part, const int64 ns)
         case Part::Db:
             held.db += ns;
             break;
+        case Part::Rest:
+            held.rest += ns;
+            break;
+        case Part::Harem:
+            held.harem += ns;
+            break;
+        case Part::Gear:
+            held.gear += ns;
+            break;
+        case Part::Body:
+            held.body += ns;
+            break;
+        case Part::Upkeep:
+            held.upkeep += ns;
+            break;
+        case Part::Meet:
+            held.meet += ns;
+            break;
     }
 }
 
@@ -154,7 +190,8 @@ inline auto takeMs(const int64 ticks) -> Ms
     const auto ms    = [&](const int64 ns) { return static_cast<double>(ns) / scale; };
     const auto held  = totals();
     reset();
-    return Ms{ ms(held.idle), ms(held.mob), ms(held.path), ms(held.route), ms(held.settle), ms(held.party), ms(held.db) };
+    return Ms{ ms(held.idle), ms(held.mob),  ms(held.path), ms(held.route), ms(held.settle), ms(held.party), ms(held.db),
+               ms(held.rest), ms(held.harem), ms(held.gear), ms(held.body), ms(held.upkeep), ms(held.meet) };
 }
 
 inline auto clock() -> std::chrono::steady_clock::time_point
@@ -221,8 +258,8 @@ inline auto coverNs() -> int64
     return cover().ns;
 }
 
-// Idle think time that is not already in another section. `coveredAt` is coverNs() at the start.
-inline void addIdleSince(const std::chrono::steady_clock::time_point start, const int64 coveredAt)
+// Wall time since `start` that is not already inside another span. `coveredAt` is coverNs() at the start.
+inline void addUncovered(const Part part, const std::chrono::steady_clock::time_point start, const int64 coveredAt)
 {
     if (!on || start == std::chrono::steady_clock::time_point{})
     {
@@ -230,8 +267,44 @@ inline void addIdleSince(const std::chrono::steady_clock::time_point start, cons
     }
     const auto wall   = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
     const auto nested = cover().ns - coveredAt;
-    add(Part::Idle, wall > nested ? wall - nested : 0);
+    add(part, wall > nested ? wall - nested : 0);
 }
+
+// Idle think time that is not already in another section. `coveredAt` is coverNs() at the start.
+inline void addIdleSince(const std::chrono::steady_clock::time_point start, const int64 coveredAt)
+{
+    addUncovered(Part::Idle, start, coveredAt);
+}
+
+// The part of one think that no other span took. claimIdle() when that stretch is recorded as idle instead.
+struct Gap
+{
+    std::chrono::steady_clock::time_point began{};
+    int64                                 covered{};
+    bool                                  skip{ false };
+
+    Gap()
+    : began(clock())
+    , covered(coverNs())
+    {
+    }
+
+    void claimIdle()
+    {
+        skip = true;
+    }
+
+    ~Gap()
+    {
+        if (!skip)
+        {
+            addUncovered(Part::Body, began, covered);
+        }
+    }
+
+    Gap(const Gap&)            = delete;
+    auto operator=(const Gap&) = delete;
+};
 
 // No clock read while profiling is off. A span inside another of the same part does not add again:
 // the outer one already covers that time (a mob walk that itself walks the zone).
@@ -287,7 +360,7 @@ struct Span
 
     static auto depth(const Part which) -> int&
     {
-        static int held[8]{};
+        static int held[16]{};
         return held[static_cast<uint8_t>(which)];
     }
 };

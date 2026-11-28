@@ -728,6 +728,30 @@ auto factAt(const ms::FactId id) -> const ms::Fact&
     return ms::kFacts[static_cast<std::size_t>(id)];
 }
 
+// True when a Beadeaux step (gate 8-10) sits earlier in this nation's chain than fact.
+// A miss has no step, so every bead step in the chain counts: it is before the end.
+auto beadBeforeFact(const uint8 nation, const ms::Fact* fact) -> bool
+{
+    const auto [chain, count] = chainFor(nation);
+    if (chain == nullptr)
+    {
+        return false;
+    }
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const auto& row = factAt(chain[i]);
+        if (fact != nullptr && &row == fact)
+        {
+            return false;
+        }
+        if (row.gate >= 8 && row.gate <= 10)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 auto nextFactRaw(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
 {
     const auto [chain, count] = chainFor(nation);
@@ -804,8 +828,9 @@ auto factIndex(const ms::Fact* fact) -> uint16
 
 // The chain walk reads char vars. A zone change loads a new character and would do that again
 // every tick. Same mission and status: reuse the answer until MISSION_CHECK_SECONDS.
-// Beadeaux also moves on the two quest bits and the charm and shell counts. Those are part of
-// the key, so a drop or a trade expires this cache on the next tick.
+// Beadeaux also moves on the two quest bits and the charm and shell counts. A step with no
+// earlier bead step does not read them on a hit. A later step, a miss, or a bead step
+// rechecks them every couple of seconds.
 auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
 {
     struct Slot
@@ -820,6 +845,9 @@ auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
         uint8             bead2{ 255 };
         uint32            charm{ 0xFFFFFFFFu };
         uint32            shell{ 0xFFFFFFFFu };
+        uint8             gate{ 0 };
+        bool              beadBefore{ false };
+        timer::time_point beadsAt{};
     };
     static std::map<uint32, Slot> slots;
     if (PChar == nullptr)
@@ -828,20 +856,54 @@ auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
     }
     const auto cur    = missionLog(PChar, nation).current;
     const auto status = missionStatus(PChar, nation);
-    const auto bead1  = charutils::getQuestStatus(PChar, ms::kQuestJeuno, ms::kQuestBead1);
-    const auto bead2  = charutils::getQuestStatus(PChar, ms::kQuestJeuno, ms::kQuestBead2);
-    const auto charm  = inventoryCount(PChar, ms::kItemCharm);
-    const auto shell  = inventoryCount(PChar, ms::kItemShell);
-    auto&      slot   = slots[PChar->id];
     const auto now    = timer::now();
-    if (slot.at != timer::time_point{} && now < slot.at + checkGap() && slot.nation == nation && slot.current == cur && slot.status == status &&
-        slot.bead1 == bead1 && slot.bead2 == bead2 && slot.charm == charm && slot.shell == shell)
+    // A character who has not asked again inside the hold is gone. Drop that slot so the map
+    // stays the recent callers, not everyone who has ever had a mission step.
+    static timer::time_point swept;
+    if (swept == timer::time_point{} || now >= swept + checkGap())
+    {
+        swept          = now;
+        const auto gap = checkGap();
+        for (auto it = slots.begin(); it != slots.end();)
+        {
+            if (it->second.at == timer::time_point{} || now >= it->second.at + gap)
+            {
+                it = slots.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
+    auto&      slot   = slots[PChar->id];
+    const bool timed  = slot.at != timer::time_point{} && now < slot.at + checkGap() && slot.nation == nation && slot.current == cur && slot.status == status;
+    const auto cached = [&]() -> const ms::Fact*
     {
         if (slot.none || slot.fact >= std::size(ms::kFacts))
         {
             return nullptr;
         }
         return &ms::kFacts[slot.fact];
+    };
+    // No earlier bead step: the quest bits and the charm and shell counts cannot change the answer.
+    // A later step, or no step, can become a bead step, so those still recheck every couple of seconds.
+    if (timed && slot.gate < 8 && !slot.beadBefore)
+    {
+        return cached();
+    }
+    if (timed && slot.beadsAt != timer::time_point{} && now < slot.beadsAt + std::chrono::seconds(2))
+    {
+        return cached();
+    }
+    const auto bead1 = charutils::getQuestStatus(PChar, ms::kQuestJeuno, ms::kQuestBead1);
+    const auto bead2 = charutils::getQuestStatus(PChar, ms::kQuestJeuno, ms::kQuestBead2);
+    const auto charm = inventoryCount(PChar, ms::kItemCharm);
+    const auto shell = inventoryCount(PChar, ms::kItemShell);
+    if (timed && slot.bead1 == bead1 && slot.bead2 == bead2 && slot.charm == charm && slot.shell == shell)
+    {
+        slot.beadsAt = now;
+        return cached();
     }
     const auto* fact = nextFactRaw(PChar, nation);
     slot.at          = now;
@@ -852,6 +914,9 @@ auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
     slot.bead2       = bead2;
     slot.charm       = charm;
     slot.shell       = shell;
+    slot.gate        = fact != nullptr ? fact->gate : static_cast<uint8>(0);
+    slot.beadBefore  = beadBeforeFact(nation, fact);
+    slot.beadsAt     = now;
     slot.none        = fact == nullptr;
     slot.fact        = factIndex(fact);
     return fact;
