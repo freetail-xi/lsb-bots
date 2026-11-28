@@ -4608,6 +4608,26 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         needQty  = step->n1;
     }
 
+    if (needItem != 0 && holdsCohortParty(bot, PChar))
+    {
+        // Fetching the item used to leave the party. A job trip left set also blocks follow's zone move.
+        // A zone change in progress keeps the trip: dropTrip would cut the route on the way through.
+        const bool zoning = PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+        if (zoning && bot.mission && bot.mission->job)
+        {
+            return true;
+        }
+        if (bot.mission && bot.mission->job)
+        {
+            dropTrip(bot);
+        }
+        if (bot.jobNext < tick + checkGap())
+        {
+            bot.jobNext = tick + checkGap();
+        }
+        return false;
+    }
+
     if (!bot.mission)
     {
         bot.mission = MissionTrip{};

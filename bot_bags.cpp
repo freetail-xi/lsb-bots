@@ -782,6 +782,21 @@ auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool with
         return false;
     }
 
+    // A cohort party stays together. A walk already started waits; joining does not drop it.
+    if (holdsCohortParty(bot, PChar))
+    {
+        // Releasing here used to end the route while the zone change was still in flight.
+        if (bot.bag && (PChar->status == xi::Status::Disappear || PChar->requestedZoneChange))
+        {
+            return true;
+        }
+        if (bot.bagNext < tick + kCheckGap)
+        {
+            bot.bagNext = tick + kCheckGap;
+        }
+        return false;
+    }
+
     if (bot.bag)
     {
         const bool zoning = PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;

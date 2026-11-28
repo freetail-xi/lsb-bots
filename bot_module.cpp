@@ -1751,7 +1751,9 @@ class BotModule : public CPPModule
             {
                 auto* PCand = candidate.entity();
                 if (PCand == nullptr || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || candidate.mission ||
+                    candidate.hourglass || candidate.bag ||
                     bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) ||
+                    bots::inviteCooling(candidate.name, now) ||
                     PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
                     bots::recruitByLeader(candidate.charId) != nullptr || pending.contains(candidate.name) ||
                     !bots::fitsBand(rec->center, lo, hi, static_cast<int>(PCand->GetMLevel())))
@@ -1836,9 +1838,9 @@ class BotModule : public CPPModule
                     pick = pickRole(folded, away, static_cast<int>(rec->center), lo, hi);
                 }
             }
-            if (pick != nullptr && (pick->mission || bots::charZoning(pick->entity()) || bots::groupedWith(PChar, pick->charId)))
+            if (pick != nullptr && (pick->mission || pick->hourglass || pick->bag || bots::charZoning(pick->entity()) || bots::groupedWith(PChar, pick->charId)))
             {
-                // Already in this party (including mid-zone, when PParty is null) or still on a mission trip.
+                // Already in this party (including mid-zone, when PParty is null) or still on a trip.
                 pick = nullptr;
             }
             if (pick != nullptr)
@@ -1855,7 +1857,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             auto* PChar = bot.entity();
-            if (PChar == nullptr || bot.citizen || bot.egFarm || bot.withPlayer || bot.mission || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
+            if (PChar == nullptr || bot.citizen || bot.egFarm || bot.withPlayer || bot.mission || bot.hourglass || bot.bag || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
                 PChar->requestedZoneChange || PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {
                 continue;
@@ -2449,21 +2451,28 @@ class BotModule : public CPPModule
         {
             if (const auto spot = bots::homeSpot(PChar->loc.destination))
             {
-                PChar->loc.p = *spot;
-                db::preparedStmt("UPDATE bot_pool SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ? AND pos_x = 0 AND pos_z = 0",
-                                 spot->x, spot->y, spot->z, bot.charId);
-                // The homepoint too: createChar copied the pool's (0,0,0) into home_*, so every death sent the bot back to the origin.
-                db::preparedStmt("UPDATE chars SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ?", spot->x, spot->y, spot->z, bot.charId);
-                db::preparedStmt("UPDATE chars SET home_x = ?, home_y = ?, home_z = ? WHERE charid = ? AND home_zone = ? AND home_x = 0 AND home_z = 0",
-                                 spot->x, spot->y, spot->z, bot.charId, static_cast<uint16>(PChar->loc.destination));
-                if (auto& home = PChar->profile.home_point; home.destination == PChar->loc.destination && home.p.x == 0.0f && home.p.z == 0.0f)
+                if (!bots::charsPosOk(*spot))
                 {
-                    home.p.x = spot->x;
-                    home.p.y = spot->y;
-                    home.p.z = spot->z;
+                    bots::noteSavePosition(bot.name, bot.charId, *spot, static_cast<uint16>(PChar->loc.destination), "home");
                 }
-                ShowInfoFmt("bots: {} was at the origin of zone {}; moved to {:.1f},{:.1f},{:.1f}", bot.name, static_cast<uint16>(PChar->loc.destination),
-                            spot->x, spot->y, spot->z);
+                else
+                {
+                    PChar->loc.p = *spot;
+                    db::preparedStmt("UPDATE bot_pool SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ? AND pos_x = 0 AND pos_z = 0",
+                                     spot->x, spot->y, spot->z, bot.charId);
+                    // The homepoint too: createChar copied the pool's (0,0,0) into home_*, so every death sent the bot back to the origin.
+                    db::preparedStmt("UPDATE chars SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ?", spot->x, spot->y, spot->z, bot.charId);
+                    db::preparedStmt("UPDATE chars SET home_x = ?, home_y = ?, home_z = ? WHERE charid = ? AND home_zone = ? AND home_x = 0 AND home_z = 0",
+                                     spot->x, spot->y, spot->z, bot.charId, static_cast<uint16>(PChar->loc.destination));
+                    if (auto& home = PChar->profile.home_point; home.destination == PChar->loc.destination && home.p.x == 0.0f && home.p.z == 0.0f)
+                    {
+                        home.p.x = spot->x;
+                        home.p.y = spot->y;
+                        home.p.z = spot->z;
+                    }
+                    ShowInfoFmt("bots: {} was at the origin of zone {}; moved to {:.1f},{:.1f},{:.1f}", bot.name, static_cast<uint16>(PChar->loc.destination),
+                                spot->x, spot->y, spot->z);
+                }
             }
         }
 
@@ -2521,8 +2530,12 @@ class BotModule : public CPPModule
 
         auto       dest = zone;
         position_t at   = pos;
-        if (!bots::keepPosition(PChar, at, dest, "handoff"))
+        if (!bots::keepPosition(PChar, at, dest, "handoff") || !bots::charsPosOk(at))
         {
+            if (!bots::charsPosOk(at))
+            {
+                bots::noteSavePosition(bot.name, bot.charId, at, static_cast<uint16>(dest), "handoff");
+            }
             ShowErrorFmt("bots: could not hand {} off (bad position)", bot.name);
             return false;
         }

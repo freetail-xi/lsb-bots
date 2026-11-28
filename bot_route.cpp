@@ -1900,7 +1900,7 @@ void missGuide(CCharEntity* PChar)
 // The nearest navmesh point still inside talk range. Empty when standing there could not open the guide.
 auto guideStand(CZone* zone, const position_t& npc) -> std::optional<position_t>
 {
-    if (!positionOk(npc))
+    if (!charsPosOk(npc))
     {
         return std::nullopt;
     }
@@ -1910,7 +1910,7 @@ auto guideStand(CZone* zone, const position_t& npc) -> std::optional<position_t>
         return npc;
     }
     const auto near = mesh->findClosestValidPoint(npc);
-    if (!near || !positionOk(*near) || distance(*near, npc, true) > (kCrowd - 1.0f) || std::fabs(near->y - npc.y) > 8.0f)
+    if (!near || !charsPosOk(*near) || distance(*near, npc, true) > (kCrowd - 1.0f) || std::fabs(near->y - npc.y) > 8.0f)
     {
         return std::nullopt;
     }
@@ -2662,7 +2662,7 @@ constexpr float kMeshGap = 8.0f;
 
 auto lineMeshPoint(CZone* zone, const position_t& origin) -> std::optional<position_t>
 {
-    if (!positionOk(origin))
+    if (!charsPosOk(origin))
     {
         return std::nullopt;
     }
@@ -2672,7 +2672,7 @@ auto lineMeshPoint(CZone* zone, const position_t& origin) -> std::optional<posit
         return origin;
     }
     const auto near = mesh->findClosestValidPoint(origin);
-    if (!near || !positionOk(*near) || distance(*near, origin, true) > kLineRange || std::fabs(near->y - origin.y) > kMeshGap)
+    if (!near || !charsPosOk(*near) || distance(*near, origin, true) > kLineRange || std::fabs(near->y - origin.y) > kMeshGap)
     {
         return std::nullopt;
     }
@@ -2706,7 +2706,7 @@ auto lineStandPoint(CZone* zone, const position_t& origin, const position_t& bot
     {
         on = *near;
     }
-    if (!on || !positionOk(*on) || distance(*on, origin, true) > kLineRange)
+    if (!on || !charsPosOk(*on) || distance(*on, origin, true) > kLineRange)
     {
         return std::nullopt;
     }
