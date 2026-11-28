@@ -3289,6 +3289,10 @@ class BotModule : public CPPModule
             bots::noteCohortReturn(bot, PEntity);
         }
 
+        // ReloadParty may not have put PParty back yet. The home walk and stillLeads
+        // trust a party row only for the short window this opens.
+        bots::notePartyGap(bot.charId);
+
         return true;
     }
 
