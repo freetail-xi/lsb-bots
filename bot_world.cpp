@@ -27,6 +27,7 @@
 #include <array>
 #include <map>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace bots
@@ -651,8 +652,60 @@ auto spotNear(const xi::ZoneId zone, const position_t& around, const float minRa
     return { false, charsPosOk(around) ? around : position_t{} };
 }
 
+namespace
+{
+
+// Real players in each zone, walked once per tick. Ids only, so a logout cannot leave a dangling pointer.
+bool                                    realBuilt = false;
+std::unordered_map<uint16, std::vector<uint32>> realByZone;
+
+void ensureRealPlayers()
+{
+    if (realBuilt)
+    {
+        return;
+    }
+    realBuilt = true;
+    realByZone.clear();
+    zoneutils::ForEachZone(
+        [&](CZone* PZone)
+        {
+            if (PZone == nullptr)
+            {
+                return;
+            }
+            auto& ids = realByZone[static_cast<uint16>(PZone->GetID())];
+            PZone->ForEachChar(
+                [&](CCharEntity* PChar)
+                {
+                    if (PChar != nullptr && !isPoolChar(PChar->id))
+                    {
+                        ids.push_back(PChar->id);
+                    }
+                });
+        });
+}
+
+} // namespace
+
+void clearRealPlayers()
+{
+    realBuilt = false;
+    realByZone.clear();
+}
+
+auto realPlayerIds(const xi::ZoneId zone) -> const std::vector<uint32>&
+{
+    ensureRealPlayers();
+    static const std::vector<uint32> none;
+    const auto                       it = realByZone.find(static_cast<uint16>(zone));
+    return it == realByZone.end() ? none : it->second;
+}
+
 // A real player (not a pool bot, and not in a Mog House) standing within leeway of pos.
 // A zone that can't be looked up counts as near, so a camp spot is not used unchecked.
+// The id list can outlive a zone change. GetCharByID stays in this zone, so a player
+// who has left is not matched by the position they now have somewhere else.
 auto nearRealPlayer(const xi::ZoneId zone, const position_t& pos, const float leeway) -> bool
 {
     auto* PZone = zoneutils::GetZone(zone);
@@ -661,16 +714,15 @@ auto nearRealPlayer(const xi::ZoneId zone, const position_t& pos, const float le
         return true;
     }
 
-    bool near = false;
-    PZone->ForEachChar(
-        [&](CCharEntity* PChar)
+    for (const auto id : realPlayerIds(zone))
+    {
+        const auto* PChar = PZone->GetCharByID(id);
+        if (PChar != nullptr && !PChar->inMogHouse() && distance(pos, PChar->loc.p) < leeway)
         {
-            if (!near && !isPoolChar(PChar->id) && !PChar->inMogHouse() && distance(pos, PChar->loc.p) < leeway)
-            {
-                near = true;
-            }
-        });
-    return near;
+            return true;
+        }
+    }
+    return false;
 }
 
 // The real player standing within leeway, for a log line. A zone that is not loaded is not "someone".
@@ -682,16 +734,15 @@ auto realPlayerAt(const xi::ZoneId zone, const position_t& pos, const float leew
         return nullptr;
     }
 
-    CCharEntity* PFound = nullptr;
-    PZone->ForEachChar(
-        [&](CCharEntity* PChar)
+    for (const auto id : realPlayerIds(zone))
+    {
+        auto* PChar = PZone->GetCharByID(id);
+        if (PChar != nullptr && !PChar->inMogHouse() && distance(pos, PChar->loc.p) < leeway)
         {
-            if (PFound == nullptr && !isPoolChar(PChar->id) && !PChar->inMogHouse() && distance(pos, PChar->loc.p) < leeway)
-            {
-                PFound = PChar;
-            }
-        });
-    return PFound;
+            return PChar;
+        }
+    }
+    return nullptr;
 }
 
 // Leave the mob for a real player who is fighting it or has claimed it, or who is standing within
@@ -703,36 +754,41 @@ auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
         return false;
     }
 
+    auto* PZone = zoneutils::GetZone(PChar->getZone());
+    if (PZone == nullptr)
+    {
+        return false;
+    }
+
     const float leeway = static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY"));
-    bool        leave  = false;
-    PChar->loc.zone->ForEachChar(
-        [&](CCharEntity* POther)
+    for (const auto id : realPlayerIds(PChar->getZone()))
+    {
+        auto* POther = PZone->GetCharByID(id);
+        if (POther == nullptr || POther == PChar || POther->inMogHouse())
         {
-            if (leave || POther == PChar || isPoolChar(POther->id) || POther->inMogHouse())
-            {
-                return;
-            }
+            continue;
+        }
 
-            const bool claimed  = PMob->m_OwnerID.isSet() && PMob->m_OwnerID.UniqueNo == POther->id;
-            const bool fighting = (POther->PAI->IsEngaged() && POther->GetBattleTarget() == PMob) ||
-                                  (PMob->PAI->IsEngaged() && PMob->GetBattleTarget() == POther);
-            if (claimed || fighting)
-            {
-                leave = true;
-                return;
-            }
+        const bool claimed  = PMob->m_OwnerID.isSet() && PMob->m_OwnerID.UniqueNo == POther->id;
+        const bool fighting = POther->PAI != nullptr &&
+                              ((POther->PAI->IsEngaged() && POther->GetBattleTarget() == PMob) ||
+                               (PMob->PAI != nullptr && PMob->PAI->IsEngaged() && PMob->GetBattleTarget() == POther));
+        if (claimed || fighting)
+        {
+            return true;
+        }
 
-            // The bot's own party is not "someone else's pull".
-            if (PChar->PParty != nullptr && POther->PParty == PChar->PParty)
-            {
-                return;
-            }
-            if (distance(PMob->loc.p, POther->loc.p) < leeway)
-            {
-                leave = true;
-            }
-        });
-    return leave;
+        // The bot's own party is not "someone else's pull".
+        if (PChar->PParty != nullptr && POther->PParty == PChar->PParty)
+        {
+            continue;
+        }
+        if (distance(PMob->loc.p, POther->loc.p) < leeway)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // The next login lands here; LoadChar reads the position back from the database.

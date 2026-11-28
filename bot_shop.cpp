@@ -2275,6 +2275,7 @@ auto sellableSlots(const Bot& bot, CCharEntity* PChar) -> int
 
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
+    tickprof::Span errand(tickprof::Part::Errand);
     if (!shoppingOn() || PChar == nullptr || bot.shop || bot.citizen || PChar->PParty != nullptr || bot.fishing || bot.crafting || bot.gather ||
         auctionBusy(bot))
     {
@@ -3182,6 +3183,7 @@ auto bazaarProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> b
 
 auto bazaarPreferSell(const Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
+    tickprof::Span errand(tickprof::Part::Errand);
     if (!bazaarOn() || !bot.bazaarOffer || !bot.bazaarRicher || bot.bazaarSat || PChar == nullptr || tick < bot.bazaarRest)
     {
         return false;

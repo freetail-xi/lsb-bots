@@ -29,6 +29,8 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace bots
 {
@@ -71,6 +73,16 @@ struct Hunt
 };
 
 std::map<uint32, Hunt>             hunts;
+
+// char id -> asks that are not a no. Folded name -> first leader still waiting on that ask.
+bool                                    askShapeDirty = true;
+std::unordered_map<uint32, int>         expectOpen;
+std::unordered_map<std::string, uint32> pendingLeader;
+
+void noteAsks()
+{
+    askShapeDirty = true;
+}
 std::map<std::string, uint32>      held;     // nm name -> leader
 std::map<std::string, timer::time_point> resting;
 std::map<std::string, uint32>      windowGen;
@@ -93,6 +105,31 @@ auto fold(std::string text) -> std::string
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return text;
+}
+
+void ensureAsks()
+{
+    if (!askShapeDirty)
+    {
+        return;
+    }
+    expectOpen.clear();
+    pendingLeader.clear();
+    for (const auto& [leader, hunt] : hunts)
+    {
+        for (const auto& ask : hunt.asks)
+        {
+            if (ask.answer != 2)
+            {
+                ++expectOpen[ask.charId];
+            }
+            if (ask.answer == 0)
+            {
+                pendingLeader.emplace(fold(ask.name), leader);
+            }
+        }
+    }
+    askShapeDirty = false;
 }
 
 auto apart(const position_t& a, const position_t& b) -> float
@@ -543,6 +580,7 @@ auto askPlayers(Bot& bot, Hunt& hunt, const harem::Nm& nm, const Sight& sight)
                                                       }
                                                       tell(bot, PChar->getName(), line);
                                                       hunt.asks.push_back(Ask{ PChar->id, PChar->getName(), 0 });
+                                                      noteAsks();
                                                       ShowInfoFmt("bots: harem {} asks {} in on {} ({})", bot.name, PChar->getName(), nm.name, nm.zoneName);
                                                   });
                            });
@@ -565,7 +603,11 @@ auto pointHome(const uint32 leader)
     }
     if (const auto place = cohortLoginPlace(4))
     {
-        rec->zone   = place->zone;
+        if (rec->zone != place->zone)
+        {
+            rec->zone = place->zone;
+            noteRecruitChanged();
+        }
         rec->spot   = place->pos;
         rec->atCamp = false;
     }
@@ -577,6 +619,7 @@ auto release(const uint32 leader, const bool killed)
     if (it == hunts.end() || it->second.index >= harem::kNms.size())
     {
         hunts.erase(leader);
+        noteAsks();
         return;
     }
     const auto& nm = harem::kNms[it->second.index];
@@ -590,6 +633,7 @@ auto release(const uint32 leader, const bool killed)
     }
     pointHome(leader);
     hunts.erase(it);
+    noteAsks();
 }
 
 auto answersIn(const Hunt& hunt) -> bool
@@ -1117,14 +1161,22 @@ void noteNoPick(const Bot& bot, const timer::time_point tick, const char* why)
 auto findAsk(const std::string& name) -> std::pair<uint32, Ask*>
 {
     const auto want = fold(name);
-    for (auto& [leader, hunt] : hunts)
+    ensureAsks();
+    const auto at = pendingLeader.find(want);
+    if (at == pendingLeader.end())
     {
-        for (auto& ask : hunt.asks)
+        return { 0, nullptr };
+    }
+    const auto hunt = hunts.find(at->second);
+    if (hunt == hunts.end())
+    {
+        return { 0, nullptr };
+    }
+    for (auto& ask : hunt->second.asks)
+    {
+        if (ask.answer == 0 && fold(ask.name) == want)
         {
-            if (ask.answer == 0 && fold(ask.name) == want)
-            {
-                return { leader, &ask };
-            }
+            return { at->second, &ask };
         }
     }
     return { 0, nullptr };
@@ -1140,6 +1192,7 @@ auto queueYes(std::vector<Bot>& online, const uint32 leader, const std::string& 
     if (std::ranges::find(bot->invites, name) == bot->invites.end())
     {
         bot->invites.push_back(name);
+        noteInvitesChanged();
     }
     for (auto& ask : hunts[leader].asks)
     {
@@ -1258,11 +1311,13 @@ auto haremHear(std::vector<Bot>& online, const uint32 hearer, const std::string&
     if (kind == 2)
     {
         ask->answer = 2;
+        noteAsks();
         return true;
     }
     if (kind == 1)
     {
         ask->answer = 1;
+        noteAsks();
         queueYes(online, leader, ask->name);
         return true;
     }
@@ -1285,6 +1340,7 @@ void haremJudge(const std::string& from, const bool yes)
         // Stash the name on the hunt; haremSteer flushes yeses that are not invited yet.
         ask->answer = 1;
     }
+    noteAsks();
 }
 
 auto haremAccepted(const uint32 leader, const std::string& name) -> bool
@@ -1300,15 +1356,13 @@ auto haremAccepted(const uint32 leader, const std::string& name) -> bool
 
 auto haremExpects(const uint32 charId) -> bool
 {
-    for (const auto& [leader, hunt] : hunts)
+    if (invitesRefused(charId))
     {
-        (void)leader;
-        if (std::ranges::any_of(hunt.asks, [&](const Ask& ask) { return ask.charId == charId && ask.answer != 2 && !invitesRefused(charId); }))
-        {
-            return true;
-        }
+        return false;
     }
-    return false;
+    ensureAsks();
+    const auto it = expectOpen.find(charId);
+    return it != expectOpen.end() && it->second > 0;
 }
 
 void haremMarkYes(const uint32 leader, const uint32 charId)
@@ -1324,6 +1378,7 @@ void haremMarkYes(const uint32 leader, const uint32 charId)
         {
             ask.answer = 1;
             ask.queued = true;
+            noteAsks();
         }
     }
 }
@@ -1401,6 +1456,7 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             if (std::ranges::find(bot.invites, ask.name) == bot.invites.end())
             {
                 bot.invites.push_back(ask.name);
+                noteInvitesChanged();
             }
             const char* nm = it->second.index < harem::kNms.size() ? harem::kNms[it->second.index].name : "the nm";
             ShowInfoFmt("bots: harem {} invites {} on {}", bot.name, ask.name, nm);
@@ -1439,6 +1495,7 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             if (picked.index)
             {
                 hunt           = Hunt{};
+                noteAsks();
                 hunt.index     = *picked.index;
                 hunt.deadline  = timer::now() + kSoon + kHuntMargin;
                 held[harem::kNms[*picked.index].name] = bot.charId;
@@ -1451,6 +1508,7 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             {
                 noteNoPick(bot, tick, picked.why);
                 hunts.erase(bot.charId);
+                noteAsks();
                 pointHome(bot.charId);
                 if (!attacked)
                 {
@@ -1510,7 +1568,12 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
 
     if (auto* rec = recruitByLeader(bot.charId))
     {
-        rec->zone    = static_cast<xi::ZoneId>(nm.zone);
+        const auto campZone = static_cast<xi::ZoneId>(nm.zone);
+        if (rec->zone != campZone)
+        {
+            rec->zone = campZone;
+            noteRecruitChanged();
+        }
         rec->spot    = hunt.spot;
         rec->campAvg = static_cast<uint8>(std::clamp(averageOf(PChar), 1, 75));
         rec->atCamp  = PChar->getZone() == rec->zone;
@@ -1520,9 +1583,35 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         hunt.allied = true;
         int sent    = 0;
+        // Zones that currently hold a cohort-4 party leader with room for an alliance.
+        // ForEachChar order inside those zones stays the same, so the first two invites do too.
+        std::unordered_set<uint16> leaderZones;
+        bool                       limitZones = false;
+        if (auto* online = tickBots())
+        {
+            limitZones = true;
+            for (const auto& other : *online)
+            {
+                auto* POther = other.entity();
+                if (POther == nullptr || POther->loc.zone == nullptr || poolCohort(other.charId) != 4)
+                {
+                    continue;
+                }
+                if (POther->PParty == nullptr || POther->PParty->GetLeader() != POther || POther->PParty->m_PAlliance != nullptr ||
+                    POther->PParty->members.size() < 5)
+                {
+                    continue;
+                }
+                leaderZones.insert(static_cast<uint16>(POther->getZone()));
+            }
+        }
         zoneutils::ForEachZone([&](CZone* PZone)
                                {
                                    if (PZone == nullptr || sent >= 2)
+                                   {
+                                       return;
+                                   }
+                                   if (limitZones && !leaderZones.contains(static_cast<uint16>(PZone->GetID())))
                                    {
                                        return;
                                    }

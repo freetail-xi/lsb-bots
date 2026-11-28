@@ -43,6 +43,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <unordered_map>
 #include <random>
 #include <set>
 #include <vector>
@@ -623,6 +624,7 @@ void applyRecruit(const bots::Bot& bot, const bool keep, const uint32 partyId)
         if (auto* rec = bots::recruitByLeader(bot.charId); rec != nullptr && rec->partyId == 0 && partyId != 0)
         {
             rec->partyId = partyId;
+            bots::noteRecruitChanged();
         }
     }
     else
@@ -1024,9 +1026,13 @@ class BotModule : public CPPModule
         bots::ensureLinkshell();
 
         std::array<std::size_t, 5> flagged{};
+        poolAt_.clear();
+        std::size_t poolIndex = 0;
         for (const auto& entry : pool_)
         {
             poolIds_.insert(entry.charId);
+            poolAt_.emplace(entry.charId, poolIndex);
+            ++poolIndex;
             bots::registerPoolChar(entry.charId);
             if (entry.keyBot)
             {
@@ -1258,8 +1264,8 @@ class BotModule : public CPPModule
                     if (bots::tickprof::on)
                     {
                         const auto p = bots::tickprof::takeMs(ticks);
-                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} combat {:.1f} checks {:.1f} chat {:.1f} cohort {:.1f} ms",
-                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.combat, p.checks, p.chat, p.cohort);
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} (roll {:.1f} camp {:.1f} spot {:.1f} errand {:.1f}) combat {:.1f} checks {:.1f} chat {:.1f} cohort {:.1f} ms",
+                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.roll, p.camp, p.spot, p.errand, p.combat, p.checks, p.chat, p.cohort);
                     }
                     else
                     {
@@ -1722,7 +1728,7 @@ class BotModule : public CPPModule
                     prepared = true;
                     if (fromRegear)
                     {
-                        if (const auto pooled = std::ranges::find(pool_, bot.charId, &bots::PoolEntry::charId); pooled != pool_.end())
+                        if (const auto pooled = poolRow(bot.charId); pooled != pool_.end())
                         {
                             pooled->level = PChar->GetMLevel();
                         }
@@ -2419,6 +2425,17 @@ class BotModule : public CPPModule
         }
     }
 
+    // The pool is loaded once. Level is written in place, so the index stays valid.
+    auto poolRow(const uint32 charId) -> std::vector<bots::PoolEntry>::iterator
+    {
+        const auto at = poolAt_.find(charId);
+        if (at == poolAt_.end() || at->second >= pool_.size() || pool_[at->second].charId != charId)
+        {
+            return pool_.end();
+        }
+        return pool_.begin() + static_cast<std::ptrdiff_t>(at->second);
+    }
+
     // A recruiting party invites one bot at a time: same zone first, then a bot in this band's gathering
     // zone or already walking there. Tank, then healer from 15, then one support, then damage.
     // The band is the leader's level at the start. A new party starts only at that gathering spot.
@@ -2495,6 +2512,25 @@ class BotModule : public CPPModule
             return PChar->status == xi::Status::Normal && !PChar->isDead();
         };
 
+        // char id, and the online_ order of bots standing in a zone or walking to one.
+        // Pool parties only consider the camp zone and that party's meet zones.
+        std::unordered_map<uint32, bots::Bot*>                  byId;
+        std::unordered_map<uint16, std::vector<std::size_t>>    atZone;
+        std::unordered_map<uint16, std::vector<std::size_t>>    atMeet;
+        byId.reserve(online_.size());
+        for (std::size_t i = 0; i < online_.size(); ++i)
+        {
+            byId.emplace(online_[i].charId, &online_[i]);
+            if (auto* PHere = online_[i].entity(); PHere != nullptr && PHere->loc.zone != nullptr)
+            {
+                atZone[static_cast<uint16>(PHere->getZone())].push_back(i);
+            }
+            if (online_[i].partyMeet)
+            {
+                atMeet[static_cast<uint16>(online_[i].partyMeet->zone)].push_back(i);
+            }
+        }
+
         // An open party's current band. A full party is not still taking people.
         // Worked out once per leader per pass: held() asks this for every candidate, for every recruiting party.
         struct Band
@@ -2510,8 +2546,9 @@ class BotModule : public CPPModule
             if (found == bands.end())
             {
                 Band       band{ true, static_cast<int>(row.center), static_cast<int>(row.center) };
-                const auto leader = std::ranges::find_if(online_, [&](const bots::Bot& bot) { return bot.charId == row.leaderId; });
-                if (leader != online_.end() && leader->entity() != nullptr && leader->entity()->PParty != nullptr)
+                const auto leaderAt = byId.find(row.leaderId);
+                auto*      leader   = leaderAt != byId.end() ? leaderAt->second : nullptr;
+                if (leader != nullptr && leader->entity() != nullptr && leader->entity()->PParty != nullptr)
                 {
                     auto* PParty = leader->entity()->PParty;
                     band.open    = !(PParty->IsFull() || PParty->members.size() >= 6);
@@ -2556,7 +2593,7 @@ class BotModule : public CPPModule
                 return false;
             }
             const int level = static_cast<int>(PCand->GetMLevel());
-            for (const auto other : bots::recruitLeaderIds())
+            for (const auto other : bots::recruitLeadersIn(PCand->getZone()))
             {
                 if (other == exceptId || !sameSide(candidate, other))
                 {
@@ -2580,10 +2617,10 @@ class BotModule : public CPPModule
         {
             if (const auto* rec = bots::recruitByLeader(id))
             {
-                const auto bot = std::ranges::find_if(online_, [&](const bots::Bot& candidate) { return candidate.charId == rec->leaderId; });
-                if (bot != online_.end())
+                const auto bot = byId.find(rec->leaderId);
+                if (bot != byId.end())
                 {
-                    for (const auto& name : bot->invites)
+                    for (const auto& name : bot->second->invites)
                     {
                         pending.insert(name);
                     }
@@ -2601,9 +2638,14 @@ class BotModule : public CPPModule
                 continue;
             }
 
-            const auto findBot = [&](const uint32 charId)
+            const auto findBot = [&](const uint32 charId) -> std::vector<bots::Bot>::iterator
             {
-                return std::ranges::find_if(online_, [&](const bots::Bot& candidate) { return candidate.charId == charId; });
+                const auto at = byId.find(charId);
+                if (at == byId.end())
+                {
+                    return online_.end();
+                }
+                return online_.begin() + static_cast<std::ptrdiff_t>(at->second - online_.data());
             };
             const auto leads = [](const bots::Bot& candidate)
             {
@@ -2662,6 +2704,7 @@ class BotModule : public CPPModule
                 if (auto old = findBot(id); old != online_.end())
                 {
                     old->invites.clear();
+                    bots::noteInvitesChanged();
                 }
                 bots::recruitFor(holder->entity());
                 rec = bots::recruitByLeader(holder->charId);
@@ -2676,11 +2719,13 @@ class BotModule : public CPPModule
             if (bots::bstSoloer(PChar))
             {
                 bot->invites.clear();
+                bots::noteInvitesChanged();
                 continue;
             }
-            if (PChar->PParty != nullptr)
+            if (PChar->PParty != nullptr && rec->partyId != PChar->PParty->GetPartyID())
             {
                 rec->partyId = PChar->PParty->GetPartyID();
+                bots::noteRecruitChanged();
             }
 
             const bool full = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
@@ -2694,6 +2739,7 @@ class BotModule : public CPPModule
             {
                 ShowInfoFmt("bots: {}'s party disbands: short for {} minutes", bot->name, minutes);
                 bot->invites.clear();
+                bots::noteInvitesChanged();
                 if (PChar->PParty != nullptr)
                 {
                     bots::disbandParty(*bot, *packets_);
@@ -2758,7 +2804,7 @@ class BotModule : public CPPModule
 
             std::vector<bots::Bot*> same;
             std::vector<bots::Bot*> far;
-            for (auto& candidate : online_)
+            const auto consider = [&](bots::Bot& candidate)
             {
                 if (eligible(candidate, false))
                 {
@@ -2767,6 +2813,53 @@ class BotModule : public CPPModule
                 else if (eligible(candidate, true))
                 {
                     far.push_back(&candidate);
+                }
+            };
+            // Keystone, Yamato, and Famiglia invite an idle bot from any zone, so they still walk the list.
+            // A pool party only needs bots in the camp zone or in (or walking to) its meet zones.
+            if (bots::botCohort(*bot) != 0)
+            {
+                for (auto& candidate : online_)
+                {
+                    consider(candidate);
+                }
+            }
+            else
+            {
+                std::vector<std::size_t> idx;
+                const auto               addZone = [&](const xi::ZoneId zone, const bool meetToo)
+                {
+                    const auto key = static_cast<uint16>(zone);
+                    if (const auto at = atZone.find(key); at != atZone.end())
+                    {
+                        idx.insert(idx.end(), at->second.begin(), at->second.end());
+                    }
+                    if (meetToo)
+                    {
+                        if (const auto at = atMeet.find(key); at != atMeet.end())
+                        {
+                            idx.insert(idx.end(), at->second.begin(), at->second.end());
+                        }
+                    }
+                };
+                addZone(rec->zone, false);
+                if (static_cast<uint16>(rec->meetTown) != 0)
+                {
+                    addZone(rec->meetTown, true);
+                }
+                if (static_cast<uint16>(rec->meetDoor) != 0)
+                {
+                    addZone(rec->meetDoor, true);
+                }
+                if (static_cast<uint16>(rec->meetDoor2) != 0)
+                {
+                    addZone(rec->meetDoor2, true);
+                }
+                std::ranges::sort(idx);
+                idx.erase(std::unique(idx.begin(), idx.end()), idx.end());
+                for (const auto i : idx)
+                {
+                    consider(online_[i]);
                 }
             }
 
@@ -2834,6 +2927,7 @@ class BotModule : public CPPModule
             if (pick != nullptr)
             {
                 bot->invites.push_back(pick->name);
+                bots::noteInvitesChanged();
                 pending.insert(pick->name);
             }
             bots::recruitInvited(PChar->id, now);
@@ -3270,6 +3364,7 @@ class BotModule : public CPPModule
                                   !std::ranges::contains(bot->invites, due.name))
                               {
                                   bot->invites.push_back(due.name);
+                                  bots::noteInvitesChanged();
                               }
                           }
                           return true;
@@ -3445,7 +3540,7 @@ class BotModule : public CPPModule
             .job    = entry->job,
         };
         bot.citizen = bots::citizenIds(pool_).contains(entry->charId);
-        if (const auto pooled = std::ranges::find(pool_, entry->charId, &bots::PoolEntry::charId); pooled != pool_.end())
+        if (const auto pooled = poolRow(entry->charId); pooled != pool_.end())
         {
             bot.cohort   = pooled->cohort;
             bot.keyBot   = pooled->keyBot;
@@ -3482,7 +3577,7 @@ class BotModule : public CPPModule
         // FRESH_START does not call catchUp. catchUpOn is false whatever bots.CATCH_UP says.
         if (bots::catchUpOn() && bots::catchUp(bot) > 0)
         {
-            if (const auto pooled = std::ranges::find(pool_, bot.charId, &bots::PoolEntry::charId); pooled != pool_.end())
+            if (const auto pooled = poolRow(bot.charId); pooled != pool_.end())
             {
                 if (auto* PChar = bot.entity())
                 {
@@ -3816,7 +3911,7 @@ class BotModule : public CPPModule
             charutils::SaveCharPosition(PChar);
         }
 
-        if (const auto entry = std::ranges::find(pool_, bot.charId, &bots::PoolEntry::charId); entry != pool_.end())
+        if (const auto entry = poolRow(bot.charId); entry != pool_.end())
         {
             entry->level = PChar->GetMLevel();
         }
@@ -3863,6 +3958,7 @@ class BotModule : public CPPModule
                 if (auto* rec = bots::recruitByLeader(bot.charId); rec != nullptr && rec->partyId == 0)
                 {
                     rec->partyId = PChar->PParty->GetPartyID();
+                    bots::noteRecruitChanged();
                 }
             }
         }
@@ -4297,7 +4393,7 @@ class BotModule : public CPPModule
         if (PChar != nullptr && PChar->loc.zone != nullptr)
         {
             // Bots level in parties; the next placement goes by the new level.
-            if (const auto entry = std::ranges::find(pool_, bot.charId, &bots::PoolEntry::charId); entry != pool_.end())
+            if (const auto entry = poolRow(bot.charId); entry != pool_.end())
             {
                 entry->level = PChar->GetMLevel();
             }
@@ -4516,8 +4612,9 @@ class BotModule : public CPPModule
     Scheduler*                    scheduler_{ nullptr };
     std::optional<Scheduler::Token> tickToken_;
     std::unique_ptr<PacketSystem> packets_; // its rate limiter reads Lua settings, so not at static init
-    std::vector<bots::PoolEntry>  pool_;
-    std::set<uint32>              poolIds_;
+    std::vector<bots::PoolEntry>            pool_;
+    std::unordered_map<uint32, std::size_t> poolAt_; // char id -> index in pool_. The pool is not reshaped after load.
+    std::set<uint32>                        poolIds_;
     std::set<std::string>         poolNames_;
     std::vector<bots::Bot>        online_;
     timer::time_point             nextPresenceCheck_{};

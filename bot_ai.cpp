@@ -104,6 +104,7 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*;
 void applyMeetZones(PartyRecruit& rec, const CCharEntity* PChar);
 
 // An errand trip (shop, fish, craft, gather, bazaar, auction) owns movement until it ends.
+// Not timed. Callers include movement and upkeep, and the clock costs more than the field checks.
 auto errandBusy(const Bot& bot) -> bool
 {
     return bot.shop.has_value() || bot.fishing.has_value() || bot.crafting.has_value() || bot.gather.has_value() || bot.bazaar.has_value() ||
@@ -1978,14 +1979,17 @@ auto crowdSnap(CCharEntity* PChar, const timer::time_point tick) -> const CrowdS
                        !PMob->PAI->IsEngaged() && !PMob->m_OwnerID.isSet();
             snap.mobs.push_back(row);
         });
-    PChar->loc.zone->ForEachChar(
-        [&](CCharEntity* POther)
+    if (auto* PZone = zoneutils::GetZone(PChar->getZone()))
+    {
+        for (const auto charId : realPlayerIds(PChar->getZone()))
         {
-            if (POther != nullptr && !isPoolChar(POther->id) && !POther->inMogHouse())
+            const auto* POther = PZone->GetCharByID(charId);
+            if (POther != nullptr && !POther->inMogHouse())
             {
                 snap.players.push_back(POther->loc.p);
             }
-        });
+        }
+    }
     return snap;
 }
 
@@ -2669,6 +2673,28 @@ struct Outing
 };
 
 std::map<uint32, Outing>       outings;
+
+bool                                          outingZonesDirty = true;
+std::unordered_map<uint16, std::vector<uint32>> outingLeadersByZone;
+
+void noteOutingZones()
+{
+    outingZonesDirty = true;
+}
+
+void ensureOutingZones()
+{
+    if (!outingZonesDirty)
+    {
+        return;
+    }
+    outingLeadersByZone.clear();
+    for (const auto& [id, outing] : outings)
+    {
+        outingLeadersByZone[static_cast<uint16>(outing.place.zone)].push_back(id);
+    }
+    outingZonesDirty = false;
+}
 std::set<uint32>               departSoon; // a player said to head out and this leader has no recruit row yet
 
 // The table camp this leader is on, and the offer to leave it. Keyed by the leader, moved when the lead moves.
@@ -2707,6 +2733,34 @@ std::map<uint32, TableStay> tableStays;
 std::set<uint32>               bandLeft;   // leave packet already sent; the party list has not dropped them yet
 std::map<uint32, PartyRecruit> recruits;
 std::map<uint32, timer::time_point> leadCooldown;
+
+// party id -> first leader key, and camp zone -> leader keys. Rebuilt when a row changes.
+bool                                              recruitShapeDirty = true;
+std::unordered_map<uint32, uint32>                recruitPartyLeader;
+std::unordered_map<uint16, std::vector<uint32>>   recruitLeadersByZone;
+
+void rebuildRecruitShape()
+{
+    recruitPartyLeader.clear();
+    recruitLeadersByZone.clear();
+    for (const auto& [id, rec] : recruits)
+    {
+        if (rec.partyId != 0)
+        {
+            recruitPartyLeader.emplace(rec.partyId, id);
+        }
+        recruitLeadersByZone[static_cast<uint16>(rec.zone)].push_back(id);
+    }
+    recruitShapeDirty = false;
+}
+
+void ensureRecruitShape()
+{
+    if (recruitShapeDirty)
+    {
+        rebuildRecruitShape();
+    }
+}
 
 // By invitee name, so a new recruit (this leader or another) does not ask a no-show again.
 // inviteAskedAt is the send time. It becomes a hold only when they never accept.
@@ -2751,6 +2805,7 @@ void endHeadOut(Bot& bot, CCharEntity* PChar)
         }
     }
     outings.erase(PChar->id);
+    noteOutingZones();
     bot.headingOut = false;
     // Arrived in the zone the camp was picked in. Further recruits travel here, and the party keeps fighting.
     if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->loc.zone != nullptr)
@@ -2784,6 +2839,7 @@ void joinOuting(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds*/
     if (tick >= it->second.until)
     {
         outings.erase(it);
+        noteOutingZones();
         return;
     }
     // A remote camp has to be copied before the leader hands off, or the member never walks and then leaves.
@@ -2883,14 +2939,25 @@ auto listedCamp(const uint16 zone) -> bool
 auto remoteGoing(const xi::ZoneId zone, const uint32 exceptLeader) -> int
 {
     const auto now = timer::now();
-    int        n   = 0;
-    for (const auto& [id, outing] : outings)
+    ensureOutingZones();
+    const auto leaders = outingLeadersByZone.find(static_cast<uint16>(zone));
+    if (leaders == outingLeadersByZone.end())
     {
-        if (id == exceptLeader || outing.place.zone != zone)
+        return 0;
+    }
+    int n = 0;
+    for (const auto id : leaders->second)
+    {
+        if (id == exceptLeader)
         {
             continue;
         }
-        if (outing.until != timer::time_point{} && now >= outing.until)
+        const auto outing = outings.find(id);
+        if (outing == outings.end() || outing->second.place.zone != zone)
+        {
+            continue;
+        }
+        if (outing->second.until != timer::time_point{} && now >= outing->second.until)
         {
             continue;
         }
@@ -2913,6 +2980,7 @@ struct RemoteCamp
 
 auto bestRemoteCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex) -> std::optional<RemoteCamp>
 {
+    tickprof::Span camp(tickprof::Part::Camp);
     if (!splitMode() || PLeader == nullptr || PLeader->loc.zone == nullptr)
     {
         return std::nullopt;
@@ -3013,6 +3081,7 @@ auto localRowCovers(const std::vector<Place>& open, const int level) -> bool
 // Average level, mobs from findCamps at that level. Skip a spot another party is already camped on. Prefer this zone, then a neighbor.
 auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Place>
 {
+    tickprof::Span camp(tickprof::Part::Camp);
     std::vector<Place> open;
     // Loaded camps. A zone on another map is not in findCamps. bestRemoteCamp ranks those by hops and level fit.
     for (const auto& camp : findCamps(level))
@@ -3302,6 +3371,7 @@ auto clusterSpot(CCharEntity* PLeader, const xi::ZoneId zone, const std::vector<
 // little above L, then a neighbour of where the party is. One of the two best, so overlapping camps both get used.
 auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex) -> std::optional<TablePin>
 {
+    tickprof::Span       camp(tickprof::Part::Camp);
     std::set<xi::ZoneId> managed;
     if (zoneutils::IsLazyLoadingEnabled())
     {
@@ -3629,6 +3699,7 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
     bot.returnUntil    = tick + kReturnCap;
     bot.headingOut     = true;
     outings[PChar->id] = Outing{ *camp, bot.returnUntil };
+    noteOutingZones();
     if (splitMode() && !bots::zoneLocal(camp->zone))
     {
         ShowInfoFmt("bots: party {} heads to remote camp {} (map {})", PChar->getName(), static_cast<uint16>(camp->zone), zonePort(camp->zone));
@@ -3642,6 +3713,7 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
         rec->depart  = false;
         rec->zone    = camp->zone;
         rec->spot    = camp->pos;
+        noteRecruitChanged();
         // The gathering towns were stored from the level the party started at. A party that
         // has since left that band has to invite from the new one.
         applyMeetZones(*rec, PChar);
@@ -4701,6 +4773,7 @@ auto fieldZone(const xi::ZoneId zone) -> bool
 // Under 10, a starting area still counts, so the bot is not treated as out of camps.
 auto freeSoloCamp(const CCharEntity* PChar, const int level, const int loGap, const int hiGap) -> bool
 {
+    tickprof::Span camp(tickprof::Part::Camp);
     if (level < 10)
     {
         return true;
@@ -4723,6 +4796,7 @@ struct SoloPin
 
 auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const int hiGap, const uint16 except) -> std::optional<SoloPin>
 {
+    tickprof::Span camp(tickprof::Part::Camp);
     struct Cand
     {
         SoloPin pin;
@@ -4901,6 +4975,7 @@ auto helmAllowed(CCharEntity* PChar, const uint16 tool) -> bool
 
 auto pickHelm(CCharEntity* PChar) -> std::optional<HelmSpot>
 {
+    tickprof::Span  spot(tickprof::Part::Spot);
     const auto& spots = helmSpots();
     const HelmSpot* best = nullptr;
     int             bestRank = 3;
@@ -5292,6 +5367,7 @@ auto spawnFits(const FarmSpawn& spot, const int lo, const int hi) -> bool
 
 auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, const int loGap, const int hiGap) -> std::optional<Place>
 {
+    tickprof::Span spot(tickprof::Part::Spot);
     const int lo = level + loGap;
     const int hi = level + hiGap;
     std::map<xi::ZoneId, std::vector<position_t>> byZone;
@@ -5585,6 +5661,7 @@ void clearWeight(ActivityWeights& weights, const Activity which)
 
 auto rollActivity(const ActivityWeights& weights) -> Activity
 {
+    tickprof::Span roll(tickprof::Part::Roll);
     const int sum = weights.solo + weights.farm + weights.gather + weights.fish + weights.craft + weights.bazaar + weights.auction + weights.seeking;
     if (sum <= 0)
     {
@@ -5630,6 +5707,7 @@ auto rollActivity(const ActivityWeights& weights) -> Activity
 
 auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
 {
+    tickprof::Span roll(tickprof::Part::Roll);
     settleSupply(bot, PChar, timer::now());
     auto       weights = baseWeights();
     int* const slots[] = { &weights.solo, &weights.farm, &weights.gather, &weights.fish, &weights.craft, &weights.seeking };
@@ -7287,6 +7365,7 @@ auto startFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
 // The planned HELM kind, in the planned zone. Today's pickHelm is the caller when there is no plan.
 auto supplyHelmSpot(CCharEntity* PChar, const Bot& bot) -> std::optional<HelmSpot>
 {
+    tickprof::Span spot(tickprof::Part::Spot);
     const auto* kind = helmByKind(bot.supply.kind);
     if (kind == nullptr || bot.supply.zone == 0)
     {
@@ -8817,6 +8896,102 @@ namespace
 // The tick's online bots. Set around the think loop so a lot can see who else wants the drop.
 std::vector<Bot>* gOnline = nullptr;
 
+// char id -> bot, and how many bots are on each call-for-help mob. Rebuilt when the vector moves.
+std::unordered_map<uint32, Bot*> gBotById;
+const Bot*                       gBotData = nullptr;
+std::size_t                      gBotSize = 0;
+std::unordered_map<uint32, int>  gHelpCount;
+
+bool                            gInviteDirty = true;
+std::unordered_set<std::string> gInviteNames;
+
+void rebuildBotIndex()
+{
+    gBotById.clear();
+    gHelpCount.clear();
+    if (gOnline == nullptr)
+    {
+        gBotData = nullptr;
+        gBotSize = 0;
+        return;
+    }
+    gBotById.reserve(gOnline->size());
+    for (auto& other : *gOnline)
+    {
+        gBotById.emplace(other.charId, &other);
+        if (other.helpMob != 0)
+        {
+            ++gHelpCount[other.helpMob];
+        }
+    }
+    gBotData = gOnline->data();
+    gBotSize = gOnline->size();
+}
+
+void ensureBotIndex()
+{
+    if (gOnline == nullptr)
+    {
+        if (gBotData != nullptr || !gBotById.empty())
+        {
+            gBotById.clear();
+            gHelpCount.clear();
+            gBotData = nullptr;
+            gBotSize = 0;
+        }
+        return;
+    }
+    if (gOnline->data() != gBotData || gOnline->size() != gBotSize)
+    {
+        rebuildBotIndex();
+    }
+}
+
+void setHelpMob(Bot& bot, const uint32 mobId)
+{
+    ensureBotIndex();
+    if (bot.helpMob == mobId)
+    {
+        return;
+    }
+    if (bot.helpMob != 0)
+    {
+        if (const auto it = gHelpCount.find(bot.helpMob); it != gHelpCount.end() && --it->second <= 0)
+        {
+            gHelpCount.erase(it);
+        }
+    }
+    bot.helpMob = mobId;
+    if (mobId != 0)
+    {
+        ++gHelpCount[mobId];
+    }
+}
+
+void ensureInviteNames()
+{
+    if (!gInviteDirty)
+    {
+        return;
+    }
+    gInviteNames.clear();
+    ensureBotIndex();
+    for (const auto& [id, rec] : recruits)
+    {
+        (void)rec;
+        const auto leader = gBotById.find(id);
+        if (leader == gBotById.end())
+        {
+            continue;
+        }
+        for (const auto& name : leader->second->invites)
+        {
+            gInviteNames.insert(name);
+        }
+    }
+    gInviteDirty = false;
+}
+
 // What the real players in this pool have done with one slot.
 enum class RealAnswer : uint8
 {
@@ -8915,15 +9090,9 @@ auto lowestLotter(CTreasurePool* PPool, const uint16 id) -> uint32
         {
             continue;
         }
-        const Bot* other = nullptr;
-        for (const auto& candidate : *gOnline)
-        {
-            if (candidate.charId == PMember->id)
-            {
-                other = &candidate;
-                break;
-            }
-        }
+        ensureBotIndex();
+        const auto found = gBotById.find(PMember->id);
+        const Bot* other = found != gBotById.end() ? found->second : nullptr;
         if (other == nullptr || other->leaving || !wantsDrop(*other, id) || !canHoldDrop(PMember, id))
         {
             continue;
@@ -9022,7 +9191,21 @@ auto helpKillItem(const Bot& bot, CCharEntity* PChar, CTreasurePool* PPool, cons
 
 void setLootBots(std::vector<Bot>& online)
 {
-    gOnline = &online;
+    gOnline      = &online;
+    gInviteDirty = true;
+    rebuildBotIndex();
+    // Zone AI between ticks can build the real-player list a tick early. Drop it so this tick collects again.
+    clearRealPlayers();
+}
+
+auto tickBots() -> std::vector<Bot>*
+{
+    return gOnline;
+}
+
+void noteInvitesChanged()
+{
+    gInviteDirty = true;
 }
 
 auto missionBot(const uint32 charId) -> Bot*
@@ -9031,14 +9214,9 @@ auto missionBot(const uint32 charId) -> Bot*
     {
         return nullptr;
     }
-    for (auto& other : *gOnline)
-    {
-        if (other.charId == charId)
-        {
-            return &other;
-        }
-    }
-    return nullptr;
+    ensureBotIndex();
+    const auto it = gBotById.find(charId);
+    return it != gBotById.end() ? it->second : nullptr;
 }
 
 auto countPoolMissionStep(const uint8 nation, const uint16 fact) -> int
@@ -9065,6 +9243,13 @@ auto countPoolMissionStep(const uint8 nation, const uint16 fact) -> int
 void clearLootBots()
 {
     gOnline = nullptr;
+    gBotById.clear();
+    gHelpCount.clear();
+    gBotData = nullptr;
+    gBotSize = 0;
+    gInviteNames.clear();
+    gInviteDirty = true;
+    clearRealPlayers();
 }
 
 // A real player is a member of this treasure pool (party or alliance, whoever the pool lists).
@@ -9314,7 +9499,23 @@ auto takeMoveOffer(const std::string& text, CCharEntity* PSpeaker) -> bool
 void dropOuting(const uint32 charId)
 {
     outings.erase(charId);
+    noteOutingZones();
     tableStays.erase(charId);
+}
+
+void noteRecruitChanged()
+{
+    recruitShapeDirty = true;
+    // recruitNamed's set is the invite lists of leaders that still have a row.
+    noteInvitesChanged();
+}
+
+auto recruitLeadersIn(const xi::ZoneId zone) -> const std::vector<uint32>&
+{
+    ensureRecruitShape();
+    static const std::vector<uint32> none;
+    const auto                       it = recruitLeadersByZone.find(static_cast<uint16>(zone));
+    return it == recruitLeadersByZone.end() ? none : it->second;
 }
 
 auto partySpread() -> int
@@ -9543,11 +9744,13 @@ void beginRecruit(CCharEntity* PLeader, const timer::time_point now)
     applyMeetZones(rec, PLeader);
     recruits[PLeader->id] = rec;
     tableStays.erase(PLeader->id);
+    noteRecruitChanged();
 }
 
 void endRecruit(const uint32 leaderId, const timer::time_point now)
 {
     recruits.erase(leaderId);
+    noteRecruitChanged();
     departSoon.erase(leaderId);
     tableStays.erase(leaderId);
     const auto minutes = bots::settingOr<uint32>("bots.PARTY_RECRUIT_MINUTES", 20);
@@ -9557,6 +9760,7 @@ void endRecruit(const uint32 leaderId, const timer::time_point now)
 void dropRecruit(const uint32 charId)
 {
     recruits.erase(charId);
+    noteRecruitChanged();
     departSoon.erase(charId);
     tableStays.erase(charId);
 }
@@ -9628,7 +9832,12 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
         {
             if (PChar->PParty != nullptr)
             {
-                it->second.partyId = PChar->PParty->GetPartyID();
+                const auto id = PChar->PParty->GetPartyID();
+                if (it->second.partyId != id)
+                {
+                    it->second.partyId = id;
+                    noteRecruitChanged();
+                }
             }
             return &it->second;
         }
@@ -9640,40 +9849,86 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
 
     const auto partyId = PChar->PParty->GetPartyID();
     auto*      PLeader = PChar->PParty->GetLeader();
-    for (auto it = recruits.begin(); it != recruits.end(); ++it)
+    // Smallest leader key that is this party or this leader. The map walk used to find that row.
+    ensureRecruitShape();
+    auto pick = recruits.end();
     {
+        uint32 first = 0;
+        bool   have  = false;
+        if (partyId != 0)
+        {
+            if (const auto at = recruitPartyLeader.find(partyId); at != recruitPartyLeader.end())
+            {
+                first = at->second;
+                have  = true;
+            }
+        }
+        if (PLeader != nullptr && recruits.contains(PLeader->id) && (!have || PLeader->id < first))
+        {
+            first = PLeader->id;
+            have  = true;
+        }
+        if (have)
+        {
+            pick = recruits.find(first);
+        }
+    }
+    const auto matches = [&](const std::map<uint32, PartyRecruit>::iterator it) -> bool
+    {
+        if (it == recruits.end())
+        {
+            return false;
+        }
         const bool sameParty = it->second.partyId != 0 && it->second.partyId == partyId;
         const bool sameLead  = PLeader != nullptr && it->first == PLeader->id;
-        if (!sameParty && !sameLead)
+        return sameParty || sameLead;
+    };
+    if (!matches(pick))
+    {
+        pick = recruits.end();
+        for (auto it = recruits.begin(); it != recruits.end(); ++it)
         {
-            continue;
-        }
-        if (PLeader != nullptr && it->first != PLeader->id && PChar->id == PLeader->id)
-        {
-            const auto oldId = it->first;
-            auto       node  = recruits.extract(it);
-            node.key()             = PLeader->id;
-            node.mapped().leaderId = PLeader->id;
-            node.mapped().partyId  = partyId;
-            auto inserted          = recruits.insert(std::move(node));
-            if (!inserted.inserted)
+            if (matches(it))
             {
-                // That leader already has a row. Put this party back on its old key.
-                inserted.node.key() = oldId;
-                auto restored       = recruits.insert(std::move(inserted.node));
-                return restored.inserted ? &restored.position->second : &inserted.position->second;
+                pick = it;
+                break;
             }
-            if (auto stay = tableStays.extract(oldId); !stay.empty())
-            {
-                stay.key() = PLeader->id;
-                tableStays.insert(std::move(stay));
-            }
-            return &inserted.position->second;
         }
-        it->second.partyId = partyId;
-        return &it->second;
     }
-    return nullptr;
+    if (pick == recruits.end())
+    {
+        return nullptr;
+    }
+    auto it = pick;
+    if (PLeader != nullptr && it->first != PLeader->id && PChar->id == PLeader->id)
+    {
+        const auto oldId = it->first;
+        auto       node  = recruits.extract(it);
+        node.key()             = PLeader->id;
+        node.mapped().leaderId = PLeader->id;
+        node.mapped().partyId  = partyId;
+        auto inserted          = recruits.insert(std::move(node));
+        noteRecruitChanged();
+        if (!inserted.inserted)
+        {
+            // That leader already has a row. Put this party back on its old key.
+            inserted.node.key() = oldId;
+            auto restored       = recruits.insert(std::move(inserted.node));
+            return restored.inserted ? &restored.position->second : &inserted.position->second;
+        }
+        if (auto stay = tableStays.extract(oldId); !stay.empty())
+        {
+            stay.key() = PLeader->id;
+            tableStays.insert(std::move(stay));
+        }
+        return &inserted.position->second;
+    }
+    if (it->second.partyId != partyId)
+    {
+        it->second.partyId = partyId;
+        noteRecruitChanged();
+    }
+    return &it->second;
 }
 
 void recruitInvited(const uint32 leaderId, const timer::time_point now)
@@ -11669,6 +11924,7 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
 // Once per five minutes, and only while this bot is idle. One trip at a time, so a missing piece never stalls it.
 auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
+    tickprof::Span errand(tickprof::Part::Errand);
     const bool items = playerItemsOn();
     const bool magic = naturalMagicOn();
     if ((!items && !magic) || PChar == nullptr || PChar->PParty != nullptr || bot.citizen || bot.bag || bot.bagSeek != 0)
@@ -12022,13 +12278,16 @@ auto helpersOn(const uint32 mobId, const uint32 self) -> int
     {
         return 0;
     }
-    int count = 0;
-    for (const auto& other : *gOnline)
+    ensureBotIndex();
+    const auto it = gHelpCount.find(mobId);
+    if (it == gHelpCount.end())
     {
-        if (other.charId != self && other.helpMob == mobId)
-        {
-            ++count;
-        }
+        return 0;
+    }
+    int count = it->second;
+    if (const auto who = gBotById.find(self); who != gBotById.end() && who->second->helpMob == mobId && count > 0)
+    {
+        --count;
     }
     return count;
 }
@@ -12065,7 +12324,7 @@ void stopHelp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
         bot.focusTarget = 0;
     }
     bot.helpLootUntil = tick + std::chrono::seconds(90);
-    bot.helpMob       = 0;
+    setHelpMob(bot, 0);
     bot.helpTargid    = 0;
 }
 
@@ -12170,7 +12429,7 @@ void considerHelp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
             stopActivity(bot, tick, "call for help");
         }
         endRoute(bot.charId);
-        bot.helpMob     = call.mobId;
+        setHelpMob(bot, call.mobId);
         bot.helpTargid  = call.targid;
         bot.helpCaller  = call.callerId;
         bot.focusTarget = call.mobId;
@@ -12404,7 +12663,7 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     if (bot.helpMob != 0)
     {
         bot.helpLootUntil = timer::now() + std::chrono::seconds(90);
-        bot.helpMob       = 0;
+        setHelpMob(bot, 0);
         bot.helpTargid    = 0;
     }
     endRoute(bot.charId);
@@ -12656,17 +12915,10 @@ auto recruitNamed(const std::string& name) -> bool
         }
         missUntil.erase(it);
     }
-    for (const auto id : recruitLeaderIds())
+    ensureInviteNames();
+    if (gInviteNames.contains(name))
     {
-        const auto* leader = missionBot(id);
-        if (leader == nullptr)
-        {
-            continue;
-        }
-        if (std::ranges::find(leader->invites, name) != leader->invites.end())
-        {
-            return true;
-        }
+        return true;
     }
     if (missUntil.size() > 256)
     {
@@ -13489,7 +13741,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     if (bot.citizen)
     {
-        bot.invites.clear();
+        if (!bot.invites.empty())
+        {
+            bot.invites.clear();
+            noteInvitesChanged();
+        }
         if (PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr)
         {
             declineInvite(bot, packets);
@@ -13791,6 +14047,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (charZoning(PChar))
             {
                 bot.invites.erase(bot.invites.begin());
+                noteInvitesChanged();
                 jpClearInvite(bot.charId, name);
                 ShowInfoFmt("bots: jp no invite for {}: leader is zoning", name);
             }
@@ -13799,6 +14056,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 if (jpRoomWaitOver(bot.charId))
                 {
                     bot.invites.erase(bot.invites.begin());
+                    noteInvitesChanged();
                     jpClearInvite(bot.charId, name);
                     ShowInfoFmt("bots: jp no invite for {}: room did not open", name);
                 }
@@ -13817,6 +14075,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             else
             {
                 bot.invites.erase(bot.invites.begin());
+                noteInvitesChanged();
                 jpClearInvite(bot.charId, name);
                 ShowInfoFmt("bots: jp no invite for {}: no bot to drop", name);
             }
@@ -13829,6 +14088,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (charZoning(PChar))
             {
                 bot.invites.erase(bot.invites.begin());
+                noteInvitesChanged();
                 haremClearRoom(bot.charId);
                 ShowInfoFmt("bots: harem no invite for {}: leader is zoning", name);
             }
@@ -13837,6 +14097,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 if (haremRoomWaitOver(bot.charId))
                 {
                     bot.invites.erase(bot.invites.begin());
+                    noteInvitesChanged();
                     haremClearRoom(bot.charId);
                     ShowInfoFmt("bots: harem no invite for {}: room did not open", name);
                 }
@@ -13851,6 +14112,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             else
             {
                 bot.invites.erase(bot.invites.begin());
+                noteInvitesChanged();
                 haremClearRoom(bot.charId);
                 ShowInfoFmt("bots: harem no invite for {}: no bot to drop", name);
             }
@@ -13858,6 +14120,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         if (!hold)
         {
             bot.invites.erase(bot.invites.begin());
+            noteInvitesChanged();
             // A same-cohort errand does not drop the invite. Pool errands still do: both cohorts are 0,
             // so a cohort compare would let a pool mission, hourglass, or bag trip be invited.
             auto*       asked      = zoneutils::GetCharByName(name);
@@ -13940,7 +14203,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (PChar->PParty != nullptr && PChar->PParty->GetLeader() != PChar)
     {
-        bot.invites.clear();
+        if (!bot.invites.empty())
+        {
+            bot.invites.clear();
+            noteInvitesChanged();
+        }
     }
 
     // With ACTIVITIES, only a bot that is looking for a party advertises. Otherwise, as before: no party and a real player in the zone.

@@ -2184,6 +2184,7 @@ void queueOn(std::vector<Bot>& online, Bot& leader, const std::string& player, c
         if (const auto at = std::ranges::find(bot.invites, player); at != bot.invites.end())
         {
             bot.invites.erase(at);
+            noteInvitesChanged();
         }
         queued->second.erase(player);
         if (const auto room = jpRoomFor.find(bot.charId); room != jpRoomFor.end() && room->second == player)
@@ -2194,8 +2195,10 @@ void queueOn(std::vector<Bot>& online, Bot& leader, const std::string& player, c
     if (const auto at = std::ranges::find(leader.invites, player); at != leader.invites.end())
     {
         leader.invites.erase(at);
+        noteInvitesChanged();
     }
     leader.invites.insert(leader.invites.begin(), player);
+    noteInvitesChanged();
     jpOutgoing[leader.charId].insert(player);
     if (makeRoom)
     {

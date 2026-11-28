@@ -779,6 +779,7 @@ auto formOne(std::vector<Bot>& online, const timer::time_point now) -> bool
         if (bot != leader)
         {
             leader->invites.push_back(bot->name);
+            noteInvitesChanged();
         }
         auto* PChar = bot->entity();
         const auto job = PChar != nullptr ? static_cast<uint8>(PChar->GetMJob()) : bot->job;
@@ -842,6 +843,7 @@ void releaseRun(EgRun& run, std::vector<Bot>& online, PacketSystem& packets, con
         bot.egFarm = false;
         bot.egSit  = false;
         bot.invites.clear();
+        noteInvitesChanged();
         bot.bazaar.reset();
         bot.activitySpot.reset();
         bot.headingOut  = false;
@@ -931,6 +933,7 @@ void refill(EgRun& run, std::vector<Bot>& online)
                 continue;
             }
             leader->invites.push_back(bot.name);
+            noteInvitesChanged();
         }
     }
 }
