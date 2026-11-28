@@ -11744,7 +11744,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         return;
     }
-    if (ownMove && playerJobsOn() && goalUnlockRuns(bot) && onJobUnlock(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && (playerJobsOn() || jobUnlocksExOn()) && goalUnlockRuns(bot) && onJobUnlock(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }

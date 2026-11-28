@@ -22,7 +22,7 @@ xi.settings.bots =
     -- Bots begin as new players. false: nothing in this switch runs, and the keys below win.
     -- true forces the player way, whatever those keys say: no creation at the pool level,
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
-    -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, LIMIT_BREAKS, MOVE_MISSIONS, MOVE_TOUCH, MOVE_WARPS,
+    -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, LIMIT_BREAKS, JOB_UNLOCKS_EX, MOVE_MISSIONS, MOVE_TOUCH, MOVE_WARPS,
     -- and ENDGAME_WAKE treated as on.
     -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
     -- NATURAL_MAGIC is forced on. The character wipe is fresh-start-reset.sql, run by hand
@@ -127,6 +127,11 @@ xi.settings.bots =
     -- It charms a tough mob and fights easier ones with it, and calls a jug when charm is unsafe.
     -- A real player's invite is still accepted. The BST unlock for a pool card is PLAYER_JOBS, not this switch.
     BST_SOLO              = false,
+    -- BLU, COR, PUP, DNC, SCH, GEO, and RUN. Off: those seven still have no unlock quest.
+    -- On: the boarding permit, the cavernous maw, and Adoulin entry, then that job's quest.
+    -- FRESH_START forces this on. ENABLE_TOAU, ENABLE_WOTG, and ENABLE_SOA are not changed.
+    -- A job whose expansion flag is off is blocked, and the walk does not start.
+    JOB_UNLOCKS_EX        = false,
 
     -- Auction house. AH_ENABLED false means no trip and no packets.
     -- When freetail_storehouse_prices has rows, a deposit is paid immediately and a bid is that table's stock price.

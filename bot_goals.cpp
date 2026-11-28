@@ -229,25 +229,29 @@ auto jobOpen(const CCharEntity* PChar, const uint8 job) -> bool
     return job > 0 && job < MAX_JOBTYPE && (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;
 }
 
-// PLD through SMN have rows in ju::kSteps. The seven after that do not.
+// PLD through SMN have rows in ju::kSteps. A pool bot walks those while POOL_ERRANDS is on.
+// Beastmaster is the BST card, and only while PLAYER_JOBS is on. The pool jobWant path does not start that one.
+// BLU through RUN have rows while JOB_UNLOCKS_EX is on and that expansion flag is on.
 // The subjob quest is its own walk. Limit breaks walk when LIMIT_BREAKS is on.
-// A pool bot walks the unlock rows while POOL_ERRANDS is on. Beastmaster is the BST card,
-// and only while PLAYER_JOBS is on. The pool jobWant path does not start that one.
 auto unlockHasRunner(const Bot& bot, const uint8 job) -> bool
 {
-    if (job < 7 || job > 15)
+    if (job >= 7 && job <= 15)
     {
-        return false;
+        if (endgameBot(bot))
+        {
+            return true;
+        }
+        if (job == kBstJob)
+        {
+            return poolErrandBot(bot) && cardJobOf(bot) == static_cast<uint8>(xi::Job::BST) && playerJobsOn();
+        }
+        return poolErrandBot(bot);
     }
-    if (endgameBot(bot))
+    if (job >= 16 && job <= 22)
     {
-        return true;
+        return jobUnlocksExOn() && expansionOpen(job) && exJobGate(bot);
     }
-    if (job == kBstJob)
-    {
-        return poolErrandBot(bot) && cardJobOf(bot) == static_cast<uint8>(xi::Job::BST) && playerJobsOn();
-    }
-    return poolErrandBot(bot);
+    return false;
 }
 
 // Jeuno quest log 3. LB1-LB4 are quests 128-131. Maat is 132. Accepted means the break is already underway.
@@ -682,6 +686,15 @@ auto chooseGoal(Bot& bot, CCharEntity* PChar, const timer::time_point tick, cons
         {
             step.stalledSince = {};
             blockStep(bot, step, "no source", bot.jobNext);
+            continue;
+        }
+        if (step.kind == GoalKind::Unlock && jobUnlocksExOn() && step.job >= 16 && step.job <= 22 && !expansionOpen(step.job))
+        {
+            if (!step.blockNoted)
+            {
+                ShowInfoFmt("bots: {} {} blocked ({})", bot.name, jobAbbr(step.job), expansionBlockReason(step.job));
+            }
+            blockStep(bot, step, expansionBlockReason(step.job), tick + std::chrono::hours(1));
             continue;
         }
         if (missingRunner(bot, step))

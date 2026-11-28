@@ -571,7 +571,7 @@ inline constexpr uint8 kBstJob = 9;
 // Bots begin as new players. false leaves every path below as the individual keys set it.
 // On, it forces the player way: no creation at the pool level, no catch-up, no skill cap,
 // no granted spells or Corsair rolls, and the player-items, player-jobs, player-bags, subjob-quest,
-// pool-errands, limit-break, and move switches below. It also forces NATURAL_MAGIC and ENDGAME_WAKE on.
+// pool-errands, limit-break, job-unlocks-ex, and move switches below. It also forces NATURAL_MAGIC and ENDGAME_WAKE on.
 // The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
 inline auto freshStartOn() -> bool
 {
@@ -746,6 +746,48 @@ inline auto playerJobsOn() -> bool
 inline auto bstSoloOn() -> bool
 {
     return settingOr<bool>("bots.BST_SOLO", false);
+}
+
+// BLU, COR, PUP, DNC, SCH, GEO, and RUN. false leaves those seven with no unlock quest.
+// FRESH_START forces this on. ENABLE_TOAU, ENABLE_WOTG, and ENABLE_SOA are not changed here.
+inline auto jobUnlocksExOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.JOB_UNLOCKS_EX", false);
+}
+
+// The expansion flag that gates that job. Jobs other than the seven are always open.
+inline auto expansionOpen(const uint8 job) -> bool
+{
+    if (job >= 16 && job <= 18)
+    {
+        return settings::get<uint8>("main.ENABLE_TOAU") != 0;
+    }
+    if (job == 19 || job == 20)
+    {
+        return settings::get<uint8>("main.ENABLE_WOTG") != 0;
+    }
+    if (job == 21 || job == 22)
+    {
+        return settings::get<uint8>("main.ENABLE_SOA") != 0;
+    }
+    return true;
+}
+
+inline auto expansionBlockReason(const uint8 job) -> const char*
+{
+    if (job >= 16 && job <= 18)
+    {
+        return "ENABLE_TOAU is off";
+    }
+    if (job == 19 || job == 20)
+    {
+        return "ENABLE_WOTG is off";
+    }
+    if (job == 21 || job == 22)
+    {
+        return "ENABLE_SOA is off";
+    }
+    return "expansion is off";
 }
 
 // Inventory stays the size the character already has. A key bot earns the rest from Gobbiebag.
@@ -1271,12 +1313,15 @@ struct MissionTrip
     bool              jobUpdate{};     // send 0x05B update before the event end
     bool              jobUpdated{};    // that update has been sent for the open event
     uint32            jobWin{};        // battlefield win option, when the script reads it
+    uint8             jobSeq{};        // BLU quiz: how many correct updates have been sent
+    bool              jobQuiz{};       // the open event is that quiz
     timer::time_point rankFarm{};      // when this crystal hunt started; unset while walking to the guard
     timer::time_point rankPause{};     // a real player joined during the hunt; the clock waits
     timer::time_point farmScan{};      // last missionFarmSpot lookup; the spawn is reused until this ages out
     uint8             hops{};
     uint8             talkTries{}; // talks sent that did not open the event; two retries, then the trip stops
     bool              talkWaitLogged{}; // the zone or range wait for this talk has been logged
+    const char*       hopLeg{};    // ferry, maw, or waypoint leg under this step's index; a new name clears the talk
     timer::time_point leftAt{};
     timer::time_point actedAt{};
     timer::time_point playerAt{};
@@ -1454,9 +1499,10 @@ struct Bot
     timer::time_point           bagNotedAt{};
     std::optional<MissionTrip>  mission;          // empty when this bot is not walking a nation mission
     bool                        beadeauxLogged{}; // the Beadeaux start line has been printed for this character
-    uint8                       jobWant{};       // PLAYER_JOBS: the locked job a key bot is earning
-    uint8                       jobNoted{};      // the locked job already logged as having no quest yet
+    uint8                       jobWant{};       // the locked job this bot is earning by its quest
+    uint8                       jobNoted{};      // the locked job already logged as having no quest, or as blocked
     timer::time_point           jobNext{};       // no new unlock check before this
+    uint8                       jobDoor{};       // access chain already logged: 1 ToAU, 2 WotG, 4 SoA
     uint8                       subjobQuest{};   // SUBJOB_QUEST: 1 The Old Lady, 2 Elder Memories, while this character is on it
     bool                        subjobStarted{}; // the starts line has been printed
     bool                        subjobNoted{};   // the unlock line has been printed
@@ -1647,6 +1693,13 @@ inline auto poolStagger(Bot& bot, const timer::time_point tick) -> bool
         bot.bagNext = until;
     }
     return true;
+}
+
+// Who may walk an expansion unlock. Endgame bots, and a pool bot while POOL_ERRANDS is on.
+// FRESH_START forces that switch.
+inline auto exJobGate(const Bot& bot) -> bool
+{
+    return endgameBot(bot) || poolErrandBot(bot);
 }
 
 // Same as endgameBot (Keystone or JP while that switch is on). Kept for bot_hourglass.cpp.

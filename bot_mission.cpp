@@ -65,7 +65,9 @@
 #include "map/party.h"
 #include "map/status_effect_container.h"
 #include "map/treasure_pool.h"
+#include "map/ability.h"
 #include "map/lua/luautils.h"
+#include "map/recast_container.h"
 #include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
 
@@ -91,10 +93,18 @@ auto npcQueuePlace(CCharEntity* self, const position_t& at) -> int;
 namespace
 {
 
-auto jobFactRows() -> const std::vector<ms::Fact>&;
 auto jobRainbow() -> ms::Fact*;
 constexpr std::size_t kLbFactCount = 80;
 auto                  lbFactAt(std::size_t index) -> const ms::Fact*;
+auto                  factFrom(const ju::Step& step) -> ms::Fact;
+auto                  jobFactRows() -> const std::vector<ms::Fact>&;
+auto                  doorFactRows() -> const std::vector<ms::Fact>&;
+auto                  exFactRows() -> const std::vector<ms::Fact>&;
+
+// Stored on MissionTrip::fact. Classic job rows are 1000 and up. Limit breaks are 2000 and up.
+// Subjob rows are 3000 and up. Expansion doors and quests stay above both.
+constexpr uint16 kDoorFactBase = 4000;
+constexpr uint16 kExFactBase   = 5000;
 
 constexpr uint32 kCancelOption = 1u << 30; // utils.EVENT_CANCELLED_OPTION
 constexpr float  kStand        = 4.0f;
@@ -817,6 +827,22 @@ auto factIndex(const ms::Fact* fact) -> uint16
             return static_cast<uint16>(1000 + i);
         }
     }
+    const auto& doors = doorFactRows();
+    for (std::size_t i = 0; i < doors.size(); ++i)
+    {
+        if (fact == &doors[i])
+        {
+            return static_cast<uint16>(kDoorFactBase + i);
+        }
+    }
+    const auto& exRows = exFactRows();
+    for (std::size_t i = 0; i < exRows.size(); ++i)
+    {
+        if (fact == &exRows[i])
+        {
+            return static_cast<uint16>(kExFactBase + i);
+        }
+    }
     const auto& sub = subjobFacts();
     for (std::size_t i = 0; i < sub.size(); ++i)
     {
@@ -1142,15 +1168,15 @@ void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32
         trade->ItemNumTbl[i]           = 0;
         trade->PropertyItemIndexTbl[i] = 0;
     }
-    uint8 used[4] = {};
+    uint8 used[8] = {};
     uint8 count   = 0;
-    for (uint8 i = 0; i < fact.nItems && count < 4; ++i)
+    for (uint8 i = 0; i < fact.nItems && count < 8; ++i)
     {
         // Equipment does not stack, so two Parana Shields are two slots.
         uint32 left = fact.counts[i];
         for (const auto slot : bag->SearchItems(fact.items[i]))
         {
-            if (left == 0 || count >= 4)
+            if (left == 0 || count >= 8)
             {
                 break;
             }
@@ -2001,7 +2027,8 @@ auto circleOfTrip(const MissionTrip& trip) -> const Circle*
         return circleFor(jobRainbow());
     }
     // Subjob rows are 3000 and up and have no circle. Only a limit-break trip reads the 2000 table.
-    if (trip.subjob)
+    // Expansion doors are 4000 and expansion quests are 5000. Neither has a circle.
+    if (trip.subjob || trip.fact >= kDoorFactBase)
     {
         return nullptr;
     }
@@ -2616,6 +2643,50 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     {
         return finishKnown(bot, packets, PChar, 0);
     }
+    // Ferry, ship, the Whitegate intro, and the two Adoulin zone-ins. These open while a job
+    // trip is standing or zoning, and option 0 is the finish. Hold the Mhaura departure until
+    // the Al Zahbi sailing (Vanadiel hour % 8 == 4). Ending it on the other hour goes to Selbina.
+    if (trip.job)
+    {
+        const auto zone = static_cast<uint16>(PChar->getZone());
+        if (eventId == 1028 || eventId == 3000)
+        {
+            return finishKnown(bot, packets, PChar, 0);
+        }
+        if (eventId == 200 && zone == 249)
+        {
+            if (vanadiel_time::get_hour() % 8 != 4)
+            {
+                return true;
+            }
+            return finishKnown(bot, packets, PChar, 0);
+        }
+        if (eventId == 3 && zone == 261 && missionLog(PChar, 12).current == 3)
+        {
+            return finishKnown(bot, packets, PChar, 0);
+        }
+        if (eventId == 2 && zone == 256 && missionLog(PChar, 12).current == 5)
+        {
+            return finishKnown(bot, packets, PChar, 0);
+        }
+        if (trip.jobQuiz && trip.expectCsid != 0 && eventId == trip.expectCsid)
+        {
+            static constexpr uint32 answers[] = { 2, 6, 9, 12, 13, 18, 21, 24, 26, 30 };
+            if (trip.jobSeq < 10)
+            {
+                endCutscene(bot, packets, PChar, answers[trip.jobSeq], static_cast<uint16>(GP_CLI_COMMAND_EVENTEND_MODE::UpdatePending));
+                ++trip.jobSeq;
+                return true;
+            }
+            if (trip.jobSeq == 10)
+            {
+                endCutscene(bot, packets, PChar, 40, static_cast<uint16>(GP_CLI_COMMAND_EVENTEND_MODE::UpdatePending));
+                ++trip.jobSeq;
+                return true;
+            }
+            return finishKnown(bot, packets, PChar, trip.option);
+        }
+    }
     if (trip.expectCsid != 0 && (eventId == trip.expectCsid || seam || lid))
     {
         if (trip.jobUpdate && !trip.jobUpdated)
@@ -2786,6 +2857,11 @@ auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     {
         trip.expectCsid = fact.csid;
         trip.option     = fact.option;
+        // A new quiz event starts numCorrect at 0. jobSeq survives a cancel, a zone, or a missed talk.
+        if (trip.jobQuiz)
+        {
+            trip.jobSeq = 0;
+        }
         if (trade)
         {
             sendTrade(bot, packets, PChar, npc, targid, fact);
@@ -4648,46 +4724,84 @@ auto jobName(const uint8 job) -> const char*
     return job < names.size() && names[job][0] != '\0' ? names[job] : "??";
 }
 
+// The_Road_to_Aht_Urhgan.lua beginnerList. tradeMatches wants every row, not one of them.
+constexpr uint16 kRoadBeginner[] = { 537, 538, 539, 540, 541, 542 };
+
+auto sameStep(const char* a, const char* b) -> bool;
+
+auto factFrom(const ju::Step& step) -> ms::Fact
+{
+    ms::Fact fact{};
+    fact.kind     = step.kind;
+    fact.nation   = 255;
+    fact.mission  = 255;
+    fact.option   = step.option;
+    fact.csid     = step.csid;
+    fact.zone     = step.zone;
+    fact.npc      = step.npc;
+    fact.x        = step.x;
+    fact.y        = step.y;
+    fact.z        = step.z;
+    fact.quiet    = step.quiet;
+    fact.statusEq = 255;
+    fact.name     = step.name;
+    if (step.kind == ms::Kind::Npc)
+    {
+        if (step.item0 != 0)
+        {
+            fact.items[fact.nItems]  = step.item0;
+            fact.counts[fact.nItems] = step.n0 == 0 ? 1 : step.n0;
+            ++fact.nItems;
+        }
+        if (step.item1 != 0 && fact.nItems < 8)
+        {
+            fact.items[fact.nItems]  = step.item1;
+            fact.counts[fact.nItems] = step.n1 == 0 ? 1 : step.n1;
+            ++fact.nItems;
+        }
+        if (sameStep(step.name, "door road trade"))
+        {
+            for (const auto id : kRoadBeginner)
+            {
+                if (fact.nItems >= 8)
+                {
+                    break;
+                }
+                fact.items[fact.nItems]  = id;
+                fact.counts[fact.nItems] = 1;
+                ++fact.nItems;
+            }
+        }
+    }
+    return fact;
+}
+
+auto factsOf(const ju::Step* rows, const std::size_t n) -> std::vector<ms::Fact>
+{
+    std::vector<ms::Fact> out;
+    out.reserve(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        out.push_back(factFrom(rows[i]));
+    }
+    return out;
+}
+
 auto jobFactRows() -> const std::vector<ms::Fact>&
 {
-    static const auto rows = []() {
-        std::vector<ms::Fact> out;
-        out.reserve(std::size(ju::kSteps));
-        for (const auto& step : ju::kSteps)
-        {
-            ms::Fact fact{};
-            fact.kind     = step.kind;
-            fact.nation   = 255;
-            fact.mission  = 255;
-            fact.option   = step.option;
-            fact.csid     = step.csid;
-            fact.zone     = step.zone;
-            fact.npc      = step.npc;
-            fact.x        = step.x;
-            fact.y        = step.y;
-            fact.z        = step.z;
-            fact.quiet    = step.quiet;
-            fact.statusEq = 255;
-            fact.name     = step.name;
-            if (step.kind == ms::Kind::Npc)
-            {
-                if (step.item0 != 0)
-                {
-                    fact.items[fact.nItems]  = step.item0;
-                    fact.counts[fact.nItems] = step.n0 == 0 ? 1 : step.n0;
-                    ++fact.nItems;
-                }
-                if (step.item1 != 0 && fact.nItems < 4)
-                {
-                    fact.items[fact.nItems]  = step.item1;
-                    fact.counts[fact.nItems] = step.n1 == 0 ? 1 : step.n1;
-                    ++fact.nItems;
-                }
-            }
-            out.push_back(fact);
-        }
-        return out;
-    }();
+    static const auto rows = factsOf(ju::kSteps, std::size(ju::kSteps));
+    return rows;
+}
+
+auto doorFactRows() -> const std::vector<ms::Fact>&
+{
+    static const auto rows = factsOf(jx::kDoors, std::size(jx::kDoors));
+    return rows;
+}
+
+auto exFactRows() -> const std::vector<ms::Fact>&
+{
+    static const auto rows = factsOf(jx::kSteps, std::size(jx::kSteps));
     return rows;
 }
 
@@ -4769,6 +4883,112 @@ auto mobAlive(const uint32 id) -> CMobEntity*
         return nullptr;
     }
     return mob;
+}
+
+auto vanaDay() -> uint32
+{
+    return vanadiel_time::count_days(vanadiel_time::now().time_since_epoch());
+}
+
+auto mustZoneKey(const char* name) -> const char*
+{
+    if (sameStep(name, "door road item wait") || sameStep(name, "door road item permit") || sameStep(name, "door road gil wait") ||
+        sameStep(name, "door road gil permit"))
+    {
+        return "Quest[3][91]mustZone";
+    }
+    if (sameStep(name, "blu wait") || sameStep(name, "blu hint") || sameStep(name, "blu quiz"))
+    {
+        return "Quest[6][5]mustZone";
+    }
+    return nullptr;
+}
+
+// True while a zone is still required, or the Vanadiel day timer is still in the future.
+// A timer of 0 has not been set. That is not a wait.
+auto dayPending(CCharEntity* PChar, const ju::Step& step) -> bool
+{
+    const auto timer = charAt(PChar, step.also);
+    const auto* zone = mustZoneKey(step.name);
+    const bool zoned = zone != nullptr && charAt(PChar, zone) != 0;
+    const bool early = timer != 0 && static_cast<uint32>(timer) > vanaDay();
+    return zoned || early;
+}
+
+auto missionIs(const CCharEntity* PChar, const uint8 log, const uint16 current) -> bool
+{
+    return missionLog(PChar, log).current == current;
+}
+
+auto exReady(CCharEntity* PChar, const ju::Step& step) -> bool
+{
+    if ((step.flags & ju::kGilHave) != 0 && gilCount(PChar) < step.arg)
+    {
+        return false;
+    }
+    if (sameStep(step.name, "door road items") && gilCount(PChar) >= 500000)
+    {
+        return false;
+    }
+    if ((step.flags & ju::kDayWait) != 0 && !dayPending(PChar, step))
+    {
+        return false;
+    }
+    if ((step.flags & ju::kDayDone) != 0 && dayPending(PChar, step))
+    {
+        return false;
+    }
+    if ((step.flags & ju::kQuiz) != 0 && dayPending(PChar, step))
+    {
+        return false;
+    }
+    const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+    if (sameStep(step.name, "sandoria soil") && nation != 0)
+    {
+        return false;
+    }
+    if (sameStep(step.name, "bastok soil") && nation != 1)
+    {
+        return false;
+    }
+    if (sameStep(step.name, "windurst soil") && nation != 2)
+    {
+        return false;
+    }
+    if ((sameStep(step.name, "sandoria soil") || sameStep(step.name, "bastok soil") || sameStep(step.name, "windurst soil")) &&
+        charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(2290)))
+    {
+        return false;
+    }
+    if (sameStep(step.name, "door maw") && !missionIs(PChar, 5, 0))
+    {
+        return false;
+    }
+    if (sameStep(step.name, "door rumors") && !missionIs(PChar, 12, 0))
+    {
+        return false;
+    }
+    if (sameStep(step.name, "door fount") && (!missionIs(PChar, 12, 1) || charAt(PChar, "SOA") != 0))
+    {
+        return false;
+    }
+    if (sameStep(step.name, "door charter") && (!missionIs(PChar, 12, 1) || charAt(PChar, "SOA") != 1))
+    {
+        return false;
+    }
+    if (sameStep(step.name, "door onward") && (!missionIs(PChar, 12, 3) || missionStatus(PChar, 12) != 0))
+    {
+        return false;
+    }
+    if (sameStep(step.name, "door ceizak") && (!missionIs(PChar, 12, 3) || missionStatus(PChar, 12) != 1))
+    {
+        return false;
+    }
+    if (sameStep(step.name, "door heartwings") && !missionIs(PChar, 12, 5))
+    {
+        return false;
+    }
+    return true;
 }
 
 auto stepReady(CCharEntity* PChar, const ju::Step& step) -> bool
@@ -4896,11 +5116,19 @@ auto stepReady(CCharEntity* PChar, const ju::Step& step) -> bool
     {
         return false;
     }
+    if (!exReady(PChar, step))
+    {
+        return false;
+    }
     return true;
 }
 
 auto rowsFor(const uint8 job) -> bool
 {
+    if (job >= 16 && job <= 22)
+    {
+        return jobUnlocksExOn();
+    }
     for (const auto& step : ju::kSteps)
     {
         if (step.job == job)
@@ -4938,13 +5166,502 @@ auto wearMain(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint16 
     return false;
 }
 
+enum class Hop : uint8
+{
+    None  = 0, // this region is already the right one
+    Busy  = 1, // the tick was used walking, talking, or waiting
+    Yield = 2, // let the rest of think run
+};
+
+struct MawSpot
+{
+    uint16 zone;
+    uint32 npc;
+    float  x;
+    float  y;
+    float  z;
+    uint16 cs;
+};
+
+constexpr MawSpot kMawPresent[3] = {
+    { 105, 17207856u, -45.147f, 0.056f, 436.919f, 910 },
+    { 110, 17228364u, -201.984f, 7.999f, 358.013f, 904 },
+    { 120, 17269244u, 372.226f, 9.239f, -223.676f, 904 },
+};
+
+constexpr MawSpot kMawPast[3] = {
+    { 84, 17122133u, -45.147f, 0.056f, 436.919f, 101 },
+    { 91, 17150745u, -201.984f, 7.999f, 358.013f, 102 },
+    { 98, 17179342u, 372.226f, 9.239f, -223.676f, 102 },
+};
+
+auto zoneNum(const CCharEntity* PChar) -> uint16
+{
+    return static_cast<uint16>(PChar->getZone());
+}
+
+auto toauZone(const uint16 zone) -> bool
+{
+    return zone == 46 || zone == 47 || zone == 48 || (zone >= 50 && zone <= 69) || (zone >= 72 && zone <= 79);
+}
+
+auto pastZone(const uint16 zone) -> bool
+{
+    return (zone >= 80 && zone <= 85) || (zone >= 87 && zone <= 92) || (zone >= 94 && zone <= 99) || zone == 136 || zone == 137 || zone == 138 ||
+           zone == 155 || zone == 156 || zone == 164 || zone == 171 || zone == 175;
+}
+
+auto adoulinZone(const uint16 zone) -> bool
+{
+    return zone >= 256 && zone <= 273;
+}
+
+auto doorGroup(const uint8 job) -> uint8
+{
+    if (job <= 18)
+    {
+        return 16;
+    }
+    if (job <= 20)
+    {
+        return 19;
+    }
+    return 21;
+}
+
+auto doorOpen(CCharEntity* PChar, const uint8 job) -> bool
+{
+    if (job >= 16 && job <= 18)
+    {
+        return charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(781));
+    }
+    if (job == 19 || job == 20)
+    {
+        return charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(910));
+    }
+    if (job == 21 || job == 22)
+    {
+        return missionLog(PChar, 12).current >= 6;
+    }
+    return true;
+}
+
+auto mawOwned(const CCharEntity* PChar) -> int
+{
+    const auto bits = PChar->teleport.pastMaw;
+    for (int i = 0; i < 3; ++i)
+    {
+        if ((bits & (1u << i)) != 0)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+auto plateaAttuned(const CCharEntity* PChar) -> bool
+{
+    return (PChar->teleport.waypoints.access[0] & 1u) != 0;
+}
+
+auto npcFact(const uint16 zone, const uint32 npc, const float x, const float y, const float z, const uint16 cs, const uint32 option, const uint16 item,
+             const uint8 qty, const uint8 quiet, const char* name) -> ms::Fact
+{
+    ms::Fact fact{};
+    fact.kind     = ms::Kind::Npc;
+    fact.nation   = 255;
+    fact.mission  = 255;
+    fact.statusEq = 255;
+    fact.zone     = zone;
+    fact.npc      = npc;
+    fact.x        = x;
+    fact.y        = y;
+    fact.z        = z;
+    fact.csid     = cs;
+    fact.option   = option;
+    fact.quiet    = quiet;
+    fact.name     = name;
+    if (item != 0)
+    {
+        fact.items[0]  = item;
+        fact.counts[0] = qty == 0 ? 1 : qty;
+        fact.nItems    = 1;
+    }
+    return fact;
+}
+
+// A ferry, maw, or waypoint leg keeps the quest step's index, so retarget never sees the change.
+// The next talk would otherwise inherit acted and a used talk retry.
+auto beginHopLeg(MissionTrip& trip, const char* leg) -> void
+{
+    if (trip.hopLeg != nullptr && leg != nullptr && std::strcmp(trip.hopLeg, leg) == 0)
+    {
+        return;
+    }
+    trip.hopLeg         = leg;
+    trip.acted          = false;
+    trip.actedAt        = {};
+    trip.talkTries      = 0;
+    trip.looked         = false;
+    trip.talkWaitLogged = false;
+}
+
+// walkNpc, not runFact. runFact's retarget would replace the step index with 0xFFFF for a fact that is not in a table.
+auto hopNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const uint16 index) -> Hop
+{
+    if (!bot.mission)
+    {
+        return Hop::Yield;
+    }
+    beginHopLeg(*bot.mission, fact.name);
+    bot.mission->fact      = index;
+    bot.mission->jobUpdate = false;
+    walkNpc(bot, packets, PChar, tick, fact, fact.zone, spotAt(fact.x, fact.y, fact.z), fact.npc, fact.nItems > 0);
+    return Hop::Busy;
+}
+
+auto chargeKinetic(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint16 index, const bool inAdoulin) -> Hop
+{
+    if (charutils::GetPoints(PChar, "kinetic_unit") >= 15)
+    {
+        return Hop::None;
+    }
+    if (bot.wantItem == 4099 || bot.wantedItem == 4099 || bot.shop || bot.gather || bot.crafting || bot.fishing)
+    {
+        return Hop::Yield;
+    }
+    if (inventoryCount(PChar, 4099) < 1)
+    {
+        if (PChar->PParty != nullptr)
+        {
+            leaveParty(bot, packets);
+        }
+        const auto took = seekPlayerItem(bot, packets, PChar, 4099, 1, tick);
+        if (took < 0)
+        {
+            ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, 4099);
+            bot.jobNext = tick + std::chrono::hours(1);
+            dropTrip(bot);
+        }
+        return Hop::Yield;
+    }
+    const auto fact = inAdoulin ? npcFact(256, 17825973u, 5.685f, 0.0f, -5.640f, 0, 0, 4099, 1, 1, "waypoint charge")
+                                : npcFact(245, 17780960u, -34.922f, 0.0f, -30.966f, 0, 0, 4099, 1, 1, "waypoint charge");
+    return hopNpc(bot, packets, PChar, tick, fact, index);
+}
+
+auto waypointHop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint16 index, const bool toAdoulin) -> Hop
+{
+    if (toAdoulin && !plateaAttuned(PChar))
+    {
+        if (bot.jobNoted != bot.jobWant)
+        {
+            ShowInfoFmt("bots: {} {} blocked (waypoint not attuned)", bot.name, jobName(bot.jobWant));
+            bot.jobNoted = bot.jobWant;
+        }
+        bot.jobNext = tick + std::chrono::hours(1);
+        dropTrip(bot);
+        return Hop::Yield;
+    }
+    if (!toAdoulin && !plateaAttuned(PChar))
+    {
+        if (zoneNum(PChar) != 256)
+        {
+            goTo(bot, packets, PChar, tick, 256, spotAt(5.685f, 0.0f, -5.640f), kStand);
+            return Hop::Busy;
+        }
+        const auto fact = npcFact(256, 17825973u, 5.685f, 0.0f, -5.640f, 0, 0, 0, 0, 1, "waypoint attune");
+        return hopNpc(bot, packets, PChar, tick, fact, index);
+    }
+    const auto charged = chargeKinetic(bot, packets, PChar, tick, index, !toAdoulin);
+    if (charged != Hop::None)
+    {
+        return charged;
+    }
+    if (toAdoulin)
+    {
+        if (zoneNum(PChar) != 245)
+        {
+            goTo(bot, packets, PChar, tick, 245, spotAt(-34.922f, 0.0f, -30.966f), kStand);
+            return Hop::Busy;
+        }
+        const auto fact = npcFact(245, 17780960u, -34.922f, 0.0f, -30.966f, 10121, 1, 0, 0, 0, "waypoint to adoulin");
+        return hopNpc(bot, packets, PChar, tick, fact, index);
+    }
+    if (zoneNum(PChar) != 256)
+    {
+        goTo(bot, packets, PChar, tick, 256, spotAt(5.685f, 0.0f, -5.640f), kStand);
+        return Hop::Busy;
+    }
+    const auto fact = npcFact(256, 17825973u, 5.685f, 0.0f, -5.640f, 5000, 100, 0, 0, 0, "waypoint to jeuno");
+    return hopNpc(bot, packets, PChar, tick, fact, index);
+}
+
+auto mawHop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint16 index, const bool toPast) -> Hop
+{
+    const auto bit = mawOwned(PChar);
+    if (bit < 0)
+    {
+        if (bot.jobNoted != bot.jobWant)
+        {
+            ShowInfoFmt("bots: {} {} blocked (no cavernous maw)", bot.name, jobName(bot.jobWant));
+            bot.jobNoted = bot.jobWant;
+        }
+        bot.jobNext = tick + std::chrono::hours(1);
+        dropTrip(bot);
+        return Hop::Yield;
+    }
+    const auto& spot = toPast ? kMawPresent[bit] : kMawPast[bit];
+    if (zoneNum(PChar) != spot.zone)
+    {
+        goTo(bot, packets, PChar, tick, spot.zone, spotAt(spot.x, spot.y, spot.z), kStand);
+        return Hop::Busy;
+    }
+    const auto fact = npcFact(spot.zone, spot.npc, spot.x, spot.y, spot.z, spot.cs, 1, 0, 0, 0, "maw warp");
+    return hopNpc(bot, packets, PChar, tick, fact, index);
+}
+
+// toToau boards at Mhaura. The return boards at Whitegate: Tazhaal sells the same ticket, and
+// cutscene 200 there is only the ship to Mhaura (zone 47). Al Zahbi has no ferry dock.
+auto ferryHop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint16 index, const bool toToau) -> Hop
+{
+    if (!charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(101)))
+    {
+        if (gilCount(PChar) < 100)
+        {
+            if (bot.jobNoted != bot.jobWant)
+            {
+                ShowInfoFmt("bots: {} {} blocked (ferry ticket needs 100 gil)", bot.name, jobName(bot.jobWant));
+                bot.jobNoted = bot.jobWant;
+            }
+            bot.jobNext = tick + std::chrono::hours(1);
+            dropTrip(bot);
+            return Hop::Yield;
+        }
+        const auto fact = toToau ? npcFact(249, 17797172u, 45.441f, -7.999f, 39.381f, 221, 333, 0, 0, 0, "ferry ticket")
+                                 : npcFact(50, 16982032u, -5.195f, 0.0f, -98.966f, 221, 333, 0, 0, 0, "ferry return");
+        return hopNpc(bot, packets, PChar, tick, fact, index);
+    }
+    const auto zone = toToau ? static_cast<uint16>(249) : static_cast<uint16>(50);
+    const auto at   = toToau ? spotAt(0.0f, 0.0f, -8.0f) : spotAt(-21.65f, 0.0f, -153.1f);
+    if (goTo(bot, packets, PChar, tick, zone, at, kStand) != Step::Arrived)
+    {
+        return Hop::Busy;
+    }
+    if (bot.mission)
+    {
+        bot.mission->fact       = index;
+        bot.mission->expectCsid = 200;
+        bot.mission->option     = 0;
+        bot.mission->jobUpdate  = false;
+    }
+    return Hop::Busy;
+}
+
+// Ships, chocobos, and outposts are not in the zone graph. The bot takes the ferry, the maw, or a waypoint.
+auto ensureReach(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ju::Step& step, const uint16 index) -> Hop
+{
+    if (!bot.mission)
+    {
+        return Hop::Yield;
+    }
+    bot.mission->fact = index;
+    const auto here   = zoneNum(PChar);
+    const auto dest   = step.zone;
+    // Open sea. Zone 46 docks at Whitegate, zone 47 at Mhaura. Neither has a path off the deck.
+    if (here == 46 || here == 47)
+    {
+        return Hop::Busy;
+    }
+    // Platea is attuned by talking to it. Do that on arrival, before a death or another
+    // walk can leave Adoulin with the bit still clear.
+    if (here == 256 && !plateaAttuned(PChar))
+    {
+        const auto fact = npcFact(256, 17825973u, 5.685f, 0.0f, -5.640f, 0, 0, 0, 0, 1, "waypoint attune");
+        return hopNpc(bot, packets, PChar, tick, fact, index);
+    }
+    if (pastZone(here) && !pastZone(dest))
+    {
+        return mawHop(bot, packets, PChar, tick, index, false);
+    }
+    if (adoulinZone(here) && !adoulinZone(dest))
+    {
+        return waypointHop(bot, packets, PChar, tick, index, false);
+    }
+    // The maw and the Jeuno waypoint are not reachable from Aht Urhgan. Leave first.
+    if (toauZone(here) && !toauZone(dest) && !pastZone(here) && !adoulinZone(here))
+    {
+        return ferryHop(bot, packets, PChar, tick, index, false);
+    }
+    if (!adoulinZone(here) && adoulinZone(dest) && !pastZone(here) && missionLog(PChar, 12).current >= 6)
+    {
+        return waypointHop(bot, packets, PChar, tick, index, true);
+    }
+    if (pastZone(dest) && !pastZone(here) && !adoulinZone(here))
+    {
+        return mawHop(bot, packets, PChar, tick, index, true);
+    }
+    if (toauZone(dest) && !toauZone(here) && !pastZone(here) && !adoulinZone(here))
+    {
+        return ferryHop(bot, packets, PChar, tick, index, true);
+    }
+    return Hop::None;
+}
+
+auto hourUp(const CCharEntity* PChar) -> bool
+{
+    auto* fx = PChar->StatusEffectContainer.get();
+    if (fx == nullptr)
+    {
+        return false;
+    }
+    return fx->HasStatusEffect(xi::StatusEffect::Manafont) || fx->HasStatusEffect(xi::StatusEffect::Chainspell) ||
+           fx->HasStatusEffect(xi::StatusEffect::AstralFlow) || fx->HasStatusEffect(xi::StatusEffect::AzureLore);
+}
+
+auto walkSpecial(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ju::Step& step, const uint16 index) -> Hop
+{
+    if (!bot.mission)
+    {
+        return Hop::Yield;
+    }
+    if ((step.flags & ju::kDayWait) != 0)
+    {
+        bot.mission->fact = index;
+        const auto* key   = mustZoneKey(step.name);
+        if (key != nullptr && charAt(PChar, key) != 0 && zoneNum(PChar) == step.zone)
+        {
+            if (step.zone == 50)
+            {
+                goTo(bot, packets, PChar, tick, 48, spotAt(-106.296f, -0.014f, 60.016f), kStand);
+            }
+            else if (step.zone == 245)
+            {
+                goTo(bot, packets, PChar, tick, 244, spotAt(-54.045f, 0.0f, 100.996f), kStand);
+            }
+        }
+        return Hop::Busy;
+    }
+    if (sameStep(step.name, "luopan rest"))
+    {
+        bot.mission->fact = index;
+        if (goTo(bot, packets, PChar, tick, 261, spotAt(357.819f, 0.0f, -250.201f), kStand) != Step::Arrived)
+        {
+            return Hop::Busy;
+        }
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        if (PChar->StatusEffectContainer == nullptr || !PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+        {
+            auto  packet = makePacket<GP_CLI_COMMAND_CAMP>();
+            packet->as<GP_CLI_COMMAND_CAMP>()->Mode = static_cast<uint32_t>(GP_CLI_COMMAND_CAMP_MODE::On);
+            send(bot, packets, *packet);
+        }
+        return Hop::Busy;
+    }
+    if (sameStep(step.name, "scholar hour"))
+    {
+        bot.mission->fact = index;
+        if (goTo(bot, packets, PChar, tick, step.zone, spotAt(step.x, step.y, step.z), kStand) != Step::Arrived)
+        {
+            return Hop::Busy;
+        }
+        if (hourUp(PChar))
+        {
+            return Hop::None;
+        }
+        const uint16 hours[] = { static_cast<uint16>(ABILITY_MANAFONT), static_cast<uint16>(ABILITY_CHAINSPELL),
+                                 static_cast<uint16>(ABILITY_ASTRAL_FLOW), static_cast<uint16>(ABILITY_AZURE_LORE) };
+        uint16 known = 0;
+        for (const auto id : hours)
+        {
+            if (charutils::hasAbility(PChar, id))
+            {
+                known = id;
+                break;
+            }
+        }
+        if (known == 0)
+        {
+            if (bot.jobNoted != step.job)
+            {
+                ShowInfoFmt("bots: {} {} blocked (needs manafont, chainspell, astral flow, or azure lore)", bot.name, jobName(step.job));
+                bot.jobNoted = step.job;
+            }
+            bot.jobNext = tick + std::chrono::hours(1);
+            dropTrip(bot);
+            return Hop::Yield;
+        }
+        if (PChar->PRecastContainer != nullptr)
+        {
+            if (auto* ability = ability::GetAbility(known); ability != nullptr)
+            {
+                const auto recastId = ability->getRecastId();
+                if (PChar->PRecastContainer->HasRecast(xi::RecastType::Ability, recastId, 0s))
+                {
+                    const auto* recast = PChar->PRecastContainer->GetRecast(xi::RecastType::Ability, recastId);
+                    const auto  ready  = recast != nullptr ? recast->TimeStamp + recast->RecastTime : tick + std::chrono::hours(1);
+                    if (tick < ready)
+                    {
+                        ShowInfoFmt("bots: {} {} waits (one-hour ability on recast)", bot.name, jobName(step.job));
+                        bot.jobNext = ready;
+                        dropTrip(bot);
+                        return Hop::Yield;
+                    }
+                    // The timer has finished and Check() has not cleared the recast. Sending would be rejected.
+                    return Hop::Busy;
+                }
+            }
+        }
+        useAbility(bot, packets, known, PChar);
+        return Hop::Busy;
+    }
+    if (sameStep(step.name, "door ceizak") && zoneNum(PChar) != 261)
+    {
+        bot.mission->fact = index;
+        if (zoning(PChar))
+        {
+            return Hop::Busy;
+        }
+        if (bot.jobNoted != bot.jobWant)
+        {
+            ShowInfoFmt("bots: {} {} blocked (not in Ceizak)", bot.name, jobName(bot.jobWant));
+            bot.jobNoted = bot.jobWant;
+        }
+        bot.jobNext = tick + std::chrono::hours(1);
+        dropTrip(bot);
+        return Hop::Yield;
+    }
+    return Hop::None;
+}
+
+// The finish gives an item. A full bag leaves the quest on this row, and the talk repeats.
+auto rewardRoom(const ju::Step& step) -> int
+{
+    if (sameStep(step.name, "geomancer unlock"))
+    {
+        return 2;
+    }
+    if (sameStep(step.name, "puppet unlock") || sameStep(step.name, "rune reward") || sameStep(step.name, "rune reward again"))
+    {
+        return 1;
+    }
+    return 0;
+}
+
 auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
     if (bot.mission && bot.mission->subjob)
     {
         return false;
     }
-    if (!playerJobsOn() || PChar == nullptr || PChar->loc.zone == nullptr)
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (!playerJobsOn() && !jobUnlocksExOn())
     {
         return false;
     }
@@ -4952,7 +5669,10 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     const bool pool    = poolErrandBot(bot);
     // Beastmaster on a pool card. Same gate as the other pool unlocks. Endgame bots use the plan scan.
     const bool poolBst = pool && cardJobOf(bot) == static_cast<uint8>(xi::Job::BST);
-    if ((!cohort && !pool) || bot.citizen || bot.hourglass || bot.bag)
+    // Classic unlocks need PLAYER_JOBS. Expansion unlocks need JOB_UNLOCKS_EX. Either admits the bot.
+    const bool classicWalk = playerJobsOn() && (cohort || pool);
+    const bool exWalk      = jobUnlocksExOn() && (cohort || pool);
+    if ((!classicWalk && !exWalk) || bot.citizen || bot.hourglass || bot.bag)
     {
         if (bot.mission && bot.mission->job)
         {
@@ -5006,24 +5726,45 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
+    const auto jobAllowed = [&](const uint8 id) -> bool {
+        if (id < 7 || id >= MAX_JOBTYPE || static_cast<xi::Job>(id) == xi::Job::MON || jobOpen(PChar, id))
+        {
+            return false;
+        }
+        // Expansion jobs stay visible with the switch off, so rowsFor can still log "no unlock quest yet".
+        if (id >= 16)
+        {
+            return true;
+        }
+        return playerJobsOn() && endgameBot(bot);
+    };
     uint8 job = 0;
     // One beastmaster path: the card, when this bot is not already earning a different unlock.
-    // A pool jobWant of beastmaster does not start it.
-    if (poolBst && !jobOpen(PChar, kBstJob) && (bot.jobWant == 0 || bot.jobWant == kBstJob))
+    // A pool jobWant of beastmaster does not start it. The unlock itself is PLAYER_JOBS.
+    if (poolBst && playerJobsOn() && !jobOpen(PChar, kBstJob) && (bot.jobWant == 0 || bot.jobWant == kBstJob))
     {
         job = kBstJob;
     }
     else if (bot.jobWant != 0 && !jobOpen(PChar, bot.jobWant) && !(pool && !cohort && bot.jobWant == kBstJob))
     {
-        job = bot.jobWant;
+        // Expansion jobs stay selectable with the switch off, so rowsFor can log "no unlock quest yet".
+        // Classic jobs need PLAYER_JOBS. A different jobWant is not pulled onto the BST card.
+        const bool expansion = bot.jobWant >= 16 && bot.jobWant < MAX_JOBTYPE;
+        const bool classic   = bot.jobWant >= 7 && bot.jobWant <= 15 && playerJobsOn();
+        if (expansion || classic)
+        {
+            job = bot.jobWant;
+        }
     }
-    else if (cohort)
+    // Endgame scans the plan. A pool bot scans only while JOB_UNLOCKS_EX is on, and jobAllowed
+    // still refuses PLD-SMN there, so that scan cannot start a classic unlock or beastmaster.
+    if (job == 0 && (cohort || (pool && jobUnlocksExOn())))
     {
         const uint8 home = bot.plan.home != 0 ? bot.plan.home : bot.job;
         const uint8 ids[] = { home, bot.plan.support, bot.plan.extra[0], bot.plan.extra[1] };
         for (const auto id : ids)
         {
-            if (id >= 7 && id < MAX_JOBTYPE && static_cast<xi::Job>(id) != xi::Job::MON && !jobOpen(PChar, id))
+            if (jobAllowed(id))
             {
                 job = id;
                 break;
@@ -5039,6 +5780,20 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
     bot.jobWant = job;
+    if (job >= 16 && job <= 22 && jobUnlocksExOn() && !expansionOpen(job))
+    {
+        if (bot.jobNoted != job)
+        {
+            ShowInfoFmt("bots: {} {} blocked ({})", bot.name, jobName(job), expansionBlockReason(job));
+            bot.jobNoted = job;
+        }
+        bot.jobNext = tick + std::chrono::hours(1);
+        if (bot.mission && bot.mission->job)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
     if (!rowsFor(job))
     {
         if (bot.jobNoted != job)
@@ -5054,17 +5809,50 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
-    const ju::Step* step = nullptr;
-    std::size_t     at   = 0;
-    for (std::size_t i = 0; i < std::size(ju::kSteps); ++i)
+    const ju::Step* step  = nullptr;
+    std::size_t     at    = 0;
+    int             which = 0; // 0 base, 1 door, 2 expansion quest
+    if (job >= 16 && jobUnlocksExOn() && !doorOpen(PChar, job))
     {
-        if (ju::kSteps[i].job != job || !stepReady(PChar, ju::kSteps[i]))
+        const auto group = doorGroup(job);
+        for (std::size_t i = 0; i < std::size(jx::kDoors); ++i)
         {
-            continue;
+            if (jx::kDoors[i].job != group || !stepReady(PChar, jx::kDoors[i]))
+            {
+                continue;
+            }
+            step  = &jx::kDoors[i];
+            at    = i;
+            which = 1;
+            break;
         }
-        step = &ju::kSteps[i];
-        at   = i;
-        break;
+    }
+    if (step == nullptr && job >= 16 && jobUnlocksExOn() && expansionOpen(job) && doorOpen(PChar, job))
+    {
+        for (std::size_t i = 0; i < std::size(jx::kSteps); ++i)
+        {
+            if (jx::kSteps[i].job != job || !stepReady(PChar, jx::kSteps[i]))
+            {
+                continue;
+            }
+            step  = &jx::kSteps[i];
+            at    = i;
+            which = 2;
+            break;
+        }
+    }
+    if (step == nullptr && job <= 15)
+    {
+        for (std::size_t i = 0; i < std::size(ju::kSteps); ++i)
+        {
+            if (ju::kSteps[i].job != job || !stepReady(PChar, ju::kSteps[i]))
+            {
+                continue;
+            }
+            step = &ju::kSteps[i];
+            at   = i;
+            break;
+        }
     }
     if (step == nullptr)
     {
@@ -5084,6 +5872,25 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
+    if (const auto room = rewardRoom(*step); room > 0)
+    {
+        auto*      bag  = PChar->getStorage(xi::Container::Inventory);
+        const auto free = bag != nullptr ? static_cast<int>(bag->GetFreeSlotsCount()) : 0;
+        if (free < room)
+        {
+            if (bot.jobNoted != job)
+            {
+                ShowInfoFmt("bots: {} {} blocked (needs {} free inventory slot{})", bot.name, jobName(job), room, room == 1 ? "" : "s");
+                bot.jobNoted = job;
+            }
+            bot.jobNext = tick + std::chrono::hours(1);
+            if (bot.mission && bot.mission->job)
+            {
+                dropTrip(bot);
+            }
+            return false;
+        }
+    }
 
     if (bot.mission && !bot.mission->job)
     {
@@ -5099,7 +5906,19 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
 
     uint16 needItem = 0;
     uint16 needQty  = 0;
-    if (step->hold != 0 && inventoryCount(PChar, step->hold) < 1)
+    if (sameStep(step->name, "door road trade"))
+    {
+        for (const auto id : kRoadBeginner)
+        {
+            if (inventoryCount(PChar, id) < 1)
+            {
+                needItem = id;
+                needQty  = 1;
+                break;
+            }
+        }
+    }
+    if (needItem == 0 && step->hold != 0 && inventoryCount(PChar, step->hold) < 1)
     {
         needItem = step->hold;
         needQty  = 1;
@@ -5165,7 +5984,11 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
-    const auto index = (step->flags & ju::kRainbow) != 0 ? static_cast<uint16>(900) : static_cast<uint16>(1000 + at);
+    const ms::Fact& stepFact = which == 1 ? doorFactRows()[at] : which == 2 ? exFactRows()[at] : jobFactRows()[at];
+    const auto      index = (step->flags & ju::kRainbow) != 0 ? static_cast<uint16>(900)
+                            : which == 1                      ? static_cast<uint16>(kDoorFactBase + at)
+                            : which == 2                      ? static_cast<uint16>(kExFactBase + at)
+                                                              : static_cast<uint16>(1000 + at);
     const bool named = (step->flags & (ju::kKills | ju::kSaber | ju::kLeech | ju::kRainbow)) != 0;
     if (!named && fighting(PChar) && step->kind != ms::Kind::Nm && step->kind != ms::Kind::Bcnm)
     {
@@ -5174,6 +5997,57 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     if (bot.mission->fact != index)
     {
         ShowInfoFmt("bots: {} job quest {}", bot.name, step->name);
+        bot.mission->jobSeq     = 0;
+        bot.mission->acted      = false;
+        bot.mission->looked     = false;
+        bot.mission->registered = false;
+        bot.mission->actedAt    = {};
+        bot.mission->jobUpdated = false;
+        bot.mission->talkTries  = 0;
+        bot.mission->hopLeg     = nullptr;
+        if (which == 1)
+        {
+            const auto group = doorGroup(job);
+            const auto bit   = static_cast<uint8>(group == 16 ? 1 : group == 19 ? 2 : 4);
+            if ((bot.jobDoor & bit) == 0)
+            {
+                const char* chain = group == 16 ? "the Road to Aht Urhgan" : group == 19 ? "Cavernous Maws" : "Adoulin entry";
+                ShowInfoFmt("bots: {} starts {}", bot.name, chain);
+                bot.jobDoor = static_cast<uint8>(bot.jobDoor | bit);
+            }
+        }
+    }
+    bot.mission->jobQuiz = (step->flags & ju::kQuiz) != 0;
+    if (step->job >= 16)
+    {
+        const auto hop = ensureReach(bot, packets, PChar, tick, *step, index);
+        if (hop == Hop::Busy)
+        {
+            return true;
+        }
+        if (hop == Hop::Yield)
+        {
+            return false;
+        }
+        // The crossing used this step's index. Drop its talk before the step's own NPC.
+        if (bot.mission->hopLeg != nullptr)
+        {
+            bot.mission->hopLeg         = nullptr;
+            bot.mission->acted          = false;
+            bot.mission->actedAt        = {};
+            bot.mission->talkTries      = 0;
+            bot.mission->looked         = false;
+            bot.mission->talkWaitLogged = false;
+        }
+        const auto special = walkSpecial(bot, packets, PChar, tick, *step, index);
+        if (special == Hop::Busy)
+        {
+            return true;
+        }
+        if (special == Hop::Yield)
+        {
+            return false;
+        }
     }
 
     if ((step->flags & ju::kKills) != 0)
@@ -5230,7 +6104,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         if (!spawned)
         {
             const std::vector<Peer> peers;
-            return runFact(bot, packets, PChar, tick, jobFactRows()[at], peers);
+            return runFact(bot, packets, PChar, tick, stepFact, peers);
         }
         if (PChar->getZone() != mob->getZone() || distance(PChar->loc.p, mob->loc.p) > 28.0f)
         {
@@ -5278,7 +6152,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
         dropFocus(bot);
         const std::vector<Peer> peers;
-        return runFact(bot, packets, PChar, tick, jobFactRows()[at], peers);
+        return runFact(bot, packets, PChar, tick, stepFact, peers);
     }
 
     if ((step->flags & ju::kRainbow) != 0)
@@ -5318,7 +6192,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
 
     const std::vector<Peer> peers;
-    return runFact(bot, packets, PChar, tick, jobFactRows()[at], peers);
+    return runFact(bot, packets, PChar, tick, stepFact, peers);
 }
 
 // --- subjob quest. One of the two, never both. The NPC scripts write the log and call unlockJob(0). ---

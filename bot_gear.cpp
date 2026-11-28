@@ -934,9 +934,11 @@ void ensureLevel(CCharEntity* PChar, const xi::Job job)
     {
         return;
     }
-    if (playerJobsOn())
+    // FRESH_START forces playerJobsOn(), and JOB_UNLOCKS_EX locks BLU through RUN the same way.
+    // The quest script sets the unlock bit. A bit that is already set with no level still needs level 1.
+    const bool questLocked = playerJobsOn() || (jobUnlocksExOn() && id >= 16 && id <= 22);
+    if (questLocked)
     {
-        // FRESH_START forces playerJobsOn(). The quest script sets the unlock bit. A bit that is already set with no level still needs level 1.
         if ((PChar->jobs.unlocked & (1u << id)) == 0)
         {
             return;
@@ -2067,14 +2069,18 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
     {
         wantSub = 0;
     }
-    if (playerJobsOn())
+    const bool expansionJob = job >= 16 && job <= 22;
+    if (playerJobsOn() || (jobUnlocksExOn() && expansionJob))
     {
         const bool mainOpen = (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;
         if (!mainOpen)
         {
             // A pool bot stays on a job it already has, unless POOL_ERRANDS is on and the quest exists.
-            // Beastmaster is left to its own job. A key bot earns any locked job by its quest.
-            if (!bot.citizen && (endgameBot(bot) || (poolErrandBot(bot) && job != kBstJob && job >= 7 && job <= 15)))
+            // Beastmaster is left to its own path. An expansion job is earned when the switch and the gate allow it.
+            // A key bot earns a locked job by its quest.
+            const bool poolClassic = poolErrandBot(bot) && job != kBstJob && job >= 7 && job <= 15;
+            const bool poolEx      = expansionJob && jobUnlocksExOn() && poolErrandBot(bot);
+            if (!bot.citizen && (endgameBot(bot) || poolClassic || poolEx))
             {
                 bot.jobWant = job;
             }
@@ -2084,6 +2090,13 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
         {
             wantSub = 0;
         }
+    }
+    // The block above runs only for an expansion main. A locked COR sub on a WAR main would
+    // otherwise reach SetSJob with level 0, because ensureLevel will not grant 16-22.
+    if (jobUnlocksExOn() && wantSub >= 16 && wantSub <= 22 &&
+        ((PChar->jobs.unlocked & (1u << wantSub)) == 0 || PChar->jobs.job[wantSub] == 0))
+    {
+        wantSub = 0;
     }
     const bool mainDiff = static_cast<uint8>(PChar->GetMJob()) != job;
     const bool subDiff  = wantSub != 0 && static_cast<uint8>(PChar->GetSJob()) != wantSub;
