@@ -868,27 +868,53 @@ void followStep(CCharEntity* PChar, const timer::time_point tick)
     repairPosition(PChar, "path");
 }
 
+enum class PathTry : uint8
+{
+    Found,
+    Miss,
+    Deferred, // budget spent; the current path was not cleared
+};
+
 // A path to pos, or else to the nearest point on the navmesh to it: a spot worked out from angles can be inside a wall.
-auto pathNear(CCharEntity* PChar, const position_t& pos, const float within) -> bool
+// Deferred does not call PathTo: that would clear the path the bot is already walking.
+auto pathNear(CCharEntity* PChar, const position_t& pos, const float within) -> PathTry
 {
     auto&      path  = *PChar->PAI->PathFind;
-    const auto start = [&](const position_t& to)
+    const auto start = [&](const position_t& to) -> PathTry
     {
-        tickprof::Span span(tickprof::Part::Path);
-        return within > 0.0f ? path.PathAround(to, within, PATHFLAG_RUN) : path.PathTo(to, PATHFLAG_RUN);
+        if (!pathbudget::allow())
+        {
+            return PathTry::Deferred;
+        }
+        pathbudget::Charge charge;
+        tickprof::Span     span(tickprof::Part::Path);
+        const bool         found = within > 0.0f ? path.PathAround(to, within, PATHFLAG_RUN) : path.PathTo(to, PATHFLAG_RUN);
+        return found ? PathTry::Found : PathTry::Miss;
     };
-    if (start(pos))
+    if (const auto tried = start(pos); tried != PathTry::Miss)
     {
-        return true;
+        return tried;
     }
-    const auto* mesh = navMeshOf(PChar);
-    const auto  near = mesh != nullptr ? mesh->findClosestValidPoint(pos) : std::nullopt;
-    if (near && !charsPosOk(*near))
+    auto* mesh = navMeshOf(PChar);
+    if (mesh == nullptr)
     {
-        noteSavePosition(PChar->getName(), PChar->id, *near, static_cast<uint16>(PChar->getZone()), "navmesh");
-        return false;
+        return PathTry::Miss;
     }
-    return near && distance(*near, pos) > 0.5f && start(*near);
+    const auto near = navClosest(mesh, pos);
+    if (near.later)
+    {
+        return PathTry::Deferred;
+    }
+    if (near.point && !charsPosOk(*near.point))
+    {
+        noteSavePosition(PChar->getName(), PChar->id, *near.point, static_cast<uint16>(PChar->getZone()), "navmesh");
+        return PathTry::Miss;
+    }
+    if (near.point && distance(*near.point, pos) > 0.5f)
+    {
+        return start(*near.point);
+    }
+    return PathTry::Miss;
 }
 
 // No path found: a bot on the navmesh steps along its surface, which stops at walls and ledges; one off it (in a wall,
@@ -896,34 +922,57 @@ auto pathNear(CCharEntity* PChar, const position_t& pos, const float within) -> 
 void stepSafely(CCharEntity* PChar, const position_t& pos)
 {
     auto&       path = *PChar->PAI->PathFind;
-    const auto* mesh = navMeshOf(PChar);
-    if (position_t reached{}; mesh != nullptr && mesh->moveAlongSurface(PChar->loc.p, pos, reached))
+    auto* mesh = navMeshOf(PChar);
+    if (mesh != nullptr)
     {
+        if (!pathbudget::allow())
+        {
+            stepStraightIfClose(PChar, pos);
+            return;
+        }
+        position_t reached{};
+        bool       moved = false;
+        {
+            pathbudget::Charge charge;
+            moved = mesh->moveAlongSurface(PChar->loc.p, pos, reached);
+        }
         // moveAlongSurface then getPolyHeight. A zero-length off-mesh link makes that height NaN,
         // and a bad poly can come back huge or just past the chars.pos_y column. StepTo would write
         // it onto loc.p, and the next zone save fails.
-        if (!charsPosOk(reached))
+        if (moved)
         {
-            noteSavePosition(PChar->getName(), PChar->id, reached, static_cast<uint16>(PChar->getZone()), "navmesh");
+            if (!charsPosOk(reached))
+            {
+                noteSavePosition(PChar->getName(), PChar->id, reached, static_cast<uint16>(PChar->getZone()), "navmesh");
+                return;
+            }
+            if (distance(reached, PChar->loc.p) > 0.1f)
+            {
+                path.StepTo(reached, true);
+                repairPosition(PChar, "navmesh");
+            }
             return;
         }
-        if (distance(reached, PChar->loc.p) > 0.1f)
-        {
-            path.StepTo(reached, true);
-            repairPosition(PChar, "navmesh");
-        }
-        return;
     }
-    if (const auto back = mesh != nullptr ? mesh->findClosestValidPoint(PChar->loc.p) : std::nullopt)
+    if (mesh != nullptr)
     {
-        if (!charsPosOk(*back))
+        const auto back = navClosest(mesh, PChar->loc.p);
+        if (back.later)
         {
-            noteSavePosition(PChar->getName(), PChar->id, *back, static_cast<uint16>(PChar->getZone()), "unstuck");
+            stepStraightIfClose(PChar, pos);
             return;
         }
-        path.WarpTo(*back, 0.0f);
-        repairPosition(PChar, "unstuck");
-        return;
+        if (back.point)
+        {
+            if (!charsPosOk(*back.point))
+            {
+                noteSavePosition(PChar->getName(), PChar->id, *back.point, static_cast<uint16>(PChar->getZone()), "unstuck");
+                return;
+            }
+            path.WarpTo(*back.point, 0.0f);
+            repairPosition(PChar, "unstuck");
+            return;
+        }
     }
     if (!charsPosOk(pos))
     {
@@ -941,9 +990,17 @@ void moveToSpot(CCharEntity* PChar, const position_t& spot, const timer::time_po
 
     if (distance(PChar->loc.p, spot) > 0.8f)
     {
-        if ((!path.IsFollowingPath() || distance(path.GetDestination(), spot) > 1.0f) && !pathNear(PChar, spot, 0.0f))
+        if (!path.IsFollowingPath() || distance(path.GetDestination(), spot) > 1.0f)
         {
-            stepSafely(PChar, spot);
+            const auto tried = pathNear(PChar, spot, 0.0f);
+            if (tried == PathTry::Miss)
+            {
+                stepSafely(PChar, spot);
+            }
+            else if (tried == PathTry::Deferred && !path.IsFollowingPath())
+            {
+                stepStraightIfClose(PChar, spot);
+            }
         }
     }
     else if (path.IsFollowingPath())
@@ -955,6 +1012,21 @@ void moveToSpot(CCharEntity* PChar, const position_t& spot, const timer::time_po
     {
         followStep(PChar, tick);
     }
+}
+
+// A spread around camp. A deferred search is not the anchor: keep walking the path already in hand.
+void stepNearCamp(CCharEntity* PChar, const position_t& camp, const timer::time_point tick)
+{
+    const auto spread = spotNear(PChar->getZone(), camp, 1.5f, kCampSpread - 1.0f);
+    if (spread.later)
+    {
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr && PChar->PAI->PathFind->IsFollowingPath())
+        {
+            followStep(PChar, tick);
+        }
+        return;
+    }
+    moveToSpot(PChar, spread.point, tick);
 }
 
 // A real player in this party or its alliance. A mission trip yields to them.
@@ -1347,6 +1419,57 @@ auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest, const char* sour
     return true;
 }
 
+// While the path budget is on, a follower keeps the path it has until the leader has moved
+// more than a few yalms from the spot last pathed toward, or two seconds have passed.
+constexpr float kFollowRepathYalms = 4.0f;
+constexpr auto  kFollowRepathEvery = std::chrono::seconds(2);
+
+struct FollowMemo
+{
+    position_t        at{};
+    timer::time_point when{};
+    bool              held{};
+};
+
+std::map<uint32, FollowMemo> followMemos;
+
+auto followerKeepsPath(CCharEntity* PChar, const position_t& leader, const timer::time_point tick) -> bool
+{
+    if (!pathbudget::on || PChar == nullptr || PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
+    {
+        return false;
+    }
+    if (!PChar->PAI->PathFind->IsFollowingPath())
+    {
+        return false;
+    }
+    // In range the old path is cleared by moveToward. Keeping it walks through the leader.
+    if (distance(PChar->loc.p, leader) <= kFollowDistance)
+    {
+        return false;
+    }
+    const auto it = followMemos.find(PChar->id);
+    if (it == followMemos.end() || !it->second.held)
+    {
+        return false;
+    }
+    if (distance(it->second.at, leader, true) > kFollowRepathYalms || tick - it->second.when >= kFollowRepathEvery)
+    {
+        return false;
+    }
+    followStep(PChar, tick);
+    return true;
+}
+
+void noteFollowerPath(const uint32 id, const position_t& leader, const timer::time_point tick)
+{
+    if (!pathbudget::on)
+    {
+        return;
+    }
+    followMemos[id] = FollowMemo{ leader, tick, true };
+}
+
 void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick)
 {
     // Party members and an alliance following its main leader both come through here.
@@ -1415,21 +1538,34 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
         }
         PChar->PAI->PathFind->WarpTo(PLeader->loc.p, kFollowDistance);
         repairPosition(PChar, "follow");
-        const auto* mesh = navMeshOf(PChar);
-        if (const auto onMesh = mesh != nullptr ? mesh->findClosestValidPoint(PChar->loc.p) : std::nullopt; onMesh && distance(*onMesh, PChar->loc.p) > 1.0f)
+        auto* mesh = navMeshOf(PChar);
+        if (mesh != nullptr)
         {
-            if (!charsPosOk(*onMesh))
+            // A fresh warp is a repair. A deferred snap would leave the follower inside a wall, and the
+            // next tick is already close, so this branch would not run again.
+            const auto onMesh = navClosest(mesh, PChar->loc.p, true);
+            if (onMesh.point && distance(*onMesh.point, PChar->loc.p) > 1.0f)
             {
-                noteSavePosition(PChar->getName(), PChar->id, *onMesh, static_cast<uint16>(PChar->getZone()), "unstuck");
-                return;
+                if (!charsPosOk(*onMesh.point))
+                {
+                    noteSavePosition(PChar->getName(), PChar->id, *onMesh.point, static_cast<uint16>(PChar->getZone()), "unstuck");
+                    return;
+                }
+                PChar->PAI->PathFind->WarpTo(*onMesh.point, 0.0f);
+                repairPosition(PChar, "unstuck");
             }
-            PChar->PAI->PathFind->WarpTo(*onMesh, 0.0f);
-            repairPosition(PChar, "unstuck");
         }
         return;
     }
 
-    moveToward(PChar, PLeader->loc.p, kFollowDistance, tick);
+    if (!followerKeepsPath(PChar, PLeader->loc.p, tick))
+    {
+        // Remember the leader only when a query actually ran. A defer, or a tick that did not ask, retries.
+        if (const auto step = moveToward(PChar, PLeader->loc.p, kFollowDistance, tick); step.queried)
+        {
+            noteFollowerPath(PChar->id, PLeader->loc.p, tick);
+        }
+    }
 }
 
 // A fitting emote back for a player's, or none.
@@ -1580,10 +1716,17 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     const bool town = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
     if (!town)
     {
+        bot.strollWait = false;
         bot.nextWander = tick + std::chrono::seconds(xirand::GetRandomNumber(20, 90));
+        if (!pathbudget::allow())
+        {
+            bot.nextWander = tick;
+            return;
+        }
         bool roaming = false;
         {
-            tickprof::Span span(tickprof::Part::Path);
+            pathbudget::Charge charge;
+            tickprof::Span     span(tickprof::Part::Path);
             roaming = path.RoamAround(bot.home, kWanderRadius, 1, 3);
         }
         if (roaming)
@@ -1596,19 +1739,24 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     bot.nextWander = tick + std::chrono::seconds(xirand::GetRandomNumber(45, 180));
 
     // Lingering: sit down or emote now and then before moving on.
-    if (const auto roll = xirand::GetRandomNumber<uint32>(100); roll < 35)
+    // A stroll already waiting on the budget skips this roll, so a defer does not sit, stand, and emote every tick.
+    if (!bot.strollWait)
     {
-        if (roll < 15 && !bot.sitting)
+        if (const auto roll = xirand::GetRandomNumber<uint32>(100); roll < 35)
         {
-            setSitting(bot, packets, true);
+            if (roll < 15 && !bot.sitting)
+            {
+                setSitting(bot, packets, true);
+            }
+            else if (!bot.sitting)
+            {
+                static constexpr std::array<xi::Emote, 8> idle = { xi::Emote::Wave, xi::Emote::Think, xi::Emote::Doze, xi::Emote::Laugh,
+                                                                  xi::Emote::Yes,  xi::Emote::Sigh,  xi::Emote::Cheer, xi::Emote::Stare };
+                emote(bot, packets, idle[xirand::GetRandomNumber<std::size_t>(idle.size())]);
+            }
+            return;
         }
-        else if (!bot.sitting)
-        {
-            static constexpr std::array<xi::Emote, 8> idle = { xi::Emote::Wave, xi::Emote::Think, xi::Emote::Doze, xi::Emote::Laugh,
-                                                              xi::Emote::Yes,  xi::Emote::Sigh,  xi::Emote::Cheer, xi::Emote::Stare };
-            emote(bot, packets, idle[xirand::GetRandomNumber<std::size_t>(idle.size())]);
-        }
-        return;
+        bot.strollWait = true;
     }
 
     std::vector<position_t> spots;
@@ -1624,16 +1772,25 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
         });
     if (spots.empty())
     {
+        bot.strollWait = false;
         return;
     }
 
+    if (!pathbudget::allow())
+    {
+        // Retry next tick. strollWait stays set, so the sit and emote roll does not run again.
+        bot.nextWander = tick;
+        return;
+    }
     if (bot.sitting)
     {
         setSitting(bot, packets, false);
     }
+    bot.strollWait = false;
     bool strolling = false;
     {
-        tickprof::Span span(tickprof::Part::Path);
+        pathbudget::Charge charge;
+        tickprof::Span     span(tickprof::Part::Path);
         strolling = path.PathAround(spots[xirand::GetRandomNumber<std::size_t>(spots.size())], 2.5f);
     }
     if (strolling)
@@ -2871,7 +3028,7 @@ auto clusterSpot(CCharEntity* PLeader, const xi::ZoneId zone, const std::vector<
         mid.x          = x / static_cast<float>(n);
         mid.y          = y / static_cast<float>(n);
         mid.z          = z / static_cast<float>(n);
-        const auto stood = spotNear(zone, mid, 5.0f, 25.0f);
+        const auto stood = spotNear(zone, mid, 5.0f, 25.0f, true).point;
         if (!campBlocked(zone, stood, PLeader->id))
         {
             return stood;
@@ -3274,7 +3431,7 @@ auto pickPreySpot(const std::vector<Place>& spots, const position_t& from, const
 
     const auto& pool = far.empty() ? spots : far;
     const auto& camp = pool[xirand::GetRandomNumber<std::size_t>(pool.size())];
-    return Place{ camp.zone, spotNear(camp.zone, camp.pos, 5.0f, 25.0f) };
+    return Place{ camp.zone, spotNear(camp.zone, camp.pos, 5.0f, 25.0f, true).point };
 }
 
 // Solo under SOLO_BELOW, in a starting area, with nothing in hunt range: walk to another camp in the zone.
@@ -4211,7 +4368,7 @@ auto townStand(const xi::ZoneId town) -> std::optional<position_t>
     {
         return std::nullopt;
     }
-    return spotNear(town, *found, 2.0f, 8.0f);
+    return spotNear(town, *found, 2.0f, 8.0f, true).point;
 }
 
 struct HelmSpot
@@ -4746,7 +4903,7 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
     {
         at = positions[xirand::GetRandomNumber<std::size_t>(positions.size())];
     }
-    return Place{ bestZone, spotNear(bestZone, at, 5.0f, 25.0f) };
+    return Place{ bestZone, spotNear(bestZone, at, 5.0f, 25.0f, true).point };
 }
 
 auto farmLength() -> timer::duration
@@ -5552,7 +5709,7 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         stopActivity(bot, tick, "no mob");
         return;
     }
-    bot.activitySpot = Place{ PChar->getZone(), spotNear(PChar->getZone(), *next, 5.0f, 25.0f) };
+    bot.activitySpot = Place{ PChar->getZone(), spotNear(PChar->getZone(), *next, 5.0f, 25.0f, true).point };
     walkTo(PChar, bot.activitySpot->pos, kPreyNear, tick, "farm");
 }
 
@@ -5794,7 +5951,7 @@ auto startGathering(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     {
         return false;
     }
-    bot.activitySpot = Place{ helm->zone, spotNear(helm->zone, helm->pos, 2.0f, 6.0f) };
+    bot.activitySpot = Place{ helm->zone, spotNear(helm->zone, helm->pos, 2.0f, 6.0f, true).point };
     beginActivity(bot, PChar, Activity::Gather, helm->toolName, tick + kGatherTrip + std::chrono::minutes(2));
     return true;
 }
@@ -6821,33 +6978,64 @@ auto inviteCooling(const std::string& name, const timer::time_point now) -> bool
 
 // A bot on a zone-line or warp walk gets one navmesh path query a second. FollowPath between those
 // is the cached plan. Everyone else, including follow and combat with the move switches off, is unchanged.
-auto meshDue(const uint32 id, const timer::time_point tick) -> bool
+// The clock is stamped by noteMesh() only after a query actually runs, so a defer tries again next tick.
+// With the path budget off, moveToward stamps it on the same tick the query runs, which is the old clock.
+auto meshClock() -> std::map<uint32, timer::time_point>&
 {
     static std::map<uint32, timer::time_point> last;
-    auto&                                      at = last[id];
-    if (at != timer::time_point{} && tick - at < std::chrono::seconds(1))
-    {
-        return false;
-    }
-    at = tick;
-    return true;
+    return last;
 }
 
-void moveToward(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick)
+auto meshDue(const uint32 id, const timer::time_point tick) -> bool
+{
+    const auto& last = meshClock();
+    const auto  at   = last.find(id);
+    return at == last.end() || at->second == timer::time_point{} || tick - at->second >= std::chrono::seconds(1);
+}
+
+void noteMesh(const uint32 id, const timer::time_point tick)
+{
+    meshClock()[id] = tick;
+}
+
+auto moveToward(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick) -> MoveTry
 {
     if (PChar == nullptr || PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
     {
-        return;
+        return {};
     }
     auto& path = *PChar->PAI->PathFind;
 
+    bool deferred = false;
+    bool queried  = false;
     if (distance(PChar->loc.p, pos) > within)
     {
+        const bool route = routeActive(PChar->id);
         const bool need  = !path.IsFollowingPath() || distance(path.GetDestination(), pos) > within;
-        const bool query = need && (!routeActive(PChar->id) || meshDue(PChar->id, tick));
-        if (query && !pathNear(PChar, pos, within * 0.75f))
+        const bool query = need && (!route || meshDue(PChar->id, tick));
+        if (query)
         {
-            stepSafely(PChar, pos);
+            const auto tried = pathNear(PChar, pos, within * 0.75f);
+            if (tried == PathTry::Deferred)
+            {
+                deferred = true;
+                if (!path.IsFollowingPath())
+                {
+                    stepStraightIfClose(PChar, pos);
+                }
+            }
+            else
+            {
+                queried = true;
+                if (route)
+                {
+                    noteMesh(PChar->id, tick);
+                }
+                if (tried == PathTry::Miss)
+                {
+                    stepSafely(PChar, pos);
+                }
+            }
         }
     }
     else if (path.IsFollowingPath())
@@ -6859,6 +7047,7 @@ void moveToward(CCharEntity* PChar, const position_t& pos, const float within, c
     {
         followStep(PChar, tick);
     }
+    return { deferred, queried };
 }
 
 // A field mob that drops this item, ignoring the solo level window. The current zone wins. Otherwise the first
@@ -8168,9 +8357,10 @@ void walkTo(CCharEntity* PChar, const position_t& pos, const float within, const
         moveToward(PChar, pos, within, tick);
         return;
     }
-    if (const auto goal = guardWalk(PChar, pos, within, tick, what))
+    const auto goal = guardWalk(PChar, pos, within, tick, what);
+    if (goal.take != WalkTake::Stop)
     {
-        moveToward(PChar, *goal, within, tick);
+        moveToward(PChar, goal.point, within, tick);
     }
 }
 
@@ -8354,12 +8544,13 @@ void repairPosition(CCharEntity* PChar, const char* source)
         {
             seed.y = 0.0f;
         }
-        const auto near = PChar->loc.zone->navMesh()->findClosestValidPoint(seed);
-        if (!near || !charsPosOk(*near))
+        // A bad position is repaired even when the budget is spent. The time still counts.
+        const auto near = navClosest(PChar->loc.zone->navMesh(), seed, true);
+        if (!near.point || !charsPosOk(*near.point))
         {
             return false;
         }
-        take(*near, false);
+        take(*near.point, false);
         return true;
     };
 
@@ -10675,7 +10866,7 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
         {
             if (distance(PChar->loc.p, *camp) > kCampSpread)
             {
-                moveToSpot(PChar, spotNear(PChar->getZone(), *camp, 1.5f, kCampSpread - 1.0f), tick);
+                stepNearCamp(PChar, *camp, tick);
             }
             return;
         }
@@ -10727,7 +10918,13 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
         }
         if (usableSpot(at))
         {
-            moveToward(PChar, at, kFollowDistance, tick);
+            if (!followerKeepsPath(PChar, at, tick))
+            {
+                if (const auto step = moveToward(PChar, at, kFollowDistance, tick); step.queried)
+                {
+                    noteFollowerPath(PChar->id, at, tick);
+                }
+            }
         }
         return;
     }
@@ -10746,7 +10943,13 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
             }
             else if (usableSpot(at))
             {
-                moveToward(PChar, at, kFollowDistance, tick);
+                if (!followerKeepsPath(PChar, at, tick))
+                {
+                    if (const auto step = moveToward(PChar, at, kFollowDistance, tick); step.queried)
+                    {
+                        noteFollowerPath(PChar->id, at, tick);
+                    }
+                }
             }
         }
         else if (step == RouteMove::Failed && usableSpot(at))
@@ -12431,7 +12634,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 // The gather walk is over: this yank is the join. Don't also step a zone-line route.
                 clearPartyMeet(bot);
                 const auto pos = spotNear(rec->zone, rec->spot, 2.0f, 8.0f);
-                travel(PChar, rec->zone, pos, "recruit");
+                if (!pos.later)
+                {
+                    travel(PChar, rec->zone, pos.point, "recruit");
+                }
                 return;
             }
         }
@@ -12786,7 +12992,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
             if (distance(PChar->loc.p, *camp) > kCampSpread)
             {
-                moveToSpot(PChar, spotNear(PChar->getZone(), *camp, 1.5f, kCampSpread - 1.0f), tick);
+                stepNearCamp(PChar, *camp, tick);
                 return;
             }
             PChar->PAI->PathFind->Clear();
@@ -12919,7 +13125,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 if (distance(PChar->loc.p, *camp) > kCampSpread)
                 {
-                    moveToSpot(PChar, spotNear(PChar->getZone(), *camp, 1.5f, kCampSpread - 1.0f), tick);
+                    stepNearCamp(PChar, *camp, tick);
                 }
             }
             else if (!bot.stay)
@@ -12944,7 +13150,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A bot-led party at its camp: the leader stays there and the puller brings the fights in.
         if (const auto camp = campSpot(PChar); camp && distance(PChar->loc.p, *camp) > kCampSpread)
         {
-            moveToSpot(PChar, spotNear(PChar->getZone(), *camp, 1.5f, kCampSpread - 1.0f), tick);
+            stepNearCamp(PChar, *camp, tick);
         }
     }
     else if (!company.player && !keyGather && (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && partyReady(PChar))))

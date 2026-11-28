@@ -128,7 +128,19 @@ auto groundBelow(CZone* PZone, const position_t& pos) -> float
     float       low  = top;
     float       high = pos.y + 6.0f;
 
-    if (mesh == nullptr || !mesh->rayIntersect({ pos.x, top, pos.z }, { pos.x, high, pos.z }))
+    if (mesh == nullptr)
+    {
+        return pos.y;
+    }
+
+    // Settle's floor sample is a repair: it runs when the budget is spent, and the time still counts.
+    // Gating it used to record settledAt at the unsettled height and then skip this x/z forever.
+    const auto blocked = [&](const float y)
+    {
+        pathbudget::Charge charge;
+        return mesh->rayIntersect({ pos.x, top, pos.z }, { pos.x, y, pos.z });
+    };
+    if (!blocked(high))
     {
         return pos.y;
     }
@@ -136,7 +148,7 @@ auto groundBelow(CZone* PZone, const position_t& pos) -> float
     for (int step = 0; step < 12; ++step)
     {
         const float mid = (low + high) / 2.0f;
-        if (mesh->rayIntersect({ pos.x, top, pos.z }, { pos.x, mid, pos.z }))
+        if (blocked(mid))
         {
             high = mid;
         }
@@ -158,11 +170,13 @@ auto groundNearest(CZone* PZone, const position_t& pos) -> float
     {
         return pos.y;
     }
+    // Same repair as groundBelow: a deferred sample must not be stored as the settled height.
 
     float best    = pos.y;
     float bestGap = 6.0f;
     for (const float probe : { pos.y - 8.0f, pos.y - 4.0f, pos.y, pos.y + 2.0f })
     {
+        pathbudget::Charge charge;
         if (const auto hit = mesh->query(pos.x, probe, pos.z))
         {
             const float gap = std::fabs(hit->y - pos.y);
@@ -203,6 +217,7 @@ struct WalkTrack
     uint32            watchId{};
     position_t        watchAt{};
     timer::time_point watchSince{};
+    bool              snapWait{}; // the ring or snap was deferred; retry it without counting a new walk
     bool              asideOn{};
     position_t        aside{};
     timer::time_point asideUntil{};
@@ -247,26 +262,37 @@ auto clearPath(CCharEntity* PChar) -> void
     }
 }
 
-// On the mesh, or the nearest mesh point within 5 yalms and on this floor. Empty when it should be dropped.
-auto snapPoint(CZone* PZone, position_t pos) -> std::optional<position_t>
+// On the mesh, or the nearest mesh point within 5 yalms and on this floor.
+// later: the query waits. point empty and later false: the point should be dropped.
+struct Snap
+{
+    bool                      later{ false };
+    std::optional<position_t> point{};
+};
+
+auto snapPoint(CZone* PZone, position_t pos) -> Snap
 {
     if (!charsPosOk(pos))
     {
-        return std::nullopt;
+        return {};
     }
     auto* mesh = PZone != nullptr ? PZone->navMesh() : nullptr;
     if (mesh == nullptr || mesh->validPosition(pos))
     {
-        return pos;
+        return { false, pos };
     }
-    const auto near = mesh->findClosestValidPoint(pos);
-    if (!near || !charsPosOk(*near) || distance(*near, pos) > kSnapWithin || std::fabs(near->y - pos.y) > 4.0f)
+    const auto near = navClosest(mesh, pos);
+    if (near.later)
     {
-        return std::nullopt;
+        return { true, std::nullopt };
     }
-    auto snapped    = *near;
+    if (!near.point || !charsPosOk(*near.point) || distance(*near.point, pos) > kSnapWithin || std::fabs(near.point->y - pos.y) > 4.0f)
+    {
+        return {};
+    }
+    auto snapped     = *near.point;
     snapped.rotation = pos.rotation;
-    return snapped;
+    return { false, snapped };
 }
 
 struct Stood
@@ -362,7 +388,7 @@ auto pathGuard() -> bool
     return settingOr<bool>("bots.PATH_GUARD", false);
 }
 
-auto ringAround(CCharEntity* PChar, const position_t& around) -> position_t
+auto ringAround(CCharEntity* PChar, const position_t& around) -> std::optional<position_t>
 {
     if (PChar == nullptr || PChar->loc.zone == nullptr)
     {
@@ -384,12 +410,16 @@ auto ringAround(CCharEntity* PChar, const position_t& around) -> position_t
 
         if (mesh != nullptr && !mesh->validPosition(spot))
         {
-            const auto near = mesh->findClosestValidPoint(spot);
-            if (!near || !charsPosOk(*near) || distance(*near, spot) > kSnapWithin || std::fabs(near->y - around.y) > 4.0f)
+            const auto near = navClosest(mesh, spot);
+            if (near.later)
+            {
+                return std::nullopt;
+            }
+            if (!near.point || !charsPosOk(*near.point) || distance(*near.point, spot) > kSnapWithin || std::fabs(near.point->y - around.y) > 4.0f)
             {
                 continue;
             }
-            spot          = *near;
+            spot          = *near.point;
             spot.rotation = around.rotation;
             snapped       = true;
         }
@@ -430,6 +460,7 @@ void clearStuck(const uint32 charId)
     track.pending  = false;
     track.strikes  = 0;
     track.has      = false;
+    track.snapWait = false;
 }
 
 void notePathCensus(const timer::time_point tick)
@@ -456,38 +487,45 @@ void notePathCensus(const timer::time_point tick)
     gSnapped      = 0;
 }
 
-// Empty when the walk should stop: the origin, a point the mesh cannot reach, or a give-up.
-// The navmesh query and the NPC scan run when the destination changes, not on every tick.
-auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick, const std::string_view what) -> std::optional<position_t>
+// Stop when the walk should end: the origin, a point the mesh cannot reach, or a give-up.
+// Later when the ring or snap waited. That is not a give-up: the walk stays, and point is the stand
+// to keep moving toward. The query runs when the destination changes, or while a snap is still waiting.
+auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, const timer::time_point tick, const std::string_view what) -> WalkPick
 {
     if (PChar == nullptr || PChar->loc.zone == nullptr)
     {
-        return std::nullopt;
+        return {};
     }
 
     auto& track = trackOf(PChar->id);
     if (track.blocked && sameFlat(track.blockedAt, pos, 2.0f))
     {
-        return std::nullopt;
+        return {};
     }
     if (track.blocked)
     {
-        track.blocked = false;
-        track.strikes = 0;
-        track.has     = false;
+        track.blocked  = false;
+        track.strikes  = 0;
+        track.has      = false;
+        track.snapWait = false;
     }
 
     // A mob that steps, or a leader who shifts, is the same walk. A new errand is much further.
     const float shift = track.has ? distance(track.requested, pos, true) : 1.0e9f;
     const bool  fresh = !track.has || shift > 2.0f || std::fabs(track.requested.y - pos.y) > 3.0f;
-    if (fresh)
+    if (fresh || track.snapWait)
     {
-        const bool newWalk = !track.has || shift > 8.0f;
+        // A deferred snap is the same walk. Clearing has would reset strikes and count another start.
+        const bool newWalk = fresh && (!track.has || shift > 8.0f);
         track.requested    = pos;
         track.what         = labelOf(what);
         track.has          = true;
-        track.since        = tick;
-        track.touched      = tick;
+        track.snapWait     = false;
+        if (fresh)
+        {
+            track.since   = tick;
+            track.touched = tick;
+        }
         if (newWalk)
         {
             track.strikes = 0;
@@ -502,7 +540,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
             track.pending   = true;
             ++gGaveUp;
             clearPath(PChar);
-            return std::nullopt;
+            return {};
         }
 
         position_t fitted = pos;
@@ -524,13 +562,26 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
             });
         if (PNpc != nullptr)
         {
-            fitted = ringAround(PChar, PNpc->loc.p);
+            const auto ring = ringAround(PChar, PNpc->loc.p);
+            if (!ring)
+            {
+                // The ring's mesh query waits. Keep the walk and try the same stand next tick.
+                track.snapWait = true;
+                return { WalkTake::Later, pos };
+            }
+            fitted = *ring;
         }
 
-        const auto before = fitted;
-        if (const auto snapped = snapPoint(PChar->loc.zone, fitted))
+        const auto before  = fitted;
+        const auto snapped = snapPoint(PChar->loc.zone, fitted);
+        if (snapped.later)
         {
-            fitted = *snapped;
+            track.snapWait = true;
+            return { WalkTake::Later, pos };
+        }
+        if (snapped.point)
+        {
+            fitted = *snapped.point;
             if (distance(fitted, before) > 0.05f)
             {
                 ++gSnapped;
@@ -544,8 +595,9 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
             track.pending   = true;
             ++gGaveUp;
             clearPath(PChar);
-            return std::nullopt;
+            return {};
         }
+        track.snapWait  = false;
         track.fitted    = fitted;
         track.startDist = distance(PChar->loc.p, fitted);
         track.since     = tick;
@@ -564,7 +616,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
         track.since     = tick;
         track.startDist = dist;
         track.strikes   = 0;
-        return track.fitted;
+        return { WalkTake::Goal, track.fitted };
     }
 
     const float gained = track.startDist - dist;
@@ -594,10 +646,10 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
             track.strikes   = 0;
             ++gGaveUp;
             clearPath(PChar);
-            return std::nullopt;
+            return {};
         }
     }
-    return track.fitted;
+    return { WalkTake::Goal, track.fitted };
 }
 
 auto asideStep(CCharEntity* PChar, const timer::time_point tick) -> std::optional<position_t>
@@ -671,14 +723,16 @@ auto asideStep(CCharEntity* PChar, const timer::time_point tick) -> std::optiona
     {
         auto step = sidestepPosition(PChar->loc.p, PPlayer->loc.p, offset);
         step.y    = PChar->loc.p.y;
-        if (const auto snapped = snapPoint(PChar->loc.zone, step))
+        const auto snapped = snapPoint(PChar->loc.zone, step);
+        if (snapped.later)
         {
-            step = *snapped;
+            return std::nullopt;
         }
-        else
+        if (!snapped.point)
         {
             continue;
         }
+        step = *snapped.point;
         if (slotTaken(stood, step) || distance(step, PPlayer->loc.p) < 1.0f)
         {
             continue;
@@ -694,36 +748,149 @@ auto asideStep(CCharEntity* PChar, const timer::time_point tick) -> std::optiona
     return std::nullopt;
 }
 
+// Straight step used when a path query was deferred. Close, and the collision ray is clear.
+constexpr float kStraightYalms = 12.0f;
+constexpr float kLosHeight     = 2.0f;
+
+auto navClosest(NavMesh* mesh, const position_t& pos, const bool required) -> NavClosest
+{
+    if (mesh == nullptr)
+    {
+        return {};
+    }
+    if (!required && !pathbudget::allow())
+    {
+        return { true, std::nullopt };
+    }
+    pathbudget::Charge charge;
+    return { false, mesh->findClosestValidPoint(pos) };
+}
+
+auto navRay(const XiMesh* mesh, const Vector3& from, const Vector3& to, const bool required) -> NavRay
+{
+    if (mesh == nullptr)
+    {
+        return NavRay::Clear;
+    }
+    if (!required && !pathbudget::allow())
+    {
+        return NavRay::Later;
+    }
+    pathbudget::Charge charge;
+    return mesh->rayIntersect(from, to) ? NavRay::Blocked : NavRay::Clear;
+}
+
+void stepStraightIfClose(CCharEntity* PChar, const position_t& pos)
+{
+    if (PChar == nullptr || PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
+    {
+        return;
+    }
+    if (distance(PChar->loc.p, pos) > kStraightYalms || !charsPosOk(pos))
+    {
+        return;
+    }
+    if (PChar->loc.zone != nullptr && PChar->loc.zone->xiMesh() != nullptr)
+    {
+        const auto src = Vector3{ PChar->loc.p.x, PChar->loc.p.y - kLosHeight, PChar->loc.p.z };
+        const auto dst = Vector3{ pos.x, pos.y - kLosHeight, pos.z };
+        // A few of these may run after the budget is spent. The rest wait, instead of one ray per deferred bot.
+        if (!pathbudget::allowStraight() || navRay(PChar->loc.zone->xiMesh(), src, dst, true) != NavRay::Clear)
+        {
+            return;
+        }
+    }
+    PChar->PAI->PathFind->StepTo(pos, true);
+    repairPosition(PChar, "navmesh");
+}
+
 // Where to stand against PTarget. Whoever it's attacking tanks it from the front (no spot);
 // everyone else spreads over its sides and back, melee at reach and casters at range.
+// While the path budget is on, the spot is kept until the target moves more than 2 yalms, turns,
+// or this bot's place among the flankers changes. Working the spot out is not a navmesh query.
+constexpr float kCombatSpotMove = 2.0f;
+
 auto combatSpot(CCharEntity* PChar, CBattleEntity* PTarget, const float range) -> std::optional<position_t>
 {
-    if (PTarget->GetBattleTarget() == PChar)
+    struct SpotCache
     {
-        return std::nullopt;
-    }
+        uint32            id{};
+        position_t        at{};
+        float             range{};
+        bool              tanking{};
+        uint8             rotation{};
+        float             index{};
+        float             count{};
+        bool              has{};
+        position_t        spot{};
+        bool              filled{};
+    };
+    static std::map<uint32, SpotCache> spots;
 
-    std::vector<const CBattleEntity*> flankers;
-    if (PChar->PParty != nullptr)
+    const bool tanking = PTarget->GetBattleTarget() == PChar;
+    float      index   = 0.0f;
+    float      count   = 0.0f;
+    if (!tanking)
     {
-        for (const auto* PMember : PChar->PParty->members)
+        std::vector<const CBattleEntity*> flankers;
+        if (PChar->PParty != nullptr)
         {
-            if (PMember->GetBattleTarget() == PTarget || PMember == PChar)
+            for (const auto* PMember : PChar->PParty->members)
             {
-                if (PTarget->GetBattleTarget() != PMember)
+                if (PMember->GetBattleTarget() == PTarget || PMember == PChar)
                 {
-                    flankers.push_back(PMember);
+                    if (PTarget->GetBattleTarget() != PMember)
+                    {
+                        flankers.push_back(PMember);
+                    }
                 }
             }
         }
-    }
-    if (flankers.empty())
-    {
-        flankers.push_back(PChar);
+        if (flankers.empty())
+        {
+            flankers.push_back(PChar);
+        }
+        index = static_cast<float>(std::ranges::find(flankers, PChar) - flankers.begin());
+        count = static_cast<float>(flankers.size());
     }
 
-    const auto index = static_cast<float>(std::ranges::find(flankers, PChar) - flankers.begin());
-    const auto count = static_cast<float>(flankers.size());
+    SpotCache* cache = nullptr;
+    if (pathbudget::on)
+    {
+        cache = &spots[PChar->id];
+        if (cache->filled && cache->id == PTarget->id && cache->tanking == tanking && std::fabs(cache->range - range) <= 0.5f &&
+            distance(cache->at, PTarget->loc.p, true) <= kCombatSpotMove && cache->rotation == PTarget->loc.p.rotation && cache->index == index &&
+            cache->count == count)
+        {
+            return cache->has ? std::optional<position_t>{ cache->spot } : std::nullopt;
+        }
+    }
+
+    const auto remember = [&](const std::optional<position_t>& spot)
+    {
+        if (cache != nullptr)
+        {
+            cache->filled   = true;
+            cache->id       = PTarget->id;
+            cache->tanking  = tanking;
+            cache->range    = range;
+            cache->at       = PTarget->loc.p;
+            cache->rotation = PTarget->loc.p.rotation;
+            cache->index    = index;
+            cache->count    = count;
+            cache->has      = spot.has_value();
+            if (spot)
+            {
+                cache->spot = *spot;
+            }
+        }
+        return spot;
+    };
+
+    if (tanking)
+    {
+        return remember(std::nullopt);
+    }
 
     // Centred behind, about 2 yalms apart along the arc, never past the sides.
     constexpr float pi      = std::numbers::pi_v<float>;
@@ -734,7 +901,7 @@ auto combatSpot(CCharEntity* PChar, CBattleEntity* PTarget, const float range) -
     }
     const float angle = pi + (index - (count - 1.0f) / 2.0f) * spacing;
 
-    return nearPosition(PTarget->loc.p, range, angle);
+    return remember(nearPosition(PTarget->loc.p, range, angle));
 }
 
 } // namespace bots

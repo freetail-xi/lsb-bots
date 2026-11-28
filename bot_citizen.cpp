@@ -830,7 +830,7 @@ void placeCitizen(const uint32 charId)
     }
 
     // Beside the NPC. The wider ring in loginNext is for camps.
-    const auto pos = spots.empty() ? spotNear(zone, around, 0.0f, 30.0f) : spotNear(zone, around, 1.0f, 3.0f);
+    const auto pos = spots.empty() ? spotNear(zone, around, 0.0f, 30.0f, true).point : spotNear(zone, around, 1.0f, 3.0f, true).point;
     placeAt(charId, Place{ zone, pos });
 }
 

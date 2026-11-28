@@ -448,6 +448,12 @@ auto takePlanSlot(const timer::time_point tick) -> bool
     {
         return false;
     }
+    // The 8-plan / 2 ms cap above is unchanged. A spent shared budget refuses the search as well,
+    // and that refusal is a deferred query. PATH_BUDGET_MS 0 leaves allow() true.
+    if (!pathbudget::allow())
+    {
+        return false;
+    }
     ++gPlans;
     return true;
 }
@@ -689,7 +695,9 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         return PlanResult::Pending;
     }
 
-    tickprof::Span routeSpan(tickprof::Part::Route);
+    // This search's wall time counts toward PATH_BUDGET_MS. Off: the charge does not read the clock.
+    [[maybe_unused]] pathbudget::RouteCharge routeSpent;
+    tickprof::Span          routeSpan(tickprof::Part::Route);
     const bool rental = rentalChocobo(PChar);
     const auto cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
     const auto tie    = walk.search->warps ? static_cast<float>(moveTieSeconds()) : 0.0f;
@@ -701,7 +709,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
 
     while (steps < kExpandPerPlan && walk.search)
     {
-        if (timer::now() >= gPlanUntil)
+        if (timer::now() >= gPlanUntil || pathbudget::over())
         {
             return PlanResult::Pending;
         }
@@ -762,7 +770,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
 
         if (zone >= MAX_ZONEID || gLoaded.size() != MAX_ZONEID || gLoaded[zone] == 0)
         {
-            if (loads >= kFilesPerPlan || timer::now() >= gPlanUntil)
+            if (loads >= kFilesPerPlan || timer::now() >= gPlanUntil || pathbudget::over())
             {
                 return PlanResult::Pending;
             }
@@ -954,10 +962,10 @@ void stepBack(CCharEntity* PChar, const position_t& origin, const timer::time_po
     back.x += dx * 8.0f;
     back.z += dz * 8.0f;
     const auto label = what.empty() ? std::string_view("a zone line") : what;
-    const auto goal  = guardWalk(PChar, back, kLineStand, tick, label);
-    if (goal)
+    const auto goal = guardWalk(PChar, back, kLineStand, tick, label);
+    if (goal.take != WalkTake::Stop)
     {
-        moveToward(PChar, *goal, kLineStand, tick);
+        moveToward(PChar, goal.point, kLineStand, tick);
     }
 }
 
@@ -2373,26 +2381,44 @@ void missGuide(CCharEntity* PChar)
     ShowInfoFmt("bots: {} skips survival guide in {}", PChar->getName(), zoneLabel(PChar->getZone()));
 }
 
-// The nearest navmesh point still inside talk range. Empty when standing there could not open the guide.
-auto guideStand(CZone* zone, const position_t& npc) -> std::optional<position_t>
+enum class MeshTake : uint8
+{
+    Point,
+    None,
+    Later, // the mesh query waits until next tick; this is not "no point"
+};
+
+struct MeshPick
+{
+    MeshTake   take{ MeshTake::None };
+    position_t point{};
+};
+
+// The nearest navmesh point still inside talk range. None when standing there could not open the guide.
+// Later when the query was deferred, so the caller retries instead of marking the guide missed.
+auto guideStand(CZone* zone, const position_t& npc) -> MeshPick
 {
     if (!charsPosOk(npc))
     {
-        return std::nullopt;
+        return {};
     }
     auto* mesh = zone != nullptr ? zone->navMesh() : nullptr;
     if (mesh == nullptr || mesh->validPosition(npc))
     {
-        return npc;
+        return { MeshTake::Point, npc };
     }
-    const auto near = mesh->findClosestValidPoint(npc);
-    if (!near || !charsPosOk(*near) || distance(*near, npc, true) > (kCrowd - 1.0f) || std::fabs(near->y - npc.y) > 8.0f)
+    const auto near = navClosest(mesh, npc);
+    if (near.later)
     {
-        return std::nullopt;
+        return { MeshTake::Later, {} };
     }
-    auto at       = *near;
-    at.rotation   = npc.rotation;
-    return at;
+    if (!near.point || !charsPosOk(*near.point) || distance(*near.point, npc, true) > (kCrowd - 1.0f) || std::fabs(near.point->y - npc.y) > 8.0f)
+    {
+        return {};
+    }
+    auto at     = *near.point;
+    at.rotation = npc.rotation;
+    return { MeshTake::Point, at };
 }
 
 // True while this tick belongs to the detour. A give-up or a missed menu returns false and the hop continues.
@@ -2484,18 +2510,24 @@ auto detour(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, con
             {
                 walk.touch.aimed = true;
                 const auto mesh  = guideStand(PChar->loc.zone, PNpc->loc.p);
-                if (!mesh)
+                if (mesh.take == MeshTake::Later)
+                {
+                    walk.touch.aimed = false;
+                    moveToward(PChar, PNpc->loc.p, kCrowd, tick);
+                    return true;
+                }
+                if (mesh.take != MeshTake::Point)
                 {
                     missGuide(PChar);
                     walk.touch.phase = TouchPhase::Done;
                     return false;
                 }
-                walk.touch.aim = *mesh;
+                walk.touch.aim = mesh.point;
             }
             stand = walk.touch.aim;
         }
         const auto goal = guardWalk(PChar, stand, kLineStand, tick, label);
-        if (!goal)
+        if (goal.take == WalkTake::Stop)
         {
             if (walk.touch.guide)
             {
@@ -2504,7 +2536,7 @@ auto detour(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, con
             walk.touch.phase = TouchPhase::Done;
             return false;
         }
-        moveToward(PChar, *goal, kLineStand, tick);
+        moveToward(PChar, goal.point, kLineStand, tick);
         return true;
     }
     if (walk.touch.guide && distance(PChar->loc.p, PNpc->loc.p) > kCrowd)
@@ -3196,12 +3228,18 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
             {
                 walk.warp.aimed = true;
                 const auto mesh = guideStand(PChar->loc.zone, npc->loc.p);
-                if (!mesh)
+                if (mesh.take == MeshTake::Later)
+                {
+                    walk.warp.aimed = false;
+                    moveToward(PChar, npc->loc.p, kCrowd, tick);
+                    return RouteMove::Moving;
+                }
+                if (mesh.take != MeshTake::Point)
                 {
                     missGuide(PChar);
                     return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
                 }
-                walk.warp.aim = *mesh;
+                walk.warp.aim = mesh.point;
             }
             stand = walk.warp.aim;
         }
@@ -3210,7 +3248,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
             return doFallback(walk, PChar, "no progress");
         }
         const auto goal = guardWalk(PChar, stand, kLineStand, tick, label);
-        if (!goal)
+        if (goal.take == WalkTake::Stop)
         {
             if (link.kind == HopKind::Guide)
             {
@@ -3222,7 +3260,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
             }
             return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
         }
-        moveToward(PChar, *goal, kLineStand, tick);
+        moveToward(PChar, goal.point, kLineStand, tick);
         return RouteMove::Moving;
     }
     if (link.kind == HopKind::Guide && distance(PChar->loc.p, npc->loc.p) > kCrowd)
@@ -3274,40 +3312,48 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
 // and the 40-yalm check, so a mesh point farther than that can never be crossed.
 constexpr float kMeshGap = 8.0f;
 
-auto lineMeshPoint(CZone* zone, const position_t& origin) -> std::optional<position_t>
+auto lineMeshPoint(CZone* zone, const position_t& origin) -> MeshPick
 {
     if (!charsPosOk(origin))
     {
-        return std::nullopt;
+        return {};
     }
     auto* mesh = zone != nullptr ? zone->navMesh() : nullptr;
     if (mesh == nullptr || mesh->validPosition(origin))
     {
-        return origin;
+        return { MeshTake::Point, origin };
     }
-    const auto near = mesh->findClosestValidPoint(origin);
-    if (!near || !charsPosOk(*near) || distance(*near, origin, true) > kLineRange || std::fabs(near->y - origin.y) > kMeshGap)
+    const auto near = navClosest(mesh, origin);
+    if (near.later)
     {
-        return std::nullopt;
+        return { MeshTake::Later, {} };
     }
-    auto snapped     = *near;
+    if (!near.point || !charsPosOk(*near.point) || distance(*near.point, origin, true) > kLineRange || std::fabs(near.point->y - origin.y) > kMeshGap)
+    {
+        return {};
+    }
+    auto snapped     = *near.point;
     snapped.rotation = origin.rotation;
-    return snapped;
+    return { MeshTake::Point, snapped };
 }
 
 // The stand the walker aims at. A mesh point on another floor (a cliff the 1-yalm probe still calls
 // valid) is not a place the bot can walk, so the stand stays on the bot's floor when that floor is
 // still inside the 40-yalm cross. The cross itself keeps the real origin.
-auto lineStandPoint(CZone* zone, const position_t& origin, const position_t& bot) -> std::optional<position_t>
+auto lineStandPoint(CZone* zone, const position_t& origin, const position_t& bot) -> MeshPick
 {
-    if (const auto mesh = lineMeshPoint(zone, origin); mesh && std::fabs(mesh->y - bot.y) <= kMeshGap)
+    if (const auto mesh = lineMeshPoint(zone, origin); mesh.take == MeshTake::Later)
+    {
+        return mesh;
+    }
+    else if (mesh.take == MeshTake::Point && std::fabs(mesh.point.y - bot.y) <= kMeshGap)
     {
         return mesh;
     }
     auto* nav = zone != nullptr ? zone->navMesh() : nullptr;
     if (nav == nullptr)
     {
-        return std::nullopt;
+        return {};
     }
     position_t floor = origin;
     floor.y          = bot.y;
@@ -3316,16 +3362,24 @@ auto lineStandPoint(CZone* zone, const position_t& origin, const position_t& bot
     {
         on = floor;
     }
-    else if (const auto near = nav->findClosestValidPoint(floor); near && std::fabs(near->y - bot.y) <= kMeshGap)
+    else
     {
-        on = *near;
+        const auto near = navClosest(nav, floor);
+        if (near.later)
+        {
+            return { MeshTake::Later, {} };
+        }
+        if (near.point && std::fabs(near.point->y - bot.y) <= kMeshGap)
+        {
+            on = *near.point;
+        }
     }
     if (!on || !charsPosOk(*on) || distance(*on, origin, true) > kLineRange)
     {
-        return std::nullopt;
+        return {};
     }
     on->rotation = origin.rotation;
-    return on;
+    return { MeshTake::Point, *on };
 }
 
 // Nearest unblocked exit. onlyTo set means another line to that same destination zone.
@@ -3533,11 +3587,11 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
             return doFallback(walk, PChar, "no progress");
         }
         const auto goal = guardWalk(PChar, at, within, tick, what);
-        if (!goal)
+        if (goal.take == WalkTake::Stop)
         {
             return std::nullopt;
         }
-        moveToward(PChar, *goal, within, tick);
+        moveToward(PChar, goal.point, within, tick);
         return RouteMove::Moving;
     };
     // Two waits, then the hop is dropped. A dock clock is not this: that wait is the ship's schedule.
@@ -3890,11 +3944,11 @@ auto routeRideHold(CCharEntity* PChar, const timer::time_point tick) -> bool
     }
     const auto dock = placed(ride->dx, ride->dy, ride->dz);
     const auto goal = guardWalk(PChar, dock, kLineStand, tick, "the dock");
-    if (!goal)
+    if (goal.take == WalkTake::Stop)
     {
         return false;
     }
-    moveToward(PChar, *goal, kLineStand, tick);
+    moveToward(PChar, goal.point, kLineStand, tick);
     return PChar->loc.p.z >= kSelbinaLine;
 }
 
@@ -4255,22 +4309,32 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
 
         if (!walk.meshSet || walk.meshLine != lineIndex)
         {
-            walk.meshSet  = true;
-            walk.meshLine = lineIndex;
-            if (const auto at = lineStandPoint(PChar->loc.zone, hop.origin, PChar->loc.p))
+            const auto at = lineStandPoint(PChar->loc.zone, hop.origin, PChar->loc.p);
+            if (at.take == MeshTake::Later)
             {
-                walk.meshOk = true;
-                walk.meshAt = *at;
-                if (distance(*at, hop.origin) > 0.05f && routeNoted(PChar->id, 's', lineIndex))
-                {
-                    ShowInfoFmt("bots: {} snap zone line {} to the mesh at {:.1f},{:.1f},{:.1f}", PChar->getName(), hop.tag, at->x, at->y, at->z);
-                }
-                // Once per line. Clearing every tick would reset guardWalk's stuck timer.
-                clearStuck(PChar->id);
+                // Leave meshSet clear so the next tick asks again. Keep walking the line instead of stopping.
+                moveToward(PChar, hop.origin, kLineRange, tick);
+                return RouteMove::Moving;
             }
             else
             {
-                walk.meshOk = false;
+                walk.meshSet  = true;
+                walk.meshLine = lineIndex;
+                if (at.take == MeshTake::Point)
+                {
+                    walk.meshOk = true;
+                    walk.meshAt = at.point;
+                    if (distance(at.point, hop.origin) > 0.05f && routeNoted(PChar->id, 's', lineIndex))
+                    {
+                        ShowInfoFmt("bots: {} snap zone line {} to the mesh at {:.1f},{:.1f},{:.1f}", PChar->getName(), hop.tag, at.point.x, at.point.y, at.point.z);
+                    }
+                    // Once per line. Clearing every tick would reset guardWalk's stuck timer.
+                    clearStuck(PChar->id);
+                }
+                else
+                {
+                    walk.meshOk = false;
+                }
             }
         }
         if (!walk.meshOk)
@@ -4304,7 +4368,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             return doFallback(walk, PChar, "no progress");
         }
         const auto goal = guardWalk(PChar, walk.meshAt, kLineStand, tick, label);
-        if (!goal)
+        if (goal.take == WalkTake::Stop)
         {
             if (moveFallbackSeconds() > 0)
             {
@@ -4316,7 +4380,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             }
             return replan(PChar->id, PChar->getName(), hop.origin, HopKind::Line, lineIndex);
         }
-        moveToward(PChar, *goal, kLineStand, tick);
+        moveToward(PChar, goal.point, kLineStand, tick);
         return RouteMove::Moving;
     }
 

@@ -136,7 +136,7 @@ auto chooseSpot(const std::vector<Place>& spots) -> std::optional<Place>
     }
 
     const auto& camp = spots[xirand::GetRandomNumber<std::size_t>(spots.size())];
-    return Place{ camp.zone, spotNear(camp.zone, camp.pos, 5.0f, 25.0f) };
+    return Place{ camp.zone, spotNear(camp.zone, camp.pos, 5.0f, 25.0f, true).point };
 }
 
 // How often the starter-zone bot counts and camp lists are rebuilt. Login is 8 seconds apart,
@@ -626,23 +626,29 @@ auto starterSpotExists(const uint8 level, const uint8 nation) -> bool
 }
 
 // A point on the navmesh between minRadius and maxRadius from around, or around itself if none turns up.
-auto spotNear(const xi::ZoneId zone, const position_t& around, const float minRadius, const float maxRadius) -> position_t
+// later means the search waited: the anchor is not a placement. required runs the search anyway.
+auto spotNear(const xi::ZoneId zone, const position_t& around, const float minRadius, const float maxRadius, const bool required) -> SpotNear
 {
     auto* PZone = zoneutils::GetZone(zone);
     if (PZone != nullptr && PZone->navMesh() != nullptr)
     {
         for (int attempt = 0; attempt < 8; ++attempt)
         {
+            if (!required && !pathbudget::allow())
+            {
+                return { true, {} };
+            }
+            pathbudget::Charge charge;
             if (const auto spot = PZone->navMesh()->findRandomPosition(around, maxRadius);
                 spot && charsPosOk(*spot) && distance(*spot, around) >= minRadius)
             {
                 auto pos     = *spot;
                 pos.rotation = xirand::GetRandomNumber<uint8>(255);
-                return pos;
+                return { false, pos };
             }
         }
     }
-    return charsPosOk(around) ? around : position_t{};
+    return { false, charsPosOk(around) ? around : position_t{} };
 }
 
 // A real player (not a pool bot, and not in a Mog House) standing within leeway of pos.
@@ -795,7 +801,7 @@ auto homeSpot(const xi::ZoneId zone) -> std::optional<position_t>
     {
         return std::nullopt;
     }
-    const auto spot = spotNear(zone, anchors[xirand::GetRandomNumber(anchors.size())], 3.0f, 12.0f);
+    const auto spot = spotNear(zone, anchors[xirand::GetRandomNumber(anchors.size())], 3.0f, 12.0f, true).point;
     if (spot.x == 0.0f && spot.z == 0.0f)
     {
         return std::nullopt;

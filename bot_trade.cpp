@@ -2837,11 +2837,11 @@ auto shiftCast(const FishTrip& trip, const position_t& avoid) -> std::optional<p
     }
 
     const auto nearby = spotNear(trip.zone, trip.spot, 4.0f, 12.0f);
-    if (clear(nearby))
+    if (nearby.later || !clear(nearby.point))
     {
-        return nearby;
+        return std::nullopt;
     }
-    return std::nullopt;
+    return nearby.point;
 }
 
 auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>&, const timer::time_point tick) -> bool
@@ -3318,12 +3318,19 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
 
     if (PChar->getZone() == trip.zone)
     {
-        trip.spot   = spotNear(trip.zone, trip.anchor, 1.5f, 3.5f);
+        trip.spot   = spotNear(trip.zone, trip.anchor, 1.5f, 3.5f, true).point;
+        trip.placed = true;
         if (pathGuard())
         {
-            trip.spot = ringAround(PChar, trip.anchor);
+            if (const auto ring = ringAround(PChar, trip.anchor))
+            {
+                trip.spot = *ring;
+            }
+            else
+            {
+                trip.placed = false;
+            }
         }
-        trip.placed = true;
     }
 
     bot.wantedItem = 0;
@@ -3387,10 +3394,17 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     }
     if (!trip.placed)
     {
-        trip.spot   = spotNear(trip.zone, trip.anchor, 1.5f, 3.5f);
+        trip.spot = spotNear(trip.zone, trip.anchor, 1.5f, 3.5f, true).point;
         if (pathGuard())
         {
-            trip.spot = ringAround(PChar, trip.anchor);
+            if (const auto ring = ringAround(PChar, trip.anchor))
+            {
+                trip.spot = *ring;
+            }
+            else
+            {
+                return true;
+            }
         }
         trip.placed = true;
     }

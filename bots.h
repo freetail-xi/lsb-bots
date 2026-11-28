@@ -41,7 +41,10 @@ class CCharEntity;
 class CItem;
 class CMobEntity;
 class CPathFind;
+class NavMesh;
 class PacketSystem;
+class XiMesh;
+struct Vector3;
 enum class SpellID : uint16;
 namespace xi
 {
@@ -67,6 +70,12 @@ auto settingOr(const std::string_view key, const T def) -> T
 inline auto quietZonesOn() -> bool
 {
     return settingOr<bool>("bots.QUIET_ZONES", false);
+}
+
+// Milliseconds of navmesh query shared by every bot on one think. 0 is off: queries run as before.
+inline auto pathBudgetMs() -> uint32
+{
+    return settingOr<uint32>("bots.PATH_BUDGET_MS", 0);
 }
 
 // TICK_PROFILE (default false). One bool checked per span, and a steady-clock read only while the
@@ -98,6 +107,7 @@ enum class Part : uint8_t
     Sort,     // sortBags
     Restock,  // restock
     LsUpkeep, // linkshellUpkeep
+    Navq,     // navmesh queries (PathTo, FindPath, findClosestValidPoint, raycast). ms; the count is beside it
 };
 
 struct Ms
@@ -122,6 +132,8 @@ struct Ms
     double sort{};
     double restock{};
     double lsupkeep{};
+    double navq{};  // ms per tick
+    double navqN{}; // queries per tick
 };
 
 struct Totals
@@ -146,6 +158,8 @@ struct Totals
     int64 sort{};
     int64 restock{};
     int64 lsupkeep{};
+    int64 navq{};
+    int64 navqN{};
 };
 
 inline bool    on = false;
@@ -225,6 +239,9 @@ inline void add(const Part part, const int64 ns)
         case Part::LsUpkeep:
             held.lsupkeep += ns;
             break;
+        case Part::Navq:
+            held.navq += ns;
+            break;
     }
 }
 
@@ -236,13 +253,15 @@ inline void reset()
 // Milliseconds per tick over the minute that was just logged. Clears the counters.
 inline auto takeMs(const int64 ticks) -> Ms
 {
-    const auto scale = 1.0e6 * static_cast<double>(std::max<int64>(1, ticks));
-    const auto ms    = [&](const int64 ns) { return static_cast<double>(ns) / scale; };
-    const auto held  = totals();
+    const auto scale  = 1.0e6 * static_cast<double>(std::max<int64>(1, ticks));
+    const auto ms     = [&](const int64 ns) { return static_cast<double>(ns) / scale; };
+    const auto held   = totals();
+    const auto ticksD = static_cast<double>(std::max<int64>(1, ticks));
     reset();
     return Ms{ ms(held.idle),     ms(held.mob),    ms(held.path),   ms(held.route), ms(held.settle), ms(held.party),    ms(held.db),
                ms(held.rest),     ms(held.harem),  ms(held.gear),   ms(held.body),  ms(held.upkeep), ms(held.meet),     ms(held.review),
-               ms(held.prepare),  ms(held.wear),   ms(held.starter), ms(held.sort), ms(held.restock), ms(held.lsupkeep) };
+               ms(held.prepare),  ms(held.wear),   ms(held.starter), ms(held.sort), ms(held.restock), ms(held.lsupkeep), ms(held.navq),
+               static_cast<double>(held.navqN) / ticksD };
 }
 
 inline auto clock() -> std::chrono::steady_clock::time_point
@@ -413,12 +432,226 @@ struct Span
     {
         // One past the last Part. A new bucket has to fit here or the depth read walks off the array.
         static int held[24]{};
-        static_assert(static_cast<uint8_t>(Part::LsUpkeep) < 24);
+        static_assert(static_cast<uint8_t>(Part::Navq) < 24);
         return held[static_cast<uint8_t>(which)];
     }
 };
 
 } // namespace tickprof
+
+// PATH_BUDGET_MS, one wall-clock budget per module tick for every bot navmesh query.
+// 0 is off: allow() is true, Charge does not read the clock, and nothing is deferred.
+// The route-search cap (MOVE_PLANS_PER_TICK, MOVE_PLAN_MS) is unchanged. While this is on,
+// that search's time counts toward the same budget and does not increment the query count.
+namespace pathbudget
+{
+
+inline bool                                       on = false;
+inline int64                                      limitNs = 0;
+inline int64                                      spentNs = 0;
+inline std::chrono::steady_clock::time_point      openAt{};
+inline int64                                      minuteQueries = 0;
+inline int64                                      minuteDeferred = 0;
+inline uint32                                     currentBot = 0;
+inline std::set<uint32>                           deferredBots;
+// Line-of-sight rays a close straight step may still cast after the shared budget is spent.
+inline constexpr int                              kStraightRays = 8;
+inline int                                        straightLeft = 0;
+
+inline void begin()
+{
+    const auto ms = pathBudgetMs();
+    on            = ms > 0;
+    limitNs       = static_cast<int64>(ms) * 1000000;
+    spentNs       = 0;
+    openAt        = {};
+    straightLeft  = kStraightRays;
+    deferredBots.clear();
+    currentBot    = 0;
+}
+
+inline auto openElapsed() -> int64
+{
+    if (openAt == std::chrono::steady_clock::time_point{})
+    {
+        return 0;
+    }
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - openAt).count();
+}
+
+// True once this tick has spent the budget, including a route search still in progress.
+inline auto over() -> bool
+{
+    if (!on)
+    {
+        return false;
+    }
+    return spentNs + openElapsed() >= limitNs;
+}
+
+// One refusal per bot per tick. A query with no current bot still counts each gate.
+inline void noteDefer()
+{
+    if (currentBot != 0 && !deferredBots.insert(currentBot).second)
+    {
+        return;
+    }
+    ++minuteDeferred;
+}
+
+// Set for the bot whose think and settle are running, so its gates share one deferral.
+struct BotScope
+{
+    uint32 previous{ 0 };
+
+    explicit BotScope(const uint32 id)
+    : previous(currentBot)
+    {
+        currentBot = id;
+    }
+
+    ~BotScope()
+    {
+        currentBot = previous;
+    }
+
+    BotScope(const BotScope&)            = delete;
+    auto operator=(const BotScope&) = delete;
+};
+
+// False only when the budget is on and already spent. That refusal counts as one deferred query for this bot.
+inline auto allow() -> bool
+{
+    if (!over())
+    {
+        return true;
+    }
+    noteDefer();
+    return false;
+}
+
+// A close straight step's line of sight. After the budget is spent, only kStraightRays of these run.
+inline auto allowStraight() -> bool
+{
+    if (!over())
+    {
+        return true;
+    }
+    if (straightLeft <= 0)
+    {
+        noteDefer();
+        return false;
+    }
+    --straightLeft;
+    return true;
+}
+
+// Times one query. No clock read while the budget is off and the profile is off.
+struct Charge
+{
+    std::chrono::steady_clock::time_point start{};
+    bool                                  live{ false };
+
+    Charge()
+    {
+        if (!on && !tickprof::on)
+        {
+            return;
+        }
+        live  = true;
+        start = std::chrono::steady_clock::now();
+    }
+
+    ~Charge()
+    {
+        if (!live)
+        {
+            return;
+        }
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+        if (on)
+        {
+            spentNs += ns;
+            ++minuteQueries;
+        }
+        if (tickprof::on)
+        {
+            tickprof::add(tickprof::Part::Navq, ns);
+            ++tickprof::totals().navqN;
+        }
+    }
+
+    Charge(const Charge&)         = delete;
+    auto operator=(const Charge&) = delete;
+};
+
+// Route-search wall time. Counts toward the budget, not as a navmesh query.
+struct RouteCharge
+{
+    bool live{ false };
+
+    RouteCharge()
+    {
+        if (!on)
+        {
+            return;
+        }
+        live   = true;
+        openAt = std::chrono::steady_clock::now();
+    }
+
+    ~RouteCharge()
+    {
+        if (!live)
+        {
+            return;
+        }
+        spentNs += openElapsed();
+        openAt = {};
+    }
+
+    RouteCharge(const RouteCharge&)         = delete;
+    auto operator=(const RouteCharge&) = delete;
+};
+
+struct Minute
+{
+    int64 queries{};
+    int64 deferred{};
+};
+
+inline auto takeMinute() -> Minute
+{
+    const Minute held{ minuteQueries, minuteDeferred };
+    minuteQueries  = 0;
+    minuteDeferred = 0;
+    return held;
+}
+
+} // namespace pathbudget
+
+// findClosestValidPoint under the shared budget. later: the query waits until next tick.
+// required still runs when the budget is spent (a bad position has to be repaired) and the time counts.
+struct NavClosest
+{
+    bool                      later{ false };
+    std::optional<position_t> point{};
+};
+auto navClosest(NavMesh* mesh, const position_t& pos, bool required = false) -> NavClosest;
+
+enum class NavRay : uint8_t
+{
+    Clear,   // the segment does not hit the mesh
+    Blocked, // the segment hits the mesh
+    Later,   // the ray waited; the caller keeps its current step
+};
+// xiMesh raycast. required still runs when the budget is spent (a repair). A straight step does not use that:
+// it asks allowStraight() first, so only a few of those rays run past the budget.
+auto navRay(const XiMesh* mesh, const Vector3& from, const Vector3& to, bool required = false) -> NavRay;
+
+// Over the path budget, within 12 yalms, and the ray above is clear: StepTo. No call while the budget is off.
+// The ray is capped by allowStraight(); once that allowance is used the bot waits until next tick.
+void stepStraightIfClose(CCharEntity* PChar, const position_t& pos);
 
 // Times the block it is declared in. preparedStmt checks the query text at the call, so this is a
 // local there, not a wrapper: BotDbTimer t; auto rset = db::preparedStmt("...", ...);
@@ -867,6 +1100,7 @@ inline auto movePlansPerTick() -> uint32
 }
 
 // Milliseconds of route search per think. The 400 ms think already runs every bot, so this stays small at 550.
+// While PATH_BUDGET_MS is set, this search's time also counts toward that shared budget. 0 leaves this cap alone.
 inline auto movePlanMs() -> uint32
 {
     const auto ms = settingOr<uint32>("bots.MOVE_PLAN_MS", 2);
@@ -1637,6 +1871,7 @@ struct Bot
     bool                        haremBot{};      // Vanadiel's Harem (cohort 4). Ignored while HAREM is off
     bool                        keyDeclineNoted{}; // an alliance decline for not being a key bot is already logged this login
     timer::time_point           nextWander{};
+    bool                        strollWait{};    // a town stroll was chosen; a budget defer retries it without another sit or emote roll
     position_t                  leaderLast{};    // leader position last tick, to tell when they stop
     bool                        seeking{};        // the /sea seeking-party flag is on
     bool                        seekingApplied{}; // this login has sent that flag since the character was loaded
@@ -2486,7 +2721,13 @@ void noteInteraction(std::string_view which);                          // trade,
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
 // route and packets are set for a guild, shop, bazaar, or auction walk. DOORS false ignores them.
 void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {}, Bot* route = nullptr, PacketSystem* packets = nullptr);
-void moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick);
+// queried: a path query actually ran. deferred: the query waited. A follow memo is stamped only when queried.
+struct MoveTry
+{
+    bool deferred{ false };
+    bool queried{ false };
+};
+auto moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick) -> MoveTry;
 auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS)
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
 
@@ -2809,9 +3050,23 @@ auto makePathFind(CCharEntity* PChar) -> std::unique_ptr<CPathFind>;
 void settle(Bot& bot);
 auto combatSpot(CCharEntity* PChar, CBattleEntity* PTarget, float range) -> std::optional<position_t>;
 // A stand on a ring around `around` (an NPC). Callers use it only while pathGuard() is on.
-auto ringAround(CCharEntity* PChar, const position_t& around) -> position_t;
-// The fitted goal for this walk, or empty when the point was dropped or the walk was given up.
-auto guardWalk(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what) -> std::optional<position_t>;
+// Empty when the mesh query was deferred. With PATH_BUDGET_MS at 0 this is never empty.
+auto ringAround(CCharEntity* PChar, const position_t& around) -> std::optional<position_t>;
+// Goal: walk to point. Later: the mesh query waits; point is the stand to keep walking toward, not a give-up.
+// Stop: the point was dropped or the walk was given up.
+enum class WalkTake : uint8_t
+{
+    Goal,
+    Later,
+    Stop,
+};
+
+struct WalkPick
+{
+    WalkTake   take{ WalkTake::Stop };
+    position_t point{};
+};
+auto guardWalk(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what) -> WalkPick;
 auto takeStuck(uint32 charId) -> bool; // true once, the tick after a give-up
 auto walkBlocked(uint32 charId, const position_t& pos) -> bool; // guardWalk already gave up on this stand
 void clearStuck(uint32 charId);        // the errand was dropped; a later walk to a new place may try
@@ -2836,7 +3091,13 @@ auto starterSpotExists(uint8 level, uint8 nation) -> bool; // soloPlace would fi
 // stay is kept when it is not heavier by more than one. from, when staying, prefers a spawn past hunt range.
 auto spreadStarter(uint8 level, uint8 nation, xi::ZoneId stay, const position_t* from) -> std::optional<Place>;
 void noteCrowdCensus(timer::time_point now); // once an hour, and only while CROWD is on
-auto spotNear(xi::ZoneId zone, const position_t& around, float minRadius, float maxRadius) -> position_t;
+// later: the search waited. point is not a placement. required runs it anyway (a login, a trip, a stored camp).
+struct SpotNear
+{
+    bool       later{ false };
+    position_t point{};
+};
+auto spotNear(xi::ZoneId zone, const position_t& around, float minRadius, float maxRadius, bool required = false) -> SpotNear;
 auto nearRealPlayer(xi::ZoneId zone, const position_t& pos, float leeway) -> bool; // a real player, not a pool bot, within leeway of pos
 auto realPlayerAt(xi::ZoneId zone, const position_t& pos, float leeway) -> CCharEntity*; // that player, or null. A missing zone is null
 auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool;    // a real player's fight or claim, or within PLAYER_LEEWAY of one outside the party
