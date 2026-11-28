@@ -663,11 +663,19 @@ inline constexpr uint8 kBstJob = 9;
 // Bots begin as new players. false leaves every path below as the individual keys set it.
 // On, it forces the player way: no creation at the pool level, no catch-up, no skill cap,
 // no granted spells or Corsair rolls, and the player-items, player-jobs, player-bags, subjob-quest,
-// pool-errands, limit-break, job-unlocks-ex, small-purse, and move switches below. It also forces NATURAL_MAGIC and
-// ENDGAME_WAKE on. The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
+// pool-errands, limit-break, job-unlocks-ex, small-purse, and move switches below. It also forces NATURAL_MAGIC,
+// ENDGAME_WAKE and CROWD on. The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
 inline auto freshStartOn() -> bool
 {
     return settingOr<bool>("bots.FRESH_START", false);
+}
+
+// Spread level-1 logins across the three nations and both starter zones of each.
+// false: login choice, solo placement, and solo hunting are unchanged.
+// FRESH_START forces this on. It does not change party bands.
+inline auto crowdOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.CROWD", false);
 }
 
 // Pool bots (key_bot 0) walk nation missions, the card's job unlocks, and Gobbiebag.
@@ -1021,6 +1029,7 @@ struct PoolEntry
     uint8       level{};
     bool        keyBot{}; // key_bot == 1. Keystone. Ignored while KEY_BOTS is off
     uint8       cohort{}; // key_bot column: 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia
+    uint8       nation{ 255 }; // chars.nation. 0 San d'Oria, 1 Bastok, 2 Windurst. 255 unknown
 };
 
 // One true thing that happened to a bot. Newest last in the diary, at most 8.
@@ -2405,6 +2414,7 @@ void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
 void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {}, Bot* route = nullptr, PacketSystem* packets = nullptr);
 void moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick);
 auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS)
+auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();
@@ -2648,6 +2658,8 @@ void repairPosition(CCharEntity* PChar, const char* source);
 
 // Disappear, a zone request, or no zone yet. A character in that state is not invited.
 auto charZoning(const CCharEntity* PChar) -> bool;
+// The mob this bot reserved in a starter zone. Dropped when it stops going after that mob.
+void releaseCrowdHold(uint32 charId);
 
 // True when charId is already in the leader's party or alliance. The in-memory list drops a
 // member for the zone change; accounts_parties still has the row, and that row is checked too.
@@ -2734,6 +2746,10 @@ auto regionNation(xi::ZoneId zone) -> std::optional<uint8>; // 0 San d'Oria, 1 B
 auto starterNation(xi::ZoneId zone, uint8 home) -> uint8; // regionNation, or home when this zone is Jeuno or anywhere else
 auto otherStartingZone(uint8 nation, xi::ZoneId here) -> std::optional<xi::ZoneId>; // the nation's other starting zone; nation >= 3 uses the pair `here` is in
 auto soloPlace(uint8 level, uint8 nation) -> std::optional<Place>; // a spot in that nation's starting zones; nation >= 3 uses all six
+// CROWD: the lighter of that nation's two starter zones, then a spawn with fewer bots nearby.
+// stay is kept when it is not heavier by more than one. from, when staying, prefers a spawn past hunt range.
+auto spreadStarter(uint8 level, uint8 nation, xi::ZoneId stay, const position_t* from) -> std::optional<Place>;
+void noteCrowdCensus(timer::time_point now); // once an hour, and only while CROWD is on
 auto spotNear(xi::ZoneId zone, const position_t& around, float minRadius, float maxRadius) -> position_t;
 auto nearRealPlayer(xi::ZoneId zone, const position_t& pos, float leeway) -> bool; // a real player, not a pool bot, within leeway of pos
 auto realPlayerAt(xi::ZoneId zone, const position_t& pos, float leeway) -> CCharEntity*; // that player, or null. A missing zone is null

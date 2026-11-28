@@ -51,6 +51,7 @@ constexpr auto kHandoffInterval  = std::chrono::seconds(3); // arrivals and expi
 constexpr auto kBalanceInterval  = std::chrono::seconds(30);
 constexpr auto kGroupingInterval = std::chrono::seconds(4); // one recruit step: an invite, or a new party
 constexpr auto kSlowStep         = std::chrono::milliseconds(200);
+constexpr auto kCrowdWait        = std::chrono::minutes(3); // over the nation cap: wait, then log in anyway
 
 // A party fills by walking (and zoning) to the leader, not by already standing together. One invite each recruit pass.
 constexpr uint8 kHealerLevel = 15; // at this level and up, a party wants a healer; below it, the healer slot is skipped
@@ -949,6 +950,8 @@ class BotModule : public CPPModule
             ShowInfoFmt("bots: {}: {}/{} online, {} {} wearing", row.census, on[row.id], sideRows_[row.id], row.word, wearing);
         }
 
+        bots::noteCrowdCensus(now);
+
         if (wanted && now >= nextBalance_)
         {
             nextBalance_ = now + kBalanceInterval;
@@ -987,6 +990,7 @@ class BotModule : public CPPModule
         const auto soloBelow        = settings::get<uint32>("bots.SOLO_BELOW");
         const bool soloActive       = settings::get<bool>("bots.SOLO_ACTIVE");
         const bool activeEverywhere = settings::get<bool>("bots.ACTIVE_EVERYWHERE");
+        const bool crowd            = bots::crowdOn();
 
         // passLoot picks one lotter from this list. Cleared before anyone erases a bot.
         bots::setLootBots(online_);
@@ -1127,8 +1131,8 @@ class BotModule : public CPPModule
                 timed("linkshell", [&] { bots::linkshellUpkeep(bot, lua, now); });
                 }
                 // ACTIVE_EVERYWHERE (test): every bot plays as if a real player were in its zone, to measure what that costs.
-                // SOLO_ACTIVE: a bot below SOLO_BELOW, alone in a starting area, hunts with nobody else in the zone.
-                const bool soloHere = soloActive && soloBelow > 0 && !bot.citizen && !bot.withPlayer && PChar->PParty == nullptr &&
+                // SOLO_ACTIVE or CROWD: a bot below SOLO_BELOW, alone in a starting area, hunts with nobody else in the zone.
+                const bool soloHere = (soloActive || crowd) && soloBelow > 0 && !bot.citizen && !bot.withPlayer && PChar->PParty == nullptr &&
                                       static_cast<uint32>(PChar->GetMLevel()) < soloBelow && bots::inStartingArea(PChar->getZone());
                 const bool active = bot.withPlayer || occupied.contains(PChar->getZone()) || activeEverywhere || soloHere;
                 // Before this tick's fights. The first read is a login (catch-up already applied), not a ding.
@@ -1229,7 +1233,8 @@ class BotModule : public CPPModule
         const auto campChance = bots::freshStartOn() ? 0u : bots::settingOr<uint32>("bots.CAMP_CHANCE", 70);
         if (soloBelow > 0 && chosen.level < soloBelow)
         {
-            if (const auto place = bots::soloPlace(chosen.level, charNation(chosen.charId)))
+            const auto nation = bots::crowdOn() && chosen.nation < 3 ? chosen.nation : charNation(chosen.charId);
+            if (const auto place = bots::soloPlace(chosen.level, nation))
             {
                 bots::placeAt(chosen.charId, *place);
                 ShowInfoFmt("bots: {} solos in {} (level {})", chosen.name, zoneText(place->zone), static_cast<int>(chosen.level));
@@ -1476,9 +1481,81 @@ class BotModule : public CPPModule
             return std::ranges::any_of(playerLevels, [&](const uint8 level) { return std::abs(static_cast<int>(entry.level) - static_cast<int>(level)) <= window; });
         };
 
+        // CROWD: level-1 bots already in one nation's starter zones. About a third of that total is the cap.
+        const bool          crowd = bots::crowdOn();
+        const auto          now   = timer::now();
+        std::array<int, 3>  levelOnes{};
+        int                 levelTotal = 0;
+        if (crowd)
+        {
+            for (const auto& bot : online_)
+            {
+                const auto* PChar = bot.entity();
+                if (PChar == nullptr || PChar->GetMLevel() != 1)
+                {
+                    continue;
+                }
+                // A login or a zone change that has not finished still belongs to the zone it is going to.
+                auto       zone    = xi::ZoneId::Unknown;
+                const bool pending = PChar->loc.zone == nullptr || PChar->requestedZoneChange || PChar->status == xi::Status::Disappear ||
+                                     (bot.session != nullptr && bot.session->blowfish.status == BLOWFISH_PENDING_ZONE);
+                if (pending && bots::inStartingArea(PChar->loc.destination))
+                {
+                    zone = PChar->loc.destination;
+                }
+                else if (PChar->loc.zone != nullptr && bots::inStartingArea(PChar->getZone()))
+                {
+                    zone = PChar->getZone();
+                }
+                else
+                {
+                    continue;
+                }
+                const auto nation = bots::regionNation(zone);
+                if (!nation || *nation >= levelOnes.size())
+                {
+                    continue;
+                }
+                ++levelOnes[*nation];
+                ++levelTotal;
+            }
+        }
+
+        static constexpr std::array<const char*, 3> nationName{ "San d'Oria", "Bastok", "Windurst" };
         std::vector<const bots::PoolEntry*> candidates;
         std::size_t                         fewest   = std::numeric_limits<std::size_t>::max();
         bool                                bestNear = false;
+        // Who would be logged in if the cap did not hold anyone. The wait starts for that one name.
+        std::vector<const bots::PoolEntry*> would;
+        std::size_t                         wouldFewest = std::numeric_limits<std::size_t>::max();
+        bool                                wouldNear   = false;
+        const auto take = [](std::vector<const bots::PoolEntry*>& into, std::size_t& few, bool& bestFlag, const bots::PoolEntry& entry, const bool near, const std::size_t count)
+        {
+            if ((near && !bestFlag) || (near == bestFlag && count < few))
+            {
+                few      = count;
+                bestFlag = near;
+                into.clear();
+            }
+            if (near == bestFlag && count == few)
+            {
+                into.push_back(&entry);
+            }
+        };
+        const auto preferLight = [&](std::vector<const bots::PoolEntry*>& list)
+        {
+            if (!crowd || list.empty() ||
+                !std::ranges::all_of(list, [](const bots::PoolEntry* entry) { return entry->level == 1 && entry->nation < 3; }))
+            {
+                return;
+            }
+            int light = levelOnes[list.front()->nation];
+            for (const auto* entry : list)
+            {
+                light = std::min(light, levelOnes[entry->nation]);
+            }
+            std::erase_if(list, [&](const bots::PoolEntry* entry) { return levelOnes[entry->nation] > light; });
+        };
         for (const auto& entry : pool_)
         {
             if (!available(entry) || citizens.contains(entry.charId) ||
@@ -1487,19 +1564,79 @@ class BotModule : public CPPModule
                 continue;
             }
 
-            const bool near  = nearPlayer(entry);
-            const auto count = jobsOnline[entry.job];
-            if ((near && !bestNear) || (near == bestNear && count < fewest))
+            // Over the cap: this level 1 stays in the queue. The wait is not stamped here.
+            // A nation that has room again drops any old stamp. An expired stamp may log in this pass.
+            // With the switch off this block does not run.
+            bool allowed = true;
+            if (crowd && entry.level == 1 && entry.nation < 3)
             {
-                fewest   = count;
-                bestNear = near;
-                candidates.clear();
+                const int  nationCount = levelOnes[entry.nation];
+                const bool room        = (nationCount + 1) <= (levelTotal + 3) / 3;
+                if (room)
+                {
+                    crowdWait_.erase(entry.charId);
+                }
+                else
+                {
+                    const auto it      = crowdWait_.find(entry.charId);
+                    const bool expired = it != crowdWait_.end() && now >= it->second;
+                    if (!expired)
+                    {
+                        allowed = false;
+                        if (crowdNoted_[entry.nation] == timer::time_point{} || now >= crowdNoted_[entry.nation])
+                        {
+                            crowdNoted_[entry.nation] = now + kCrowdWait;
+                            ShowInfoFmt("bots: {} level 1s wait ({} in starter zones, {} online)", nationName[entry.nation], nationCount, levelTotal);
+                        }
+                    }
+                }
             }
-            if (near == bestNear && count == fewest)
+
+            const bool near     = nearPlayer(entry);
+            const auto jobCount = jobsOnline[entry.job];
+            if (crowd)
             {
-                candidates.push_back(&entry);
+                take(would, wouldFewest, wouldNear, entry, near, jobCount);
             }
+            if (!allowed)
+            {
+                continue;
+            }
+            take(candidates, fewest, bestNear, entry, near, jobCount);
         }
+
+        // The name that would have been logged in this pass. Only that one starts the 3-minute wait.
+        if (crowd)
+        {
+            if (!would.empty())
+            {
+                preferLight(would);
+                // One new stamp per pass, from the tied set, so the names trickle in after the wait
+                // instead of all becoming free together.
+                const auto start = xirand::GetRandomNumber<std::size_t>(would.size());
+                for (std::size_t n = 0; n < would.size(); ++n)
+                {
+                    const auto* pick = would[(start + n) % would.size()];
+                    if (pick->level != 1 || pick->nation >= 3)
+                    {
+                        continue;
+                    }
+                    const int  nationCount = levelOnes[pick->nation];
+                    const bool room        = (nationCount + 1) <= (levelTotal + 3) / 3;
+                    if (room || crowdWait_.contains(pick->charId))
+                    {
+                        continue;
+                    }
+                    crowdWait_[pick->charId] = now + kCrowdWait;
+                    break;
+                }
+            }
+            // A stamp that has already run out does not skip the cap an hour later.
+            std::erase_if(crowdWait_, [&](const auto& item) { return now >= item.second; });
+        }
+
+        // Among a level-1 shortlist, the nation with fewer level 1s already out.
+        preferLight(candidates);
 
         if (candidates.empty())
         {
@@ -2533,12 +2670,15 @@ class BotModule : public CPPModule
             ShowInfoFmt("bots: {} logged in ({} online)", bot.name, online_.size() + 1);
         }
         online_.push_back(std::move(bot));
+        crowdWait_.erase(entry->charId);
     }
 
     // Loads the character and runs the client's zone-in, for the first login and for every zone change.
     // arriving is the claimArrival login: the handoff left the session row, so it is updated in place.
     auto enterZone(bots::Bot& bot, const bool arriving = false) -> bool
     {
+        // The mob it reserved is in the zone it is leaving.
+        bots::releaseCrowdHold(bot.charId);
         auto PChar = charutils::LoadChar(bot.charId);
         if (PChar == nullptr)
         {
@@ -2729,6 +2869,7 @@ class BotModule : public CPPModule
         {
             return false;
         }
+        bots::releaseCrowdHold(bot.charId);
 
         auto       dest = zone;
         position_t at   = pos;
@@ -3121,6 +3262,7 @@ class BotModule : public CPPModule
         {
             return;
         }
+        bots::releaseCrowdHold(bot.charId);
 
         if (PChar != nullptr && PChar->loc.zone != nullptr)
         {
@@ -3384,6 +3526,8 @@ class BotModule : public CPPModule
     std::array<std::size_t, 5>       sideTarget_{};
     std::array<std::size_t, 5>       sideRows_{};
     std::array<timer::time_point, 5> nextCensus_{};
+    std::map<uint32, timer::time_point> crowdWait_{}; // level 1 over the nation cap may log in after this
+    std::array<timer::time_point, 3>    crowdNoted_{}; // last "level 1s wait" line per nation
     bool                            drainOpen_{ false };
     timer::time_point               drainBegan_{};
     std::size_t                     drainDone_{};

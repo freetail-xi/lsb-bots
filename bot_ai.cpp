@@ -1663,9 +1663,154 @@ auto partyReady(CCharEntity* PLeader) -> bool
                                });
 }
 
+// One walk of a starter zone every few seconds, shared by every solo there. Claim and "a player is
+// standing on it" come from this list. A mob another bot already chose is held without a second walk.
+constexpr auto kCrowdSnap = std::chrono::seconds(4);
+constexpr auto kCrowdHold = std::chrono::seconds(45);
+
+struct CrowdMob
+{
+    uint32     id{};
+    position_t pos{};
+    int        level{};
+    bool       open{};
+};
+
+struct CrowdSnap
+{
+    timer::time_point       when{};
+    std::vector<CrowdMob>   mobs;
+    std::vector<position_t> players;
+};
+
+struct CrowdHold
+{
+    uint32            by{};
+    timer::time_point until{};
+};
+
+auto crowdSnaps() -> std::map<uint16, CrowdSnap>&
+{
+    static std::map<uint16, CrowdSnap> held;
+    return held;
+}
+
+auto crowdHolds() -> std::map<uint32, CrowdHold>&
+{
+    static std::map<uint32, CrowdHold> held;
+    return held;
+}
+
+auto crowdSnap(CCharEntity* PChar, const timer::time_point tick) -> const CrowdSnap&
+{
+    auto&      snaps = crowdSnaps();
+    const auto id    = static_cast<uint16>(PChar->getZone());
+    auto&      snap  = snaps[id];
+    if (snap.when != timer::time_point{} && tick >= snap.when && tick - snap.when < kCrowdSnap)
+    {
+        return snap;
+    }
+
+    snap.mobs.clear();
+    snap.players.clear();
+    snap.when = tick;
+    profiledMobs(PChar->loc.zone,
+        [&](CMobEntity* PMob)
+        {
+            if (PMob == nullptr)
+            {
+                return;
+            }
+            CrowdMob row;
+            row.id    = PMob->id;
+            row.pos   = PMob->loc.p;
+            row.level = static_cast<int>(PMob->GetMLevel());
+            row.open  = PMob->m_Type == xi::MobType::Normal && !PMob->isDead() && PMob->PAI != nullptr && PMob->PAI->IsSpawned() &&
+                       !PMob->PAI->IsEngaged() && !PMob->m_OwnerID.isSet();
+            snap.mobs.push_back(row);
+        });
+    PChar->loc.zone->ForEachChar(
+        [&](CCharEntity* POther)
+        {
+            if (POther != nullptr && !isPoolChar(POther->id) && !POther->inMogHouse())
+            {
+                snap.players.push_back(POther->loc.p);
+            }
+        });
+    return snap;
+}
+
+// Nearest open mob in hunt range that no other bot is already walking to. The snapshot is the claim check.
+auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
+{
+    auto& holds = crowdHolds();
+    for (auto it = holds.begin(); it != holds.end();)
+    {
+        if (it->second.by == PChar->id || it->second.until <= tick)
+        {
+            it = holds.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    const auto& snap   = crowdSnap(PChar, tick);
+    const int   level  = static_cast<int>(PChar->GetMLevel());
+    const float leeway = static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY"));
+    CMobEntity* best   = nullptr;
+    float       bestDist = 0.0f;
+    for (const auto& row : snap.mobs)
+    {
+        if (!row.open || distance(PChar->loc.p, row.pos) > kHuntRange || holds.contains(row.id))
+        {
+            continue;
+        }
+        const int gap = row.level - level;
+        if (gap < -6 || gap > 1)
+        {
+            continue;
+        }
+        auto* PMob = dynamic_cast<CMobEntity*>(PChar->GetEntity(static_cast<uint16>(row.id & 0xFFF), TYPE_MOB));
+        if (PMob == nullptr || PMob->id != row.id || PMob->isDead() || PMob->PAI == nullptr || !PMob->PAI->IsSpawned() || PMob->PAI->IsEngaged() ||
+            PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal)
+        {
+            continue;
+        }
+        const int live = static_cast<int>(PMob->GetMLevel()) - level;
+        if (live < -6 || live > 1 || distance(PChar->loc.p, PMob->loc.p) > kHuntRange)
+        {
+            continue;
+        }
+        if (leeway > 0.0f && std::ranges::any_of(snap.players, [&](const position_t& at) { return distance(PMob->loc.p, at) < leeway; }))
+        {
+            continue;
+        }
+        const float dist = distance(PChar->loc.p, PMob->loc.p);
+        if (best == nullptr || dist < bestDist)
+        {
+            best     = PMob;
+            bestDist = dist;
+        }
+    }
+    // The snapshot is a few seconds old. One fresh check on the mob this bot would take.
+    if (best != nullptr && leaveForPlayers(PChar, best))
+    {
+        best = nullptr;
+    }
+    if (best != nullptr)
+    {
+        holds[best->id] = CrowdHold{ PChar->id, tick + kCrowdHold };
+    }
+    return best;
+}
+
 // A bot on its own picks an unclaimed monster near its level and goes for it, like a player soloing.
 // A mob a real player is fighting or has claimed, or one standing within PLAYER_LEEWAY of a real player
 // outside this bot's party, is left alone. Something that attacks the bot is still fought (combatTarget).
+// CROWD, below SOLO_BELOW in a starter zone: the shared snapshot above, so the claim check is not one mob
+// walk per bot and two bots do not take the same mob.
 auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> CBattleEntity*
 {
     if (tick < bot.nextHunt)
@@ -1679,6 +1824,15 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
         PChar->GetHPP() < 80 || (PChar->GetMaxMP() > 0 && PChar->GetMPP() < 50))
     {
         return nullptr;
+    }
+
+    if (crowdOn() && PChar->PParty == nullptr && inStartingArea(PChar->getZone()))
+    {
+        const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+        if (soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow)
+        {
+            return crowdPick(PChar, tick);
+        }
     }
 
     const int   level    = PChar->GetMLevel();
@@ -3176,22 +3330,31 @@ auto seekPrey(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
         return false;
     }
 
-    const auto level     = static_cast<uint8>(PChar->GetMLevel());
-    const auto camps     = findCamps(level);
-    auto       spots     = campsIn(camps, PChar->getZone());
-    bool       elsewhere = false;
-    if (spots.empty())
+    const auto               level = static_cast<uint8>(PChar->GetMLevel());
+    std::optional<Place>     picked;
+    if (crowdOn())
     {
         const auto region = regionNation(PChar->getZone());
         const auto nation = region ? *region : static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
-        if (const auto other = otherStartingZone(nation, PChar->getZone()))
-        {
-            spots     = campsIn(camps, *other);
-            elsewhere = true;
-        }
+        picked            = spreadStarter(level, nation, PChar->getZone(), &PChar->loc.p);
     }
-
-    const auto picked = pickPreySpot(spots, PChar->loc.p, elsewhere);
+    else
+    {
+        const auto camps     = findCamps(level);
+        auto       spots     = campsIn(camps, PChar->getZone());
+        bool       elsewhere = false;
+        if (spots.empty())
+        {
+            const auto region = regionNation(PChar->getZone());
+            const auto nation = region ? *region : static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+            if (const auto other = otherStartingZone(nation, PChar->getZone()))
+            {
+                spots     = campsIn(camps, *other);
+                elsewhere = true;
+            }
+        }
+        picked = pickPreySpot(spots, PChar->loc.p, elsewhere);
+    }
     if (!picked)
     {
         // Nowhere that fits. Look again later, not every tick (findCamps walks every zone).
@@ -5036,21 +5199,35 @@ auto roamStarting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
         return false;
     }
 
-    const auto level = static_cast<uint8>(PChar->GetMLevel());
-    const auto camps = findCamps(level);
-    auto       spots = campsIn(camps, PChar->getZone());
-    bool       elsewhere = false;
-    if (spots.empty())
+    const auto           level = static_cast<uint8>(PChar->GetMLevel());
+    std::optional<Place> picked;
+    if (crowdOn() && inStartingArea(PChar->getZone()))
     {
-        const auto region = regionNation(PChar->getZone());
-        const auto nation = region ? *region : static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
-        if (const auto other = otherStartingZone(nation, PChar->getZone()))
+        const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+        if (soloBelow > 0 && static_cast<uint32>(level) < soloBelow)
         {
-            spots     = campsIn(camps, *other);
-            elsewhere = true;
+            const auto region = regionNation(PChar->getZone());
+            const auto nation = region ? *region : static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+            picked            = spreadStarter(level, nation, PChar->getZone(), &PChar->loc.p);
         }
     }
-    const auto picked = pickPreySpot(spots, PChar->loc.p, elsewhere);
+    if (!picked)
+    {
+        const auto camps     = findCamps(level);
+        auto       spots     = campsIn(camps, PChar->getZone());
+        bool       elsewhere = false;
+        if (spots.empty())
+        {
+            const auto region = regionNation(PChar->getZone());
+            const auto nation = region ? *region : static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+            if (const auto other = otherStartingZone(nation, PChar->getZone()))
+            {
+                spots     = campsIn(camps, *other);
+                elsewhere = true;
+            }
+        }
+        picked = pickPreySpot(spots, PChar->loc.p, elsewhere);
+    }
     if (!picked)
     {
         bot.nextPreyMove = tick + kPreyMove;
@@ -6545,7 +6722,47 @@ auto spareBot(CCharEntity* PChar) -> CCharEntity*
     return PSpare;
 }
 
+// The reserve lasts until this bot is no longer going after that mob. Dying, zoning, logging out,
+// or fighting something else used to leave it blocked for the rest of the 45 seconds.
+void dropCrowdHold(const uint32 charId)
+{
+    auto& holds = crowdHolds();
+    std::erase_if(holds, [&](const auto& item) { return item.second.by == charId; });
+}
+
+void syncCrowdHold(const Bot& bot, const CCharEntity* PChar)
+{
+    auto& holds = crowdHolds();
+    if (holds.empty())
+    {
+        return;
+    }
+    const bool           gone = PChar == nullptr || PChar->isDead() || PChar->loc.zone == nullptr || charZoning(PChar);
+    const CBattleEntity* fighting = nullptr;
+    if (!gone && PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        fighting = PChar->GetBattleTarget();
+    }
+    std::erase_if(holds, [&](const auto& item)
+                  {
+                      if (item.second.by != bot.charId)
+                      {
+                          return false;
+                      }
+                      if (gone || item.first != bot.focusTarget)
+                      {
+                          return true;
+                      }
+                      return fighting != nullptr && fighting->id != item.first;
+                  });
+}
+
 } // namespace
+
+void releaseCrowdHold(const uint32 charId)
+{
+    dropCrowdHold(charId);
+}
 
 // Walked lines and warps share travel()'s loop counter. A refused swap must not come through here:
 // travel() checks moveSwapHeld before it calls zoneLoopBlocked.
@@ -10470,6 +10687,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     auto* PChar = bot.entity();
     // A path step last tick can leave a NaN or a huge y. Fix it before a homepoint or a zone-out saves chars.
     repairPosition(PChar, "stood");
+    syncCrowdHold(bot, PChar);
     // Idle starts here, after the once-per-tick upkeep, so that work is not booked as idle.
     // A bot who keeps going still counts it in the gap, which starts at the top of think.
     const auto idleBegan   = tickprof::clock();

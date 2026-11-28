@@ -3030,6 +3030,16 @@ auto routeActive(const uint32 charId) -> bool
     return gWalks.find(charId) != gWalks.end();
 }
 
+auto routeGoal(const uint32 charId) -> std::optional<xi::ZoneId>
+{
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used || it->second.goal == xi::ZoneId::Unknown)
+    {
+        return std::nullopt;
+    }
+    return it->second.goal;
+}
+
 auto routeTouchMenu(const CCharEntity* PChar) -> bool
 {
     if (PChar == nullptr || PChar->currentEvent == nullptr || PChar->currentEvent->targetEntity == nullptr)
