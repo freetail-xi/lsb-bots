@@ -1172,8 +1172,185 @@ auto skillRank(const xi::SkillType* prefer, const uint8 count, const xi::SkillTy
     return static_cast<int>(count);
 }
 
+namespace
+{
+
+// Craft ranks change which guild shelf is open. Bots with the same ranks share a scan.
+auto rankHash(const CCharEntity* PChar) -> uint32
+{
+    uint32 hash = 2166136261u;
+    for (const auto rank : PChar->RealSkills.rank)
+    {
+        hash ^= rank;
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+auto preferHash(const xi::SkillType* prefer, const uint8 count) -> uint32
+{
+    uint32 hash = count;
+    if (prefer == nullptr)
+    {
+        return hash;
+    }
+    for (uint8 i = 0; i < count; ++i)
+    {
+        hash ^= static_cast<uint32>(prefer[i]);
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+// Hour and weekday openNow uses. A cached guild answer must not outlive the hour it was scanned in.
+auto shopVana() -> uint16
+{
+    const auto now = vanadiel_time::now();
+    return static_cast<uint16>(vanadiel_time::get_hour(now) | (vanadiel_time::get_weekday(now) << 8));
+}
+
+template <typename Value>
+struct ShopHit
+{
+    timer::time_point at{};
+    uint16            vana{};
+    Value             value{};
+};
+
+// Drop answers older than `life`, or from another Vana'diel hour. One sweep serves every lookup for half a minute.
+template <typename Key, typename Value>
+auto recallShop(std::map<Key, ShopHit<Value>>& held, const Key& key, const timer::duration life) -> std::optional<Value>
+{
+    const auto now  = timer::now();
+    const auto vana = shopVana();
+    static timer::time_point swept{};
+    if (swept == timer::time_point{} || now >= swept + std::chrono::seconds(30))
+    {
+        swept = now;
+        std::erase_if(held, [&](const auto& row) { return now >= row.second.at + life || row.second.vana != vana; });
+    }
+    const auto it = held.find(key);
+    if (it == held.end() || now >= it->second.at + life || it->second.vana != vana)
+    {
+        if (it != held.end())
+        {
+            held.erase(it);
+        }
+        return std::nullopt;
+    }
+    return it->second.value;
+}
+
+template <typename Key, typename Value>
+void storeShop(std::map<Key, ShopHit<Value>>& held, const Key& key, Value value)
+{
+    held.insert_or_assign(key, ShopHit<Value>{ timer::now(), shopVana(), std::move(value) });
+}
+
+// job, level, and zone, plus the inputs that would pick a different item: race, nation, gil, skill
+// order, and whether the buy has to be in this zone. Position only breaks an equal price, so two
+// bots in the same zone can share. A guild that opens or closes is seen when the Vana'diel hour changes.
+struct WeaponKey
+{
+    uint8  job{};
+    uint8  level{};
+    uint8  race{};
+    uint8  nation{};
+    uint16 zone{};
+    uint8  here{};
+    uint32 prefer{};
+    uint32 cap{};
+    uint32 ranks{};
+
+    auto operator<(const WeaponKey& other) const -> bool
+    {
+        if (job != other.job)
+        {
+            return job < other.job;
+        }
+        if (level != other.level)
+        {
+            return level < other.level;
+        }
+        if (race != other.race)
+        {
+            return race < other.race;
+        }
+        if (nation != other.nation)
+        {
+            return nation < other.nation;
+        }
+        if (zone != other.zone)
+        {
+            return zone < other.zone;
+        }
+        if (here != other.here)
+        {
+            return here < other.here;
+        }
+        if (prefer != other.prefer)
+        {
+            return prefer < other.prefer;
+        }
+        if (cap != other.cap)
+        {
+            return cap < other.cap;
+        }
+        return ranks < other.ranks;
+    }
+};
+
+// The cheapest piece for each armour slot, at any gil. The caller drops what this purse cannot pay.
+// An empty slot is that caller's, not part of the key, so one scan serves every bot in the zone.
+struct ArmourKey
+{
+    uint8  job{};
+    uint8  level{};
+    uint8  race{};
+    uint8  nation{};
+    uint16 zone{};
+    uint32 ranks{};
+
+    auto operator<(const ArmourKey& other) const -> bool
+    {
+        if (job != other.job)
+        {
+            return job < other.job;
+        }
+        if (level != other.level)
+        {
+            return level < other.level;
+        }
+        if (race != other.race)
+        {
+            return race < other.race;
+        }
+        if (nation != other.nation)
+        {
+            return nation < other.nation;
+        }
+        if (zone != other.zone)
+        {
+            return zone < other.zone;
+        }
+        return ranks < other.ranks;
+    }
+};
+
+struct ArmourPick
+{
+    std::array<uint16, 6> item{};
+    std::array<uint32, 6> price{};
+};
+
+constexpr std::array<SLOTTYPE, 6> kArmourSlots = { SLOT_HEAD, SLOT_BODY, SLOT_HANDS, SLOT_LEGS, SLOT_FEET, SLOT_WAIST };
+
+} // namespace
+
 // Best cheap weapon: preferred skill, then this zone, then the home nation, then damage per delay.
 // A lower price, then the nearer counter, breaks a tie. A slightly stronger weapon in another nation does not win.
+// The same job, level, and zone (and the same purse, race, and nation) reuse one answer for a minute,
+// and only inside the Vana'diel hour it was scanned.
 auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, const xi::SkillType* prefer, const uint8 preferCount, const uint32 cap, const bool hereOnly) -> WeaponOffer
 {
     tickprof::Span span(tickprof::Part::Gear);
@@ -1184,6 +1361,13 @@ auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, con
     // cap 0 is what they may spend. A larger cap asks whether a weapon exists at that price, above the purse.
     const auto gil        = cap != 0 ? cap : spendCap(PChar);
     const auto race       = PChar->look.race;
+    const WeaponKey key{ job, level, race, static_cast<uint8>(PChar->profile.nation), static_cast<uint16>(PChar->getZone()),
+                         static_cast<uint8>(hereOnly ? 1 : 0), preferHash(prefer, preferCount), gil, rankHash(PChar) };
+    static std::map<WeaponKey, ShopHit<WeaponOffer>> held;
+    if (const auto hit = recallShop(held, key, std::chrono::minutes(1)))
+    {
+        return *hit;
+    }
     uint16     bestItem   = 0;
     int        bestRank   = 100;
     int        bestTier   = 100;
@@ -1240,22 +1424,26 @@ auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, con
             }
         }
     }
+    WeaponOffer result{ 0, "no gil" };
     if (bestItem != 0)
     {
-        return { bestItem, nullptr };
+        result = { bestItem, nullptr };
     }
-    if (!any)
+    else if (!any)
     {
-        return { 0, "no vendor" };
+        result = { 0, "no vendor" };
     }
-    if (!anyOpen)
+    else if (!anyOpen)
     {
-        return { 0, "vendor closed" };
+        result = { 0, "vendor closed" };
     }
-    return { 0, "no gil" };
+    storeShop(held, key, result);
+    return result;
 }
 
 // Cheapest armour a vendor sells for each empty body slot. One trip buys what a single vendor covers.
+// The scan ignores the purse and which slots are already full: the cheapest piece is the same for
+// every bot of this job, level, and zone, and a purse that cannot pay that price cannot pay any.
 auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
 {
     tickprof::Span span(tickprof::Part::Gear);
@@ -1272,43 +1460,60 @@ auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
     {
         return wants;
     }
-    for (const auto slot : { SLOT_HEAD, SLOT_BODY, SLOT_HANDS, SLOT_LEGS, SLOT_FEET, SLOT_WAIST })
+    const ArmourKey key{ job, level, race, static_cast<uint8>(PChar->profile.nation), static_cast<uint16>(PChar->getZone()), rankHash(PChar) };
+    static std::map<ArmourKey, ShopHit<ArmourPick>> held;
+    ArmourPick pick{};
+    if (const auto hit = recallShop(held, key, std::chrono::minutes(1)))
     {
-        if (PChar->getEquip(slot) != nullptr)
+        pick = *hit;
+    }
+    else
+    {
+        for (std::size_t index = 0; index < kArmourSlots.size(); ++index)
         {
-            continue;
-        }
-        uint16 bestId    = 0;
-        uint32 bestPrice = 0xFFFFFFFFu;
-        int    bestWhere = 100000000;
-        for (const auto& [itemId, shelves] : gByItem)
-        {
-            const auto* PEquip = xi::items::lookup<CItemEquipment>(itemId);
-            if (PEquip == nullptr || dynamic_cast<const CItemWeapon*>(PEquip) != nullptr || (PEquip->getEquipSlotId() & (1u << slot)) == 0 ||
-                !wearHere(PEquip, job, level, race))
+            const auto slot      = kArmourSlots[index];
+            uint16     bestId    = 0;
+            uint32     bestPrice = 0xFFFFFFFFu;
+            int        bestWhere = 100000000;
+            for (const auto& [itemId, shelves] : gByItem)
             {
-                continue;
-            }
-            for (const auto& shelf : shelves)
-            {
-                const auto& vendor = shops::kVendors[shelf.vendor];
-                const auto& offer  = shops::kOffers[shelf.offer];
-                if (!openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0 || offer.price > gil)
+                const auto* PEquip = xi::items::lookup<CItemEquipment>(itemId);
+                if (PEquip == nullptr || dynamic_cast<const CItemWeapon*>(PEquip) != nullptr || (PEquip->getEquipSlotId() & (1u << slot)) == 0 ||
+                    !wearHere(PEquip, job, level, race))
                 {
                     continue;
                 }
-                const auto where = vendorScore(PChar, vendor);
-                if (bestId == 0 || offer.price < bestPrice || (offer.price == bestPrice && where < bestWhere))
+                for (const auto& shelf : shelves)
                 {
-                    bestId    = itemId;
-                    bestPrice = offer.price;
-                    bestWhere = where;
+                    const auto& vendor = shops::kVendors[shelf.vendor];
+                    const auto& offer  = shops::kOffers[shelf.offer];
+                    if (!openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0)
+                    {
+                        continue;
+                    }
+                    const auto where = vendorScore(PChar, vendor);
+                    if (bestId == 0 || offer.price < bestPrice || (offer.price == bestPrice && where < bestWhere))
+                    {
+                        bestId    = itemId;
+                        bestPrice = offer.price;
+                        bestWhere = where;
+                    }
                 }
             }
+            pick.item[index]  = bestId;
+            pick.price[index] = bestId != 0 ? bestPrice : 0;
         }
-        if (bestId != 0)
+        storeShop(held, key, pick);
+    }
+    for (std::size_t index = 0; index < kArmourSlots.size(); ++index)
+    {
+        if (PChar->getEquip(kArmourSlots[index]) != nullptr)
         {
-            wants.push_back(ShopBuy{ bestId, 1 });
+            continue;
+        }
+        if (pick.item[index] != 0 && pick.price[index] != 0 && pick.price[index] <= gil)
+        {
+            wants.push_back(ShopBuy{ pick.item[index], 1 });
         }
     }
     return wants;

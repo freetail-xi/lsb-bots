@@ -3795,7 +3795,8 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     }
     PChar->PAI->PathFind->LookAt(PNpc->loc.p);
 
-    // The stack arrives from restock on the tick after the trip starts. Stand here until then, and between trades.
+    // The stack arrives from restock on the tick after the trip starts. The tool grant is not on the
+    // 2 second clock. Stand here until then, and between trades.
     if (have <= 0 || tick < trip.nextTrade)
     {
         return true;

@@ -1262,6 +1262,115 @@ void forEachGearSlot(CCharEntity* PChar, Fn&& fn)
     }
 }
 
+// Free-slot counts and item ids for the bags forEachGearSlot walks. An add, a remove, or a
+// one-for-one swap changes it. A stack that only changes quantity keeps the same stamp, and the
+// few-second hold below is what still covers that.
+auto gearStamp(CCharEntity* PChar) -> uint32
+{
+    uint32 stamp = 2166136261u;
+    const auto mix = [&](const uint32 value)
+    {
+        stamp ^= value;
+        stamp *= 16777619u;
+    };
+    const auto mixBag = [&](const xi::Container id)
+    {
+        const auto* PBag = PChar->getStorage(id);
+        if (PBag == nullptr || PBag->GetSize() == 0)
+        {
+            mix(0);
+            return;
+        }
+        mix((static_cast<uint32>(PBag->GetSize()) << 16) | PBag->GetFreeSlotsCount());
+        // Slot 0 of the inventory is gil. Mixing that would drop the cache on every coin.
+        const uint8 first = id == xi::Container::Inventory ? 1 : 0;
+        for (uint8 at = first; at <= PBag->GetSize(); ++at)
+        {
+            if (const auto* PItem = PBag->GetItem(at); PItem != nullptr && PItem->getID() != 0)
+            {
+                mix(PItem->getID());
+            }
+        }
+    };
+    mixBag(xi::Container::Inventory);
+    mixBag(xi::Container::Wardrobe);
+    mixBag(xi::Container::Wardrobe2);
+    mixBag(xi::Container::Wardrobe3);
+    mixBag(xi::Container::Wardrobe4);
+    mixBag(xi::Container::Wardrobe5);
+    mixBag(xi::Container::Wardrobe6);
+    mixBag(xi::Container::Wardrobe7);
+    mixBag(xi::Container::Wardrobe8);
+    if (settings::get<bool>("main.EQUIP_FROM_OTHER_CONTAINERS"))
+    {
+        mixBag(xi::Container::MogSatchel);
+        mixBag(xi::Container::MogSack);
+        mixBag(xi::Container::MogCase);
+    }
+    return stamp;
+}
+
+// One answer per character, job, level, and slot. A bag-count or item-id change drops it at once.
+// The same stamp is trusted for a few seconds, which is as long as a player can see a piece the
+// stamp did not notice (a stack whose quantity changed and whose ids did not).
+struct OwnKey
+{
+    uint32 charId{};
+    uint8  job{};
+    uint8  level{};
+    uint8  slot{};
+
+    auto operator<(const OwnKey& other) const -> bool
+    {
+        if (charId != other.charId)
+        {
+            return charId < other.charId;
+        }
+        if (job != other.job)
+        {
+            return job < other.job;
+        }
+        if (level != other.level)
+        {
+            return level < other.level;
+        }
+        return slot < other.slot;
+    }
+};
+
+struct OwnHit
+{
+    uint32            stamp{};
+    uint16            item{};
+    timer::time_point at{};
+};
+
+constexpr auto kOwnHold = std::chrono::seconds(3);
+
+std::map<OwnKey, OwnHit> ownedHits;
+timer::time_point        ownedSwept{};
+
+auto recallOwned(CCharEntity* PChar, const uint8 job, const uint8 level, const uint8 slot, const uint32 stamp) -> std::optional<uint16>
+{
+    const auto now = timer::now();
+    if (ownedSwept == timer::time_point{} || now >= ownedSwept + std::chrono::seconds(30))
+    {
+        ownedSwept = now;
+        std::erase_if(ownedHits, [&](const auto& row) { return now >= row.second.at + kOwnHold; });
+    }
+    const auto it = ownedHits.find(OwnKey{ PChar->id, job, level, slot });
+    if (it != ownedHits.end() && it->second.stamp == stamp && now < it->second.at + kOwnHold)
+    {
+        return it->second.item;
+    }
+    return std::nullopt;
+}
+
+void rememberOwned(CCharEntity* PChar, const uint8 job, const uint8 level, const uint8 slot, const uint16 item, const uint32 stamp)
+{
+    ownedHits.insert_or_assign(OwnKey{ PChar->id, job, level, slot }, OwnHit{ stamp, item, timer::now() });
+}
+
 // Best main-hand weapon already in a bag wearOwned can equip from. Preferred skill first, then damage per delay.
 auto ownedMain(CCharEntity* PChar, const uint8 job, const uint8 level) -> uint16
 {
@@ -1269,6 +1378,11 @@ auto ownedMain(CCharEntity* PChar, const uint8 job, const uint8 level) -> uint16
     if (PChar == nullptr || job == 0 || static_cast<xi::Job>(job) == xi::Job::MON)
     {
         return 0;
+    }
+    const auto stamp = gearStamp(PChar);
+    if (const auto hit = recallOwned(PChar, job, level, SLOT_MAIN, stamp))
+    {
+        return *hit;
     }
     const auto skills    = preferredSkills(static_cast<xi::Job>(job));
     const auto race      = PChar->look.race;
@@ -1292,6 +1406,7 @@ auto ownedMain(CCharEntity* PChar, const uint8 job, const uint8 level) -> uint16
             bestScore = score;
         }
     });
+    rememberOwned(PChar, job, level, SLOT_MAIN, bestId, stamp);
     return bestId;
 }
 
@@ -1308,6 +1423,11 @@ auto ownedForSlot(CCharEntity* PChar, const uint8 slot) -> uint16
     }
     const auto job   = PChar->GetMJob();
     const auto level = PChar->GetMLevel();
+    const auto stamp = gearStamp(PChar);
+    if (const auto hit = recallOwned(PChar, static_cast<uint8>(job), level, slot, stamp))
+    {
+        return *hit;
+    }
     const auto race  = PChar->look.race;
     uint16     bestId = 0;
     int32      best   = -1;
@@ -1336,6 +1456,7 @@ auto ownedForSlot(CCharEntity* PChar, const uint8 slot) -> uint16
             bestId = PEquip->getID();
         }
     });
+    rememberOwned(PChar, static_cast<uint8>(job), level, slot, bestId, stamp);
     return bestId;
 }
 
@@ -1872,6 +1993,35 @@ void sortBags(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     send(bot, packets, *packet);
 }
 
+// A trip asked for a tool. Same addItem as the stacks in restock. The module calls this on the tick
+// the tool is waiting, not only on the 2 second clock. think() runs after that call, so the stack
+// is here on the tick after the trip starts, ahead of the 20s throttle. With no trip pending this
+// does not run. PLAYER_ITEMS does not create the tool. FRESH_START forces that helper on. The want
+// list buys, crafts, gathers, or hunts for it.
+void grantGatherTool(Bot& bot, sol::state& lua)
+{
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || !bot.gather || bot.gather->giveTool == 0)
+    {
+        return;
+    }
+    const auto tool      = bot.gather->giveTool;
+    bot.gather->giveTool = 0;
+    if (playerItemsOn())
+    {
+        bot.wantTool = tool;
+        return;
+    }
+    const auto script = fmt::format("local p = GetPlayerByID({})\nif p == nil then return end\n"
+                                    "p:addItem({{ id = {}, quantity = {}, silent = true }})\n",
+                                    PChar->id, tool, kGatherTools);
+    if (const auto result = lua.safe_script(script, sol::script_pass_on_error); !result.valid())
+    {
+        const sol::error err = result;
+        ShowErrorFmt("bots: gathering tool for {} failed: {}", bot.name, err.what());
+    }
+}
+
 // Ammunition back in the slot once a stack runs out, and ninja tools for Utsusemi.
 void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
 {
@@ -1881,29 +2031,7 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         return;
     }
 
-    // A trip asked for a tool. Same addItem as the stacks below. think() runs after restock, so this is the next tick,
-    // ahead of the 20s throttle. With no trip pending this block does not run.
-    // PLAYER_ITEMS does not create the tool. FRESH_START forces that helper on. The want list buys, crafts, gathers, or hunts for it.
-    if (bot.gather && bot.gather->giveTool != 0)
-    {
-        const auto tool = bot.gather->giveTool;
-        bot.gather->giveTool = 0;
-        if (playerItemsOn())
-        {
-            bot.wantTool = tool;
-        }
-        else
-        {
-            const auto script = fmt::format("local p = GetPlayerByID({})\nif p == nil then return end\n"
-                                            "p:addItem({{ id = {}, quantity = {}, silent = true }})\n",
-                                            PChar->id, tool, kGatherTools);
-            if (const auto result = lua.safe_script(script, sol::script_pass_on_error); !result.valid())
-            {
-                const sol::error err = result;
-                ShowErrorFmt("bots: gathering tool for {} failed: {}", bot.name, err.what());
-            }
-        }
-    }
+    grantGatherTool(bot, lua);
 
     if (!throttle(bot, 0x30000, 0, std::chrono::seconds(20), tick))
     {
@@ -2225,6 +2353,26 @@ auto partyJob(Bot& bot, const uint8 role, const int center, const int lo, const 
     return bestJob;
 }
 
+// Standing in a town this stay has not rolled. The 2 second clock samples the path once, so a
+// pause of one tick between path legs used to be missed and the bot left town with no roll.
+auto jobRollPending(Bot& bot) -> bool
+{
+    if (!bot.jobSeenLogin || bot.jobRolledTown)
+    {
+        return false;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->status != xi::Status::Normal || !inTownOrHome(PChar))
+    {
+        return false;
+    }
+    if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr && PChar->PAI->PathFind->IsFollowingPath())
+    {
+        return false;
+    }
+    return canChangeJob(bot);
+}
+
 void reviewJob(Bot& bot)
 {
     if (!settings::get<bool>("bots.JOB_CHANGE"))
@@ -2254,6 +2402,8 @@ void reviewJob(Bot& bot)
         {
             return;
         }
+        // The module also calls this on a tick the bot is standing, so a pause between path legs
+        // is not missed by the 2 second clock. Walking still waits.
         const bool walking = PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr && PChar->PAI->PathFind->IsFollowingPath();
         if (walking)
         {

@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <optional>
 #include <vector>
 
@@ -571,6 +572,57 @@ auto soloPlace(const uint8 level, const uint8 nation) -> std::optional<Place>
         return spreadStarter(level, nation, xi::ZoneId{}, nullptr);
     }
     return chooseSpot(spotsFor(level, zonesFor(nation)));
+}
+
+// True when soloPlace would return a camp. The answer is the empty-list check, not the navmesh
+// point, and it is shared for a few seconds so an errand can drop toStarter without the walk.
+auto starterSpotExists(const uint8 level, const uint8 nation) -> bool
+{
+    struct Key
+    {
+        uint8 level{};
+        uint8 nation{};
+        uint8 crowd{};
+
+        auto operator<(const Key& other) const -> bool
+        {
+            if (level != other.level)
+            {
+                return level < other.level;
+            }
+            if (nation != other.nation)
+            {
+                return nation < other.nation;
+            }
+            return crowd < other.crowd;
+        }
+    };
+    struct Row
+    {
+        timer::time_point when{};
+        bool              any{};
+    };
+    static std::map<Key, Row> cache;
+    const auto                crowd = static_cast<uint8>(crowdOn() && nation < kStartingAreas.size() ? 1 : 0);
+    const auto                now   = timer::now();
+    auto&                     row   = cache[Key{ level, nation, crowd }];
+    if (row.when != timer::time_point{} && now >= row.when && now - row.when < kStarterCache)
+    {
+        return row.any;
+    }
+    bool any = false;
+    if (crowd != 0)
+    {
+        const auto& spots = nationSpots(level, nation);
+        any               = !spots[0].empty() || !spots[1].empty();
+    }
+    else
+    {
+        any = !spotsFor(level, zonesFor(nation)).empty();
+    }
+    row.when = now;
+    row.any  = any;
+    return any;
 }
 
 // A point on the navmesh between minRadius and maxRadius from around, or around itself if none turns up.

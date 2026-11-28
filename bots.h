@@ -83,6 +83,15 @@ enum class Part : uint8_t
     Body,   // think time no other span took
     Upkeep, // per-bot work in the module tick before think
     Meet,   // formParties
+    // Pieces of Upkeep, so the minute line shows which part it was. The outer span still
+    // counts the same time, the way a gear span inside upkeep already does.
+    Review,   // reviewJob
+    Prepare,  // prepare, on a level change or a regear
+    Wear,     // wearOwned after a fight or a party change
+    Starter,  // the toStarter check
+    Sort,     // sortBags
+    Restock,  // restock
+    LsUpkeep, // linkshellUpkeep
 };
 
 struct Ms
@@ -100,6 +109,13 @@ struct Ms
     double body{};
     double upkeep{};
     double meet{};
+    double review{};
+    double prepare{};
+    double wear{};
+    double starter{};
+    double sort{};
+    double restock{};
+    double lsupkeep{};
 };
 
 struct Totals
@@ -117,6 +133,13 @@ struct Totals
     int64 body{};
     int64 upkeep{};
     int64 meet{};
+    int64 review{};
+    int64 prepare{};
+    int64 wear{};
+    int64 starter{};
+    int64 sort{};
+    int64 restock{};
+    int64 lsupkeep{};
 };
 
 inline bool    on = false;
@@ -175,6 +198,27 @@ inline void add(const Part part, const int64 ns)
         case Part::Meet:
             held.meet += ns;
             break;
+        case Part::Review:
+            held.review += ns;
+            break;
+        case Part::Prepare:
+            held.prepare += ns;
+            break;
+        case Part::Wear:
+            held.wear += ns;
+            break;
+        case Part::Starter:
+            held.starter += ns;
+            break;
+        case Part::Sort:
+            held.sort += ns;
+            break;
+        case Part::Restock:
+            held.restock += ns;
+            break;
+        case Part::LsUpkeep:
+            held.lsupkeep += ns;
+            break;
     }
 }
 
@@ -190,8 +234,9 @@ inline auto takeMs(const int64 ticks) -> Ms
     const auto ms    = [&](const int64 ns) { return static_cast<double>(ns) / scale; };
     const auto held  = totals();
     reset();
-    return Ms{ ms(held.idle), ms(held.mob),  ms(held.path), ms(held.route), ms(held.settle), ms(held.party), ms(held.db),
-               ms(held.rest), ms(held.harem), ms(held.gear), ms(held.body), ms(held.upkeep), ms(held.meet) };
+    return Ms{ ms(held.idle),     ms(held.mob),    ms(held.path),   ms(held.route), ms(held.settle), ms(held.party),    ms(held.db),
+               ms(held.rest),     ms(held.harem),  ms(held.gear),   ms(held.body),  ms(held.upkeep), ms(held.meet),     ms(held.review),
+               ms(held.prepare),  ms(held.wear),   ms(held.starter), ms(held.sort), ms(held.restock), ms(held.lsupkeep) };
 }
 
 inline auto clock() -> std::chrono::steady_clock::time_point
@@ -360,7 +405,9 @@ struct Span
 
     static auto depth(const Part which) -> int&
     {
-        static int held[16]{};
+        // One past the last Part. A new bucket has to fit here or the depth read walks off the array.
+        static int held[24]{};
+        static_assert(static_cast<uint8_t>(Part::LsUpkeep) < 24);
         return held[static_cast<uint8_t>(which)];
     }
 };
@@ -1544,6 +1591,7 @@ struct Bot
     bool                        jobSeenLogin{};  // this login has been considered for a job change
     bool                        jobRolledTown{}; // this stay in a town has been considered
     timer::time_point           nextSort{};      // next inventory sort (0x03A) that merges partial stacks
+    timer::time_point           routineAt{};     // next review, sort, restock, linkshell, and starter check. charId spreads these across ticks
     bool                        regear{};        // main or sub changed; prepare again even when the level did not
     bool                        toStarter{};     // the job it is on is under SOLO_BELOW and it is not in a starting area
     JobPlan                     plan{};          // empty until JOB_CHANGE builds it
@@ -1691,6 +1739,7 @@ struct Bot
     uint32                      weaponJoinFrom{}; // whose invite that deadline belongs to; a new inviter starts it over
     timer::time_point           weaponTryAt{};   // don't ask a vendor for a weapon again before this
     bool                        wearCheck{};     // PLAYER_ITEMS: equip the best piece already in the bags
+    timer::time_point           wearAt{};        // fight or party: within a second, charId spreads it. Cleared while busy. A calm prepare wears now
     bool                        wasInParty{};    // last tick this bot had a party; leaving one re-checks gear
     bool                        wasEngaged{};    // last tick this bot was fighting; a free bot re-checks gear
     PaidCharge                  paid[kPaidCharges]{}; // recent shop buys a zone reload may still undo
@@ -2747,6 +2796,7 @@ auto regionNation(xi::ZoneId zone) -> std::optional<uint8>; // 0 San d'Oria, 1 B
 auto starterNation(xi::ZoneId zone, uint8 home) -> uint8; // regionNation, or home when this zone is Jeuno or anywhere else
 auto otherStartingZone(uint8 nation, xi::ZoneId here) -> std::optional<xi::ZoneId>; // the nation's other starting zone; nation >= 3 uses the pair `here` is in
 auto soloPlace(uint8 level, uint8 nation) -> std::optional<Place>; // a spot in that nation's starting zones; nation >= 3 uses all six
+auto starterSpotExists(uint8 level, uint8 nation) -> bool; // soloPlace would find a camp. Cached per level and nation; no navmesh
 // CROWD: the lighter of that nation's two starter zones, then a spawn with fewer bots nearby.
 // stay is kept when it is not heavier by more than one. from, when staying, prefers a spawn past hunt range.
 auto spreadStarter(uint8 level, uint8 nation, xi::ZoneId stay, const position_t* from) -> std::optional<Place>;
@@ -2864,10 +2914,12 @@ void noteBareWeapon(Bot& bot, CCharEntity* PChar, const char* reason, timer::tim
 auto holdForWeapon(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 // A party idle in town buys a weapon from a vendor in that town. True when the caller should run the trip.
 auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+void grantGatherTool(Bot& bot, sol::state& lua); // the trip's tool, on the tick it is waiting, ahead of the routine clock
 void restock(Bot& bot, sol::state& lua, timer::time_point tick);
 void sortBags(Bot& bot, PacketSystem& packets, timer::time_point tick);
 auto freshStartJob(uint8 cardJob, uint8 race) -> uint8; // jobs 1-6, or the race default for an advanced card
 void reviewJob(Bot& bot); // a login, or the first stop of a stay in town. No-op when JOB_CHANGE is false
+auto jobRollPending(Bot& bot) -> bool; // standing in a town this stay has not rolled. Cheap; the module asks every tick
 // 0 tank, 1 healer, 2 support. A leveled job that fills it and the band, or 0 when the bot should not change.
 auto partyJob(Bot& bot, uint8 role, int center, int lo, int hi) -> uint8;
 auto takeJob(Bot& bot, uint8 job, const char* reason) -> bool;
