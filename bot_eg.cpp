@@ -525,7 +525,7 @@ auto pickCluster(const FarmZone& row) -> std::optional<std::pair<position_t, con
     mid.x        = x / n;
     mid.y        = y / n;
     mid.z        = z / n;
-    auto stood   = spotNear(static_cast<xi::ZoneId>(row.id), mid, 5.0f, 25.0f);
+    auto stood   = spotNear(static_cast<xi::ZoneId>(row.id), mid, 5.0f, 25.0f, true).point;
     if (stood.x == 0.0f && stood.z == 0.0f)
     {
         stood = mid;

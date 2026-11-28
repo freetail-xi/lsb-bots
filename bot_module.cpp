@@ -1025,6 +1025,7 @@ class BotModule : public CPPModule
     void tick()
     {
         bots::tickprof::setOn(bots::settingOr<bool>("bots.TICK_PROFILE", false));
+        bots::pathbudget::begin();
         bots::clearMobTargets();
         const auto now = timer::now();
 
@@ -1048,13 +1049,18 @@ class BotModule : public CPPModule
                     if (bots::tickprof::on)
                     {
                         const auto p = bots::tickprof::takeMs(ticks);
-                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f}",
-                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep);
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} q {:.1f} ms",
+                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navqN, p.navq);
                     }
                     else
                     {
                         bots::tickprof::reset();
                         ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online", avg, worst, ticks, module.online_.size());
+                    }
+                    const auto budget = bots::pathbudget::takeMinute();
+                    if (bots::pathbudget::on || budget.queries > 0 || budget.deferred > 0)
+                    {
+                        ShowInfoFmt("bots: path budget: {} queries, {} deferred", budget.queries, budget.deferred);
                     }
                     module.tickReported_ = timer::now();
                     module.tickCount_    = 0;
@@ -1342,6 +1348,8 @@ class BotModule : public CPPModule
             }
             else if (auto* PChar = bot.entity(); PChar != nullptr)
             {
+                // One path-budget deferral for this bot, however many gates its think and settle refuse.
+                [[maybe_unused]] const bots::pathbudget::BotScope budgetBot(bot.charId);
                 // Anything slow enough to worry the server watchdog gets named in the log.
                 const auto timed = [&](const char* what, auto&& step)
                 {
@@ -1656,7 +1664,7 @@ class BotModule : public CPPModule
                 if (!camps.empty())
                 {
                     const auto& camp = camps[xirand::GetRandomNumber<std::size_t>(camps.size())];
-                    bots::placeAt(chosen.charId, { camp.zone, bots::spotNear(camp.zone, camp.pos, 5.0f, 25.0f) });
+                    bots::placeAt(chosen.charId, { camp.zone, bots::spotNear(camp.zone, camp.pos, 5.0f, 25.0f, true).point });
                 }
                 else if (homeHere)
                 {
@@ -2966,7 +2974,7 @@ class BotModule : public CPPModule
             bool        clear = false;
             for (int attempt = 0; attempt < 4 && !clear; ++attempt)
             {
-                place.pos = bots::spotNear(zone, players.pos, minRadius, maxRadius);
+                place.pos = bots::spotNear(zone, players.pos, minRadius, maxRadius, true).point;
                 clear     = !bots::nearRealPlayer(zone, place.pos, leeway);
             }
             if (!clear)
