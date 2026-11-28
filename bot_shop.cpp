@@ -729,7 +729,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         {
             if (const auto* PBought = xi::items::lookup(line.item); PBought != nullptr && (PBought->isType(ITEM_EQUIPMENT) || PBought->isType(ITEM_WEAPON)))
             {
-                bot.regear = true;
+                askRegear(bot, "shop", line.item);
                 wearOwned(bot, packets, PChar);
             }
         }

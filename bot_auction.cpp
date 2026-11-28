@@ -1402,7 +1402,7 @@ void markMiss(Bot& bot, const Offer& offer)
     if (offer.kind == BidKind::Gear)
     {
         bot.ahMissGear = offer.item;
-        bot.regear     = true;
+        askRegear(bot, "auction", offer.item);
     }
     else if (offer.kind == BidKind::Ammo)
     {
@@ -1532,7 +1532,7 @@ void buySome(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
             boughtGear     = true;
             bot.ahMissGear = 0;
             bot.ahGearBy   = {};
-            bot.regear     = true;
+            askRegear(bot, "auction", offer.item);
         }
         else if (offer.kind == BidKind::Ammo)
         {
@@ -1553,7 +1553,7 @@ void buySome(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         if (const auto id = nextGearBuy(PChar); id != 0 && charutils::getItemCount(PChar, id) == 0)
         {
             bot.ahMissGear = id;
-            bot.regear     = true;
+            askRegear(bot, "auction", id);
         }
     }
     if (!playerItemsOn() && settingOr<bool>("bots.AH_BUY_AMMO", false) && !boughtAmmo && bot.ammoId != 0 && charutils::getItemCount(PChar, bot.ammoId) == 0)
@@ -1693,7 +1693,7 @@ void auctionGrantLate(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         if (const auto id = nextGearBuy(PChar); id != 0 && charutils::getItemCount(PChar, id) == 0)
         {
             bot.ahMissGear = id;
-            bot.regear     = true;
+            askRegear(bot, "auction", id);
         }
         bot.ahGearBy = {};
     }

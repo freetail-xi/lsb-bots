@@ -49,6 +49,119 @@
 
 #include <fmt/ranges.h>
 
+namespace bots
+{
+namespace
+{
+struct PrepareTally
+{
+    int runs{};
+    int regear{};
+    int level{};
+    struct Row
+    {
+        const char* why{};
+        int         n{};
+    };
+    // The reasons used today fill these rows. A later askRegear name counts as other, so it still shows.
+    static constexpr int kRows = 8;
+    Row rows[kRows]{};
+    int other{};
+};
+
+PrepareTally gPrepare{};
+} // namespace
+
+void notePrepareRun(const bool fromRegear, const bool fromLevel, const char* why)
+{
+    ++gPrepare.runs;
+    if (fromRegear)
+    {
+        ++gPrepare.regear;
+    }
+    else if (fromLevel)
+    {
+        ++gPrepare.level;
+    }
+    if (why == nullptr || why[0] == '\0')
+    {
+        why = fromRegear ? "regear" : "level";
+    }
+    for (auto& row : gPrepare.rows)
+    {
+        if (row.why == nullptr)
+        {
+            row.why = why;
+            row.n   = 1;
+            return;
+        }
+        if (std::string_view(row.why) == why)
+        {
+            ++row.n;
+            return;
+        }
+    }
+    ++gPrepare.other;
+}
+
+void reportPrepareRuns()
+{
+    struct Pick
+    {
+        const char* why{};
+        int         n{};
+    };
+    Pick picks[PrepareTally::kRows + 1]{};
+    int  nPicks = 0;
+    for (const auto& row : gPrepare.rows)
+    {
+        if (row.why == nullptr || row.n <= 0)
+        {
+            continue;
+        }
+        picks[nPicks++] = { row.why, row.n };
+    }
+    if (gPrepare.other > 0 && nPicks < PrepareTally::kRows + 1)
+    {
+        picks[nPicks++] = { "other", gPrepare.other };
+    }
+    int first  = -1;
+    int second = -1;
+    int third  = -1;
+    for (int i = 0; i < nPicks; ++i)
+    {
+        const auto ahead = [&](const int pick) { return pick < 0 || picks[i].n > picks[pick].n; };
+        if (ahead(first))
+        {
+            third  = second;
+            second = first;
+            first  = i;
+        }
+        else if (ahead(second))
+        {
+            third  = second;
+            second = i;
+        }
+        else if (ahead(third))
+        {
+            third = i;
+        }
+    }
+    const auto piece = [&](const int pick) -> std::string
+    {
+        if (pick < 0)
+        {
+            return {};
+        }
+        return fmt::format(", {} {}", picks[pick].why, picks[pick].n);
+    };
+    ShowInfoFmt("bots: prepare: {} runs ({} regear, {} level){}{}{}", gPrepare.runs, gPrepare.regear, gPrepare.level, piece(first), piece(second),
+                piece(third));
+    gPrepare = {};
+}
+
+} // namespace bots
+
 namespace
 {
 
@@ -1150,6 +1263,7 @@ class BotModule : public CPPModule
                     {
                         (void)takeQuietReport();
                     }
+                    bots::reportPrepareRuns();
                     module.tickReported_ = timer::now();
                     module.tickCount_    = 0;
                     module.tickTotal_    = {};
@@ -1382,6 +1496,24 @@ class BotModule : public CPPModule
         bots::endgameWakeTick(now);
         bots::keyAllianceTick(online_, *packets_, now);
         bots::haremTick(lua, now);
+        // One playtime UPDATE per logic tick. The day tick no longer writes every bot character
+        // in one pass; this is what keeps the column current between logouts.
+        if (!online_.empty())
+        {
+            const auto n = online_.size();
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const auto at    = (playAt_ + i) % n;
+                auto*      PChar = online_[at].entity();
+                playAt_          = at + 1;
+                if (PChar == nullptr || PChar->loc.zone == nullptr)
+                {
+                    continue;
+                }
+                charutils::SavePlayTime(PChar);
+                break;
+            }
+        }
         // reviewJob, the starter check, sortBags, restock, and linkshellUpkeep are the same work every
         // tick. Each bot does them once every 2 seconds, on a tick chosen from its character id, so the
         // load is spread instead of landing on one tick. prepare stays on a level change or a regear.
@@ -1517,12 +1649,38 @@ class BotModule : public CPPModule
                     bots::tickprof::Span review(bots::tickprof::Part::Review);
                     bots::reviewJob(bot);
                 }
-                bool prepared = false;
-                if ((PChar->GetMLevel() != bot.preparedLevel || bot.regear) && !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr)
+                bool       prepared = false;
+                const bool levelGap = PChar->GetMLevel() != bot.preparedLevel;
+                // A fight keeps the ask. Clearing it here used to drop a same-level job change.
+                if ((levelGap || bot.regear) && !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr)
                 {
+                    const bool  fromRegear = bot.regear;
+                    const char* why        = fromRegear ? (bot.regearWhy != nullptr ? bot.regearWhy : "regear") : "level";
+                    bots::notePrepareRun(fromRegear, levelGap, why);
                     bots::tickprof::Span prepare(bots::tickprof::Part::Prepare);
                     timed("prepare", [&] { bots::prepare(bot, lua); });
                     prepared = true;
+                    if (fromRegear)
+                    {
+                        if (const auto pooled = std::ranges::find(pool_, bot.charId, &bots::PoolEntry::charId); pooled != pool_.end())
+                        {
+                            pooled->level = PChar->GetMLevel();
+                        }
+                    }
+                    bot.regear = false;
+                    // The weapon ask stays until the main hand is actually ready. A reason it
+                    // replaced still gets its own prepare. Anything else may happen again.
+                    if (bot.regearWhy == nullptr || std::string_view(bot.regearWhy) != "weapon")
+                    {
+                        bot.regearWhy     = bot.regearHeld;
+                        bot.regearKey     = bot.regearHeldKey;
+                        bot.regearHeld    = nullptr;
+                        bot.regearHeldKey = 0;
+                        if (bot.regearWhy != nullptr)
+                        {
+                            bot.regear = true;
+                        }
+                    }
                 }
                 if (bots::playerItemsOn())
                 {
@@ -1567,14 +1725,12 @@ class BotModule : public CPPModule
                             bot.wearAt    = {};
                         }
                     }
-                }
-                if (bot.regear)
-                {
-                    if (const auto pooled = std::ranges::find(pool_, bot.charId, &bots::PoolEntry::charId); pooled != pool_.end())
+                    // A party bot, or one outside town, never reaches the clear inside the weapon
+                    // shop. Once the main hand is ready the weapon ask is done, wherever it is.
+                    if (bots::mainWeaponReady(PChar))
                     {
-                        pooled->level = PChar->GetMLevel();
+                        bots::clearWeaponRegear(bot);
                     }
-                    bot.regear = false;
                 }
                 if (bot.toStarter)
                 {
@@ -4238,6 +4394,7 @@ class BotModule : public CPPModule
     }
 
     int64                         tickCount_{};
+    std::size_t                   playAt_{}; // next online bot whose playtime is written, one per tick
     timer::duration               tickTotal_{};
     timer::duration               tickWorst_{};
     timer::time_point             tickReported_{};

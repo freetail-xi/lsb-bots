@@ -9076,6 +9076,11 @@ auto hasSource(CCharEntity* PChar, const uint16 id, const bool ammoOnly) -> bool
     return gatherSupply(PChar, id).has_value() || knownFish(id) || canFarmItem(PChar, id);
 }
 
+auto itemHasPlayerSource(CCharEntity* PChar, const uint16 itemId) -> bool
+{
+    return hasSource(PChar, itemId, false);
+}
+
 auto whyNone(const bool ammoOnly) -> const char*
 {
     return ammoOnly ? "no vendor or craft" : "no vendor, can't craft, no gather, no drop";
@@ -9227,10 +9232,10 @@ auto takeAmmo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
         }
         noteNoSource(bot, ammo, whyNone(true), tick);
         rememberSkip(bot, ammo);
-        bot.regear = true;
+        askRegear(bot, "ammo", ammo);
     }
     bot.bareRanged = true;
-    bot.regear     = true;
+    askRegear(bot, "ammo", 0);
     return false;
 }
 
@@ -9966,8 +9971,8 @@ auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
             noteNoSource(bot, id, whyNone(false), tick);
             if (rememberSkip(bot, id))
             {
-                stepped      = true;
-                bot.regear   = true;
+                stepped = true;
+                askRegear(bot, "skip", id);
             }
         }
         if (!stepped)

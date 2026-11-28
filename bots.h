@@ -85,15 +85,16 @@ enum class Part : uint8_t
     Db,
     Rest,   // rest rule: sit, stand, and the shared mob-target lookup
     Harem,  // harem tick, hunt pick, and zone sight
-    Gear,   // vendor and bag scans for a weapon or worn piece
+    Gear,   // vendor and bag scans. wearOwned is Wear, so this bucket does not include it
     Body,   // think time no other span took
     Upkeep, // per-bot work in the module tick before think
     Meet,   // formParties
-    // Pieces of Upkeep, so the minute line shows which part it was. The outer span still
-    // counts the same time, the way a gear span inside upkeep already does.
+    // Pieces of Upkeep. The minute line lists each one, and Upkeep still includes that time.
+    // A span nested in another of the same part is counted once. Gear does not include Wear:
+    // wearOwned is Wear, and a Gear span is a vendor or bag scan.
     Review,   // reviewJob
     Prepare,  // prepare, on a level change or a regear
-    Wear,     // wearOwned after a fight or a party change
+    Wear,     // wearOwned after a fight, a party change, or a purchase
     Starter,  // the toStarter check
     Sort,     // sortBags
     Restock,  // restock
@@ -1581,6 +1582,9 @@ inline constexpr std::size_t kWantNoted = 32;
 // How many refused scrolls one bot remembers. A newer refusal does not replace one that is still in its wait.
 inline constexpr std::size_t kScrollSkip = 8;
 
+// How many equips that did not land one bot remembers. Each one waits on a timer, then that piece can be tried again.
+inline constexpr std::size_t kWearNoted = 16;
+
 struct Bot
 {
     uint32                      charId{};
@@ -1610,7 +1614,11 @@ struct Bot
     bool                        jobRolledTown{}; // this stay in a town has been considered
     timer::time_point           nextSort{};      // next inventory sort (0x03A) that merges partial stacks
     timer::time_point           routineAt{};     // next review, sort, restock, linkshell, and starter check. charId spreads these across ticks
-    bool                        regear{};        // main or sub changed; prepare again even when the level did not
+    bool                        regear{};        // one prepare for a real change, even when the level did not. Stays set until that prepare runs
+    const char*                 regearWhy{};     // literal for the change already asked. "weapon" stays until the main hand is ready
+    uint16                      regearKey{};     // item or job that ask was for
+    const char*                 regearHeld{};    // a non-weapon ask that "weapon" replaced; restored when that weapon is on
+    uint16                      regearHeldKey{};
     bool                        toStarter{};     // the job it is on is under SOLO_BELOW and it is not in a starting area
     JobPlan                     plan{};          // empty until JOB_CHANGE builds it
     std::vector<GoalStep>       goals;           // GOALS. Empty until the first think that plans
@@ -1759,6 +1767,10 @@ struct Bot
     timer::time_point           weaponTryAt{};   // don't ask a vendor for a weapon again before this
     bool                        wearCheck{};     // PLAYER_ITEMS: equip the best piece already in the bags
     timer::time_point           wearAt{};        // fight or party: within a second, charId spreads it. Cleared while busy. A calm prepare wears now
+    uint16                      wearNoted[kWearNoted]{}; // equips that did not land, skipped until wearNotedAt
+    timer::time_point           wearNotedAt[kWearNoted]{};
+    uint8                       wearNotedJob{};  // main job those notes belong to
+    uint16                      wearNotedMain{}; // main-hand item those notes belong to. A job or weapon change tries again
     bool                        wasInParty{};    // last tick this bot had a party; leaving one re-checks gear
     bool                        wasEngaged{};    // last tick this bot was fighting; a free bot re-checks gear
     PaidCharge                  paid[kPaidCharges]{}; // recent shop buys a zone reload may still undo
@@ -1837,6 +1849,44 @@ struct Bot
 
     auto entity() const -> CCharEntity*;
 };
+
+// One prepare per real change. The same why and key do not ask again: "weapon" stays until the
+// main hand is ready, and every other reason stays until prepare runs. A weapon ask keeps the
+// reason it replaced, so that job, shop, or auction prepare still runs.
+inline void askRegear(Bot& bot, const char* why, const uint16 key = 0)
+{
+    if (why == nullptr)
+    {
+        return;
+    }
+    if (bot.regearWhy != nullptr && bot.regearKey == key && std::string_view(bot.regearWhy) == why)
+    {
+        return;
+    }
+    if (std::string_view(why) == "weapon" && bot.regearWhy != nullptr && std::string_view(bot.regearWhy) != "weapon")
+    {
+        bot.regearHeld    = bot.regearWhy;
+        bot.regearHeldKey = bot.regearKey;
+    }
+    bot.regear    = true;
+    bot.regearWhy = why;
+    bot.regearKey = key;
+}
+
+// The owned weapon is on, so the next time it is not is a new ask. A reason the weapon ask
+// replaced is still pending, and that prepare is not cancelled.
+inline void clearWeaponRegear(Bot& bot)
+{
+    if (bot.regearWhy == nullptr || std::string_view(bot.regearWhy) != "weapon")
+    {
+        return;
+    }
+    bot.regearWhy     = bot.regearHeld;
+    bot.regearKey     = bot.regearHeldKey;
+    bot.regearHeld    = nullptr;
+    bot.regearHeldKey = 0;
+    bot.regear        = bot.regearWhy != nullptr;
+}
 
 // Keystone, Yamato, or Famiglia, and only while that group's switch is on.
 inline auto endgameBot(const Bot& bot) -> bool
@@ -2425,6 +2475,8 @@ auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPl
 auto bagFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 // 1: a vendor, synth, gather, or hunt started. 0: that source exists but not this tick. -1: none of them.
 auto seekPlayerItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint16 itemId, uint16 qty, timer::time_point tick) -> int;
+// A vendor, a craft, a gather, a fish, or a loaded drop. False is what seekPlayerItem reports as no source.
+auto itemHasPlayerSource(CCharEntity* PChar, uint16 itemId) -> bool;
 
 // bot_mission.cpp. True while the trip owns this tick. missionFinish claims a mission cutscene before finishEvent.
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
@@ -2940,6 +2992,8 @@ void retryCohortPearl(Bot& bot, sol::state& lua); // census: one more handout if
 auto nextGearBuy(CCharEntity* PChar) -> uint16; // first planned piece it does not hold; the ammo slot is a separate bid
 void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out); // 16 slots. PLAYER_ITEMS applies skips and a no-ammo ranged weapon
 void prepare(Bot& bot, sol::state& lua);
+void notePrepareRun(bool fromRegear, bool fromLevel, const char* why); // one prepare that just started
+void reportPrepareRuns();                                              // minute line, then the counters clear
 void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // PLAYER_ITEMS: client equip packet, then save
 auto claimMainWeapon(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool; // empty main is the first want
 auto mainWeaponReady(const CCharEntity* PChar) -> bool; // a weapon this job can use is in the main slot. MNK and PUP can fight with nothing

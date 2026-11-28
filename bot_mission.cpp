@@ -5787,7 +5787,10 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
             bot.jobNext = {};
         }
     }
-    if (!bot.mission && tick < bot.jobNext)
+    // A nation trip started after a stop must not clear this wait. Only an open job trip continues.
+    // The old test was !bot.mission, so a mission the stop had just handed back was paused again
+    // on the next tick. Expansion unlocks and the beastmaster card use this same wait.
+    if (!(bot.mission && bot.mission->job) && tick < bot.jobNext)
     {
         return false;
     }
@@ -5958,18 +5961,6 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
     }
 
-    if (bot.mission && !bot.mission->job)
-    {
-        const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
-        const bool plain = bot.mission->act == MissionAct::Walk && !fighting(PChar) && !field;
-        if (!plain)
-        {
-            return false;
-        }
-        ShowInfoFmt("bots: {} pauses a mission walk for a job quest", bot.name);
-        dropTrip(bot);
-    }
-
     uint16 needItem = 0;
     uint16 needQty  = 0;
     if (sameStep(step->name, "door road trade"))
@@ -5998,6 +5989,37 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         needItem = step->item1;
         needQty  = step->n1;
+    }
+
+    // No vendor, craft, gather, fish, or loaded drop. Pausing the nation walk first dropped it, the
+    // mission runner started another, and the hour on jobNext was skipped because a trip was set.
+    if (needItem != 0 && !(bot.shop || bot.gather || bot.crafting || bot.fishing || bot.wantItem == needItem || bot.wantedItem == needItem))
+    {
+        // A zone change in progress keeps the trip: dropTrip would cut the route on the way through.
+        if ((PChar->status == xi::Status::Disappear || PChar->requestedZoneChange) && bot.mission && bot.mission->job)
+        {
+            return true;
+        }
+        // An open job trip reaches seekPlayerItem below, which scans the same tables. Doing it
+        // here as well walks them twice on every tick the vendor is closed.
+        if (!(bot.mission && bot.mission->job) && !itemHasPlayerSource(PChar, needItem))
+        {
+            ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, needItem);
+            bot.jobNext = tick + std::chrono::hours(1);
+            return false;
+        }
+    }
+
+    if (bot.mission && !bot.mission->job)
+    {
+        const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
+        const bool plain = bot.mission->act == MissionAct::Walk && !fighting(PChar) && !field;
+        if (!plain)
+        {
+            return false;
+        }
+        ShowInfoFmt("bots: {} pauses a mission walk for a job quest", bot.name);
+        dropTrip(bot);
     }
 
     if (needItem != 0 && holdsCohortParty(bot, PChar))
@@ -6674,6 +6696,17 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         return false;
     }
 
+    // armSubjob replaces whatever trip is set. A missing item with no vendor, craft, gather, fish,
+    // or loaded drop used to do that and then stop, and the mission runner started a new trip.
+    if (row->item != 0 && inventoryCount(PChar, row->item) < 1 && !(bot.mission && bot.mission->subjob) &&
+        !(bot.shop || bot.gather || bot.crafting || bot.fishing || bot.wantItem == row->item || bot.wantedItem == row->item) &&
+        !itemHasPlayerSource(PChar, row->item) && !farmSpotPrefer(PChar, row->item, row->zonePrefer))
+    {
+        ShowInfoFmt("bots: {} subjob quest stopped: no source for item {}", bot.name, row->item);
+        bot.subjobNext = tick + std::chrono::hours(1);
+        return false;
+    }
+
     if (bot.mission && !bot.mission->subjob)
     {
         const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
@@ -6919,6 +6952,13 @@ void fillClick(ms::Fact& fact, const uint16 zone, const uint32 npc, const float 
 
 void armLimit(Bot& bot)
 {
+    // Called when the break actually walks or holds the camp. A nation trip stays put until then:
+    // dropping it on the way into a status check handed the slot back, and the mission runner
+    // started another trip on the ticks that returned without an hour block.
+    if (bot.mission && !bot.mission->lb)
+    {
+        dropTrip(bot);
+    }
     if (!bot.mission)
     {
         bot.mission = MissionTrip{};
@@ -7143,14 +7183,35 @@ auto needPiece(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     bot.missionNext = tick + checkGap();
     if (busy)
     {
+        // The nation runner can take the slot back after the short gap while this shop or farm
+        // is still going. End that walk. dropFocus would zero the farm item already being collected.
+        if (bot.mission && !bot.mission->lb)
+        {
+            endRoute(bot.charId);
+            bot.mission.reset();
+        }
         return { false, false };
     }
-    const auto took = seekPlayerItem(bot, packets, PChar, item, qty, tick);
+    // A fetch that starts its own zone-line walk replaces this. One that does not leaves the nation route.
+    const auto routeBefore = routeGoal(bot.charId);
+    const auto took        = seekPlayerItem(bot, packets, PChar, item, qty, tick);
     if (took < 0)
     {
         bot.farmItem = 0;
         bot.farmGoal = 0;
+        // noteLimitBlock drops a limit-break trip only. A nation walk stays, and the hour holds.
         noteLimitBlock(bot, number, "no source", tick);
+    }
+    else if (took > 0 && bot.mission && !bot.mission->lb)
+    {
+        // The shop or the farm has started. dropFocus would zero farmItem, so the testimony
+        // farm counts item 0. The slot still has to be empty so the nation walk does not keep it.
+        // End the route only when the fetch did not replace it. A later or a no-source leaves the trip alone.
+        bot.mission.reset();
+        if (routeGoal(bot.charId) == routeBefore)
+        {
+            endRoute(bot.charId);
+        }
     }
     return { false, false };
 }
@@ -7439,7 +7500,8 @@ auto limitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         {
             return false;
         }
-        dropTrip(bot);
+        // The trip stays until armLimit, which runs only once this break walks. A return below
+        // (quest status, a member on LB2) used to find the slot empty and the mission walk restarted.
     }
 
     bot.lbJob = job;
