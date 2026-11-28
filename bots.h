@@ -3227,15 +3227,20 @@ auto pullReport(CCharEntity* PPuller) -> std::string;  // what the puller is doi
 auto pullerOf(const CCharEntity* PChar) -> uint32;             // 0 when nobody pulls
 auto hasPull(const CCharEntity* PChar) -> bool;                // the party has a Pull, whether or not anyone is pulling
 auto autoCamp(CCharEntity* PLeader, bool withPlayer) -> bool;
+// Split: a party just logged in from a handoff into a camp zone. Logs as members land.
+void noteRemoteParty(CCharEntity* PChar);
 auto canAct(CCharEntity* PChar) -> bool;
 auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, bool travelling, timer::time_point tick) -> bool;
 auto followOrder(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
 
 void travel(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos, const char* source = "travel");
+// refuseEvent and the harem hunt gate, the checks travel() runs before a handoff.
+auto travelRefused(CCharEntity* PChar, xi::ZoneId dest, const char* source) -> bool;
 // Shop, fish, craft, bazaar, and auction own the bot until the trip ends. For a minute after one of
 // those changes zone, a starter, solo, farm, gather, prey, roam, or recruit trip does not zone the
 // other way, and the reverse is true too. Same-zone moves are not held.
 auto errandBusy(const Bot& bot) -> bool;
+void noteMoveSwap(CCharEntity* PChar, xi::ZoneId dest, const char* source);
 auto moveSwapHeld(CCharEntity* PChar, xi::ZoneId dest, const char* source) -> bool;
 // Walked zone lines and warps. The 30-minute drop, the follow-only hold (source "follow" still
 // crosses), and the same five-destinations counter travel() uses, including its caller census.

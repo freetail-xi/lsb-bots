@@ -33,6 +33,7 @@
 
 #include "map/item_container.h"
 #include "map/items/item.h"
+#include "map/items/transactions/item_claim.h"
 #include "map/navmesh/navmesh.h"
 #include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x05b_eventend.h"
@@ -374,7 +375,7 @@ void ensureStore()
 }
 
 // One zone's outbound lines. Same-zone lines are omitted. The file is the one LoadZoneLines reads.
-void loadZone(const uint16 id)
+void loadZone(const uint16 id, const bool quiet = false)
 {
     ensureStore();
     if (id >= MAX_ZONEID || gLoaded[id] != 0)
@@ -411,7 +412,7 @@ void loadZone(const uint16 id)
         gEdges.push_back(std::move(edge));
     }
     // Same files LoadZoneLines reads (data/zones/<zone>/zone.yaml). Mog and same-zone lines are not edges.
-    if (gExits[id].empty())
+    if (!quiet && gExits[id].empty())
     {
         ShowInfoFmt("bots: {} has no zone lines", zoneLabel(zone));
     }
@@ -1131,19 +1132,9 @@ void stepBack(CCharEntity* PChar, const position_t& origin, const timer::time_po
     }
 }
 
-// The trip name is a string literal in the caller. ZoneHop keeps that pointer.
-auto walkCaller(const CCharEntity* PChar) -> const char*
+// ZoneHop keeps this pointer after the walk string is gone. Every trip name is a literal.
+auto tripLiteral(const std::string& what) -> const char*
 {
-    if (PChar == nullptr)
-    {
-        return "walk";
-    }
-    const auto it = gWalks.find(PChar->id);
-    if (it == gWalks.end())
-    {
-        return "walk";
-    }
-    const auto& what = it->second.tripWhat;
     if (what == "hourglass")
     {
         return "hourglass";
@@ -1160,7 +1151,34 @@ auto walkCaller(const CCharEntity* PChar) -> const char*
     {
         return "mission";
     }
+    if (what == "camp")
+    {
+        return "camp";
+    }
+    if (what == "party")
+    {
+        return "party";
+    }
+    if (what == "citizen")
+    {
+        return "citizen";
+    }
     return "walk";
+}
+
+// The trip name is a string literal in the caller. ZoneHop keeps that pointer.
+auto walkCaller(const CCharEntity* PChar) -> const char*
+{
+    if (PChar == nullptr)
+    {
+        return "walk";
+    }
+    const auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end())
+    {
+        return "walk";
+    }
+    return tripLiteral(it->second.tripWhat);
 }
 
 auto tryCross(CCharEntity* PChar, const Edge& hop) -> Cross
@@ -1714,6 +1732,21 @@ auto guidePos(const GuideRow& row) -> position_t
     at.z        = row.z;
     at.rotation = row.rot;
     return at;
+}
+
+// The same pay the home point and survival guide scripts use. Commit writes the inventory row.
+auto payMenuGil(CCharEntity* PChar, const uint32 gil) -> bool
+{
+    if (gil == 0)
+    {
+        return true;
+    }
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    auto transaction = ItemClaimTransaction::start(PChar);
+    return transaction && transaction->pay(gil) && transaction->commit();
 }
 
 // Slot 0 is the gil the stock delGil reads. A missing stack is nothing to spend.
@@ -3171,6 +3204,11 @@ auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
 
 auto instantTarget(const Walk& walk, const CCharEntity* PChar) -> std::pair<xi::ZoneId, position_t>
 {
+    // A camp on another map hands off into that zone. The next line may only be the gate out of this one.
+    if (walk.tripWhat == "camp" && splitMode() && !zoneLocal(walk.goal) && spotSet(walk.goalAt))
+    {
+        return { walk.goal, walk.goalAt };
+    }
     const auto here = PChar != nullptr ? PChar->getZone() : xi::ZoneId::Unknown;
     if (walk.at < walk.hops.size())
     {
@@ -3201,7 +3239,8 @@ auto travelHop(Walk& walk, CCharEntity* PChar, const xi::ZoneId to, const positi
     {
         return failRoute(PChar != nullptr ? PChar->id : 0, PChar != nullptr ? PChar->getName() : "", "no path");
     }
-    travel(PChar, to, at, walk.tripWhat.c_str());
+    // tripWhat is a string on the walk. The zone-loop log keeps the pointer, so every name is a literal.
+    travel(PChar, to, at, tripLiteral(walk.tripWhat));
     if (PChar->requestedZoneChange || PChar->status == xi::Status::Disappear)
     {
         return RouteMove::Zoning;
@@ -3410,6 +3449,106 @@ auto giveUp(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> Ro
     return failRoute(PChar != nullptr ? PChar->id : 0, PChar != nullptr ? PChar->getName() : "", why);
 }
 
+// A camp hop whose next zone is not on this map. The goal is the camp, not that gate.
+auto campLeavesMap(const Walk& walk, const xi::ZoneId to) -> bool
+{
+    return walk.tripWhat == "camp" && splitMode() && !zoneLocal(to) && !zoneLocal(walk.goal);
+}
+
+// The cast finished. Power 0 makes the effect's lose hook a no-op, so warp() never runs.
+void disarmTeleport(CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->StatusEffectContainer == nullptr)
+    {
+        return;
+    }
+    if (auto* effect = PChar->StatusEffectContainer->GetStatusEffect(xi::StatusEffect::Teleport))
+    {
+        effect->SetPower(0);
+        PChar->StatusEffectContainer->DelStatusEffect(xi::StatusEffect::Teleport);
+    }
+    if (PChar->requestedWarp == WarpRequest::Warp)
+    {
+        PChar->requestedWarp = WarpRequest::None;
+    }
+}
+
+// Camp on another map: publish a handoff, and do not set requestedZoneChange. The zone pass
+// frees through that flag; handoff waits until zonePassHolds is clear. The same holds travel()
+// runs first: an event, a harem gate, a priced bazaar, a swap, and a zone loop.
+// Holding: try again shortly. Failed: no landing the chars row can store.
+// Zoning with a bazaar still priced: the walk is done, and clearing prices calls travel().
+auto handoffCampGoal(Walk& walk, CCharEntity* PChar, const position_t& prefer) -> RouteMove
+{
+    if (PChar == nullptr)
+    {
+        return RouteMove::Failed;
+    }
+    const auto dest = walk.goal;
+    const auto port = zonePort(dest);
+    if (port == 0 || port == mapPort() || zoneLocal(dest))
+    {
+        return RouteMove::Failed;
+    }
+    position_t at = prefer;
+    if (!spotSet(at))
+    {
+        for (const auto& planned : walk.hops)
+        {
+            if (planned.kind == HopKind::Line && planned.line < gEdges.size() && gEdges[planned.line].to == dest && spotSet(gEdges[planned.line].destination))
+            {
+                at = gEdges[planned.line].destination;
+                break;
+            }
+            if (planned.kind != HopKind::Line && planned.warp.to == dest && spotSet(planned.warp.land))
+            {
+                at = planned.warp.land;
+                break;
+            }
+        }
+    }
+    if (!spotSet(at) || !charsPosOk(at))
+    {
+        return RouteMove::Failed;
+    }
+    // "camp" is a literal. The zone-loop log and the bazaar hold both keep the pointer.
+    if (travelRefused(PChar, dest, "camp"))
+    {
+        return RouteMove::Holding;
+    }
+    if (bazaarHoldZone(PChar, dest, at, "camp"))
+    {
+        return RouteMove::Zoning;
+    }
+    if (zonePassHolds(PChar->id))
+    {
+        return RouteMove::Holding;
+    }
+    if (moveSwapHeld(PChar, dest, "camp"))
+    {
+        return RouteMove::Holding;
+    }
+    if (walkZoneHeld(PChar, dest, "camp"))
+    {
+        return RouteMove::Holding;
+    }
+    noteMoveSwap(PChar, dest, "camp");
+    queueHandoff(PChar->id, dest, at);
+    return RouteMove::Zoning;
+}
+
+// Erase the walk once the row is queued, or once a priced bazaar owns the rest of the trip.
+// Holding leaves it so the next tick can publish.
+auto finishCampHandoff(Walk& walk, CCharEntity* PChar, const position_t& prefer) -> RouteMove
+{
+    const auto step = handoffCampGoal(walk, PChar, prefer);
+    if (step == RouteMove::Zoning && PChar != nullptr)
+    {
+        gWalks.erase(PChar->id);
+    }
+    return step;
+}
+
 auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, const Planned& hop, const timer::time_point tick) -> RouteMove
 {
     if (bot == nullptr || packets == nullptr)
@@ -3434,6 +3573,27 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
     {
         walk.warp    = WarpRun{};
         walk.warp.at = walk.at;
+    }
+    // The spell has been cast (MP spent, teleport effect up). Drop the effect, then hand off.
+    // Sending the warp through would set requestedWarp and skip the zone-pass wait.
+    const bool campSpell = campLeavesMap(walk, link.to) && link.kind == HopKind::Spell;
+    const bool castLanded = PChar->requestedWarp == WarpRequest::Warp ||
+                            (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Teleport));
+    if (campSpell && (walk.warp.noted || PChar->requestedWarp == WarpRequest::Warp || (walk.warp.phase == WarpPhase::Casting && castLanded)))
+    {
+        disarmTeleport(PChar);
+        if (!walk.warp.noted)
+        {
+            ShowInfoFmt("bots: {} casts {}", PChar->getName(), link.spell == static_cast<uint16>(SpellID::Warp_II) ? "warp II" : "warp");
+            walk.warp.noted = true;
+        }
+        const auto step = finishCampHandoff(walk, PChar, walk.goalAt);
+        if (step == RouteMove::Holding)
+        {
+            stand(PChar);
+            return RouteMove::Holding;
+        }
+        return step;
     }
     const bool committed = walk.warp.phase == WarpPhase::Menu || walk.warp.phase == WarpPhase::Casting;
     const bool leaving   = committed && (PChar->status == xi::Status::Disappear || (PChar->requestedZoneChange && !walk.warp.wasZoning) ||
@@ -3568,6 +3728,38 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
     if (gilOf(PChar) < link.gil)
     {
         return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
+    }
+    // At the crystal, and the fee is in hand. Pay it, then hand off. The menu's setPos would zone
+    // without waiting on the zone pass, and it would not land in the camp.
+    if (campLeavesMap(walk, link.to))
+    {
+        const auto step = finishCampHandoff(walk, PChar, walk.goalAt);
+        if (step == RouteMove::Zoning)
+        {
+            const auto before = gilOf(PChar);
+            if (link.gil > 0 && !payMenuGil(PChar, link.gil))
+            {
+                ShowInfoFmt("bots: {} could not pay {} gil for the warp", PChar->getName(), link.gil);
+            }
+            else if (link.kind == HopKind::Home)
+            {
+                const auto now  = gilOf(PChar);
+                const auto paid = before >= now ? before - now : 0u;
+                ShowInfoFmt("bots: {} warps by home point {} to {} for {} gil", PChar->getName(), link.index, zoneLabel(link.to), paid);
+            }
+            else if (link.kind == HopKind::Guide)
+            {
+                const auto now  = gilOf(PChar);
+                const auto paid = before >= now ? before - now : 0u;
+                ShowInfoFmt("bots: {} warps by survival guide to {} for {} gil", PChar->getName(), zoneLabel(link.to), paid);
+            }
+        }
+        if (step == RouteMove::Holding)
+        {
+            stand(PChar);
+            return RouteMove::Holding;
+        }
+        return step;
     }
     if (!walk.warp.counted)
     {
@@ -3907,6 +4099,21 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
         walk.ride.talked = tick;
         return Talk::Send;
     };
+    // The ferry or the exit would zone without the zone-pass wait. Hand off once the bot is there.
+    const auto campService = [&](const xi::ZoneId to) -> std::optional<RouteMove>
+    {
+        if (!campLeavesMap(walk, to))
+        {
+            return std::nullopt;
+        }
+        const auto step = finishCampHandoff(walk, PChar, walk.goalAt);
+        if (step == RouteMove::Holding)
+        {
+            stand(PChar);
+            return RouteMove::Holding;
+        }
+        return step;
+    };
 
     const auto zone = static_cast<uint16>(PChar->getZone());
     if (hop.kind == HopKind::Exit)
@@ -3949,6 +4156,10 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
                     return *stepped;
                 }
                 return missHop();
+            }
+            if (const auto handed = campService(hop.warp.to))
+            {
+                return *handed;
             }
             if (!PChar->isInEvent())
             {
@@ -4002,6 +4213,10 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
             }
             return missHop();
         }
+        if (const auto handed = campService(hop.warp.to))
+        {
+            return *handed;
+        }
         if (ex->from == 157 || ex->from == 242)
         {
             const float yLo = ex->from == 157 ? -50.f : -1.f;
@@ -4051,6 +4266,10 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     }
     if (onVoyage(*ride, zone))
     {
+        if (const auto handed = campService(hop.warp.to))
+        {
+            return *handed;
+        }
         if (!walk.ride.boarded)
         {
             walk.ride.boarded = true;
@@ -4215,6 +4434,10 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     bool inBerth = false;
     if (!waitOutside)
     {
+        if (const auto handed = campService(hop.warp.to))
+        {
+            return *handed;
+        }
         // CheckTriggerAreas ignores the berth for the whole wait if zone-in never cleared.
         if (PChar->GetLocalVar("ZoningIn") > 0)
         {
@@ -4252,6 +4475,84 @@ void rideCensus(const timer::time_point tick)
 }
 
 } // namespace
+
+// One zone-line search from `from`, kept for the process. A camp pick asks this for every row in range.
+auto reachFrom(const xi::ZoneId from) -> const std::vector<ZoneReach>&
+{
+    static std::map<uint16, std::vector<ZoneReach>> cache;
+    static const std::vector<ZoneReach>             none;
+    const auto                                      start = static_cast<uint16>(from);
+    if (start >= MAX_ZONEID)
+    {
+        return none;
+    }
+    if (const auto it = cache.find(start); it != cache.end())
+    {
+        return it->second;
+    }
+
+    constexpr int kReachHops = 16;
+    std::vector<ZoneReach> rows(MAX_ZONEID);
+    for (auto& row : rows)
+    {
+        row.hops = -1;
+    }
+    rows[start].hops = 0;
+
+    std::vector<uint8> seen(MAX_ZONEID, 0);
+    struct Node
+    {
+        uint16 zone{};
+        int    hops{};
+    };
+    std::vector<Node> queue;
+    queue.push_back(Node{ start, 0 });
+    seen[start] = 1;
+    for (std::size_t i = 0; i < queue.size(); ++i)
+    {
+        const auto node = queue[i];
+        if (node.hops >= kReachHops)
+        {
+            continue;
+        }
+        loadZone(node.zone, true);
+        if (node.zone >= gExits.size())
+        {
+            continue;
+        }
+        const auto exits = gExits[node.zone];
+        for (const auto ei : exits)
+        {
+            if (ei >= gEdges.size())
+            {
+                continue;
+            }
+            const auto& edge = gEdges[ei];
+            const auto  next = static_cast<uint16>(edge.to);
+            if (next >= MAX_ZONEID || seen[next] != 0 || !spotSet(edge.destination))
+            {
+                continue;
+            }
+            seen[next]        = 1;
+            rows[next].hops   = node.hops + 1;
+            rows[next].land   = edge.destination;
+            queue.push_back(Node{ next, node.hops + 1 });
+        }
+    }
+    const auto placed = cache.emplace(start, std::move(rows));
+    return placed.first->second;
+}
+
+auto zoneReach(const xi::ZoneId from, const xi::ZoneId to) -> std::optional<ZoneReach>
+{
+    const auto id = static_cast<uint16>(to);
+    const auto& rows = reachFrom(from);
+    if (id >= rows.size() || rows[id].hops < 1 || !spotSet(rows[id].land))
+    {
+        return std::nullopt;
+    }
+    return rows[id];
+}
 
 void dropRoute(const uint32 charId)
 {
@@ -4748,6 +5049,22 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             walk.progressDist = distance(PChar->loc.p, hop.origin, true);
             walk.progressOn   = true;
             walk.progressHop  = walk.at;
+            // The line leaves this process. Land in the camp zone, not the first zone past the gate.
+            if (campLeavesMap(walk, hop.to))
+            {
+                position_t prefer = walk.goalAt;
+                if (hop.to == walk.goal && spotSet(hop.destination))
+                {
+                    prefer = hop.destination;
+                }
+                const auto step = finishCampHandoff(walk, PChar, prefer);
+                if (step == RouteMove::Holding)
+                {
+                    stand(PChar);
+                    return RouteMove::Holding;
+                }
+                return step;
+            }
             const auto cross  = tryCross(PChar, hop);
             if (cross == Cross::Held)
             {
