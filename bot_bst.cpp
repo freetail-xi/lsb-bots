@@ -24,6 +24,7 @@
 #include "map/items/item_equipment.h"
 #include "map/items/item_weapon.h"
 #include "map/utils/itemutils.h"
+#include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x050_equip_set.h"
 #include "map/recast_container.h"
 #include "map/utils/charutils.h"
@@ -198,6 +199,21 @@ auto linksNearPlayer(CMobEntity* PMob) -> bool
     return group && player;
 }
 
+// ability_state.cpp rejects the job ability when the zone sets LosPlayerBlock and the ray misses.
+// Zones without that flag roll anyway. The percent on the log is only meaningful once this passes.
+auto charmSees(CCharEntity* PChar, CMobEntity* PMob) -> bool
+{
+    if (PChar == nullptr || PMob == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (!PChar->loc.zone->CanUseMisc(xi::ZoneMisc::LosPlayerBlock))
+    {
+        return true;
+    }
+    return PChar->CanSeeTarget(PMob);
+}
+
 // ignoreClaim: the mob is already on this bot (a resist, or a pet that just got free). Engaged and claimed do not block a re-charm.
 auto charmSafe(CCharEntity* PChar, CMobEntity* PMob, const bool ignoreClaim = false) -> bool
 {
@@ -218,6 +234,13 @@ auto charmSafe(CCharEntity* PChar, CMobEntity* PMob, const bool ignoreClaim = fa
     // A Tough mob is one level up (experience_table.lua) and the dLvl term makes the roll miss.
     const auto difficulty = charutils::CheckMob(PChar->GetMLevel(), PMob);
     if (difficulty != EMobDifficulty::DecentChallenge && difficulty != EMobDifficulty::EvenMatch)
+    {
+        return false;
+    }
+    // A hidden worm never gets a name, so the server never rolls. Line of sight is checked in
+    // tryCharm, once the mob is in charm range: a wall at selection time skipped mobs the bot could walk to.
+    // Charmable 0 (the family the server will not charm) already makes charmChance return 0.
+    if (PMob->IsNameHidden())
     {
         return false;
     }
@@ -725,6 +748,47 @@ auto tryCharm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CMobEntity* P
     // The staff has to be on before the roll. wearOwned would put the axe back on the next pass.
     if (wearCharmGear(bot, packets, PChar))
     {
+        return true;
+    }
+    // A sit, a rest, or a mount stays until the bot stands. Charm never leaves that pose on its own.
+    if (PChar->isMounted())
+    {
+        auto  packet     = makePacket<GP_CLI_COMMAND_ACTION>();
+        auto* action     = packet->as<GP_CLI_COMMAND_ACTION>();
+        action->UniqueNo = PChar->id;
+        action->ActIndex = PChar->targid;
+        action->ActionID = GP_CLI_COMMAND_ACTION_ACTIONID::Dismount;
+        send(bot, packets, *packet);
+    }
+    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing) &&
+        PChar->animation != xi::Animation::Healing)
+    {
+        PChar->StatusEffectContainer->DelStatusEffectSilent(xi::StatusEffect::Healing);
+    }
+    const auto anim = PChar->animation;
+    if (bot.sitting || anim == xi::Animation::Sit || anim == xi::Animation::Healing ||
+        (anim >= xi::Animation::Sitchair0 && anim <= xi::Animation::Sitchair10))
+    {
+        setSitting(bot, packets, false);
+    }
+    if ((PChar->animation != xi::Animation::None && PChar->animation != xi::Animation::Attack) || PChar->PAI == nullptr ||
+        !PChar->PAI->CanChangeState())
+    {
+        // An ability already in flight ends, and engaging now would claim the mob. Any other pose does not.
+        if (PChar->PAI != nullptr && !PChar->PAI->CanChangeState() &&
+            (PChar->animation == xi::Animation::None || PChar->animation == xi::Animation::Attack))
+        {
+            return true;
+        }
+        bot.focusTarget = 0;
+        return false;
+    }
+    // The packet is dropped unless the server will actually call getCharmChance. Logging the
+    // percent anyway was the "85%" miss: Gusgen and Aydeewa block line of sight, the roll never happens.
+    // This is in charm range. Selection does not raycast, or a pillar would skip a mob the bot can walk to.
+    if (PMob->IsNameHidden() || !charmSees(PChar, PMob))
+    {
+        bot.focusTarget = 0;
         return true;
     }
     const int chance = charmChance(PChar, PMob);

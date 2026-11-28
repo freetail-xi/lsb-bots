@@ -156,6 +156,10 @@ struct Search
     uint32                  bestGoalGil{};
     bool                    serviceOver{}; // the over-cap chain used a ship or a dungeon exit
     uint16                  overAt{};
+    bool                    rideToGoal{}; // a ferry or airship whose destination is the goal
+    uint16                  rideNode{};
+    int32                   rideVia{-1};
+    float                   rideReal{std::numeric_limits<float>::infinity()};
 };
 
 enum class PlanResult : uint8
@@ -246,6 +250,7 @@ struct Walk
     std::vector<Planned>    hops;
     std::size_t             at{};
     timer::time_point       started{};
+    bool                    rideCounted{}; // this walk's Ride hop is already in gRidesPlanned
     bool                    announced{};
     bool                    replanned{};
     bool                    hadFailure{};
@@ -521,6 +526,9 @@ void markBlocked(Walk& walk, const uint32 index)
     }
 }
 
+int gRidesPlanned = 0;
+int gRidesBoarded = 0;
+
 auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point tick) -> PlanResult
 {
     // A line is the same hop when its index was already unreachable. A nearby origin can be a different line.
@@ -538,6 +546,21 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
     walk.hadFailure = false;
     walk.meshSet    = false;
     walk.hops       = std::move(hops);
+    // A stuck replan and a refusal both call installHops again. Count the ride once per walk.
+    bool hasRide = false;
+    for (const auto& hop : walk.hops)
+    {
+        if (hop.kind == HopKind::Ride)
+        {
+            hasRide = true;
+            break;
+        }
+    }
+    if (hasRide && !walk.rideCounted)
+    {
+        ++gRidesPlanned;
+        walk.rideCounted = true;
+    }
     walk.at         = 0;
     walk.announced  = false;
     walk.refusals   = 0;
@@ -647,6 +670,83 @@ auto chainOf(const Search& search, uint16 node) -> std::vector<Planned>
     return rev;
 }
 
+// The hop that entered the goal is a crystal, a guide, or Warp. A player who has it uses that, not the boat.
+auto chainLandsByWarp(const Search& search, const uint16 node) -> bool
+{
+    if (node >= search.width)
+    {
+        return false;
+    }
+    const auto via = search.via[node];
+    if (via > -2)
+    {
+        return false;
+    }
+    const auto li = static_cast<std::size_t>(-via - 2);
+    if (li >= search.links.size())
+    {
+        return false;
+    }
+    const auto kind = search.links[li].kind;
+    return kind == HopKind::Home || kind == HopKind::Guide || kind == HopKind::Spell;
+}
+
+// A homepoint, guide, or Warp anywhere on the way in, not only the hop that enters the goal.
+auto chainHasWarp(const Search& search, const uint16 node) -> bool
+{
+    auto at = node;
+    for (int n = 0; n < 64 && at != search.start; ++n)
+    {
+        if (at >= search.width)
+        {
+            return false;
+        }
+        const auto via = search.via[at];
+        if (via <= -2)
+        {
+            const auto li = static_cast<std::size_t>(-via - 2);
+            if (li < search.links.size())
+            {
+                const auto kind = search.links[li].kind;
+                if (kind == HopKind::Home || kind == HopKind::Guide || kind == HopKind::Spell)
+                {
+                    return true;
+                }
+            }
+        }
+        at = search.prev[at];
+    }
+    return false;
+}
+
+// Walk to the dock, then the ship. Empty when that boarding was not recorded.
+auto rideChain(const Search& search) -> std::vector<Planned>
+{
+    if (!search.rideToGoal || search.rideVia > -2)
+    {
+        return {};
+    }
+    const auto li = static_cast<std::size_t>(-search.rideVia - 2);
+    if (li >= search.links.size() || search.links[li].kind != HopKind::Ride)
+    {
+        return {};
+    }
+    std::vector<Planned> hops;
+    if (search.rideNode != search.start)
+    {
+        hops = chainOf(search, search.rideNode);
+        if (hops.empty())
+        {
+            return {};
+        }
+    }
+    Planned hop;
+    hop.kind = HopKind::Ride;
+    hop.warp = search.links[li];
+    hops.push_back(std::move(hop));
+    return hops;
+}
+
 auto edgeByLine(const uint32 lineId) -> const Edge*
 {
     if (lineId == 0)
@@ -745,8 +845,20 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         {
             if (search.dist[u] > cap && (search.bestGoal < 0 || search.bestGoalTime > cap))
             {
-                search.overAt      = u;
-                search.serviceOver = moveShipsOn() && chainHasService(search, u);
+                search.overAt = u;
+                const bool service = moveShipsOn() && chainHasService(search, u);
+                if (service)
+                {
+                    // The dock wait ran past the hop cap. That is still the route a player boards.
+                    search.serviceOver  = true;
+                    search.bestGoal     = static_cast<int>(u);
+                    search.bestGoalTime = search.dist[u];
+                    search.bestGoalGil  = search.gil[u];
+                    search.settled[u]   = 1;
+                    done                = true;
+                    break;
+                }
+                search.serviceOver = false;
                 over               = true;
                 break;
             }
@@ -866,27 +978,70 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         }
         ++steps;
     }
-    if (over)
+    auto takeRide = [&](const Search& search, const bool warpThere) -> std::vector<Planned>
     {
-        // routeToZone reads this after the search is gone. A line-only chain leaves it false.
-        walk.serviceOver = walk.search != nullptr && walk.search->serviceOver;
+        if (warpThere)
+        {
+            return {};
+        }
+        auto ridden = rideChain(search);
+        if (ridden.empty())
+        {
+            return {};
+        }
+        const auto dockHops = search.rideNode == search.start ? 0u : chainOf(search, search.rideNode).size();
+        const bool nearDock = dockHops <= 1;
+        const bool noWalk   = !(search.bestGoal >= 0 && search.bestGoalTime <= cap);
+        const bool faster   = search.bestGoal < 0 || search.rideReal + tie < search.bestGoalTime;
+        // The dock used to beat a homepoint whose last hop was a zone line. Near the dock, the ship
+        // wins only when that walk has no crystal, guide, or Warp anywhere on it.
+        const bool landWarp = search.bestGoal >= 0 && chainHasWarp(search, static_cast<uint16>(search.bestGoal));
+        if ((nearDock && !landWarp) || noWalk || faster)
+        {
+            return ridden;
+        }
+        return {};
+    };
+    if (over && walk.search)
+    {
+        if (auto ridden = takeRide(*walk.search, false); !ridden.empty())
+        {
+            return installHops(walk, std::move(ridden), tick);
+        }
+        walk.serviceOver = walk.search->serviceOver;
         walk.search.reset();
         return PlanResult::Over;
     }
-    if (done && walk.search && walk.search->bestGoal >= 0 && walk.search->bestGoalTime <= cap)
+    if (done && walk.search)
     {
-        auto hops = chainOf(*walk.search, static_cast<uint16>(walk.search->bestGoal));
-        if (hops.empty())
+        std::vector<Planned> hops;
+        bool                 warpThere = false;
+        if (walk.search->bestGoal >= 0 && walk.search->bestGoalTime <= cap)
         {
-            walk.search.reset();
-            return PlanResult::None;
+            hops      = chainOf(*walk.search, static_cast<uint16>(walk.search->bestGoal));
+            warpThere = chainLandsByWarp(*walk.search, static_cast<uint16>(walk.search->bestGoal));
         }
-        return installHops(walk, std::move(hops), tick);
+        if (auto ridden = takeRide(*walk.search, warpThere); !ridden.empty())
+        {
+            hops = std::move(ridden);
+        }
+        if (hops.empty() && walk.search->serviceOver && walk.search->bestGoal >= 0)
+        {
+            hops = chainOf(*walk.search, static_cast<uint16>(walk.search->bestGoal));
+        }
+        if (!hops.empty())
+        {
+            return installHops(walk, std::move(hops), tick);
+        }
+        // A goal under the cap whose chain broke used to be no route, so the escape hop still runs.
+        // Falling through to Over made that a hop-cap failure.
+        const bool noGoal = walk.search->bestGoal < 0 || walk.search->bestGoalTime <= cap;
+        walk.serviceOver  = walk.search->serviceOver;
+        walk.search.reset();
+        return noGoal ? PlanResult::None : PlanResult::Over;
     }
     if (done)
     {
-        walk.serviceOver = walk.search != nullptr && walk.search->serviceOver;
-        walk.search.reset();
         return none ? PlanResult::None : PlanResult::Over;
     }
     return PlanResult::Pending;
@@ -2161,11 +2316,9 @@ void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const 
         const auto ahead  = std::max(0.0f, search.dist[node] + walk);
         const auto arrive = earth_time::vanadiel_timestamp() + static_cast<uint32>(ahead);
         const auto wait   = static_cast<float>(untilDepart(ride, arrive) + ride.voyageSec);
-        const auto cost  = search.dist[node] + walk + wait + kZoneSeconds;
-        if (cost > cap)
-        {
-            continue;
-        }
+        const auto edge   = walk + wait + kZoneSeconds;
+        // A wait past the hop cap used to drop the boat, and the trip then took the instant hop.
+        const auto before = search.links.size();
         WarpLink link;
         link.kind   = HopKind::Ride;
         link.index  = static_cast<uint8>(i);
@@ -2175,7 +2328,18 @@ void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const 
         link.to     = static_cast<xi::ZoneId>(ride.to);
         link.stand  = stand;
         link.land   = placed(ride.lx, ride.ly, ride.lz);
-        offerSame(search, node, std::move(link), walk + wait + kZoneSeconds, cap, tie);
+        offerSame(search, node, std::move(link), edge, cap, tie);
+        if (ride.to == search.goal && search.links.size() == before + 1)
+        {
+            const float real = search.dist[node] + edge;
+            if (!search.rideToGoal || real < search.rideReal)
+            {
+                search.rideToGoal = true;
+                search.rideNode   = node;
+                search.rideVia    = -2 - static_cast<int32>(before);
+                search.rideReal   = real;
+            }
+        }
     }
 }
 
@@ -2657,11 +2821,12 @@ void dropPaidPlan(Walk& walk)
     walk.at         = 0;
     walk.announced  = false;
     walk.refusals   = 0;
-    walk.backing    = false;
-    walk.started    = {};
-    walk.replanned  = false;
-    walk.hadFailure = false;
-    walk.meshSet    = false;
+    walk.backing     = false;
+    walk.started     = {};
+    walk.rideCounted = false;
+    walk.replanned   = false;
+    walk.hadFailure  = false;
+    walk.meshSet     = false;
     walk.search.reset();
     resetTouch(walk);
     resetWarp(walk);
@@ -3704,6 +3869,7 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
         if (!walk.ride.boarded)
         {
             walk.ride.boarded = true;
+            ++gRidesBoarded;
             ShowInfoFmt("bots: {} boards the {} toward {}", PChar->getName(), ride->name, zoneLabel(static_cast<xi::ZoneId>(ride->to)));
         }
         walk.ride.phase = RidePhase::Aboard;
@@ -3815,6 +3981,24 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     return RouteMove::Moving;
 }
 
+void rideCensus(const timer::time_point tick)
+{
+    static timer::time_point next{};
+    if (next == timer::time_point{})
+    {
+        next = tick + std::chrono::hours(1);
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next = tick + std::chrono::hours(1);
+    ShowInfoFmt("bots: rides: {} planned, {} boarded", gRidesPlanned, gRidesBoarded);
+    gRidesPlanned = 0;
+    gRidesBoarded = 0;
+}
+
 } // namespace
 
 void dropRoute(const uint32 charId)
@@ -3825,6 +4009,7 @@ void dropRoute(const uint32 charId)
 void noteGapCensus(const timer::time_point tick)
 {
     gapCensus(tick);
+    rideCensus(tick);
 }
 
 void endRoute(const uint32 charId)
@@ -4076,17 +4261,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     }
 
     const auto cap = std::chrono::minutes(static_cast<std::chrono::minutes::rep>(moveHopMinutes()));
-    if (walk.started != timer::time_point{} && tick - walk.started >= cap)
+    const bool onService = walk.at < walk.hops.size() &&
+                           (walk.hops[walk.at].kind == HopKind::Ride || walk.hops[walk.at].kind == HopKind::Exit);
+    // Standing at the dock is the schedule. The hop cap was cancelling the boat before it boarded.
+    if (!onService && walk.started != timer::time_point{} && tick - walk.started >= cap)
     {
-        // A dock wait or a dungeon exit that runs past the cap is still no walk the bot can finish.
-        if (moveShipsOn() && walk.at < walk.hops.size())
-        {
-            const auto kind = walk.hops[walk.at].kind;
-            if (kind == HopKind::Ride || kind == HopKind::Exit)
-            {
-                return giveUp(walk, PChar, "hop cap");
-            }
-        }
         return failRoute(PChar->id, PChar->getName(), "over the hop cap");
     }
 
@@ -4103,12 +4282,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         }
         if (result == PlanResult::Over)
         {
-            // A ship or a dungeon exit that does not fit the hop cap is still no route the bot can walk.
-            // A line-only route over the cap keeps failing the errand.
-            if (moveShipsOn() && walk.serviceOver)
-            {
-                return giveUp(walk, PChar, "hop cap");
-            }
+            // Land route past the cap, and no ship was the crossing. Do not instant-hop a boat.
             return failRoute(PChar->id, PChar->getName(), "over the hop cap");
         }
         if (result == PlanResult::Same)
@@ -4141,6 +4315,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 walk.refusals  = 0;
                 walk.backing   = false;
                 walk.ride      = RideRun{};
+                // The voyage is not the next walk's clock. A line after the ship used to fail the hop cap on landing.
+                walk.started   = {};
                 continue;
             }
             return runService(walk, PChar, bot, packets, planned, tick);

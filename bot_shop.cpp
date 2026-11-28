@@ -1917,6 +1917,57 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
         return (PRod != nullptr && PRod->getID() == id) || (PBait != nullptr && PBait->getID() == id);
     };
 
+    // A stack already in the ammo slot is not in the bag. One worm used to count as stocked.
+    auto qtyOf = [&](const uint16 id) -> uint32
+    {
+        if (id == 0)
+        {
+            return 0;
+        }
+        uint32 count = 0;
+        if (auto* PBag = PChar->getStorage(xi::Container::Inventory))
+        {
+            for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+            {
+                const auto* PItem = PBag->GetItem(slot);
+                if (PItem != nullptr && PItem->getID() == id)
+                {
+                    count += PItem->getQuantity();
+                }
+            }
+        }
+        if (const auto* PRod = PChar->getEquip(SLOT_RANGED); PRod != nullptr && PRod->getID() == id)
+        {
+            count += PRod->getQuantity();
+        }
+        if (const auto* PBait = PChar->getEquip(SLOT_AMMO); PBait != nullptr && PBait->getID() == id)
+        {
+            count += PBait->getQuantity();
+        }
+        return count;
+    };
+    auto baitOnHand = [&]() -> uint32
+    {
+        uint32 count = 0;
+        if (auto* PBag = PChar->getStorage(xi::Container::Inventory))
+        {
+            for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+            {
+                const auto* PItem = PBag->GetItem(slot);
+                if (PItem != nullptr && fishingPiece(PItem->getID(), level, false))
+                {
+                    count += PItem->getQuantity();
+                }
+            }
+        }
+        if (const auto* PBait = PChar->getEquip(SLOT_AMMO); PBait != nullptr && fishingPiece(PBait->getID(), level, false))
+        {
+            count += PBait->getQuantity();
+        }
+        return count;
+    };
+    constexpr uint32 kStack = 12;
+
     std::vector<ShopBuy> wants;
     if (preferRod != 0 && !holdingId(preferRod) && fishingPiece(preferRod, level, true))
     {
@@ -1934,11 +1985,15 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
             wants.push_back(ShopBuy{ rod, 1 });
         }
     }
-    if (preferBait != 0 && !holdingId(preferBait) && fishingPiece(preferBait, level, false))
+    // A preferred bait the level cannot use falls through to the cheapest, as it did when none was preferred.
+    const bool preferOk = preferBait != 0 && fishingPiece(preferBait, level, false);
+    if (preferOk && qtyOf(preferBait) < kStack)
     {
-        wants.push_back(ShopBuy{ preferBait, xirand::GetRandomNumber<uint16>(12, 25) });
+        const auto have = qtyOf(preferBait);
+        const auto qty  = have == 0 ? xirand::GetRandomNumber<uint16>(12, 25) : static_cast<uint16>(kStack - have);
+        wants.push_back(ShopBuy{ preferBait, qty });
     }
-    else if (!holdingFishing(PChar, false))
+    else if (!preferOk && baitOnHand() < kStack)
     {
         auto bait = cheapestFishing(PChar, false);
         if (bait == 0 && fishingPiece(kLugworm, level, false))
@@ -1947,7 +2002,9 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
         }
         if (bait != 0)
         {
-            wants.push_back(ShopBuy{ bait, xirand::GetRandomNumber<uint16>(12, 25) });
+            const auto have = qtyOf(bait);
+            const auto qty  = have == 0 ? xirand::GetRandomNumber<uint16>(12, 25) : static_cast<uint16>(kStack - have);
+            wants.push_back(ShopBuy{ bait, qty });
         }
     }
     if (wants.empty())

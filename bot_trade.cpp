@@ -55,7 +55,9 @@ namespace
 constexpr float kStandNear = 4.0f;
 constexpr auto  kTradeRest = std::chrono::minutes(10); // same rest gathering takes
 constexpr auto  kTradeTrip = std::chrono::minutes(15);
-constexpr uint8 kFishFree  = 3;
+constexpr uint8  kFishFree  = 3;
+constexpr uint32 kBaitStock = 12; // one stack, bought before the trip the way a player does
+constexpr uint32 kBaitLow   = 4;  // leave and restock while a few are left, instead of stopping empty
 constexpr uint8 kCraft0    = static_cast<uint8>(xi::SkillType::Woodworking);
 
 constexpr uint8 kFishWalk  = 0;
@@ -826,6 +828,65 @@ auto gearSlot(CCharEntity* PChar, const bool rod, const uint16 prefer = 0) -> ui
     return ERROR_SLOTID;
 }
 
+// Equipped ammo is no longer in the bag. Counting the bag only made a full stack look like "no bait"
+// on the cast after it was equipped.
+auto baitHeld(CCharEntity* PChar) -> uint32
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    const auto level = PChar->GetMLevel();
+    uint32     count = 0;
+    if (auto* PBag = PChar->getStorage(xi::Container::Inventory))
+    {
+        for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+        {
+            auto* PItem = PBag->GetItem(slot);
+            if (PItem != nullptr && usableBait(PItem, level))
+            {
+                count += PItem->getQuantity();
+            }
+        }
+    }
+    if (auto* PAmmo = PChar->getEquip(SLOT_AMMO); PAmmo != nullptr && usableBait(PAmmo, level))
+    {
+        count += PAmmo->getQuantity();
+    }
+    return count;
+}
+
+auto tackleHeld(CCharEntity* PChar, const uint16 itemId) -> uint32
+{
+    uint32 count = held(PChar, itemId);
+    if (PChar == nullptr || itemId == 0)
+    {
+        return count;
+    }
+    if (const auto* PRod = PChar->getEquip(SLOT_RANGED); PRod != nullptr && PRod->getID() == itemId)
+    {
+        count += PRod->getQuantity();
+    }
+    if (const auto* PBait = PChar->getEquip(SLOT_AMMO); PBait != nullptr && PBait->getID() == itemId)
+    {
+        count += PBait->getQuantity();
+    }
+    return count;
+}
+
+auto rodHeld(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (usableRod(PChar->getEquip(SLOT_RANGED), PChar->GetMLevel()))
+    {
+        return true;
+    }
+    return gearSlot(PChar, true) != ERROR_SLOTID;
+}
+
 void sendEquip(Bot& bot, PacketSystem& packets, const uint8 slot, const SLOTTYPE equip)
 {
     auto  packet = makePacket<GP_CLI_COMMAND_EQUIP_SET>();
@@ -903,6 +964,28 @@ void releaseLine(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     {
         sendFish(bot, packets, PChar, GP_CLI_COMMAND_FISHING_2_MODE::RequestRelease, 0, 0);
     }
+}
+
+// Leave the water for a vendor when the stack is low or the rod is gone. The trip stays; shopping runs first.
+auto restockTackle(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
+{
+    if (!settingOr<bool>("bots.SHOPPING", true) || PChar == nullptr)
+    {
+        return false;
+    }
+    releaseLine(bot, packets, PChar);
+    const uint16 rod  = bot.fishing && bot.fishing->guide ? bot.fishing->guideRod : 0;
+    const uint16 bait = bot.fishing && bot.fishing->guide ? bot.fishing->guideBait : 0;
+    if (!shopForFishing(bot, PChar, rod, bait))
+    {
+        return false;
+    }
+    // The 15 minutes used to keep running at the vendor, so the trip ended on the walk back.
+    if (bot.fishing && bot.fishing->restockAt == timer::time_point{})
+    {
+        bot.fishing->restockAt = timer::now();
+    }
+    return true;
 }
 
 void noteCatch(const Bot& bot, CCharEntity* PChar)
@@ -988,11 +1071,32 @@ auto beginCast(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     {
         return true; // still sitting or mid-action; the 15 minutes still applies
     }
+    if (baitHeld(PChar) < kBaitLow || !rodHeld(PChar))
+    {
+        if (restockTackle(bot, packets, PChar))
+        {
+            return true;
+        }
+        if (baitHeld(PChar) == 0)
+        {
+            stopFishing(bot, packets, tick, "no bait");
+            return false;
+        }
+        if (!rodHeld(PChar))
+        {
+            stopFishing(bot, packets, tick, trip.broke ? "rod broken" : "no rod");
+            return false;
+        }
+    }
     if (!equipFishing(bot, packets, PChar))
     {
-        const bool broke = trip.broke;
-        const bool rod   = usableRod(PChar->getEquip(SLOT_RANGED), PChar->GetMLevel());
-        stopFishing(bot, packets, tick, broke ? "rod broken" : rod ? "no bait" : "no rod");
+        if (restockTackle(bot, packets, PChar))
+        {
+            return true;
+        }
+        const bool rod  = rodHeld(PChar);
+        const bool bait = baitHeld(PChar) > 0;
+        stopFishing(bot, packets, tick, trip.broke ? "rod broken" : rod && !bait ? "no bait" : !rod ? "no rod" : "no bait");
         return false;
     }
 
@@ -2643,13 +2747,16 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     {
         return 0;
     }
-    if (!holdsId(PChar, best->baitId) || gearSlot(PChar, true) == ERROR_SLOTID)
+    if (tackleHeld(PChar, best->baitId) < kBaitStock || !rodHeld(PChar))
     {
         if (settingOr<bool>("bots.SHOPPING", true) && shopForFishing(bot, PChar, best->rodId, best->baitId))
         {
             return 2;
         }
-        return 0;
+        if (tackleHeld(PChar, best->baitId) == 0 || !rodHeld(PChar))
+        {
+            return 0;
+        }
     }
 
     FishTrip trip;
@@ -2735,15 +2842,18 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
             return false;
         }
     }
-    if (gearSlot(PChar, true) == ERROR_SLOTID || gearSlot(PChar, false) == ERROR_SLOTID)
+    if (!rodHeld(PChar) || baitHeld(PChar) < kBaitStock)
     {
         if (settingOr<bool>("bots.SHOPPING", true) && shopForFishing(bot, PChar))
         {
             return false;
         }
-        ShowInfoFmt("bots: {} has no usable rod or bait", bot.name);
-        bot.nextFish = tick + kTradeRest;
-        return false;
+        if (!rodHeld(PChar) || baitHeld(PChar) == 0)
+        {
+            ShowInfoFmt("bots: {} has no usable rod or bait", bot.name);
+            bot.nextFish = tick + kTradeRest;
+            return false;
+        }
     }
 
     FishTrip trip;
@@ -2859,6 +2969,15 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
     {
         stopFishing(bot, packets, tick, "attacked");
         return false;
+    }
+    if (bot.fishing->restockAt != timer::time_point{})
+    {
+        if (bot.shop)
+        {
+            return true;
+        }
+        bot.fishing->until += timer::now() - bot.fishing->restockAt;
+        bot.fishing->restockAt = {};
     }
     if (tick >= bot.fishing->until)
     {
@@ -3000,10 +3119,22 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
             stopFishing(bot, packets, tick, "fewer than 3 free slots");
             return false;
         }
-        if (gearSlot(PChar, false) == ERROR_SLOTID)
+        if (baitHeld(PChar) < kBaitLow || !rodHeld(PChar))
         {
-            stopFishing(bot, packets, tick, "no bait");
-            return false;
+            if (restockTackle(bot, packets, PChar))
+            {
+                return true;
+            }
+            if (baitHeld(PChar) == 0)
+            {
+                stopFishing(bot, packets, tick, "no bait");
+                return false;
+            }
+            if (!rodHeld(PChar))
+            {
+                stopFishing(bot, packets, tick, "rod broken");
+                return false;
+            }
         }
         trip.phase = kFishPause;
         trip.next  = tick + std::chrono::seconds(xirand::GetRandomNumber(6, 10));

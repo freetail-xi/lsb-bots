@@ -411,6 +411,7 @@ struct Trip
     std::string       city;
     bool              left{};
     bool              visitLogged{}; // set only once the destination zone is reached
+    std::string       turnReason;    // why a trip ended before the city, empty after a real visit
     uint8             backFails{};
     timer::time_point due{};
     timer::time_point nextThink{};
@@ -585,6 +586,10 @@ auto citizenTravelTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Rout
         // Still out. Walk home, then drop the trip. Turning the switch off must not strand them.
         if (it->second.phase != Trip::Phase::Back)
         {
+            if (it->second.phase == Trip::Phase::Go && !it->second.visitLogged && it->second.turnReason.empty())
+            {
+                it->second.turnReason = "travel off";
+            }
             it->second.phase   = Trip::Phase::Back;
             it->second.retryAt = {};
         }
@@ -623,6 +628,7 @@ auto citizenTravelTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Rout
         trip.city        = town->name;
         trip.left        = false;
         trip.visitLogged = false;
+        trip.turnReason.clear();
         trip.backFails   = 0;
         trip.retryAt     = {};
     }
@@ -658,8 +664,7 @@ auto citizenTravelTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Rout
         setSitting(bot, packets, false);
     }
 
-    // Zone lines, and a home point, survival guide, or warp spell when those switches are on.
-    // The route graph has no airship or ferry edge, so a pass does not board a ship.
+    // Zone lines, a ferry or airship when that is the crossing, and a home point or guide when the bot has it.
     // doFallback refuses an instant teleport while the trip name is "citizen".
     const auto goal = trip.phase == Trip::Phase::Back ? home : trip.dest;
     const auto step = routeToZone(PChar, goal, tick, "citizen", &bot, &packets);
@@ -680,7 +685,15 @@ auto citizenTravelTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Rout
             resetWalk(routine, tick, bot.charId);
             return false;
         }
-        ShowInfoFmt("bots: {} (citizen) returns home", bot.name);
+        if (trip.visitLogged)
+        {
+            ShowInfoFmt("bots: {} (citizen) returns home", bot.name);
+        }
+        else
+        {
+            const auto why = trip.turnReason.empty() ? std::string("did not arrive") : trip.turnReason;
+            ShowInfoFmt("bots: {} (citizen) turns back from {} ({})", bot.name, trip.city, why);
+        }
         const auto due = tick + tripPeriod();
         trip           = Trip{};
         trip.due       = due;
@@ -698,6 +711,7 @@ auto citizenTravelTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Rout
             trip.city.clear();
             trip.left        = false;
             trip.visitLogged = false;
+            trip.turnReason.clear();
             trip.backFails   = 0;
             trip.due         = tick + std::chrono::minutes(20);
             return false;
@@ -711,12 +725,23 @@ auto citizenTravelTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Rout
             if (trip.backFails >= kBackGiveUp)
             {
                 const auto where = PChar->loc.zone != nullptr ? prettyName(PChar->loc.zone->getName()) : std::string("somewhere");
-                ShowInfoFmt("bots: {} (citizen) stuck in {} after {} failed walks home; ending the trip", bot.name, where, trip.backFails);
+                if (!trip.visitLogged)
+                {
+                    ShowInfoFmt("bots: {} (citizen) turns back from {} (stuck in {})", bot.name, trip.city, where);
+                }
+                else
+                {
+                    ShowInfoFmt("bots: {} (citizen) stuck in {} after {} failed walks home; ending the trip", bot.name, where, trip.backFails);
+                }
                 const auto due = tick + tripPeriod();
                 trip           = Trip{};
                 trip.due       = due;
                 return false;
             }
+        }
+        if (trip.phase == Trip::Phase::Go && trip.turnReason.empty())
+        {
+            trip.turnReason = "no path";
         }
         trip.phase   = Trip::Phase::Back;
         trip.retryAt = tick + std::chrono::minutes(5);
