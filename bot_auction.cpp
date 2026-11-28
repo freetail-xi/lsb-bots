@@ -1,11 +1,15 @@
 //
-// Auction house: list surplus, collect the delivery box, and bid when AH_BUY is on.
+// Auction house: deposit surplus when Freetail's storehouse is loaded, otherwise list
+// on a player book, collect the delivery box, and bid when AH_BUY is on.
 //
-//   The bot sends the same client packets a player does (0x04D, 0x04E). The handlers
-//   take the item, the fee, and the gil. This file never writes auction_house or gil.
-//   Price history is the search server's query, run here because the bot has no search
-//   socket. Open floors (buyer_name IS NULL) are not read. AH_ENABLED false does nothing.
-//   AH_BUY false does not bid. With PLAYER_ITEMS off, prepare and restock keep the phase 1 grants.
+//   The bot sends the same client packets a player does (0x04D, 0x04E). This file never
+//   writes auction_house or gil. The storehouse is on when freetail_storehouse_prices has
+//   rows and the module has zeroed the AH fee settings. A deposit is paid on the spot (the
+//   typed price is ignored) and a bid pays the stock price. The quote is that table's curve,
+//   read once, not sale history. Otherwise the player book remains: median, floor, ceiling,
+//   fee, and a later delivery-box collect.
+//   Open asking prices are not read. AH_ENABLED false does nothing. AH_BUY false does not bid.
+//   With PLAYER_ITEMS off, prepare and restock keep the phase 1 grants.
 //   With PLAYER_ITEMS on, a missed bid is not granted.
 //
 
@@ -40,6 +44,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace bots
@@ -52,12 +57,15 @@ constexpr float    kCounterNear = 3.0f;
 constexpr uint32   kPriceMax    = 999999999;
 constexpr auto     kHistFor     = std::chrono::minutes(10); // one history read serves the trip and the bag checks
 constexpr auto     kBookFor     = std::chrono::seconds(60);
+constexpr auto     kHouseRetry  = std::chrono::hours(1); // a failed storehouse lookup is not retried every minute
 constexpr auto     kTripCap     = std::chrono::minutes(20);
 constexpr int      kCollectMax  = 128; // one trip will not drain a runaway queue forever
 constexpr uint16   kSickle      = 1020;
 constexpr uint16   kHatchet     = 1021;
 constexpr uint16   kPickaxe     = 605;
 constexpr uint16   kAutomatonOil = 18731;
+constexpr uint32   kDepositPercent = 90; // storehouse.cpp: deposit is 90% of the price after this unit lands
+constexpr auto     kHouseName      = "Storehouse";
 
 // Nation markets, then Lower Jeuno. Adoulin and Whitegate are not in this list.
 struct City
@@ -139,10 +147,37 @@ struct PlayerOpen
     bool              known{};
 };
 
+// One row of freetail_storehouse_prices. The live price is computed from stock, the same way storehouse.cpp does.
+struct HousePrice
+{
+    uint32 base{};
+    uint32 floor{};
+    uint32 refStock{};
+    uint32 depositCap{}; // 0 = no cap
+};
+
+struct HouseTable
+{
+    timer::time_point                      at{};
+    std::unordered_map<uint32, HousePrice> rows;
+    bool                                   known{};  // loaded once; the module does not reload either
+    bool                                   absent{}; // no such table; do not query it again
+};
+
+// Seller-0 storehouse stock. Cached like gPlayers: bag and gear checks reuse it, a bid refreshes it.
+struct HouseStock
+{
+    timer::time_point at{};
+    uint32            n{};
+    bool              known{};
+};
+
 Tally                           gTally;
 Book                            gBook;
+HouseTable                      gHouse;
 std::map<uint32, History>       gHist;
 std::map<uint32, PlayerOpen>    gPlayers;
+std::map<uint32, HouseStock>    gStock;
 std::deque<timer::time_point>   gStarts;
 
 auto selling() -> bool
@@ -301,8 +336,201 @@ auto scale(const uint32 value, const uint32 mult) -> uint32
     return static_cast<uint32>(std::min<uint64>(raw, kPriceMax));
 }
 
+auto houseKey(const uint16 item, const bool stack) -> uint32
+{
+    return (static_cast<uint32>(item) << 1) | (stack ? 1u : 0u);
+}
+
+// True when the table is in this database. A failed lookup is nullopt, not "missing":
+// the missing-table SELECT would log an error every time it was retried.
+auto houseTablePresent() -> std::optional<bool>
+{
+    const auto rows = db::preparedStmt("SELECT 1 AS n FROM information_schema.tables "
+                                       "WHERE table_schema = DATABASE() AND table_name = 'freetail_storehouse_prices' LIMIT 1");
+    if (!rows)
+    {
+        return std::nullopt;
+    }
+    return rows->rowsCount() > 0;
+}
+
+// Loaded once, when the auction path first asks. storehouse.cpp reads the same table in OnInit and
+// never again, so a later edit must not move the bot's curve off the module's. A missing table is
+// remembered. A failed lookup waits kHouseRetry instead of logging every minute.
+auto loadHouse() -> const HouseTable&
+{
+    if (gHouse.known || gHouse.absent)
+    {
+        return gHouse;
+    }
+    const auto now = timer::now();
+    if (gHouse.at != timer::time_point{} && now - gHouse.at < kHouseRetry)
+    {
+        return gHouse;
+    }
+    gHouse.at = now;
+
+    const auto present = houseTablePresent();
+    if (!present)
+    {
+        return gHouse;
+    }
+    if (!*present)
+    {
+        gHouse.absent = true;
+        return gHouse;
+    }
+
+    const auto rows = db::preparedStmt("SELECT itemid, stack, base, floor, ref_stock, deposit_cap FROM freetail_storehouse_prices");
+    if (!rows)
+    {
+        return gHouse;
+    }
+    gHouse.rows.clear();
+    gHouse.known = true;
+    FOR_DB_MULTIPLE_RESULTS(rows)
+    {
+        const auto item  = rows->get<uint16>("itemid");
+        const auto stack = rows->get<uint8>("stack") != 0;
+        gHouse.rows[houseKey(item, stack)] = HousePrice{
+            rows->get<uint32>("base"),
+            rows->get<uint32>("floor"),
+            rows->get<uint32>("ref_stock"),
+            rows->get<uint32>("deposit_cap"),
+        };
+    }
+    if (!gHouse.rows.empty())
+    {
+        ShowInfoFmt("bots: storehouse prices loaded ({} rows). A deposit is paid immediately", gHouse.rows.size());
+    }
+    return gHouse;
+}
+
+// The module sets every fee to 0 only after it has loaded prices. Rows left behind by dbtool,
+// or a table the module never loaded, keep the player-book fees and the player-book rules.
+auto houseFeesCleared() -> bool
+{
+    return settings::get<uint32>("map.AH_BASE_FEE_SINGLE") == 0 && settings::get<uint32>("map.AH_BASE_FEE_STACKS") == 0 &&
+           settings::get<float>("map.AH_TAX_RATE_SINGLE") == 0.f && settings::get<float>("map.AH_TAX_RATE_STACKS") == 0.f;
+}
+
+auto houseOn() -> bool
+{
+    if (!houseFeesCleared())
+    {
+        return false;
+    }
+    const auto& table = loadHouse();
+    return table.known && !table.rows.empty();
+}
+
+auto findHouse(const uint16 item, const bool stack) -> const HousePrice*
+{
+    const auto& table = loadHouse();
+    const auto  it    = table.rows.find(houseKey(item, stack));
+    return it == table.rows.end() ? nullptr : &it->second;
+}
+
+// price(stock) = max(floor, base * (125 - min(100, 100 * stock / ref)) / 125). Matches storehouse.cpp.
+auto priceAt(const HousePrice& row, const uint32 stock) -> uint32
+{
+    const uint32 ref    = std::max<uint32>(1, row.refStock);
+    const uint32 step   = std::min<uint32>(100, 100 * stock / ref);
+    const uint64 curved = static_cast<uint64>(row.base) * (125 - step) / 125;
+    return std::max<uint32>(row.floor, static_cast<uint32>(curved));
+}
+
+// Paid at the stock AFTER this deposit, then 90%, then the cap. At least 1. Matches storehouse.cpp.
+auto depositAt(const HousePrice& row, const uint32 stockBefore) -> uint32
+{
+    uint64 pay = static_cast<uint64>(priceAt(row, stockBefore + 1)) * kDepositPercent / 100;
+    if (row.depositCap > 0)
+    {
+        pay = std::min<uint64>(pay, row.depositCap);
+    }
+    return static_cast<uint32>(std::max<uint64>(1, pay));
+}
+
+// House rows only. "Price now" history lines have a buyer name, so they are not stock.
+// fresh false reuses the last count for kBookFor, the same window as playerOpen. A bid and a
+// deposit pass fresh true so the price they send is the shelf right now.
+auto stockOf(const uint16 item, const bool stack, const bool fresh) -> std::optional<uint32>
+{
+    auto&      row = gStock[houseKey(item, stack)];
+    const auto now = timer::now();
+    if (!fresh && row.known && now - row.at < kBookFor)
+    {
+        return row.n;
+    }
+    const auto rows = db::preparedStmt("SELECT COUNT(*) AS n FROM auction_house "
+                                       "WHERE itemid = ? AND stack = ? AND seller = 0 AND seller_name = ? AND buyer_name IS NULL",
+                                       item, stack ? 1 : 0, kHouseName);
+    if (!rows)
+    {
+        row.known = false;
+        return std::nullopt;
+    }
+    uint32 n = 0;
+    FOR_DB_SINGLE_RESULT(rows)
+    {
+        n = rows->get<uint32>("n");
+    }
+    row.n     = n;
+    row.at    = now;
+    row.known = true;
+    return n;
+}
+
+// The gil a deposit of this form pays right now. 0 means the storehouse does not take this form.
+// The packet price is ignored; this is what we expect, and the gil that actually arrives is what we record.
+auto housePay(const uint16 item, const bool stack) -> uint32
+{
+    const auto* row = findHouse(item, stack);
+    if (row == nullptr)
+    {
+        return 0;
+    }
+    const HousePrice price = *row;
+    const auto       stock = stockOf(item, stack, true);
+    return depositAt(price, stock ? *stock : 0u);
+}
+
+// What a bid must offer. 0 means do not bid: no row, no readable stock, or the shelf is down to the reserve.
+// Bidding this exact price pays this price. A higher bid would still pay only this price.
+// fresh false is the bag and gear checks. The bid itself passes true.
+auto houseBuy(const uint16 item, const bool stack, const bool fresh) -> uint32
+{
+    const auto* row = findHouse(item, stack);
+    if (row == nullptr)
+    {
+        return 0;
+    }
+    const HousePrice price = *row;
+    const auto       stock = stockOf(item, stack, fresh);
+    if (!stock)
+    {
+        return 0;
+    }
+    // One bid takes one unit. Leave AH_PLAYER_RESERVE on the shelf so a player can still buy one.
+    const auto reserve = settingOr<uint32>("bots.AH_PLAYER_RESERVE", 1);
+    if (*stock <= reserve)
+    {
+        return 0;
+    }
+    const auto cost = priceAt(price, *stock);
+    if (cost < 1 || cost > kPriceMax)
+    {
+        return 0;
+    }
+    return cost;
+}
+
 auto priced(const uint16 item, const uint32 base) -> bool
 {
+    if (houseOn())
+    {
+        return findHouse(item, false) != nullptr || findHouse(item, true) != nullptr;
+    }
     if (base > 0)
     {
         return true;
@@ -428,6 +656,26 @@ auto quoteFor(const uint16 item, const bool stack, const uint32 stackSize, const
         return { 0, false };
     }
     return { price, fromSingle };
+}
+
+// Storehouse: this form has a price row. Player book: a history or a BaseSell floor, same as priced().
+auto formOk(const uint16 item, const bool stack, const uint32 base) -> bool
+{
+    if (houseOn())
+    {
+        return findHouse(item, stack) != nullptr;
+    }
+    return priced(item, base);
+}
+
+// Storehouse payout for one deposit of this form. Player book: quoteFor. fromSingle stays false on a deposit.
+auto postPrice(const uint16 item, const bool stack, const uint32 stackSize, const uint32 base) -> std::pair<uint32, bool>
+{
+    if (houseOn())
+    {
+        return { housePay(item, stack), false };
+    }
+    return quoteFor(item, stack, stackSize, base);
 }
 
 void noteFail(Bot& bot, const char* reason, const bool once)
@@ -576,7 +824,7 @@ auto canPost(const Bot& bot, CCharEntity* PChar, const CItem* PItem, const bool 
     const auto id   = PItem->getID();
     const auto have = static_cast<uint32>(charutils::getItemCount(PChar, id));
     const auto keep = reserveOf(bot, id);
-    if (have <= keep || !priced(id, PItem->getBasePrice()))
+    if (have <= keep || !formOk(id, asStack, PItem->getBasePrice()))
     {
         return false;
     }
@@ -592,11 +840,63 @@ auto canPost(const Bot& bot, CCharEntity* PChar, const CItem* PItem, const bool 
     {
         return false;
     }
-    if (!checkCaps)
+    // A deposit is not an open listing, so the player-book caps do not apply to it.
+    // How many of those deposits the bag holds back is houseSoon, not this check.
+    if (!checkCaps || houseOn())
     {
         return true;
     }
     return capsAllow(openBook(false), bot.charId, id, asStack);
+}
+
+// The next few house deposits, in the order choosePost would send them (stacks, then singles).
+// One deposit per trip, so AH_LISTINGS_PER_BOT (default 2) is a trip or two of stock. Everything
+// past that can go to a vendor or the purge. The book caps never fill on a deposit, and keeping
+// every priced stack is how the bag stays full.
+auto houseSoon(const Bot& bot, CCharEntity* PChar, const CItem* needle) -> bool
+{
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
+    if (PBag == nullptr || needle == nullptr)
+    {
+        return false;
+    }
+    const auto hold = settingOr<uint32>("bots.AH_LISTINGS_PER_BOT", 2);
+    if (hold == 0)
+    {
+        return false;
+    }
+    uint32 place = 0;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const bool asStack = pass == 0;
+        for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+        {
+            const auto* PItem = PBag->GetItem(slot);
+            if (PItem == nullptr)
+            {
+                continue;
+            }
+            // A stack was already counted on the first pass. Do not count it again as a single.
+            if (!asStack && canPost(bot, PChar, PItem, true, false))
+            {
+                continue;
+            }
+            if (!canPost(bot, PChar, PItem, asStack, false))
+            {
+                continue;
+            }
+            if (place >= hold)
+            {
+                return false;
+            }
+            if (PItem == needle)
+            {
+                return true;
+            }
+            ++place;
+        }
+    }
+    return false;
 }
 
 auto hasSurplus(const Bot& bot, CCharEntity* PChar) -> bool
@@ -722,12 +1022,17 @@ auto choosePost(Bot& bot, CCharEntity* PChar) -> Post
     {
         return best;
     }
-    const auto& book = openBook(true);
-    if (!book.ok || book.total >= settingOr<uint32>("bots.AH_LISTINGS_TOTAL", 400) ||
-        bookCount(book.bots, bot.charId) >= settingOr<uint32>("bots.AH_LISTINGS_PER_BOT", 2))
+    const bool  house = houseOn();
+    const Book* book  = nullptr;
+    if (!house)
     {
-        bot.tripReason = "cap";
-        return best;
+        book = &openBook(true);
+        if (!book->ok || book->total >= settingOr<uint32>("bots.AH_LISTINGS_TOTAL", 400) ||
+            bookCount(book->bots, bot.charId) >= settingOr<uint32>("bots.AH_LISTINGS_PER_BOT", 2))
+        {
+            bot.tripReason = "cap";
+            return best;
+        }
     }
     bool sawCap = false;
     auto consider = [&](const uint8 slot, CItem* PItem, const bool asStack) -> bool
@@ -737,7 +1042,7 @@ auto choosePost(Bot& bot, CCharEntity* PChar) -> Post
         const auto keep = reserveOf(bot, id);
         const auto size = PItem->getStackSize();
         const auto base = PItem->getBasePrice();
-        if (have <= keep || !priced(id, base))
+        if (have <= keep || !formOk(id, asStack, base))
         {
             return false;
         }
@@ -752,12 +1057,12 @@ auto choosePost(Bot& bot, CCharEntity* PChar) -> Post
         {
             return false;
         }
-        if (!capsAllow(book, bot.charId, id, asStack))
+        if (!house && !capsAllow(*book, bot.charId, id, asStack))
         {
             sawCap = true;
             return false;
         }
-        const auto [price, fromSingle] = quoteFor(id, asStack, asStack ? size : 1, base);
+        const auto [price, fromSingle] = postPrice(id, asStack, asStack ? size : 1, base);
         if (price == 0)
         {
             return false;
@@ -806,16 +1111,20 @@ void listOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         }
         return;
     }
-    const auto fee     = feeFor(post.price, post.stack);
-    const auto gil     = gilOf(PChar);
-    const auto reserve = settingOr<uint32>("bots.AH_FEE_RESERVE", 1000);
-    if (gil < fee || gil - fee < reserve)
+    // The storehouse sets the fee to 0 and pays the seller inside LotIn. AH_FEE_RESERVE is the player-book gate.
+    if (!houseOn())
     {
-        noteFail(bot, "fee", true);
-        bot.tripReason = "fee";
-        return;
+        const auto fee     = feeFor(post.price, post.stack);
+        const auto gil     = gilOf(PChar);
+        const auto reserve = settingOr<uint32>("bots.AH_FEE_RESERVE", 1000);
+        if (gil < fee || gil - fee < reserve)
+        {
+            noteFail(bot, "fee", true);
+            bot.tripReason = "fee";
+            return;
+        }
+        bot.ahFeeNoted = false;
     }
-    bot.ahFeeNoted = false;
 
     auto* PBag = PChar->getStorage(xi::Container::Inventory);
     auto* PItem = PBag != nullptr ? PBag->GetItem(post.slot) : nullptr;
@@ -826,7 +1135,7 @@ void listOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         return;
     }
     const auto beforeQty = PItem->getQuantity();
-    const auto beforeGil = gil;
+    const auto beforeGil = gilOf(PChar);
 
     auto  ask                     = makePacket<GP_CLI_COMMAND_AUC>();
     auto* commit                  = ask->as<GP_CLI_COMMAND_AUC>();
@@ -850,12 +1159,22 @@ void listOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     const auto  afterQty = left != nullptr && left->getID() == post.item ? left->getQuantity() : 0;
     if (afterQty >= beforeQty)
     {
-        noteFail(bot, "cap", false);
-        bot.tripReason = "cap";
+        noteFail(bot, houseOn() ? "refused" : "cap", false);
+        bot.tripReason = houseOn() ? "refused" : "cap";
         return;
     }
     const auto afterGil = gilOf(PChar);
-    const auto paid     = beforeGil > afterGil ? beforeGil - afterGil : 0;
+    if (houseOn())
+    {
+        // The row belongs to the storehouse (seller 0). There is no fee and nothing to collect later.
+        const auto gained = afterGil > beforeGil ? afterGil - beforeGil : 0u;
+        gTally.gilIn += gained;
+        ++gTally.listed;
+        ShowInfoFmt("bots: {} deposits {} {} for {}", bot.name, post.qty, itemLabel(post.item), gained);
+        bot.tripReason = "deposited";
+        return;
+    }
+    const auto paid = beforeGil > afterGil ? beforeGil - afterGil : 0;
     gTally.fees += paid;
     gTally.gilOut += paid;
     ++gTally.listed;
@@ -883,10 +1202,15 @@ auto buyEligible(const Bot& bot, CCharEntity* PChar) -> bool
     return pickCity(PChar) != nullptr;
 }
 
-// Median of the last 10 sales for this stack flag. No sales: do not buy. The bid is that median, cut down to the
-// phase 1 ceiling when BaseSell is positive, and never raised. The no-history vendor multiple is for listings only.
-auto bidPrice(const uint16 item, const bool stack, const uint32 base) -> uint32
+// Storehouse: the current purchase price, and only while stock is above AH_PLAYER_RESERVE.
+// Player book: median of the last 10 sales for this stack flag. No sales: do not buy. The bid is that median,
+// cut down to the phase 1 ceiling when BaseSell is positive, and never raised. The no-history vendor multiple is for listings only.
+auto bidPrice(const uint16 item, const bool stack, const uint32 base, const bool fresh) -> uint32
 {
+    if (houseOn())
+    {
+        return houseBuy(item, stack, fresh);
+    }
     const auto& hist = history(item, stack);
     if (!hist.known || hist.sales.empty())
     {
@@ -969,21 +1293,26 @@ auto offerFor(CCharEntity* PChar, const uint16 id, const bool wantStack, const u
         return std::nullopt;
     }
     const bool stack = wantStack && PItem->getStackSize() > 1;
-    const auto price = bidPrice(id, stack, PItem->getBasePrice());
+    const auto price = bidPrice(id, stack, PItem->getBasePrice(), fresh);
     if (!roomFor(PChar, price, budgetLeft))
     {
         return std::nullopt;
     }
-    const auto open = playerOpen(id, stack, fresh);
-    if (!open)
+    // Storehouse reserve is the stock check in houseBuy. This count is the player book: seller outside the pool.
+    // House rows are seller 0, so they would all look like player listings and block a full shelf.
+    if (!houseOn())
     {
-        return std::nullopt;
-    }
-    const auto reserve = settingOr<uint32>("bots.AH_PLAYER_RESERVE", 1);
-    // One bid buys one row, and the cheapest floor is hidden. Leave the reserve by not bidding at all.
-    if (*open > 0 && *open <= reserve)
-    {
-        return std::nullopt;
+        const auto open = playerOpen(id, stack, fresh);
+        if (!open)
+        {
+            return std::nullopt;
+        }
+        const auto reserve = settingOr<uint32>("bots.AH_PLAYER_RESERVE", 1);
+        // One bid buys one row, and the cheapest floor is hidden. Leave the reserve by not bidding at all.
+        if (*open > 0 && *open <= reserve)
+        {
+            return std::nullopt;
+        }
     }
     Offer offer;
     offer.item  = id;
@@ -1152,12 +1481,22 @@ void buySome(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     bool boughtAmmo = false;
     for (const auto& offer : offers)
     {
-        if (!roomFor(PChar, offer.price, budget))
+        auto live = offer;
+        if (houseOn())
+        {
+            // Stock moves. Bid the price on the shelf now. Zero means the reserve is all that is left, so do not take it.
+            live.price = houseBuy(offer.item, offer.stack, true);
+            if (live.price == 0)
+            {
+                continue;
+            }
+        }
+        if (!roomFor(PChar, live.price, budget))
         {
             markMiss(bot, offer);
             continue;
         }
-        const auto spent = placeBid(bot, packets, PChar, offer);
+        const auto spent = placeBid(bot, packets, PChar, live);
         if (spent == 0)
         {
             markMiss(bot, offer);
@@ -1205,7 +1544,8 @@ void buySome(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 
 } // namespace
 
-// True when matOffer would bid on this stack: AH_BUY, AH_BUY_MATS, a real-player listing, and a price the bid will pay.
+// True when matOffer would bid on this stack: AH_BUY, AH_BUY_MATS, and a price the bid will pay.
+// Player book: a real-player listing above the reserve. Storehouse: stock above AH_PLAYER_RESERVE.
 auto matListed(CCharEntity* PChar, const uint16 itemId) -> bool
 {
     if (!buying() || !settingOr<bool>("bots.AH_BUY_MATS", false) || PChar == nullptr || itemId == 0)
@@ -1218,8 +1558,11 @@ auto matListed(CCharEntity* PChar, const uint16 itemId) -> bool
 
 // One stack, one outlet. The auction house takes it when a completed sale or a BaseSell floor can price it
 // and the bot, item, and house caps still have room. Craft and wanted reserves stay in the bag either way,
-// so the purge cannot eat the crystals a synth still needs. The bazaar keeps what it already lists once this
-// returns false. An NPC vendor gets whatever is left. A trip already walking is on the purge skip list too.
+// so the purge cannot eat the crystals a synth still needs. That keep is before priced(): with the
+// storehouse on, priced() is false for an item the table does not list, and the purge has no keep of its own.
+// A house deposit has no listing cap, so only the next trip or two (houseSoon) is held back. The rest can
+// go to a vendor or the purge. The bazaar keeps what it already lists once this returns false. A trip
+// already walking is on the purge skip list too.
 auto auctionProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
 {
     if (!selling() || PChar == nullptr || blocked(PItem) || equipped(PChar, PItem))
@@ -1228,13 +1571,22 @@ auto auctionProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> 
     }
     const auto id   = PItem->getID();
     const auto base = PItem->getBasePrice();
+    if (ownsCraftMaterial(bot, id) || id == bot.wantedItem || (id == bot.farmItem && bot.farmGoal > 0))
+    {
+        return true;
+    }
     if (!priced(id, base))
     {
         return false;
     }
-    if (ownsCraftMaterial(bot, id) || id == bot.wantedItem || (id == bot.farmItem && bot.farmGoal > 0))
+    if (houseOn())
     {
-        return true;
+        // Not a deposit at all: the vendor and the purge can take it, same as a failed canPost.
+        if (!canPost(bot, PChar, PItem, true, false) && !canPost(bot, PChar, PItem, false, false))
+        {
+            return false;
+        }
+        return houseSoon(bot, PChar, PItem);
     }
     return canPost(bot, PChar, PItem, true, true) || canPost(bot, PChar, PItem, false, true);
 }
@@ -1351,6 +1703,12 @@ auto auctionTripOpen() -> bool
         gStarts.pop_front();
     }
     return gStarts.size() < cap;
+}
+
+// False when a deposit is paid by the storehouse. The trip does not need gil up front.
+auto auctionChargesFee() -> bool
+{
+    return !houseOn();
 }
 
 auto startAuction(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
@@ -1474,7 +1832,12 @@ auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         return false;
     }
 
-    const bool blockedBox = emptyBox(bot, packets, PChar);
+    // A storehouse deposit pays into inventory. Open the delivery box only when something is already waiting.
+    bool blockedBox = false;
+    if (!houseOn() || deliveryWaiting(bot.charId))
+    {
+        blockedBox = emptyBox(bot, packets, PChar);
+    }
     if (!blockedBox && bot.tripReason != "zone" && selling())
     {
         listOne(bot, packets, PChar);

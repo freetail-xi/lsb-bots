@@ -593,7 +593,7 @@ enum class Activity : uint8
     Craft,
     Seeking,
     Bazaar, // a Jeuno sit after fish, craft, or gather output. BAZAAR false never rolls it
-    Auction, // list surplus, collect the delivery box, and, when AH_BUY is on, bid. AH_ENABLED false never rolls it
+    Auction, // deposit surplus when the storehouse table is loaded; otherwise list, collect, and bid. AH_ENABLED false never rolls it
 };
 
 // A gathering trip at one HELM point. Empty on the bot when it is not on one.
@@ -1574,8 +1574,8 @@ auto egAct(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_poin
 auto egAllowsPull(const CCharEntity* PChar, const CMobEntity* PMob) -> bool; // false only for a farm party and a mob it will not take
 auto egPlace(CCharEntity* PLeader, timer::time_point tick) -> std::optional<Place>; // the next farm camp, or empty when it should wait
 
-// bot_auction.cpp — list surplus, collect the delivery box, and bid when AH_BUY is on.
-// AH_ENABLED false leaves every hook dormant. AH_BUY false leaves the phase 1 path unchanged.
+// bot_auction.cpp — deposit surplus when freetail_storehouse_prices is loaded; otherwise list, collect, and bid.
+// AH_ENABLED false leaves every hook dormant. AH_BUY false does not bid. A deposit has no fee; the gil is paid into inventory.
 // PLAYER_ITEMS on: a missed bid is not granted. The want list buys, crafts, gathers, or hunts instead.
 auto auctionProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool; // the house, not a bazaar or a vendor
 auto auctionHoldsReplaced(const Bot& bot, const CItem* PItem) -> bool; // prepare would delete this piece; list it instead
@@ -1584,10 +1584,11 @@ auto auctionHoldsAmmo(const Bot& bot, CCharEntity* PChar) -> bool; // restock sk
 void auctionGrantLate(Bot& bot, CCharEntity* PChar, timer::time_point tick); // PLAYER_ITEMS off: a bid that never happened still grants. On: it does not
 auto auctionBusy(const Bot& bot) -> bool; // a trip is in progress, so the bag purge waits
 auto auctionTripOpen() -> bool; // under AH_TRIPS_PER_MINUTE
+auto auctionChargesFee() -> bool; // false when the storehouse pays a deposit and there is no listing fee
 auto startAuction(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 void auctionCensus(timer::time_point tick); // the ah line, including while the switch is off
-auto matListed(CCharEntity* PChar, uint16 itemId) -> bool; // AH_BUY, AH_BUY_MATS, and a bid matOffer would place
+auto matListed(CCharEntity* PChar, uint16 itemId) -> bool; // AH_BUY, AH_BUY_MATS, and a bid matOffer would place (stock above the reserve when the storehouse is on)
 
 // bot_citizen.cpp — pool bots who live in one city. CITIZENS 0 leaves every hook dormant.
 auto citizenIds(const std::vector<PoolEntry>& pool) -> std::set<uint32>; // lowest char ids, at most CITIZENS
