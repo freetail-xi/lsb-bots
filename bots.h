@@ -449,6 +449,34 @@ inline auto missionBeadeauxOn() -> bool
     return missionsOn() && settingOr<bool>("bots.MISSION_BEADEAUX", false);
 }
 
+// MP percent at or below which a bot sits to /heal. No switch: missing key is 30, and the old "rest after any cast" does not return.
+inline auto restMpPct() -> uint8
+{
+    const auto pct = settingOr<uint32>("bots.REST_MP_PCT", 30);
+    return pct > 100 ? static_cast<uint8>(100) : static_cast<uint8>(pct);
+}
+
+// A party's healer stands while resting once a member's HP is below this. Missing key is 50.
+inline auto restHealerWakePct() -> uint8
+{
+    const auto pct = settingOr<uint32>("bots.REST_HEALER_WAKE_PCT", 50);
+    return pct > 100 ? static_cast<uint8>(100) : static_cast<uint8>(pct);
+}
+
+// During a fight, a magic user sits once MP is below this. Missing key is 20. Out of a fight, REST_MP_PCT still applies.
+inline auto restFightMpPct() -> uint8
+{
+    const auto pct = settingOr<uint32>("bots.REST_FIGHT_MP_PCT", 20);
+    return pct > 100 ? static_cast<uint8>(100) : static_cast<uint8>(pct);
+}
+
+// During a fight, that sit ends once MP reaches this. Missing key is 50. The healer wake and a mob on the bot end it sooner.
+inline auto restFightStandPct() -> uint8
+{
+    const auto pct = settingOr<uint32>("bots.REST_FIGHT_STAND_PCT", 50);
+    return pct > 100 ? static_cast<uint8>(100) : static_cast<uint8>(pct);
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {
@@ -1050,6 +1078,8 @@ struct Bot
     std::deque<Order>           queued;          // more requests from the same line, one after another
     bool                        stay{};          // asked to stay put: fights, but doesn't follow
     bool                        restNow{};       // asked to rest
+    bool                        restNoted{};     // the "rests" line for this sit was logged; cleared when they stand
+    bool                        fightRest{};     // this sit is the in-fight one: stay down until REST_FIGHT_STAND_PCT, not until full
     uint32                      holdTarget{};    // asked to stop attacking this monster
     uint32                      focusTarget{};   // asked to attack this monster
     uint32                      helpMob{};       // mob this bot answered a call for help on; 0 when it is not helping
@@ -1231,11 +1261,11 @@ constexpr uint16 kSilentOil   = 4165;
 // One stack of a HELM tool (sickle, hatchet, or pickaxe), given when a gathering trip starts and the bot has none.
 constexpr int32 kGatherTools = 12;
 
-// Bots rest below these; pullers wait on them until they've seen what this camp's pulls take (bot_pull.cpp).
+// Bots rest below this HP. Sitting for MP is REST_MP_PCT. That line decides who kneels; a pull does not use it as the MP it waits on.
 constexpr uint8 kRestHPP = 70;
-constexpr uint8 kRestMPP = 60;
-// And the party's healer this much MP, until then.
-constexpr uint8 kHealerPullMPP = 85;
+
+// A member this hurt is an emergency cure. A healer who is not the one the party leans on stands for it.
+constexpr uint8 kEmergencyHPP = 40;
 
 // Lowercase, for matching names.
 inline auto lowerCase(std::string text) -> std::string
@@ -1870,6 +1900,9 @@ auto withTrusts(const CCharEntity* PChar) -> std::vector<CBattleEntity*>; // the
 auto memberName(const CBattleEntity* PMember) -> std::string;               // a trust as players see it ("Iron Eater")
 auto namedAs(const CBattleEntity* PMember, std::string_view name) -> bool;  // ignoring case, spaces and underscores
 auto signetWorks(const CBattleEntity* PEntity) -> bool; // resting heals more and costs no TP here
+auto healerBeside(const CCharEntity* PChar) -> bool;    // another living WHM, RDM, or SCH in the party
+auto wantsRest(const CBattleEntity* PMember) -> bool;   // the out-of-fight kneel rest() and willRest share
+auto needsCleanse(const CCharEntity* PChar, const CBattleEntity* PMember) -> bool; // a WHM ailment from that list
 void askForCure(Bot& bot, timer::time_point tick);      // the party's healer answers it first
 auto askedForCure(uint32 charId, timer::time_point tick) -> bool;
 auto hateStatus(CCharEntity* PChar, CBattleEntity* PTarget) -> std::string;

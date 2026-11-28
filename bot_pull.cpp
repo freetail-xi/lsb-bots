@@ -9,8 +9,10 @@
 //   Suitable is the party's highest level, or its lowest member when a real player is in the party.
 //   On a table camp, a listed target at the party's average +1 to +5 is preferred, and only when these checks still pass.
 //   Ready means enough to come through a bad pull, judged by what the last few pulls took out of each member; until it
-//   has seen a couple, the fixed rest lines. It goes straight out, opens on it and runs back. Whenever it holds off it
-//   says why, once. The leader's "pull anyway" skips the waits.
+//   has seen a couple, the fixed lines. A member who is kneeling, or who will, is waited on until full when the party
+//   is out of a fight, because that sit stays down until both bars are full. The sit line only decides who kneels.
+//   It goes straight out, opens on it and runs back. Whenever it holds off it says why, once. The leader's "pull
+//   anyway" skips the waits.
 //
 
 #include "bots.h"
@@ -155,7 +157,9 @@ constexpr std::size_t kCostLearned = 2;    // pulls seen before going by them in
 constexpr float       kSafeHPP     = 35.0f; // nobody should come out of a bad pull lower than this
 constexpr float       kHealerSpare = 10.0f; // MP percent the healer has left after a bad pull
 constexpr float       kLeastSpread = 3.0f; // percent: the least a bad pull is assumed to take over the usual one
-constexpr uint8       kNukerPullMPP = 30;  // a BLM's MP at most: it holds nukes while the tank builds hate and rests mid-fight below this
+constexpr uint8       kRestMPP       = 60; // MP a pull waits on for someone who will not kneel, until costs are learned
+constexpr uint8       kHealerPullMPP = 85; // and for the healer, until then
+constexpr uint8       kNukerPullMPP  = 30; // a BLM's MP at most: it holds nukes while the tank builds hate and rests mid-fight below this
 
 auto leaderOfParty(const CCharEntity* PChar) -> CBattleEntity*
 {
@@ -201,19 +205,11 @@ auto tripSeconds(CCharEntity* PChar, const Pull& pull, const CMobEntity* PMob) -
     return 2.0f * std::max(0.0f, distance(pull.camp, PMob->loc.p) - reach) / kRunSpeed + kOpenSeconds;
 }
 
-// A bot gets down to /heal at the first lull if it's a caster missing anything, or below the rest line when resting
-// costs it no TP (bot_ai.cpp rest()).
+// The out-of-fight kneel in rest() (wantsRest): at or below REST_MP_PCT, or below the HP line, on the same terms,
+// including when nobody else in the party can cure them. Casters sit for that MP without waiting out TP.
 auto willRest(const CBattleEntity* PMember) -> bool
 {
-    if (!isPoolChar(PMember->id))
-    {
-        return false;
-    }
-    const bool full   = PMember->GetHPP() == 100 && (PMember->GetMaxMP() == 0 || PMember->GetMPP() == 100);
-    const bool caster = (isCaster(PMember->GetMJob()) || PMember->GetMJob() == xi::Job::RDM) && PMember->PPet == nullptr;
-    const bool lowHP  = PMember->GetHPP() < kRestHPP;
-    const bool lowMP  = PMember->GetMaxMP() > 0 && PMember->GetMPP() < kRestMPP;
-    return !full && (caster || (lowHP && (signetWorks(PMember) || PMember->health.tp == 0)) || (lowMP && PMember->health.tp == 0));
+    return isPoolChar(PMember->id) && wantsRest(PMember);
 }
 
 struct Outlook
@@ -341,18 +337,45 @@ struct Needs
 // What a member should have when a pull gets to camp: HP to come through a bad pull above kSafeHPP; MP for a bad pull
 // for the healer (plus a reserve) and the tank, for a usual one for anyone else, and for a BLM no more than
 // kNukerPullMPP. The fixed lines until it has seen a couple of pulls.
-auto needsOf(const Pull& pull, const CBattleEntity* PMember, const bool healer, const bool tank) -> Needs
+// REST_MP_PCT only decides who kneels (willRest). A member who is kneeling, or who will, is going to full while the
+// party is out of a fight, so the pull waits for that. During a fight a magic user's sit ends at REST_FIGHT_STAND_PCT,
+// and the wait stops there. Anyone who will not kneel is not held to a line above the MP they already have: they will
+// not sit to reach the old 60 or 85, and that wait would never end.
+auto needsOf(const Pull& pull, const CBattleEntity* PMember, const bool healer, const bool tank, const float fighting = 0.0f) -> Needs
 {
     const bool nuker = PMember->GetMJob() == xi::Job::BLM && !healer && !tank;
     const auto it    = pull.costs.find(PMember->id);
-    if (it == pull.costs.end() || it->second.hp.size() < kCostLearned)
+    const bool learned = it != pull.costs.end() && it->second.hp.size() >= kCostLearned;
+    int32      mp      = healer ? kHealerPullMPP : nuker ? kNukerPullMPP : kRestMPP;
+    if (learned)
     {
-        return { tank ? kTankPullHPP : kRestHPP, healer ? kHealerPullMPP : nuker ? kNukerPullMPP : kRestMPP, false };
+        const auto& cost  = it->second;
+        const float usual = std::accumulate(cost.mp.begin(), cost.mp.end(), 0.0f) / static_cast<float>(cost.mp.size());
+        const float want  = healer ? badPull(cost.mp) + kHealerSpare : tank ? badPull(cost.mp) : nuker ? std::min<float>(usual, kNukerPullMPP) : usual;
+        mp                = std::clamp(static_cast<int32>(std::ceil(want)), 0, 100);
     }
-    const auto& cost  = it->second;
-    const float usual = std::accumulate(cost.mp.begin(), cost.mp.end(), 0.0f) / static_cast<float>(cost.mp.size());
-    const float mp    = healer ? badPull(cost.mp) + kHealerSpare : tank ? badPull(cost.mp) : nuker ? std::min<float>(usual, kNukerPullMPP) : usual;
-    return { std::clamp(static_cast<int32>(std::ceil(kSafeHPP + badPull(cost.hp))), 0, 100), std::clamp(static_cast<int32>(std::ceil(mp)), 0, 100), true };
+
+    const bool restingNow = PMember->StatusEffectContainer != nullptr && PMember->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
+    const auto job        = PMember->GetMJob();
+    const bool fightSits  = (isCaster(job) || job == xi::Job::RDM) && PMember->PPet == nullptr && PMember->GetMaxMP() > 0;
+    const auto have       = static_cast<int32>(PMember->GetMPP());
+    if (fighting > 0.0f && restingNow && fightSits)
+    {
+        // In-fight sit ends at the stand line. Past that they are up, so a wait for full would not arrive.
+        mp = std::min(mp, static_cast<int32>(restFightStandPct()));
+    }
+    else if (restingNow || willRest(PMember))
+    {
+        // Out of a fight the sit stays down until both bars are full. outlook() counts the ticks; the puller has none, so they finish first.
+        mp = 100;
+    }
+    else if (have < mp)
+    {
+        mp = have;
+    }
+
+    const auto hp = learned ? std::clamp(static_cast<int32>(std::ceil(kSafeHPP + badPull(it->second.hp))), 0, 100) : tank ? kTankPullHPP : kRestHPP;
+    return { hp, mp, learned };
 }
 
 void remember(std::vector<float>& taken, const float value)
@@ -475,7 +498,8 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
         {
             return { fmt::format("weak:{}", name), fmt::format("Waiting for {}'s weakness to wear off.", name) };
         }
-        party.push_back({ PMember, outlook(PMember, PMember == PChar, fighting, trip, tick), needsOf(pull, PMember, PMember == PHealer, PMember == PTank) });
+        party.push_back({ PMember, outlook(PMember, PMember == PChar, fighting, trip, tick),
+                          needsOf(pull, PMember, PMember == PHealer, PMember == PTank, fighting) });
     }
 
     const auto healer = std::ranges::find(party, PHealer, &Member::who);

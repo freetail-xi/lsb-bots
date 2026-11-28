@@ -68,7 +68,6 @@ using xi::Job;
 using xi::StatusEffect;
 
 constexpr float kSpellRange      = 20.0f;
-constexpr uint8 kEmergencyHPP    = 40;
 constexpr uint8 kDangerHPP       = 35; // while the main healer can still cure, another bot steps in only this low
 constexpr int64 kHateMargin      = 80; // percent of the holder's enmity a damage dealer stays under
 constexpr uint8 kWhmCureHPP      = 75;
@@ -2916,6 +2915,16 @@ auto hateStatus(CCharEntity* PChar, CBattleEntity* PTarget) -> std::string
                        theirs, state, PTank ? PTank->getName() : std::string("none"));
 }
 
+// A White Mage stands for an ailment on this list. Sleep is a cure; the rest are the na spells.
+auto needsCleanse(const CCharEntity* PChar, const CBattleEntity* PMember) -> bool
+{
+    if (PChar == nullptr || PMember == nullptr || PChar->GetMJob() != xi::Job::WHM || PMember->StatusEffectContainer == nullptr)
+    {
+        return false;
+    }
+    return std::ranges::any_of(kCleanses, [&](const Cleanse& cleanse) { return PMember->StatusEffectContainer->HasStatusEffect(cleanse.effect); });
+}
+
 // Someone this healer should get up for: within range and below its cure threshold, dead with a raise to hand, or (for a
 // White Mage) carrying an ailment it lifts. Only with the MP for a Cure.
 auto healingWanted(CCharEntity* PChar) -> bool
@@ -2943,8 +2952,7 @@ auto healingWanted(CCharEntity* PChar) -> bool
                                    }
                                    return PMember->GetHPP() < threshold ||
                                           (PMember->GetHPP() < 100 && askedForCure(PMember->id, timer::now()) && partyHealer(PChar) == PChar) ||
-                                          (job == Job::WHM &&
-                                           std::ranges::any_of(kCleanses, [&](const Cleanse& c) { return PMember->StatusEffectContainer->HasStatusEffect(c.effect); }));
+                                          needsCleanse(PChar, PMember);
                                });
 }
 
@@ -3415,6 +3423,40 @@ auto isCaster(const Job job) -> bool
         default:
             return false;
     }
+}
+
+// Another living WHM, RDM, or SCH. rest() asks them for a cure instead of kneeling, and willRest uses the same test.
+auto healerBeside(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    return std::ranges::any_of(withTrusts(PChar),
+                               [&](const CBattleEntity* PMember)
+                               {
+                                   const auto job = PMember->GetMJob();
+                                   return PMember != PChar && !PMember->isDead() &&
+                                          (job == xi::Job::WHM || job == xi::Job::RDM || job == xi::Job::SCH);
+                               });
+}
+
+// Out of a fight, rest() kneels on this. willRest is the same predicate, so a pull counts the sits rest() will actually take.
+// Low HP when Signet or Sigil keeps the TP, or when nobody else can cure them. Low MP for a caster with no pet, or once TP is
+// gone, or when nobody else can cure them. An order to rest is rest()'s own flag and is not part of this.
+auto wantsRest(const CBattleEntity* PMember) -> bool
+{
+    const auto* PChar = dynamic_cast<const CCharEntity*>(PMember);
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    const bool caster  = (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
+    const bool lowHP   = PChar->GetHPP() < kRestHPP;
+    const bool lowMP   = PChar->GetMaxMP() > 0 && PChar->GetMPP() <= restMpPct();
+    const bool keepsTP = signetWorks(PChar) || PChar->health.tp == 0;
+    const bool healer  = healerBeside(PChar);
+    return (lowHP && (keepsTP || !healer)) || (lowMP && (caster || PChar->health.tp == 0 || !healer));
 }
 
 // A ranger with a bow or gun and something to fire from it.

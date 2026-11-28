@@ -48,6 +48,15 @@ xi.settings.bots =
     SOLO_BELOW           = 10, -- Bots below this level solo in a starting area and are not put in bot-only parties. 0 turns this off
     SOLO_ACTIVE          = true, -- Those soloing bots hunt even when no real player is in their zone. false keeps them idle until one is, as before
 
+    -- /heal. Casters sit at or below REST_MP_PCT (and for low HP, as before) and stay down until both are full.
+    -- There is no switch back to resting after every cast. The party's healer stands early below REST_HEALER_WAKE_PCT.
+    -- In a fight, a magic user sits below REST_FIGHT_MP_PCT and stands once MP reaches REST_FIGHT_STAND_PCT
+    -- (sooner if that healer rule fires, or if a mob targets it). Out of a fight the 30 / full rule is unchanged.
+    REST_MP_PCT          = 30, -- MP percent. At or below this, the bot sits
+    REST_HEALER_WAKE_PCT = 50, -- HP percent. The party's healer stands to heal a member below this
+    REST_FIGHT_MP_PCT    = 20, -- MP percent. In a fight, a magic user sits below this
+    REST_FIGHT_STAND_PCT = 50, -- MP percent. In a fight, it stands once MP reaches this
+
     -- Job changes. false leaves every bot on its pool job, with today's subjob (the level copied from the main).
     JOB_CHANGE             = true, -- Bots change jobs and level other jobs. false is today's behaviour
     JOB_CHANGE_MINUTES     = 120,  -- Minutes of play between changes. 0 does not wait
