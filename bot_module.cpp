@@ -1034,9 +1034,28 @@ class BotModule : public CPPModule
                 }
 
                 bots::reviewJob(bot);
+                bool prepared = false;
                 if ((PChar->GetMLevel() != bot.preparedLevel || bot.regear) && !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr)
                 {
                     timed("prepare", [&] { bots::prepare(bot, lua); });
+                    prepared = true;
+                }
+                if (bots::playerItemsOn())
+                {
+                    const bool inParty = PChar->PParty != nullptr;
+                    const bool engaged = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
+                    const bool calm    = PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal && !PChar->isDead() && !PChar->isInEvent() && !engaged;
+                    if ((!inParty && bot.wasInParty) || (!engaged && bot.wasEngaged))
+                    {
+                        bot.wearCheck = true;
+                    }
+                    bot.wasInParty = inParty;
+                    bot.wasEngaged = engaged;
+                    if (calm && (bot.wearCheck || prepared))
+                    {
+                        timed("wear", [&] { bots::wearOwned(bot, *packets_, PChar); });
+                        bot.wearCheck = false;
+                    }
                 }
                 if (bot.regear)
                 {
@@ -2461,6 +2480,13 @@ class BotModule : public CPPModule
         {
             ShowErrorFmt("bots: could not load {}", bot.name);
             return false;
+        }
+
+        // A shop charge that the reload did not keep would leave the piece free. Drop it before the login packet.
+        if (bots::playerItemsOn())
+        {
+            bots::settleCharge(bot, PChar.get());
+            bot.wearCheck = true;
         }
 
         // LSB runs xi.player.charCreate on any login without the New Adventurer title. Its starter gear only covers

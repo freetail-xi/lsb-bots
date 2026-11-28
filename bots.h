@@ -13,6 +13,7 @@
 #include "common/settings.h"
 #include "common/timer.h"
 #include "data/enums/emote.h"
+#include "data/enums/skill_type.h"
 #include "data/enums/zone.h"
 
 #include "map/entities/entity_id.h"
@@ -670,6 +671,25 @@ struct ShopBuy
     uint16 qty{};
 };
 
+// A shop buy whose gil row matched memory, kept until the next zone settles it.
+struct PaidCharge
+{
+    uint16            item{};
+    uint16            qty{};
+    uint32            gil{}; // memory gil after the buy
+    uint32            cost{};
+    timer::time_point at{};
+};
+
+inline constexpr uint8 kPaidCharges = 9;
+
+// A vendor weapon this job and level can wear. reason is set when item is 0: "no gil", "no vendor", or "vendor closed".
+struct WeaponOffer
+{
+    uint16      item{};
+    const char* reason{};
+};
+
 // A walk to one NPC to buy a short list, or to sell until the bag has room.
 // phase: 0 walking, 1 the shop is in front of them.
 struct ShopTrip
@@ -693,6 +713,7 @@ struct ShopTrip
     uint32            spent{};
     bool              opened{};
     timer::time_point until{};
+    bool              partyTown{}; // a weapon buy that may finish while a party is idle in this town
 };
 
 // A Jeuno bazaar sit. Empty when the bot is not on one. Prices for the sit live in Bot::bazaarQuote.
@@ -1004,6 +1025,20 @@ struct Bot
     uint16                      wantTool{};      // PLAYER_ITEMS: a gathering tool to buy instead of granting
     uint16                      wantNoted[kWantNoted]{}; // items already logged as having no source
     timer::time_point           wantNotedAt[kWantNoted]{};
+    uint8                       prevFightJob{};  // main job before the last change, so a bot with no weapon can go back
+    bool                        armGear{};       // PLAYER_ITEMS: buy a weapon and cheap armour before leaving town
+    bool                        armourTried{};   // that cheap-armour pass already ran for this change
+    bool                        gearRevert{};    // a weapon fallback may change job inside the usual wait
+    bool                        weaponFellBack{}; // already tried the previous job, or MNK or PUP, for this gap
+    timer::time_point           weaponNotedAt{}; // the hourly "has no weapon" line
+    timer::time_point           weaponJoinBy{};  // a real player's invite is taken at this time even with no weapon
+    uint32                      weaponJoinFrom{}; // whose invite that deadline belongs to; a new inviter starts it over
+    timer::time_point           weaponTryAt{};   // don't ask a vendor for a weapon again before this
+    bool                        wearCheck{};     // PLAYER_ITEMS: equip the best piece already in the bags
+    bool                        wasInParty{};    // last tick this bot had a party; leaving one re-checks gear
+    bool                        wasEngaged{};    // last tick this bot was fighting; a free bot re-checks gear
+    PaidCharge                  paid[kPaidCharges]{}; // recent shop buys a zone reload may still undo
+    uint8                       paidN{};
     uint8                       emoteBack{};     // an emote to answer a player's with, once emoteAt comes
     uint32                      emoteTo{};
     timer::time_point           emoteAt{};
@@ -1602,8 +1637,13 @@ void supplyCensus(timer::time_point tick);                               // the 
 // bot_shop.cpp — buy supplies before a fish or craft, and sell loot when the bag is nearly full.
 void loadShopData();
 auto shopForFishing(Bot& bot, CCharEntity* PChar, uint16 preferRod = 0, uint16 preferBait = 0) -> bool; // true when a buy trip started
-auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, bool playerWant = false) -> bool;
+auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, bool playerWant = false, bool ownGil = false, bool hereOnly = false) -> bool;
 auto shopSells(uint16 itemId) -> bool; // an NPC in the shop table stocks it
+// Best affordable vendor weapon for this job and level. prefer is the job's weapon skills, best first.
+// ownGil on shopForSupplies spends the bot's gil, not the shop reserve, for this urgent buy.
+auto shopCheapWeapon(CCharEntity* PChar, uint8 job, uint8 level, const xi::SkillType* prefer, uint8 preferCount) -> WeaponOffer;
+auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>; // cheapest piece for each empty armour slot, if gil allows
+void settleCharge(Bot& bot, CCharEntity* PChar);                  // a zone reload that undid a shop charge does not keep the item
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the menu and drop the walk
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
@@ -1938,6 +1978,15 @@ void retryCohortPearl(Bot& bot, sol::state& lua); // census: one more handout if
 auto nextGearBuy(CCharEntity* PChar) -> uint16; // first planned piece it does not hold; the ammo slot is a separate bid
 void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out); // 16 slots. PLAYER_ITEMS applies skips and a no-ammo ranged weapon
 void prepare(Bot& bot, sol::state& lua);
+void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // PLAYER_ITEMS: client equip packet, then save
+auto claimMainWeapon(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool; // empty main is the first want
+auto mainWeaponReady(const CCharEntity* PChar) -> bool; // a weapon this job can use is in the main slot. MNK and PUP can fight with nothing
+void noteBareWeapon(Bot& bot, CCharEntity* PChar, const char* reason, timer::time_point tick); // hourly: has no <weapon> for <job>
+// Buy a weapon before a party or an activity, and cheap armour after a job change.
+// True while a buy or an equip is in progress. A failed buy returns false so the bot can still earn gil.
+auto holdForWeapon(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// A party idle in town buys a weapon from a vendor in that town. True when the caller should run the trip.
+auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 void restock(Bot& bot, sol::state& lua, timer::time_point tick);
 void sortBags(Bot& bot, PacketSystem& packets, timer::time_point tick);
 void reviewJob(Bot& bot); // a login, or the first stop of a stay in town. No-op when JOB_CHANGE is false

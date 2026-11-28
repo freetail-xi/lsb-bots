@@ -40,6 +40,7 @@
 #include "map/packets/c2s/0x10a_bazaar_itemset.h"
 #include "map/packets/c2s/0x10b_bazaar_close.h"
 #include "map/trade_container.h"
+#include "map/utils/charutils.h"
 #include "map/utils/itemutils.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
@@ -141,6 +142,25 @@ auto rankOk(CCharEntity* PChar, const shops::Offer& offer) -> bool
     return PChar->RealSkills.rank[offer.skill] >= offer.rank;
 }
 
+// San d'Oria, Bastok, or Windurst, matching the character's nation. Jeuno is not a home city.
+auto homeVendor(const CCharEntity* PChar, const shops::Vendor& vendor) -> bool
+{
+    const auto nation = static_cast<uint8>(PChar->profile.nation);
+    return (nation == 0 && vendor.zone >= 230 && vendor.zone <= 233) ||
+           (nation == 1 && vendor.zone >= 234 && vendor.zone <= 237) ||
+           (nation == 2 && vendor.zone >= 238 && vendor.zone <= 242);
+}
+
+// 0 this zone, 1 the home nation, 2 anywhere else. A cheap local weapon beats a slightly stronger one abroad.
+auto vendorTier(const CCharEntity* PChar, const shops::Vendor& vendor) -> int
+{
+    if (static_cast<uint16>(PChar->getZone()) == vendor.zone)
+    {
+        return 0;
+    }
+    return homeVendor(PChar, vendor) ? 1 : 2;
+}
+
 // Same zone first, then this nation, then a zone this process actually runs.
 auto vendorScore(CCharEntity* PChar, const shops::Vendor& vendor) -> int
 {
@@ -157,11 +177,7 @@ auto vendorScore(CCharEntity* PChar, const shops::Vendor& vendor) -> int
     {
         score += 100000;
     }
-    const auto nation = static_cast<uint8>(PChar->profile.nation);
-    const bool home   = (nation == 0 && vendor.zone >= 230 && vendor.zone <= 233) ||
-                      (nation == 1 && vendor.zone >= 234 && vendor.zone <= 237) ||
-                      (nation == 2 && vendor.zone >= 238 && vendor.zone <= 242);
-    if (home)
+    if (homeVendor(PChar, vendor))
     {
         score -= 20000;
     }
@@ -373,6 +389,166 @@ auto playerTalking(const Bot& bot) -> bool
     return false;
 }
 
+// Slot 0 of the inventory is the gil row (item 65535). pay() writes that quantity, then setQuantity.
+// A statement that changes no row still returns a result, so memory can drop while the row stays put.
+auto gilSaved(const uint32 charId) -> std::pair<bool, uint32>
+{
+    const auto rset = db::preparedStmt("SELECT quantity FROM char_inventory WHERE charid = ? AND location = 0 AND slot = 0 AND itemId = ? LIMIT 1",
+                                       charId, static_cast<uint16>(ITEMID::GIL));
+    if (rset && rset->rowsCount() != 0 && rset->next())
+    {
+        return { true, rset->get<uint32>("quantity") };
+    }
+    return { false, 0 };
+}
+
+// The shop handler already inserted this stack. DropItem is the removal 0x028 uses when the recycle bin is off.
+// With the bin on, that packet only moves the piece, and a moved piece is still a grant.
+void takeBack(CCharEntity* PChar, const uint16 item, const uint16 qty, const std::vector<std::pair<uint8, uint32>>& held)
+{
+    if (PChar == nullptr || item == 0 || qty == 0)
+    {
+        return;
+    }
+    bool equipped = false;
+    for (uint8 slot = SLOT_MAIN; slot <= SLOT_BACK; ++slot)
+    {
+        if (const auto* PWorn = PChar->getEquip(static_cast<SLOTTYPE>(slot)); PWorn != nullptr && PWorn->getID() == item)
+        {
+            charutils::UnequipItem(PChar, slot);
+            equipped = true;
+        }
+    }
+    if (equipped)
+    {
+        charutils::SaveCharEquip(PChar);
+    }
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
+    if (PBag == nullptr)
+    {
+        return;
+    }
+    uint8  dropAt = 0xFF;
+    uint32 extra  = 0;
+    for (uint8 at = 1; at <= PBag->GetSize(); ++at)
+    {
+        auto* PItem = PBag->GetItem(at);
+        if (PItem == nullptr || PItem->getID() != item || PItem->getQuantity() == 0)
+        {
+            continue;
+        }
+        uint32 prev = 0;
+        for (const auto& [slot, have] : held)
+        {
+            if (slot == at)
+            {
+                prev = have;
+                break;
+            }
+        }
+        if (PItem->getQuantity() <= prev)
+        {
+            continue;
+        }
+        const auto added = std::min<uint32>(PItem->getQuantity() - prev, qty);
+        // A fresh stack of exactly what was bought, ahead of taking one off an older stack.
+        if (held.empty() && PItem->getQuantity() == qty)
+        {
+            dropAt = at;
+            extra  = added;
+            break;
+        }
+        if (dropAt == 0xFF)
+        {
+            dropAt = at;
+            extra  = added;
+        }
+    }
+    if (dropAt == 0xFF || extra == 0)
+    {
+        return;
+    }
+    charutils::DropItem(PChar, xi::Container::Inventory, dropAt, static_cast<int32>(extra), item);
+}
+
+enum class Charge : uint8
+{
+    NoGil, // memory gil did not drop; the handler did not sell it
+    Lost,  // memory dropped, the gil row did not
+    Kept,
+};
+
+struct Charged
+{
+    Charge kind{ Charge::NoGil };
+    uint32 memory{}; // gil in the bag after the handler, before any put-back
+    bool   found{};
+    uint32 saved{};
+};
+
+// One trip buys several pieces. Each one is kept, oldest dropped when the list is full.
+void rememberCharge(Bot& bot, const uint16 item, const uint16 qty, const uint32 gil, const uint32 cost)
+{
+    if (item == 0 || qty == 0 || cost == 0)
+    {
+        return;
+    }
+    if (bot.paidN >= kPaidCharges)
+    {
+        for (uint8 i = 1; i < kPaidCharges; ++i)
+        {
+            bot.paid[i - 1] = bot.paid[i];
+        }
+        bot.paidN = static_cast<uint8>(kPaidCharges - 1);
+    }
+    bot.paid[bot.paidN++] = PaidCharge{ item, qty, gil, cost, timer::now() };
+}
+
+auto chargeOf(Bot& bot, CCharEntity* PChar, const uint16 item, const uint16 qty, const uint32 before, const std::vector<std::pair<uint8, uint32>>& held) -> Charged
+{
+    Charged out;
+    out.memory = gilOf(PChar);
+    if (out.memory >= before)
+    {
+        return out;
+    }
+    const auto [found, saved] = gilSaved(PChar->id);
+    out.found = found;
+    out.saved = saved;
+    const auto putBack = [&](const uint32 qtyGil)
+    {
+        if (auto* PBag = PChar->getStorage(xi::Container::Inventory); PBag != nullptr)
+        {
+            if (auto* PGil = PBag->GetItem(0); PGil != nullptr && PGil->getID() == static_cast<uint16>(ITEMID::GIL))
+            {
+                PGil->setQuantity(qtyGil);
+            }
+        }
+    };
+    // The row could not be read. Memory has already dropped. Taking the item back would lose both.
+    // Leave the purchase. A reload that puts the old gil back still settles this charge.
+    if (!found)
+    {
+        rememberCharge(bot, item, qty, out.memory, before - out.memory);
+        out.kind = Charge::Kept;
+        return out;
+    }
+    if (saved <= out.memory)
+    {
+        if (saved < out.memory)
+        {
+            putBack(saved);
+        }
+        rememberCharge(bot, item, qty, gilOf(PChar), before - gilOf(PChar));
+        out.kind = Charge::Kept;
+        return out;
+    }
+    putBack(saved);
+    takeBack(PChar, item, qty, held);
+    out.kind = Charge::Lost;
+    return out;
+}
+
 auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 {
     auto& trip = *bot.shop;
@@ -403,6 +579,17 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     uint16     qty    = line.qty;
     const auto stack  = static_cast<uint16>(std::min<uint32>(PItem->getStackSize(), 99));
     qty               = std::min(qty, stack);
+    std::vector<std::pair<uint8, uint32>> held;
+    if (auto* PBag = PChar->getStorage(xi::Container::Inventory); PBag != nullptr)
+    {
+        for (uint8 at = 1; at <= PBag->GetSize(); ++at)
+        {
+            if (const auto* PHave = PBag->GetItem(at); PHave != nullptr && PHave->getID() == line.item)
+            {
+                held.emplace_back(at, PHave->getQuantity());
+            }
+        }
+    }
 
     if (trip.guild)
     {
@@ -462,13 +649,31 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         send(bot, packets, *packet);
     }
 
-    const auto after = gilOf(PChar);
-    if (after < before)
+    const auto charge = chargeOf(bot, PChar, line.item, qty, before, held);
+    if (charge.kind == Charge::Lost)
     {
-        const auto cost = before - after;
+        ShowInfoFmt("bots: {}'s purchase of {} {} from {} did not keep the gil (memory {}, saved {})", bot.name, qty, itemLabel(line.item),
+                    prettyName(trip.npcName), charge.memory, charge.found ? std::to_string(charge.saved) : std::string("none"));
+        if (const auto* PBought = xi::items::lookup(line.item); PBought != nullptr && PBought->isType(ITEM_WEAPON))
+        {
+            bot.weaponTryAt = timer::now() + std::chrono::minutes(1);
+        }
+    }
+    else if (charge.kind == Charge::Kept)
+    {
+        const auto cost = before - gilOf(PChar);
         trip.spent += cost;
         ShowInfoFmt("bots: {} buys {} {} from {} at {} for {}g", bot.name, qty, itemLabel(line.item), prettyName(trip.npcName),
                     zoneLabel(PChar->getZone()), cost);
+        // Equip now. The next tick may already be a zone, and a zone loads whatever char_equip had.
+        if (playerItemsOn())
+        {
+            if (const auto* PBought = xi::items::lookup(line.item); PBought != nullptr && (PBought->isType(ITEM_EQUIPMENT) || PBought->isType(ITEM_WEAPON)))
+            {
+                bot.regear = true;
+                wearOwned(bot, packets, PChar);
+            }
+        }
     }
     ++trip.next;
     if (trip.next >= trip.count)
@@ -566,6 +771,42 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 
 } // namespace
 
+// LoadChar rebuilds gil from the row. A buy whose row matched memory can still come back at the old amount
+// if that write was not visible to the reload. The piece would be free. It is removed instead.
+void settleCharge(Bot& bot, CCharEntity* PChar)
+{
+    if (PChar == nullptr || bot.paidN == 0)
+    {
+        return;
+    }
+    const auto now = timer::now();
+    const auto gil = gilOf(PChar);
+    // Newest first. A gil that matches the amount before one charge undoes that buy and every newer one.
+    int undoFrom = -1;
+    for (int i = static_cast<int>(bot.paidN) - 1; i >= 0; --i)
+    {
+        const auto& charge = bot.paid[static_cast<uint8>(i)];
+        if (charge.item == 0 || charge.cost == 0 || charge.at == timer::time_point{} || now >= charge.at + std::chrono::minutes(3))
+        {
+            break;
+        }
+        if (gil == charge.gil + charge.cost)
+        {
+            undoFrom = i;
+            break;
+        }
+    }
+    if (undoFrom >= 0)
+    {
+        for (uint8 i = static_cast<uint8>(undoFrom); i < bot.paidN; ++i)
+        {
+            takeBack(PChar, bot.paid[i].item, bot.paid[i].qty, {});
+            ShowInfoFmt("bots: {}'s purchase of {} did not keep the {}g across the zone", bot.name, itemLabel(bot.paid[i].item), bot.paid[i].cost);
+        }
+    }
+    bot.paidN = 0;
+}
+
 void loadShopData()
 {
     gByItem.clear();
@@ -581,16 +822,17 @@ void loadShopData()
     ShowInfoFmt("bots: shops: {} vendors, {} offers", std::size(shops::kVendors), std::size(shops::kOffers));
 }
 
-auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, const bool playerWant) -> bool
+auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, const bool playerWant, const bool ownGil, const bool hereOnly) -> bool
 {
     unsold = 0;
     // playerWant is the PLAYER_ITEMS list. SHOPPING stays the gate for every other caller.
+    // ownGil spends the bot's gil. The shop reserve stays in place for every other buy.
     if ((!shoppingOn() && !playerWant) || PChar == nullptr || wants.empty() || bot.shop)
     {
         return false;
     }
 
-    const auto budget = budgetOf(PChar);
+    const auto budget = ownGil ? gilOf(PChar) : budgetOf(PChar);
     if (budget == 0)
     {
         noteNoGil(bot);
@@ -609,6 +851,10 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
     {
         const auto& row = shops::kVendors[vendor];
+        if (hereOnly && static_cast<uint16>(PChar->getZone()) != row.zone)
+        {
+            continue;
+        }
         int         here = 0;
         uint32      sum  = 0;
         bool        ranked = false;
@@ -621,6 +867,11 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
             }
             ranked = true;
             if (!openNow(row))
+            {
+                continue;
+            }
+            // An urgent buy spends the bot's own gil. A dearer copy at a nearer counter does not count when it cannot be paid for.
+            if (ownGil && offer->price > budget)
             {
                 continue;
             }
@@ -726,6 +977,10 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
 
     beginTrip(bot, PChar, static_cast<uint16>(best), false, timer::now());
     auto&       trip = *bot.shop;
+    if (ownGil)
+    {
+        trip.budget = gilOf(PChar);
+    }
     const auto& row  = shops::kVendors[best];
     uint32      left = budget;
     for (const auto& want : wants)
@@ -767,6 +1022,164 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
 auto shopSells(const uint16 itemId) -> bool
 {
     return itemId != 0 && gByItem.contains(itemId);
+}
+
+// Same job, level, and race gate prepare uses. A fishing rod is not a weapon a job fights with.
+auto wearHere(const CItemEquipment* PItem, const uint8 job, const uint8 level, const uint8 race) -> bool
+{
+    if (PItem == nullptr || job == 0)
+    {
+        return false;
+    }
+    return !PItem->hasFlag(xi::ItemFlag::GmOnly) && PItem->getReqLvl() <= level && PItem->getILvl() == 0 && PItem->getRemoveSlotId() == 0 &&
+           (PItem->getJobs() & (1u << (job - 1))) != 0 && PItem->isEquippableByRace(race);
+}
+
+auto skillRank(const xi::SkillType* prefer, const uint8 count, const xi::SkillType skill) -> int
+{
+    for (uint8 i = 0; i < count; ++i)
+    {
+        if (prefer != nullptr && prefer[i] == skill)
+        {
+            return static_cast<int>(i);
+        }
+    }
+    return static_cast<int>(count);
+}
+
+// Best cheap weapon: preferred skill, then this zone, then the home nation, then damage per delay.
+// A lower price, then the nearer counter, breaks a tie. A slightly stronger weapon in another nation does not win.
+auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, const xi::SkillType* prefer, const uint8 preferCount) -> WeaponOffer
+{
+    if (PChar == nullptr || job == 0)
+    {
+        return { 0, "no vendor" };
+    }
+    const auto gil        = gilOf(PChar);
+    const auto race       = PChar->look.race;
+    uint16     bestItem   = 0;
+    int        bestRank   = 100;
+    int        bestTier   = 100;
+    int32      bestScore  = -1;
+    uint32     bestPrice  = 0xFFFFFFFFu;
+    int        bestVendor = 100000000;
+    bool       any        = false;
+    bool       anyOpen    = false;
+    for (const auto& [itemId, shelves] : gByItem)
+    {
+        const auto* PWeapon = xi::items::lookup<CItemWeapon>(itemId);
+        if (PWeapon == nullptr || PWeapon->getDelay() == 0 || (PWeapon->getEquipSlotId() & (1u << SLOT_MAIN)) == 0 || PWeapon->getSkillType() == xi::SkillType::Fishing ||
+            !wearHere(PWeapon, job, level, race))
+        {
+            continue;
+        }
+        const auto rank  = skillRank(prefer, preferCount, PWeapon->getSkillType());
+        const auto score = static_cast<int32>(PWeapon->getDamage() * 100000 / PWeapon->getDelay());
+        for (const auto& shelf : shelves)
+        {
+            const auto& vendor = shops::kVendors[shelf.vendor];
+            const auto& offer  = shops::kOffers[shelf.offer];
+            if (!rankOk(PChar, offer) || offer.price == 0)
+            {
+                continue;
+            }
+            any = true;
+            if (!openNow(vendor))
+            {
+                continue;
+            }
+            anyOpen = true;
+            if (offer.price > gil)
+            {
+                continue;
+            }
+            const auto tier  = vendorTier(PChar, vendor);
+            const auto where = vendorScore(PChar, vendor);
+            const bool better = bestItem == 0 || rank < bestRank ||
+                                (rank == bestRank && (tier < bestTier ||
+                                  (tier == bestTier && (score > bestScore || (score == bestScore && (offer.price < bestPrice || (offer.price == bestPrice && where < bestVendor)))))));
+            if (better)
+            {
+                bestItem   = itemId;
+                bestRank   = rank;
+                bestTier   = tier;
+                bestScore  = score;
+                bestPrice  = offer.price;
+                bestVendor = where;
+            }
+        }
+    }
+    if (bestItem != 0)
+    {
+        return { bestItem, nullptr };
+    }
+    if (!any)
+    {
+        return { 0, "no vendor" };
+    }
+    if (!anyOpen)
+    {
+        return { 0, "vendor closed" };
+    }
+    return { 0, "no gil" };
+}
+
+// Cheapest armour a vendor sells for each empty body slot. One trip buys what a single vendor covers.
+auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
+{
+    std::vector<ShopBuy> wants;
+    if (PChar == nullptr)
+    {
+        return wants;
+    }
+    const auto gil   = gilOf(PChar);
+    const auto job   = static_cast<uint8>(PChar->GetMJob());
+    const auto level = PChar->GetMLevel();
+    const auto race  = PChar->look.race;
+    if (gil == 0 || job == 0)
+    {
+        return wants;
+    }
+    for (const auto slot : { SLOT_HEAD, SLOT_BODY, SLOT_HANDS, SLOT_LEGS, SLOT_FEET, SLOT_WAIST })
+    {
+        if (PChar->getEquip(slot) != nullptr)
+        {
+            continue;
+        }
+        uint16 bestId    = 0;
+        uint32 bestPrice = 0xFFFFFFFFu;
+        int    bestWhere = 100000000;
+        for (const auto& [itemId, shelves] : gByItem)
+        {
+            const auto* PEquip = xi::items::lookup<CItemEquipment>(itemId);
+            if (PEquip == nullptr || dynamic_cast<const CItemWeapon*>(PEquip) != nullptr || (PEquip->getEquipSlotId() & (1u << slot)) == 0 ||
+                !wearHere(PEquip, job, level, race))
+            {
+                continue;
+            }
+            for (const auto& shelf : shelves)
+            {
+                const auto& vendor = shops::kVendors[shelf.vendor];
+                const auto& offer  = shops::kOffers[shelf.offer];
+                if (!openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0 || offer.price > gil)
+                {
+                    continue;
+                }
+                const auto where = vendorScore(PChar, vendor);
+                if (bestId == 0 || offer.price < bestPrice || (offer.price == bestPrice && where < bestWhere))
+                {
+                    bestId    = itemId;
+                    bestPrice = offer.price;
+                    bestWhere = where;
+                }
+            }
+        }
+        if (bestId != 0)
+        {
+            wants.push_back(ShopBuy{ bestId, 1 });
+        }
+    }
+    return wants;
 }
 
 auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const uint16 preferBait) -> bool
@@ -846,12 +1259,15 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         return false;
     }
-    if (PChar == nullptr || PChar->PParty != nullptr || bot.citizen || PChar->isDead())
+    // A weapon buy started while the party is idle in this town keeps going. Any other party cancels the trip.
+    const bool partyTown = PChar != nullptr && bot.shop->partyTown && PChar->PParty != nullptr && PChar->loc.zone != nullptr &&
+                           PChar->getZone() == bot.shop->zone;
+    if (PChar == nullptr || bot.citizen || (PChar != nullptr && PChar->isDead()) || (PChar != nullptr && PChar->PParty != nullptr && !partyTown))
     {
         const char* why = "stopped";
         if (PChar != nullptr && PChar->PParty != nullptr)
         {
-            why = "joined a party";
+            why = bot.shop->partyTown ? "left the town" : "joined a party";
         }
         else if (PChar != nullptr && PChar->isDead())
         {

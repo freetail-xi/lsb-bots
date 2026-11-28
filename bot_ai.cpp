@@ -2762,6 +2762,7 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
         bot.gather.reset();
         bot.nextGather = tick + kGatherRest;
     }
+    bot.wearCheck = true;
 }
 
 // A client ends a cutscene with 0x05B, and that handler drops a HELM offer the script never took.
@@ -7362,6 +7363,7 @@ void leaveParty(Bot& bot, PacketSystem& packets)
     if (bot.entity()->PParty != nullptr)
     {
         leaveOrBreakUp(bot, packets, false);
+        bot.wearCheck = true;
     }
 }
 
@@ -7773,6 +7775,12 @@ auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         }
         bot.wantItem   = 0;
         bot.wantRecipe = 0;
+    }
+
+    // An empty main hand is the want. Jewellery and a mantle were being noted, and bought, ahead of it.
+    if (claimMainWeapon(bot, packets, PChar))
+    {
+        return static_cast<bool>(bot.shop);
     }
 
     uint16 plan[16]{};
@@ -9264,6 +9272,71 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
 
+    // A deadline from an invite that is gone, or from a different player, must not accept the next one at once.
+    if (PChar->InvitePending.entity.UniqueNo == 0 || (bot.weaponJoinFrom != 0 && bot.weaponJoinFrom != PChar->InvitePending.entity.UniqueNo))
+    {
+        bot.weaponJoinBy   = {};
+        bot.weaponJoinFrom = 0;
+    }
+
+    // In a party with nothing to swing. The line is once an hour. An idle town buys from a vendor in that town.
+    // A pending invite is answered first; the walk starts on the tick after that.
+    if (playerItemsOn() && PChar->PParty != nullptr && !mainWeaponReady(PChar))
+    {
+        noteBareWeapon(bot, PChar, "in a party", tick);
+        const bool idle = [&]() -> bool
+        {
+            if (PChar->isDead() || PChar->status != xi::Status::Normal || PChar->isInEvent() || PChar->requestedZoneChange)
+            {
+                return false;
+            }
+            if (PChar->PAI == nullptr || PChar->PAI->IsEngaged() || !PChar->PAI->CanChangeState())
+            {
+                return false;
+            }
+            if (partyBusy(PChar))
+            {
+                return false;
+            }
+            const auto* PLead = PChar->PParty->GetLeader();
+            if (PLead != nullptr && PLead != PChar)
+            {
+                if (PLead->loc.zone == nullptr || PLead->getZone() != PChar->getZone())
+                {
+                    return false;
+                }
+                // think returns before the usual leader-moved update, so measure it here.
+                const float dx = PLead->loc.p.x - bot.leaderLast.x;
+                const float dz = PLead->loc.p.z - bot.leaderLast.z;
+                if (dx * dx + dz * dz >= 0.3f * 0.3f)
+                {
+                    bot.leaderMovedAt = tick;
+                    bot.leaderLast    = PLead->loc.p;
+                    return false;
+                }
+                if (tick - bot.leaderMovedAt < kSettleTime)
+                {
+                    return false;
+                }
+            }
+            else if (PChar->PAI->PathFind != nullptr && PChar->PAI->PathFind->IsFollowingPath())
+            {
+                return false;
+            }
+            return true;
+        }();
+        if (bot.shop && bot.shop->partyTown && !idle)
+        {
+            ShowInfoFmt("bots: {} stops shopping: party is moving", bot.name);
+            bot.shop.reset();
+        }
+        else if (idle && shopWeaponInTown(bot, PChar, tick) && PChar->InvitePending.entity.UniqueNo == 0 && !joinRequest &&
+                 onShopTrip(bot, packets, PChar, tick))
+        {
+            return;
+        }
+    }
+
     if (bot.citizen)
     {
         bot.invites.clear();
@@ -9436,7 +9509,47 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 declineInvite(bot, packets);
                 return;
             }
-            acceptInvite(bot, packets);
+            // No weapon: buy one before a party invite. An alliance invite is already a party, so the weapon gate does not hold it.
+            // A real player's party invite waits two minutes, and a different inviter starts that wait over.
+            // A bot's invite is declined when the buy does not start, so it does not sit forever.
+            if (playerItemsOn() && !mainWeaponReady(PChar) && !allianceInvite)
+            {
+                auto*      PFrom  = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
+                const bool real   = PFrom != nullptr && !isPoolChar(PFrom->id);
+                const auto fromId = PChar->InvitePending.entity.UniqueNo;
+                if (!real)
+                {
+                    if (!holdForWeapon(bot, PChar, tick) && !mainWeaponReady(PChar))
+                    {
+                        bot.weaponJoinBy   = {};
+                        bot.weaponJoinFrom = 0;
+                        declineInvite(bot, packets);
+                    }
+                }
+                else if (bot.weaponJoinBy == timer::time_point{} || bot.weaponJoinFrom != fromId)
+                {
+                    bot.weaponJoinBy   = tick + std::chrono::minutes(2);
+                    bot.weaponJoinFrom = fromId;
+                    holdForWeapon(bot, PChar, tick);
+                }
+                else if (tick < bot.weaponJoinBy)
+                {
+                    holdForWeapon(bot, PChar, tick);
+                }
+                else
+                {
+                    bot.weaponJoinBy   = {};
+                    bot.weaponJoinFrom = 0;
+                    noteBareWeapon(bot, PChar, "party invite", tick);
+                    acceptInvite(bot, packets);
+                }
+            }
+            else
+            {
+                bot.weaponJoinBy   = {};
+                bot.weaponJoinFrom = 0;
+                acceptInvite(bot, packets);
+            }
         }
     }
     else if (joinRequest && (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar))
@@ -10371,6 +10484,27 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             moveToward(PChar, PDead->loc.p, kRaiseRange - 3.0f, tick);
             return;
+        }
+
+        // A free bot with nothing its job can swing buys a weapon before a solo, a farm, or a hunt. MNK and PUP are already ready.
+        if (playerItemsOn() && PChar->PParty == nullptr && !bot.citizen &&
+            (bot.activity == Activity::Solo || bot.activity == Activity::Farm) && !mainWeaponReady(PChar))
+        {
+            stopActivity(bot, tick, "no weapon");
+        }
+        if (playerItemsOn() && PChar->PParty == nullptr && !bot.citizen && (!mainWeaponReady(PChar) || bot.armGear))
+        {
+            if (holdForWeapon(bot, PChar, tick))
+            {
+                if (bot.shop && onShopTrip(bot, packets, PChar, tick))
+                {
+                    return;
+                }
+                if (!mainWeaponReady(PChar) || bot.shop || bot.toStarter || bot.armGear)
+                {
+                    return;
+                }
+            }
         }
 
         // A free bot buys supplies or sells loot before it picks another activity. A party never reaches this.
