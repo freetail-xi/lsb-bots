@@ -59,6 +59,7 @@ struct Hunt
     uint16            index{ 0xFFFF };
     position_t        spot{};
     bool              going{};
+    bool              logged{}; // the hunt line was printed; the walk itself repeats every tick
     bool              allied{};
     bool              sawNm{};
     uint32            focusId{};
@@ -777,7 +778,32 @@ auto replyKind(const std::string& said) -> int
 auto stillLeads(const uint32 leader) -> bool
 {
     auto* PChar = zoneutils::GetChar(leader);
-    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
+    // removeCharFromZone takes the character off every zone list before enterZone
+    // loads the next one. The session still has the old entity, and its party.
+    const bool betweenZones = PChar == nullptr;
+    if (PChar == nullptr)
+    {
+        if (const auto* zoning = missionBot(leader); zoning != nullptr)
+        {
+            PChar = zoning->entity();
+        }
+    }
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    // Zone-in drops PParty until the row is read back. Releasing on that tick
+    // pointHome's the recruit and the next steer walks the party back to Jeuno.
+    // A leftover row is not a party, and a member row is not this character leading.
+    if (PChar->PParty == nullptr)
+    {
+        if (!betweenZones && !partyGapOpen(leader))
+        {
+            return false;
+        }
+        return partyRowLeads(leader);
+    }
+    if (PChar->PParty->GetLeader() != PChar)
     {
         return false;
     }
@@ -1122,6 +1148,16 @@ auto queueYes(std::vector<Bot>& online, const uint32 leader, const std::string& 
 
 } // namespace
 
+auto haremLeading(const uint32 charId) -> bool
+{
+    if (!haremNmOn())
+    {
+        return false;
+    }
+    const auto it = hunts.find(charId);
+    return it != hunts.end() && it->second.index < harem::kNms.size();
+}
+
 void haremTick(sol::state& lua, const timer::time_point tick)
 {
     if (!haremNmOn())
@@ -1402,6 +1438,7 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                 const auto sight = sightOf(PChar, harem::kNms[*picked.index]);
                 hunt.spot      = sight.spot;
                 askPlayers(bot, hunt, harem::kNms[*picked.index], sight);
+                ShowInfoFmt("bots: harem {} picks {} ({})", bot.name, harem::kNms[*picked.index].name, harem::kNms[*picked.index].zoneName);
             }
             else
             {
@@ -1506,6 +1543,12 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                                                           ++sent;
                                                       });
                                });
+    }
+
+    if (hunt.going && !hunt.logged)
+    {
+        hunt.logged = true;
+        ShowInfoFmt("bots: harem {} hunts {} in {}", bot.name, nm.name, nm.zoneName);
     }
 
     if (PChar->getZone() != static_cast<xi::ZoneId>(nm.zone))

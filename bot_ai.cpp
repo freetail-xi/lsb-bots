@@ -8618,6 +8618,106 @@ auto partyRow(const uint32 charId) -> bool
     return rset && rset->rowsCount() > 0;
 }
 
+namespace
+{
+
+struct PartyRowCache
+{
+    bool              hit{};
+    timer::time_point until{};
+};
+
+auto partyRowCache() -> std::map<uint32, PartyRowCache>&
+{
+    static std::map<uint32, PartyRowCache> cached;
+    return cached;
+}
+
+auto partyGaps() -> std::map<uint32, timer::time_point>&
+{
+    static std::map<uint32, timer::time_point> gaps;
+    return gaps;
+}
+
+} // namespace
+
+// A hit is remembered so the zone-in gap is not a query on every later tick.
+// A miss is remembered for a second: a home walk with no row must not SELECT every think.
+auto partyRowRecent(const uint32 charId) -> bool
+{
+    auto&      cached = partyRowCache();
+    const auto now    = timer::now();
+    if (const auto it = cached.find(charId); it != cached.end())
+    {
+        if (now < it->second.until)
+        {
+            return it->second.hit;
+        }
+        cached.erase(it);
+    }
+    const bool hit = partyRow(charId);
+    if (cached.size() > 256)
+    {
+        std::erase_if(cached, [&](const auto& item) { return now >= item.second.until; });
+    }
+    cached[charId] = PartyRowCache{ hit, now + std::chrono::seconds(hit ? 2 : 1) };
+    return hit;
+}
+
+// A member row, or a party that is not the alliance main, is not this character leading.
+auto partyRowLeads(const uint32 charId) -> bool
+{
+    if (charId == 0)
+    {
+        return false;
+    }
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT partyid, allianceid FROM accounts_parties "
+                                "WHERE charid = ? AND (partyflag & ?) != 0 LIMIT 1",
+                                charId, PARTY_LEADER);
+    }());
+    if (!rset || rset->rowsCount() == 0 || !rset->next())
+    {
+        return false;
+    }
+    const auto partyId    = rset->get<uint32>("partyid");
+    const auto allianceId = rset->get<uint32>("allianceid");
+    if (partyId == 0)
+    {
+        return false;
+    }
+    return allianceId == 0 || partyId == allianceId;
+}
+
+void notePartyGap(const uint32 charId)
+{
+    if (charId == 0)
+    {
+        return;
+    }
+    partyGaps()[charId] = timer::now() + std::chrono::seconds(2);
+    // A miss cached on the way out would hide the row that is still there.
+    partyRowCache().erase(charId);
+}
+
+auto partyGapOpen(const uint32 charId) -> bool
+{
+    auto&      gaps = partyGaps();
+    const auto it   = gaps.find(charId);
+    if (it == gaps.end())
+    {
+        return false;
+    }
+    if (timer::now() >= it->second)
+    {
+        gaps.erase(it);
+        return false;
+    }
+    return true;
+}
+
 // !bot <name>: what a bot is up to and why, a line each.
 auto inspect(const Bot& bot) -> std::vector<std::string>
 {
@@ -10727,6 +10827,67 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     return true;
 }
 
+// A recruiter has this name on the invite it is about to send. Zoning them home first
+// is the other half of a recruit yank.
+auto recruitNamed(const std::string& name) -> bool
+{
+    if (name.empty())
+    {
+        return false;
+    }
+    // A miss is remembered for a second. Every idle home walk used to scan recruits
+    // and the online list on every think.
+    static std::map<std::string, timer::time_point> missUntil;
+    const auto                                      now = timer::now();
+    if (const auto it = missUntil.find(name); it != missUntil.end())
+    {
+        if (now < it->second)
+        {
+            return false;
+        }
+        missUntil.erase(it);
+    }
+    for (const auto id : recruitLeaderIds())
+    {
+        const auto* leader = missionBot(id);
+        if (leader == nullptr)
+        {
+            continue;
+        }
+        if (std::ranges::find(leader->invites, name) != leader->invites.end())
+        {
+            return true;
+        }
+    }
+    if (missUntil.size() > 256)
+    {
+        std::erase_if(missUntil, [&](const auto& item) { return now >= item.second; });
+    }
+    missUntil[name] = now + std::chrono::seconds(1);
+    return false;
+}
+
+// Party, recruit, or hunt. The idle home walk does not run for these: that walk
+// against the recruit yank is the (home, recruit) zone loop.
+// A leftover accounts_parties row is not a party. The row holds only for the
+// short window after enterZone, while ReloadParty has not put PParty back.
+auto cohortHomeHeld(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return true;
+    }
+    if (haremLeading(bot.charId) || recruitNamed(bot.name))
+    {
+        return true;
+    }
+    if (!partyGapOpen(PChar->id))
+    {
+        return false;
+    }
+    return partyRowRecent(PChar->id);
+}
+
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
 {
     tickprof::Gap gap;
@@ -12178,6 +12339,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     const bool haremHunt = haremNmOn() && bot.haremBot && PChar->PParty != nullptr;
+    // The camp walks also skip the tick PParty is dropped. haremHunt is false then, and a
+    // leftover headingOut would walk the old camp. A hunt, or a party row in the zone-in
+    // window, is enough. A stale row outside that window is not.
+    const bool haremCamp = haremHunt || (haremNmOn() && bot.haremBot && (haremLeading(bot.charId) || (partyGapOpen(bot.charId) && partyRowRecent(bot.charId))));
     // Same test the idle stand uses: a mob already attacking someone in the party is fought, not walked away from.
     const bool haremAttacked = PTarget != nullptr && inParty(PChar, PTarget->GetBattleTarget());
     if (ownMove && haremHunt && PChar->PParty->GetLeader() == PChar && haremSteer(bot, packets, PChar, tick, haremAttacked))
@@ -12294,23 +12459,29 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // the copy below, after a cast, a rest, a follow, and a fight. The idle stand used to return
     // before either walk, so a Harem bot outside Lower Jeuno never arrived.
     // Under SOLO_BELOW the starter-area trip owns them. Walking home from there loops.
+    // A camp copy with no return clock does not skip this walk. That copy is not a trip.
     const auto soloBelowHome = settings::get<uint32>("bots.SOLO_BELOW");
     const bool skipHome      = bot.toStarter || (soloBelowHome > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelowHome &&
                                                   PChar->loc.zone != nullptr && inStartingArea(PChar->getZone()));
     if (ownMove && !active && bot.playerFollowParty == 0 && !onMe && !skipHome && PChar->PParty == nullptr && botCohort(bot) != 0 && !bot.citizen &&
-        !bot.mission && !bot.hourglass && !bot.bag && !bot.withPlayer && !bot.headingOut && bot.returnUntil == timer::time_point{} && !bot.egFarm &&
-        !bot.egSit && recruitByLeader(bot.charId) == nullptr && PChar->status == xi::Status::Normal && !PChar->isDead() && !PChar->isInEvent() &&
-        !charZoning(PChar) && PChar->PAI != nullptr && PChar->PAI->CanChangeState() && !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr &&
-        !cohortGathered(botCohort(bot), PChar->getZone()))
+        !bot.mission && !bot.hourglass && !bot.bag && !bot.withPlayer && !bot.headingOut && bot.returnUntil == timer::time_point{} &&
+        !bot.partyMeet && !bot.egFarm && !bot.egSit && recruitByLeader(bot.charId) == nullptr && PChar->status == xi::Status::Normal && !PChar->isDead() &&
+        !PChar->isInEvent() && !charZoning(PChar) && PChar->PAI != nullptr && PChar->PAI->CanChangeState() && !PChar->PAI->IsEngaged() &&
+        PChar->loc.zone != nullptr && !cohortGathered(botCohort(bot), PChar->getZone()))
     {
-        if (bot.activity != Activity::None)
+        // A party row, an invite, or a hunt still owns them. Standing idle below
+        // keeps the tick; traveling home here is what recruit yanks back.
+        if (!cohortHomeHeld(bot, PChar))
         {
-            stopActivity(bot, tick, "home city");
-        }
-        if (const auto place = cohortLoginPlace(botCohort(bot)))
-        {
-            travel(PChar, place->zone, place->pos, "home");
-            return;
+            if (bot.activity != Activity::None)
+            {
+                stopActivity(bot, tick, "home city");
+            }
+            if (const auto place = cohortLoginPlace(botCohort(bot)))
+            {
+                travel(PChar, place->zone, place->pos, "home");
+                return;
+            }
         }
     }
 
@@ -12336,7 +12507,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // The leader zones to the copied camp. Members follow, which zones to the leader once the leader is there.
-    if (ownMove && !missionHolds && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() != bot.returnCamp->zone)
+    // A Harem party is on a hunt, or waiting in Jeuno to pick one. The old camp must not pull it back.
+    // haremHunt is false on the tick PParty is dropped, so the guard is haremCamp.
+    if (ownMove && !haremCamp && !missionHolds && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() != bot.returnCamp->zone)
     {
         if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
         {
@@ -12361,8 +12534,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     // In the camp's zone, but not at the spot yet. A wipe return stops at the zone line, above.
     // A subjob focus is the quest mob. Walking to camp here is what dropped that fight.
-    if (ownMove && !subjobFocus && bot.headingOut && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() == bot.returnCamp->zone &&
-        distance(PChar->loc.p, bot.returnCamp->pos) > kHeadOutNear)
+    if (ownMove && !haremCamp && !subjobFocus && bot.headingOut && bot.returnUntil != timer::time_point{} && bot.returnCamp &&
+        PChar->getZone() == bot.returnCamp->zone && distance(PChar->loc.p, bot.returnCamp->pos) > kHeadOutNear)
     {
         if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
         {
@@ -12746,11 +12919,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             PChar->status == xi::Status::Normal && !PChar->isDead() && !PChar->isInEvent() && !charZoning(PChar) &&
             (PChar->PAI == nullptr || !PChar->PAI->IsEngaged()))
         {
+            // In the home city this used to stop the activity before the gathered check.
+            // Leaving it set lets the bot walk the activity out and the home walk bring it back.
             if (bot.activity != Activity::None)
             {
                 stopActivity(bot, tick, "home city");
             }
-            if (!cohortGathered(botCohort(bot), PChar->getZone()))
+            // returnUntil is already unset above, so a camp copy is not a return in progress.
+            // A party meet, a party row in the zone-in window, an invite, or a hunt is not free.
+            // Returning keeps the tick out of the solo camp below. Traveling home is the loop.
+            const bool inHome = cohortGathered(botCohort(bot), PChar->getZone());
+            const bool held   = bot.partyMeet.has_value() || (!inHome && cohortHomeHeld(bot, PChar));
+            if (!held && !inHome)
             {
                 if (const auto place = cohortLoginPlace(botCohort(bot)))
                 {

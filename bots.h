@@ -2315,6 +2315,7 @@ auto haremRoomWaiting(uint32 charId, const std::string& name) -> bool;
 auto haremRoomWaitOver(uint32 charId) -> bool;           // that wait has reached 10 seconds
 void haremClearRoom(uint32 charId);
 auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, bool attacked) -> bool;
+auto haremLeading(uint32 charId) -> bool; // this leader still has a field, HNM, or king hunt
 
 // An active Harem HNM or king walk into `zone` that this character is on: their party or alliance
 // leader owns it, the trip is that hunt (`source` "harem"), or the trip follows that leader.
@@ -2667,6 +2668,16 @@ auto groupedWith(const CCharEntity* PLeader, uint32 charId) -> bool;
 // Any accounts_parties row for this character. groupedWith(self) does not look, and a leftover row
 // still makes the next party insert fail.
 auto partyRow(uint32 charId) -> bool;
+// partyRow, remembered for two seconds after a hit and one second after a miss.
+// A zone-in clears PParty before that row is loaded again. The idle home walk
+// must not treat that gap as free, and it must not SELECT on every later tick.
+auto partyRowRecent(uint32 charId) -> bool;
+// The row has PARTY_LEADER, and partyid == allianceid when the character is in an alliance.
+auto partyRowLeads(uint32 charId) -> bool;
+// enterZone just loaded this character. PParty can stay null until ReloadParty.
+// A party row holds the home walk and stillLeads only until this window closes.
+void notePartyGap(uint32 charId);
+auto partyGapOpen(uint32 charId) -> bool;
 void dropOuting(uint32 charId); // the head-out stored under this leader; cleared when they log out
 
 // MP a healer keeps for an emergency cure. Other spells wait. Cures, -na, and Raise still spend it.
