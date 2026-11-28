@@ -1643,6 +1643,7 @@ struct Bot
     uint16                      bstZone{};       // zone already logged as a BST solo
     uint16                      bstAmmo{};       // ammo worn before Reward swapped in pet food; equipped back after
     bool                        bstFoodOn{};     // pet food was equipped for Reward; the jug goes back on after
+    uint8                       bstCharmHold{};  // wearOwned skips this many passes so a charm piece stays on for the attempt
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
     bool                        poolSpread{};    // this login already applied the pool errand start delay
     uint8                       poolMission{ 255 }; // last mission id this pool bot logged; 255 has not been logged
@@ -2369,10 +2370,13 @@ auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool with
 
 // bot_bst.cpp. BST_SOLO false: bstSoloer is false and the fight hooks do nothing.
 auto bstSoloer(const CCharEntity* PChar) -> bool; // BST main, level 30+, job unlocked, switch on
+auto bstCharmBand(int level) -> std::pair<int, int>; // Decent Challenge through Even Match, level gaps
+auto bstCook(const Bot& bot) -> bool;        // BST_SOLO: Cooking replaces this bot's craft
+auto bstCookReady(const Bot& bot, CCharEntity* PChar) -> bool; // an in-band Cooking recipe is in the bag
 auto cardJobOf(const Bot& bot) -> uint8;          // bot_pool.card_job, read once
 auto bstClaimTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEntity* PTarget, timer::time_point tick) -> bool;
 auto bstUpkeep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
-void noteBstCensus(const Bot& bot, const CCharEntity* PChar, timer::time_point tick);
+void noteBstCensus(const Bot& bot, const CCharEntity* PChar, timer::time_point tick, bool countSolo = true);
 auto bstJugName(const CItem* PAmmo) -> std::string;
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 // True when this character must not talk their way into the party's battlefield. followIn stays put.

@@ -1,6 +1,6 @@
 {
   "name": "beastmasters who solo",
-  "note": "Before the run: bots.BST_SOLO true on the test server. Do not change settings/bots.lua in the repo. About 16 pool bots are already BST, so the solo line should show without a fresh start. Charm, a call, or a miss can take the walk to camp. The census is hourly. unlocks BST needs PLAYER_JOBS or FRESH_START and a pool bot whose card_job is 9 and whose BST bit is still unset; the bots already on BST will not print it. Fishing and Cooking are between solo sessions, so those two lines can take a couple of hours. map.FISHING_ENABLE has to be on.",
+  "note": "Before the run: bots.BST_SOLO true on the test server. Do not change settings/bots.lua in the repo. About 16 pool bots are already BST, so the solo line should show without a fresh start. Charm, a call, or a miss can take the walk to camp. A miss includes the computed percent. The census is hourly and adds how many soloers fished or cooked at any tick of that hour. unlocks BST needs PLAYER_JOBS or FRESH_START and a pool bot whose card_job is 9 and whose BST bit is still unset; the bots already on BST will not print it. Fishing and Cooking are between solo sessions, and Cooking also waits on a crystal drop, so those two lines can take a couple of hours. map.FISHING_ENABLE has to be on.",
   "vars": {},
   "steps": [
     {
@@ -13,14 +13,14 @@
     {
       "name": "it charms, misses, or calls a jug",
       "do": "server_log",
-      "expect": "bots: .+ (charms .+ \\([0-9]+%\\)|charm failed on .+|calls .+)",
+      "expect": "bots: .+ (charms .+ \\([0-9]+%\\)|charm failed on .+ \\([0-9]+%\\)|calls .+)",
       "timeout": 900,
       "on_fail": "continue"
     },
     {
       "name": "the hourly census counts soloers, pets, fishing, and cooking",
       "do": "server_log",
-      "expect": "bots: bst soloers: [0-9]+ online, [0-9]+ with a pet, [0-9]+ fishing, [0-9]+ cooking",
+      "expect": "bots: bst soloers: [0-9]+ online, [0-9]+ with a pet, [0-9]+ fishing, [0-9]+ cooking, fished [0-9]+, cooked [0-9]+ in the last hour",
       "timeout": 3900,
       "on_fail": "continue"
     },

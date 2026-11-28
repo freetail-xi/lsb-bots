@@ -2,10 +2,11 @@
 // Beastmasters who solo. BST_SOLO false: nothing here runs.
 //
 //   A BST main at 30 or higher, with the job unlocked, does not look for a bot party.
-//   It charms a tough mob (the server's own chance), fights easier mobs with Fight,
-//   Sic, or Ready, and lets the pet go before the charm ends. A jug is the fallback
-//   when charm is unsafe or keeps missing. Pet food and, under PLAYER_ITEMS, jugs
-//   are bought. A real player's party still gets a jug, and charm only if asked.
+//   It charms an Even Match or Decent Challenge (the server's own chance), fights
+//   easier mobs with Fight, Sic, or Ready, and lets the pet go before the charm ends.
+//   A jug is the fallback when nothing nearby is worth charming, or a try misses.
+//   Pet food and, under PLAYER_ITEMS, jugs are bought. Charm gear is worn only when
+//   it is already owned. A real player's party still gets a jug, and charm only if asked.
 //
 
 #include "bots.h"
@@ -32,6 +33,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <unordered_set>
 
 namespace bots
 {
@@ -44,8 +46,9 @@ namespace
 using xi::Job;
 
 constexpr uint16 kPetSheep    = 21; // PETID_SHEEP_FAMILIAR. A jug's weapon subskill is this pet id.
-constexpr int    kCharmSafe   = 35; // gap 1 is 47 before CHR; 50 never passed a higher mob. +5 is 35.
-constexpr int    kCharmGiveUp = 3;
+constexpr int    kCharmLand   = 50; // Gauge's "might charm". Below this the attempt usually misses.
+constexpr int    kCharmGiveUp = 1;  // one miss, then a jug. A Tough mob is not attempted at all.
+constexpr float  kCharmLook   = 30.0f; // same look as the hunt, for a better target than the nearest.
 constexpr uint8  kPetHurt     = 55;
 constexpr uint8  kTooWeak     = 25;
 
@@ -211,9 +214,42 @@ auto charmSafe(CCharEntity* PChar, CMobEntity* PMob, const bool ignoreClaim = fa
     {
         return false;
     }
-    const int gap = static_cast<int>(PMob->GetMLevel()) - static_cast<int>(PChar->GetMLevel());
-    // Tough through very tough. An incredibly tough mob is left for a jug, or skipped.
-    return gap >= 1 && gap <= 7 && charmChance(PChar, PMob) >= kCharmSafe;
+    // scripts/globals/exp_difficulty_curve.lua: 160 is Decent Challenge, 200 Even Match, 220 Tough.
+    // A Tough mob is one level up (experience_table.lua) and the dLvl term makes the roll miss.
+    const auto difficulty = charutils::CheckMob(PChar->GetMLevel(), PMob);
+    if (difficulty != EMobDifficulty::DecentChallenge && difficulty != EMobDifficulty::EvenMatch)
+    {
+        return false;
+    }
+    return charmChance(PChar, PMob) >= kCharmLand;
+}
+
+// Highest chance inside the hunt look. The nearest Tough mob is how the old attempts missed.
+auto pickCharm(CCharEntity* PChar) -> CMobEntity*
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return nullptr;
+    }
+    CMobEntity* best       = nullptr;
+    int         bestChance = -1;
+    float       bestDist   = 0.0f;
+    profiledMobs(PChar->loc.zone, [&](CMobEntity* PMob)
+    {
+        if (PMob == nullptr || distance(PChar->loc.p, PMob->loc.p) > kCharmLook || !charmSafe(PChar, PMob))
+        {
+            return;
+        }
+        const int   chance = charmChance(PChar, PMob);
+        const float dist   = distance(PChar->loc.p, PMob->loc.p);
+        if (best == nullptr || chance > bestChance || (chance == bestChance && dist < bestDist))
+        {
+            best       = PMob;
+            bestChance = chance;
+            bestDist   = dist;
+        }
+    });
+    return best;
 }
 
 auto jugOut(CBattleEntity* PPet) -> bool
@@ -320,7 +356,7 @@ auto noteCharmResult(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     }
     else
     {
-        ShowInfoFmt("bots: {} charm failed on {}", bot.name, mob);
+        ShowInfoFmt("bots: {} charm failed on {} ({}%)", bot.name, mob, bot.bstChance);
         if (bot.bstFails < 250)
         {
             ++bot.bstFails;
@@ -331,8 +367,10 @@ auto noteCharmResult(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
             bot.bstJugUntil = tick + std::chrono::minutes(10);
         }
     }
-    bot.bstCharm   = 0;
-    bot.bstCharmAt = {};
+    bot.bstCharm     = 0;
+    bot.bstCharmAt   = {};
+    bot.bstCharmHold = 0;
+    bot.wearCheck    = true;
 }
 
 auto goHome(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
@@ -566,6 +604,97 @@ auto noteZone(Bot& bot, CCharEntity* PChar) -> void
     ShowInfoFmt("bots: {} solos as BST at {}", bot.name, prettyName(PChar->loc.zone->getName()));
 }
 
+// Light Staff and the other CHARM_CHANCE weapons (item_mods 391). Worn only when already owned
+// and the level can equip it. Nothing is bought. The equip lands before the next tick, same as Reward.
+auto wearCharmGear(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
+{
+    // wearOwned is what puts the axe back, and it never runs while PLAYER_ITEMS is off.
+    if (!playerItemsOn())
+    {
+        return false;
+    }
+    const auto job   = static_cast<uint8>(PChar->GetMJob());
+    const auto level = PChar->GetMLevel();
+    const auto race  = PChar->look.race;
+    if (job == 0)
+    {
+        return false;
+    }
+    const CItemEquipment* best      = nullptr;
+    int                   bestMod   = 0;
+    uint8                 bestSlot  = 0;
+    uint8                 bestBag   = 0;
+    uint8                 bestIndex = 0;
+    const auto            consider  = [&](const uint8 bag, const uint8 index, CItem* PItem)
+    {
+        auto* PEquip = dynamic_cast<CItemEquipment*>(PItem);
+        if (PEquip == nullptr || PEquip->isBusy())
+        {
+            return;
+        }
+        const int charm = PEquip->getModifier(xi::Mod::CHARM_CHANCE);
+        if (charm <= bestMod || PEquip->hasFlag(xi::ItemFlag::GmOnly) || PEquip->getReqLvl() > level || PEquip->getILvl() != 0 ||
+            (PEquip->getJobs() & (1u << (job - 1))) == 0 || !PEquip->isEquippableByRace(race))
+        {
+            return;
+        }
+        uint8 slot = 255;
+        for (uint8 at = 0; at < 16; ++at)
+        {
+            if ((PEquip->getEquipSlotId() & (1u << at)) != 0)
+            {
+                slot = at;
+                break;
+            }
+        }
+        if (slot == 255)
+        {
+            return;
+        }
+        const auto* worn    = PChar->getEquip(static_cast<SLOTTYPE>(slot));
+        const auto* wornEq  = dynamic_cast<const CItemEquipment*>(worn);
+        const int   wornMod = wornEq != nullptr ? wornEq->getModifier(xi::Mod::CHARM_CHANCE) : 0;
+        if (charm <= wornMod || (worn != nullptr && worn->getID() == PEquip->getID()))
+        {
+            return;
+        }
+        best      = PEquip;
+        bestMod   = charm;
+        bestSlot  = slot;
+        bestBag   = bag;
+        bestIndex = index;
+    };
+    const xi::Container bags[] = {
+        xi::Container::Inventory, xi::Container::Wardrobe,  xi::Container::Wardrobe2, xi::Container::Wardrobe3, xi::Container::Wardrobe4,
+        xi::Container::Wardrobe5, xi::Container::Wardrobe6, xi::Container::Wardrobe7, xi::Container::Wardrobe8,
+    };
+    for (const auto bag : bags)
+    {
+        auto* PBag = PChar->getStorage(bag);
+        if (PBag == nullptr)
+        {
+            continue;
+        }
+        const uint8 first = bag == xi::Container::Inventory ? 1 : 0;
+        for (uint8 at = first; at <= PBag->GetSize(); ++at)
+        {
+            consider(static_cast<uint8>(bag), at, PBag->GetItem(at));
+        }
+    }
+    if (best == nullptr)
+    {
+        return false;
+    }
+    auto  packet = makePacket<GP_CLI_COMMAND_EQUIP_SET>();
+    auto* gear   = packet->as<GP_CLI_COMMAND_EQUIP_SET>();
+    gear->PropertyItemIndex = bestIndex;
+    gear->EquipKind         = bestSlot;
+    gear->Category          = bestBag;
+    send(bot, packets, *packet);
+    bot.bstCharmHold = 1;
+    return true;
+}
+
 auto tryCharm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CMobEntity* PMob, const timer::time_point tick) -> bool
 {
     auto* PAbility = ability::GetAbility(ABILITY_CHARM);
@@ -593,6 +722,11 @@ auto tryCharm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CMobEntity* P
     {
         return true;
     }
+    // The staff has to be on before the roll. wearOwned would put the axe back on the next pass.
+    if (wearCharmGear(bot, packets, PChar))
+    {
+        return true;
+    }
     const int chance = charmChance(PChar, PMob);
     if (!useJobAbility(bot, packets, ABILITY_CHARM, PMob, tick))
     {
@@ -606,6 +740,35 @@ auto tryCharm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CMobEntity* P
 }
 
 } // namespace
+
+auto bstCharmBand(const int level) -> std::pair<int, int>
+{
+    // Decent Challenge through Even Match. scripts/data/experience_table.lua, base exp 160 through 219.
+    // One level up is 220, which is Tough, in every bracket through 75. The low end is the last
+    // row that is still 160: -3 at 31, -4 at 41, -5 at 51, -6 at 61, -7 at 71.
+    int lo = -2;
+    if (level >= 71)
+    {
+        lo = -7;
+    }
+    else if (level >= 61)
+    {
+        lo = -6;
+    }
+    else if (level >= 51)
+    {
+        lo = -5;
+    }
+    else if (level >= 41)
+    {
+        lo = -4;
+    }
+    else if (level >= 31)
+    {
+        lo = -3;
+    }
+    return { lo, 0 };
+}
 
 auto bstSoloer(const CCharEntity* PChar) -> bool
 {
@@ -693,12 +856,27 @@ auto bstClaimTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEn
         return false;
     }
     noteCharmResult(bot, PChar, tick);
+    // The staff stays on only while this tick is still a charm attempt. Anything else asks for the axe.
+    struct GearGuard
+    {
+        Bot& bot;
+        bool keep{ false };
+        ~GearGuard()
+        {
+            if (!keep && bot.bstCharm == 0 && bot.bstCharmHold > 0)
+            {
+                bot.bstCharmHold = 0;
+                bot.wearCheck    = true;
+            }
+        }
+    } gear{ bot };
     if (PChar->PParty != nullptr && !askedCharm(bot, PChar, tick))
     {
         return false;
     }
     if (bot.bstCharm != 0)
     {
+        gear.keep = true;
         return true;
     }
     if (tooWeak(PChar))
@@ -720,6 +898,7 @@ auto bstClaimTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEn
         {
             ShowInfoFmt("bots: {} releases {}", bot.name, prettyName(PPet->getName()));
         }
+        gear.keep = true;
         return true;
     }
     if (PPet != nullptr && (PTarget == PPet || PTarget->id == PPet->id))
@@ -736,18 +915,22 @@ auto bstClaimTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEn
         return true;
     }
     // The pet got free, or a charm just resisted, and the mob is on the bot.
-    // An easy one is a fight. A tough one is charmed again even though it is claimed, or a jug already in hand.
-    // Walking off or a shop trip leaves the bot in melee range with nothing out.
+    // Even Match and Decent Challenge are at or under the bot, so the old "gap <= 0 means fight"
+    // would have skipped every mob this job is willing to charm. An easy one is still a fight.
+    // A tough one is a jug already in hand. Walking off or a shop trip leaves the bot in melee range.
     if (PPet == nullptr && PMob->GetBattleTarget() == PChar)
     {
+        // Charm on recast, or HP already at the homepoint line: fight. tryCharm would disengage and stand there.
+        if (soloCharm(bot, PChar, tick) && charmSafe(PChar, PMob, true) && !charmCooling(PChar) && PChar->GetHPP() > kTooWeak)
+        {
+            const bool going = tryCharm(bot, packets, PChar, PMob, tick);
+            gear.keep        = going;
+            return going;
+        }
         const int gap = static_cast<int>(PMob->GetMLevel()) - static_cast<int>(PChar->GetMLevel());
         if (gap <= 0)
         {
             return false;
-        }
-        if (soloCharm(bot, PChar, tick) && charmSafe(PChar, PMob, true))
-        {
-            return tryCharm(bot, packets, PChar, PMob, tick);
         }
         if (callHeldJug(bot, packets, PChar, tick))
         {
@@ -776,28 +959,66 @@ auto bstClaimTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEn
     {
         return false;
     }
+    // A party asked for "charm": only their target. pickCharm is the unpartied look.
+    if (PChar->PParty != nullptr)
+    {
+        if (linksNearPlayer(PMob) || leaveForPlayers(PChar, PMob))
+        {
+            bot.focusTarget = 0;
+            bot.nextHunt    = tick + std::chrono::seconds(12);
+            return true;
+        }
+        if (!charmSafe(PChar, PMob))
+        {
+            bot.bstJugUntil = tick + std::chrono::minutes(10);
+            if (buyJug(bot, packets, PChar, tick))
+            {
+                return true;
+            }
+            const auto* PAmmo = PChar->getEquip(SLOT_AMMO);
+            if (PAmmo != nullptr && useJobAbility(bot, packets, ABILITY_CALL_BEAST, PChar, tick))
+            {
+                ShowInfoFmt("bots: {} calls {}", bot.name, bstJugName(PAmmo));
+                return true;
+            }
+            return false;
+        }
+        const bool going = tryCharm(bot, packets, PChar, PMob, tick);
+        gear.keep        = going;
+        return going;
+    }
     if (linksNearPlayer(PMob) || leaveForPlayers(PChar, PMob))
     {
+        if (auto* other = pickCharm(PChar); other != nullptr && other != PMob)
+        {
+            bot.focusTarget = other->id;
+            const bool going = tryCharm(bot, packets, PChar, other, tick);
+            gear.keep        = going;
+            return going;
+        }
         bot.focusTarget = 0;
         bot.nextHunt    = tick + std::chrono::seconds(12);
         return true;
     }
-    if (!charmSafe(PChar, PMob))
+    if (auto* best = pickCharm(PChar))
     {
-        bot.bstJugUntil = tick + std::chrono::minutes(10);
-        if (buyJug(bot, packets, PChar, tick))
-        {
-            return true;
-        }
-        const auto* PAmmo = PChar->getEquip(SLOT_AMMO);
-        if (PAmmo != nullptr && useJobAbility(bot, packets, ABILITY_CALL_BEAST, PChar, tick))
-        {
-            ShowInfoFmt("bots: {} calls {}", bot.name, bstJugName(PAmmo));
-            return true;
-        }
-        return PChar->PParty == nullptr && PAmmo != nullptr;
+        bot.focusTarget = best->id;
+        const bool going = tryCharm(bot, packets, PChar, best, tick);
+        gear.keep        = going;
+        return going;
     }
-    return tryCharm(bot, packets, PChar, PMob, tick);
+    bot.bstJugUntil = tick + std::chrono::minutes(10);
+    if (buyJug(bot, packets, PChar, tick))
+    {
+        return true;
+    }
+    const auto* PAmmo = PChar->getEquip(SLOT_AMMO);
+    if (PAmmo != nullptr && useJobAbility(bot, packets, ABILITY_CALL_BEAST, PChar, tick))
+    {
+        ShowInfoFmt("bots: {} calls {}", bot.name, bstJugName(PAmmo));
+        return true;
+    }
+    return PChar->PParty == nullptr && PAmmo != nullptr;
 }
 
 auto bstUpkeep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
@@ -807,6 +1028,12 @@ auto bstUpkeep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
         return false;
     }
     noteCharmResult(bot, PChar, tick);
+    // Out of the fight without a Charm in flight: the staff was for an attempt that never went out.
+    if (bot.bstCharm == 0 && bot.bstCharmHold > 0)
+    {
+        bot.bstCharmHold = 0;
+        bot.wearCheck    = true;
+    }
     if (PChar->PParty == nullptr)
     {
         noteZone(bot, PChar);
@@ -845,7 +1072,7 @@ auto bstUpkeep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     return false;
 }
 
-void noteBstCensus(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick)
+void noteBstCensus(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick, const bool countSolo)
 {
     if (!bstSoloOn())
     {
@@ -857,10 +1084,12 @@ void noteBstCensus(const Bot& bot, const CCharEntity* PChar, const timer::time_p
     static int               pets   = 0;
     static int               fishing = 0;
     static int               cooking = 0;
-    static int               loggedOnline = 0;
-    static int               loggedPets   = 0;
-    static int               loggedFishing = 0;
-    static int               loggedCooking = 0;
+    static int                     loggedOnline = 0;
+    static int                     loggedPets   = 0;
+    static int                     loggedFishing = 0;
+    static int                     loggedCooking = 0;
+    static std::unordered_set<uint32> fishedHour;
+    static std::unordered_set<uint32> cookedHour;
     if (seenTick != tick)
     {
         loggedOnline  = online;
@@ -869,7 +1098,10 @@ void noteBstCensus(const Bot& bot, const CCharEntity* PChar, const timer::time_p
         loggedCooking = cooking;
         if (seenTick != timer::time_point{} && next != timer::time_point{} && tick >= next)
         {
-            ShowInfoFmt("bots: bst soloers: {} online, {} with a pet, {} fishing, {} cooking", loggedOnline, loggedPets, loggedFishing, loggedCooking);
+            ShowInfoFmt("bots: bst soloers: {} online, {} with a pet, {} fishing, {} cooking, fished {}, cooked {} in the last hour",
+                        loggedOnline, loggedPets, loggedFishing, loggedCooking, fishedHour.size(), cookedHour.size());
+            fishedHour.clear();
+            cookedHour.clear();
             next = tick + std::chrono::hours(1);
         }
         if (next == timer::time_point{})
@@ -882,22 +1114,41 @@ void noteBstCensus(const Bot& bot, const CCharEntity* PChar, const timer::time_p
         fishing  = 0;
         cooking  = 0;
     }
-    if (!bstSoloer(PChar))
+    if (PChar == nullptr)
     {
         return;
     }
-    ++online;
-    if (PChar->PPet != nullptr && PChar->PPet->status != xi::Status::Disappear)
+    // Online is still the level-30 soloers. Fishing is whoever the fish weight sends, including under 30 and a card BST.
+    if (countSolo && bstSoloer(PChar))
     {
-        ++pets;
+        ++online;
+        if (PChar->PPet != nullptr && PChar->PPet->status != xi::Status::Disappear)
+        {
+            ++pets;
+        }
     }
-    if (bot.fishing || bot.activity == Activity::Fish || PChar->isFishing())
+    // The trip, not the cast animation. A pause between casts is still fishing.
+    // Craft counts on the walk to the guild, before the trip object exists.
+    const bool fishingNow = bot.fishing.has_value() || bot.activity == Activity::Fish || PChar->isFishing();
+    const bool cookingNow = (bot.crafting && bot.crafting->craft == static_cast<uint8>(xi::SkillType::Cooking)) ||
+                            bot.activity == Activity::Craft || PChar->isCrafting();
+    if (!fishingNow && !cookingNow)
+    {
+        return;
+    }
+    if (PChar->GetMJob() != xi::Job::BST && cardJobOf(bot) != static_cast<uint8>(xi::Job::BST))
+    {
+        return;
+    }
+    if (fishingNow)
     {
         ++fishing;
+        fishedHour.insert(bot.charId);
     }
-    if (bot.crafting || bot.activity == Activity::Craft || PChar->isCrafting())
+    if (cookingNow)
     {
         ++cooking;
+        cookedHour.insert(bot.charId);
     }
 }
 
