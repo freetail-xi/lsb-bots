@@ -570,7 +570,7 @@ inline constexpr uint8 kBstJob = 9;
 // Bots begin as new players. false leaves every path below as the individual keys set it.
 // On, it forces the player way: no creation at the pool level, no catch-up, no skill cap,
 // no granted spells or Corsair rolls, and the player-items, player-jobs, player-bags, subjob-quest,
-// pool-errands, and move switches below. It also forces NATURAL_MAGIC on. The card is bot_pool.card_*,
+// pool-errands, limit-break, and move switches below. It also forces NATURAL_MAGIC on. The card is bot_pool.card_*,
 // copied once by fresh-start-reset.sql.
 inline auto freshStartOn() -> bool
 {
@@ -598,6 +598,13 @@ inline auto goalsOn() -> bool
 inline auto naturalMagicOn() -> bool
 {
     return freshStartOn() || settingOr<bool>("bots.NATURAL_MAGIC", false);
+}
+
+// Maat's quests, LB1 through LB5. false: no break is walked, and the planner still marks those
+// goals not built yet. FRESH_START forces this on. It does not change main.MAX_LEVEL. There is no LB6.
+inline auto limitBreaksOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.LIMIT_BREAKS", false);
 }
 
 // Offline exp on the next login. FRESH_START forces this off, whatever bots.CATCH_UP says.
@@ -1239,6 +1246,7 @@ struct MissionTrip
     bool              yieldLogged{};   // the paused line for this trip has been printed
     bool              job{};           // a job-unlock quest, not a nation mission
     bool              subjob{};        // The Old Lady or Elder Memories, not a nation mission and not a job unlock
+    bool              lb{};            // a limit break, not a nation mission and not a job unlock
     bool              jobUpdate{};     // send 0x05B update before the event end
     bool              jobUpdated{};    // that update has been sent for the open event
     uint32            jobWin{};        // battlefield win option, when the script reads it
@@ -1432,6 +1440,14 @@ struct Bot
     bool                        subjobStarted{}; // the starts line has been printed
     bool                        subjobNoted{};   // the unlock line has been printed
     timer::time_point           subjobNext{};    // no new subjob check before this
+    uint8                       lbActive{};      // 1-5 while that limit break is the one being walked. 0 when none is
+    uint8                       lbJob{};         // main job that break started on. A continued Maat trip uses this, not the job worn now
+    uint8                       lbBlockLogged{}; // the break whose blocked line was printed for lbReason
+    std::string                 lbReason;        // why the current break is waiting; the planner repeats it
+    std::string                 lbStop;          // stopTrip's reason, when the trip was a limit break
+    timer::time_point           lbBlockUntil{};  // the other card job levels until this
+    uint32                      lbMob{};         // a seal mob already chosen; 0 when the break is not hunting one
+    timer::time_point           lbMobAt{};       // when that mob was chosen
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
     bool                        poolSpread{};    // this login already applied the pool errand start delay
     uint8                       poolMission{ 255 }; // last mission id this pool bot logged; 255 has not been logged
@@ -2106,6 +2122,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, bool
 void prepareGoals(Bot& bot, CCharEntity* PChar, timer::time_point tick);
 void pursueGoalJob(Bot& bot); // takeJob onto the level goal's job, once the bot can change
 auto goalUnlockRuns(const Bot& bot) -> bool; // false while a steered bot's current goal is not an unlock
+auto goalLimitRuns(const Bot& bot) -> bool;   // false while a steered bot's current goal is not a limit break
 auto goalMissionRuns(const Bot& bot) -> bool; // false while appetite or level says to skip nation missions
 
 // bot_hourglass.cpp. True while the errand owns this tick (the bot is walking, talking, or trading).
@@ -2129,6 +2146,7 @@ auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withR
 // from the start of think (bot_ai.cpp, the same arguments as onJobUnlock) and returns when this returns true.
 // think already calls it while SUBJOB_QUEST is on, so the quest runs without the planner.
 auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 // True when this character must not talk their way into the party's battlefield. followIn stays put.
 auto missionHoldsEntry(CCharEntity* PChar) -> bool;

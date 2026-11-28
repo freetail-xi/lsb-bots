@@ -22,7 +22,7 @@ xi.settings.bots =
     -- Bots begin as new players. false: nothing in this switch runs, and the keys below win.
     -- true forces the player way, whatever those keys say: no creation at the pool level,
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
-    -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, MOVE_MISSIONS, MOVE_TOUCH, and MOVE_WARPS treated as on.
+    -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, LIMIT_BREAKS, MOVE_MISSIONS, MOVE_TOUCH, and MOVE_WARPS treated as on.
     -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
     -- NATURAL_MAGIC is forced on. The character wipe is fresh-start-reset.sql, run by hand
     -- with the map stopped. Citizens (the CITIZENS lowest char ids) are not in that wipe.
@@ -40,6 +40,10 @@ xi.settings.bots =
     -- job can cast and does not know is a scroll from the vendor that sells it, or a drop
     -- when no vendor does. FRESH_START forces this on. Blue magic is not a scroll.
     NATURAL_MAGIC  = false,
+    -- Maat's limit breaks, LB1 through LB5 (In Defiant Challenge through Shattering Stars).
+    -- false: nothing in that walk runs. The planner still lists the breaks and logs them not built yet.
+    -- FRESH_START forces this on. It does not change MAX_LEVEL, and it does not walk LB6 or higher.
+    LIMIT_BREAKS   = false,
     ACTIVE_EVERYWHERE = false, -- Test: bots in zones with no real player hunt and fight too, instead of standing idle. Costs tick time
     TICK_PROFILE      = false, -- Once a minute, next to the tick line: ms in idle think, mob walks, pathing, route search, settle, party walks, and bot SQL
 

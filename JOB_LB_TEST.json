@@ -1,0 +1,21 @@
+{
+  "name": "limit breaks LB1 through LB5",
+  "note": "Before the run: LIMIT_BREAKS on. FRESH_START and GOALS can stay off for the alone check. One bot, main job an old job, level exactly 50, genkai exactly 50, main.MAX_LEVEL at least 55. The three LB1 items (1089, 1090, 1088) are already in the bag the player way, or OLDSCHOOL_G1 is off so the ??? clicks build them. Nothing is granted. A second pass with LIMIT_BREAKS off prints none of these lines. Maat is a later pass: level at least 66, genkai exactly 70, job 1-15, a testimony with uses left. The battlefield allows one player.",
+  "vars": {},
+  "steps": [
+    {
+      "name": "the bot starts In Defiant Challenge",
+      "do": "server_log",
+      "expect": "bots: .+ starts limit break 1",
+      "timeout": 600,
+      "on_fail": "stop"
+    },
+    {
+      "name": "the trade raises the cap, or the break waits on a real reason",
+      "do": "server_log",
+      "expect": "bots: .+ limit break 1 done \\(cap 55\\)|bots: .+ limit break 1 blocked \\(.+\\)",
+      "timeout": 14400,
+      "on_fail": "continue"
+    }
+  ]
+}
