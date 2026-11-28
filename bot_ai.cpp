@@ -10352,6 +10352,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     flushInteractions(tick);
     lootPassCensus(tick);
     eventCensus(tick);
+    // Hourly census lines. Up here, above every early return, so an idle server still prints them.
+    notePathCensus(tick);
+    noteGapCensus(tick);
+    noteLoopCensus(tick);
     auto* PChar = bot.entity();
     // A path step last tick can leave a NaN or a huge y. Fix it before a homepoint or a zone-out saves chars.
     repairPosition(PChar, "stood");
@@ -10533,9 +10537,6 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         PChar->PAI->PathFind = makePathFind(PChar);
         ShowInfoFmt("bots: {} got its pathfinder back after a charm", bot.name);
     }
-    notePathCensus(tick);
-    noteGapCensus(tick);
-    noteLoopCensus(tick);
     watchPull(PChar);
 
     // Prices stay up while the bot is still in the zone. Leaving clears them, then the zone change that was waiting runs.
