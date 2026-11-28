@@ -2441,9 +2441,15 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
         noteBazaarStock(bot, which, reason);
     }
     // The next pick waits, so a trip that ends on this tick is not replaced before the think is over.
-    if (bot.nextActivity < tick + kActivityGap)
+    // A casual bot on a level goal waits that same gap again. Hardcore and regular keep the one gap.
+    auto gap = kActivityGap;
+    if (bot.goalSteer && bot.goalLeveling && bot.goalStyle == 0)
     {
-        bot.nextActivity = tick + kActivityGap;
+        gap += kActivityGap;
+    }
+    if (bot.nextActivity < tick + gap)
+    {
+        bot.nextActivity = tick + gap;
     }
     if (bot.gather)
     {
@@ -3993,6 +3999,32 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
     if (bot.supply.source == kSupplyAh && weights.auction > 0 && settingOr<bool>("bots.CRAFT_SUPPLY", false))
     {
         weights.auction += 24;
+    }
+    // GOALS off leaves goalSteer false, and this block does not run.
+    // The main job has to be the goal's job. Until takeJob lands, a capped home job must not
+    // move solo weight onto seeking for a support job that is still level 1.
+    if (bot.goalSteer && bot.goalLeveling && bot.goalJob != 0 && static_cast<uint8>(PChar->GetMJob()) == bot.goalJob)
+    {
+        if (bot.goalStyle == 0)
+        {
+            weights.solo /= 2;
+            weights.farm /= 2;
+        }
+        else if (bot.goalStyle >= 2)
+        {
+            weights.solo *= 2;
+            weights.farm *= 2;
+            weights.fish   = 0;
+            weights.craft  = 0;
+            weights.bazaar = 0;
+        }
+        // Level 10 and up, and not in a party (this roll only runs for a free bot): find a party.
+        // Fish, craft, and gather keep the weights play_style just set.
+        if (bot.goalSeek)
+        {
+            weights.seeking += weights.solo;
+            weights.solo = 0;
+        }
     }
     return weights;
 }
@@ -9179,15 +9211,34 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         return;
     }
+    // The list and the current goal, before the unlock and mission runners and before the activity roll.
+    // GOALS false does not call it. Those runners then behave as they did.
+    if (goalsOn())
+    {
+        prepareGoals(bot, PChar, tick);
+    }
     // A turn-in trip already started. A mission can wait until that shop, synth, or hunt finishes.
     // A job unlock uses the same runner. It goes first, and a job trip is not a nation mission.
-    if (ownMove && playerJobsOn() && onJobUnlock(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && playerJobsOn() && goalUnlockRuns(bot) && onJobUnlock(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
-    if (ownMove && bot.bagSeek == 0 && !(bot.mission && bot.mission->job) && onMission(bot, packets, PChar, hourglassReal, tick))
+    // A steered bot whose appetite gate is closed used to skip onMission entirely, so a nation
+    // trip already in bot.mission was never dropped and pursueGoalJob would not change jobs.
+    // An in-flight trip is cleared here. The gate still refuses to start a new one.
+    if (ownMove && bot.bagSeek == 0 && !(bot.mission && bot.mission->job))
     {
-        return;
+        if (!goalMissionRuns(bot))
+        {
+            if (bot.mission)
+            {
+                dropMissionTrip(bot);
+            }
+        }
+        else if (onMission(bot, packets, PChar, hourglassReal, tick))
+        {
+            return;
+        }
     }
     if (ownMove && !bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
     {
@@ -9824,8 +9875,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
 
         // ACTIVITIES: a free bot keeps one activity. The hunt, in-view gather, and seek below are today's path.
+        // The goal's job is put on before the roll, and only when GOALS is steering. The roll itself is unchanged.
         if (activityOwns(bot, PChar))
         {
+            pursueGoalJob(bot);
             runActivity(bot, packets, PChar, botIds, tick);
             return;
         }

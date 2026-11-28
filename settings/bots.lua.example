@@ -28,6 +28,12 @@ xi.settings.bots =
     -- (the CITIZENS lowest char ids) are not in that wipe. The card is bot_pool.card_job,
     -- card_level, card_subjob, and card_sublevel, copied once from the pool row and capped at 75.
     FRESH_START    = false,
+    -- The card's ladder (starting job, subjob quest, unlocks, limit breaks, Maat, the card's jobs).
+    -- false: nothing in the planner runs, and reviewJob is unchanged.
+    -- On with FRESH_START, the card's two jobs are the job plan and think follows the ladder.
+    -- On without FRESH_START, only GOALS_LOG_BOT prints. The planner never teleports and never grants items or exp.
+    GOALS          = false,
+    GOALS_LOG_BOT  = "", -- That bot's name. Login prints "bots: <name> goal <n>/<total>: <goal>".
     ACTIVE_EVERYWHERE = false, -- Test: bots in zones with no real player hunt and fight too, instead of standing idle. Costs tick time
 
     BOTS_PER_PLAYER_ZONE = 10, -- Bots outside a party kept in every zone a real player is in. 0 turns it off

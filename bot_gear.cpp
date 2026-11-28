@@ -721,33 +721,56 @@ void ensurePlan(Bot& bot, CCharEntity* PChar)
         share = 100;
     }
     const auto home = bot.job != 0 ? bot.job : static_cast<uint8>(PChar->GetMJob());
-    if (bot.plan.ready && bot.plan.share == static_cast<uint8>(share) && bot.plan.home == home)
+    const bool card = freshStartOn() && goalsOn();
+    if (bot.plan.ready && bot.plan.card == card && bot.plan.share == static_cast<uint8>(share) && bot.plan.home == home)
     {
         return;
     }
 
     auto hash = nameHash(bot, PChar->look.race, home);
-    uint8 support = 0;
+    uint8 support  = 0;
+    uint8 startJob = 0;
     // A pool row that names a subjob keeps it. Otherwise the table above.
-    if (const auto rset = db::preparedStmt("SELECT subjob FROM bot_pool WHERE charid = ?", bot.charId); rset && rset->next() && !rset->isNull("subjob"))
+    // start_job is the ladder's third job (WAR for a DRK card). 0 uses the same race default as create.
+    if (const auto rset = db::preparedStmt("SELECT subjob, start_job FROM bot_pool WHERE charid = ?", bot.charId); rset && rset->next())
     {
-        const auto column = rset->get<uint8>("subjob");
-        if (column != 0 && column != home && column < MAX_JOBTYPE && static_cast<xi::Job>(column) != xi::Job::MON)
+        if (!rset->isNull("subjob"))
         {
-            support = column;
+            const auto column = rset->get<uint8>("subjob");
+            if (column != 0 && column != home && column < MAX_JOBTYPE && static_cast<xi::Job>(column) != xi::Job::MON)
+            {
+                support = column;
+            }
         }
+        startJob = rset->get<uint8>("start_job");
     }
     if (support == 0)
     {
         support = pickSupport(hash, home, PChar->look.race);
     }
+    if (card && (startJob < 1 || startJob > 6))
+    {
+        startJob = freshStartJob(home, PChar->look.race);
+    }
 
     JobPlan plan;
     plan.home        = home;
     plan.support     = support;
+    plan.start       = card ? startJob : static_cast<uint8>(0);
     plan.share       = static_cast<uint8>(share);
     plan.neverChange = (hash % 100) < share;
     plan.ready       = true;
+    plan.card        = card;
+    // The card is the home, the support, and the starting job. A random extra would leave the ladder.
+    if (card)
+    {
+        plan.neverChange = false;
+        plan.count       = 0;
+        plan.extra[0]    = 0;
+        plan.extra[1]    = 0;
+        bot.plan         = plan;
+        return;
+    }
     if (!plan.neverChange)
     {
         const bool two = ((hash / 100) % 5) == 0;
@@ -1504,7 +1527,15 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
     }
 
     ensurePlan(bot, PChar);
-    if (bot.plan.neverChange && job != bot.plan.home)
+    if (bot.plan.card)
+    {
+        // The ladder levels the starting job before either card job. It is not an extra.
+        if (job != bot.plan.home && job != bot.plan.support && job != bot.plan.start)
+        {
+            return false;
+        }
+    }
+    else if (bot.plan.neverChange && job != bot.plan.home)
     {
         return false;
     }
@@ -1581,6 +1612,10 @@ auto partyJob(Bot& bot, const uint8 role, const int center, const int lo, const 
         {
             continue;
         }
+        if (bot.plan.card && id != bot.plan.home && id != bot.plan.support && id != bot.plan.start)
+        {
+            continue;
+        }
         const auto level = static_cast<int>(storedLevel(PChar, id));
         if (level <= 0 || (soloBelow > 0 && static_cast<uint32>(level) < soloBelow))
         {
@@ -1644,6 +1679,12 @@ void reviewJob(Bot& bot)
     bot.jobRolledTown = true;
 
     ensurePlan(bot, PChar);
+    // The planner calls takeJob, including back to the home job when nothing is current.
+    // A town roll would pick a job the card does not name.
+    if (bot.plan.card)
+    {
+        return;
+    }
     const auto current       = static_cast<uint8>(PChar->GetMJob());
     const auto homeLevel     = storedLevel(PChar, bot.plan.home);
     const auto supportLevel  = storedLevel(PChar, bot.plan.support);

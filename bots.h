@@ -251,6 +251,13 @@ inline auto freshStartOn() -> bool
     return settingOr<bool>("bots.FRESH_START", false);
 }
 
+// The card's goal list. false: think does not plan, and the job plan is unchanged.
+// On without FRESH_START it can still print GOALS_LOG_BOT. The card steers play only when both are on.
+inline auto goalsOn() -> bool
+{
+    return settingOr<bool>("bots.GOALS", false);
+}
+
 // Offline exp on the next login. FRESH_START forces this off, whatever bots.CATCH_UP says.
 inline auto catchUpOn() -> bool
 {
@@ -469,16 +476,41 @@ struct Place
     position_t pos{};
 };
 
+// One step on the card. The list is the ladder in FS_DESIGN section 3. Woven work (party, fish, missions)
+// is not a step. blockedUntil is the hour a step that cannot run waits before the planner looks again.
+enum class GoalKind : uint8
+{
+    None = 0,
+    Level,
+    Subjob,
+    Unlock,
+    Limit,
+    Maat,
+};
+
+struct GoalStep
+{
+    GoalKind          kind{ GoalKind::None };
+    uint8             job{};
+    uint8             level{}; // level to reach, or the limit-break number (1-4)
+    bool              blockNoted{};
+    timer::time_point blockedUntil{};
+    timer::time_point stalledSince{}; // unlock: when it became current without the runner moving
+};
+
 // Home job, the support job it uses as a sub, and up to two other jobs it will level.
 // Built from the name, race and home job. JOB_NEVER_CHANGE_SHARE is read again when it changes.
+// card: FRESH_START and GOALS. Home and support are the card. count stays 0.
 struct JobPlan
 {
     uint8 home{};
     uint8 support{};
+    uint8 start{}; // card: the ladder's starting job, allowed with home and support
     uint8 extra[2]{};
     uint8 count{};
     bool  neverChange{};
     bool  ready{};
+    bool  card{};
     uint8 share{};
 };
 
@@ -901,6 +933,21 @@ struct Bot
     bool                        regear{};        // main or sub changed; prepare again even when the level did not
     bool                        toStarter{};     // the job it is on is under SOLO_BELOW and it is not in a starting area
     JobPlan                     plan{};          // empty until JOB_CHANGE builds it
+    std::vector<GoalStep>       goals;           // GOALS. Empty until the first think that plans
+    bool                        goalReady{};     // the card has been read this login
+    bool                        goalListed{};    // GOALS_LOG_BOT already printed the full list this login
+    bool                        goalSteer{};     // FRESH_START and GOALS: this tick's goal may change play
+    bool                        goalLeveling{};  // the current goal is a level goal. Activity weights read this
+    bool                        goalSeek{};      // that level goal is at or past SOLO_BELOW: find a party
+    bool                        goalMission{};   // appetite and level say the nation runner may take this tick
+    bool                        goalMissionNoted{};
+    bool                        goalBagNoted{};
+    GoalKind                    goalKind{ GoalKind::None };
+    uint8                       goalJob{};       // level or unlock job the current goal names
+    uint8                       goalAt{ 0xFF };  // index in goals. 0xFF when there is no current goal
+    uint8                       goalLoggedAt{ 0xFF };
+    uint8                       goalStyle{ 1 };  // play_style 0 casual, 1 regular, 2 hardcore. NULL reads as regular
+    uint8                       goalAppetite{ 2 }; // 0 none, 1 some (1-1 through 1-3), 2 all
     position_t                  home{};          // where it logged in, for idle wandering
     bool                        citizen{};       // townsfolk: one city, no parties, hunts, or camps
     bool                        keyBot{};        // Keystone group (cohort 1). Ignored while KEY_BOTS is off
@@ -1502,6 +1549,12 @@ auto catchUp(Bot& bot) -> uint8;                  // levels gained while away; 0
 // bot_ai.cpp
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, bool active, timer::time_point tick);
 
+// bot_goals.cpp. GOALS false: prepareGoals is not called, and the two gates stay open.
+void prepareGoals(Bot& bot, CCharEntity* PChar, timer::time_point tick);
+void pursueGoalJob(Bot& bot); // takeJob onto the level goal's job, once the bot can change
+auto goalUnlockRuns(const Bot& bot) -> bool; // false while a steered bot's current goal is not an unlock
+auto goalMissionRuns(const Bot& bot) -> bool; // false while appetite or level says to skip nation missions
+
 // bot_hourglass.cpp. True while the errand owns this tick (the bot is walking, talking, or trading).
 auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 auto hourglassFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
@@ -1892,6 +1945,7 @@ void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out); // 16 slots. P
 void prepare(Bot& bot, sol::state& lua);
 void restock(Bot& bot, sol::state& lua, timer::time_point tick);
 void sortBags(Bot& bot, PacketSystem& packets, timer::time_point tick);
+auto freshStartJob(uint8 cardJob, uint8 race) -> uint8; // jobs 1-6, or the race default for an advanced card
 void reviewJob(Bot& bot); // a login, or the first stop of a stay in town. No-op when JOB_CHANGE is false
 // 0 tank, 1 healer, 2 support. A leveled job that fills it and the band, or 0 when the bot should not change.
 auto partyJob(Bot& bot, uint8 role, int center, int lo, int hi) -> uint8;

@@ -1,0 +1,827 @@
+//
+// Goal planner. The card is the ladder: a starting job, the subjob quest, the card's
+// unlocks, the genkai breaks, then those jobs' levels. One current goal, and the call
+// is code that already exists (takeJob, the job runner, the mission runner, the activity roll).
+// A step with no runner is blocked for an hour, logged once, and the next goal that can
+// still be done becomes current. Nothing here fights, shops, talks, teleports, or grants.
+//
+
+#include "bots.h"
+
+#include "common/database.h"
+#include "common/logging.h"
+#include "common/settings.h"
+#include "common/xirand.h"
+
+#include "map/entities/char_entity.h"
+#include "map/item_container.h"
+#include "map/items.h"
+
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <string>
+#include <string_view>
+
+#include <fmt/format.h>
+
+namespace bots
+{
+
+namespace
+{
+
+auto jobAbbr(const uint8 job) -> const char*
+{
+    static constexpr std::array<const char*, 23> names = {
+        "", "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD", "DRK", "BST", "BRD", "RNG",
+        "SAM", "NIN", "DRG", "SMN", "BLU", "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
+    };
+    return job < names.size() && names[job][0] != '\0' ? names[job] : "??";
+}
+
+// Same mapping as freshStartJob in bot_pool.cpp. Used when start_job is still 0.
+auto startJobFor(const uint8 cardJob, const uint8 race) -> uint8
+{
+    if (cardJob >= 1 && cardJob <= 6)
+    {
+        return cardJob;
+    }
+    const bool galka = race == 8;
+    switch (cardJob)
+    {
+        case 7:
+        case 13:
+        case 22:
+            return 1;
+        case 8:
+        case 9:
+        case 12:
+        case 14:
+        case 16:
+        case 18:
+            return galka ? static_cast<uint8>(2) : static_cast<uint8>(1);
+        case 10:
+        case 17:
+        case 20:
+        case 21:
+            return 5;
+        case 11:
+        case 19:
+            return 6;
+        case 15:
+            return 4;
+        default:
+            return 1;
+    }
+}
+
+// Same support table and pick as bot_gear.cpp. A NULL subjob stays in step with ensurePlan
+// even when that plan has not been built yet this login.
+struct SupportOptions
+{
+    uint8 job[3]{};
+    uint8 count{};
+};
+
+auto supportRow(const xi::Job a, const xi::Job b = xi::Job::NONE, const xi::Job c = xi::Job::NONE) -> SupportOptions
+{
+    SupportOptions out;
+    out.job[out.count++] = static_cast<uint8>(a);
+    if (b != xi::Job::NONE)
+    {
+        out.job[out.count++] = static_cast<uint8>(b);
+    }
+    if (c != xi::Job::NONE)
+    {
+        out.job[out.count++] = static_cast<uint8>(c);
+    }
+    return out;
+}
+
+auto supportOptions(const uint8 home) -> SupportOptions
+{
+    switch (static_cast<xi::Job>(home))
+    {
+        case xi::Job::WAR: return supportRow(xi::Job::NIN, xi::Job::SAM, xi::Job::THF);
+        case xi::Job::MNK: return supportRow(xi::Job::WAR, xi::Job::NIN, xi::Job::THF);
+        case xi::Job::WHM: return supportRow(xi::Job::BLM, xi::Job::RDM);
+        case xi::Job::BLM: return supportRow(xi::Job::RDM, xi::Job::WHM);
+        case xi::Job::RDM: return supportRow(xi::Job::WHM, xi::Job::BLM, xi::Job::NIN);
+        case xi::Job::THF: return supportRow(xi::Job::NIN, xi::Job::WAR);
+        case xi::Job::PLD: return supportRow(xi::Job::WAR, xi::Job::NIN);
+        case xi::Job::DRK: return supportRow(xi::Job::SAM, xi::Job::WAR);
+        case xi::Job::BST: return supportRow(xi::Job::NIN, xi::Job::WAR);
+        case xi::Job::BRD: return supportRow(xi::Job::WHM);
+        case xi::Job::RNG: return supportRow(xi::Job::NIN, xi::Job::SAM, xi::Job::WAR);
+        case xi::Job::SAM: return supportRow(xi::Job::WAR, xi::Job::THF, xi::Job::NIN);
+        case xi::Job::NIN: return supportRow(xi::Job::WAR, xi::Job::THF);
+        case xi::Job::DRG: return supportRow(xi::Job::SAM, xi::Job::WAR);
+        case xi::Job::SMN: return supportRow(xi::Job::RDM, xi::Job::WHM);
+        case xi::Job::BLU: return supportRow(xi::Job::NIN, xi::Job::WAR);
+        case xi::Job::COR: return supportRow(xi::Job::NIN, xi::Job::WHM);
+        case xi::Job::PUP: return supportRow(xi::Job::WAR, xi::Job::WHM);
+        case xi::Job::DNC: return supportRow(xi::Job::NIN, xi::Job::WAR);
+        case xi::Job::SCH: return supportRow(xi::Job::RDM, xi::Job::WHM);
+        case xi::Job::GEO: return supportRow(xi::Job::WHM, xi::Job::RDM);
+        case xi::Job::RUN: return supportRow(xi::Job::WAR, xi::Job::SAM);
+        default: return supportRow(xi::Job::WAR);
+    }
+}
+
+auto raceFavors(const uint8 race, const uint8 job) -> bool
+{
+    const auto id = static_cast<xi::Job>(job);
+    switch (race)
+    {
+        case 3:
+        case 4: return id == xi::Job::WAR || id == xi::Job::PLD || id == xi::Job::DRG || id == xi::Job::WHM || id == xi::Job::RDM;
+        case 5:
+        case 6: return id == xi::Job::BLM || id == xi::Job::WHM || id == xi::Job::RDM || id == xi::Job::SMN;
+        case 7: return id == xi::Job::THF || id == xi::Job::NIN || id == xi::Job::RNG || id == xi::Job::WAR;
+        case 8: return id == xi::Job::WAR || id == xi::Job::MNK || id == xi::Job::DRK || id == xi::Job::SAM;
+        default: return false;
+    }
+}
+
+auto nameHash(const Bot& bot, const uint8 race, const uint8 home) -> uint32
+{
+    uint32 hash = 2166136261u;
+    for (const char ch : bot.name)
+    {
+        hash ^= static_cast<uint8>(std::tolower(static_cast<unsigned char>(ch)));
+        hash *= 16777619u;
+    }
+    hash ^= static_cast<uint32>(race) + 0x9E3779B9u + (hash << 6) + (hash >> 2);
+    hash ^= static_cast<uint32>(home) + 0x9E3779B9u + (hash << 6) + (hash >> 2);
+    return hash;
+}
+
+auto pickSupport(const uint32 hash, const uint8 home, const uint8 race) -> uint8
+{
+    const auto options = supportOptions(home);
+    if (options.count == 0)
+    {
+        return static_cast<uint8>(xi::Job::WAR);
+    }
+    if ((hash % 4) != 0)
+    {
+        for (uint8 i = 0; i < options.count; ++i)
+        {
+            if (raceFavors(race, options.job[i]))
+            {
+                return options.job[i];
+            }
+        }
+    }
+    return options.job[hash % options.count];
+}
+
+struct Card
+{
+    uint8       home{};
+    uint8       homeLevel{};
+    uint8       support{};
+    uint8       subLevel{};
+    uint8       start{};
+    uint8       style{ 1 };
+    std::string personality;
+};
+
+auto goalLabel(const GoalStep& step) -> std::string
+{
+    switch (step.kind)
+    {
+        case GoalKind::Level:
+            return fmt::format("{} to {}", jobAbbr(step.job), step.level);
+        case GoalKind::Subjob:
+            return "subjob quest";
+        case GoalKind::Unlock:
+            return fmt::format("unlock {}", jobAbbr(step.job));
+        case GoalKind::Limit:
+            return fmt::format("limit break {}", step.level);
+        case GoalKind::Maat:
+            return "Maat";
+        default:
+            return "goal";
+    }
+}
+
+auto loggingBot(const Bot& bot) -> bool
+{
+    const auto name = settingOr<std::string>("bots.GOALS_LOG_BOT", std::string{});
+    if (name.empty())
+    {
+        return false;
+    }
+    return lowerCase(name) == lowerCase(bot.name);
+}
+
+auto genkaiOf(const CCharEntity* PChar) -> uint8
+{
+    return PChar->jobs.genkai == 0 ? static_cast<uint8>(50) : PChar->jobs.genkai;
+}
+
+auto jobOpen(const CCharEntity* PChar, const uint8 job) -> bool
+{
+    return job > 0 && job < MAX_JOBTYPE && (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;
+}
+
+// PLD through SMN have rows in ju::kSteps. The seven after that, and the subjob quest, and the
+// limit breaks, do not. A pool bot is not walked by onJobUnlock either.
+auto unlockHasRunner(const Bot& bot, const uint8 job) -> bool
+{
+    return job >= 7 && job <= 15 && endgameBot(bot);
+}
+
+auto stepDone(const CCharEntity* PChar, const GoalStep& step) -> bool
+{
+    switch (step.kind)
+    {
+        case GoalKind::Level:
+            return step.job > 0 && step.job < MAX_JOBTYPE && PChar->jobs.job[step.job] >= step.level;
+        case GoalKind::Subjob:
+            return (PChar->jobs.unlocked & 1u) != 0;
+        case GoalKind::Unlock:
+            return jobOpen(PChar, step.job);
+        case GoalKind::Limit:
+        {
+            static constexpr std::array<uint8, 5> need = { 0, 55, 60, 65, 70 };
+            if (step.level < 1 || step.level > 4)
+            {
+                return false;
+            }
+            return genkaiOf(PChar) >= need[step.level];
+        }
+        case GoalKind::Maat:
+            return genkaiOf(PChar) >= 75;
+        default:
+            return true;
+    }
+}
+
+// The job is unlocked and still under the cap, so a kill can move this level goal.
+auto canLevel(const CCharEntity* PChar, const GoalStep& step) -> bool
+{
+    return step.kind == GoalKind::Level && jobOpen(PChar, step.job) && PChar->jobs.job[step.job] < genkaiOf(PChar);
+}
+
+auto missingRunner(const Bot& bot, const GoalStep& step) -> bool
+{
+    switch (step.kind)
+    {
+        case GoalKind::Subjob:
+        case GoalKind::Limit:
+        case GoalKind::Maat:
+            return true;
+        case GoalKind::Unlock:
+            return !unlockHasRunner(bot, step.job);
+        default:
+            return false;
+    }
+}
+
+// The job runner parks for an hour on no source. A 30 second poll is not that wait.
+auto runnerParked(const Bot& bot, const timer::time_point tick) -> bool
+{
+    return bot.jobNext != timer::time_point{} && tick + std::chrono::minutes(30) < bot.jobNext;
+}
+
+// An unlock that never leaves the short poll, or never touches jobNext, is not progress.
+// Half an hour of that blocks the step so a later level goal can run.
+constexpr auto kUnlockStall = std::chrono::minutes(30);
+
+void blockStep(Bot& bot, GoalStep& step, const std::string& reason, const timer::time_point until)
+{
+    step.blockedUntil = until;
+    if (step.blockNoted)
+    {
+        return;
+    }
+    step.blockNoted = true;
+    const auto label = goalLabel(step);
+    noteEvent(bot, fmt::format("goal blocked: {}", label));
+    if (loggingBot(bot))
+    {
+        ShowInfoFmt("bots: {} goal blocked: {} ({})", bot.name, label, reason);
+    }
+}
+
+void noteGap(Bot& bot, bool& noted, const char* what)
+{
+    if (noted)
+    {
+        return;
+    }
+    noted = true;
+    noteEvent(bot, fmt::format("goal blocked: {}", what));
+    if (loggingBot(bot))
+    {
+        ShowInfoFmt("bots: {} goal blocked: {} (not built yet: {})", bot.name, what, what);
+    }
+}
+
+auto craftLife(const std::string& text) -> bool
+{
+    const auto lower = lowerCase(text);
+    // Whole words. "craft" is not "crafty", and "cook" is not "cookie".
+    return saysPhrase(lower, { "blacksmith", "goldsmith", "smith", "craft", "crafter", "crafting", "fisher", "fishing",
+                               "weaver", "alchemy", "alchemist", "cook", "cooking", "carpenter", "leather", "tanner",
+                               "gather", "gatherer", "gathering" });
+}
+
+auto nationLife(const std::string& text) -> bool
+{
+    const auto lower = lowerCase(text);
+    // "nation" sits inside "determination". Only the word, or its plural, counts.
+    return saysPhrase(lower, { "nation", "nations", "mission", "missions" });
+}
+
+// 0 none, 1 some (nation 1-1 through 1-3), 2 all.
+// Casual starts at some. Regular and hardcore start at all. A crafter or blacksmith
+// steps down one, so a regular smith does the early missions and skips the rest, and a
+// casual smith skips the line. "nation" or "mission" in the text steps back up one.
+// keyRole is tank, healer, support, or damage. None of those is a crafter, so the
+// personality is what changes the number. The card job is only the ladder.
+auto appetiteOf(const uint8 style, const std::string& personality) -> uint8
+{
+    uint8 appetite = style == 0 ? static_cast<uint8>(1) : static_cast<uint8>(2);
+    if (craftLife(personality) && appetite > 0)
+    {
+        --appetite;
+    }
+    if (nationLife(personality) && appetite < 2)
+    {
+        ++appetite;
+    }
+    return appetite;
+}
+
+auto earlyMissions(const CCharEntity* PChar) -> bool
+{
+    const auto nation = static_cast<uint8>(PChar->profile.nation);
+    if (nation > 2)
+    {
+        return true;
+    }
+    return !PChar->m_missionLog[nation].complete[2];
+}
+
+auto freeSlots(CCharEntity* PChar) -> int
+{
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    return bag != nullptr ? static_cast<int>(bag->GetFreeSlotsCount()) : -1;
+}
+
+void addStep(std::vector<GoalStep>& goals, const GoalKind kind, const uint8 job, uint8 level)
+{
+    if (kind == GoalKind::Level)
+    {
+        if (job == 0 || level == 0)
+        {
+            return;
+        }
+        if (level > 75)
+        {
+            level = 75;
+        }
+        for (const auto& have : goals)
+        {
+            if (have.kind == GoalKind::Level && have.job == job && have.level == level)
+            {
+                return;
+            }
+        }
+    }
+    goals.push_back(GoalStep{ kind, job, level, false, {} });
+}
+
+// Genkai starts at 50. A card at or under 75 stops there. LB1 is only once the job is 50,
+// and Maat is only when the card level needs the cap at 75.
+void addLevelPath(std::vector<GoalStep>& goals, const uint8 job, uint8 target)
+{
+    if (job == 0 || target == 0)
+    {
+        return;
+    }
+    if (target > 75)
+    {
+        target = 75;
+    }
+    if (target <= 50)
+    {
+        addStep(goals, GoalKind::Level, job, target);
+        return;
+    }
+    addStep(goals, GoalKind::Level, job, 50);
+    addStep(goals, GoalKind::Limit, job, 1);
+    if (target <= 55)
+    {
+        addStep(goals, GoalKind::Level, job, target);
+        return;
+    }
+    addStep(goals, GoalKind::Level, job, 55);
+    addStep(goals, GoalKind::Limit, job, 2);
+    if (target <= 60)
+    {
+        addStep(goals, GoalKind::Level, job, target);
+        return;
+    }
+    addStep(goals, GoalKind::Level, job, 60);
+    addStep(goals, GoalKind::Limit, job, 3);
+    if (target <= 65)
+    {
+        addStep(goals, GoalKind::Level, job, target);
+        return;
+    }
+    addStep(goals, GoalKind::Level, job, 65);
+    addStep(goals, GoalKind::Limit, job, 4);
+    if (target <= 70)
+    {
+        addStep(goals, GoalKind::Level, job, target);
+        return;
+    }
+    addStep(goals, GoalKind::Level, job, 66);
+    addStep(goals, GoalKind::Maat, job, 0);
+    addStep(goals, GoalKind::Level, job, target);
+}
+
+auto loadCard(Bot& bot, CCharEntity* PChar) -> Card
+{
+    Card card;
+    const auto rset = db::preparedStmt("SELECT card_job, card_level, card_subjob, card_sublevel, start_job, play_style, "
+                                       "job, level, subjob, personality FROM bot_pool WHERE charid = ?",
+                                       bot.charId);
+    if (!rset || !rset->next())
+    {
+        return card;
+    }
+
+    const auto columnJob = rset->get<uint8>("job");
+    const bool haveCard  = !rset->isNull("card_job") && rset->get<uint8>("card_job") != 0;
+    if (haveCard)
+    {
+        card.home      = rset->get<uint8>("card_job");
+        card.homeLevel = rset->get<uint8>("card_level");
+        if (!rset->isNull("card_subjob"))
+        {
+            card.support = rset->get<uint8>("card_subjob");
+        }
+        if (!rset->isNull("card_sublevel"))
+        {
+            card.subLevel = rset->get<uint8>("card_sublevel");
+        }
+        else
+        {
+            card.subLevel = static_cast<uint8>(card.homeLevel / 2);
+        }
+    }
+    else
+    {
+        card.home      = columnJob != 0 ? columnJob : bot.job;
+        card.homeLevel = rset->get<uint8>("level");
+        if (!rset->isNull("subjob"))
+        {
+            card.support = rset->get<uint8>("subjob");
+        }
+        card.subLevel = static_cast<uint8>(card.homeLevel / 2);
+    }
+    if (card.home == 0)
+    {
+        card.home = bot.job;
+    }
+    if (card.homeLevel > 75)
+    {
+        card.homeLevel = 75;
+    }
+    if (card.subLevel > 75)
+    {
+        card.subLevel = 75;
+    }
+    if (card.support == card.home || card.support >= MAX_JOBTYPE || static_cast<xi::Job>(card.support) == xi::Job::MON)
+    {
+        card.support = 0;
+    }
+    if (card.support == 0)
+    {
+        if (bot.plan.ready && bot.plan.home == card.home && bot.plan.support != 0 && bot.plan.support != card.home)
+        {
+            card.support = bot.plan.support;
+        }
+        else
+        {
+            card.support = pickSupport(nameHash(bot, PChar->look.race, card.home), card.home, PChar->look.race);
+        }
+    }
+
+    const auto start = rset->get<uint8>("start_job");
+    card.start       = start >= 1 && start <= 6 ? start : startJobFor(card.home, PChar->look.race);
+    if (!rset->isNull("play_style"))
+    {
+        const auto style = rset->get<uint8>("play_style");
+        card.style       = style <= 2 ? style : static_cast<uint8>(1);
+    }
+    else
+    {
+        // catchUp rolls this once. FRESH_START makes catchUp return before that roll.
+        card.style = xirand::GetRandomNumber<uint8>(3);
+        if (!db::preparedStmt("UPDATE bot_pool SET play_style = ? WHERE charid = ? AND play_style IS NULL", card.style, bot.charId))
+        {
+            ShowErrorFmt("bots: could not store {}'s play style", bot.name);
+        }
+    }
+    if (!rset->isNull("personality"))
+    {
+        card.personality = rset->get<std::string>("personality");
+    }
+    return card;
+}
+
+void buildGoals(std::vector<GoalStep>& goals, const Card& card)
+{
+    if (card.home == 0 || card.homeLevel == 0 || card.start == 0)
+    {
+        return;
+    }
+    const auto subquest    = settings::get<uint8>("main.SUBJOB_QUEST_LEVEL");
+    const auto advanced    = settings::get<uint8>("main.ADVANCED_JOB_LEVEL");
+    const bool unlockHome  = card.home >= 7 && card.home < MAX_JOBTYPE;
+    const bool unlockSub   = card.support >= 7 && card.support != card.home && card.subLevel > 0;
+    const bool needsUnlock = unlockHome || unlockSub;
+    const bool wantSub     = subquest > 0 && (card.homeLevel >= subquest || needsUnlock);
+
+    if (wantSub)
+    {
+        addStep(goals, GoalKind::Level, card.start, subquest);
+        addStep(goals, GoalKind::Subjob, 0, 0);
+    }
+    if (needsUnlock && advanced > subquest)
+    {
+        addStep(goals, GoalKind::Level, card.start, advanced);
+    }
+    if (unlockHome)
+    {
+        addStep(goals, GoalKind::Unlock, card.home, 0);
+    }
+    if (unlockSub)
+    {
+        addStep(goals, GoalKind::Unlock, card.support, 0);
+    }
+    addLevelPath(goals, card.home, card.homeLevel);
+    if (card.support != 0 && card.support != card.home && card.subLevel > 0)
+    {
+        addLevelPath(goals, card.support, card.subLevel);
+    }
+}
+
+// The forward walk found nothing that can run. The last level step that can still gain a
+// level stays current, so a blocked break does not drop the bot off the ladder.
+auto fallbackLevel(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick) -> uint8
+{
+    uint8 found = 0xFF;
+    for (std::size_t i = 0; i < bot.goals.size(); ++i)
+    {
+        const auto& step = bot.goals[i];
+        if (step.kind != GoalKind::Level || stepDone(PChar, step) || tick < step.blockedUntil || !canLevel(PChar, step))
+        {
+            continue;
+        }
+        found = static_cast<uint8>(i);
+    }
+    return found;
+}
+
+auto chooseGoal(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const bool steer) -> uint8
+{
+    if (!steer)
+    {
+        for (std::size_t i = 0; i < bot.goals.size(); ++i)
+        {
+            if (!stepDone(PChar, bot.goals[i]))
+            {
+                return static_cast<uint8>(i);
+            }
+        }
+        return 0xFF;
+    }
+
+    for (std::size_t i = 0; i < bot.goals.size(); ++i)
+    {
+        auto& step = bot.goals[i];
+        if (stepDone(PChar, step))
+        {
+            continue;
+        }
+        if (tick < step.blockedUntil)
+        {
+            continue;
+        }
+        if (step.kind == GoalKind::Unlock && unlockHasRunner(bot, step.job) && runnerParked(bot, tick))
+        {
+            step.stalledSince = {};
+            blockStep(bot, step, "no source", bot.jobNext);
+            continue;
+        }
+        if (missingRunner(bot, step))
+        {
+            blockStep(bot, step, fmt::format("not built yet: {}", goalLabel(step)), tick + std::chrono::hours(1));
+            continue;
+        }
+        if (step.kind == GoalKind::Level && !canLevel(PChar, step))
+        {
+            continue;
+        }
+        // A repeating short wait, or a return that never sets jobNext, used to hold this unlock forever.
+        if (step.kind == GoalKind::Unlock && unlockHasRunner(bot, step.job))
+        {
+            const bool moving = bot.mission && bot.mission->job;
+            if (moving)
+            {
+                step.stalledSince = {};
+            }
+            else if (step.stalledSince == timer::time_point{})
+            {
+                step.stalledSince = tick;
+            }
+            else if (tick >= step.stalledSince + kUnlockStall)
+            {
+                step.stalledSince = {};
+                blockStep(bot, step, "not progressing", tick + std::chrono::hours(1));
+                continue;
+            }
+        }
+        return static_cast<uint8>(i);
+    }
+    return fallbackLevel(bot, PChar, tick);
+}
+
+void logGoals(Bot& bot)
+{
+    if (!loggingBot(bot) || bot.goals.empty())
+    {
+        return;
+    }
+    const auto total = bot.goals.size();
+    if (!bot.goalListed)
+    {
+        for (std::size_t i = 0; i < total; ++i)
+        {
+            ShowInfoFmt("bots: {} goal {}/{}: {}", bot.name, i + 1, total, goalLabel(bot.goals[i]));
+        }
+        bot.goalListed = true;
+        // The list alone is not the current-goal line. Leave the index unset so that line prints next.
+        bot.goalLoggedAt = 0xFF;
+    }
+    if (bot.goalAt == 0xFF)
+    {
+        // Passing through no-goal must not hide the same index when it becomes current again.
+        bot.goalLoggedAt = 0xFF;
+    }
+    else if (bot.goalAt < bot.goals.size() && bot.goalAt != bot.goalLoggedAt)
+    {
+        ShowInfoFmt("bots: {} goal {}/{}: {}", bot.name, static_cast<unsigned>(bot.goalAt) + 1, total, goalLabel(bot.goals[bot.goalAt]));
+        bot.goalLoggedAt = bot.goalAt;
+    }
+}
+
+} // namespace
+
+void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    bot.goalSteer    = false;
+    bot.goalLeveling = false;
+    bot.goalSeek     = false;
+    bot.goalMission  = false;
+    bot.goalKind     = GoalKind::None;
+    bot.goalJob      = 0;
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+
+    if (!bot.goalReady)
+    {
+        const auto card = loadCard(bot, PChar);
+        bot.goals.clear();
+        buildGoals(bot.goals, card);
+        bot.goalStyle    = card.style;
+        bot.goalAppetite = appetiteOf(card.style, card.personality);
+        bot.goalReady    = true;
+    }
+
+    const bool steer = freshStartOn() && !bot.citizen && !bot.goals.empty();
+    bot.goalAt       = chooseGoal(bot, PChar, tick, steer);
+    // The list still steers when every remaining step is blocked. Otherwise the mission gate
+    // falls open and a bot whose appetite is none starts the nation line.
+    if (steer)
+    {
+        bot.goalSteer = true;
+    }
+    if (steer && bot.goalAt != 0xFF)
+    {
+        const auto& step = bot.goals[bot.goalAt];
+        bot.goalKind     = step.kind;
+        bot.goalJob      = step.job;
+        if (step.kind == GoalKind::Level)
+        {
+            bot.goalLeveling = true;
+            const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+            const auto jobLevel  = step.job < MAX_JOBTYPE ? PChar->jobs.job[step.job] : static_cast<uint8>(0);
+            bot.goalSeek         = soloBelow > 0 && static_cast<uint32>(jobLevel) >= soloBelow;
+        }
+        if (step.kind == GoalKind::Unlock && endgameBot(bot))
+        {
+            bot.jobWant = step.job;
+        }
+    }
+
+    if (bot.goalSteer && PChar->GetMLevel() >= 10 && bot.goalAppetite != 0)
+    {
+        const bool want = bot.goalAppetite >= 2 || earlyMissions(PChar);
+        if (want)
+        {
+            if (endgameBot(bot))
+            {
+                bot.goalMission = true;
+            }
+            else if (missionsOn())
+            {
+                noteGap(bot, bot.goalMissionNoted, "nation missions");
+            }
+        }
+    }
+    if (bot.goalSteer && !endgameBot(bot))
+    {
+        const auto slots = freeSlots(PChar);
+        if (slots >= 0 && slots < 5)
+        {
+            noteGap(bot, bot.goalBagNoted, "gobbiebag");
+        }
+    }
+
+    logGoals(bot);
+}
+
+void pursueGoalJob(Bot& bot)
+{
+    if (!bot.goalSteer)
+    {
+        return;
+    }
+    // A job quest holds the job. So does a nation trip the appetite still wants.
+    // A nation trip the gate already closed is dropped before this, and must not hold the job.
+    if (bot.mission && (bot.mission->job || bot.goalMission))
+    {
+        return;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    uint8       job    = 0;
+    const char* reason = "goal";
+    if (bot.goalKind == GoalKind::Level && bot.goalJob != 0)
+    {
+        job = bot.goalJob;
+    }
+    else if (bot.goalAt == 0xFF && bot.plan.home != 0)
+    {
+        // The support path is done, or nothing left can level. Go back to the card home.
+        job    = bot.plan.home;
+        reason = "home";
+    }
+    else
+    {
+        return;
+    }
+    if (static_cast<uint8>(PChar->GetMJob()) == job)
+    {
+        return;
+    }
+    takeJob(bot, job, reason);
+}
+
+auto goalUnlockRuns(const Bot& bot) -> bool
+{
+    if (!bot.goalSteer)
+    {
+        return true;
+    }
+    if (bot.mission && bot.mission->job)
+    {
+        return true;
+    }
+    return bot.goalKind == GoalKind::Unlock;
+}
+
+auto goalMissionRuns(const Bot& bot) -> bool
+{
+    if (!bot.goalSteer)
+    {
+        return true;
+    }
+    return bot.goalMission;
+}
+
+} // namespace bots
