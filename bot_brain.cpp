@@ -458,6 +458,7 @@ struct Context
     std::string         text;
     std::string         speaker;
     std::vector<uint32> botIds;
+    bool                hunt{}; // a Harem "want in?" tell, not a party order
 };
 
 // Main thread only: what each request was about.
@@ -1462,6 +1463,42 @@ auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<
     return id;
 }
 
+void askHuntReply(const std::string& from, const std::string& text)
+{
+    if (!settings::get<bool>("bots.LLM_ORDERS") || from.empty())
+    {
+        return;
+    }
+    if (std::ranges::all_of(text, [](const unsigned char c) { return std::isspace(c) != 0; }))
+    {
+        return;
+    }
+
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread(worker).detach(); });
+
+    std::string model;
+    if (const auto name = settings::get<std::string>("bots.LLM_MODEL"); !name.empty())
+    {
+        model = fmt::format(R"("model":"{}",)", escape(name));
+    }
+
+    const auto system =
+        "A hunt leader asked this player whether they want in on one notorious monster. "
+        "Call hunt_yes if they want to come. Call hunt_no if they do not. Call no_action if it is unclear. Do not give party orders.";
+    const auto tools = R"([{"type":"function","function":{"name":"hunt_yes","description":"The player wants in on the hunt.","parameters":{"type":"object","properties":{},"required":[]}}},{"type":"function","function":{"name":"hunt_no","description":"The player does not want in.","parameters":{"type":"object","properties":{},"required":[]}}},{"type":"function","function":{"name":"no_action","description":"The reply is not a yes or a no.","parameters":{"type":"object","properties":{},"required":[]}}}])";
+    const auto head  = fmt::format(R"({{{}"messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}})", model, escape(system), escape(text));
+    const auto tail  = fmt::format(R"(],"tools":{},"tool_choice":"required","max_tokens":{},"temperature":0}})", tools,
+                                   300 + std::max(0, settings::get<int32>("bots.LLM_THINK_TOKENS")));
+
+    const auto id = nextId++;
+    contexts[id]  = Context{ text, from, {}, true };
+
+    std::lock_guard lock(shared.mutex);
+    shared.jobs.push_back(Job_{ id, head, tail });
+    shared.wake.notify_one();
+}
+
 auto brainOutcomes(std::vector<Bot>& online) -> std::vector<BrainOutcome>
 {
     std::vector<Result> done;
@@ -1476,6 +1513,28 @@ auto brainOutcomes(std::vector<Bot>& online) -> std::vector<BrainOutcome>
         const auto context = contexts.find(result.id);
         if (context == contexts.end())
         {
+            continue;
+        }
+
+        if (context->second.hunt)
+        {
+            bool yes = false;
+            bool no  = false;
+            if (result.answered)
+            {
+                for (const auto& call : result.calls)
+                {
+                    yes = yes || call.name == "hunt_yes";
+                    no  = no || call.name == "hunt_no";
+                }
+            }
+            const char* which = yes && !no ? "hunt_yes" : no ? "hunt_no" : "no_action";
+            ShowInfoFmt("bots: party brain on \"{}\": {}", context->second.text, which);
+            if (yes || no)
+            {
+                haremJudge(context->second.speaker, yes && !no);
+            }
+            contexts.erase(context);
             continue;
         }
 

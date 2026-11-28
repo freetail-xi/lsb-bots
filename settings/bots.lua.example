@@ -123,6 +123,7 @@ xi.settings.bots =
     -- and they never party, hunt, or leave. 0 turns the feature off, and then nothing else changes.
     CITIZENS            = 0,   -- How many pool bots are citizens. They log in first and count toward MAX_ONLINE
     CITIZEN_ZONE        = 230, -- The city they live in (Southern San d'Oria)
+    CITIZEN_JEUNO       = 0,   -- How many of those citizens live in Lower Jeuno instead. 0 leaves every citizen in CITIZEN_ZONE
     CITIZEN_SAY_MINUTES = 4,   -- About how often each citizen speaks in /say, and only with a real player within 30 yalms. 0 turns it off
 
     -- Walking. false leaves every path, stand, and floor snap as it is today.
@@ -154,7 +155,13 @@ xi.settings.bots =
     WINDY_BOTS           = false, -- Windurst group, Famiglia: 18 Tarutaru. Parties and endgame only with each other. false leaves the others as they are
     WINDY_BOTS_ONLINE    = 18, -- Famiglia bots kept online. They do not count toward MAX_ONLINE, KEY_BOTS_ONLINE, or JP_BOTS_ONLINE
     WINDY_LINKSHELL      = 'Famiglia', -- Pearl every Famiglia bot wears. Letters only; '' turns that shell off
-    WINDY_HOME           = 'windurst', -- Famiglia's home city. Idle members gather there. bastok, sandoria, or windurst
+    WINDY_HOME           = 'windurst', -- Famiglia's home city. Idle members gather there. bastok, sandoria, windurst, or jeuno
+    HAREM                = false, -- Vanadiel's Harem: women who can hunt, roster 25, Jeuno. false leaves them in the pool
+    HAREM_ONLINE         = 18, -- Harem bots kept online. They do not count toward MAX_ONLINE or the other cohort caps
+    HAREM_SIZE           = 25, -- How many pool rows may be flagged into the Harem, and how many pearls that shell holds
+    HAREM_LINKSHELL      = 'VanadielsHarem', -- Pearl every Harem bot wears. Letters only; '' turns that shell off
+    HAREM_HOME           = 'jeuno', -- Harem's home city. Idle members gather in Lower Jeuno. jeuno, bastok, sandoria, or windurst
+    HAREM_NM             = false, -- Hunt the NM table, and ask a real player of that level in first. false keeps ordinary camps
     KEY_ALLIANCE         = false, -- Keystone, Yamato, or Famiglia parties ally on their own, led by the bot holding the entry item. false leaves alliances as they are
     KEY_ALLIANCE_MINUTES = 5, -- How often that leader looks for other full parties of the same cohort
     KEY_ALLIANCE_IDLE_MINUTES = 30, -- Break that alliance if no event zone was entered. 0 does not break on the clock

@@ -548,13 +548,17 @@ class BotModule : public CPPModule
         const auto split = bots::prepareSplit();
         bots::clearStaleState(split.port, split.split);
         pool_ = bots::loadPool();
+        if (bots::haremOn())
+        {
+            bots::flagHarem(pool_);
+        }
         if (bots::keyBotsOn())
         {
             bots::flagKeyBots(pool_);
         }
         bots::ensureLinkshell();
 
-        std::array<std::size_t, 4> flagged{};
+        std::array<std::size_t, 5> flagged{};
         for (const auto& entry : pool_)
         {
             poolIds_.insert(entry.charId);
@@ -578,6 +582,14 @@ class BotModule : public CPPModule
                 if (bots::windyBotsOn())
                 {
                     bots::registerWindyChar(entry.charId);
+                }
+            }
+            if (entry.cohort == 4)
+            {
+                ++flagged[4];
+                if (bots::haremOn())
+                {
+                    bots::registerHaremChar(entry.charId);
                 }
             }
             poolNames_.insert(entry.name);
@@ -787,12 +799,13 @@ class BotModule : public CPPModule
         const bool        wanted     = keepOnline || (lastRealPlayer_ != timer::time_point{} && now - lastRealPlayer_ <= kPresenceInterval + grace);
         // Each cohort sits beside the normal cap. None of them is part of MAX_ONLINE, and none takes its slots.
         // Cohort 2 and 3 stay out of the pool even while their switch is off.
+        // Cohort 4 does not: HAREM false leaves those rows in the pool.
         const bool keys = bots::keyBotsOn();
         std::size_t plain = 0;
-        std::array<std::size_t, 4> rows{};
+        std::array<std::size_t, 5> rows{};
         for (const auto& entry : pool_)
         {
-            if (entry.cohort >= 2 && entry.cohort < rows.size())
+            if (entry.cohort >= 2 && entry.cohort < rows.size() && !(entry.cohort == 4 && !bots::haremOn()))
             {
                 ++rows[entry.cohort];
                 continue;
@@ -811,7 +824,7 @@ class BotModule : public CPPModule
         {
             sideTarget_[id] = wanted && bots::cohortOn(id) ? std::min<std::size_t>(bots::cohortOnlineCap(id), rows[id]) : 0;
         }
-        drainTarget_ = sideTarget_[0] + sideTarget_[1] + sideTarget_[2] + sideTarget_[3];
+        drainTarget_ = sideTarget_[0] + sideTarget_[1] + sideTarget_[2] + sideTarget_[3] + sideTarget_[4];
         sideRows_    = rows;
 
         // A player came back before an empty-server drain finished. Those bots stay.
@@ -961,6 +974,7 @@ class BotModule : public CPPModule
         bots::setLootBots(online_);
         // One pass per cohort per KEY_ALLIANCE_MINUTES. Invites are pending before think() accepts them.
         bots::keyAllianceTick(online_, *packets_, now);
+        bots::haremTick(lua, now);
         for (auto& bot : online_)
         {
             // Logged out this tick; a logout also leaves the session pending a zone, so check this first.
@@ -1217,9 +1231,9 @@ class BotModule : public CPPModule
 
     // One count per side. Loading bots count, the same as the old online_.size() check.
     // With every cohort switch off, everyone is side 0.
-    auto countSides() const -> std::array<std::size_t, 4>
+    auto countSides() const -> std::array<std::size_t, 5>
     {
-        std::array<std::size_t, 4> on{};
+        std::array<std::size_t, 5> on{};
         for (const auto& bot : online_)
         {
             const auto side = bots::botCohort(bot);
@@ -1231,7 +1245,7 @@ class BotModule : public CPPModule
         return on;
     }
 
-    auto sideShort(const std::array<std::size_t, 4>& on) const -> bool
+    auto sideShort(const std::array<std::size_t, 5>& on) const -> bool
     {
         for (uint8 id = 0; id < on.size(); ++id)
         {
@@ -1243,7 +1257,7 @@ class BotModule : public CPPModule
         return false;
     }
 
-    auto sideOver(const std::array<std::size_t, 4>& on) const -> bool
+    auto sideOver(const std::array<std::size_t, 5>& on) const -> bool
     {
         for (uint8 id = 0; id < on.size(); ++id)
         {
@@ -1357,7 +1371,7 @@ class BotModule : public CPPModule
     {
         const auto on = countSides();
         // Yamato first, then Keystone, then Famiglia. One login per interval, same as before the third group.
-        for (const uint8 id : { static_cast<uint8>(2), static_cast<uint8>(1), static_cast<uint8>(3) })
+        for (const uint8 id : { static_cast<uint8>(2), static_cast<uint8>(1), static_cast<uint8>(3), static_cast<uint8>(4) })
         {
             if (!bots::cohortOn(id) || on[id] >= sideTarget_[id])
             {
@@ -1375,13 +1389,14 @@ class BotModule : public CPPModule
         }
 
         const auto citizens = bots::citizenIds(pool_);
-        const auto citizenZone = static_cast<xi::ZoneId>(settings::get<uint32>("bots.CITIZEN_ZONE"));
-        if (!citizens.empty() && bots::zoneLocal(citizenZone))
+        bots::bindCitizenHomes(pool_);
+        if (!citizens.empty())
         {
             const bots::PoolEntry* citizen = nullptr;
             for (const auto& entry : pool_)
             {
-                if (citizens.contains(entry.charId) && available(entry) && (citizen == nullptr || entry.charId < citizen->charId))
+                if (citizens.contains(entry.charId) && available(entry) && bots::zoneLocal(bots::citizenHomeZone(entry.charId)) &&
+                    (citizen == nullptr || entry.charId < citizen->charId))
                 {
                     citizen = &entry;
                 }
@@ -1417,7 +1432,8 @@ class BotModule : public CPPModule
         bool                                bestNear = false;
         for (const auto& entry : pool_)
         {
-            if (!available(entry) || citizens.contains(entry.charId) || entry.cohort >= 2 || (bots::keyBotsOn() && entry.keyBot))
+            if (!available(entry) || citizens.contains(entry.charId) ||
+                (entry.cohort >= 2 && !(entry.cohort == 4 && !bots::haremOn())) || (bots::keyBotsOn() && entry.keyBot))
             {
                 continue;
             }
@@ -2208,8 +2224,10 @@ class BotModule : public CPPModule
         const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
         // A bot under SOLO_BELOW is out leveling. Don't log it into a player's zone or haul it out of a starting area.
         const auto leveling = [&](const auto level) { return soloBelow > 0 && static_cast<uint32>(level) < soloBelow; };
-        const bool citizenWaiting = bots::zoneLocal(static_cast<xi::ZoneId>(settings::get<uint32>("bots.CITIZEN_ZONE"))) &&
-                                    std::ranges::any_of(pool_, [&](const auto& entry) { return citizens.contains(entry.charId) && available(entry); });
+        bots::bindCitizenHomes(pool_);
+        const bool citizenWaiting = std::ranges::any_of(pool_, [&](const auto& entry) {
+            return citizens.contains(entry.charId) && available(entry) && bots::zoneLocal(bots::citizenHomeZone(entry.charId));
+        });
 
         for (const auto& [zone, players] : zones)
         {
@@ -2258,7 +2276,8 @@ class BotModule : public CPPModule
                 const bots::PoolEntry* best = nullptr;
                 for (const auto& entry : pool_)
                 {
-                    if (available(entry) && !citizens.contains(entry.charId) && entry.cohort < 2 && !(bots::keyBotsOn() && entry.keyBot) && !leveling(entry.level) &&
+                    if (available(entry) && !citizens.contains(entry.charId) &&
+                        (entry.cohort < 2 || (entry.cohort == 4 && !bots::haremOn())) && !(bots::keyBotsOn() && entry.keyBot) && !leveling(entry.level) &&
                         (best == nullptr || gap(entry.level) < gap(best->level)))
                     {
                         best = &entry;
@@ -2314,6 +2333,7 @@ class BotModule : public CPPModule
             bot.keyBot   = pooled->keyBot;
             bot.jpBot    = pooled->cohort == 2;
             bot.windyBot = pooled->cohort == 3;
+            bot.haremBot = bots::haremOn() && pooled->cohort == 4;
         }
         if (bot.citizen)
         {
@@ -2352,7 +2372,7 @@ class BotModule : public CPPModule
         }
 
         // Citizens, Yamato, and Famiglia stay up. Those two cohorts have no spare roster, so a session logout would leave the group short.
-        const auto roster  = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : static_cast<uint8>(0);
+        const auto roster  = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
         const auto minutes = bot.citizen || bots::cohortStaysUp(roster) ? std::optional<uint32>{} : sessionMinutes();
         if (minutes)
         {
@@ -3020,7 +3040,7 @@ class BotModule : public CPPModule
         return std::ranges::any_of(pool_,
                                    [&](const auto& entry)
                                    {
-                                       if (entry.cohort >= 2)
+                                       if (entry.cohort >= 2 && !(entry.cohort == 4 && !bots::haremOn()))
                                        {
                                            return false;
                                        }
@@ -3040,7 +3060,7 @@ class BotModule : public CPPModule
         std::vector<bots::Bot*> free;
         for (auto& bot : online_)
         {
-            const auto roster = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : static_cast<uint8>(0);
+            const auto roster = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
             if (isFree(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
             {
                 free.push_back(&bot);
@@ -3140,9 +3160,9 @@ class BotModule : public CPPModule
     std::deque<uint32>              logoutOrder_;
     std::map<uint32, LogoutRequest> logoutQueued_;
     std::size_t                     drainTarget_{};
-    std::array<std::size_t, 4>      sideTarget_{};
-    std::array<std::size_t, 4>      sideRows_{};
-    std::array<timer::time_point, 4> nextCensus_{};
+    std::array<std::size_t, 5>       sideTarget_{};
+    std::array<std::size_t, 5>       sideRows_{};
+    std::array<timer::time_point, 5> nextCensus_{};
     bool                            drainOpen_{ false };
     timer::time_point               drainBegan_{};
     std::size_t                     drainDone_{};

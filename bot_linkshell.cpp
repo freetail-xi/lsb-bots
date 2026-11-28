@@ -32,10 +32,11 @@ namespace
 
 constexpr uint16 kColor    = 0xF5A3; // Wanderers
 
-uint32 shellId    = 0;
-uint32 keyShellId = 0;
-uint32 jpShellId  = 0;
+uint32 shellId      = 0;
+uint32 keyShellId   = 0;
+uint32 jpShellId    = 0;
 uint32 windyShellId = 0;
+uint32 haremShellId = 0;
 
 // Every other pool character, so the same ones carry Wanderers from one start to the next.
 auto member(const uint32 charId) -> bool
@@ -182,6 +183,7 @@ void ensureLinkshell()
     keyShellId   = 0;
     jpShellId    = 0;
     windyShellId = 0;
+    haremShellId = 0;
     for (const auto& row : cohortRows())
     {
         if (!row.on)
@@ -200,6 +202,10 @@ void ensureLinkshell()
         else if (row.id == 3)
         {
             windyShellId = id;
+        }
+        else if (row.id == 4)
+        {
+            haremShellId = id;
         }
         if (lettersOnly(row.shell))
         {
@@ -232,6 +238,12 @@ auto offersFamiglia(const Bot& bot) -> bool
     return windyBotsOn() && bot.windyBot && PChar != nullptr && wearingId(PChar, windyShellId);
 }
 
+auto offersHarem(const Bot& bot) -> bool
+{
+    const auto* PChar = bot.entity();
+    return haremOn() && bot.haremBot && PChar != nullptr && wearingId(PChar, haremShellId);
+}
+
 auto wearsKeystone(const CCharEntity* PChar) -> bool
 {
     return PChar != nullptr && wearingId(PChar, keyShellId);
@@ -247,6 +259,11 @@ auto wearsFamiglia(const CCharEntity* PChar) -> bool
     return PChar != nullptr && wearingId(PChar, windyShellId);
 }
 
+auto wearsHarem(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && wearingId(PChar, haremShellId);
+}
+
 auto wearsCohortShell(const CCharEntity* PChar, const uint8 cohort) -> bool
 {
     switch (cohort)
@@ -257,6 +274,8 @@ auto wearsCohortShell(const CCharEntity* PChar, const uint8 cohort) -> bool
             return wearsYamato(PChar);
         case 3:
             return wearsFamiglia(PChar);
+        case 4:
+            return wearsHarem(PChar);
         default:
             return false;
     }
@@ -275,6 +294,11 @@ auto yamatoSecondSlot(const CCharEntity* PChar) -> bool
 auto famigliaSecondSlot(const CCharEntity* PChar) -> bool
 {
     return PChar != nullptr && windyShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == windyShellId;
+}
+
+auto haremSecondSlot(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && haremShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == haremShellId;
 }
 
 // Real players in the Wanderers linkshell right now, by name.
@@ -298,12 +322,17 @@ auto famigliaPlayers() -> std::vector<std::string>
     return realMembers(windyShellId);
 }
 
+auto haremPlayers() -> std::vector<std::string>
+{
+    return realMembers(haremShellId);
+}
+
 void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
 {
     auto* PChar = bot.entity();
     // A zone change has no inventory to take a pearl, and must not burn the 30 second gap.
     // The first tick back in a zone tries again, then SaveCharEquip keeps it across the next zone.
-    if ((shellId == 0 && keyShellId == 0 && jpShellId == 0 && windyShellId == 0) || PChar == nullptr || charZoning(PChar))
+    if ((shellId == 0 && keyShellId == 0 && jpShellId == 0 && windyShellId == 0 && haremShellId == 0) || PChar == nullptr || charZoning(PChar))
     {
         return;
     }
@@ -316,11 +345,13 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     const auto  keyName   = keyLinkshell();
     const auto  jpName    = jpLinkshell();
     const auto  windyName = windyLinkshell();
+    const auto  haremName = haremLinkshell();
     std::string script;
     const bool  wantWanderers = shellId != 0 && member(bot.charId) && PChar->PLinkshell1 == nullptr;
     const bool  wantKey       = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
     const bool  wantJp        = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
     const bool  wantWindy     = windyBotsOn() && bot.windyBot && windyShellId != 0 && !wearingId(PChar, windyShellId);
+    const bool  wantHarem     = haremOn() && bot.haremBot && haremShellId != 0 && !wearingId(PChar, haremShellId);
     if (wantWanderers && lettersOnly(wanderers) && findPearl(PChar, shellId) == nullptr)
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, wanderers);
@@ -337,14 +368,19 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, windyName);
     }
+    if (wantHarem && lettersOnly(haremName) && findPearl(PChar, haremShellId) == nullptr && ensureRoom(PChar, lua))
+    {
+        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, haremName);
+    }
 
-    // Players who asked for one. A JP bot hands out Yamato, a Famiglia bot Famiglia, a key bot Keystone, anyone else Wanderers.
+    // Players who asked for one. A JP bot hands out Yamato, a Famiglia bot Famiglia, a Harem bot VanadielsHarem, a key bot Keystone, anyone else Wanderers.
     // Names are letters only, so they go into the script as they are.
     const bool giveJp    = offersYamato(bot);
     const bool giveWindy = !giveJp && offersFamiglia(bot);
-    const bool giveKey   = !giveJp && !giveWindy && offersKeystone(bot);
-    const auto giveId    = giveJp ? jpShellId : giveWindy ? windyShellId : giveKey ? keyShellId : shellId;
-    const auto giveName  = giveJp ? jpName : giveWindy ? windyName : giveKey ? keyName : wanderers;
+    const bool giveHarem = !giveJp && !giveWindy && offersHarem(bot);
+    const bool giveKey   = !giveJp && !giveWindy && !giveHarem && offersKeystone(bot);
+    const auto giveId    = giveJp ? jpShellId : giveWindy ? windyShellId : giveHarem ? haremShellId : giveKey ? keyShellId : shellId;
+    const auto giveName  = giveJp ? jpName : giveWindy ? windyName : giveHarem ? haremName : giveKey ? keyName : wanderers;
     std::vector<std::string> given;
     if (giveId != 0 && lettersOnly(giveName))
     {
@@ -405,6 +441,13 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
         const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
         equipPearl(PChar, findPearl(PChar, windyShellId), wanderersOn ? 2 : 1);
     }
+
+    // Same slot rule for the Harem.
+    if (wantHarem)
+    {
+        const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
+        equipPearl(PChar, findPearl(PChar, haremShellId), wanderersOn ? 2 : 1);
+    }
 }
 
 void retryCohortPearl(Bot& bot, sol::state& lua)
@@ -417,13 +460,14 @@ void retryCohortPearl(Bot& bot, sol::state& lua)
     const bool key   = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
     const bool jp    = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
     const bool windy = windyBotsOn() && bot.windyBot && windyShellId != 0 && !wearingId(PChar, windyShellId);
-    if (!key && !jp && !windy)
+    const bool harem = haremOn() && bot.haremBot && haremShellId != 0 && !wearingId(PChar, haremShellId);
+    if (!key && !jp && !windy && !harem)
     {
         return;
     }
-    const auto  id    = jp ? jpShellId : windy ? windyShellId : keyShellId;
-    const auto  name  = jp ? jpLinkshell() : windy ? windyLinkshell() : keyLinkshell();
-    const char* which = jp ? "yamato" : windy ? "famiglia" : "keystone";
+    const auto  id    = jp ? jpShellId : windy ? windyShellId : harem ? haremShellId : keyShellId;
+    const auto  name  = jp ? jpLinkshell() : windy ? windyLinkshell() : harem ? haremLinkshell() : keyLinkshell();
+    const char* which = jp ? "yamato" : windy ? "famiglia" : harem ? "harem" : "keystone";
     if (!lettersOnly(name))
     {
         ShowInfoFmt("bots: {} retries {} pearl (no shell)", bot.name, which);

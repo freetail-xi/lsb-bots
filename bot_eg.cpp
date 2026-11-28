@@ -623,8 +623,8 @@ auto supportJob(const xi::Job job) -> bool
 
 auto free75(const Bot& bot) -> bool
 {
-    // Key bots party through formParties, not the farm roster.
-    if (endgameBot(bot))
+    // Key bots party through formParties, not the farm roster. The Harem hunts its own table.
+    if (endgameBot(bot) || (haremOn() && bot.haremBot))
     {
         return false;
     }

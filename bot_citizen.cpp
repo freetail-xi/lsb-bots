@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -155,7 +156,8 @@ struct Said
     uint32            charId{};
 };
 
-std::map<uint32, Routine> routines;
+std::map<uint32, Routine>   routines;
+std::map<uint32, xi::ZoneId> citizenHomes;
 std::vector<Said>         recentSays;
 
 auto hasLetter(const std::string& name) -> bool
@@ -380,9 +382,34 @@ auto citizenIds(const std::vector<PoolEntry>& pool) -> std::set<uint32>
     return ids;
 }
 
+void bindCitizenHomes(const std::vector<PoolEntry>& pool)
+{
+    citizenHomes.clear();
+    const auto ids   = citizenIds(pool);
+    const auto city  = static_cast<xi::ZoneId>(settings::get<uint32>("bots.CITIZEN_ZONE"));
+    const auto jeuno = static_cast<xi::ZoneId>(245);
+    std::vector<uint32> sorted(ids.begin(), ids.end());
+    std::ranges::sort(sorted);
+    const auto jeunoN = std::min<std::size_t>(citizenJeuno(), sorted.size());
+    const auto split  = sorted.size() - jeunoN;
+    for (std::size_t i = 0; i < sorted.size(); ++i)
+    {
+        citizenHomes[sorted[i]] = i >= split ? jeuno : city;
+    }
+}
+
+auto citizenHomeZone(const uint32 charId) -> xi::ZoneId
+{
+    if (const auto it = citizenHomes.find(charId); it != citizenHomes.end())
+    {
+        return it->second;
+    }
+    return static_cast<xi::ZoneId>(settings::get<uint32>("bots.CITIZEN_ZONE"));
+}
+
 void placeCitizen(const uint32 charId)
 {
-    const auto zone  = static_cast<xi::ZoneId>(settings::get<uint32>("bots.CITIZEN_ZONE"));
+    const auto zone  = citizenHomeZone(charId);
     auto*      PZone = zoneutils::GetZone(zone);
     if (PZone == nullptr)
     {
@@ -524,7 +551,7 @@ void citizenAct(Bot& bot, PacketSystem& packets, const timer::time_point tick)
         }
     }
 
-    const auto city = static_cast<xi::ZoneId>(settings::get<uint32>("bots.CITIZEN_ZONE"));
+    const auto city = citizenHomeZone(bot.charId);
     if (PChar->getZone() != city)
     {
         // Travel is not used to change zones. Outside the city they stand.
