@@ -450,6 +450,35 @@ void learnSpells(CCharEntity* PChar)
     }
 }
 
+// A player who sets blue spells waits 60s, and the client is told the new set and the new max HP.
+void settleBlueSet(CCharEntity* PChar)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    PChar->pushPacket<GP_SERV_COMMAND_COMMAND_DATA>(PChar);
+    charutils::SendExtendedJobPackets(PChar);
+    PChar->pushPacket<GP_SERV_COMMAND_CLISTATUS>(PChar);
+    PChar->UpdateHealth();
+    if (PChar->PRecastContainer == nullptr)
+    {
+        return;
+    }
+    for (uint8 slot = 0; slot < 20; ++slot)
+    {
+        if (PChar->m_SetBlueSpells[slot] == 0)
+        {
+            continue;
+        }
+        const auto id = static_cast<SpellID>(PChar->m_SetBlueSpells[slot] + 0x200);
+        if (auto* PBlue = dynamic_cast<CBlueSpell*>(spell::GetSpell(id)))
+        {
+            PChar->PRecastContainer->Add(xi::RecastType::Magic, static_cast<xi::Recast>(PBlue->getID()), std::chrono::seconds(60));
+        }
+    }
+}
+
 // A Blue Mage learns the spells on its list up to its level and sets as many as its slots and points allow, in list order.
 void setBlueMagic(CCharEntity* PChar)
 {
@@ -458,6 +487,7 @@ void setBlueMagic(CCharEntity* PChar)
         return;
     }
 
+    bool setAny = false;
     for (const auto& [id, level] : kBlueSpells)
     {
         auto* PSpell = dynamic_cast<CBlueSpell*>(spell::GetSpell(id));
@@ -481,6 +511,7 @@ void setBlueMagic(CCharEntity* PChar)
                 if (blueutils::HasEnoughSetPoints(PChar, PSpell, slot))
                 {
                     blueutils::SetBlueSpell(PChar, PSpell, slot, true);
+                    setAny = true;
                 }
                 break;
             }
@@ -488,6 +519,10 @@ void setBlueMagic(CCharEntity* PChar)
     }
     blueutils::CalculateTraits(PChar);
     charutils::BuildingCharTraitsTable(PChar);
+    if (setAny)
+    {
+        settleBlueSet(PChar);
+    }
 }
 
 // The usual early pairing for each job, all from the six starting jobs so no advanced-job unlock is needed.
@@ -1613,6 +1648,144 @@ void clearWearNotes(Bot& bot)
 
 } // namespace
 
+// Learned blue spells only, in plan order, within the slots and set points a player would have.
+// Unlearned spells stay unlearned. The set is rebuilt when the level or the known list changes.
+void equipLearnedBlue(Bot& bot, CCharEntity* PChar)
+{
+    bot.blueDirty = false;
+    if (PChar == nullptr || !blueLearnOn() || PChar->GetMJob() != xi::Job::BLU)
+    {
+        return;
+    }
+    const auto level = PChar->GetMLevel();
+    bot.blueSetLevel = level;
+
+    const auto slots  = blueutils::GetTotalSlots(PChar);
+    const auto maxPts = blueutils::GetTotalBlueMagicPoints(PChar);
+    if (slots == 0 || maxPts == 0)
+    {
+        return;
+    }
+
+    std::vector<CBlueSpell*> order;
+    auto                     consider = [&](CSpell* PSpell)
+    {
+        auto* PBlue = dynamic_cast<CBlueSpell*>(PSpell);
+        if (PBlue == nullptr)
+        {
+            return;
+        }
+        const auto need = PBlue->getJob(xi::Job::BLU);
+        if (need == 0 || need > level || !charutils::hasSpell(PChar, static_cast<uint16>(PBlue->getID())))
+        {
+            return;
+        }
+        if (std::ranges::find(order, PBlue) == order.end())
+        {
+            order.push_back(PBlue);
+        }
+    };
+    for (const auto& row : kBluePlan)
+    {
+        consider(spell::GetSpell(static_cast<SpellID>(row.spell)));
+    }
+
+    std::vector<CBlueSpell*> rest;
+    for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
+    {
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
+        if (PSpell == nullptr || PSpell->getSpellGroup() != SPELLGROUP_BLUE || !charutils::hasSpell(PChar, id))
+        {
+            continue;
+        }
+        auto* PBlue = static_cast<CBlueSpell*>(PSpell);
+        if (PBlue->getJob(xi::Job::BLU) == 0 || PBlue->getJob(xi::Job::BLU) > level)
+        {
+            continue;
+        }
+        if (std::ranges::find(order, PBlue) != order.end())
+        {
+            continue;
+        }
+        rest.push_back(PBlue);
+    }
+    std::ranges::sort(rest, [](CBlueSpell* a, CBlueSpell* b)
+                      {
+                          const auto la = a->getJob(xi::Job::BLU);
+                          const auto lb = b->getJob(xi::Job::BLU);
+                          if (la != lb)
+                          {
+                              return la < lb;
+                          }
+                          if (a->getSetPoints() != b->getSetPoints())
+                          {
+                              return a->getSetPoints() < b->getSetPoints();
+                          }
+                          return static_cast<uint16>(a->getID()) < static_cast<uint16>(b->getID());
+                      });
+    order.insert(order.end(), rest.begin(), rest.end());
+
+    std::vector<CBlueSpell*> chosen;
+    int                      pts = 0;
+    for (auto* PBlue : order)
+    {
+        if (chosen.size() >= slots)
+        {
+            break;
+        }
+        const int cost = PBlue->getSetPoints();
+        if (pts + cost > maxPts)
+        {
+            continue;
+        }
+        chosen.push_back(PBlue);
+        pts += cost;
+    }
+
+    bool same = true;
+    int  curN = 0;
+    for (uint8 slot = 0; slot < 20; ++slot)
+    {
+        if (PChar->m_SetBlueSpells[slot] != 0)
+        {
+            ++curN;
+        }
+    }
+    if (curN != static_cast<int>(chosen.size()))
+    {
+        same = false;
+    }
+    else
+    {
+        for (std::size_t i = 0; i < chosen.size(); ++i)
+        {
+            const auto packed = static_cast<uint16>(chosen[i]->getID()) - 0x200;
+            if (PChar->m_SetBlueSpells[i] != packed)
+            {
+                same = false;
+                break;
+            }
+        }
+    }
+    if (same)
+    {
+        return;
+    }
+
+    if (curN > 0)
+    {
+        blueutils::UnequipAllBlueSpells(PChar);
+    }
+    for (uint8 slot = 0; slot < chosen.size(); ++slot)
+    {
+        blueutils::SetBlueSpell(PChar, chosen[slot], slot, true);
+    }
+    blueutils::CalculateTraits(PChar);
+    charutils::BuildingCharTraitsTable(PChar);
+    settleBlueSet(PChar);
+    ShowInfoFmt("bots: {} sets blue {} spells ({}/{})", bot.name, chosen.size(), pts, maxPts);
+}
+
 // The piece a buy trip asks for: the first slot in the same plan prepare equips, skipping ammo.
 // Ammo is AH_BUY_AMMO. A Puppetmaster's Animator is ranged gear; its oil stays in the ammo slot.
 auto nextGearBuy(CCharEntity* PChar) -> uint16
@@ -1953,11 +2126,21 @@ void prepare(Bot& bot, sol::state& lua)
     }
 
     // NATURAL_MAGIC (forced on by FRESH_START) does not hand out spells or blue magic.
-    // A Blue Mage learns those from mobs, the way a player does. That hunt is not built here.
+    // BLUE_LEARN sets only spells the mage has already learned from a mob. The hunt is in bot_ai.
     if (!naturalMagicOn())
     {
         learnSpells(PChar);
         setBlueMagic(PChar);
+    }
+    else if (PChar->GetMJob() == xi::Job::BLU && blueLearnOn())
+    {
+        // Same gate as noteBlue. A level-up during a fight leaves the flags, and noteBlue sets the spells once it is calm.
+        const bool calm = PChar->status == xi::Status::Normal && !PChar->isInEvent() && !PChar->requestedZoneChange &&
+                          (PChar->PAI == nullptr || !PChar->PAI->IsEngaged());
+        if (calm && (bot.blueSetLevel != level || bot.blueDirty))
+        {
+            equipLearnedBlue(bot, PChar);
+        }
     }
     else if (PChar->GetMJob() == xi::Job::BLU)
     {
@@ -1970,6 +2153,7 @@ void prepare(Bot& bot, sol::state& lua)
     else
     {
         bot.blueMagicNoted = false;
+        bot.blueSetLevel   = 0;
     }
 
     // A Puppetmaster's maneuvers need an Animator, and Repair takes oil from the ammo slot.
