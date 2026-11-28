@@ -247,7 +247,7 @@ auto sightOf(CCharEntity* PChar, const harem::Nm& nm) -> Sight
     }
     const auto names = namesOf(nm);
     const auto nmName = names.empty() ? std::string{} : names.front();
-    zone->ForEachMob([&](CMobEntity* mob)
+    snapshotMobs(zone, [&](CMobEntity* mob)
                      {
                          if (mob == nullptr)
                          {
@@ -362,15 +362,18 @@ auto namedUp(const harem::Nm& nm) -> bool
         return false;
     }
     const auto want = fold(nm.name);
-    bool       up   = false;
-    zone->ForEachMob([&](CMobEntity* mob)
-                     {
-                         if (!up && live(mob) && fold(mob->getName()) == want)
-                         {
-                             up = true;
-                         }
-                     });
-    return up;
+    if (!mobTargetsReady(zone))
+    {
+        snapshotMobs(zone, [](CMobEntity*) {});
+    }
+    for (auto* mob : zoneMobList(zone))
+    {
+        if (live(mob) && fold(mob->getName()) == want)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // The NQ and HQ rows share one server var. A live HQ is not a reason to walk to the NQ spot.
@@ -444,16 +447,19 @@ auto longDue(const harem::Nm& nm, const Sight& sight) -> bool
     {
         return false;
     }
-    bool due = false;
     const auto want = fold(nm.name);
-    zone->ForEachMob([&](CMobEntity* mob)
-                     {
-                         if (!due && mob != nullptr && fold(mob->getName()) == want && soon(mob))
-                         {
-                             due = true;
-                         }
-                     });
-    return due;
+    if (!mobTargetsReady(zone))
+    {
+        snapshotMobs(zone, [](CMobEntity*) {});
+    }
+    for (auto* mob : zoneMobList(zone))
+    {
+        if (mob != nullptr && fold(mob->getName()) == want && soon(mob))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 auto averageOf(const CCharEntity* PChar) -> int
@@ -858,7 +864,7 @@ void noteDeaths()
                 continue;
             }
             auto& names = liveNames[zoneId];
-            zone->ForEachMob([&](CMobEntity* mob)
+            snapshotMobs(zone, [&](CMobEntity* mob)
                              {
                                  if (!live(mob))
                                  {

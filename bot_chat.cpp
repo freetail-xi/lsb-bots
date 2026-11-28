@@ -1068,7 +1068,7 @@ auto nearbyMonsters(const CCharEntity* PChar) -> std::string
     std::set<std::string> names;
     if (PChar->loc.zone != nullptr)
     {
-        profiledMobs(PChar->loc.zone, 
+        snapshotMobs(PChar->loc.zone, 
             [&](CMobEntity* PMob)
             {
                 if (names.size() < 4 && PMob->isAlive() && PMob->status != xi::Status::Disappear && distance(PChar->loc.p, PMob->loc.p) < 50.0f)
@@ -1580,6 +1580,7 @@ auto partyChat(const uint32 partyId) -> std::vector<std::string>
 // Picks who answers what, across all bots, from what each heard this tick.
 void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 {
+    tickprof::Span chat(tickprof::Part::Chat);
     if (!settings::get<bool>("bots.CHAT_ENABLED"))
     {
         for (auto& bot : online)

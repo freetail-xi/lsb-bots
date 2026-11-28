@@ -116,7 +116,7 @@ auto spotsFor(const uint8 level, const std::vector<xi::ZoneId>& zones) -> std::v
             continue;
         }
 
-        profiledMobs(PZone,
+        snapshotMobs(PZone,
             [&](CMobEntity* PMob)
             {
                 if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel >= floor && PMob->m_minLevel <= level + 1 && hasSpawnPoint(PMob))
@@ -362,7 +362,7 @@ auto findCamps(const uint8 level) -> std::vector<Place>
             continue;
         }
 
-        profiledMobs(PZone,
+        snapshotMobs(PZone,
                      [&](CMobEntity* PMob)
                      {
                          if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel + 1 >= level && PMob->m_maxLevel <= level + 2 && hasSpawnPoint(PMob))
@@ -788,7 +788,7 @@ auto homeSpot(const xi::ZoneId zone) -> std::optional<position_t>
         });
     if (anchors.empty())
     {
-        profiledMobs(PZone,
+        snapshotMobs(PZone,
             [&](CMobEntity* PMob)
             {
                 if (hasSpawnPoint(PMob))

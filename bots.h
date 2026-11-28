@@ -109,6 +109,18 @@ enum class Part : uint8_t
     Restock,  // restock
     LsUpkeep, // linkshellUpkeep
     Navq,     // navmesh queries (PathTo, FindPath, findClosestValidPoint, raycast). ms; the count is beside it
+    // Sub-spans of a think. They do not enter the cover, so when the gap is kept Body still
+    // includes them and the old body figure stays comparable. An idle think claims the gap,
+    // so these spans can record while Body does not. Chat also includes handleChat, which
+    // runs after the think loop and was never in Body. They can add up to more than Body.
+    // A nested Mob or Path span is also in its own bucket.
+    Packets,  // the packet list at the top of think
+    Lead,     // party, leader, and invite logic in think
+    Activity, // activity choice at the end of think
+    Combat,   // picking the fight target in think
+    Checks,   // the idle-stand checks in think
+    Chat,     // chat packets inside think, and handleChat after the think loop
+    Cohort,   // cohort home walks and the harem steer in think
 };
 
 struct Ms
@@ -135,6 +147,13 @@ struct Ms
     double lsupkeep{};
     double navq{};  // ms per tick
     double navqN{}; // queries per tick
+    double pkt{};
+    double lead{};
+    double activity{};
+    double combat{};
+    double checks{};
+    double chat{};
+    double cohort{};
 };
 
 struct Totals
@@ -161,6 +180,13 @@ struct Totals
     int64 lsupkeep{};
     int64 navq{};
     int64 navqN{};
+    int64 pkt{};
+    int64 lead{};
+    int64 activity{};
+    int64 combat{};
+    int64 checks{};
+    int64 chat{};
+    int64 cohort{};
 };
 
 inline bool    on = false;
@@ -243,6 +269,27 @@ inline void add(const Part part, const int64 ns)
         case Part::Navq:
             held.navq += ns;
             break;
+        case Part::Packets:
+            held.pkt += ns;
+            break;
+        case Part::Lead:
+            held.lead += ns;
+            break;
+        case Part::Activity:
+            held.activity += ns;
+            break;
+        case Part::Combat:
+            held.combat += ns;
+            break;
+        case Part::Checks:
+            held.checks += ns;
+            break;
+        case Part::Chat:
+            held.chat += ns;
+            break;
+        case Part::Cohort:
+            held.cohort += ns;
+            break;
     }
 }
 
@@ -262,7 +309,8 @@ inline auto takeMs(const int64 ticks) -> Ms
     return Ms{ ms(held.idle),     ms(held.mob),    ms(held.path),   ms(held.route), ms(held.settle), ms(held.party),    ms(held.db),
                ms(held.rest),     ms(held.harem),  ms(held.gear),   ms(held.body),  ms(held.upkeep), ms(held.meet),     ms(held.review),
                ms(held.prepare),  ms(held.wear),   ms(held.starter), ms(held.sort), ms(held.restock), ms(held.lsupkeep), ms(held.navq),
-               static_cast<double>(held.navqN) / ticksD };
+               static_cast<double>(held.navqN) / ticksD, ms(held.pkt), ms(held.lead), ms(held.activity), ms(held.combat),
+               ms(held.checks), ms(held.chat), ms(held.cohort) };
 }
 
 inline auto clock() -> std::chrono::steady_clock::time_point
@@ -377,6 +425,27 @@ struct Gap
     auto operator=(const Gap&) = delete;
 };
 
+// These spans do not take the cover. Body includes them when the think gap is kept.
+// An idle think claims that gap, and handleChat records Chat with no gap around it,
+// so the sub-spans can add up to more than body.
+inline auto covers(const Part which) -> bool
+{
+    switch (which)
+    {
+        case Part::Idle:
+        case Part::Packets:
+        case Part::Lead:
+        case Part::Activity:
+        case Part::Combat:
+        case Part::Checks:
+        case Part::Chat:
+        case Part::Cohort:
+            return false;
+        default:
+            return true;
+    }
+}
+
 // No clock read while profiling is off. A span inside another of the same part does not add again:
 // the outer one already covers that time (a mob walk that itself walks the zone).
 struct Span
@@ -385,6 +454,7 @@ struct Span
     std::chrono::steady_clock::time_point start{};
     bool                                  live{};
     bool                                  entered{};
+    bool                                  closed{};
 
     explicit Span(const Part which)
     : part(which)
@@ -394,7 +464,7 @@ struct Span
             return;
         }
         entered = true;
-        if (part != Part::Idle)
+        if (covers(part))
         {
             coverEnter();
         }
@@ -410,8 +480,15 @@ struct Span
         live = false;
     }
 
-    ~Span()
+    // End the span before the object goes out of scope. think() uses this so a block that
+    // declares locals the rest of the function still needs can stop the clock in the middle.
+    void finish()
     {
+        if (closed)
+        {
+            return;
+        }
+        closed = true;
         if (live)
         {
             addSince(part, start);
@@ -419,11 +496,18 @@ struct Span
         if (entered)
         {
             --depth(part);
-            if (part != Part::Idle)
+            if (covers(part))
             {
                 coverLeave();
             }
         }
+        live    = false;
+        entered = false;
+    }
+
+    ~Span()
+    {
+        finish();
     }
 
     Span(const Span&)            = delete;
@@ -432,8 +516,8 @@ struct Span
     static auto depth(const Part which) -> int&
     {
         // One past the last Part. A new bucket has to fit here or the depth read walks off the array.
-        static int held[24]{};
-        static_assert(static_cast<uint8_t>(Part::Navq) < 24);
+        static int held[32]{};
+        static_assert(static_cast<uint8_t>(Part::Cohort) < 32);
         return held[static_cast<uint8_t>(which)];
     }
 };
@@ -663,13 +747,18 @@ struct BotDbTimer
 
 // Ids of characters a living mob in the zone currently has as its battle target.
 // One walk per zone per module tick, shared. clearMobTargets() runs at the start of the tick.
+// That walk also keeps the mob pointers. Later bots read the list instead of ForEachMob.
 void clearMobTargets();
 void noteMobTarget(const void* zone, CMobEntity* PMob);
+void noteZoneMob(const void* zone, CMobEntity* PMob);
 void finishMobTargets(const void* zone);
 auto mobTargetsReady(const void* zone) -> bool;
+auto zoneMobList(const void* zone) -> const std::vector<CMobEntity*>&;
+auto zoneHotList(const void* zone) -> const std::vector<CMobEntity*>&;
+auto mobListEpoch() -> uint64;
 
 // Every mob in the zone. Timed as one walk, not once per mob. The first walk of the tick
-// also records who those mobs are targeting, so a later bot does not walk again to find out.
+// also records who those mobs are targeting and stores the pointers, so a later bot does not walk again.
 template <typename Zone, typename Fn>
 void profiledMobs(Zone* zone, Fn&& fn)
 {
@@ -684,12 +773,54 @@ void profiledMobs(Zone* zone, Fn&& fn)
                          if (fill)
                          {
                              noteMobTarget(zone, PMob);
+                             noteZoneMob(zone, PMob);
                          }
                          fn(PMob);
                      });
     if (fill)
     {
         finishMobTargets(zone);
+    }
+}
+
+// The stored list from this tick's one walk. Fills it first. A reference is enough:
+// unordered_map rehash keeps references to elements valid, and a zone's vector is not
+// appended to once that zone is marked ready. snapshotHot is the same.
+template <typename Zone, typename Fn>
+void snapshotMobs(Zone* zone, Fn&& fn)
+{
+    if (zone == nullptr)
+    {
+        return;
+    }
+    if (!mobTargetsReady(zone))
+    {
+        profiledMobs(zone, [](CMobEntity*) {});
+    }
+    const auto& mobs = zoneMobList(zone);
+    for (auto* PMob : mobs)
+    {
+        fn(PMob);
+    }
+}
+
+// Mobs that already have a battle target, are engaged, are claimed, or called for help.
+// Aggro and add scans read this. An empty fight is an empty list after the one walk.
+template <typename Zone, typename Fn>
+void snapshotHot(Zone* zone, Fn&& fn)
+{
+    if (zone == nullptr)
+    {
+        return;
+    }
+    if (!mobTargetsReady(zone))
+    {
+        profiledMobs(zone, [](CMobEntity*) {});
+    }
+    const auto& mobs = zoneHotList(zone);
+    for (auto* PMob : mobs)
+    {
+        fn(PMob);
     }
 }
 

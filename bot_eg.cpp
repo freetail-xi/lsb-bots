@@ -370,17 +370,22 @@ auto crowded(CZone* PZone, const CMobEntity* PMob) -> bool
     {
         return false;
     }
-    bool hit = false;
-    profiledMobs(PZone, 
-        [&](CMobEntity* POther)
+    if (!mobTargetsReady(PZone))
+    {
+        snapshotMobs(PZone, [](CMobEntity*) {});
+    }
+    for (auto* POther : zoneMobList(PZone))
+    {
+        if (POther == nullptr || POther == PMob || POther->PMaster != nullptr || !POther->isAlive() || POther->PAI == nullptr || !POther->PAI->IsSpawned())
         {
-            if (hit || POther == nullptr || POther == PMob || POther->PMaster != nullptr || !POther->isAlive() || POther->PAI == nullptr || !POther->PAI->IsSpawned())
-            {
-                return;
-            }
-            hit = distance(POther->loc.p, PMob->loc.p) < kFarmLink;
-        });
-    return hit;
+            continue;
+        }
+        if (distance(POther->loc.p, PMob->loc.p) < kFarmLink)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 auto pinsIn(const FarmZone& row) -> std::vector<Pin>
@@ -391,7 +396,7 @@ auto pinsIn(const FarmZone& row) -> std::vector<Pin>
         return {};
     }
     std::vector<Pin> pins;
-    profiledMobs(PZone, 
+    snapshotMobs(PZone, 
         [&](CMobEntity* PMob)
         {
             if (PMob == nullptr || PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr)

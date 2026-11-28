@@ -12,6 +12,7 @@
 #include "bots.h"
 
 #include "common/database.h"
+#include <unordered_map>
 #include "common/logging.h"
 #include "common/utils.h"
 
@@ -176,28 +177,50 @@ auto linksNearPlayer(CMobEntity* PMob) -> bool
     {
         radius = 10.0f;
     }
+    // One answer per mob per tick, keyed by the entity. Instances of one zone reuse mob ids.
+    // pickCharm asks this for every candidate, and each ask used to walk the zone.
+    static uint64                                seenEpoch = 0;
+    static std::unordered_map<CMobEntity*, bool> cached;
+    if (mobListEpoch() != seenEpoch)
+    {
+        cached.clear();
+        seenEpoch = mobListEpoch();
+    }
+    if (const auto it = cached.find(PMob); it != cached.end())
+    {
+        return it->second;
+    }
     bool group  = false;
     bool player = realPlayerAt(PMob->getZone(), PMob->loc.p, radius) != nullptr;
-    PMob->loc.zone->ForEachMob(
-        [&](CMobEntity* other)
+    if (!mobTargetsReady(PMob->loc.zone))
+    {
+        snapshotMobs(PMob->loc.zone, [](CMobEntity*) {});
+    }
+    for (auto* other : zoneMobList(PMob->loc.zone))
+    {
+        if (other == nullptr || other == PMob || !other->isAlive() || distance(PMob->loc.p, other->loc.p) > radius)
         {
-            if (other == nullptr || other == PMob || !other->isAlive() || distance(PMob->loc.p, other->loc.p) > radius)
-            {
-                return;
-            }
-            const bool family   = PMob->m_Link != 0 && other->m_Link != 0 && other->m_Family == PMob->m_Family;
-            const bool subMatch = sub != 0 && other->getMobMod(xi::MobMod::Sublink) == sub;
-            if (!family && !subMatch)
-            {
-                return;
-            }
-            group = true;
-            if (realPlayerAt(other->getZone(), other->loc.p, radius) != nullptr)
-            {
-                player = true;
-            }
-        });
-    return group && player;
+            continue;
+        }
+        const bool family   = PMob->m_Link != 0 && other->m_Link != 0 && other->m_Family == PMob->m_Family;
+        const bool subMatch = sub != 0 && other->getMobMod(xi::MobMod::Sublink) == sub;
+        if (!family && !subMatch)
+        {
+            continue;
+        }
+        group = true;
+        if (realPlayerAt(other->getZone(), other->loc.p, radius) != nullptr)
+        {
+            player = true;
+        }
+        if (group && player)
+        {
+            break;
+        }
+    }
+    const bool hit = group && player;
+    cached[PMob]   = hit;
+    return hit;
 }
 
 // ability_state.cpp rejects the job ability when the zone sets LosPlayerBlock and the ray misses.
@@ -258,7 +281,7 @@ auto pickCharm(CCharEntity* PChar) -> CMobEntity*
     CMobEntity* best       = nullptr;
     int         bestChance = -1;
     float       bestDist   = 0.0f;
-    profiledMobs(PChar->loc.zone, [&](CMobEntity* PMob)
+    snapshotMobs(PChar->loc.zone, [&](CMobEntity* PMob)
     {
         if (PMob == nullptr || distance(PChar->loc.p, PMob->loc.p) > kCharmLook || !charmSafe(PChar, PMob))
         {

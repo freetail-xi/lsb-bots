@@ -186,7 +186,7 @@ auto inPartyOf(const CCharEntity* PChar, const CBattleEntity* PEntity) -> bool
 auto partyMobs(CCharEntity* PChar) -> std::vector<CMobEntity*>
 {
     std::vector<CMobEntity*> mobs;
-    profiledMobs(PChar->loc.zone, 
+    snapshotHot(PChar->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (PMob->isAlive() && PMob->PAI->IsEngaged() && inPartyOf(PChar, PMob->GetBattleTarget()) && !beingPulled(PChar, PMob))
@@ -687,7 +687,7 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
         {
             CMobEntity* PBest       = nullptr;
             bool        bestCrowded = true;
-            profiledMobs(PChar->loc.zone, 
+            snapshotMobs(PChar->loc.zone, 
                 [&](CMobEntity* PMob)
                 {
                     if ((preferred && !campPreferredMob(PChar, PMob)) || !egAllowsPull(PChar, PMob) || !pullable(PChar, PMob, camp, level, weakest) ||
@@ -697,11 +697,19 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                     }
 
                     bool crowded = false;
-                    profiledMobs(PChar->loc.zone, 
-                        [&](CMobEntity* POther)
+                    if (!mobTargetsReady(PChar->loc.zone))
+                    {
+                        snapshotMobs(PChar->loc.zone, [](CMobEntity*) {});
+                    }
+                    for (auto* POther : zoneMobList(PChar->loc.zone))
+                    {
+                        if (POther != PMob && POther != nullptr && POther->isAlive() && POther->PAI != nullptr && POther->PAI->IsSpawned() &&
+                            distance(POther->loc.p, PMob->loc.p) < kLinkRadius)
                         {
-                            crowded = crowded || (POther != PMob && POther->isAlive() && POther->PAI->IsSpawned() && distance(POther->loc.p, PMob->loc.p) < kLinkRadius);
-                        });
+                            crowded = true;
+                            break;
+                        }
+                    }
 
                     if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && distance(camp, PMob->loc.p) < distance(camp, PBest->loc.p)))
                     {
@@ -738,7 +746,7 @@ auto loosePullable(const CCharEntity* PChar, CMobEntity* PMob) -> bool
 auto nearestAny(CCharEntity* PChar, const Pull& pull) -> CMobEntity*
 {
     CMobEntity* PBest = nullptr;
-    profiledMobs(PChar->loc.zone, 
+    snapshotMobs(PChar->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (loosePullable(PChar, PMob) && (PBest == nullptr || distance(pull.camp, PMob->loc.p) < distance(pull.camp, PBest->loc.p)))
@@ -1034,7 +1042,7 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
     }
 
     std::map<std::string, std::string> kinds; // each kind of monster in the zone, lower case to as shown
-    profiledMobs(PSpeaker->loc.zone, 
+    snapshotMobs(PSpeaker->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (PMob->m_Type == xi::MobType::Normal && PMob->PMaster == nullptr)
@@ -1083,7 +1091,7 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
     // Pulled at any level, since they were asked for; say so if they're well above the party.
     int lowest = 255;
     int highest = 0;
-    profiledMobs(PSpeaker->loc.zone, 
+    snapshotMobs(PSpeaker->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (std::ranges::contains(named, prettyName(PMob->getName())))
@@ -1181,7 +1189,7 @@ auto pullBlocker(CCharEntity* PPuller) -> std::string
     int                        total = 0;
     bool                       any   = false;
     std::map<std::string, int> reasons;
-    profiledMobs(PPuller->loc.zone, 
+    snapshotMobs(PPuller->loc.zone, 
         [&](CMobEntity* PMob)
         {
             const int gap = PMob->GetMLevel() - level;
@@ -1419,7 +1427,7 @@ auto noTargetReason(CCharEntity* PChar, const position_t& camp) -> std::string
     int strong  = 0;
     int claimed = 0;
     int ready   = 0;
-    profiledMobs(PChar->loc.zone, 
+    snapshotMobs(PChar->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || distance(camp, PMob->loc.p) > kPullLimit || !PMob->isAlive() ||
@@ -1708,7 +1716,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         {
             // A link gets put to sleep if the puller has a sleep; either way it keeps running and the tank takes them at camp.
             std::vector<CMobEntity*> links;
-            profiledMobs(PChar->loc.zone, 
+            snapshotHot(PChar->loc.zone, 
                 [&](CMobEntity* POther)
                 {
                     if (POther != PMob && POther->isAlive() && POther->GetBattleTarget() == PChar && !asleep(POther))

@@ -3633,7 +3633,7 @@ auto copperQuadav(CCharEntity* PChar) -> CMobEntity*
     }
     CMobEntity* best     = nullptr;
     auto        bestDist = 0.0f;
-    profiledMobs(PChar->loc.zone, [&](CMobEntity* mob) {
+    snapshotMobs(PChar->loc.zone, [&](CMobEntity* mob) {
         if (mob == nullptr || mob->isDead() || mob->PAI == nullptr || !mob->PAI->IsSpawned())
         {
             return;
@@ -6159,7 +6159,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
         dropFocus(bot);
         CMobEntity* pick = nullptr;
-        profiledMobs(PChar->loc.zone, [&](CMobEntity* mob) {
+        snapshotMobs(PChar->loc.zone, [&](CMobEntity* mob) {
             if (pick != nullptr || mob == nullptr || mob->isDead() || mob->PAI == nullptr || !mob->PAI->IsSpawned() || mob->m_Type != xi::MobType::Normal)
             {
                 return;
@@ -7080,7 +7080,7 @@ auto sealMob(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> CMob
         {
             return;
         }
-        zone->ForEachMob([&](CMobEntity* mob) {
+        snapshotMobs(zone, [&](CMobEntity* mob) {
             if (mob == nullptr || mob->m_Type != xi::MobType::Normal || mob->PMaster != nullptr || !kindredSeal(mob))
             {
                 return;
