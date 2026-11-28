@@ -914,7 +914,14 @@ auto personalityOf(const Bot& bot) -> const std::string&
     }
 
     std::string text;
-    if (const auto rset = ([&]
+    if (const auto* row = poolRowOf(bot.charId))
+    {
+        if (!row->personalityNull)
+        {
+            text = row->personality;
+        }
+    }
+    else if (const auto rset = ([&]
     {
         bots::BotDbTimer t;
         return db::preparedStmt("SELECT personality FROM bot_pool WHERE charid = ?", bot.charId);
@@ -922,7 +929,6 @@ auto personalityOf(const Bot& bot) -> const std::string&
     {
         text = rset->get<std::string>("personality");
     }
-
     // A starting personality for rows that have none; it's saved so it can be edited.
     if (text.empty() && jpBotsOn() && bot.jpBot)
     {
@@ -976,13 +982,27 @@ auto chattinessOf(const Bot& bot) -> uint8
     static constexpr std::array<uint8, 10> defaults = { 80, 15, 70, 65, 40, 30, 85, 45, 55, 60 };
 
     uint8 value = defaults[bot.charId % defaults.size()];
-    if (const auto rset = ([&]
+    bool  known = false;
+    if (const auto* row = poolRowOf(bot.charId))
+    {
+        if (!row->chattinessNull)
+        {
+            value = std::min<uint8>(100, row->chattiness);
+            known = true;
+        }
+    }
+    else if (const auto rset = ([&]
     {
         bots::BotDbTimer t;
         return db::preparedStmt("SELECT chattiness FROM bot_pool WHERE charid = ?", bot.charId);
     }()); rset && rset->next() && !rset->isNull("chattiness"))
     {
         value = std::min<uint8>(100, rset->get<uint8>("chattiness"));
+        known = true;
+    }
+    if (known)
+    {
+        return chattiness[bot.charId] = value;
     }
     else
     {

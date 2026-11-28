@@ -945,6 +945,11 @@ auto cardJobOf(const Bot& bot) -> uint8
     }
     bot.cardJobRead = true;
     bot.cardJob     = 0;
+    if (const auto* row = poolRowOf(bot.charId))
+    {
+        bot.cardJob = row->cardJob;
+        return bot.cardJob;
+    }
     if (const auto rset = db::preparedStmt("SELECT card_job FROM bot_pool WHERE charid = ?", bot.charId);
         rset && rset->next() && !rset->isNull("card_job"))
     {

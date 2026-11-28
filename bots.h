@@ -128,6 +128,9 @@ enum class Part : uint8_t
     Camp,   // solo and party camp picks
     Spot,   // fish, craft, farm, and helm place picks
     Errand, // want, bazaar, and sell checks inside the activity span
+    // First-login work only. Later prepares, sorts, and wears stay in their own buckets.
+    // The minute line prints the milliseconds, then how many of these steps ran per tick.
+    Login,
 };
 
 struct Ms
@@ -165,6 +168,8 @@ struct Ms
     double camp{};
     double spot{};
     double errand{};
+    double login{};
+    double loginN{}; // first-login steps per tick
 };
 
 struct Totals
@@ -202,6 +207,8 @@ struct Totals
     int64 camp{};
     int64 spot{};
     int64 errand{};
+    int64 login{};
+    int64 loginN{};
 };
 
 inline bool    on = false;
@@ -317,6 +324,19 @@ inline void add(const Part part, const int64 ns)
         case Part::Errand:
             held.errand += ns;
             break;
+        case Part::Login:
+            held.login += ns;
+            break;
+    }
+}
+
+// One first-login step (the login itself, or its first prepare, sort, or wear). The minute line
+// prints this beside the login milliseconds. No work while profiling is off.
+inline void noteLogin()
+{
+    if (on)
+    {
+        ++totals().loginN;
     }
 }
 
@@ -338,7 +358,7 @@ inline auto takeMs(const int64 ticks) -> Ms
                ms(held.prepare),  ms(held.wear),   ms(held.starter), ms(held.sort), ms(held.restock), ms(held.lsupkeep), ms(held.navq),
                static_cast<double>(held.navqN) / ticksD, ms(held.pkt), ms(held.lead), ms(held.activity), ms(held.combat),
                ms(held.checks), ms(held.chat), ms(held.cohort), ms(held.roll), ms(held.camp), ms(held.spot),
-               ms(held.errand) };
+               ms(held.errand), ms(held.login), static_cast<double>(held.loginN) / ticksD };
 }
 
 inline auto clock() -> std::chrono::steady_clock::time_point
@@ -547,9 +567,9 @@ struct Span
 
     static auto depth(const Part which) -> int&
     {
-        // One past the last Part. A new bucket has to fit here or the depth read walks off the array.
-        static int held[32]{};
-        static_assert(static_cast<uint8_t>(Part::Errand) < 32);
+        // Larger than the last Part. A new bucket has to fit here or the depth read walks off the array.
+        static int held[40]{};
+        static_assert(static_cast<uint8_t>(Part::Login) < 40);
         return held[static_cast<uint8_t>(which)];
     }
 };
@@ -2063,6 +2083,10 @@ struct Bot
     timer::time_point           diedAt{};
     bool                        deathNoted{};    // this death is already a diary line
     bool                        loginNoted{};    // this login is already a diary line
+    bool                        loginPrepare{};  // the first gear prepare is still owed. A tick runs only a few of these
+    bool                        loginSort{};     // the first inventory sort is still owed. Same budget, separate from later sorts
+    bool                        loginWear{};     // the first wear is still owed. It follows the first prepare
+    timer::time_point           loginWorkAt{};   // first prepare, sort, and job review wait until this, off the login tick
     bool                        homeNoted{};     // the homepoint for this death is already a diary line
     std::optional<Place>        returnCamp{};    // copy of the party's camp (zone and position) to walk back to after a wipe
     timer::time_point           returnUntil{};   // heading back until this; unset means not regrouping
@@ -2975,6 +2999,52 @@ struct HaremHuntGate
 
 auto haremHuntGate(CCharEntity* PChar, xi::ZoneId zone, const char* source) -> std::optional<HaremHuntGate>;
 void askHuntReply(const std::string& from, const std::string& text); // party brain: does this tell mean yes
+// Columns loadPool already read. A login refreshes that one row, so another map's writes are seen.
+// A null pointer means this id was not in the last load and has not logged in since. Callers then query.
+struct PoolRow
+{
+    bool        subjobNull{ true };
+    uint8       subjob{};
+    uint8       startJob{};
+    bool        lastSeenNull{ true };
+    uint32      lastSeen{};
+    bool        playStyleNull{ true };
+    uint8       playStyle{};
+    uint8       cardJob{};
+    uint8       cardLevel{};
+    bool        cardSubNull{ true };
+    uint8       cardSub{};
+    bool        cardSubLevelNull{ true };
+    uint8       cardSubLevel{};
+    uint8       poolJob{};
+    uint8       poolLevel{};
+    bool        personalityNull{ true };
+    std::string personality;
+    bool        chattinessNull{ true };
+    uint8       chattiness{};
+};
+
+auto poolRowOf(uint32 charId) -> const PoolRow*; // valid until the next loadPool or this id's refresh. Not kept on a bot
+void notePoolPlayStyle(uint32 charId, uint8 style);
+void notePoolLastSeen(uint32 charId, uint32 seen);
+void notePoolCard(uint32 charId, uint8 job); // a harem rewrite of job and card_job
+void refreshPoolRow(uint32 charId);          // one SELECT on login or arrival. Replaces the cached row
+
+// The first gear prepare has run, and the login job review has run when JOB_CHANGE is on.
+// Until then a bot does not start an activity, join or seed a party, or start a fight.
+inline auto loginSettled(const Bot& bot) -> bool
+{
+    if (bot.loginPrepare)
+    {
+        return false;
+    }
+    if (settings::get<bool>("bots.JOB_CHANGE") && !bot.jobSeenLogin)
+    {
+        return false;
+    }
+    return true;
+}
+
 void loadDiary(Bot& bot);                  // the column loadPool read, onto this bot
 void noteEvent(Bot& bot, std::string fact); // one short line, newest last, saved to bot_pool.diary
 auto recentEvents(const Bot& bot) -> std::string; // newest 2-3 lines for the prompt; empty when there are none
