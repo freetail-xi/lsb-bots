@@ -823,6 +823,17 @@ inline auto moveWarpsOn() -> bool
     return freshStartOn() || settingOr<bool>("bots.MOVE_WARPS", false);
 }
 
+// Ferries, airships, and the dungeon exits that are not zone lines. Needs MOVE_MISSIONS.
+// An airship leg is offered only when the bot already holds that pass. FRESH_START forces this on.
+inline auto moveShipsOn() -> bool
+{
+    if (!moveMissionsOn())
+    {
+        return false;
+    }
+    return freshStartOn() || settingOr<bool>("bots.MOVE_SHIPS", false);
+}
+
 // Two routes this close, in seconds, are the same trip: take the one that spends less gil.
 inline auto moveTieSeconds() -> uint32
 {
