@@ -41,10 +41,20 @@ auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
 // bot and packets are set by the mission and hourglass callers so MOVE_TOUCH can talk. Null skips the detour.
 auto routeToZone(CCharEntity* PChar, xi::ZoneId zone, timer::time_point tick, std::string_view what, Bot* bot = nullptr, PacketSystem* packets = nullptr, const position_t& goalAt = {}) -> RouteMove;
 
+// Free-time zone change. MOVE_FREE is on. This does not call travel().
+// Holding: the plan budget is full, bazaar prices are still clearing, or the swap hold is up.
+// A Dynamis interior is Failed. The caller gives that up. Arrived and Failed drop the fallback count.
+// Arrived means the caller walks the last yards inside the zone.
+auto routeFree(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos, const char* what, timer::time_point tick, Bot* bot = nullptr, PacketSystem* packets = nullptr) -> RouteMove;
+
 void dropRoute(uint32 charId);
 
 // The trip is over. Drops the walk and the fallback count, which dropRoute keeps for the next zone of the same trip.
 void endRoute(uint32 charId);
+
+// Drops a free-time walk and its fallback count. A mission or citizen walk is left in place.
+// An empty label matches any free-time walk. Any other label is left in place.
+void endFreeRoute(uint32 charId, std::string_view what = {});
 
 // The open event is a Home Point or Survival Guide menu from a MOVE_TOUCH talk.
 // The caller ends it with option 0. That is not "set home point" and not a warp.

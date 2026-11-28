@@ -3716,22 +3716,149 @@ auto pickPreySpot(const std::vector<Place>& spots, const position_t& from, const
     return Place{ camp.zone, spotNear(camp.zone, camp.pos, 5.0f, 25.0f, true).point };
 }
 
+// A free-time camp walk is still on the road. Southern San d'Oria is not a starting area, and it is
+// the only way between the two Ronfaure fields.
+auto preyWalkOn(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    if (!moveFreeOn() || PChar == nullptr || !bot.preySpot || PChar->getZone() == bot.preySpot->zone)
+    {
+        return false;
+    }
+    const auto goal = routeGoal(PChar->id);
+    return goal && *goal == bot.preySpot->zone;
+}
+
+void dropPreyRoute(const uint32 charId)
+{
+    endFreeRoute(charId, "prey");
+    endFreeRoute(charId, "roam");
+}
+
+auto activityName(Activity activity) -> const char*;
+
+// The bazaar replay runs before the party block and the errand give-up. The trip can still be set
+// on this tick and be about to drop. Closing then would take the prices down for a walk that never starts.
+auto freeErrandGoing(const Bot& bot, const CCharEntity* PChar, const std::string_view why, const xi::ZoneId zone) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (why == "dynamis")
+    {
+        return true;
+    }
+    const bool party = bot.withPlayer || PChar->PParty != nullptr;
+    if (why == "prey" || why == "roam")
+    {
+        return !party && bot.preySpot && bot.preySpot->zone == zone;
+    }
+    if (why == "fish")
+    {
+        if (!bot.fishing || bot.fishing->zone != zone)
+        {
+            return false;
+        }
+        if (!party)
+        {
+            return true;
+        }
+        const auto* PLead    = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
+        const bool  poolLead = PLead != nullptr && isPoolChar(PLead->id);
+        return !bot.withPlayer && poolLead && (bot.citizen || bstSoloer(PChar));
+    }
+    if (why == "craft")
+    {
+        return !party && bot.crafting && bot.crafting->zone == zone;
+    }
+    if (why == "shop")
+    {
+        if (!bot.shop || bot.shop->zone != zone)
+        {
+            return false;
+        }
+        return !party || (bot.shop->partyTown && PChar->getZone() == bot.shop->zone);
+    }
+    if (why == "bazaar")
+    {
+        if (!bot.bazaar || !bot.activitySpot || bot.activitySpot->zone != zone)
+        {
+            return false;
+        }
+        // A bazaar activity is dropped for a party. A farm sit has no activity and keeps walking.
+        return bot.activity != Activity::Bazaar || !party;
+    }
+    if (why == "auction")
+    {
+        return !party && bot.auction && bot.auction->zone == zone;
+    }
+    if (why == "solo" || why == "seeking" || why == "farm" || why == "gather")
+    {
+        return !party && activityName(bot.activity) == why && bot.activitySpot && bot.activitySpot->zone == zone;
+    }
+    return false;
+}
+
 // Solo under SOLO_BELOW, in a starting area, with nothing in hunt range: walk to another camp in the zone.
 // No camp that fits means the zone is outgrown: travel to the nation's other starting zone. At most one new
 // spot per 2 minutes. A bot in a real player's party never reaches this.
-auto seekPrey(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+auto seekPrey(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    // The city between the two fields is not a starting area. A walk already on that road keeps going.
+    const bool crossing = preyWalkOn(bot, PChar);
     if (bot.citizen || bot.withPlayer || PChar->PParty != nullptr || soloBelow == 0 || static_cast<uint32>(PChar->GetMLevel()) >= soloBelow ||
-        !inStartingArea(PChar->getZone()))
+        (!inStartingArea(PChar->getZone()) && !crossing))
     {
+        if (bot.preySpot)
+        {
+            dropPreyRoute(bot.charId);
+        }
         bot.preySpot.reset();
         bot.preyDrySince = {};
         return false;
     }
 
+    // Engaged or healing pauses the hop. The walk stays, and the next calm tick resumes it.
     if (PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing) || PChar->PAI->IsEngaged())
     {
+        return false;
+    }
+
+    // A cross-zone camp walks until it arrives or the hop fails. The 2 minute pick clock does not abandon it.
+    if (moveFreeOn() && bot.preySpot && PChar->getZone() != bot.preySpot->zone)
+    {
+        if (errandBusy(bot) || moveSwapHeld(PChar, bot.preySpot->zone, "prey"))
+        {
+            if (const auto goal = routeGoal(PChar->id); goal && *goal == bot.preySpot->zone)
+            {
+                endRoute(PChar->id);
+            }
+            dropPreyRoute(bot.charId);
+            bot.preySpot.reset();
+            return false;
+        }
+        const auto step = routeFree(PChar, bot.preySpot->zone, bot.preySpot->pos, "prey", tick, &bot, &packets);
+        if (step == RouteMove::Failed)
+        {
+            bot.preySpot.reset();
+            bot.nextPreyMove = tick + kPreyMove;
+            bot.home         = PChar->loc.p;
+            return false;
+        }
+        if (step != RouteMove::Arrived)
+        {
+            return true;
+        }
+        bot.home = bot.preySpot->pos;
+        if (distance(PChar->loc.p, bot.preySpot->pos) > kPreyNear)
+        {
+            walkTo(PChar, bot.preySpot->pos, kPreyNear, tick, "prey");
+            return true;
+        }
+        bot.preySpot.reset();
+        bot.preyDrySince = tick;
+        bot.home         = PChar->loc.p;
         return false;
     }
 
@@ -3811,6 +3938,31 @@ auto seekPrey(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
         {
             bot.nextPreyMove = tick + std::chrono::minutes(1);
             return false;
+        }
+        if (moveFreeOn())
+        {
+            bot.preySpot = picked;
+            const auto step = routeFree(PChar, picked->zone, picked->pos, "prey", tick, &bot, &packets);
+            if (step == RouteMove::Failed)
+            {
+                bot.preySpot.reset();
+                bot.nextPreyMove = tick + kPreyMove;
+                bot.home         = PChar->loc.p;
+                return false;
+            }
+            if (step == RouteMove::Arrived && distance(PChar->loc.p, picked->pos) <= kPreyNear)
+            {
+                bot.preySpot.reset();
+                bot.preyDrySince = tick;
+                bot.home         = PChar->loc.p;
+                return false;
+            }
+            if (step == RouteMove::Arrived)
+            {
+                bot.home = picked->pos;
+                walkTo(PChar, picked->pos, kPreyNear, tick, "prey");
+            }
+            return true;
         }
         travel(PChar, picked->zone, picked->pos, "prey");
         bot.preyDrySince = {};
@@ -3896,6 +4048,12 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
         }
     }
     ShowInfoFmt("bots: {} stops {}: {}", bot.name, activityName(which), reason);
+    endFreeRoute(bot.charId, activityName(which));
+    if (which == Activity::Solo)
+    {
+        endFreeRoute(bot.charId, "roam");
+        endFreeRoute(bot.charId, "prey");
+    }
     if (which == Activity::Auction)
     {
         const auto minutes = settingOr<uint32>("bots.AH_TRIP_MINUTES", 30);
@@ -3975,6 +4133,7 @@ void stopGather(Bot& bot, PacketSystem& packets, const timer::time_point tick, c
     {
         return;
     }
+    endFreeRoute(bot.charId, "gather");
     if (auto* PChar = bot.entity())
     {
         closeGatherHold(bot, packets, PChar);
@@ -4148,6 +4307,7 @@ auto startGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> 
         trip.giveTool = trip.tool;
     }
 
+    dropPreyRoute(bot.charId);
     bot.preySpot.reset();
     bot.preyDrySince = {};
     bot.gather       = std::move(trip);
@@ -5212,7 +5372,7 @@ void beginActivity(Bot& bot, CCharEntity* PChar, const Activity which, const cha
 }
 
 // True while the bot is still on the way. False once it is standing on the spot, or the zone is not loaded.
-auto goToSpot(Bot& bot, CCharEntity* PChar, const Place& spot, const timer::time_point tick) -> bool
+auto goToSpot(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Place& spot, const timer::time_point tick) -> bool
 {
     if (PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
     {
@@ -5222,12 +5382,14 @@ auto goToSpot(Bot& bot, CCharEntity* PChar, const Place& spot, const timer::time
     {
         if (zoneutils::GetZone(spot.zone) == nullptr)
         {
+            endFreeRoute(PChar->id, activityName(bot.activity));
             return false;
         }
         // An errand already called travel(). Zoning back on the same tick is the other half of
         // the city/field loop. For a minute after the other group changed zone, this one waits.
         if (errandBusy(bot))
         {
+            endFreeRoute(PChar->id, activityName(bot.activity));
             return true;
         }
         if (moveSwapHeld(PChar, spot.zone, activityName(bot.activity)))
@@ -5235,8 +5397,23 @@ auto goToSpot(Bot& bot, CCharEntity* PChar, const Place& spot, const timer::time
             return true;
         }
         bot.focusTarget = 0;
-        travel(PChar, spot.zone, spot.pos, activityName(bot.activity));
-        return true;
+        if (moveFreeOn())
+        {
+            const auto step = routeFree(PChar, spot.zone, spot.pos, activityName(bot.activity), tick, &bot, &packets);
+            if (step == RouteMove::Failed)
+            {
+                return false;
+            }
+            if (step != RouteMove::Arrived)
+            {
+                return true;
+            }
+        }
+        else
+        {
+            travel(PChar, spot.zone, spot.pos, activityName(bot.activity));
+            return true;
+        }
     }
     if (distance(PChar->loc.p, spot.pos) > kPreyNear)
     {
@@ -5623,10 +5800,45 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
 }
 
 // The walk seekPrey does, without the SOLO_BELOW gate, so a free bot under 10 still changes camps.
-auto roamStarting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+auto roamStarting(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing) || (PChar->PAI != nullptr && PChar->PAI->IsEngaged()))
     {
+        return false;
+    }
+    if (moveFreeOn() && bot.preySpot && PChar->getZone() != bot.preySpot->zone)
+    {
+        if (errandBusy(bot) || moveSwapHeld(PChar, bot.preySpot->zone, "roam"))
+        {
+            if (const auto goal = routeGoal(PChar->id); goal && *goal == bot.preySpot->zone)
+            {
+                endRoute(PChar->id);
+            }
+            dropPreyRoute(bot.charId);
+            bot.preySpot.reset();
+            return false;
+        }
+        const auto step = routeFree(PChar, bot.preySpot->zone, bot.preySpot->pos, "roam", tick, &bot, &packets);
+        if (step == RouteMove::Failed)
+        {
+            bot.preySpot.reset();
+            bot.nextPreyMove = tick + kPreyMove;
+            bot.home         = PChar->loc.p;
+            return false;
+        }
+        if (step != RouteMove::Arrived)
+        {
+            return true;
+        }
+        bot.home = bot.preySpot->pos;
+        if (distance(PChar->loc.p, bot.preySpot->pos) > kPreyNear)
+        {
+            walkTo(PChar, bot.preySpot->pos, kPreyNear, tick, "prey");
+            return true;
+        }
+        bot.preySpot.reset();
+        bot.preyDrySince = tick;
+        bot.home         = PChar->loc.p;
         return false;
     }
     if (bot.preySpot && tick < bot.nextPreyMove)
@@ -5704,6 +5916,31 @@ auto roamStarting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
         {
             bot.nextPreyMove = tick + std::chrono::minutes(1);
             return false;
+        }
+        if (moveFreeOn())
+        {
+            bot.preySpot = picked;
+            const auto step = routeFree(PChar, picked->zone, picked->pos, "roam", tick, &bot, &packets);
+            if (step == RouteMove::Failed)
+            {
+                bot.preySpot.reset();
+                bot.nextPreyMove = tick + kPreyMove;
+                bot.home         = PChar->loc.p;
+                return false;
+            }
+            if (step == RouteMove::Arrived && distance(PChar->loc.p, picked->pos) <= kPreyNear)
+            {
+                bot.preySpot.reset();
+                bot.preyDrySince = tick;
+                bot.home         = PChar->loc.p;
+                return false;
+            }
+            if (step == RouteMove::Arrived)
+            {
+                bot.home = picked->pos;
+                walkTo(PChar, picked->pos, kPreyNear, tick, "prey");
+            }
+            return true;
         }
         travel(PChar, picked->zone, picked->pos, "roam");
         bot.preyDrySince = {};
@@ -6467,7 +6704,7 @@ void runBlue(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     if (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear)
     {
-        if (!goToSpot(bot, PChar, *bot.activitySpot, tick))
+        if (!goToSpot(bot, packets, PChar, *bot.activitySpot, tick))
         {
             stopActivity(bot, tick, "zone unloaded");
         }
@@ -6639,7 +6876,8 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     if (bot.activityCamp == 0xFFFF)
     {
-        if (!inStartingArea(PChar->getZone()))
+        // roamStarting's walk crosses the city. Re-aiming here sends the bot back to the first field.
+        if (!inStartingArea(PChar->getZone()) && !preyWalkOn(bot, PChar))
         {
             if (!bot.activitySpot)
             {
@@ -6647,7 +6885,7 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 const auto nation = starterNation(PChar->getZone(), home);
                 bot.activitySpot  = soloPlace(static_cast<uint8>(PChar->GetMLevel()), nation);
             }
-            if (!bot.activitySpot || !goToSpot(bot, PChar, *bot.activitySpot, tick))
+            if (!bot.activitySpot || !goToSpot(bot, packets, PChar, *bot.activitySpot, tick))
             {
                 if (!bot.activitySpot || PChar->getZone() != bot.activitySpot->zone)
                 {
@@ -6662,7 +6900,7 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
             bot.preyDrySince = {};
             return;
         }
-        if (!roamStarting(bot, PChar, tick))
+        if (!roamStarting(bot, packets, PChar, tick))
         {
             wander(bot, packets, PChar, tick);
         }
@@ -6676,7 +6914,7 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     if (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear)
     {
-        if (!goToSpot(bot, PChar, *bot.activitySpot, tick))
+        if (!goToSpot(bot, packets, PChar, *bot.activitySpot, tick))
         {
             stopActivity(bot, tick, "camp unloaded");
         }
@@ -6769,7 +7007,7 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     if (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear)
     {
-        if (!goToSpot(bot, PChar, *bot.activitySpot, tick))
+        if (!goToSpot(bot, packets, PChar, *bot.activitySpot, tick))
         {
             stopActivity(bot, tick, "zone unloaded");
         }
@@ -6898,7 +7136,7 @@ void runGather(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     }
     if (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear)
     {
-        if (!goToSpot(bot, PChar, *bot.activitySpot, tick))
+        if (!goToSpot(bot, packets, PChar, *bot.activitySpot, tick))
         {
             stopActivity(bot, tick, "point unloaded");
         }
@@ -6950,7 +7188,7 @@ void runSeeking(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     const bool town = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
     if (!town && bot.activitySpot && (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear))
     {
-        if (!goToSpot(bot, PChar, *bot.activitySpot, tick))
+        if (!goToSpot(bot, packets, PChar, *bot.activitySpot, tick))
         {
             bot.activitySpot.reset();
         }
@@ -6972,6 +7210,7 @@ auto startSolo(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
         {
             if (!soloOutsideGather(bot, PChar, camp->place.zone))
             {
+                dropPreyRoute(bot.charId);
                 bot.preySpot.reset();
                 bot.preyDrySince = {};
                 bot.activityCamp = camp->index;
@@ -6986,6 +7225,7 @@ auto startSolo(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
         }
     }
     bot.activityCamp = 0xFFFF;
+    dropPreyRoute(bot.charId);
     bot.preySpot.reset();
     if (!inStartingArea(PChar->getZone()))
     {
@@ -7895,8 +8135,32 @@ void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharE
     bot.dynamisNoGlass = 0;
     if (PChar->getZone() != gate->entry)
     {
-        travel(PChar, gate->entry, gate->at, "dynamis");
-        return;
+        if (moveFreeOn())
+        {
+            // A failed hop waits a minute. Planning again every tick would spend the plan budget.
+            static std::map<uint32, timer::time_point> again;
+            if (const auto it = again.find(PChar->id); it != again.end() && tick < it->second)
+            {
+                return;
+            }
+            const auto step = routeFree(PChar, gate->entry, gate->at, "dynamis", tick, &bot, &packets);
+            if (step == RouteMove::Failed)
+            {
+                again[PChar->id] = tick + std::chrono::seconds(60);
+                clear();
+                return;
+            }
+            if (step != RouteMove::Arrived)
+            {
+                return;
+            }
+            again.erase(PChar->id);
+        }
+        else
+        {
+            travel(PChar, gate->entry, gate->at, "dynamis");
+            return;
+        }
     }
     if (distance(PChar->loc.p, gate->at) > kDynaNear)
     {
@@ -10430,6 +10694,7 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     }
     if (bot.preySpot)
     {
+        dropPreyRoute(bot.charId);
         bot.preySpot.reset();
         bot.preyDrySince = {};
         bot.nextPreyMove = tick + std::chrono::minutes(2);
@@ -12697,14 +12962,28 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             return;
         }
-        if (bazaarClearForTravel(bot, packets, PChar))
+        const auto place    = *held;
+        const auto why      = bazaarHeldSource(PChar->id);
+        const bool freeWalk = moveFreeOn() && moveFreeLabel(why) && !dynamisZone(place.zone);
+        // The errand that asked to leave is already gone. Leave the prices up.
+        if (freeWalk && !freeErrandGoing(bot, PChar, why, place.zone))
         {
-            const auto place = *held;
-            const auto why   = bazaarHeldSource(PChar->id);
             bazaarDropHold(PChar->id);
-            travel(PChar, place.zone, place.pos, why);
         }
-        return;
+        else if (bazaarClearForTravel(bot, packets, PChar))
+        {
+            bazaarDropHold(PChar->id);
+            if (!freeWalk)
+            {
+                travel(PChar, place.zone, place.pos, why.c_str());
+            }
+            // The clear packets are out. The errand walks on its next tick.
+            return;
+        }
+        else
+        {
+            return;
+        }
     }
 
     if (PChar->isDead())
@@ -13082,6 +13361,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A real player's party is not the solo grind. Drop a half-finished walk so leaving later starts clean.
     if (bot.withPlayer || PChar->PParty != nullptr)
     {
+        dropPreyRoute(bot.charId);
         bot.preySpot.reset();
         bot.preyDrySince = {};
         if (bot.gather)
@@ -14794,7 +15074,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
             }
             // Nothing within 30 yalms: after a minute, walk to another camp. A player's party never gets here.
-            if (seekPrey(bot, PChar, tick))
+            if (seekPrey(bot, packets, PChar, tick))
             {
                 return;
             }

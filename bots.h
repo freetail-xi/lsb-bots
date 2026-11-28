@@ -1250,6 +1250,22 @@ inline auto moveShipsOn() -> bool
     return freshStartOn() || settingOr<bool>("bots.MOVE_SHIPS", false);
 }
 
+// Hunting, roaming, fishing, crafting, a shop, a bazaar, the auction house, and the Dynamis
+// entry zone walk zone lines. false keeps travel(). It does not need MISSIONS.
+// FRESH_START forces this on. balance and placeAt stay instant. The Dynamis interior stays refused.
+inline auto moveFreeOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.MOVE_FREE", false);
+}
+
+// Those errands. A walk with one of these labels does not take the instant hop.
+inline auto moveFreeLabel(const std::string_view what) -> bool
+{
+    return what == "prey" || what == "roam" || what == "solo" || what == "seeking" || what == "farm" || what == "gather" ||
+           what == "fish" || what == "craft" || what == "shop" || what == "bazaar" || what == "auction" || what == "dynamis" ||
+           what == "idle";
+}
+
 // Two routes this close, in seconds, are the same trip: take the one that spends less gil.
 inline auto moveTieSeconds() -> uint32
 {
@@ -3016,7 +3032,7 @@ struct MoveTry
     bool queried{ false };
 };
 auto moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick) -> MoveTry;
-auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS)
+auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS / FREE)
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
@@ -3097,7 +3113,7 @@ void bazaarCloseMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // 0x
 void bazaarShut(Bot& bot, PacketSystem& packets, CCharEntity* PChar);      // zero prices and leave the menu, the packets a client sends to close
 auto bazaarHoldZone(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos, const char* source = "travel") -> bool; // true: travel waits while prices are cleared
 auto bazaarHeldZone(const CCharEntity* PChar) -> std::optional<Place>;
-auto bazaarHeldSource(uint32 charId) -> const char*; // the source travel() passed in; "travel" when none was stored
+auto bazaarHeldSource(uint32 charId) -> std::string; // a copy of the source; "travel" when none was stored
 void bazaarDropHold(uint32 charId);
 auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;
 auto beginFarmSit(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool; // Lower Jeuno row. EG farm parties only

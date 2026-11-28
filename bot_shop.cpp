@@ -9,6 +9,7 @@
 
 #include "bots.h"
 
+#include "bot_route.h"
 #include "bot_shops_data.h"
 
 #include "common/database.h"
@@ -865,6 +866,7 @@ auto keptScroll(CCharEntity* PChar, const CItem* PItem) -> bool
 // item, a stuck walk, the shop cap). Five minutes, then another ask.
 void releaseShop(Bot& bot)
 {
+    endFreeRoute(bot.charId, "shop");
     if (bot.shop && bot.shop->earlyBuy && bot.shop->spent == 0)
     {
         waitEarly(bot, timer::now(), std::chrono::minutes(5));
@@ -1091,6 +1093,12 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
         return false;
     }
 
+    // A free-time walk that found no path waits three minutes only when this vendor is in another zone.
+    if (moveFreeOn() && timer::now() < bot.shopCrossAfter &&
+        static_cast<uint16>(PChar->getZone()) != shops::kVendors[static_cast<uint16>(best)].zone)
+    {
+        return false;
+    }
     beginTrip(bot, PChar, static_cast<uint16>(best), false, timer::now());
     auto&       trip = *bot.shop;
     if (ownGil || early)
@@ -2139,9 +2147,31 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         if (PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
         {
-            travel(PChar, trip.zone, trip.spot, "shop");
+            if (moveFreeOn())
+            {
+                const auto step = routeFree(PChar, trip.zone, trip.spot, "shop", tick, &bot, &packets);
+                if (step == RouteMove::Failed)
+                {
+                    ShowInfoFmt("bots: {} stops shopping: no path", bot.name);
+                    releaseShop(bot);
+                    bot.shopCrossAfter = tick + std::chrono::minutes(3);
+                    return false;
+                }
+                if (step != RouteMove::Arrived)
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                travel(PChar, trip.zone, trip.spot, "shop");
+                return true;
+            }
         }
-        return true;
+        else
+        {
+            return true;
+        }
     }
 
     if (trip.npcId == 0)
@@ -2297,7 +2327,8 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
                            (bot.activity == Activity::Solo || bot.activity == Activity::Seeking || bot.activity == Activity::Farm ||
                             bot.activity == Activity::Gather);
     const bool holdCrossSell = fieldSpot || bot.toStarter;
-    if (holdCrossSell && tick < bot.shopCrossAfter)
+    // A cancelled cross-zone sell waits three minutes while the field spot is still set.
+    if (tick < bot.shopCrossAfter && holdCrossSell)
     {
         return false;
     }
@@ -2322,6 +2353,12 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         ShowInfoFmt("bots: {} skips shopping: no vendor", bot.name);
         bot.shopNoSell = true;
+        return false;
+    }
+    // A free-time walk that found no path waits three minutes only when this vendor is in another zone.
+    if (moveFreeOn() && tick < bot.shopCrossAfter &&
+        static_cast<uint16>(PChar->getZone()) != shops::kVendors[static_cast<uint16>(best)].zone)
+    {
         return false;
     }
     beginTrip(bot, PChar, static_cast<uint16>(best), true, tick);
@@ -2453,7 +2490,7 @@ struct SpotHold
 std::vector<SpotHold>                    gHolds;
 std::set<uint32>                         gPriced;
 std::map<uint32, Place>                  gLeave;
-std::map<uint32, const char*>            gLeaveWhy;
+std::map<uint32, std::string>            gLeaveWhy;
 std::map<uint32, std::map<uint16, uint32>> gOthers;
 
 auto rowPos(const RowSpot& row) -> position_t
@@ -3036,6 +3073,7 @@ void armWatch(Bot& bot, CCharEntity* PChar)
 
 auto endSit(Bot& bot, PacketSystem& packets, const char* reason) -> bool
 {
+    endFreeRoute(bot.charId, "bazaar");
     if (bot.sitting)
     {
         setSitting(bot, packets, false);
@@ -3258,8 +3296,23 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
             {
                 return endSit(bot, packets, "zone unloaded");
             }
-            travel(PChar, bot.activitySpot->zone, bot.activitySpot->pos, "bazaar");
-            return true;
+            if (moveFreeOn())
+            {
+                const auto step = routeFree(PChar, bot.activitySpot->zone, bot.activitySpot->pos, "bazaar", tick, &bot, &packets);
+                if (step == RouteMove::Failed)
+                {
+                    return endSit(bot, packets, "no path");
+                }
+                if (step != RouteMove::Arrived)
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                travel(PChar, bot.activitySpot->zone, bot.activitySpot->pos, "bazaar");
+                return true;
+            }
         }
         if (distance(PChar->loc.p, bot.activitySpot->pos) > kStandNear)
         {
@@ -3535,10 +3588,14 @@ auto bazaarHeldZone(const CCharEntity* PChar) -> std::optional<Place>
     return it->second;
 }
 
-auto bazaarHeldSource(const uint32 charId) -> const char*
+auto bazaarHeldSource(const uint32 charId) -> std::string
 {
     const auto it = gLeaveWhy.find(charId);
-    return it != gLeaveWhy.end() && it->second != nullptr ? it->second : "travel";
+    if (it == gLeaveWhy.end() || it->second.empty())
+    {
+        return "travel";
+    }
+    return it->second;
 }
 
 void bazaarDropHold(const uint32 charId)

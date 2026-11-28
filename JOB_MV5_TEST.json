@@ -1,0 +1,30 @@
+{
+  "name": "free-time zone lines",
+  "note": "Before the run: ACTIVITIES and MOVE_FREE on. MOVE_MISSIONS off, and the party move switch off. One bot has a rod and bait and is set to fish from the zone next to the water, not already standing in it. Ddd stays logged in. The walk line is the pass. Arriving at the water with no walk line is the old instant travel and is not the pass. balance still fills a player zone with travel or placeAt; that bot does not need a walk line. The zone-loop step is a negative check: it should time out. A match is a failure. If the runner treats that timeout as a failure, read the server log from the start of the run through the walk line and the following minute; zone loop should not appear. JOB_MV5_NOTES.md describes that.",
+  "vars": {
+    "me": "Ddd"
+  },
+  "steps": [
+    {
+      "name": "a bot goes fishing in another zone",
+      "do": "server_log",
+      "expect": "bots: .+ goes fishing at .+",
+      "timeout": 300,
+      "on_fail": "stop"
+    },
+    {
+      "name": "that bot walks to a zone line",
+      "do": "server_log",
+      "expect": "bots: .+ walks to zone line .+ toward .+",
+      "timeout": 300,
+      "on_fail": "stop"
+    },
+    {
+      "name": "no zone loop while that walk is underway",
+      "do": "server_log",
+      "expect": "bots: .+ zone loop \\(",
+      "timeout": 60,
+      "on_fail": "continue"
+    }
+  ]
+}

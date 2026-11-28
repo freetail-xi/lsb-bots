@@ -13,6 +13,7 @@
 //   The Home Point menu is then ended with option 0, which is not "set home point" and not a warp.
 //   A paid warp sends the stock teleport option. The script deletes the gil and setPos.
 //   MOVE_FALLBACK_SECONDS warps or takes one instant hop when a walk stops gaining ground.
+//   A MOVE_FREE errand (prey, roam, fish, craft, shop, bazaar, auction, dynamis) does not take that hop.
 //
 
 #include "bots.h"
@@ -1248,6 +1249,11 @@ auto tryCross(CCharEntity* PChar, const Edge& hop) -> Cross
     if (PChar->shouldPetPersistThroughZoning())
     {
         PChar->setPetZoningInfo();
+    }
+    // travel() notes the swap. A walked line has to as well, or the one-minute hold never starts.
+    if (const auto it = gWalks.find(PChar->id); it != gWalks.end() && moveFreeLabel(it->second.tripWhat))
+    {
+        noteMoveSwap(PChar, dest, it->second.tripWhat.c_str());
     }
     return Cross::Went;
 }
@@ -3336,6 +3342,12 @@ void gapCensus(const timer::time_point tick)
     gGapCount.clear();
 }
 
+// Citizen and free-time errands walk or take a real warp. They do not finish the trip with travel().
+auto skipsInstantHop(const std::string& what) -> bool
+{
+    return what == "citizen" || moveFreeLabel(what);
+}
+
 auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> RouteMove
 {
     if (PChar == nullptr)
@@ -3347,8 +3359,8 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
     const auto elapsed = stallSeconds(walk);
     if (fb.rest || fb.count >= 3)
     {
-        // A citizen trip never finishes by teleport. The warp attempt below is a real menu or spell.
-        if (walk.tripWhat == "citizen")
+        // A citizen or free-time trip never finishes by teleport. The warp attempt below is a real menu or spell.
+        if (skipsInstantHop(walk.tripWhat))
         {
             return failRoute(PChar->id, PChar->getName(), "no path");
         }
@@ -3387,8 +3399,8 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
         return RouteMove::Moving;
     }
 
-    // Zone lines and a paid warp are the player way. A citizen does not skip the rest of the trip.
-    if (walk.tripWhat == "citizen")
+    // Zone lines and a paid warp are the player way. A citizen or a free-time errand does not skip the rest.
+    if (skipsInstantHop(walk.tripWhat))
     {
         return failRoute(PChar->id, PChar->getName(), reason);
     }
@@ -3646,6 +3658,10 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
                 stand(PChar);
                 return RouteMove::Holding;
             }
+            if (moveFreeLabel(walk.tripWhat))
+            {
+                noteMoveSwap(PChar, link.to, walk.tripWhat.c_str());
+            }
             walk.warp.counted = true;
         }
         walk.warp.home      = PChar->profile.home_point;
@@ -3767,6 +3783,10 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
         {
             stand(PChar);
             return RouteMove::Holding;
+        }
+        if (moveFreeLabel(walk.tripWhat))
+        {
+            noteMoveSwap(PChar, link.to, walk.tripWhat.c_str());
         }
         walk.warp.counted = true;
     }
@@ -4571,6 +4591,20 @@ void endRoute(const uint32 charId)
     gFallback.erase(charId);
 }
 
+void endFreeRoute(const uint32 charId, const std::string_view what)
+{
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !moveFreeLabel(it->second.tripWhat))
+    {
+        return;
+    }
+    if (!what.empty() && it->second.tripWhat != what)
+    {
+        return;
+    }
+    endRoute(charId);
+}
+
 auto routeActive(const uint32 charId) -> bool
 {
     return gWalks.find(charId) != gWalks.end();
@@ -4761,6 +4795,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     auto& walk = gWalks[PChar->id];
     if (!walk.used || walk.goal != zone)
     {
+        // A discarded free-time walk must not leave its warp count for the next trip.
+        if (walk.used && moveFreeLabel(walk.tripWhat))
+        {
+            gFallback.erase(PChar->id);
+        }
         walk      = Walk{};
         walk.used = true;
         walk.goal = zone;
@@ -4820,8 +4859,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     }
     if (const auto it = gFallback.find(PChar->id); it != gFallback.end() && it->second.rest)
     {
-        // A citizen trip does not take the instant hop. The walk fails and they try again later.
-        if (walk.tripWhat == "citizen")
+        // A citizen or free-time trip does not take the instant hop. The walk fails and they try again later.
+        if (skipsInstantHop(walk.tripWhat))
         {
             return failRoute(PChar->id, PChar->getName(), "no path");
         }
@@ -5185,6 +5224,38 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         return RouteMove::Moving;
     }
     return giveUp(walk, PChar, "no zone line");
+}
+
+auto routeFree(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, const char* what, const timer::time_point tick, Bot* bot, PacketSystem* packets) -> RouteMove
+{
+    if (PChar == nullptr || what == nullptr)
+    {
+        return RouteMove::Failed;
+    }
+    // The markings walk stops at the entry zone. The interior is not a destination.
+    if (dynamisZone(zone))
+    {
+        ShowInfoFmt("bots: {} route failed: dynamis interior", PChar->getName());
+        endFreeRoute(PChar->id);
+        return RouteMove::Failed;
+    }
+    // Prices come down before the walk. The replay drops the hold; the next call plans.
+    if (bazaarHoldZone(PChar, zone, pos, what))
+    {
+        return RouteMove::Holding;
+    }
+    // An errand and a camp do not reverse each other inside a minute. Standing is not a travel.
+    if (moveSwapHeld(PChar, zone, what))
+    {
+        return RouteMove::Holding;
+    }
+    const auto step = routeToZone(PChar, zone, tick, what, bot, packets, pos);
+    // Arrival only drops the walk. The fallback count has to go too, or the next errand inherits it.
+    if (step == RouteMove::Arrived || step == RouteMove::Failed)
+    {
+        endRoute(PChar->id);
+    }
+    return step;
 }
 
 } // namespace bots
