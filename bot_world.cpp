@@ -88,7 +88,9 @@ auto inZones(const xi::ZoneId zone, const std::vector<xi::ZoneId>& zones) -> boo
     return std::ranges::find(zones, zone) != zones.end();
 }
 
-// findCamps first. Failing that, a Normal spawn that is not entirely above the bot (min level <= bot + 1).
+// findCamps first. Failing that, a Normal spawn the bot can still hunt: not entirely above it
+// (min level <= bot + 1), and no weaker than the hunt floor (min level >= bot - 6). A spawn
+// of rabbits does not count as a camp for a bot who will refuse every mob there.
 auto spotsFor(const uint8 level, const std::vector<xi::ZoneId>& zones) -> std::vector<Place>
 {
     std::vector<Place> spots;
@@ -104,6 +106,7 @@ auto spotsFor(const uint8 level, const std::vector<xi::ZoneId>& zones) -> std::v
         return spots;
     }
 
+    const auto floor = level > 6 ? static_cast<uint8>(level - 6) : static_cast<uint8>(0);
     for (auto& [zoneId, PZone] : g_PZoneList)
     {
         const auto zone = static_cast<xi::ZoneId>(zoneId);
@@ -115,7 +118,7 @@ auto spotsFor(const uint8 level, const std::vector<xi::ZoneId>& zones) -> std::v
         profiledMobs(PZone,
             [&](CMobEntity* PMob)
             {
-                if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel <= level + 1 && hasSpawnPoint(PMob))
+                if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel >= floor && PMob->m_minLevel <= level + 1 && hasSpawnPoint(PMob))
                 {
                     spots.push_back(Place{ zone, PMob->m_SpawnPoint });
                 }
@@ -133,6 +136,198 @@ auto chooseSpot(const std::vector<Place>& spots) -> std::optional<Place>
 
     const auto& camp = spots[xirand::GetRandomNumber<std::size_t>(spots.size())];
     return Place{ camp.zone, spotNear(camp.zone, camp.pos, 5.0f, 25.0f) };
+}
+
+// How often the starter-zone bot counts and camp lists are rebuilt. Login is 8 seconds apart,
+// so a shorter window still sees the bot who just zoned in.
+constexpr auto kStarterCache = std::chrono::seconds(4);
+constexpr float kStarterNear = 40.0f; // another bot this close is sharing the camp
+constexpr float kStarterFar  = 30.0f; // past hunt range, so a move is worth the walk
+
+// Pool bots committed to the six starter zones, plus picks made since the last rebuild.
+// A bot already walking or zoning to the other zone counts there, not where it still stands.
+// Pending only covers picks since this rebuild, so one tick does not all choose the empty zone.
+struct StarterLoad
+{
+    timer::time_point when{};
+    struct Row
+    {
+        int                     bots{};
+        std::vector<position_t> pos;
+    };
+    std::array<Row, 6> rows{};
+    std::array<int, 6> pending{};
+};
+
+auto starterSlot(const xi::ZoneId zone) -> std::optional<std::size_t>
+{
+    std::size_t index = 0;
+    for (const auto& pair : kStartingAreas)
+    {
+        for (const auto starter : pair)
+        {
+            if (zone == starter)
+            {
+                return index;
+            }
+            ++index;
+        }
+    }
+    return std::nullopt;
+}
+
+// Where this bot counts. A travel target or a zone-line walk wins over the zone it is standing in,
+// for as long as that trip lasts. preySpot in the other zone is handed to travel() on that look,
+// so the travel target is the commitment. A same-zone preySpot is already the zone it stands in.
+auto committedStarter(const CCharEntity* PChar) -> std::optional<xi::ZoneId>
+{
+    if (PChar == nullptr)
+    {
+        return std::nullopt;
+    }
+
+    if (charZoning(PChar) && starterSlot(PChar->loc.destination))
+    {
+        return PChar->loc.destination;
+    }
+
+    if (const auto goal = routeGoal(PChar->id); goal && starterSlot(*goal))
+    {
+        return *goal;
+    }
+
+    if (PChar->loc.zone != nullptr && starterSlot(PChar->getZone()))
+    {
+        return PChar->getZone();
+    }
+    return std::nullopt;
+}
+
+auto starterLoad() -> StarterLoad&
+{
+    static StarterLoad held;
+    const auto         now = timer::now();
+    if (held.when != timer::time_point{} && now >= held.when && now - held.when < kStarterCache)
+    {
+        return held;
+    }
+
+    held      = {};
+    held.when = now;
+    for (const auto& pair : kStartingAreas)
+    {
+        for (const auto zone : pair)
+        {
+            auto* PZone = zoneutils::GetZone(zone);
+            if (PZone == nullptr)
+            {
+                continue;
+            }
+            PZone->ForEachChar(
+                [&](CCharEntity* PChar)
+                {
+                    if (PChar == nullptr || !isPoolChar(PChar->id) || PChar->inMogHouse())
+                    {
+                        return;
+                    }
+                    const auto where = committedStarter(PChar);
+                    if (!where)
+                    {
+                        return;
+                    }
+                    const auto slot = starterSlot(*where);
+                    if (!slot || *slot >= held.rows.size())
+                    {
+                        return;
+                    }
+                    ++held.rows[*slot].bots;
+                    // Camp spacing uses where they stand. A bot still walking is not at the camp yet.
+                    if (PChar->loc.zone != nullptr && PChar->getZone() == *where)
+                    {
+                        held.rows[*slot].pos.push_back(PChar->loc.p);
+                    }
+                });
+        }
+    }
+    return held;
+}
+
+struct SpotKey
+{
+    uint8 level{};
+    uint8 nation{};
+    auto operator<(const SpotKey& other) const -> bool
+    {
+        return level < other.level || (level == other.level && nation < other.nation);
+    }
+};
+
+// Camps in each of the nation's two zones. Cached with the load, so a wave of seekers does not
+// walk the mob list once per bot.
+auto nationSpots(const uint8 level, const uint8 nation) -> const std::array<std::vector<Place>, 2>&
+{
+    struct Row
+    {
+        timer::time_point                    when{};
+        std::array<std::vector<Place>, 2>    spots;
+    };
+    static std::map<SpotKey, Row> cache;
+    const auto                    now = timer::now();
+    auto&                         row = cache[SpotKey{ level, nation }];
+    if (row.when != timer::time_point{} && now >= row.when && now - row.when < kStarterCache)
+    {
+        return row.spots;
+    }
+    row.spots[0] = spotsFor(level, { kStartingAreas[nation][0] });
+    row.spots[1] = spotsFor(level, { kStartingAreas[nation][1] });
+    row.when     = now;
+    return row.spots;
+}
+
+// The quietest spawns, then one of those at random. far prefers a point past hunt range.
+auto pickQuiet(const std::vector<Place>& spots, const std::vector<position_t>& bots, const position_t* from, const bool far) -> std::optional<Place>
+{
+    if (spots.empty())
+    {
+        return std::nullopt;
+    }
+
+    std::vector<Place> away;
+    if (far && from != nullptr)
+    {
+        for (const auto& spot : spots)
+        {
+            if (distance(spot.pos, *from) > kStarterFar)
+            {
+                away.push_back(spot);
+            }
+        }
+    }
+    const auto& use = away.empty() ? spots : away;
+
+    int                best = 1000000;
+    std::vector<Place> tied;
+    for (const auto& spot : use)
+    {
+        int near = 0;
+        for (const auto& pos : bots)
+        {
+            if (distance(spot.pos, pos) < kStarterNear)
+            {
+                ++near;
+            }
+        }
+        if (near < best)
+        {
+            best = near;
+            tied.clear();
+        }
+        if (near == best)
+        {
+            tied.push_back(spot);
+        }
+    }
+    return chooseSpot(tied);
 }
 
 } // namespace
@@ -304,9 +499,77 @@ auto otherStartingZone(const uint8 nation, const xi::ZoneId here) -> std::option
     return std::nullopt;
 }
 
+// CROWD. The lighter starter zone, then a spawn with fewer bots nearby.
+// stay is kept when it is not heavier by more than one, so seekers do not swap zones every look.
+// from, when staying, prefers a spawn past hunt range. A null from has no distance preference.
+auto spreadStarter(const uint8 level, const uint8 nation, const xi::ZoneId stay, const position_t* from) -> std::optional<Place>
+{
+    if (nation >= kStartingAreas.size())
+    {
+        return chooseSpot(spotsFor(level, zonesFor(nation)));
+    }
+
+    const auto& spots = nationSpots(level, nation);
+    auto&       load  = starterLoad();
+    const auto  z0    = kStartingAreas[nation][0];
+    const auto  z1    = kStartingAreas[nation][1];
+    const int   c0    = load.rows[nation * 2].bots + load.pending[nation * 2];
+    const int   c1    = load.rows[nation * 2 + 1].bots + load.pending[nation * 2 + 1];
+
+    const auto choose = [&](const std::size_t index, const std::vector<Place>& spot, const std::vector<position_t>& pos, const bool stayed) -> std::optional<Place>
+    {
+        auto place = pickQuiet(spot, pos, from, stayed);
+        // Already standing in this zone: rows[].bots has them. Pending is a trip to the other one.
+        if (place && !stayed)
+        {
+            ++load.pending[index];
+        }
+        return place;
+    };
+
+    if (spots[0].empty() && spots[1].empty())
+    {
+        return std::nullopt;
+    }
+    if (spots[0].empty())
+    {
+        return choose(nation * 2 + 1, spots[1], load.rows[nation * 2 + 1].pos, stay == z1);
+    }
+    if (spots[1].empty())
+    {
+        return choose(nation * 2, spots[0], load.rows[nation * 2].pos, stay == z0);
+    }
+    if (stay == z0 && c0 <= c1 + 1)
+    {
+        return choose(nation * 2, spots[0], load.rows[nation * 2].pos, true);
+    }
+    if (stay == z1 && c1 <= c0 + 1)
+    {
+        return choose(nation * 2 + 1, spots[1], load.rows[nation * 2 + 1].pos, true);
+    }
+    if (c0 < c1)
+    {
+        return choose(nation * 2, spots[0], load.rows[nation * 2].pos, false);
+    }
+    if (c1 < c0)
+    {
+        return choose(nation * 2 + 1, spots[1], load.rows[nation * 2 + 1].pos, false);
+    }
+    if (xirand::GetRandomNumber(2) == 0)
+    {
+        return choose(nation * 2, spots[0], load.rows[nation * 2].pos, stay == z0);
+    }
+    return choose(nation * 2 + 1, spots[1], load.rows[nation * 2 + 1].pos, stay == z1);
+}
+
 // Where a bot below SOLO_BELOW logs in. Nation under 3 keeps to that nation's two zones; otherwise any of the six.
+// CROWD uses both zones, the lighter one first, instead of a random camp in whichever zone has more spawns.
 auto soloPlace(const uint8 level, const uint8 nation) -> std::optional<Place>
 {
+    if (crowdOn() && nation < kStartingAreas.size())
+    {
+        return spreadStarter(level, nation, xi::ZoneId{}, nullptr);
+    }
     return chooseSpot(spotsFor(level, zonesFor(nation)));
 }
 
@@ -687,6 +950,54 @@ auto cityGroupLine(const xi::ZoneId zone) -> std::string
         return line;
     }
     return {};
+}
+
+// Hourly, and only while CROWD is on. The first line is an hour after the switch is first seen.
+void noteCrowdCensus(const timer::time_point now)
+{
+    if (!crowdOn())
+    {
+        return;
+    }
+    static timer::time_point next{};
+    if (next == timer::time_point{})
+    {
+        next = now + std::chrono::hours(1);
+        return;
+    }
+    if (now < next)
+    {
+        return;
+    }
+    next = now + std::chrono::hours(1);
+
+    static constexpr std::array<const char*, 3> names{ "San d'Oria", "Bastok", "Windurst" };
+    const auto count = [](const xi::ZoneId zone) -> int
+    {
+        auto* PZone = zoneutils::GetZone(zone);
+        if (PZone == nullptr)
+        {
+            return 0;
+        }
+        int n = 0;
+        PZone->ForEachChar(
+            [&](CCharEntity* PChar)
+            {
+                if (PChar != nullptr && isPoolChar(PChar->id) && !PChar->inMogHouse())
+                {
+                    ++n;
+                }
+            });
+        return n;
+    };
+    for (uint8 nation = 0; nation < kStartingAreas.size() && nation < names.size(); ++nation)
+    {
+        const auto z0 = kStartingAreas[nation][0];
+        const auto z1 = kStartingAreas[nation][1];
+        const int  n0 = count(z0);
+        const int  n1 = count(z1);
+        ShowInfoFmt("bots: crowd {}: {} in starter zones ({} {}, {} {})", names[nation], n0 + n1, zoneLabel(z0), n0, zoneLabel(z1), n1);
+    }
 }
 
 } // namespace bots

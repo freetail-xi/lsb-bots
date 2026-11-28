@@ -520,6 +520,7 @@ auto loadPool() -> std::vector<PoolEntry>
                 .level  = rset->template get<uint8>("mlvl"),
                 .keyBot = cohort == 1,
                 .cohort = cohort,
+                .nation = rset->template get<uint8>("nation"),
             });
         }
     };
@@ -529,7 +530,7 @@ auto loadPool() -> std::vector<PoolEntry>
         {
             bots::BotDbTimer t;
             return db::preparedStmt(db::selected(db::Query(
-           "SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, b.job AS mjob, IF(s.mlvl > 0, s.mlvl, b.level) AS mlvl FROM bot_pool b "
+           "SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, b.job AS mjob, IF(s.mlvl > 0, s.mlvl, b.level) AS mlvl, c.nation FROM bot_pool b "
            "JOIN chars c ON c.charid = b.charid "
            "JOIN char_stats s ON s.charid = b.charid "
            "WHERE b.enabled = 1")));
@@ -541,7 +542,7 @@ auto loadPool() -> std::vector<PoolEntry>
         auto rset = ([&]
         {
             bots::BotDbTimer t;
-            return db::preparedStmt("SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl FROM bot_pool b "
+            return db::preparedStmt("SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl, c.nation FROM bot_pool b "
                                     "JOIN chars c ON c.charid = b.charid "
                                     "JOIN char_stats s ON s.charid = b.charid "
                                     "WHERE b.enabled = 1");

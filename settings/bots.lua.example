@@ -23,7 +23,7 @@ xi.settings.bots =
     -- true forces the player way, whatever those keys say: no creation at the pool level,
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
     -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, LIMIT_BREAKS, MOVE_MISSIONS, MOVE_TOUCH, MOVE_WARPS,
-    -- and ENDGAME_WAKE treated as on.
+    -- and ENDGAME_WAKE and CROWD treated as on.
     -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
     -- NATURAL_MAGIC is forced on. The character wipe is fresh-start-reset.sql, run by hand
     -- with the map stopped. Citizens (the CITIZENS lowest char ids) are not in that wipe.
@@ -59,6 +59,12 @@ xi.settings.bots =
     HEALER_MP_RESERVE_PCT = 20, -- Percent. WHM, RDM, SCH, and GEO with a WHM or RDM sub keep this much MP for an emergency cure. Other spells wait
     SOLO_BELOW           = 10, -- Bots below this level solo in a starting area and are not put in bot-only parties. 0 turns this off
     SOLO_ACTIVE          = true, -- Those soloing bots hunt even when no real player is in their zone. false keeps them idle until one is, as before
+    -- Spread fresh level-1 logins across the three nations, and use both starter zones of each.
+    -- false: logins, solo hunting, and the census are unchanged. FRESH_START forces this on.
+    -- A nation already holding about a third of the online level-1 bots leaves the extras in the
+    -- login queue for a few minutes, then they log in anyway. Below SOLO_BELOW they hunt with no
+    -- real player in the zone, spread across the camps, and do not all claim one mob.
+    CROWD                = false,
 
     -- /heal. Casters sit at or below REST_MP_PCT (and for low HP, as before) and stay down until both are full.
     -- There is no switch back to resting after every cast. The party's healer stands early below REST_HEALER_WAKE_PCT.
