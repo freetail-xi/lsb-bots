@@ -818,6 +818,17 @@ auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool with
         return false;
     }
 
+    // Outside the meeting zone a solo cohort member walks home first. The trip stays set.
+    if (cohortMeetFirst(bot, PChar) && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+    {
+        return false;
+    }
+    // Still recruiting. The trip stays set and does not walk while invitees are on the way.
+    if (recruitByLeader(bot.charId) != nullptr && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+    {
+        return false;
+    }
+
     // A cohort party stays together. A walk already started waits; joining does not drop it.
     if (holdsCohortParty(bot, PChar))
     {

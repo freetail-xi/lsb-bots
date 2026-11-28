@@ -1714,6 +1714,7 @@ struct FishTrip
     uint16            guideFish{};  // the guide's fish, for the log
     uint16            guideBait{};  // equip this bait when the bag has it
     uint16            guideRod{};   // equip this rod when a rod has to be put on
+    uint16            rodId{};      // the rod this trip last cast with; a break buys this one, or the next the level can use
     uint8             guideArea{};  // fishing_area.areaid, for the crowd cap
     uint8             guideNudges{}; // times the stand point moved off a real fisher
 };
@@ -2122,6 +2123,7 @@ struct Bot
     mutable bool                cardJobRead{};   // cardJobOf fills this from a const caller (craft, a vendor sell)
     uint32                      bstCharm{};      // mob a Charm was just sent at
     int                         bstChance{};     // that attempt's chance, for the log once the result is known
+    uint8                       bstRefuse{};     // server refused before the roll: 1 far, 2 sight, 3 claimed, 4 has pet, 5 someone's pet, 6 recast, 7 unable
     timer::time_point           bstCharmAt{};
     uint8                       bstFails{};      // charms in a row that did not stick
     timer::time_point           bstJugUntil{};   // Call Beast until this, after charm stays unsafe
@@ -2311,6 +2313,12 @@ inline void clearWeaponRegear(Bot& bot)
     bot.regearHeld    = nullptr;
     bot.regearHeldKey = 0;
     bot.regear        = bot.regearWhy != nullptr;
+}
+
+// Hourglass, a gobbiebag, a job or nation trip. A cohort party waits these out; they used to block the invite.
+inline auto cohortErrand(const Bot& bot) -> bool
+{
+    return bot.mission || bot.hourglass || bot.bag || bot.bagSeek != 0;
 }
 
 // Keystone, Yamato, or Famiglia, and only while that group's switch is on.
@@ -2877,6 +2885,7 @@ inline auto cohortRows() -> std::array<CohortRow, 4>
 // bot_world.cpp. A spot in a home-city zone this process runs. Empty when another map owns the city.
 auto cohortLoginPlace(uint8 cohort) -> std::optional<Place>;
 auto cohortGathered(uint8 cohort, xi::ZoneId zone) -> bool; // standing where idle members of this cohort meet
+auto cohortMeetFirst(const Bot& bot, const CCharEntity* PChar) -> bool; // solo, outside, and no errand yet: the home walk runs
 void noteCohortReturn(const Bot& bot, CCharEntity* PChar);  // a party zoned back into its home city
 auto cityGroupLine(xi::ZoneId zone) -> std::string;         // one line for a citizen of that city, or empty
 void bindCitizenHomes(const std::vector<PoolEntry>& pool);  // which citizens live in Jeuno

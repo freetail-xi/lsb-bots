@@ -105,7 +105,8 @@ auto equipAmmo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint16
 // scripts/globals/job_utils/beastmaster.lua getCharmChance, with gear mods (the Charm roll, not Gauge).
 auto charmChance(CCharEntity* PChar, CMobEntity* PMob) -> int
 {
-    if (PChar == nullptr || PMob == nullptr || PMob->PMaster != nullptr)
+    // A mob this bot already charmed still has the stats the roll used. Anyone else's pet does not.
+    if (PChar == nullptr || PMob == nullptr || (PMob->PMaster != nullptr && PMob->PMaster != PChar))
     {
         return 0;
     }
@@ -380,6 +381,21 @@ auto itemLabel(const uint16 id, const char* fallback) -> std::string
     return prettyName(PItem->getName());
 }
 
+auto charmRefuseWord(const uint8 why) -> const char*
+{
+    switch (why)
+    {
+        case 1: return "too far";
+        case 2: return "line of sight";
+        case 3: return "already claimed";
+        case 4: return "already has a pet";
+        case 5: return "someone's pet";
+        case 6: return "recast";
+        case 7: return "unable";
+        default: return "refused";
+    }
+}
+
 auto noteCharmResult(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> void
 {
     if (bot.bstCharm == 0 || bot.bstCharmAt == timer::time_point{})
@@ -387,23 +403,21 @@ auto noteCharmResult(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         return;
     }
     const bool stuck = PChar->PPet != nullptr && PChar->PPet->id == bot.bstCharm;
-    if (!stuck && tick < bot.bstCharmAt + std::chrono::seconds(2))
+    if (!stuck && bot.bstRefuse == 0 && tick < bot.bstCharmAt + std::chrono::seconds(2))
     {
         return;
     }
     std::string mob = "a mob";
-    if (auto* PMob = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(bot.bstCharm, TYPE_MOB)); PMob != nullptr)
+    auto*       PMob = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(bot.bstCharm, TYPE_MOB));
+    if (PMob != nullptr)
     {
         mob = prettyName(PMob->getName());
     }
-    if (stuck)
+    if (bot.bstRefuse != 0)
     {
-        ShowInfoFmt("bots: {} charms {} ({}%)", bot.name, mob, bot.bstChance);
-        bot.bstFails = 0;
-    }
-    else
-    {
-        ShowInfoFmt("bots: {} charm failed on {} ({}%)", bot.name, mob, bot.bstChance);
+        // The server pushed a battle message and did not roll. The stored percent is not a miss.
+        // A refusal used to count as a miss. With no recast, the next tick would send Charm again.
+        ShowInfoFmt("bots: {} charm refused on {}: {}", bot.name, mob, charmRefuseWord(bot.bstRefuse));
         if (bot.bstFails < 250)
         {
             ++bot.bstFails;
@@ -414,9 +428,37 @@ auto noteCharmResult(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
             bot.bstJugUntil = tick + std::chrono::minutes(10);
         }
     }
+    else
+    {
+        // Gear is still the piece worn at the roll (wearOwned holds it while bstCharm is set).
+        // CHR, the BST level gap, CHARM_CHANCE, and the mob's resist are read now, not when the mob was picked.
+        if (PMob != nullptr)
+        {
+            bot.bstChance = charmChance(PChar, PMob);
+        }
+        if (stuck)
+        {
+            ShowInfoFmt("bots: {} charms {} ({}%)", bot.name, mob, bot.bstChance);
+            bot.bstFails = 0;
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} charm failed on {} ({}%)", bot.name, mob, bot.bstChance);
+            if (bot.bstFails < 250)
+            {
+                ++bot.bstFails;
+            }
+            if (bot.bstFails >= kCharmGiveUp)
+            {
+                bot.bstFails    = 0;
+                bot.bstJugUntil = tick + std::chrono::minutes(10);
+            }
+        }
+    }
     bot.bstCharm     = 0;
     bot.bstCharmAt   = {};
     bot.bstCharmHold = 0;
+    bot.bstRefuse    = 0;
     bot.wearCheck    = true;
 }
 
@@ -812,8 +854,35 @@ auto tryCharm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CMobEntity* P
     // This is in charm range. Selection does not raycast, or a pillar would skip a mob the bot can walk to.
     if (PMob->IsNameHidden() || !charmSees(PChar, PMob))
     {
+        if (throttle(bot, 0xB572001u, PMob->id, std::chrono::minutes(1), tick))
+        {
+            ShowInfoFmt("bots: {} charm refused on {}: line of sight", bot.name, prettyName(PMob->getName()));
+        }
         bot.focusTarget = 0;
         return true;
+    }
+    // CanUseAbility drops AlreadyClaimed without a packet. Facing is not checked on a job ability.
+    if (PChar->PPet != nullptr)
+    {
+        if (throttle(bot, 0xB572002u, PMob->id, std::chrono::minutes(1), tick))
+        {
+            ShowInfoFmt("bots: {} charm refused on {}: already has a pet", bot.name, prettyName(PMob->getName()));
+        }
+        bot.focusTarget = 0;
+        return true;
+    }
+    if (!PChar->IsMobOwner(PMob))
+    {
+        if (throttle(bot, 0xB572003u, PMob->id, std::chrono::minutes(1), tick))
+        {
+            ShowInfoFmt("bots: {} charm refused on {}: already claimed", bot.name, prettyName(PMob->getName()));
+        }
+        bot.focusTarget = 0;
+        return true;
+    }
+    if (PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->LookAt(PMob->loc.p);
     }
     const int chance = charmChance(PChar, PMob);
     if (!useJobAbility(bot, packets, ABILITY_CHARM, PMob, tick))

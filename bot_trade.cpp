@@ -974,7 +974,8 @@ auto restockTackle(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         return false;
     }
     releaseLine(bot, packets, PChar);
-    const uint16 rod  = bot.fishing && bot.fishing->guide ? bot.fishing->guideRod : 0;
+    // The guide names its rod. Any other trip buys the rod that just broke, or the next one this level can use.
+    const uint16 rod  = !bot.fishing ? 0 : bot.fishing->guide && bot.fishing->guideRod != 0 ? bot.fishing->guideRod : bot.fishing->rodId;
     const uint16 bait = bot.fishing && bot.fishing->guide ? bot.fishing->guideBait : 0;
     if (!shopForFishing(bot, PChar, rod, bait))
     {
@@ -1067,6 +1068,10 @@ auto beginCast(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
         return false;
     }
     standUp(bot, packets, PChar);
+    if (const auto* PRod = PChar->getEquip(SLOT_RANGED); PRod != nullptr)
+    {
+        trip.rodId = PRod->getID();
+    }
     if (PChar->animation != xi::Animation::None)
     {
         return true; // still sitting or mid-action; the 15 minutes still applies
@@ -3111,6 +3116,15 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
         }
         if (trip.broke)
         {
+            // Buy the same rod, or the cheapest this purse can cover. The trip stays; the vendor walk pauses the clock.
+            if (restockTackle(bot, packets, PChar))
+            {
+                ShowInfoFmt("bots: {} replaces a broken rod", bot.name);
+                trip.broke = false;
+                // Still kFishFight, the next tick would send EndMiniGame with the old reel.
+                trip.phase = kFishWalk;
+                return true;
+            }
             stopFishing(bot, packets, tick, "rod broken");
             return false;
         }

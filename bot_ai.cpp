@@ -19,6 +19,7 @@
 #include "data/enums/msg_basic.h"
 #include "data/enums/skill_type.h"
 
+#include "map/ability.h"
 #include "map/ai/ai_container.h"
 #include "map/ai/controllers/player_controller.h"
 #include "map/ai/helpers/pathfind.h"
@@ -521,14 +522,35 @@ void sendAction(Bot& bot, PacketSystem& packets, const GP_CLI_COMMAND_ACTION_ACT
     send(bot, packets, *packet);
 }
 
-// An invite that was not accepted is not asked again for 10 minutes. The hold outlives the recruit.
-void noteInviteAsked(const std::string& name, timer::time_point now);
+// An invite that was not accepted is not asked again. A pool bot waits 10 minutes.
+// A cohort bot waits 1: the 10 minute hold was why Famiglia stayed uninvited after one miss.
+void noteInviteAsked(const std::string& name, timer::time_point now, uint8 side);
 void noteInviteAccepted(const std::string& name);
 
 void acceptInvite(Bot& bot, PacketSystem& packets)
 {
     // They joined. A later leave (band, leader away) can be asked again.
+    // Fishing stops here, after the decline paths. A bot invite that is turned down
+    // (a solo beastmaster, a citizen, a weapon buy that does not start) leaves the trip up.
     noteInviteAccepted(bot.name);
+    if (bot.fishing)
+    {
+        // Logged once the invite is taken. A decline before this call leaves the line in the water.
+        if (interactionsOn())
+        {
+            if (auto* PChar = bot.entity(); PChar != nullptr)
+            {
+                if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
+                    PFrom != nullptr && !isPoolChar(PFrom->id) &&
+                    throttle(bot, 0xE2001u, PFrom->id, std::chrono::minutes(1), timer::now()))
+                {
+                    ShowInfoFmt("bots: {} ends fishing with {}", bot.name, PFrom->getName());
+                    noteInteraction("invite");
+                }
+            }
+        }
+        stopFishing(bot, packets, timer::now(), "party invite");
+    }
     if (auto* PChar = bot.entity(); PChar != nullptr && PChar->loc.zone != nullptr)
     {
         bot.joinedFrom = PChar->getZone();
@@ -589,10 +611,16 @@ void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 t
         return;
     }
     solicit(bot, packets, charId, targId, PartyKind::Party);
-    // A bot who does not accept is not asked again for 10 minutes. Recorded when the invite goes out.
+    // A bot who does not accept is not asked again. Recorded when the invite goes out.
+    // A cohort mate waits 1 minute; anyone else waits 10. The side is read here, while the bot list is set.
     if (auto* PTarget = zoneutils::GetChar(charId); PTarget != nullptr && isPoolChar(PTarget->id))
     {
-        noteInviteAsked(PTarget->getName(), timer::now());
+        uint8 side = 0;
+        if (const auto* who = missionBot(PTarget->id))
+        {
+            side = botCohort(*who);
+        }
+        noteInviteAsked(PTarget->getName(), timer::now(), side);
     }
 }
 
@@ -2680,11 +2708,13 @@ std::map<uint32, PartyRecruit> recruits;
 std::map<uint32, timer::time_point> leadCooldown;
 
 // By invitee name, so a new recruit (this leader or another) does not ask a no-show again.
-// inviteAskedAt is the send time. It becomes a 10 minute hold only when they never accept.
+// inviteAskedAt is the send time. It becomes a hold only when they never accept.
+// inviteSide is the cohort at send time: 0 waits 10 minutes, a cohort waits 1.
 std::map<std::string, timer::time_point> inviteAskedAt;
 std::map<std::string, timer::time_point> inviteBackoffUntil;
+std::map<std::string, uint8>             inviteSide;
 
-void noteInviteAsked(const std::string& name, const timer::time_point now)
+void noteInviteAsked(const std::string& name, const timer::time_point now, const uint8 side)
 {
     if (name.empty())
     {
@@ -2694,6 +2724,7 @@ void noteInviteAsked(const std::string& name, const timer::time_point now)
     {
         return;
     }
+    inviteSide[name]    = side;
     inviteAskedAt[name] = now;
 }
 
@@ -2701,6 +2732,7 @@ void noteInviteAccepted(const std::string& name)
 {
     inviteAskedAt.erase(name);
     inviteBackoffUntil.erase(name);
+    inviteSide.erase(name);
 }
 
 void endHeadOut(Bot& bot, CCharEntity* PChar)
@@ -7933,14 +7965,20 @@ auto walkZoneHeld(CCharEntity* PChar, const xi::ZoneId dest, const char* source)
     return zoneLoopBlocked(PChar, dest, source);
 }
 
-// True while this name should not be invited: the ask is still open, or a no-show is inside 10 minutes.
+// True while this name should not be invited: the ask is still open, or a no-show is inside the hold.
+// A pool bot holds 10 minutes. A cohort bot holds 1, so one missed Famiglia invite does not eat the hour.
 // Accepting clears both, so a member who then leaves can be asked again.
 auto inviteCooling(const std::string& name, const timer::time_point now) -> bool
 {
     constexpr auto kAnswer = std::chrono::seconds(20);
     if (const auto asked = inviteAskedAt.find(name); asked != inviteAskedAt.end() && now - asked->second >= kAnswer)
     {
-        inviteBackoffUntil[name] = now + std::chrono::minutes(10);
+        uint8 side = 0;
+        if (const auto it = inviteSide.find(name); it != inviteSide.end())
+        {
+            side = it->second;
+        }
+        inviteBackoffUntil[name] = now + (side != 0 ? std::chrono::minutes(1) : std::chrono::minutes(10));
         inviteAskedAt.erase(asked);
     }
     if (const auto hold = inviteBackoffUntil.find(name); hold != inviteBackoffUntil.end())
@@ -10093,7 +10131,8 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     {
         citizenSkip(bot);
     }
-    if (bot.fishing)
+    // A line already in the water is not a stuck walk. The give-up is the walk to the spot (phase 0).
+    if (bot.fishing && bot.fishing->phase == 0)
     {
         stopFishing(bot, packets, tick, "stuck");
     }
@@ -12281,9 +12320,56 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             using Data             = GP_SERV_COMMAND_BATTLE_MESSAGE::PacketData;
             constexpr auto payload = sizeof(GP_SERV_HEADER);
             // MessageNum 19 is CallForHelp. Both ends of that message are the player, not the mob.
-            if (packet->ref<uint16>(payload + offsetof(Data, MessageNum)) == static_cast<uint16>(xi::MsgBasic::CallForHelp))
+            const auto msg = packet->ref<uint16>(payload + offsetof(Data, MessageNum));
+            if (msg == static_cast<uint16>(xi::MsgBasic::CallForHelp))
             {
                 noteHelpCall(packet->ref<uint32>(payload + offsetof(Data, UniqueNoCas)), tick);
+            }
+            // Charm refusals are pushed before the roll, and read on the next think. The logic tick is
+            // 400 ms, so two ticks still catch that packet. A melee, ranged, or weaponskill line later
+            // in the two-second result window is not one of these. A miss is an action message.
+            else if (bot.bstCharm != 0 && bot.bstRefuse == 0 && bot.bstCharmAt != timer::time_point{} &&
+                     tick <= bot.bstCharmAt + std::chrono::milliseconds(800))
+            {
+                const auto cas  = packet->ref<uint32>(payload + offsetof(Data, UniqueNoCas));
+                const auto tar  = packet->ref<uint32>(payload + offsetof(Data, UniqueNoTar));
+                const auto data = packet->ref<uint32>(payload + offsetof(Data, Data));
+                // Distance and claim name the mob. OnAbilityCheck puts the ability id in Data.
+                // Recast and "unable" are self-targeted and carry no id; the short window is the check.
+                if (cas == PChar->id)
+                {
+                    const bool onMob = tar == bot.bstCharm;
+                    const bool charm = data == static_cast<uint32>(ABILITY_CHARM);
+                    if (onMob && msg == static_cast<uint16>(xi::MsgBasic::TooFarAway))
+                    {
+                        bot.bstRefuse = 1;
+                    }
+                    else if (onMob && msg == static_cast<uint16>(xi::MsgBasic::UnableToSeeTarget))
+                    {
+                        bot.bstRefuse = 2;
+                    }
+                    else if (onMob && msg == static_cast<uint16>(xi::MsgBasic::AlreadyClaimed))
+                    {
+                        bot.bstRefuse = 3;
+                    }
+                    else if (charm && msg == static_cast<uint16>(xi::MsgBasic::AlreadyHasAPet))
+                    {
+                        bot.bstRefuse = 4;
+                    }
+                    else if (charm && msg == static_cast<uint16>(xi::MsgBasic::ThatSomeonesPet))
+                    {
+                        bot.bstRefuse = 5;
+                    }
+                    else if (tar == PChar->id && msg == static_cast<uint16>(xi::MsgBasic::WaitLonger))
+                    {
+                        bot.bstRefuse = 6;
+                    }
+                    else if (tar == PChar->id && (msg == static_cast<uint16>(xi::MsgBasic::UnableToUseJa) ||
+                                                 msg == static_cast<uint16>(xi::MsgBasic::UnableToUseJa2)))
+                    {
+                        bot.bstRefuse = 7;
+                    }
+                }
             }
         }
     }
@@ -12725,7 +12811,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         if (bot.fishing)
         {
-            stopFishing(bot, packets, tick, "party invite");
+            // acceptInvite already ends a trip the bot is taking. This is a party that is already
+            // on them. A solo beastmaster or a citizen does not drop the line for a bot party.
+            const auto* PLead    = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
+            const bool  poolLead = PLead != nullptr && isPoolChar(PLead->id);
+            if (bot.withPlayer || !poolLead || (!bot.citizen && !bstSoloer(PChar)))
+            {
+                stopFishing(bot, packets, tick, "party invite");
+            }
         }
         if (bot.crafting)
         {
@@ -12888,23 +12981,23 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A bot's alliance invite is accepted only from the same cohort, and only while KEY_ALLIANCE is on.
         // A real player's invite is unchanged. Trusts still have to clear before the accept below.
         bool cohortOk = true;
-        // A mission, hourglass, or Gobbiebag trip is not recruited into a bot party. A real player's invite still lands.
-        if (bot.mission || bot.hourglass || bot.bag || bot.bagSeek != 0)
+        // A different bot's invite waits. A same-cohort invite is taken: the errand waits once the
+        // party has two of them, which is what lets Famiglia form. A pool bot on an errand still
+        // declines a pool invite: both cohorts are 0, so the compare alone would accept it.
+        // A real player's invite still lands. The id is enough. GetChar is null when the inviter
+        // is on another map, and that used to look like a player and stop a fishing beastmaster
+        // who never joins bot parties.
+        const auto fromId = PChar->InvitePending.entity.UniqueNo;
+        if (cohortErrand(bot) && isPoolChar(fromId) && (botCohort(bot) == 0 || poolCohort(fromId) != botCohort(bot)))
         {
-            if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); PFrom != nullptr && isPoolChar(PFrom->id))
-            {
-                cohortOk = false;
-                declineInvite(bot, packets);
-            }
+            cohortOk = false;
+            declineInvite(bot, packets);
         }
         // A solo beastmaster still takes a real player's invite. A pool bot's invite is declined.
-        if (bstSoloer(PChar))
+        if (bstSoloer(PChar) && isPoolChar(fromId))
         {
-            if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); PFrom != nullptr && isPoolChar(PFrom->id))
-            {
-                cohortOk = false;
-                declineInvite(bot, packets);
-            }
+            cohortOk = false;
+            declineInvite(bot, packets);
         }
         // Accepting while this character is mid-zone inserts a party row that is already there.
         if (charZoning(PChar))
@@ -12981,20 +13074,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 stopActivity(bot, tick, "party invite");
             }
-            if (bot.fishing)
-            {
-                // The rod was already reeled in on an earlier tick. A walk to the water still ends here, once.
-                if (interactionsOn())
-                {
-                    if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); PFrom != nullptr && !isPoolChar(PFrom->id) &&
-                                                                                                throttle(bot, 0xE2001u, PFrom->id, std::chrono::minutes(1), tick))
-                    {
-                        ShowInfoFmt("bots: {} ends fishing with {}", bot.name, PFrom->getName());
-                        noteInteraction("invite");
-                    }
-                }
-                stopFishing(bot, packets, tick, "party invite");
-            }
+            // The line stays in the water until acceptInvite. A decline below (no weapon, a loop,
+            // a party row) used to end the trip and then turn the invite down. The log is in acceptInvite.
             if (bot.crafting)
             {
                 stopCrafting(bot, tick, "party invite");
@@ -13218,9 +13299,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         if (!hold)
         {
             bot.invites.erase(bot.invites.begin());
-            if (auto* PTarget = zoneutils::GetCharByName(name);
+            // A same-cohort errand does not drop the invite. Pool errands still do: both cohorts are 0,
+            // so a cohort compare would let a pool mission, hourglass, or bag trip be invited.
+            auto*       asked      = zoneutils::GetCharByName(name);
+            const auto* askedBot   = asked != nullptr ? missionBot(asked->id) : nullptr;
+            const bool  poolErrand = askedBot != nullptr && botCohort(*askedBot) == 0 &&
+                                     (askedBot->mission || askedBot->hourglass || askedBot->bag);
+            const bool  errandBlock = poolErrand || (askedBot != nullptr && askedBot->mission && botCohort(*askedBot) != botCohort(bot));
+            if (auto* PTarget = asked;
                 PTarget != nullptr && PTarget != PChar && PTarget->PParty == nullptr && !charZoning(PChar) && !charZoning(PTarget) && !groupedWith(PChar, PTarget->id) &&
-                !(missionBot(PTarget->id) != nullptr && missionBot(PTarget->id)->mission))
+                !errandBlock)
             {
                 int lo     = static_cast<int>(PChar->GetMLevel());
                 int hi     = lo;
@@ -13728,7 +13816,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         tickprof::Span cohortHome(tickprof::Part::Cohort);
         if (ownMove && !active && bot.playerFollowParty == 0 && !onMe && !skipHome && PChar->PParty == nullptr && botCohort(bot) != 0 && !bot.citizen &&
-            !bot.mission && !bot.hourglass && !bot.bag && !bot.withPlayer && !bot.headingOut && bot.returnUntil == timer::time_point{} &&
+            (!cohortErrand(bot) || cohortMeetFirst(bot, PChar)) && !bot.withPlayer && !bot.headingOut && bot.returnUntil == timer::time_point{} &&
             !bot.partyMeet && !bot.egFarm && !bot.egSit && recruitByLeader(bot.charId) == nullptr && PChar->status == xi::Status::Normal && !PChar->isDead() &&
             !PChar->isInEvent() && !charZoning(PChar) && PChar->PAI != nullptr && PChar->PAI->CanChangeState() && !PChar->PAI->IsEngaged() &&
             PChar->loc.zone != nullptr && !cohortGathered(botCohort(bot), PChar->getZone()))
@@ -14181,7 +14269,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         // Idle cohort members walk to their home city and wait there for a party. travel() is the same zone change any other bot uses.
         // skipHome: under SOLO_BELOW they were sent to a starting area, and walking home from there loops.
-        if (PChar->PParty == nullptr && botCohort(bot) != 0 && !skipHome && !bot.citizen && !bot.mission && !bot.hourglass && !bot.bag && !bot.withPlayer &&
+        if (PChar->PParty == nullptr && botCohort(bot) != 0 && !skipHome && !bot.citizen && (!cohortErrand(bot) || cohortMeetFirst(bot, PChar)) && !bot.withPlayer &&
             !bot.headingOut && bot.returnUntil == timer::time_point{} && !bot.egFarm && !bot.egSit && recruitByLeader(bot.charId) == nullptr &&
             PChar->status == xi::Status::Normal && !PChar->isDead() && !PChar->isInEvent() && !charZoning(PChar) &&
             (PChar->PAI == nullptr || !PChar->PAI->IsEngaged()))

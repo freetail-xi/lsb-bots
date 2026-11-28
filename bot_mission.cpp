@@ -5399,6 +5399,11 @@ auto chargeKinetic(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     {
         if (PChar->PParty != nullptr)
         {
+            // A formed cohort party stays. A party that is still one member leaves and fetches the crystal.
+            if (holdsCohortParty(bot, PChar))
+            {
+                return Hop::Yield;
+            }
             leaveParty(bot, packets);
         }
         const auto took = seekPlayerItem(bot, packets, PChar, 4099, 1, tick);
@@ -5746,6 +5751,16 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
         return false;
     }
+    // Outside the meeting zone a solo cohort member walks home first. The job trip stays set.
+    if (cohortMeetFirst(bot, PChar) && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+    {
+        return false;
+    }
+    // Still recruiting. The trip stays set and does not walk while invitees are on the way.
+    if (recruitByLeader(bot.charId) != nullptr && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+    {
+        return false;
+    }
     timer::time_point spreadJob{};
     if (pool && !(bot.mission && bot.mission->job) && poolStagger(bot, tick))
     {
@@ -6058,7 +6073,8 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         {
             return false;
         }
-        if (PChar->PParty != nullptr)
+        // A formed cohort party already waited above. Any other party, including one still recruiting, leaves first.
+        if (PChar->PParty != nullptr && !holdsCohortParty(bot, PChar))
         {
             leaveParty(bot, packets);
         }
@@ -6603,6 +6619,16 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         return false;
     }
     if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    // Outside the meeting zone a solo cohort member walks home first. The subjob trip stays set.
+    if (cohortMeetFirst(bot, PChar) && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+    {
+        return false;
+    }
+    // Still recruiting. The trip stays set and does not walk while invitees are on the way.
+    if (recruitByLeader(bot.charId) != nullptr && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
     {
         return false;
     }
@@ -8017,6 +8043,16 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
     if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    // Outside the meeting zone a solo cohort member walks home first. The mission trip stays set.
+    if (cohortMeetFirst(bot, PChar) && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+    {
+        return false;
+    }
+    // Still recruiting. The trip stays set and does not walk while invitees are on the way.
+    if (recruitByLeader(bot.charId) != nullptr && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
     {
         return false;
     }
