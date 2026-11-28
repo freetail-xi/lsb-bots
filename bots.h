@@ -391,6 +391,14 @@ inline auto missionToRank6On() -> bool
     return missionAbroadOn() && missionBcnmOn() && settingOr<bool>("bots.MISSION_TO_RANK6", false);
 }
 
+// Mysteries of Beadeaux, before the Aurastone, when a Qulun key item is missing. Needs MISSIONS.
+// The steps are only in the rank-6 chains, so MISSION_TO_RANK6 must be on or none of them run.
+// Off, the Aurastone step still logs the Qulun door line and waits.
+inline auto missionBeadeauxOn() -> bool
+{
+    return missionsOn() && settingOr<bool>("bots.MISSION_BEADEAUX", false);
+}
+
 // 0 tank (WAR/PLD/NIN), 1 healer (WHM), 2 support (RDM/BRD/COR), 3 damage. The Keystone mix.
 inline auto keyRole(const uint8 job) -> uint8
 {
@@ -950,6 +958,7 @@ struct Bot
     uint16                      bagNotedItem{};   // the wait line already logged
     timer::time_point           bagNotedAt{};
     std::optional<MissionTrip>  mission;          // empty when this bot is not walking a nation mission
+    bool                        beadeauxLogged{}; // the Beadeaux start line has been printed for this character
     uint8                       jobWant{};       // PLAYER_JOBS: the locked job a key bot is earning
     uint8                       jobNoted{};      // the locked job already logged as having no quest yet
     timer::time_point           jobNext{};       // no new unlock check before this

@@ -500,6 +500,9 @@ def main() -> None:
     ki_ora = key("magicite_orastone")
     ki_rosary = key("coruscant_rosary")
     ki_necklace = key("black_matinee_necklace")
+    ki_bell = key("silver_bell")
+    qcharm = item("QUADAV_CHARM")
+    qshell = item("QUADAV_AUGURY_SHELL")
     ki_burnt = key("burnt_seal")
     ki_fragment = key("shadow_fragment")
     ki_msg_w = key("message_to_jeuno_windurst")
@@ -566,6 +569,12 @@ def main() -> None:
     w(f"constexpr uint16_t kKiOra = {ki_ora};")
     w(f"constexpr uint16_t kKiRosary = {ki_rosary};")
     w(f"constexpr uint16_t kKiNecklace = {ki_necklace};")
+    w(f"constexpr uint16_t kKiBell = {ki_bell};")
+    w(f"constexpr uint16_t kItemCharm = {qcharm};")
+    w(f"constexpr uint16_t kItemShell = {qshell};")
+    w("constexpr uint8_t kQuestJeuno = 3; // xi.questLog.JEUNO")
+    w("constexpr uint8_t kQuestBead1 = 31; // Mysteries of Beadeaux I")
+    w("constexpr uint8_t kQuestBead2 = 32; // Mysteries of Beadeaux II")
     w(f"constexpr uint16_t kKiBurnt = {ki_burnt};")
     w(f"constexpr uint16_t kKiFragment = {ki_fragment};")
     w(f"constexpr uint16_t kKiMessageWindy = {ki_msg_w};")
@@ -661,7 +670,7 @@ def main() -> None:
     w("    int16_t     varEq; // -1: ignore")
     w("    int16_t     varLt;")
     w("    uint8_t     quiet; // 1: the script may not open a cutscene")
-    w("    uint8_t     gate;  // 1-5 refiner, 6 even Vanadiel day, 7 Qulun door. See bot_mission.cpp")
+    w("    uint8_t     gate;  // 1-5 refiner, 6 even day, 7 Qulun door, 8-10 Beadeaux quests. See bot_mission.cpp")
     w("    uint8_t     fork;  // non-zero: one of a leg choice")
     w("    uint16_t    hintZone; // fork: zone of the leg's item or fight")
     w("    uint8_t     statusGe; // 0: ignore, else status must be at least this")
@@ -861,8 +870,44 @@ def main() -> None:
     expect(sandy31, r"return mission:progressEvent\(553", "sandy 3-1 door")
     expect(sandy31, r"\['Quemaricond'\]", "sandy 3-1 quemaricond")
     expect(sandy31, r"return mission:progressEvent\(117\)", "sandy 3-1 report")
+    expect(read(server, "scripts/zones/Qulun_Dome/npcs/_440.lua"), r"SILVER_BELL", "qulun bell")
     expect(read(server, "scripts/zones/Qulun_Dome/npcs/_440.lua"), r"CORUSCANT_ROSARY", "qulun rosary")
     expect(read(server, "scripts/zones/Qulun_Dome/npcs/_440.lua"), r"BLACK_MATINEE_NECKLACE", "qulun necklace")
+    bead1 = read(server, "scripts/quests/jeuno/Mysteries_of_Beadeaux_I.lua")
+    bead2 = read(server, "scripts/quests/jeuno/Mysteries_of_Beadeaux_II.lua")
+    expect(bead1, r"hasKeyItem\(xi\.keyItem\.SILVER_BELL\)", "beadeaux I needs the bell")
+    expect(bead1, r"progressEvent\(89", "beadeaux I accept")
+    expect(bead1, r"QUADAV_CHARM", "beadeaux I charm")
+    expect(bead1, r"addKeyItem\(xi\.keyItem\.CORUSCANT_ROSARY\)", "beadeaux I rosary")
+    expect(bead1, r"progressEvent\(91\)", "beadeaux I trade")
+    expect(bead1, r"MYSTERIES_OF_BEADEAUX_II", "beadeaux I flags II")
+    expect(bead2, r"QUADAV_AUGURY_SHELL", "beadeaux II shell")
+    expect(bead2, r"addKeyItem\(xi\.keyItem\.BLACK_MATINEE_NECKLACE\)", "beadeaux II necklace")
+    expect(bead2, r"progressEvent\(92\)", "beadeaux II trade")
+    quests_lua = read(server, "scripts/globals/quests.lua")
+    expect(quests_lua, r"MYSTERIES_OF_BEADEAUX_I\s+=\s+31", "beadeaux I id")
+    expect(quests_lua, r"MYSTERIES_OF_BEADEAUX_II\s+=\s+32", "beadeaux II id")
+    logs = read(server, "scripts/globals/log_ids.lua")
+    expect(logs, r"JEUNO\s*=\s*\{[^}]*\['quest_log'\]\s*=\s*3", "jeuno quest log")
+    # The three door key items. A new addKeyItem or giveKeyItem fails this build.
+    granted = {name: [] for name in ("SILVER_BELL", "CORUSCANT_ROSARY", "BLACK_MATINEE_NECKLACE")}
+    for path in (server / "scripts").rglob("*.lua"):
+        text = path.read_text("utf8", errors="replace")
+        rel = str(path.relative_to(server))
+        for name in granted:
+            if re.search(rf"(?:addKeyItem|giveKeyItem)\([^)]*{name}", text):
+                granted[name].append(rel)
+    bell_files = {
+        "scripts/missions/sandoria/4_1_Magicite.lua",
+        "scripts/missions/bastok/4_1_Magicite.lua",
+        "scripts/missions/windurst/4_1_Magicite.lua",
+    }
+    if set(granted["SILVER_BELL"]) != bell_files:
+        raise SystemExit(f"silver bell sources changed: {granted['SILVER_BELL']}")
+    if granted["CORUSCANT_ROSARY"] != ["scripts/quests/jeuno/Mysteries_of_Beadeaux_I.lua"]:
+        raise SystemExit(f"rosary sources changed: {granted['CORUSCANT_ROSARY']}")
+    if granted["BLACK_MATINEE_NECKLACE"] != ["scripts/quests/jeuno/Mysteries_of_Beadeaux_II.lua"]:
+        raise SystemExit(f"necklace sources changed: {granted['BLACK_MATINEE_NECKLACE']}")
     expect(bastok31, r"\['Copper_Quadav'\]", "bastok 3-1 quadav")
     expect(bastok31, r"if option == 0 then", "bastok 3-1 iron eater")
     expect(read(server, "scripts/missions/bastok/5_1_Darkness_Rising.lua"), r"if option == 0 then", "bastok 5-1 naji")
@@ -1081,6 +1126,11 @@ def main() -> None:
     upper = zone_id("Upper_Delkfutts_Tower")
     davoi = zone_id("Davoi")
     beadeaux = zone_id("Beadeaux")
+    sattal = named("Lower_Jeuno", "Sattal-Mansal", 40, 3, -53)
+    devyu_id = spawn_id(server, "beadeaux", "DeVyu_Headhunter")
+    gobhu_id = spawn_id(server, "beadeaux", "GoBhu_Gascon")
+    devyu_at = region_camp(server, "beadeaux", "s_269")
+    gobhu_at = region_camp(server, "beadeaux", "nw_219")
     pashhow = zone_id("Pashhow_Marshlands")
     feiyin = zone_id("FeiYin")
     throne_zone = zone_id("Throne_Room")
@@ -1105,11 +1155,27 @@ def main() -> None:
             "name": label,
         }
 
+    def bead_steps(prefix: str, nation: int, status: int) -> list[dict]:
+        # Mysteries of Beadeaux I and II. Gate 8 is quest I available, 9 is I accepted, 10 is II accepted.
+        # Both camps come before either trade, so a party that holds neither item stays in Beadeaux.
+        # lackKi2 is the Aurastone. A character who already holds it does not walk these steps.
+        tag = prefix.lower()
+        camp = {"nation": nation, "mission": 13, "statusEq": status}
+        return [
+            {"id": prefix + "BeadAccept", "kind": "Npc", "csid": 89, "option": 0, "gate": 8, "needKi": ki_bell, "lackKi": ki_rosary, "lackKi2": ki_aura, "name": f"{tag} beadeaux accept", **camp, **place(sattal)},
+            {"id": prefix + "BeadCharm", "kind": "Nm", "npc": devyu_id, "zone": beadeaux, "x": devyu_at[0], "y": devyu_at[1], "z": devyu_at[2], "items": [(qcharm, 1)], "gate": 9, "lackKi": ki_rosary, "lackKi2": ki_aura, "name": f"{tag} beadeaux charm", **camp},
+            {"id": prefix + "BeadShell", "kind": "Nm", "npc": gobhu_id, "zone": beadeaux, "x": gobhu_at[0], "y": gobhu_at[1], "z": gobhu_at[2], "items": [(qshell, 1)], "gate": 10, "lackKi": ki_necklace, "lackKi2": ki_aura, "name": f"{tag} beadeaux shell", **camp},
+            {"id": prefix + "BeadCharmTrade", "kind": "Npc", "csid": 91, "gate": 9, "items": [(qcharm, 1)], "lackKi": ki_rosary, "lackKi2": ki_aura, "name": f"{tag} beadeaux charm trade", **camp, **place(sattal)},
+            {"id": prefix + "BeadShellTrade", "kind": "Npc", "csid": 92, "gate": 10, "items": [(qshell, 1)], "lackKi": ki_necklace, "lackKi2": ki_aura, "name": f"{tag} beadeaux shell trade", **camp, **place(sattal)},
+        ]
+
     def stones(prefix: str, nation: int, status: int) -> list[dict]:
         # Optistone and orastone are their own zones. Aurastone is behind the Qulun door (gate 7).
+        # The Beadeaux trades sit between them, so they run only once the other two stones are held.
         return [
             {"id": prefix + "Optistone", "kind": "Npc", "nation": nation, "mission": 13, "csid": 0, "lackKi": ki_opti, "statusEq": status, "name": prefix + " optistone", **place(optistone)},
             {"id": prefix + "Orastone", "kind": "Npc", "nation": nation, "mission": 13, "csid": 44, "lackKi": ki_ora, "statusEq": status, "name": prefix + " orastone", **place(orastone)},
+            *bead_steps(prefix, nation, status),
             {"id": prefix + "Aurastone", "kind": "Npc", "nation": nation, "mission": 13, "csid": 0, "gate": 7, "lackKi": ki_aura, "statusEq": status, "name": prefix + " aurastone", **place(aurastone)},
         ]
 

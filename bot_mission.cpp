@@ -7,13 +7,17 @@
 // Ghelsba door. Off, neither talk is sent, and Sandy 1-3 waits at the Hut Door.
 // MISSION_TO_RANK6 adds 3-1, 3-3, Magicite, 5-1, and 5-2, including Qu'Bia and the
 // Shadow Lord. It does not start the Zilart mission the 5-2 finish adds.
+// MISSION_BEADEAUX, when that bot is on the Aurastone and missing a Qulun key item,
+// walks Mysteries of Beadeaux before the stone. Those steps are in the rank-6 chains.
+// Off, the Aurastone step still stops.
 //
 //   Mission state is only read. Gil, key items, and rank change inside the event finishes
 //   the client packets reach. Nothing is granted from here. MISSIONS false drops a trip
 //   and leaves every other bot alone. MISSION_RANK false skips the crystal trip only.
 //   MISSION_ABROAD false leaves 2-1 and 2-3 out of the chain. MISSION_BCNM false leaves
 //   the registration packet unsent. MISSION_TO_RANK6 false leaves 3-1 through 5-2 out
-//   of the chain. A cutscene that is already open is still finished.
+//   of the chain. MISSION_BEADEAUX false leaves the Qulun stop as it was. A cutscene
+//   that is already open is still finished.
 //
 
 #include "bots.h"
@@ -188,7 +192,9 @@ constexpr ms::FactId kSandyRank6[] = {
     ms::FactId::SandyDoor554,     ms::FactId::SandyAccept33,    ms::FactId::SandyHalver508,   ms::FactId::SandyHall537,
     ms::FactId::SandyNelcabrit42, ms::FactId::SandyKey33,       ms::FactId::SandyTrade541,    ms::FactId::SandyTalk541,
     ms::FactId::SandyEmbassy39,   ms::FactId::SandyDoor130,     ms::FactId::SandyChamber128,  ms::FactId::SandyAldo152,
-    ms::FactId::SandyOptistone,   ms::FactId::SandyOrastone,    ms::FactId::SandyAurastone,   ms::FactId::SandyChamber60,
+    ms::FactId::SandyOptistone,   ms::FactId::SandyOrastone,    ms::FactId::SandyBeadAccept,  ms::FactId::SandyBeadCharm,
+    ms::FactId::SandyBeadShell,   ms::FactId::SandyBeadCharmTrade, ms::FactId::SandyBeadShellTrade, ms::FactId::SandyAurastone,
+    ms::FactId::SandyChamber60,
     ms::FactId::SandyNelcabrit36, ms::FactId::SandyAccept51,    ms::FactId::SandyHalver533,   ms::FactId::SandyFeiyin,
     ms::FactId::SandyWaitQubia,   ms::FactId::SandyHalver534,   ms::FactId::SandyAccept52,    ms::FactId::SandyHalver546,
     ms::FactId::SandyPrince547,   ms::FactId::SandyThrone6,     ms::FactId::SandyWaitLord,    ms::FactId::SandyThrone7,
@@ -210,7 +216,9 @@ constexpr ms::FactId kBastokRank6[] = {
     ms::FactId::BastokPashhow,    ms::FactId::BastokAccept33,   ms::FactId::BastokLucius322,  ms::FactId::BastokGoggehn41,
     ms::FactId::BastokKey33,      ms::FactId::BastokTrade542,   ms::FactId::BastokTalk542,    ms::FactId::BastokEmbassy38,
     ms::FactId::BastokDoor129,    ms::FactId::BastokChamber128, ms::FactId::BastokAldo152,    ms::FactId::BastokOptistone,
-    ms::FactId::BastokOrastone,   ms::FactId::BastokAurastone,  ms::FactId::BastokChamber60,  ms::FactId::BastokGoggehn35,
+    ms::FactId::BastokOrastone,   ms::FactId::BastokBeadAccept, ms::FactId::BastokBeadCharm,  ms::FactId::BastokBeadShell,
+    ms::FactId::BastokBeadCharmTrade, ms::FactId::BastokBeadShellTrade, ms::FactId::BastokAurastone, ms::FactId::BastokChamber60,
+    ms::FactId::BastokGoggehn35,
     ms::FactId::BastokNaji720,    ms::FactId::BastokFeiyin,     ms::FactId::BastokWaitQubia,  ms::FactId::BastokNaji722,
     ms::FactId::BastokAccept52,   ms::FactId::BastokKarst602,   ms::FactId::BastokThrone6,    ms::FactId::BastokWaitLord,
     ms::FactId::BastokThrone7,    ms::FactId::BastokDoor603,
@@ -235,7 +243,8 @@ constexpr ms::FactId kWindyRank6[] = {
     ms::FactId::WindyTrap,        ms::FactId::WindyRhy114,      ms::FactId::WindyAccept33,    ms::FactId::WindyChambers153,
     ms::FactId::WindyPakh43,      ms::FactId::WindyKey33,       ms::FactId::WindyTrade540,    ms::FactId::WindyTalk540,
     ms::FactId::WindyPakh141,     ms::FactId::WindyEmbassy40,   ms::FactId::WindyDoor131,     ms::FactId::WindyChamber128,
-    ms::FactId::WindyAldo152,     ms::FactId::WindyOptistone,   ms::FactId::WindyOrastone,    ms::FactId::WindyAurastone,
+    ms::FactId::WindyAldo152,     ms::FactId::WindyOptistone,   ms::FactId::WindyOrastone,    ms::FactId::WindyBeadAccept,  ms::FactId::WindyBeadCharm,
+    ms::FactId::WindyBeadShell,   ms::FactId::WindyBeadCharmTrade, ms::FactId::WindyBeadShellTrade, ms::FactId::WindyAurastone,
     ms::FactId::WindyChamber60,   ms::FactId::WindyPakh37,      ms::FactId::WindySeal166,     ms::FactId::WindySeal190,
     ms::FactId::WindyFeiyin,      ms::FactId::WindyWaitQubia,   ms::FactId::WindySeal192,     ms::FactId::WindyAccept52,
     ms::FactId::WindySummons214,  ms::FactId::WindyThrone6,     ms::FactId::WindyWaitLord,    ms::FactId::WindyThrone7,
@@ -435,6 +444,26 @@ auto hasKi(const CCharEntity* PChar, const uint16 id) -> bool
     return id != 0 && charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(id));
 }
 
+auto missingDoorKeys(CCharEntity* PChar) -> std::string
+{
+    std::string text;
+    auto        add = [&](uint16 id, const char* name) {
+        if (hasKi(PChar, id))
+        {
+            return;
+        }
+        if (!text.empty())
+        {
+            text += ", ";
+        }
+        text += name;
+    };
+    add(ms::kKiBell, "Silver Bell");
+    add(ms::kKiRosary, "Coruscant Rosary");
+    add(ms::kKiNecklace, "Black Matinee Necklace");
+    return text;
+}
+
 auto charVar(const CCharEntity* PChar, const ms::Fact& fact) -> int32
 {
     if (fact.var == nullptr)
@@ -472,6 +501,12 @@ auto gateOpen(CCharEntity* PChar, const ms::Fact& fact) -> bool
         case 6: // even Vanadiel day is checked at the Oztroja handle, so the step stays current
         case 7: // the Qulun key items are checked before the walk, so the step stays current
             return true;
+        case 8: // Mysteries of Beadeaux I is still available. The Silver Bell is needKi.
+            return missionBeadeauxOn() && charutils::getQuestStatus(PChar, ms::kQuestJeuno, ms::kQuestBead1) == 0;
+        case 9: // Mysteries of Beadeaux I is accepted. The charm camp and its trade.
+            return missionBeadeauxOn() && charutils::getQuestStatus(PChar, ms::kQuestJeuno, ms::kQuestBead1) == 1;
+        case 10: // Mysteries of Beadeaux II is accepted. The augury shell camp and its trade.
+            return missionBeadeauxOn() && charutils::getQuestStatus(PChar, ms::kQuestJeuno, ms::kQuestBead2) == 1;
         default: return false;
     }
 }
@@ -743,6 +778,8 @@ auto factIndex(const ms::Fact* fact) -> uint16
 
 // The chain walk reads char vars. A zone change loads a new character and would do that again
 // every tick. Same mission and status: reuse the answer until MISSION_CHECK_SECONDS.
+// Beadeaux also moves on the two quest bits and the charm and shell counts. Those are part of
+// the key, so a drop or a trade expires this cache on the next tick.
 auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
 {
     struct Slot
@@ -753,6 +790,10 @@ auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
         uint16            fact{ 0xFFFF };
         bool              none{ true };
         timer::time_point at{};
+        uint8             bead1{ 255 };
+        uint8             bead2{ 255 };
+        uint32            charm{ 0xFFFFFFFFu };
+        uint32            shell{ 0xFFFFFFFFu };
     };
     static std::map<uint32, Slot> slots;
     if (PChar == nullptr)
@@ -761,9 +802,14 @@ auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
     }
     const auto cur    = missionLog(PChar, nation).current;
     const auto status = missionStatus(PChar, nation);
+    const auto bead1  = charutils::getQuestStatus(PChar, ms::kQuestJeuno, ms::kQuestBead1);
+    const auto bead2  = charutils::getQuestStatus(PChar, ms::kQuestJeuno, ms::kQuestBead2);
+    const auto charm  = inventoryCount(PChar, ms::kItemCharm);
+    const auto shell  = inventoryCount(PChar, ms::kItemShell);
     auto&      slot   = slots[PChar->id];
     const auto now    = timer::now();
-    if (slot.at != timer::time_point{} && now < slot.at + checkGap() && slot.nation == nation && slot.current == cur && slot.status == status)
+    if (slot.at != timer::time_point{} && now < slot.at + checkGap() && slot.nation == nation && slot.current == cur && slot.status == status &&
+        slot.bead1 == bead1 && slot.bead2 == bead2 && slot.charm == charm && slot.shell == shell)
     {
         if (slot.none || slot.fact >= std::size(ms::kFacts))
         {
@@ -776,6 +822,10 @@ auto nextFact(CCharEntity* PChar, const uint8 nation) -> const ms::Fact*
     slot.nation      = nation;
     slot.current     = cur;
     slot.status      = status;
+    slot.bead1       = bead1;
+    slot.bead2       = bead2;
+    slot.charm       = charm;
+    slot.shell       = shell;
     slot.none        = fact == nullptr;
     slot.fact        = factIndex(fact);
     return fact;
@@ -795,23 +845,32 @@ auto missingItem(CCharEntity* PChar, const ms::Fact& fact) -> uint16
 
 auto missionDrop(const uint16 id) -> bool
 {
+    if (missionBeadeauxOn() && (id == ms::kItemCharm || id == ms::kItemShell))
+    {
+        return true;
+    }
     return id == ms::kItemAxe || id == ms::kItemScales || id == ms::kItemFetichHead || id == ms::kItemFetichTorso || id == ms::kItemFetichArms ||
            id == ms::kItemFetichLegs || id == ms::kItemShield || id == ms::kItemKnife || id == ms::kItemKey;
 }
 
-auto shortOf(CCharEntity* PChar, const uint16 itemId) -> bool
+// How many more of itemId a current Farm or Nm fact still wants. 0 when this character does not need it.
+// Gates 8-10 also require that quest to be open, so a character who never accepted it does not lot
+// a charm or a shell they cannot trade.
+auto missionNeed(CCharEntity* PChar, const uint16 itemId) -> uint8
 {
     const auto nation = nationId(PChar);
     if (nation > 2 || itemId == 0)
     {
-        return false;
+        return 0;
     }
     const auto current = missionLog(PChar, nation).current;
     if (current == ms::kMissionNone)
     {
-        return false;
+        return 0;
     }
+    const auto have           = inventoryCount(PChar, itemId);
     const auto [chain, count] = chainFor(nation);
+    uint8      need           = 0;
     for (std::size_t i = 0; i < count; ++i)
     {
         const auto& fact = factAt(chain[i]);
@@ -819,12 +878,65 @@ auto shortOf(CCharEntity* PChar, const uint16 itemId) -> bool
         {
             continue;
         }
+        if (fact.gate >= 8 && fact.gate <= 10 && (!gateOpen(PChar, fact) || (fact.lackKi != 0 && hasKi(PChar, fact.lackKi))))
+        {
+            continue;
+        }
         for (uint8 slot = 0; slot < fact.nItems; ++slot)
         {
-            if (fact.items[slot] == itemId && inventoryCount(PChar, itemId) < fact.counts[slot])
+            if (fact.items[slot] != itemId || have >= fact.counts[slot])
             {
-                return true;
+                continue;
             }
+            const auto gap = static_cast<uint8>(fact.counts[slot] - have);
+            if (gap > need)
+            {
+                need = gap;
+            }
+        }
+    }
+    return need;
+}
+
+auto shortOf(CCharEntity* PChar, const uint16 itemId) -> bool
+{
+    return missionNeed(PChar, itemId) > 0;
+}
+
+// A real lot, not a pass. hasLottedItem is true for either. PChar null means any member.
+auto realLot(const TreasurePoolItem& item, const CCharEntity* PChar) -> bool
+{
+    for (const auto& lotInfo : item.Lotters)
+    {
+        if (lotInfo.lot > 0 && lotInfo.member != nullptr && (PChar == nullptr || lotInfo.member->id == PChar->id))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto selfLotted(CTreasurePool* pool, const CCharEntity* PChar, const uint16 id) -> bool
+{
+    const auto& items = pool->getItems();
+    for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
+    {
+        if (items[slot].ID == id && realLot(items[slot], PChar))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto openCopy(CTreasurePool* pool, const uint16 id) -> bool
+{
+    const auto& items = pool->getItems();
+    for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
+    {
+        if (items[slot].ID == id && !realLot(items[slot], nullptr))
+        {
+            return true;
         }
     }
     return false;
@@ -848,6 +960,26 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         }
         if (shortOf(PChar, id))
         {
+            // One copy is already lotted and not handed out. Another lot can win an exclusive
+            // extra that is then lost. Pass the rest when one more copy is the whole shortfall.
+            // A fact that still wants more leaves the slot unanswered so it can be lotted after.
+            if (selfLotted(pool, PChar, id))
+            {
+                if (party && missionNeed(PChar, id) <= 1)
+                {
+                    auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
+                    packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
+                    send(bot, packets, *packet);
+                    return;
+                }
+                continue;
+            }
+            // Two members who each need one should not both spend that lot on the same slot
+            // and pass every other copy. Leave a taken slot while another copy is still open.
+            if (party && realLot(items[slot], nullptr) && openCopy(pool, id))
+            {
+                continue;
+            }
             auto* bag = PChar->getStorage(xi::Container::Inventory);
             if (bag == nullptr || bag->GetFreeSlotsCount() == 0)
             {
@@ -2379,7 +2511,9 @@ auto walkNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
 {
     auto& trip = *bot.mission;
     // The Aurastone is behind the Qulun door. travel() onto it would skip the door, so stop here
-    // until the two Beadeaux key items are already held. Do not log "mission stopped".
+    // until the rosary and the necklace are already held. Do not log "mission stopped".
+    // MISSION_BEADEAUX walks those quests as earlier facts, so this is the path with that switch off,
+    // and the path when the Silver Bell is missing and the quests cannot be accepted.
     if (fact.gate == 7 && (!hasKi(PChar, ms::kKiRosary) || !hasKi(PChar, ms::kKiNecklace)))
     {
         ShowInfoFmt("bots: {} mission blocked: Qulun Dome door (needs Beadeaux quests)", bot.name);
@@ -4809,6 +4943,36 @@ auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool
     return jobUnlock(bot, packets, PChar, withRealPlayer, tick);
 }
 
+// Once per character, when the party is on a Beadeaux step and this character's own next step is one too.
+// The flag sits on the bot, so a rebuilt trip (party change, event area) does not print the line again.
+// The list is whichever of the three door key items that character is missing.
+void noteBeadeaux(Bot& bot, CCharEntity* PChar, const std::vector<Peer>& peers, const ms::Fact* step)
+{
+    if (bot.beadeauxLogged || !bot.mission || PChar == nullptr || step == nullptr || step->gate < 8 || step->gate > 10)
+    {
+        return;
+    }
+    const ms::Fact* own = nullptr;
+    for (const auto& peer : peers)
+    {
+        if (peer.bot == &bot)
+        {
+            own = peer.fact;
+        }
+    }
+    if (own == nullptr || own->gate < 8 || own->gate > 10)
+    {
+        return;
+    }
+    const auto missing = missingDoorKeys(PChar);
+    if (missing.empty())
+    {
+        return;
+    }
+    bot.beadeauxLogged = true;
+    ShowInfoFmt("bots: {} starts the Beadeaux quests (missing {})", bot.name, missing);
+}
+
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
     if (bot.mission && bot.mission->job)
@@ -4946,6 +5110,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     if (actor->bot != &bot)
     {
         markFollow(bot, nation);
+        noteBeadeaux(bot, PChar, peers, stepPeer->fact);
         if (const auto* circle = circleFor(stepPeer->fact); circle != nullptr && (missionBcnmOn() || PChar->PBattlefield != nullptr))
         {
             auto*      lead        = leaderChar(PChar);
@@ -4989,6 +5154,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         bot.mission->act      = MissionAct::Walk;
         bot.mission->seenInit = false;
     }
+    noteBeadeaux(bot, PChar, peers, stepPeer->fact);
 
     if (fighting(PChar) && !fightStep(stepPeer->fact->kind))
     {
