@@ -158,6 +158,10 @@ auto parse(const std::string& text) -> std::optional<Request>
     {
         return Request{ OrderKind::Assist, {}, false, "assist" };
     }
+    if (says(t, "charm"))
+    {
+        return Request{ OrderKind::Charm, {}, true, "charm the monster" };
+    }
     if (saysAny(t, { "attack", "engage", "kill it", "get it", "help me" }))
     {
         return Request{ OrderKind::Attack, {}, true, "attack the monster" };
@@ -213,6 +217,10 @@ constexpr std::array<const char*, 23> jobNames = {
 // The level this job first gets what was asked for, or kNever.
 auto learnLevel(const Job job, const Request& request) -> uint8
 {
+    if (request.kind == OrderKind::Charm)
+    {
+        return job == Job::BST ? static_cast<uint8>(1) : kNever;
+    }
     if (request.kind == OrderKind::Provoke)
     {
         auto* PProvoke = ability::GetAbility(ABILITY_PROVOKE);
@@ -271,6 +279,10 @@ auto preference(const Job job, const uint8 level, const OrderKind kind) -> int
             case Job::WAR: return 4;
             default: return 5;
         }
+    }
+    if (kind == OrderKind::Charm)
+    {
+        return job == Job::BST ? 0 : 5;
     }
     if (kind == OrderKind::Provoke)
     {
@@ -468,6 +480,10 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
                       if (request->kind == OrderKind::Pull)
                       {
                           return false;
+                      }
+                      if (request->kind == OrderKind::Charm)
+                      {
+                          return PChar == nullptr || PChar->GetMJob() != Job::BST || !charutils::hasAbility(PChar, ABILITY_CHARM);
                       }
                       return request->kind == OrderKind::Provoke ? !canProvoke(PChar) : !canCastAny(PChar, request->spells);
                   });

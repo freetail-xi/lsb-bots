@@ -96,6 +96,11 @@ xi.settings.bots =
     PLAYER_ITEMS          = false, -- On: buy, craft, gather, or hunt. Off: prepare and restock grant gear and supplies
     PLAYER_BAGS           = false, -- On: key bots earn inventory from Gobbiebag. Off: prepare grows every bag to 80
     PLAYER_JOBS           = false, -- On: a key bot unlocks a job by its quest. Off: a job change unlocks it at level 1
+    -- Beastmaster solo. false leaves parties, camps, and jug pets as they are.
+    -- On: a BST main at 30 or higher, with the job unlocked, does not seek or join a bot party.
+    -- It charms a tough mob and fights easier ones with it, and calls a jug when charm is unsafe.
+    -- A real player's invite is still accepted. The BST unlock for a pool card is PLAYER_JOBS, not this switch.
+    BST_SOLO              = false,
 
     -- Auction house. AH_ENABLED false means no trip and no packets.
     -- When freetail_storehouse_prices has rows, a deposit is paid immediately and a bid is that table's stock price.

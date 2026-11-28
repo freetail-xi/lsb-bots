@@ -1687,7 +1687,12 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                                                                             return PMember != PChar && !PMember->isDead() &&
                                                                                    (job == xi::Job::WHM || job == xi::Job::RDM || job == xi::Job::SCH);
                                                                         });
-    const bool low     = bot.restNow || (caster ? !full : (lowHP && (keepsTP || !healer)) || (lowMP && (PChar->health.tp == 0 || !healer)));
+    bool low = bot.restNow || (caster ? !full : (lowHP && (keepsTP || !healer)) || (lowMP && (PChar->health.tp == 0 || !healer)));
+    // A solo beastmaster sits at low HP, or at 30% MP or under, between fights. Other jobs keep the line above.
+    if (bstSoloer(PChar) && PChar->PParty == nullptr)
+    {
+        low = bot.restNow || lowHP || (PChar->GetMaxMP() > 0 && PChar->GetMPP() <= 30);
+    }
     if (full)
     {
         bot.restNow = false;
@@ -3415,6 +3420,7 @@ auto solosWell(const xi::Job job) -> bool
 }
 
 // Mob levels relative to the bot. Most jobs want an easy fight; these five can stand a little higher.
+// A solo beastmaster takes a camp above its level: the pet fights the mob, not the bot.
 auto soloGaps(const xi::Job job) -> std::pair<int, int>
 {
     if (solosWell(job))
@@ -3424,9 +3430,35 @@ auto soloGaps(const xi::Job job) -> std::pair<int, int>
     return { -3, 1 };
 }
 
+auto freeSoloCamp(const CCharEntity* PChar, const int level, const int loGap, const int hiGap) -> bool;
+
+auto soloGaps(const CCharEntity* PChar) -> std::pair<int, int>
+{
+    if (bstSoloer(PChar))
+    {
+        const int level = static_cast<int>(PChar->GetMLevel());
+        if (freeSoloCamp(PChar, level, 2, 7))
+        {
+            return { 2, 7 };
+        }
+        // No camp in the charm band. A jug can take the usual solo band; an empty one leaves solo weight at 0.
+        return { -1, 2 };
+    }
+    return soloGaps(PChar != nullptr ? PChar->GetMJob() : xi::Job::NONE);
+}
+
 // The camp's own band starts at or under the bot and still reaches the solo window.
+// A positive loGap is the beastmaster band: the camp may start above the bot.
 auto campFitsSolo(const camps::Camp& row, const int level, const int loGap, const int hiGap) -> bool
 {
+    if (loGap > 0)
+    {
+        if (static_cast<int>(row.hi) < level + loGap || static_cast<int>(row.lo) > level + hiGap)
+        {
+            return false;
+        }
+        return !afterEra(row.zone);
+    }
     if (static_cast<int>(row.lo) > level || static_cast<int>(row.hi) < level + loGap || static_cast<int>(row.lo) > level + hiGap)
     {
         return false;
@@ -3488,7 +3520,7 @@ auto fieldZone(const xi::ZoneId zone) -> bool
 }
 
 // Under 10, a starting area still counts, so the bot is not treated as out of camps.
-auto freeSoloCamp(CCharEntity* PChar, const int level, const int loGap, const int hiGap) -> bool
+auto freeSoloCamp(const CCharEntity* PChar, const int level, const int loGap, const int hiGap) -> bool
 {
     if (level < 10)
     {
@@ -4282,6 +4314,7 @@ void lootPassCensus(const timer::time_point tick)
 
 void noteCensus(const Bot& bot, const timer::time_point tick)
 {
+    noteBstCensus(bot, bot.entity(), tick);
     static timer::time_point     seenTick{};
     static timer::time_point     nextLog{};
     static std::array<int, 9>    totals{};
@@ -4384,7 +4417,7 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
 
     const auto job   = PChar->GetMJob();
     const int  level = static_cast<int>(PChar->GetMLevel());
-    const auto gaps  = soloGaps(job);
+    const auto gaps  = soloGaps(PChar);
     if (solosWell(job))
     {
         weights.solo += 12;
@@ -4496,6 +4529,40 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
             weights.solo = 0;
         }
     }
+    // After the camp and goal moves, so a beastmaster is not pushed back onto seeking.
+    // No camp in the band soloGaps just chose: leave solo at 0 so fishing and cooking can win.
+    if (bstSoloer(PChar))
+    {
+        weights.seeking = 0;
+        if (freeSoloCamp(PChar, level, gaps.first, gaps.second))
+        {
+            weights.solo += 40;
+        }
+    }
+    // Fishing and Cooking stay on the roll for every play style. Hardcore spends less, never none.
+    // A hardcore level goal above has just zeroed both.
+    if (bstSoloOn() && (PChar->GetMJob() == xi::Job::BST || cardJobOf(bot) == static_cast<uint8>(xi::Job::BST)))
+    {
+        const int fishFloor  = bot.goalStyle >= 2 ? 12 : bot.goalStyle == 1 ? 20 : 28;
+        const int craftFloor = bot.goalStyle >= 2 ? 8 : bot.goalStyle == 1 ? 14 : 20;
+        if (weights.fish < fishFloor)
+        {
+            weights.fish = fishFloor;
+        }
+        if (weights.craft < craftFloor)
+        {
+            weights.craft = craftFloor;
+        }
+        // A light bag is a fishing hour. A full one is already kept off farming above.
+        if (slotsFree >= 10)
+        {
+            weights.fish += bot.goalStyle >= 2 ? 4 : 8;
+        }
+    }
+    if (!settings::get<bool>("map.FISHING_ENABLE") || PChar->GetMLevel() < settings::get<uint8>("map.FISHING_MIN_LEVEL"))
+    {
+        weights.fish = 0;
+    }
     return weights;
 }
 
@@ -4586,8 +4653,15 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
     }
     bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 25));
     const int  level   = static_cast<int>(PChar->GetMLevel());
-    const auto gaps    = soloGaps(PChar->GetMJob());
-    const auto targets = camps::kCamps[bot.activityCamp].targets;
+    auto       gaps    = soloGaps(PChar);
+    // The camp is the tough band. Once something is charmed, the pet hunts an easier mob there.
+    // The camp was picked for its +2..+7 names, so the name filter would find nothing in this band.
+    const bool charmed = bstSoloer(PChar) && PChar->PPet != nullptr && PChar->PPet->isCharmed;
+    if (charmed)
+    {
+        gaps = { -4, 2 };
+    }
+    const auto targets = charmed ? std::string_view{} : camps::kCamps[bot.activityCamp].targets;
     CMobEntity* PBest  = nullptr;
     PChar->loc.zone->ForEachMob(
         [&](CMobEntity* PMob)
@@ -4614,6 +4688,10 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
 // camp outside those zones is stopped on the next pass and started again.
 auto soloOutsideGather(const Bot& bot, const CCharEntity* PChar, const xi::ZoneId zone) -> bool
 {
+    if (bstSoloer(PChar))
+    {
+        return false;
+    }
     if (!settings::get<bool>("bots.BOT_PARTIES") || botCohort(bot) != 0 || PChar == nullptr)
     {
         return false;
@@ -4697,12 +4775,17 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         return;
     }
     bot.activityMove = tick + kPreyMove;
-    const int  level = static_cast<int>(PChar->GetMLevel());
-    const auto gaps  = soloGaps(PChar->GetMJob());
+    const int  level   = static_cast<int>(PChar->GetMLevel());
+    auto       gaps    = soloGaps(PChar);
+    const bool charmed = bstSoloer(PChar) && PChar->PPet != nullptr && PChar->PPet->isCharmed;
+    if (charmed)
+    {
+        gaps = { -4, 2 };
+    }
     if (auto* PZone = PChar->loc.zone)
     {
         std::vector<position_t> spots;
-        const auto              targets = camps::kCamps[bot.activityCamp].targets;
+        const auto              targets = charmed ? std::string_view{} : camps::kCamps[bot.activityCamp].targets;
         PZone->ForEachMob(
             [&](CMobEntity* PMob)
             {
@@ -4718,6 +4801,12 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
             walkTo(PChar, *stood, kPreyNear, tick, "solo");
             return;
         }
+    }
+    // The charm is still running. Stay in this zone instead of walking off to an easier camp or ending the solo.
+    if (charmed)
+    {
+        wander(bot, packets, PChar, tick);
+        return;
     }
     if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, bot.activityCamp))
     {
@@ -4772,7 +4861,7 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 25));
     const int  level = static_cast<int>(PChar->GetMLevel());
-    const auto gaps  = soloGaps(PChar->GetMJob());
+    const auto gaps  = soloGaps(PChar);
     const int  lo    = level + gaps.first;
     const int  hi    = level + gaps.second;
     std::vector<std::string_view> names;
@@ -4952,7 +5041,7 @@ void runSeeking(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
 auto startSolo(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     const int  level = static_cast<int>(PChar->GetMLevel());
-    const auto gaps  = soloGaps(PChar->GetMJob());
+    const auto gaps  = soloGaps(PChar);
     // A job JC just started is under SOLO_BELOW and belongs in a starting area. Party camps start at Valkurm, level 10.
     // A level-1 job is not sent there.
     const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
@@ -5008,7 +5097,7 @@ auto startFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
         return false;
     }
     const int  level = static_cast<int>(PChar->GetMLevel());
-    const auto gaps  = soloGaps(PChar->GetMJob());
+    const auto gaps  = soloGaps(PChar);
     const auto start = xirand::GetRandomNumber<std::size_t>(items.size());
     const auto tries = std::min<std::size_t>(items.size(), 8);
     for (std::size_t n = 0; n < tries; ++n)
@@ -5102,7 +5191,7 @@ auto startSeeking(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
             return true;
         }
         const int  level = static_cast<int>(PChar->GetMLevel());
-        const auto gaps  = soloGaps(PChar->GetMJob());
+        const auto gaps  = soloGaps(PChar);
         if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF))
         {
             if (!soloOutsideGather(bot, PChar, camp->place.zone))
@@ -6568,7 +6657,7 @@ auto canFarmItem(CCharEntity* PChar, const uint16 itemId) -> bool
         return false;
     }
     const int  level = static_cast<int>(PChar->GetMLevel());
-    const auto gaps  = soloGaps(PChar->GetMJob());
+    const auto gaps  = soloGaps(PChar);
     const int  lo    = level + gaps.first;
     const int  hi    = level + gaps.second;
     for (const auto& spawn : farmSpawns(itemId))
@@ -6659,7 +6748,7 @@ auto farmSupplyZone(CCharEntity* PChar, const uint16 itemId) -> std::optional<xi
         return std::nullopt;
     }
     const int  level = static_cast<int>(PChar->GetMLevel());
-    const auto gaps  = soloGaps(PChar->GetMJob());
+    const auto gaps  = soloGaps(PChar);
     const auto place = pickFarmPlace(PChar, itemId, level, gaps.first, gaps.second);
     if (!place)
     {
@@ -9625,6 +9714,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 declineInvite(bot, packets);
             }
         }
+        // A solo beastmaster still takes a real player's invite. A pool bot's invite is declined.
+        if (bstSoloer(PChar))
+        {
+            if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); PFrom != nullptr && isPoolChar(PFrom->id))
+            {
+                cohortOk = false;
+                declineInvite(bot, packets);
+            }
+        }
         // Accepting while this character is mid-zone inserts a party row that is already there.
         if (charZoning(PChar))
         {
@@ -10016,8 +10114,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // With ACTIVITIES, only a bot that is looking for a party advertises. Otherwise, as before: no party and a real player in the zone.
-    const bool wantSeek = !bot.egFarm && (activitiesOn() ? (bot.activity == Activity::Seeking && PChar->PParty == nullptr && !bot.citizen)
-                                                         : (active && PChar->PParty == nullptr && !bot.citizen));
+    const bool wantSeek = !bstSoloer(PChar) && !bot.egFarm &&
+                          (activitiesOn() ? (bot.activity == Activity::Seeking && PChar->PParty == nullptr && !bot.citizen)
+                                          : (active && PChar->PParty == nullptr && !bot.citizen));
     if (!bot.seekingApplied || bot.seeking != wantSeek)
     {
         setSeeking(bot, packets, wantSeek);
@@ -10650,6 +10749,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 keepRange(PChar, PTarget, isRanged(PChar) ? kArcherDistance : kCasterDistance, tick);
             }
         }
+        else if (bstClaimTick(bot, packets, PChar, PTarget, tick))
+        {
+            return;
+        }
         else
         {
             fight(bot, packets, PChar, PTarget, tick);
@@ -10689,6 +10792,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Catching a real leader: no cast or rest that would stand still while they are in another zone.
     const bool catchingLeader = bot.playerFollowParty != 0 && (PGuide == nullptr || PGuide->loc.zone == nullptr || PGuide->getZone() != PChar->getZone() ||
                                                                distance(PChar->loc.p, PGuide->loc.p) > kFollowDistance + 3.0f);
+    if (!catchingLeader && bstUpkeep(bot, packets, PChar, tick))
+    {
+        return;
+    }
     if (!catchingLeader && (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)) || rest(bot, packets, PChar, PLeader, tick)))
     {
         if (bot.gather && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))

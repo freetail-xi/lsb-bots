@@ -4646,7 +4646,8 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
-    if (!endgameBot(bot) || bot.citizen || bot.hourglass || bot.bag)
+    const bool poolBst = !endgameBot(bot) && cardJobOf(bot) == static_cast<uint8>(xi::Job::BST);
+    if ((!endgameBot(bot) && !poolBst) || bot.citizen || bot.hourglass || bot.bag)
     {
         if (bot.mission && bot.mission->job)
         {
@@ -4673,6 +4674,10 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
 
     if (bot.jobWant != 0 && jobOpen(PChar, bot.jobWant))
     {
+        if (bot.jobWant == static_cast<uint8>(xi::Job::BST))
+        {
+            ShowInfoFmt("bots: {} unlocks BST", bot.name);
+        }
         ShowInfoFmt("bots: {} unlocked {}", bot.name, jobName(bot.jobWant));
         if (bot.mission && bot.mission->job)
         {
@@ -4688,7 +4693,14 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
 
     uint8 job = 0;
-    if (bot.jobWant != 0 && !jobOpen(PChar, bot.jobWant))
+    if (poolBst)
+    {
+        if (!jobOpen(PChar, static_cast<uint8>(xi::Job::BST)))
+        {
+            job = static_cast<uint8>(xi::Job::BST);
+        }
+    }
+    else if (bot.jobWant != 0 && !jobOpen(PChar, bot.jobWant))
     {
         job = bot.jobWant;
     }
