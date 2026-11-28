@@ -3915,6 +3915,10 @@ class BotModule : public CPPModule
                 bot != online_.end())
             {
                 bot->arrivedAt = timer::now();
+                if (bot->entity() != nullptr)
+                {
+                    bots::noteRemoteParty(bot->entity());
+                }
             }
         }
     }

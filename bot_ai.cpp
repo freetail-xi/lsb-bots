@@ -2648,6 +2648,7 @@ constexpr uint16 kNoTable = 0xFFFF;
 constexpr uint8  kMoveReady = 50; // HP and MP before a party walks to the next camp
 constexpr auto   kSeenFor   = std::chrono::minutes(5);
 constexpr float  kCluster   = 40.0f; // campBlocked's distance: mobs this close are one spot
+constexpr int    kRemoteHopWeight = 40; // zone-line hops, added to the level-fit cost. Local camps pay none of it.
 
 struct TablePin
 {
@@ -2734,7 +2735,7 @@ void endHeadOut(Bot& bot, CCharEntity* PChar)
 void joinOuting(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds*/, const timer::time_point tick)
 {
     // A real player in the party still walks out with it: they said so, or the party filled to six.
-    if (bot.returnUntil != timer::time_point{} || bot.nextHeadOut > tick || PChar->PParty == nullptr)
+    if (bot.returnUntil != timer::time_point{} || PChar->PParty == nullptr)
     {
         return;
     }
@@ -2751,6 +2752,12 @@ void joinOuting(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds*/
     if (tick >= it->second.until)
     {
         outings.erase(it);
+        return;
+    }
+    // A remote camp has to be copied before the leader hands off, or the member never walks and then leaves.
+    const bool remoteOuting = splitMode() && !zoneLocal(it->second.place.zone);
+    if (!remoteOuting && bot.nextHeadOut > tick)
+    {
         return;
     }
     bot.returnCamp  = it->second.place;
@@ -2823,10 +2830,159 @@ auto partyCampZone(const uint16 zone) -> bool
     return zone != 102 && zone != 108 && zone != 117;
 }
 
+// A party row in the camp table. Starter fields are not camps, and neither is a zone with no row.
+auto listedCamp(const uint16 zone) -> bool
+{
+    if (!partyCampZone(zone))
+    {
+        return false;
+    }
+    for (const auto& row : camps::kCamps)
+    {
+        if (row.zone == zone)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Parties on this map already walking to a remote zone. Pulls never include that zone, so the outing is the crowd.
+auto remoteGoing(const xi::ZoneId zone, const uint32 exceptLeader) -> int
+{
+    const auto now = timer::now();
+    int        n   = 0;
+    for (const auto& [id, outing] : outings)
+    {
+        if (id == exceptLeader || outing.place.zone != zone)
+        {
+            continue;
+        }
+        if (outing.until != timer::time_point{} && now >= outing.until)
+        {
+            continue;
+        }
+        ++n;
+    }
+    return n;
+}
+
+// A camp this process does not run. Ranked by how far the zone lines are, then by how close the band sits to the level.
+// Any loaded camp findCamps already accepted beats these: that camp's mobs are in the level window, so its fit cost is 0.
+struct RemoteCamp
+{
+    Place  place{};
+    int    hops{};
+    int    grow{};
+    uint16 index{ kNoTable };
+    uint8  lo{};
+    uint8  hi{};
+};
+
+auto bestRemoteCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex) -> std::optional<RemoteCamp>
+{
+    if (!splitMode() || PLeader == nullptr || PLeader->loc.zone == nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto from = PLeader->getZone();
+    struct Ranked
+    {
+        RemoteCamp camp{};
+        int        going{};
+        int        score{};
+    };
+    std::vector<Ranked> ranked;
+    for (uint16 index = 0; index < camps::kCamps.size(); ++index)
+    {
+        if (index == exceptIndex)
+        {
+            continue;
+        }
+        const auto& row = camps::kCamps[index];
+        if (level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi) || afterEra(row.zone) || !partyCampZone(row.zone))
+        {
+            continue;
+        }
+        const auto zone = static_cast<xi::ZoneId>(row.zone);
+        if (zoneLocal(zone))
+        {
+            continue;
+        }
+        const auto port = zonePort(zone);
+        if (port == 0 || port == mapPort())
+        {
+            continue;
+        }
+        const auto approach = zoneReach(from, zone);
+        if (!approach || campBlocked(zone, approach->land, PLeader->id))
+        {
+            continue;
+        }
+        const int mid   = (static_cast<int>(row.lo) + static_cast<int>(row.hi)) / 2;
+        const int grow  = mid > level ? mid - level : 100 + (level - mid);
+        const int score = approach->hops * kRemoteHopWeight + grow;
+        const int going = remoteGoing(zone, PLeader->id);
+        ranked.push_back(Ranked{ RemoteCamp{ Place{ zone, approach->land }, approach->hops, grow, index, row.lo, row.hi }, going, score });
+    }
+    if (ranked.empty())
+    {
+        return std::nullopt;
+    }
+    std::ranges::sort(ranked, [](const Ranked& a, const Ranked& b)
+                      {
+                          if (a.going != b.going)
+                          {
+                              return a.going < b.going;
+                          }
+                          if (a.score != b.score)
+                          {
+                              return a.score < b.score;
+                          }
+                          return a.camp.index < b.camp.index;
+                      });
+    // Two camps within one hop of each other, and the same crowd, both get used.
+    std::size_t which = 0;
+    if (ranked.size() >= 2 && ranked[1].going == ranked[0].going && ranked[1].score - ranked[0].score <= kRemoteHopWeight)
+    {
+        which = xirand::GetRandomNumber<std::size_t>(2);
+    }
+    return ranked[which].camp;
+}
+
+// True when a loaded camp is still inside a table band for this level, or findCamps kept a camp
+// whose zone has no row. Past every listed local hi, a remote band can win.
+auto localRowCovers(const std::vector<Place>& open, const int level) -> bool
+{
+    for (const auto& camp : open)
+    {
+        const auto zone   = static_cast<uint16>(camp.zone);
+        bool       listed = false;
+        for (const auto& row : camps::kCamps)
+        {
+            if (row.zone != zone)
+            {
+                continue;
+            }
+            listed = true;
+            if (level >= static_cast<int>(row.lo) && level <= static_cast<int>(row.hi) && partyCampZone(row.zone))
+            {
+                return true;
+            }
+        }
+        if (!listed)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Average level, mobs from findCamps at that level. Skip a spot another party is already camped on. Prefer this zone, then a neighbor.
 auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Place>
 {
     std::vector<Place> open;
+    // Loaded camps. A zone on another map is not in findCamps. bestRemoteCamp ranks those by hops and level fit.
     for (const auto& camp : findCamps(level))
     {
         if (zoneLocal(camp.zone) && partyCampZone(static_cast<uint16>(camp.zone)) && !campBlocked(camp.zone, camp.pos, PLeader->id))
@@ -2834,9 +2990,18 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Pla
             open.push_back(camp);
         }
     }
-    if (open.empty())
+    const auto partyLevel = static_cast<int>(level);
+    // One map never asks. Split: a local mob camp wins while its table row still covers the level.
+    if (open.empty() || (splitMode() && !localRowCovers(open, partyLevel)))
     {
-        return std::nullopt;
+        if (const auto remote = bestRemoteCamp(PLeader, partyLevel, kNoTable))
+        {
+            return remote->place;
+        }
+        if (open.empty())
+        {
+            return std::nullopt;
+        }
     }
 
     const auto inZone = [&](const xi::ZoneId zone) -> std::optional<Place>
@@ -3184,9 +3349,25 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
         pin.inRange = static_cast<int>(spots.size());
         cands.push_back(Cand{ pin, partiesCamping(zone, PLeader->id), grow, travel });
     }
+    // Not in the list above: the zone is not loaded here. Used when no local row still covers the level.
+    const auto remote = splitMode() ? bestRemoteCamp(PLeader, level, exceptIndex) : std::nullopt;
+    const auto remotePin = [&]() -> std::optional<TablePin>
+    {
+        if (!remote)
+        {
+            return std::nullopt;
+        }
+        TablePin pin;
+        pin.place   = remote->place;
+        pin.index   = remote->index;
+        pin.lo      = remote->lo;
+        pin.hi      = remote->hi;
+        pin.inRange = 0;
+        return pin;
+    };
     if (cands.empty())
     {
-        return std::nullopt;
+        return remotePin();
     }
 
     std::ranges::stable_sort(cands, [](const Cand& a, const Cand& b)
@@ -3202,6 +3383,7 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
                                  return a.travel < b.travel;
                              });
     const auto which = cands.size() >= 2 ? xirand::GetRandomNumber<std::size_t>(2) : 0;
+    // Every candidate's band contains the level. A remote row does not replace one that still covers.
     return cands[which].pin;
 }
 
@@ -3415,6 +3597,10 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
     bot.returnUntil    = tick + kReturnCap;
     bot.headingOut     = true;
     outings[PChar->id] = Outing{ *camp, bot.returnUntil };
+    if (splitMode() && !bots::zoneLocal(camp->zone))
+    {
+        ShowInfoFmt("bots: party {} heads to remote camp {} (map {})", PChar->getName(), static_cast<uint16>(camp->zone), zonePort(camp->zone));
+    }
     departSoon.erase(PChar->id);
     if (rec != nullptr)
     {
@@ -7914,6 +8100,72 @@ void releaseCrowdHold(const uint32 charId)
     dropCrowdHold(charId);
 }
 
+void noteRemoteParty(CCharEntity* PChar)
+{
+    if (!splitMode() || PChar == nullptr || PChar->loc.zone == nullptr || !listedCamp(static_cast<uint16>(PChar->getZone())))
+    {
+        return;
+    }
+    const auto zone = PChar->getZone();
+    const auto rset = ([&]()
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT p.partyid, p.charid, p.partyflag, c.charname "
+                                "FROM accounts_parties mine "
+                                "JOIN accounts_parties p ON p.partyid = mine.partyid "
+                                "JOIN chars c ON c.charid = p.charid "
+                                "WHERE mine.charid = ?",
+                                PChar->id);
+    }());
+    if (!rset)
+    {
+        return;
+    }
+    uint32      partyId = 0;
+    int         members = 0;
+    int         here    = 0;
+    std::string leader;
+    while (rset->next())
+    {
+        partyId = rset->get<uint32>("partyid");
+        ++members;
+        const auto charId = rset->get<uint32>("charid");
+        const auto flag   = rset->get<uint16>("partyflag");
+        if ((flag & static_cast<uint16>(PARTY_LEADER)) != 0)
+        {
+            leader = rset->get<std::string>("charname");
+        }
+        if (const auto* PMember = zoneutils::GetChar(charId); PMember != nullptr && PMember->loc.zone != nullptr && PMember->getZone() == zone)
+        {
+            ++here;
+        }
+    }
+    if (partyId == 0 || members < 2 || here < 1)
+    {
+        return;
+    }
+    if (leader.empty())
+    {
+        leader = PChar->getName();
+    }
+    // Keyed by party and zone. A later landing in the same zone logs again once the count drops or this expires.
+    constexpr auto kArrivalLog = std::chrono::minutes(30);
+    const auto     now         = timer::now();
+    const auto     key         = std::make_pair(partyId, static_cast<uint16>(zone));
+    static std::map<std::pair<uint32, uint16>, std::pair<int, timer::time_point>> logged;
+    std::erase_if(logged, [&](const auto& item) { return now - item.second.second >= kArrivalLog; });
+    if (const auto it = logged.find(key); it != logged.end() && here < it->second.first)
+    {
+        logged.erase(it);
+    }
+    if (const auto it = logged.find(key); it != logged.end() && here <= it->second.first)
+    {
+        return;
+    }
+    logged[key] = { here, now };
+    ShowInfoFmt("bots: party {} arrived at {} ({}/{} members, partyid {})", leader, static_cast<uint16>(zone), here, members, partyId);
+}
+
 // Walked lines and warps share travel()'s loop counter. A refused swap must not come through here:
 // travel() checks moveSwapHeld before it calls zoneLoopBlocked.
 auto walkZoneHeld(CCharEntity* PChar, const xi::ZoneId dest, const char* source) -> bool
@@ -9589,6 +9841,33 @@ void repairPosition(CCharEntity* PChar, const char* source)
     {
         publish();
     }
+}
+
+auto travelRefused(CCharEntity* PChar, const xi::ZoneId dest, const char* source) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return true;
+    }
+    if (gEventBot != nullptr && gEventBot->entity() == PChar && refuseEvent(*gEventBot, PChar, dest))
+    {
+        return true;
+    }
+    if (endgameWakeOn() && gEventBot != nullptr && gEventBot->entity() == PChar && botCohort(*gEventBot) == 4)
+    {
+        if (const auto gate = haremHuntGate(PChar, dest, source))
+        {
+            if (!endgameDutyReady(4, gate->name, gate->level) || PChar->GetMLevel() < gate->level)
+            {
+                if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+                {
+                    PChar->PAI->PathFind->Clear();
+                }
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, const char* source)
@@ -13679,13 +13958,17 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         auto*      PLead      = PChar->PParty->GetLeader();
         const bool leaderHere = PLead != nullptr && PLead->loc.zone != nullptr && zoneutils::GetZone(PLead->getZone()) != nullptr;
+        // A camp handoff logs the member in before the leader's character is on this process. That wait is not "leader left".
+        const bool campArrival = bot.arrivedAt != timer::time_point{} && tick - bot.arrivedAt < kLeaderAway && PChar->loc.zone != nullptr &&
+                                 listedCamp(static_cast<uint16>(PChar->getZone()));
         if (!leaderHere)
         {
             if (bot.leaderAwayAt == timer::time_point{})
             {
                 bot.leaderAwayAt = tick;
             }
-            else if (tick - bot.leaderAwayAt >= kLeaderAway && (PChar->PAI == nullptr || !PChar->PAI->IsEngaged()))
+            // The arrival window does not restart the clock. A leader who is really gone leaves at 60s.
+            if (!campArrival && tick - bot.leaderAwayAt >= kLeaderAway && (PChar->PAI == nullptr || !PChar->PAI->IsEngaged()))
             {
                 ShowInfoFmt("bots: {} leaves the party: leader is on another map", PChar->getName());
                 leaveParty(bot, packets);
@@ -13778,9 +14061,32 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // haremHunt is false on the tick PParty is dropped, so the guard is haremCamp.
     if (ownMove && !haremCamp && !missionHolds && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() != bot.returnCamp->zone)
     {
+        const bool remoteCamp = splitMode() && !zoneLocal(bot.returnCamp->zone);
+        // Zone lines and a home point up to the gate, then one handoff into the camp zone. A failed walk still hands off.
+        const auto walkRemote = [&]()
+        {
+            if (!moveMissionsOn())
+            {
+                travel(PChar, bot.returnCamp->zone, bot.returnCamp->pos, "camp");
+                return;
+            }
+            const auto step = routeToZone(PChar, bot.returnCamp->zone, tick, "camp", &bot, &packets, bot.returnCamp->pos);
+            if (step == RouteMove::Failed)
+            {
+                endRoute(PChar->id);
+                travel(PChar, bot.returnCamp->zone, bot.returnCamp->pos, "camp");
+            }
+        };
         if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
         {
-            travel(PChar, bot.returnCamp->zone, bot.returnCamp->pos, "camp");
+            if (remoteCamp)
+            {
+                walkRemote();
+            }
+            else
+            {
+                travel(PChar, bot.returnCamp->zone, bot.returnCamp->pos, "camp");
+            }
         }
         else if (auto* PLead = leaderOf(PChar);
                  PLead != nullptr && PLead->loc.zone != nullptr && !PLead->isDead() &&
@@ -13788,9 +14094,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             follow(PChar, PLead, tick);
         }
-        else if (splitMode() && !zoneLocal(bot.returnCamp->zone))
+        else if (remoteCamp)
         {
-            travel(PChar, bot.returnCamp->zone, bot.returnCamp->pos, "camp");
+            walkRemote();
         }
         else if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
         {

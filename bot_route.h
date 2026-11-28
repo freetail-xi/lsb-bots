@@ -26,6 +26,16 @@ enum class RouteMove : uint8
     Holding,
 };
 
+// A zone-line landing in `to`, and how many lines that took from `from`.
+// Empty when no path is within the hop cap. Cached per source zone.
+struct ZoneReach
+{
+    int        hops{};
+    position_t land{};
+};
+
+auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
+
 // Walk zone lines from the bot's zone to `zone`. The caller walks the last yards inside that zone.
 // A switch that is off does not call this. There is no instant move on failure.
 // bot and packets are set by the mission and hourglass callers so MOVE_TOUCH can talk. Null skips the detour.
