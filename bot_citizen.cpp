@@ -15,9 +15,14 @@
 
 #include "map/ai/ai_container.h"
 #include "map/ai/helpers/pathfind.h"
+#include "data/enums/key_item.h"
+
 #include "map/entities/char_entity.h"
 #include "map/entities/npc_entity.h"
+#include "map/item_container.h"
+#include "map/items/item.h"
 #include "map/packets/c2s/0x074_group_solicit_res.h"
+#include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
 
@@ -481,21 +486,186 @@ auto adoulinAccess(const CCharEntity* PChar) -> bool
     return homeBit(PChar, 44) || homeBit(PChar, 45) || homeBit(PChar, 109) || homeBit(PChar, 110);
 }
 
-auto townOpen(const CCharEntity* PChar, const Town& town) -> bool
+// The city's travel anchor. Northern San d'Oria, Port Bastok, Windurst Waters and the
+// other zones of a city walk the same roads as the zone landNeighbor lists.
+auto visitHome(const xi::ZoneId zone) -> xi::ZoneId
 {
-    if (PChar == nullptr || zoneutils::GetZone(town.zone) == nullptr || !zoneLocal(town.zone))
+    switch (zone)
+    {
+        case xi::ZoneId::NorthernSanDoria:
+        case xi::ZoneId::PortSanDoria:
+        case xi::ZoneId::ChateauDoraguille:
+            return xi::ZoneId::SouthernSanDoria;
+        case xi::ZoneId::BastokMines:
+        case xi::ZoneId::PortBastok:
+        case xi::ZoneId::Metalworks:
+            return xi::ZoneId::BastokMarkets;
+        case xi::ZoneId::WindurstWaters:
+        case xi::ZoneId::WindurstWalls:
+        case xi::ZoneId::PortWindurst:
+        case xi::ZoneId::HeavensTower:
+            return xi::ZoneId::WindurstWoods;
+        case xi::ZoneId::RuludeGardens:
+        case xi::ZoneId::UpperJeuno:
+        case xi::ZoneId::PortJeuno:
+            return xi::ZoneId::LowerJeuno;
+        default:
+            return zone;
+    }
+}
+
+// Homes landNeighbor knows. Anything else keeps the old offer: every loaded gate-0 town.
+auto listedHome(const xi::ZoneId zone) -> bool
+{
+    switch (zone)
+    {
+        case xi::ZoneId::SouthernSanDoria:
+        case xi::ZoneId::BastokMarkets:
+        case xi::ZoneId::WindurstWoods:
+        case xi::ZoneId::LowerJeuno:
+        case xi::ZoneId::Selbina:
+        case xi::ZoneId::Mhaura:
+        case xi::ZoneId::Kazham:
+        case xi::ZoneId::Norg:
+        case xi::ZoneId::Rabao:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// FERRY_TICKET covers one boarding. A silver sea ticket does not board these ships.
+// Each leg there and back is another 100 gil once that ticket is spent.
+auto ferryFare(const CCharEntity* PChar, const int legs) -> bool
+{
+    if (PChar == nullptr || legs <= 0)
     {
         return false;
     }
-    if (town.gate == 1)
+    int uncovered = legs;
+    if (charutils::hasKeyItem(PChar, xi::KeyItem::FerryTicket))
     {
-        return ahtAccess(PChar);
+        --uncovered;
+    }
+    if (uncovered <= 0)
+    {
+        return true;
+    }
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    if (bag == nullptr)
+    {
+        return false;
+    }
+    auto* item = bag->GetItem(0);
+    return item != nullptr && item->isType(ITEM_CURRENCY) && item->getQuantity() >= static_cast<uint32>(uncovered) * 100u;
+}
+
+// A neighbouring city by land. These walks do not need a pass, a permit, or a ship.
+auto landNeighbor(const xi::ZoneId home, const xi::ZoneId dest) -> bool
+{
+    const auto link = [&](const xi::ZoneId a, const xi::ZoneId b) -> bool
+    {
+        return (home == a && dest == b) || (home == b && dest == a);
+    };
+    if (link(xi::ZoneId::SouthernSanDoria, xi::ZoneId::BastokMarkets))
+    {
+        return true;
+    }
+    if (link(xi::ZoneId::SouthernSanDoria, xi::ZoneId::LowerJeuno))
+    {
+        return true;
+    }
+    if (link(xi::ZoneId::BastokMarkets, xi::ZoneId::LowerJeuno))
+    {
+        return true;
+    }
+    if (link(xi::ZoneId::WindurstWoods, xi::ZoneId::LowerJeuno))
+    {
+        return true;
+    }
+    if (link(xi::ZoneId::WindurstWoods, xi::ZoneId::Mhaura))
+    {
+        return true;
+    }
+    if (link(xi::ZoneId::Selbina, xi::ZoneId::SouthernSanDoria))
+    {
+        return true;
+    }
+    if (link(xi::ZoneId::Selbina, xi::ZoneId::BastokMarkets))
+    {
+        return true;
+    }
+    if (link(xi::ZoneId::Kazham, xi::ZoneId::Norg))
+    {
+        return true;
+    }
+    // Rabao's road is Bastok. The other way is the long desert, so Bastok does not pick Rabao.
+    return home == xi::ZoneId::Rabao && dest == xi::ZoneId::BastokMarkets;
+}
+
+// A town the citizen can reach the way a player would. A city with no route is not offered.
+auto canVisit(const CCharEntity* PChar, const xi::ZoneId home, const Town& town) -> bool
+{
+    if (PChar == nullptr || town.zone == home || zoneutils::GetZone(town.zone) == nullptr || !zoneLocal(town.zone))
+    {
+        return false;
+    }
+    const auto from = visitHome(home);
+    // A home outside the city list used to be offered every loaded town. Keep that, so they still travel.
+    if (!listedHome(from))
+    {
+        if (town.gate == 1)
+        {
+            return ahtAccess(PChar);
+        }
+        if (town.gate == 2)
+        {
+            return adoulinAccess(PChar);
+        }
+        return true;
+    }
+    if (landNeighbor(from, town.zone))
+    {
+        return true;
     }
     if (town.gate == 2)
     {
         return adoulinAccess(PChar);
     }
-    return true;
+    const bool pass        = charutils::hasKeyItem(PChar, xi::KeyItem::AirshipPassForKazham);
+    const bool elshimoHome = from == xi::ZoneId::Kazham || from == xi::ZoneId::Norg;
+    const bool elshimoDest = town.zone == xi::ZoneId::Kazham || town.zone == xi::ZoneId::Norg;
+    const bool nation      = town.zone == xi::ZoneId::SouthernSanDoria || town.zone == xi::ZoneId::BastokMarkets ||
+                             town.zone == xi::ZoneId::WindurstWoods || town.zone == xi::ZoneId::LowerJeuno;
+    // The planner only adds the airship while ships are on. Offering the town otherwise is a turn-back.
+    if (moveShipsOn() && pass && elshimoHome && nation)
+    {
+        return true;
+    }
+    if (moveShipsOn() && pass && !elshimoHome && elshimoDest)
+    {
+        return true;
+    }
+    if (moveShipsOn() && ferryFare(PChar, 2) &&
+        ((from == xi::ZoneId::Mhaura && town.zone == xi::ZoneId::Selbina) || (from == xi::ZoneId::Selbina && town.zone == xi::ZoneId::Mhaura)))
+    {
+        return true;
+    }
+    if (town.zone == xi::ZoneId::AhtUrhganWhitegate)
+    {
+        if (ahtAccess(PChar))
+        {
+            return true;
+        }
+        const bool nearFerry = from == xi::ZoneId::Mhaura || from == xi::ZoneId::WindurstWoods || from == xi::ZoneId::Selbina;
+        // Selbina crosses two boats each way. Mhaura and Windurst cross one.
+        const int legs = from == xi::ZoneId::Selbina ? 4 : 2;
+        if (moveShipsOn() && ferryFare(PChar, legs) && nearFerry && charutils::hasKeyItem(PChar, xi::KeyItem::BoardingPermit))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 auto awayFrom(const xi::ZoneId home) -> uint32
@@ -516,7 +686,7 @@ auto pickTown(const CCharEntity* PChar, const xi::ZoneId home) -> const Town*
     std::vector<const Town*> open;
     for (const auto& town : kTowns)
     {
-        if (town.zone == home || !townOpen(PChar, town))
+        if (!canVisit(PChar, home, town))
         {
             continue;
         }
