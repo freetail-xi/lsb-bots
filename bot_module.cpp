@@ -181,6 +181,10 @@ constexpr uint8 kHealerLevel = 15; // at this level and up, a party wants a heal
 constexpr auto kSeekInviteDelay = std::chrono::seconds(5); // the tell, then the invite
 constexpr auto kSeekerCooldown  = std::chrono::minutes(15);
 constexpr auto kLeaderCooldown  = std::chrono::minutes(40);
+// First-login prepares and sorts. Two per 400 ms tick finishes a thousand bots in about three
+// minutes, which is inside the ramp, and a tick never runs the whole wave.
+constexpr int  kLoginPrepareBudget = 2;
+constexpr int  kLoginSortBudget    = 2;
 
 // Same order partyHealer uses. It needs a party, and these bots are not in one yet.
 auto healerRank(const xi::Job job) -> int
@@ -1265,8 +1269,8 @@ class BotModule : public CPPModule
                     if (bots::tickprof::on)
                     {
                         const auto p = bots::tickprof::takeMs(ticks);
-                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} (roll {:.1f} camp {:.1f} spot {:.1f} errand {:.1f}) combat {:.1f} checks {:.1f} chat {:.1f} cohort {:.1f} ms",
-                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.roll, p.camp, p.spot, p.errand, p.combat, p.checks, p.chat, p.cohort);
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} (roll {:.1f} camp {:.1f} spot {:.1f} errand {:.1f}) combat {:.1f} checks {:.1f} chat {:.1f} cohort {:.1f} login {:.1f} ms ({:.1f} steps)",
+                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.roll, p.camp, p.spot, p.errand, p.combat, p.checks, p.chat, p.cohort, p.login, p.loginN);
                     }
                     else
                     {
@@ -1582,9 +1586,10 @@ class BotModule : public CPPModule
         // reviewJob, the starter check, sortBags, restock, and linkshellUpkeep are the same work every
         // tick. Each bot does them once every 2 seconds, on a tick chosen from its character id, so the
         // load is spread instead of landing on one tick. prepare stays on a level change or a regear.
-        // wearOwned stays within a second of a fight or a party change. A login job review cannot wait
-        // for that clock, and neither can a one-tick standstill in town or a gathering tool the trip
-        // is already waiting for. Those run on the tick.
+        // wearOwned stays within a second of a fight or a party change. A login job review waits until
+        // loginWorkAt, one tick after the character load, and the first prepare and sort share a budget
+        // so a ramp cannot run every new bot's gear plan on one tick. A one-tick standstill in town, or
+        // a gathering tool the trip is already waiting for, still runs on the tick.
         const auto routineDue = [&](bots::Bot& bot) -> bool
         {
             constexpr auto kGap   = std::chrono::seconds(2);
@@ -1621,6 +1626,8 @@ class BotModule : public CPPModule
             }
             quietDrain(PChar);
         };
+        int loginPreparesLeft = kLoginPrepareBudget;
+        int loginSortsLeft    = kLoginSortBudget;
         for (auto& bot : online_)
         {
             // Logged out this tick; a logout also leaves the session pending a zone, so check this first.
@@ -1709,24 +1716,48 @@ class BotModule : public CPPModule
                 {
                 bots::tickprof::Span upkeep(bots::tickprof::Part::Upkeep);
                 const bool           due = routineDue(bot);
-                // Login cannot wait for the 2 second slot: think() on the ticks before it would start
-                // a trip, or a cohort party would form, and the login roll would then be used up.
-                if (due || (jobChange && (!bot.jobSeenLogin || bots::jobRollPending(bot))))
+                // The login tick already loaded the character. The job review waits one tick so it
+                // does not share that tick. think() stays out of activities, parties, and fights
+                // until this review and the first prepare have both run.
+                const bool loginHold = bot.loginWorkAt != timer::time_point{} && now < bot.loginWorkAt;
+                if (!loginHold && (due || (jobChange && (!bot.jobSeenLogin || bots::jobRollPending(bot)))))
                 {
                     bots::tickprof::Span review(bots::tickprof::Part::Review);
                     bots::reviewJob(bot);
                 }
                 bool       prepared = false;
                 const bool levelGap = PChar->GetMLevel() != bot.preparedLevel;
+                const bool calmGear = !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr;
                 // A fight keeps the ask. Clearing it here used to drop a same-level job change.
-                if ((levelGap || bot.regear) && !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr)
+                // The first prepare of a login is budgeted. A level change or a regear is not.
+                const bool firstPrepare = bot.loginPrepare && !loginHold && calmGear && loginPreparesLeft > 0;
+                const bool laterPrepare = !bot.loginPrepare && calmGear && (levelGap || bot.regear);
+                if (firstPrepare || laterPrepare)
                 {
                     const bool  fromRegear = bot.regear;
-                    const char* why        = fromRegear ? (bot.regearWhy != nullptr ? bot.regearWhy : "regear") : "level";
+                    const char* why        = firstPrepare ? "login" : fromRegear ? (bot.regearWhy != nullptr ? bot.regearWhy : "regear") : "level";
+                    if (firstPrepare)
+                    {
+                        --loginPreparesLeft;
+                        bots::tickprof::noteLogin();
+                    }
+                    bots::tickprof::Span loginSpan(bots::tickprof::Part::Login);
+                    if (!firstPrepare)
+                    {
+                        // A level or regear prepare is not first-login work. drop() records no login time.
+                        loginSpan.drop();
+                    }
                     bots::notePrepareRun(fromRegear, levelGap, why);
                     bots::tickprof::Span prepare(bots::tickprof::Part::Prepare);
                     timed("prepare", [&] { bots::prepare(bot, lua); });
-                    prepared = true;
+                    prepared         = true;
+                    bot.loginPrepare = false;
+                    // enterZone filled HP before the subjob and the gear plan raised the maximums.
+                    if (firstPrepare && !PChar->isDead())
+                    {
+                        PChar->addHP(PChar->GetMaxHP());
+                        PChar->addMP(PChar->GetMaxMP());
+                    }
                     if (fromRegear)
                     {
                         if (const auto pooled = poolRow(bot.charId); pooled != pool_.end())
@@ -1774,6 +1805,10 @@ class BotModule : public CPPModule
                     {
                         bot.wearAt = {};
                     }
+                    else if (bot.loginPrepare)
+                    {
+                        // The first wear follows the first prepare, once that prepare is allowed.
+                    }
                     else if (bot.wearCheck)
                     {
                         if (prepared)
@@ -1786,8 +1821,19 @@ class BotModule : public CPPModule
                         }
                         if (now >= bot.wearAt)
                         {
-                            bots::tickprof::Span wear(bots::tickprof::Part::Wear);
-                            timed("wear", [&] { bots::wearOwned(bot, *packets_, PChar); });
+                            if (bot.loginWear)
+                            {
+                                bots::tickprof::noteLogin();
+                                bots::tickprof::Span loginSpan(bots::tickprof::Part::Login);
+                                bots::tickprof::Span wear(bots::tickprof::Part::Wear);
+                                timed("wear", [&] { bots::wearOwned(bot, *packets_, PChar); });
+                                bot.loginWear = false;
+                            }
+                            else
+                            {
+                                bots::tickprof::Span wear(bots::tickprof::Part::Wear);
+                                timed("wear", [&] { bots::wearOwned(bot, *packets_, PChar); });
+                            }
                             bot.wearCheck = false;
                             bot.wearAt    = {};
                         }
@@ -2029,12 +2075,27 @@ class BotModule : public CPPModule
                         }
                     }
                 }
-                if (due)
+                // The first sort waits until the tick after the first prepare, and only a few run per tick.
+                // Later sorts stay on the 2 second clock. A stamp that already matches returns immediately.
+                if (bot.loginSort && !loginHold && !bot.loginPrepare && !prepared)
                 {
+                    if (loginSortsLeft > 0)
                     {
+                        --loginSortsLeft;
+                        bots::tickprof::noteLogin();
+                        bots::tickprof::Span loginSpan(bots::tickprof::Part::Login);
                         bots::tickprof::Span sort(bots::tickprof::Part::Sort);
                         timed("sort", [&] { bots::sortBags(bot, *packets_, now); });
+                        bot.loginSort = false;
                     }
+                }
+                else if (due && !bot.loginSort)
+                {
+                    bots::tickprof::Span sort(bots::tickprof::Part::Sort);
+                    timed("sort", [&] { bots::sortBags(bot, *packets_, now); });
+                }
+                if (due)
+                {
                     {
                         bots::tickprof::Span restock(bots::tickprof::Part::Restock);
                         timed("restock", [&] { bots::restock(bot, lua, now); });
@@ -3139,6 +3200,12 @@ class BotModule : public CPPModule
             {
                 continue;
             }
+            // The first prepare and the login job review have to finish before a party is seeded.
+            // This pass runs before that review, and a prepare may still be waiting on the budget.
+            if (!bots::loginSettled(bot))
+            {
+                continue;
+            }
             // Pool bots form at the gathering spot for their camp band, not wherever they finished soloing.
             // Keystone, Yamato, and Famiglia still meet in their own city.
             // A login job change has to land first. formParties runs before reviewJob, and the meet
@@ -3750,6 +3817,10 @@ class BotModule : public CPPModule
         bot.session->accountID        = entry->accId;
         bot.session->blowfish.status  = BLOWFISH_WAITING;
 
+        // The character load, the session row, and catch-up. The gear plan, the first sort, and the
+        // first wear wait for a later tick so they do not share this one.
+        bots::tickprof::noteLogin();
+        bots::tickprof::Span loginSpan(bots::tickprof::Part::Login);
         bots::loadDiary(bot);
         if (!enterZone(bot, arriving))
         {
@@ -3763,7 +3834,9 @@ class BotModule : public CPPModule
             return;
         }
 
-        // After enterZone's prepare, never inside LoadChar. A gain re-gears for the new level.
+        // After enterZone, never inside LoadChar. Another map may have written this row since loadPool.
+        bots::refreshPoolRow(bot.charId);
+        // A gain is geared by the deferred first prepare.
         // FRESH_START does not call catchUp. catchUpOn is false whatever bots.CATCH_UP says.
         if (bots::catchUpOn() && bots::catchUp(bot) > 0)
         {
@@ -3774,8 +3847,14 @@ class BotModule : public CPPModule
                     pooled->level = PChar->GetMLevel();
                 }
             }
-            bots::prepare(bot, lua);
         }
+
+        // Off this tick. The upkeep budget runs the first prepare, then the first sort on the tick after that.
+        bot.loginPrepare = true;
+        bot.loginSort    = true;
+        bot.loginWear    = bots::playerItemsOn();
+        bot.loginWorkAt  = timer::now() + std::chrono::milliseconds(400);
+        bot.routineAt    = timer::now() + std::chrono::milliseconds(400 * (1 + static_cast<int>(bot.charId % 5u)));
 
         // Citizens, Yamato, and Famiglia stay up. Those two cohorts have no spare roster, so a session logout would leave the group short.
         const auto roster  = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
@@ -3955,10 +4034,9 @@ class BotModule : public CPPModule
 
         bot.home = PEntity->loc.p;
 
-        if (loggingIn)
-        {
-            bots::prepare(bot, lua);
-        }
+        // A login used to prepare here, on the same tick as LoadChar. That prepare now waits
+        // for the upkeep budget (bot.loginPrepare). A zone change still prepares on its own tick
+        // when the level or the gear ask says so.
 
         // Rested while offline; also covers characters created at a level above their stored HP.
         if (loggingIn && !PEntity->isDead())

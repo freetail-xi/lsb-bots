@@ -573,7 +573,14 @@ auto subJobScript(const Bot& bot, CCharEntity* PChar) -> std::string
     }
 
     auto sub = defaultSubJob(PChar->GetMJob());
-    if (const auto rset = ([&]
+    if (const auto* row = poolRowOf(bot.charId))
+    {
+        if (!row->subjobNull)
+        {
+            sub = static_cast<xi::Job>(row->subjob);
+        }
+    }
+    else if (const auto rset = ([&]
     {
         bots::BotDbTimer t;
         return db::preparedStmt("SELECT subjob FROM bot_pool WHERE charid = ?", bot.charId);
@@ -799,21 +806,32 @@ void ensurePlan(Bot& bot, CCharEntity* PChar)
     uint8 startJob = 0;
     // A pool row that names a subjob keeps it. Otherwise the table above.
     // start_job is the ladder's third job (WAR for a DRK card). 0 uses the same race default as create.
-    if (const auto rset = ([&]
+    // loadPool read the row. A character that was not in that load still queries.
+    bool  haveRow = false;
+    bool  subNull = true;
+    uint8 column  = 0;
+    if (const auto* pooled = poolRowOf(bot.charId))
     {
-        bots::BotDbTimer t;
-        return db::preparedStmt("SELECT subjob, start_job FROM bot_pool WHERE charid = ?", bot.charId);
-    }()); rset && rset->next())
+        haveRow  = true;
+        subNull  = pooled->subjobNull;
+        column   = pooled->subjob;
+        startJob = pooled->startJob;
+    }
+    else if (const auto rset = ([&]
+             {
+                 bots::BotDbTimer t;
+                 return db::preparedStmt("SELECT subjob, start_job FROM bot_pool WHERE charid = ?", bot.charId);
+             }());
+             rset && rset->next())
     {
-        if (!rset->isNull("subjob"))
-        {
-            const auto column = rset->get<uint8>("subjob");
-            if (column != 0 && column != home && column < MAX_JOBTYPE && static_cast<xi::Job>(column) != xi::Job::MON)
-            {
-                support = column;
-            }
-        }
+        haveRow  = true;
+        subNull  = rset->isNull("subjob");
+        column   = subNull ? static_cast<uint8>(0) : rset->get<uint8>("subjob");
         startJob = rset->get<uint8>("start_job");
+    }
+    if (haveRow && !subNull && column != 0 && column != home && column < MAX_JOBTYPE && static_cast<xi::Job>(column) != xi::Job::MON)
+    {
+        support = column;
     }
     if (support == 0)
     {

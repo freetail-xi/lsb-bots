@@ -515,27 +515,102 @@ void addLevelPath(std::vector<GoalStep>& goals, const uint8 job, uint8 target)
 auto loadCard(Bot& bot, CCharEntity* PChar) -> Card
 {
     Card card;
-    const auto rset = db::preparedStmt("SELECT card_job, card_level, card_subjob, card_sublevel, start_job, play_style, "
-                                       "job, level, subjob, personality FROM bot_pool WHERE charid = ?",
-                                       bot.charId);
-    if (!rset || !rset->next())
+    // loadPool read the card. The query is only for a character that was not in that load.
+    uint8       columnJob        = 0;
+    uint8       cardJob          = 0;
+    uint8       cardLevel        = 0;
+    bool        cardSubNull      = true;
+    uint8       cardSub          = 0;
+    bool        cardSubLevelNull = true;
+    uint8       cardSubLevel     = 0;
+    uint8       poolLevel        = 0;
+    bool        subNull          = true;
+    uint8       subjob           = 0;
+    uint8       startJob         = 0;
+    bool        styleNull        = true;
+    uint8       style            = 1;
+    bool        personalityNull  = true;
+    std::string personality;
+    bool        have = false;
+    if (const auto* row = poolRowOf(bot.charId))
+    {
+        have             = true;
+        columnJob        = row->poolJob;
+        cardJob          = row->cardJob;
+        cardLevel        = row->cardLevel;
+        cardSubNull      = row->cardSubNull;
+        cardSub          = row->cardSub;
+        cardSubLevelNull = row->cardSubLevelNull;
+        cardSubLevel     = row->cardSubLevel;
+        poolLevel        = row->poolLevel;
+        subNull          = row->subjobNull;
+        subjob           = row->subjob;
+        startJob         = row->startJob;
+        styleNull        = row->playStyleNull;
+        style            = row->playStyle;
+        personalityNull  = row->personalityNull;
+        personality      = row->personality;
+    }
+    else if (const auto rset = db::preparedStmt("SELECT card_job, card_level, card_subjob, card_sublevel, start_job, play_style, "
+                                                "job, level, subjob, personality FROM bot_pool WHERE charid = ?",
+                                                bot.charId);
+             rset && rset->next())
+    {
+        have      = true;
+        columnJob = rset->get<uint8>("job");
+        poolLevel = rset->get<uint8>("level");
+        startJob  = rset->get<uint8>("start_job");
+        if (!rset->isNull("card_job"))
+        {
+            cardJob = rset->get<uint8>("card_job");
+        }
+        if (!rset->isNull("card_level"))
+        {
+            cardLevel = rset->get<uint8>("card_level");
+        }
+        if (!rset->isNull("card_subjob"))
+        {
+            cardSubNull = false;
+            cardSub     = rset->get<uint8>("card_subjob");
+        }
+        if (!rset->isNull("card_sublevel"))
+        {
+            cardSubLevelNull = false;
+            cardSubLevel     = rset->get<uint8>("card_sublevel");
+        }
+        if (!rset->isNull("subjob"))
+        {
+            subNull = false;
+            subjob  = rset->get<uint8>("subjob");
+        }
+        if (!rset->isNull("play_style"))
+        {
+            styleNull = false;
+            style     = rset->get<uint8>("play_style");
+        }
+        if (!rset->isNull("personality"))
+        {
+            personalityNull = false;
+            personality     = rset->get<std::string>("personality");
+        }
+    }
+    if (!have)
     {
         return card;
     }
 
-    const auto columnJob = rset->get<uint8>("job");
-    const bool haveCard  = !rset->isNull("card_job") && rset->get<uint8>("card_job") != 0;
+    const bool haveCard = cardJob != 0;
     if (haveCard)
     {
-        card.home      = rset->get<uint8>("card_job");
-        card.homeLevel = rset->get<uint8>("card_level");
-        if (!rset->isNull("card_subjob"))
+        card.home      = cardJob;
+        card.homeLevel = cardLevel;
+        if (!cardSubNull)
         {
-            card.support = rset->get<uint8>("card_subjob");
+            card.support = cardSub;
         }
-        if (!rset->isNull("card_sublevel"))
+        if (!cardSubLevelNull)
         {
-            card.subLevel = rset->get<uint8>("card_sublevel");
+            card.subLevel = cardSubLevel;
         }
         else
         {
@@ -545,10 +620,10 @@ auto loadCard(Bot& bot, CCharEntity* PChar) -> Card
     else
     {
         card.home      = columnJob != 0 ? columnJob : bot.job;
-        card.homeLevel = rset->get<uint8>("level");
-        if (!rset->isNull("subjob"))
+        card.homeLevel = poolLevel;
+        if (!subNull)
         {
-            card.support = rset->get<uint8>("subjob");
+            card.support = subjob;
         }
         card.subLevel = static_cast<uint8>(card.homeLevel / 2);
     }
@@ -580,12 +655,10 @@ auto loadCard(Bot& bot, CCharEntity* PChar) -> Card
         }
     }
 
-    const auto start = rset->get<uint8>("start_job");
-    card.start       = start >= 1 && start <= 6 ? start : startJobFor(card.home, PChar->look.race);
-    if (!rset->isNull("play_style"))
+    card.start = startJob >= 1 && startJob <= 6 ? startJob : startJobFor(card.home, PChar->look.race);
+    if (!styleNull)
     {
-        const auto style = rset->get<uint8>("play_style");
-        card.style       = style <= 2 ? style : static_cast<uint8>(1);
+        card.style = style <= 2 ? style : static_cast<uint8>(1);
     }
     else
     {
@@ -595,10 +668,14 @@ auto loadCard(Bot& bot, CCharEntity* PChar) -> Card
         {
             ShowErrorFmt("bots: could not store {}'s play style", bot.name);
         }
+        else
+        {
+            notePoolPlayStyle(bot.charId, card.style);
+        }
     }
-    if (!rset->isNull("personality"))
+    if (!personalityNull)
     {
-        card.personality = rset->get<std::string>("personality");
+        card.personality = std::move(personality);
     }
     return card;
 }

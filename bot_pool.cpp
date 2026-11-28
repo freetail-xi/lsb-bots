@@ -24,6 +24,7 @@
 #include <map>
 #include <set>
 #include <string_view>
+#include <tuple>
 
 #include <fmt/format.h>
 
@@ -487,7 +488,119 @@ void ensureSchema()
 namespace
 {
 std::map<uint32, std::string> diaryStored; // bot_pool.diary as loaded, and as noteEvent last saved it
+std::map<uint32, PoolRow>     poolRows;    // loadPool fills this. refreshPoolRow updates one bot on login
+
+template <typename Row>
+void rememberPoolRow(Row& row, const uint32 id)
+{
+    PoolRow facts;
+    if (!row->isNull("subjob"))
+    {
+        facts.subjobNull = false;
+        facts.subjob     = row->template get<uint8>("subjob");
+    }
+    facts.startJob = row->template get<uint8>("start_job");
+    if (!row->isNull("last_seen"))
+    {
+        facts.lastSeenNull = false;
+        facts.lastSeen     = row->template get<uint32>("last_seen");
+    }
+    if (!row->isNull("play_style"))
+    {
+        facts.playStyleNull = false;
+        facts.playStyle     = row->template get<uint8>("play_style");
+    }
+    if (!row->isNull("card_job"))
+    {
+        facts.cardJob = row->template get<uint8>("card_job");
+    }
+    if (!row->isNull("card_level"))
+    {
+        facts.cardLevel = row->template get<uint8>("card_level");
+    }
+    if (!row->isNull("card_subjob"))
+    {
+        facts.cardSubNull = false;
+        facts.cardSub     = row->template get<uint8>("card_subjob");
+    }
+    if (!row->isNull("card_sublevel"))
+    {
+        facts.cardSubLevelNull = false;
+        facts.cardSubLevel     = row->template get<uint8>("card_sublevel");
+    }
+    facts.poolJob   = row->template get<uint8>("pool_job");
+    facts.poolLevel = row->template get<uint8>("pool_level");
+    if (!row->isNull("personality"))
+    {
+        facts.personalityNull = false;
+        facts.personality     = row->template get<std::string>("personality");
+    }
+    if (!row->isNull("chattiness"))
+    {
+        facts.chattinessNull = false;
+        facts.chattiness     = row->template get<uint8>("chattiness");
+    }
+    poolRows[id] = std::move(facts);
+}
 } // namespace
+
+auto poolRowOf(const uint32 charId) -> const PoolRow*
+{
+    const auto it = poolRows.find(charId);
+    return it == poolRows.end() ? nullptr : &it->second;
+}
+
+void notePoolPlayStyle(const uint32 charId, const uint8 style)
+{
+    const auto it = poolRows.find(charId);
+    if (it == poolRows.end())
+    {
+        return;
+    }
+    it->second.playStyleNull = false;
+    it->second.playStyle     = style;
+}
+
+void notePoolLastSeen(const uint32 charId, const uint32 seen)
+{
+    const auto it = poolRows.find(charId);
+    if (it == poolRows.end())
+    {
+        return;
+    }
+    it->second.lastSeenNull = false;
+    it->second.lastSeen     = seen;
+}
+
+void notePoolCard(const uint32 charId, const uint8 job)
+{
+    const auto it = poolRows.find(charId);
+    if (it == poolRows.end())
+    {
+        return;
+    }
+    it->second.poolJob = job;
+    it->second.cardJob = job;
+}
+
+// One row, on login or arrival. loadPool's copy is from startup, and another map writes last_seen,
+// play_style, and the card while this process is up.
+void refreshPoolRow(const uint32 charId)
+{
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt(
+            "SELECT subjob, start_job, last_seen, play_style, card_job, card_level, card_subjob, card_sublevel, "
+            "job AS pool_job, level AS pool_level, personality, chattiness FROM bot_pool WHERE charid = ?",
+            charId);
+    }());
+    if (!rset || !rset->next())
+    {
+        return;
+    }
+    rememberPoolRow(rset, charId);
+}
 
 auto loadPool() -> std::vector<PoolEntry>
 {
@@ -511,6 +624,7 @@ auto loadPool() -> std::vector<PoolEntry>
     }
 
     std::vector<PoolEntry> pool;
+    poolRows.clear();
 
     // JOB_CHANGE: the pool row's job is the home job, and the level is the job they are on now.
     // GREATEST(mlvl, pool level) would hide a level-1 extra job behind the home level and skip the starting areas.
@@ -521,6 +635,7 @@ auto loadPool() -> std::vector<PoolEntry>
         {
             const auto charId = rset->template get<uint32>("charid");
             diaryStored[charId] = rset->isNull("diary") ? std::string{} : rset->template get<std::string>("diary");
+            rememberPoolRow(rset, charId);
             const auto cohort = rset->template get<uint8>("key_bot"); // 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia
             pool.push_back(PoolEntry{
                 .name   = rset->template get<std::string>("name"),
@@ -540,7 +655,9 @@ auto loadPool() -> std::vector<PoolEntry>
         {
             bots::BotDbTimer t;
             return db::preparedStmt(db::selected(db::Query(
-           "SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, b.job AS mjob, IF(s.mlvl > 0, s.mlvl, b.level) AS mlvl, c.nation FROM bot_pool b "
+           "SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, b.job AS mjob, IF(s.mlvl > 0, s.mlvl, b.level) AS mlvl, c.nation, "
+           "b.subjob, b.start_job, b.last_seen, b.play_style, b.card_job, b.card_level, b.card_subjob, b.card_sublevel, "
+           "b.job AS pool_job, b.level AS pool_level, b.personality, b.chattiness FROM bot_pool b "
            "JOIN chars c ON c.charid = b.charid "
            "JOIN char_stats s ON s.charid = b.charid "
            "WHERE b.enabled = 1")));
@@ -552,7 +669,9 @@ auto loadPool() -> std::vector<PoolEntry>
         auto rset = ([&]
         {
             bots::BotDbTimer t;
-            return db::preparedStmt("SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl, c.nation FROM bot_pool b "
+            return db::preparedStmt("SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl, c.nation, "
+                                    "b.subjob, b.start_job, b.last_seen, b.play_style, b.card_job, b.card_level, b.card_subjob, b.card_sublevel, "
+                                    "b.job AS pool_job, b.level AS pool_level, b.personality, b.chattiness FROM bot_pool b "
                                     "JOIN chars c ON c.charid = b.charid "
                                     "JOIN char_stats s ON s.charid = b.charid "
                                     "WHERE b.enabled = 1");
@@ -1506,17 +1625,31 @@ void flagKeyBots(std::vector<PoolEntry>& pool)
         }
     }
 
+    // One round trip for the whole fill. The old loop was one UPDATE per name.
+    std::vector<uint32> ids;
+    ids.reserve(picked.size());
+    for (const auto* entry : picked)
+    {
+        ids.push_back(entry->charId);
+    }
+    if (!ids.empty() && !([&]
+                          {
+                              bots::BotDbTimer t;
+                              return db::transaction(
+                                  [&]()
+                                  {
+                                      db::executeBulk(
+                                          "UPDATE bot_pool SET key_bot = 1 WHERE charid = ? AND key_bot = 0",
+                                          ids,
+                                          [](const uint32 id) { return std::make_tuple(id); });
+                                  });
+                          }()))
+    {
+        ShowErrorFmt("bots: could not flag key bots");
+        return;
+    }
     for (auto* entry : picked)
     {
-        if (!([&]
-        {
-            bots::BotDbTimer t;
-            return db::preparedStmt("UPDATE bot_pool SET key_bot = 1 WHERE name = ? AND key_bot = 0", entry->name);
-        }()))
-        {
-            ShowErrorFmt("bots: could not flag key bot {}", entry->name);
-            continue;
-        }
         entry->keyBot = true;
         entry->cohort = 1;
         const auto jobName = entry->job < jobColumns.size() && !jobColumns[entry->job].empty() ? std::string(jobColumns[entry->job])
@@ -1608,13 +1741,23 @@ void flagHarem(std::vector<PoolEntry>& pool)
     }
     constexpr uint8 kRewrite[4] = { 7, 3, 5, 6 }; // PLD, WHM, RDM, THF
 
+    // Chosen first, then one bulk rewrite and one bulk flag. The role counts follow the same order
+    // as the old per-row updates, so the next card is rewritten toward the same job.
+    struct HaremFlag
+    {
+        PoolEntry* entry{};
+        uint8      job{};
+        bool       rewrite{};
+    };
+    std::vector<HaremFlag> flags;
     for (auto* entry : open)
     {
         if (have >= cap)
         {
             break;
         }
-        auto job = cardOf.contains(entry->charId) ? cardOf[entry->charId] : entry->job;
+        auto job     = cardOf.contains(entry->charId) ? cardOf[entry->charId] : entry->job;
+        bool rewrite = false;
         if (job < 1 || job > 22)
         {
             const auto next = static_cast<uint32>(have + 1);
@@ -1627,29 +1770,64 @@ void flagHarem(std::vector<PoolEntry>& pool)
                     break;
                 }
             }
-            job = kRewrite[role];
-            if (!db::preparedStmt("UPDATE bot_pool SET job = ?, card_job = ? WHERE charid = ? AND key_bot = 0", job, job, entry->charId))
-            {
-                ShowErrorFmt("bots: could not rewrite {}'s card", entry->name);
-                continue;
-            }
-            entry->job = job;
-            ShowInfoFmt("bots: harem rewrites {}'s card to job {} so she can hunt", entry->name, static_cast<int>(job));
+            job     = kRewrite[role];
+            rewrite = true;
         }
-        if (!db::preparedStmt("UPDATE bot_pool SET key_bot = 4 WHERE charid = ? AND key_bot = 0", entry->charId))
-        {
-            ShowErrorFmt("bots: could not flag harem bot {}", entry->name);
-            continue;
-        }
-        entry->cohort = 4;
-        entry->keyBot = false;
+        flags.push_back(HaremFlag{ entry, job, rewrite });
         ++have;
-        const auto role = keyRole(entry->job);
-        if (role < haveRole.size())
+        // No rewrite: the pool job is what the old loop counted after the update. A rewrite counts the new job.
+        const auto counted = keyRole(rewrite ? job : entry->job);
+        if (counted < haveRole.size())
         {
-            ++haveRole[role];
+            ++haveRole[counted];
         }
-        ShowInfoFmt("bots: harem bot {} (job {} {})", entry->name, static_cast<int>(entry->job), static_cast<int>(entry->level));
+    }
+    if (flags.empty())
+    {
+        return;
+    }
+    std::vector<HaremFlag> rewrites;
+    for (const auto& flag : flags)
+    {
+        if (flag.rewrite)
+        {
+            rewrites.push_back(flag);
+        }
+    }
+    if (!([&]
+          {
+              bots::BotDbTimer t;
+              return db::transaction(
+                  [&]()
+                  {
+                      if (!rewrites.empty())
+                      {
+                          db::executeBulk(
+                              "UPDATE bot_pool SET job = ?, card_job = ? WHERE charid = ? AND key_bot = 0",
+                              rewrites,
+                              [](const HaremFlag& row) { return std::make_tuple(row.job, row.job, row.entry->charId); });
+                      }
+                      db::executeBulk(
+                          "UPDATE bot_pool SET key_bot = 4 WHERE charid = ? AND key_bot = 0",
+                          flags,
+                          [](const HaremFlag& row) { return std::make_tuple(row.entry->charId); });
+                  });
+          }()))
+    {
+        ShowErrorFmt("bots: could not flag harem bots");
+        return;
+    }
+    for (const auto& flag : flags)
+    {
+        if (flag.rewrite)
+        {
+            flag.entry->job = flag.job;
+            notePoolCard(flag.entry->charId, flag.job);
+            ShowInfoFmt("bots: harem rewrites {}'s card to job {} so she can hunt", flag.entry->name, static_cast<int>(flag.job));
+        }
+        flag.entry->cohort = 4;
+        flag.entry->keyBot = false;
+        ShowInfoFmt("bots: harem bot {} (job {} {})", flag.entry->name, static_cast<int>(flag.entry->job), static_cast<int>(flag.entry->level));
     }
 }
 
@@ -1850,6 +2028,7 @@ auto storeLastSeen(const Bot& bot, const uint32 now) -> bool
         ShowErrorFmt("bots: could not store {}'s last seen time", bot.name);
         return false;
     }
+    notePoolLastSeen(bot.charId, now);
     return true;
 }
 
@@ -1875,18 +2054,39 @@ auto catchUp(Bot& bot) -> uint8
         return 0;
     }
 
-    const auto rset = ([&]
+    // refreshPoolRow ran on this login. A bot that was not in the load, and whose refresh missed, still queries.
+    bool   lastSeenNull = true;
+    uint32 seen         = 0;
+    bool   styleNull    = true;
+    uint8  style        = 1;
+    if (const auto* row = poolRowOf(bot.charId))
     {
-        bots::BotDbTimer t;
-        return db::preparedStmt("SELECT last_seen, play_style FROM bot_pool WHERE charid = ?", bot.charId);
-    }());
-    if (!rset || !rset->next() || rset->isNull("last_seen"))
+        lastSeenNull = row->lastSeenNull;
+        seen         = row->lastSeen;
+        styleNull    = row->playStyleNull;
+        style        = row->playStyle;
+    }
+    else if (const auto rset = ([&]
+             {
+                 bots::BotDbTimer t;
+                 return db::preparedStmt("SELECT last_seen, play_style FROM bot_pool WHERE charid = ?", bot.charId);
+             }());
+             rset && rset->next() && !rset->isNull("last_seen"))
+    {
+        lastSeenNull = false;
+        seen         = rset->get<uint32>("last_seen");
+        if (!rset->isNull("play_style"))
+        {
+            styleNull = false;
+            style     = rset->get<uint8>("play_style");
+        }
+    }
+    if (lastSeenNull)
     {
         return 0;
     }
 
-    const auto now  = unixNow();
-    const auto seen = rset->get<uint32>("last_seen");
+    const auto now = unixNow();
     if (now < seen)
     {
         return 0;
@@ -1898,8 +2098,7 @@ auto catchUp(Bot& bot) -> uint8
     }
 
     // Rolled once. A later login reads the stored value.
-    uint8 style = 1;
-    if (rset->isNull("play_style"))
+    if (styleNull)
     {
         style = xirand::GetRandomNumber<uint8>(3);
         if (!([&]
@@ -1910,10 +2109,10 @@ auto catchUp(Bot& bot) -> uint8
         {
             ShowErrorFmt("bots: could not store {}'s play style", bot.name);
         }
-    }
-    else
-    {
-        style = rset->get<uint8>("play_style");
+        else
+        {
+            notePoolPlayStyle(bot.charId, style);
+        }
     }
 
     const auto before = PChar->GetMLevel();

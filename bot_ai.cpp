@@ -7606,7 +7606,11 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
 
     if (bot.nextActivity == timer::time_point{})
     {
-        bot.nextActivity = tick + std::chrono::seconds(nameHash(bot.name) % 180);
+        // A hash of 0 used to roll on the login tick, on top of the character load.
+        // A few seconds, staggered by charId, puts that roll on a later tick. A zone-fill
+        // pass, an arrival, and a citizen login can share one tick, so the wait uses ten slots.
+        const auto byId  = std::chrono::seconds(2 + static_cast<int>(bot.charId % 10));
+        bot.nextActivity = tick + byId;
     }
     if (tick < bot.nextActivity)
     {
@@ -13533,6 +13537,47 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
     bot.entryAnswered = false;
+
+    // The first prepare and the login job review have not both run. No activity, party, or fight yet.
+    // A mob already targeting this bot is still fought. An arrival that is only engaged on someone
+    // else's pull stands down, so the prepare can run once the tick is calm.
+    if (!loginSettled(bot))
+    {
+        CBattleEntity* attacker = nullptr;
+        float          nearest  = kThreatRange;
+        if (PChar->loc.zone != nullptr)
+        {
+            snapshotHot(PChar->loc.zone, [&](CMobEntity* PMob)
+            {
+                if (PMob == nullptr || PMob->isDead() || PMob->getZone() != PChar->getZone() || PMob->GetBattleTarget() != PChar)
+                {
+                    return;
+                }
+                const float away = distance(PChar->loc.p, PMob->loc.p);
+                if (away < nearest)
+                {
+                    nearest  = away;
+                    attacker = PMob;
+                }
+            });
+        }
+        if (attacker != nullptr)
+        {
+            bot.foughtAt = tick;
+            fight(bot, packets, PChar, attacker, tick);
+            act(bot, packets, attacker, false, tick);
+            return;
+        }
+        if (PChar->PAI->IsEngaged())
+        {
+            disengage(bot, packets);
+        }
+        if (PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        return;
+    }
 
     // Idle bots return before onGatherTrip, so a trade that never opened an event, or a trip past its
     // five minutes, would otherwise sit on the bot until a player came back. Logout waits on a trade in flight.
