@@ -8296,7 +8296,7 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     }
     if (bot.shop)
     {
-        bot.shop.reset();
+        releaseShop(bot);
         bot.shopSellAfter = tick + std::chrono::minutes(3);
     }
     if (bot.preySpot)
@@ -9285,7 +9285,7 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     dropMissionTrip(bot);
     dropHourglassErrand(bot);
     dropBagErrand(bot);
-    bot.shop.reset();
+    releaseShop(bot);
     bot.auction.reset();
     bazaarShut(bot, packets, PChar);
     dropRecruit(PChar->id);
@@ -10147,11 +10147,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.weaponJoinFrom = 0;
     }
 
-    // In a party with nothing to swing. The line is once an hour. An idle town buys from a vendor in that town.
-    // A pending invite is answered first; the walk starts on the tick after that.
-    if (playerItemsOn() && PChar->PParty != nullptr && !mainWeaponReady(PChar))
+    // A party idle in a town. SMALL_PURSE buys one early piece from a vendor already in that town, armed or not.
+    // An empty main hand with PLAYER_ITEMS also buys a weapon here. An invite is answered before either walk starts.
+    if (PChar->PParty != nullptr)
     {
-        noteBareWeapon(bot, PChar, "in a party", tick);
+        if (playerItemsOn() && !mainWeaponReady(PChar))
+        {
+            noteBareWeapon(bot, PChar, "in a party", tick);
+        }
         const bool idle = [&]() -> bool
         {
             if (PChar->isDead() || PChar->status != xi::Status::Normal || PChar->isInEvent() || PChar->requestedZoneChange)
@@ -10196,12 +10199,28 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         if (bot.shop && bot.shop->partyTown && !idle)
         {
             ShowInfoFmt("bots: {} stops shopping: party is moving", bot.name);
-            bot.shop.reset();
+            releaseShop(bot);
         }
-        else if (idle && shopWeaponInTown(bot, PChar, tick) && PChar->InvitePending.entity.UniqueNo == 0 && !joinRequest &&
-                 onShopTrip(bot, packets, PChar, tick))
+        else if (idle && PChar->InvitePending.entity.UniqueNo == 0 && !joinRequest)
         {
-            return;
+            // A trip already walking keeps going. One that cannot finish in this party is dropped.
+            // The next piece waits until the following tick, so one buy does not start another.
+            if (bot.shop)
+            {
+                if (onShopTrip(bot, packets, PChar, tick))
+                {
+                    return;
+                }
+            }
+            else if (smallPurseOn() && shopSmallPurse(bot, PChar, tick) && onShopTrip(bot, packets, PChar, tick))
+            {
+                return;
+            }
+            else if (playerItemsOn() && !mainWeaponReady(PChar) && shopWeaponInTown(bot, PChar, tick) &&
+                     onShopTrip(bot, packets, PChar, tick))
+            {
+                return;
+            }
         }
     }
 
@@ -11476,6 +11495,19 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             moveToward(PChar, PDead->loc.p, kRaiseRange - 3.0f, tick);
             return;
+        }
+
+        // A purse under the old reserve buys one early piece before a hunt. The switch off does not reach this.
+        if (smallPurseOn() && PChar->PParty == nullptr && !bot.citizen && shopSmallPurse(bot, PChar, tick))
+        {
+            if (bot.activity != Activity::None)
+            {
+                stopActivity(bot, tick, "small purse");
+            }
+            if (bot.shop && onShopTrip(bot, packets, PChar, tick))
+            {
+                return;
+            }
         }
 
         // A free bot with nothing its job can swing buys a weapon before a solo, a farm, or a hunt. MNK and PUP are already ready.

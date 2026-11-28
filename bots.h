@@ -561,10 +561,24 @@ inline auto missionsOn() -> bool
 // Bots begin as new players. false leaves every path below as the individual keys set it.
 // On, it forces the player way: no creation at the pool level, no catch-up, no skill cap,
 // no granted spells or Corsair rolls, and the player-items, player-jobs, player-bags, subjob-quest,
-// and move switches below. The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
+// move, and small-purse switches below. The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
 inline auto freshStartOn() -> bool
 {
     return settingOr<bool>("bots.FRESH_START", false);
+}
+
+// Gil the small-purse early buy leaves behind: bait, or a few gil toward a home point warp when MOVE_WARPS is on.
+// Ignored while SMALL_PURSE is off. A lugworm is 9, so 10 still lets an 80 gil purse buy a 67 gil scroll.
+inline auto shopGilFloor() -> uint32
+{
+    return settingOr<uint32>("bots.SHOP_GIL_FLOOR", 10);
+}
+
+// SHOP_GIL_RESERVE is 0. A purse under the old reserve (1000) may be spent down to SHOP_GIL_FLOOR
+// on one early buy, so SHOP_GIL_SHARE does not make that buy impossible. FRESH_START forces this on.
+inline auto smallPurseOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.SMALL_PURSE", false);
 }
 
 // The card's goal list. false: think does not plan, and the job plan is unchanged.
@@ -1096,6 +1110,8 @@ struct ShopTrip
     bool              opened{};
     timer::time_point until{};
     bool              partyTown{}; // a weapon buy that may finish while a party is idle in this town
+    bool              smallPurse{}; // log "(small purse)": the purse was under the old 1000 reserve
+    bool              earlyBuy{};   // SMALL_PURSE trip. One that spends nothing waits before another ask
 };
 
 // A Jeuno bazaar sit. Empty when the bot is not on one. Prices for the sit live in Bot::bazaarQuote.
@@ -1466,6 +1482,11 @@ struct Bot
     timer::time_point           nextCraft{};     // no new trip before this
     std::optional<ShopTrip>     shop;            // buying supplies or selling loot; empty when not shopping
     bool                        shopGilNoted{};  // "no gil" has already been logged for this bot
+    timer::time_point           earlyBuyAt{};    // SMALL_PURSE: do not ask for the early buy again before this
+    bool                        scrollHold{};    // cheap armour waits: a small-purse scroll is still the buy
+    uint8                       scrollHoldJob{};
+    uint8                       scrollHoldLevel{};
+    timer::time_point           scrollHoldUntil{}; // that answer, cached so the spell table is not scanned every tick
     bool                        shopNoSell{};    // the last sell could not free the bag; the purge may run
     timer::time_point           shopSellAfter{}; // a trip that would free too little waits until this
     timer::time_point           shopCrossAfter{}; // a cross-zone sell cancelled while a field spot or starter trip is set
@@ -2107,11 +2128,27 @@ void supplyCensus(timer::time_point tick);                               // the 
 // bot_shop.cpp — buy supplies before a fish or craft, and sell loot when the bag is nearly full.
 void loadShopData();
 auto shopForFishing(Bot& bot, CCharEntity* PChar, uint16 preferRod = 0, uint16 preferBait = 0) -> bool; // true when a buy trip started
-auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, bool playerWant = false, bool ownGil = false, bool hereOnly = false) -> bool;
+// spendAtLeast, when not 0 and larger than the share, is the budget for this call (a bait buy may use the floor).
+auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, bool playerWant = false, bool ownGil = false, bool hereOnly = false, bool early = false, uint32 spendAtLeast = 0) -> bool;
 auto shopSells(uint16 itemId) -> bool; // an NPC in the shop table stocks it
-// Best affordable vendor weapon for this job and level. prefer is the job's weapon skills, best first.
+// Best vendor weapon for this job and level. prefer is the job's weapon skills, best first.
 // ownGil on shopForSupplies spends the bot's gil, not the shop reserve, for this urgent buy.
-auto shopCheapWeapon(CCharEntity* PChar, uint8 job, uint8 level, const xi::SkillType* prefer, uint8 preferCount) -> WeaponOffer;
+// cap 0 uses the gil they may spend. A non-zero cap is the ceiling itself, so a caller can ask above the purse.
+// hereOnly keeps the choice in the zone they are standing in.
+auto shopCheapWeapon(CCharEntity* PChar, uint8 job, uint8 level, const xi::SkillType* prefer, uint8 preferCount, uint32 cap = 0, bool hereOnly = false) -> WeaponOffer;
+// True while cheap armour must wait for a small-purse scroll, including one this purse cannot pay for yet.
+// Cached on the bot for a minute.
+auto scrollHoldsArmour(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// The cheap weapon shopCheapWeapon would pick for this job, inside budget. 0 when none.
+// hereOnly keeps that pick in the zone they are standing in.
+auto smallPurseWeapon(CCharEntity* PChar, uint32 budget, bool hereOnly = false) -> uint16;
+// A weapon this job can wear is sold at some price. hereOnly: this zone only. A closed counter still counts.
+auto smallPurseWeaponAny(CCharEntity* PChar, bool hereOnly) -> bool;
+// An unlearned spell scroll. While SMALL_PURSE is on, a sell, a bazaar, and the bag purge leave it until it is used.
+auto keptScroll(CCharEntity* PChar, const CItem* PItem) -> bool;
+// One early buy while SMALL_PURSE is on. True when a trip started.
+auto shopSmallPurse(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+void releaseShop(Bot& bot); // drop the trip. An early buy that spent nothing waits five minutes
 auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>; // cheapest piece for each empty armour slot, if gil allows
 void settleCharge(Bot& bot, CCharEntity* PChar);                  // a zone reload that undid a shop charge does not keep the item
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;

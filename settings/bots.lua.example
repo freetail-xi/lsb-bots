@@ -22,7 +22,7 @@ xi.settings.bots =
     -- Bots begin as new players. false: nothing in this switch runs, and the keys below win.
     -- true forces the player way, whatever those keys say: no creation at the pool level,
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
-    -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, MOVE_MISSIONS, MOVE_TOUCH, and MOVE_WARPS treated as on.
+    -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, SMALL_PURSE, MOVE_MISSIONS, MOVE_TOUCH, and MOVE_WARPS treated as on.
     -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
     -- The character wipe is fresh-start-reset.sql, run by hand with the map stopped. Citizens
     -- (the CITIZENS lowest char ids) are not in that wipe. The card is bot_pool.card_job,
@@ -79,6 +79,12 @@ xi.settings.bots =
     SHOPPING         = false, -- A bot short a rod, bait, crystal, or a sold ingredient walks to that NPC and buys it
     SHOP_GIL_SHARE   = 30,   -- Percent. A buy spends at most this much of the gil the bot is holding
     SHOP_GIL_RESERVE = 1000, -- Gil left untouched. Below this, the bot does not buy
+    -- false: the share and the reserve above are unchanged.
+    -- true, and FRESH_START forces this on: SHOP_GIL_RESERVE is 0. A purse under 1000 may be spent
+    -- down to SHOP_GIL_FLOOR on one early buy (a weapon if the main hand is empty, then Cure or the
+    -- job's first spell scroll, then one cheap armour piece). The share no longer blocks a 67 gil scroll.
+    SMALL_PURSE      = false,
+    SHOP_GIL_FLOOR   = 10, -- Gil that early buy leaves. One lugworm is 9. A few gil for a home point warp when MOVE_WARPS is on. Ignored while SMALL_PURSE is off
 
     -- What a bot does with no party. false keeps today's hunt, seek, and in-view gather.
     ACTIVITIES           = true,

@@ -329,7 +329,7 @@ void dropSideTrips(Bot& bot, PacketSystem& packets, const timer::time_point tick
         stopCrafting(bot, tick, "hourglass");
     }
     bot.gather.reset();
-    bot.shop.reset();
+    releaseShop(bot);
 }
 
 auto realPlayerNear(CCharEntity* PChar, const position_t& at) -> bool
