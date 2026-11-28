@@ -895,6 +895,7 @@ struct Bot
     timer::time_point           returnUntil{};   // heading back until this; unset means not regrouping
     bool                        headingOut{};    // this trip ends near the camp spot, not merely in its zone
     timer::time_point           nextHeadOut{};   // don't look for a camp to leave town again before this
+    std::optional<Place>        partyMeet{};     // walking to this town to form a party; empty when it is not
     bool                        withPlayer{};    // its party has had a real player in it
     uint32                      playerFollowParty{}; // that real player's party; own trips dropped, walking to them until it leaves
     uint32                      playerFollowDrop{};  // mob it was already fighting at that join; dropped once, then fights again
@@ -1079,6 +1080,9 @@ struct PartyRecruit
     uint8             center{};
     uint8             campAvg{}; // average level when the camp was picked; 0 until then
     xi::ZoneId        zone{};
+    xi::ZoneId        meetTown{};  // where this band forms: the town
+    xi::ZoneId        meetDoor{};  // and the camp entrance, when there is one
+    xi::ZoneId        meetDoor2{}; // a second entrance for the same band (Crawlers' Nest and Garlaige)
     position_t        spot{};
     bool              atCamp{};
     bool              depart{}; // a player said to leave, or the average has outgrown the camp
@@ -1764,6 +1768,21 @@ inline auto healerMpReserve() -> uint8
 // Party level band. LEVEL_WINDOW is logins and balance only; invites use this.
 auto partySpread() -> int;
 auto fitsBand(int center, int lo, int hi, int level) -> bool; // lo > hi when there is no other member yet
+
+// Where a band of this level forms. Town, and up to two entrance zones. spot is the town stand.
+struct PartyMeet
+{
+    xi::ZoneId town{};
+    xi::ZoneId door{};
+    xi::ZoneId door2{};
+    Place      spot{};
+};
+
+// The gathering spot for this level. A Windurst bot at 12-17 uses Mhaura; anyone already in a spot stays there.
+auto partyMeetFor(uint8 level, uint8 nation, xi::ZoneId here) -> PartyMeet;
+auto partyMeetZone(xi::ZoneId zone, const PartyMeet& meet) -> bool;
+void setPartyMeet(Bot& bot, const Place& spot); // one log line; a walk aimed at another zone is dropped
+void clearPartyMeet(Bot& bot);
 
 // Recruiting a party up to six. The map lives for the process; logout drops that leader's row.
 void beginRecruit(CCharEntity* PLeader, timer::time_point now);
