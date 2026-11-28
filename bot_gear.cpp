@@ -1265,6 +1265,7 @@ void forEachGearSlot(CCharEntity* PChar, Fn&& fn)
 // Best main-hand weapon already in a bag wearOwned can equip from. Preferred skill first, then damage per delay.
 auto ownedMain(CCharEntity* PChar, const uint8 job, const uint8 level) -> uint16
 {
+    tickprof::Span span(tickprof::Part::Gear);
     if (PChar == nullptr || job == 0 || static_cast<xi::Job>(job) == xi::Job::MON)
     {
         return 0;
@@ -1459,6 +1460,7 @@ void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out)
 
 void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 {
+    tickprof::Span span(tickprof::Part::Gear);
     if (!playerItemsOn() || PChar == nullptr || PChar->loc.zone == nullptr || PChar->status != xi::Status::Normal || PChar->isDead() ||
         PChar->isInEvent() || PChar->requestedZoneChange || bot.fishing)
     {
