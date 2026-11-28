@@ -27,6 +27,7 @@
 #include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x050_equip_set.h"
 #include "map/recast_container.h"
+#include "map/status_effect_container.h"
 #include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
