@@ -36,6 +36,9 @@ struct ZoneReach
 
 auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
 
+// A Wings of the Goddess zone. The enum slug ends in "_s" (sauromugue_champaign_s). No present-day zone does.
+auto pastZone(xi::ZoneId zone) -> bool;
+
 // On-foot zone lines only, priced the way the planner prices them, inside the hop cap
 // with a margin. Ships and passes are not in this answer. warmFootReach fills the citizen homes at startup.
 auto onFootWithinCap(xi::ZoneId from, xi::ZoneId to) -> bool;

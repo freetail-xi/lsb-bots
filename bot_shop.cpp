@@ -177,6 +177,12 @@ auto rankOk(CCharEntity* PChar, const shops::Offer& offer) -> bool
     return PChar->RealSkills.rank[offer.skill] >= offer.rank;
 }
 
+// A Wings of the Goddess counter is not a free-time shop. Pool bots have no [S] errand.
+auto pastShop(const uint16 zone) -> bool
+{
+    return pastZone(static_cast<xi::ZoneId>(zone));
+}
+
 // San d'Oria, Bastok, or Windurst, matching the character's nation. Jeuno is not a home city.
 auto homeVendor(const CCharEntity* PChar, const shops::Vendor& vendor) -> bool
 {
@@ -969,7 +975,7 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
     {
         const auto& row = shops::kVendors[vendor];
-        if (hereOnly && static_cast<uint16>(PChar->getZone()) != row.zone)
+        if (pastShop(row.zone) || (hereOnly && static_cast<uint16>(PChar->getZone()) != row.zone))
         {
             continue;
         }
@@ -1398,7 +1404,7 @@ auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, con
         {
             const auto& vendor = shops::kVendors[shelf.vendor];
             const auto& offer  = shops::kOffers[shelf.offer];
-            if (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone)
+            if (pastShop(vendor.zone) || (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone))
             {
                 continue;
             }
@@ -1495,7 +1501,7 @@ auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
                 {
                     const auto& vendor = shops::kVendors[shelf.vendor];
                     const auto& offer  = shops::kOffers[shelf.offer];
-                    if (!openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0)
+                    if (pastShop(vendor.zone) || !openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0)
                     {
                         continue;
                     }
@@ -1554,7 +1560,7 @@ auto cheapestShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint1
     {
         const auto& offer  = shops::kOffers[shelf.offer];
         const auto& vendor = shops::kVendors[shelf.vendor];
-        if (!rankOk(PChar, offer) || offer.price == 0)
+        if (pastShop(vendor.zone) || !rankOk(PChar, offer) || offer.price == 0)
         {
             continue;
         }
@@ -1598,7 +1604,7 @@ auto supplyShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint16&
     {
         const auto& row   = shops::kVendors[vendor];
         const auto* offer = offerOn(row, itemId);
-        if (offer == nullptr || !rankOk(PChar, *offer) || !openNow(row))
+        if (pastShop(row.zone) || offer == nullptr || !rankOk(PChar, *offer) || !openNow(row))
         {
             continue;
         }
@@ -1633,7 +1639,7 @@ auto openPrice(CCharEntity* PChar, const uint16 itemId, const bool hereOnly) -> 
     {
         const auto& vendor = shops::kVendors[shelf.vendor];
         const auto& offer  = shops::kOffers[shelf.offer];
-        if (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone)
+        if (pastShop(vendor.zone) || (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone))
         {
             continue;
         }
@@ -2339,7 +2345,7 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
     {
         const auto& row = shops::kVendors[vendor];
-        if (row.guild != 0 || row.count == 0)
+        if (pastShop(row.zone) || row.guild != 0 || row.count == 0)
         {
             continue;
         }

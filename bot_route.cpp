@@ -15,7 +15,9 @@
 //   A paid warp sends the stock teleport option. The script deletes the gil and setPos.
 //   MOVE_FALLBACK_SECONDS warps or takes one instant hop when a walk stops gaining ground.
 //   A MOVE_FREE errand (prey, roam, fish, craft, shop, bazaar, auction, dynamis) does not take that hop.
+//   A past zone is not a free-time destination. That errand fails instead of warping in.
 //   MOVE_PARTY walks follow, recruit, camp, the starter yank, and party gathering. Those trips do not take the instant hop.
+//   A past zone, Sky, Sea, Dynamis, or a pair with no zone line is not that walk. The caller travels.
 //   A party gather is one of them only while MOVE_PARTY is on. MOVE_MISSIONS alone still falls back to travel().
 //   Each member plans its own route. A new pfollow or camp search waits until the goal zone changes,
 //   and at least 10 seconds since that member last searched. The plan budget caps the rest of the tick.
@@ -70,6 +72,13 @@
 
 namespace bots
 {
+
+// Wings of the Goddess zones use an `_s` slug (beadeaux_s). No present-day zone ends that way.
+auto pastZone(const xi::ZoneId zone) -> bool
+{
+    const auto name = xi::data::EnumTraits<xi::ZoneId>::toName(zone);
+    return name.size() >= 2 && name.ends_with("_s");
+}
 
 namespace
 {
@@ -378,11 +387,19 @@ auto zoneLabel(const xi::ZoneId zone) -> std::string
     return fmt::format("zone {}", static_cast<uint16>(zone));
 }
 
-// Wings of the Goddess zones use an `_s` slug (beadeaux_s). No present-day zone ends that way.
-auto pastZone(const xi::ZoneId zone) -> bool
+// A past landing is not a step on the way somewhere else. A free-time errand never enters the past.
+// A mission whose goal is in the past still may.
+auto blocksPast(const xi::ZoneId to, const xi::ZoneId goal, const std::string_view what) -> bool
 {
-    const auto name = xi::data::EnumTraits<xi::ZoneId>::toName(zone);
-    return name.size() >= 2 && name.ends_with("_s");
+    if (!pastZone(to))
+    {
+        return false;
+    }
+    if (moveFreeLabel(what))
+    {
+        return true;
+    }
+    return !pastZone(goal);
 }
 
 void ensureStore()
@@ -591,7 +608,8 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
 {
     // The fallback count is per trip. dropRoute keeps it for the next zone of that trip.
     // A failed closed trip drops it, or the next pfollow stalls once and gives up.
-    bool dropFallback = false;
+    bool        dropFallback = false;
+    std::string label        = "walk";
     if (const auto it = gWalks.find(id); it != gWalks.end())
     {
         // The hop-cap deny is not written here. Only an up-front plan that is already
@@ -602,8 +620,12 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
             gClosedHold[id] = timer::now() + kPartyRetry;
         }
         dropFallback = closedTrip(it->second.tripWhat);
+        if (!it->second.tripWhat.empty())
+        {
+            label = it->second.tripWhat;
+        }
     }
-    ShowInfoFmt("bots: {} route failed: {}", name, why);
+    ShowInfoFmt("bots: {} route failed ({}): {}", name, label, why);
     gWalks.erase(id);
     if (dropFallback)
     {
@@ -732,13 +754,13 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
 }
 
 // Defined after the crystal and guide tables. Adds one Home Point, Survival Guide, or Warp out of a layer-0 zone.
-void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental, float cap, float tie);
+void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental, float cap, float tie, std::string_view what);
 
 // Ferry, airship, and dungeon-exit edges. Same layer as the node they leave, so the walk can continue.
-void considerRides(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, const std::vector<uint16>& missed, const std::vector<uint16>& missedRides);
+void considerRides(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, const std::vector<uint16>& missed, const std::vector<uint16>& missedRides, std::string_view what);
 
 // Chocobo rentals and outpost teleporters. Same hop cap as the other edges.
-void considerServices(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie);
+void considerServices(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, std::string_view what);
 
 // One zone line, on foot or mounted. A rental chocobo is not offered into a zone without the Mount flag.
 void relaxLine(Search& search, CCharEntity* PChar, uint16 u, uint16 v, const Edge& edge, uint32 ei, bool rental, float cap, float tie);
@@ -1100,15 +1122,15 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         search.settled[u] = 1;
         if (search.warps && !layer1)
         {
-            considerWarps(search, PChar, zone, rental, cap, tie);
+            considerWarps(search, PChar, zone, rental, cap, tie, walk.tripWhat);
         }
         if (moveShipsOn())
         {
-            considerRides(search, PChar, u, rental, cap, tie, walk.exitMiss, walk.rideMiss);
+            considerRides(search, PChar, u, rental, cap, tie, walk.exitMiss, walk.rideMiss, walk.tripWhat);
         }
         if (moveServicesOn())
         {
-            considerServices(search, PChar, u, rental, cap, tie);
+            considerServices(search, PChar, u, rental, cap, tie, walk.tripWhat);
         }
         std::vector<uint32> exits;
         if (zone < gExits.size())
@@ -1122,7 +1144,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
                 return false;
             }
             const auto& out = gEdges[ei];
-            if (pastZone(out.to) && !pastZone(walk.goal))
+            if (blocksPast(out.to, walk.goal, walk.tripWhat))
             {
                 return false;
             }
@@ -1160,7 +1182,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             }
             const auto& edge = gEdges[ei];
             // A present-day mission has no business walking into a [S] zone to get somewhere else.
-            if (pastZone(edge.to) && !pastZone(walk.goal))
+            if (blocksPast(edge.to, walk.goal, walk.tripWhat))
             {
                 continue;
             }
@@ -2113,7 +2135,7 @@ void offerWarp(Search& search, uint16 fromNode, WarpLink link, float seconds, fl
 }
 
 // One warp out of this zone, onto layer 1. Later zones on that layer only walk lines.
-void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental, float cap, float tie)
+void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental, float cap, float tie, const std::string_view what)
 {
     if (PChar == nullptr || zone >= MAX_ZONEID || zone >= search.width)
     {
@@ -2158,7 +2180,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
                 {
                     continue;
                 }
-                if (pastZone(static_cast<xi::ZoneId>(dest.zone)) && !pastZone(static_cast<xi::ZoneId>(search.goal)))
+                if (blocksPast(static_cast<xi::ZoneId>(dest.zone), static_cast<xi::ZoneId>(search.goal), what))
                 {
                     continue;
                 }
@@ -2218,7 +2240,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
                 {
                     continue;
                 }
-                if (pastZone(static_cast<xi::ZoneId>(dest.zone)) && !pastZone(static_cast<xi::ZoneId>(search.goal)))
+                if (blocksPast(static_cast<xi::ZoneId>(dest.zone), static_cast<xi::ZoneId>(search.goal), what))
                 {
                     continue;
                 }
@@ -2247,7 +2269,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
     const bool mounted = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Mounted);
     const auto& home = PChar->profile.home_point;
     if (!mounted && zoneIndex(home.destination) >= 0 && static_cast<uint16>(home.destination) != zone && !(home.p.x == 0.0f && home.p.z == 0.0f) &&
-        !blockMount(home.destination) && !(pastZone(home.destination) && !pastZone(static_cast<xi::ZoneId>(search.goal))))
+        !blockMount(home.destination) && !blocksPast(home.destination, static_cast<xi::ZoneId>(search.goal), what))
     {
         SpellID pick = SpellID::Warp;
         float   best = std::numeric_limits<float>::infinity();
@@ -2684,7 +2706,7 @@ void offerSame(Search& search, const uint16 fromNode, WarpLink link, const float
     relaxNode(search, v, next, gil, -2 - idx, fromNode, land, cap, tie);
 }
 
-void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const bool rental, const float cap, const float tie, const std::vector<uint16>& missed, const std::vector<uint16>& missedRides)
+void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const bool rental, const float cap, const float tie, const std::vector<uint16>& missed, const std::vector<uint16>& missedRides, const std::string_view what)
 {
     if (PChar == nullptr || node >= search.width)
     {
@@ -2708,7 +2730,7 @@ void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const 
         {
             continue;
         }
-        if (pastZone(static_cast<xi::ZoneId>(ex.to)) && !pastZone(static_cast<xi::ZoneId>(search.goal)))
+        if (blocksPast(static_cast<xi::ZoneId>(ex.to), static_cast<xi::ZoneId>(search.goal), what))
         {
             continue;
         }
@@ -2732,7 +2754,7 @@ void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const 
         {
             continue;
         }
-        if (pastZone(static_cast<xi::ZoneId>(ride.to)) && !pastZone(static_cast<xi::ZoneId>(search.goal)))
+        if (blocksPast(static_cast<xi::ZoneId>(ride.to), static_cast<xi::ZoneId>(search.goal), what))
         {
             continue;
         }
@@ -3320,7 +3342,7 @@ auto destRank(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId dest)
     {
         return 0;
     }
-    if (pastZone(dest) && !pastZone(walk.goal))
+    if (blocksPast(dest, walk.goal, walk.tripWhat))
     {
         return 0;
     }
@@ -4168,7 +4190,7 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
             continue;
         }
         const auto& edge = gEdges[ei];
-        if (pastZone(edge.to) && !pastZone(walk.goal))
+        if (blocksPast(edge.to, walk.goal, walk.tripWhat))
         {
             continue;
         }
@@ -5288,7 +5310,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     markMount(search, v, next, true, search.dist[u] + rent, rideSeconds(PChar), static_cast<int32>(ei), u, spent);
 }
 
-void considerServices(Search& search, CCharEntity* PChar, const uint16 node, const bool rental, const float cap, const float tie)
+void considerServices(Search& search, CCharEntity* PChar, const uint16 node, const bool rental, const float cap, const float tie, const std::string_view what)
 {
     if (!moveServicesOn() || PChar == nullptr || node >= search.width)
     {
@@ -5306,32 +5328,36 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
             const bool wanted = PChar->GetMLevel() >= 20 && !charutils::hasKeyItem(PChar, xi::KeyItem::ChocoboLicense) &&
                                 !charutils::hasKeyItem(PChar, xi::KeyItem::GladiatorialWritOfSummons) &&
                                 charutils::getQuestStatus(PChar, 3, 4) != 2;
-            if (chocoLegal(PChar, *stable) && canAffordChoco(PChar, *stable, search.gil[node], search.notes))
+            // A stable skipped only because the ride lands in the past is not a license refusal.
+            if (!blocksPast(static_cast<xi::ZoneId>(stable->to), static_cast<xi::ZoneId>(search.goal), what))
             {
-                const auto stand = placed(stable->x, stable->y, stable->z);
-                const auto walk  = secondsAt(PChar, search.entry[node], stand, false);
-                const auto epoch = search.dist[node] + walk + kZoneSeconds;
-                WarpLink   link;
-                link.kind   = HopKind::Chocobo;
-                link.spell  = stable->event;
-                link.gil    = stable->past ? 0u : chocoPrice(PChar->GetMLevel(), stable->premium);
-                link.option = 0;
-                link.from   = static_cast<xi::ZoneId>(stable->zone);
-                link.to     = static_cast<xi::ZoneId>(stable->to);
-                link.stand  = stand;
-                link.land   = placed(stable->lx, stable->ly, stable->lz);
-                offerMount(search, node, std::move(link), walk + kZoneSeconds, cap, tie, epoch, rideSeconds(PChar));
-            }
-            else if (wanted && !search.chocoboNoted)
-            {
-                const auto from     = static_cast<xi::ZoneId>(zone);
-                const auto goal     = static_cast<xi::ZoneId>(search.goal);
-                const auto hereHops = zoneReach(from, goal);
-                const auto rideHops = zoneReach(static_cast<xi::ZoneId>(stable->to), goal);
-                if (stable->to == search.goal || (rideHops && (!hereHops || rideHops->hops < hereHops->hops)))
+                if (chocoLegal(PChar, *stable) && canAffordChoco(PChar, *stable, search.gil[node], search.notes))
                 {
-                    search.chocoboNoted = true;
-                    noteChoco(PChar->id);
+                    const auto stand = placed(stable->x, stable->y, stable->z);
+                    const auto walk  = secondsAt(PChar, search.entry[node], stand, false);
+                    const auto epoch = search.dist[node] + walk + kZoneSeconds;
+                    WarpLink   link;
+                    link.kind   = HopKind::Chocobo;
+                    link.spell  = stable->event;
+                    link.gil    = stable->past ? 0u : chocoPrice(PChar->GetMLevel(), stable->premium);
+                    link.option = 0;
+                    link.from   = static_cast<xi::ZoneId>(stable->zone);
+                    link.to     = static_cast<xi::ZoneId>(stable->to);
+                    link.stand  = stand;
+                    link.land   = placed(stable->lx, stable->ly, stable->lz);
+                    offerMount(search, node, std::move(link), walk + kZoneSeconds, cap, tie, epoch, rideSeconds(PChar));
+                }
+                else if (wanted && !search.chocoboNoted)
+                {
+                    const auto from     = static_cast<xi::ZoneId>(zone);
+                    const auto goal     = static_cast<xi::ZoneId>(search.goal);
+                    const auto hereHops = zoneReach(from, goal);
+                    const auto rideHops = zoneReach(static_cast<xi::ZoneId>(stable->to), goal);
+                    if (stable->to == search.goal || (rideHops && (!hereHops || rideHops->hops < hereHops->hops)))
+                    {
+                        search.chocoboNoted = true;
+                        noteChoco(PChar->id);
+                    }
                 }
             }
         }
@@ -5373,7 +5399,7 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
         {
             continue;
         }
-        if (pastZone(static_cast<xi::ZoneId>(land->zone)) && !pastZone(static_cast<xi::ZoneId>(search.goal)))
+        if (blocksPast(static_cast<xi::ZoneId>(land->zone), static_cast<xi::ZoneId>(search.goal), what))
         {
             continue;
         }
@@ -7066,7 +7092,14 @@ auto routeFree(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos,
     // The markings walk stops at the entry zone. The interior is not a destination.
     if (dynamisZone(zone))
     {
-        ShowInfoFmt("bots: {} route failed: dynamis interior", PChar->getName());
+        ShowInfoFmt("bots: {} route failed ({}): dynamis interior", PChar->getName(), what);
+        endFreeRoute(PChar->id);
+        return RouteMove::Failed;
+    }
+    // A pool errand has no Wings of the Goddess reason. Do not plan a guide or a chocobo into [S].
+    if (pastZone(zone))
+    {
+        ShowInfoFmt("bots: {} route failed ({}): past zone", PChar->getName(), what);
         endFreeRoute(PChar->id);
         return RouteMove::Failed;
     }
@@ -7079,6 +7112,14 @@ auto routeFree(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos,
     if (moveSwapHeld(PChar, zone, what))
     {
         return RouteMove::Holding;
+    }
+    // Already standing in the past, and the errand is not. There is no zone line out, so take the instant move.
+    if (PChar->loc.zone != nullptr && pastZone(PChar->getZone()))
+    {
+        travel(PChar, zone, pos, what);
+        const bool moved = PChar->requestedZoneChange || PChar->status == xi::Status::Disappear || PChar->loc.destination == zone;
+        endFreeRoute(PChar->id);
+        return moved ? RouteMove::Zoning : RouteMove::Failed;
     }
     const auto step = routeToZone(PChar, zone, tick, what, bot, packets, pos);
     // Arrival only drops the walk. The fallback count has to go too, or the next errand inherits it.

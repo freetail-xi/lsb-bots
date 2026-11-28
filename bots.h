@@ -1326,7 +1326,8 @@ inline auto moveFreeLabel(const std::string_view what) -> bool
 }
 
 // Party follow, the recruit yank, a camp head-out, the wipe return, and the starter yank walk zone lines.
-// Sky and Sea still travel while those switches are on. Dynamis and the 50-yalm regroup stay as they are.
+// Sky, Sea, Dynamis, and a Wings of the Goddess [S] zone still travel. A pair with no zone line does too.
+// Dynamis and the 50-yalm regroup stay as they are.
 // FRESH_START forces this on. It does not need MISSIONS.
 inline auto movePartyOn() -> bool
 {
@@ -2244,6 +2245,8 @@ struct Bot
     bool                        rankSignet{};     // this login has asked the home guard for Signet
     timer::time_point           hourglassSaveAt{}; // last "saving for hourglass" log
     timer::time_point           leaderAwayAt{};  // party leader not on this map since; leave after a wait
+    timer::time_point           leaderReachAt{}; // first real failure to reach a pool leader; leave after kLeaderAway
+    timer::time_point           leaderHopUntil{}; // hop-deny expiry for that pair; the member leaves when this passes
     timer::time_point           arrivedAt{};     // logged in from a handoff; the cap waits before dropping them
     timer::time_point           nextChatter{};   // when it may next start a conversation
     timer::time_point           nextHunt{};      // when a bot on its own next looks for something to fight
@@ -3380,7 +3383,24 @@ auto canAct(CCharEntity* PChar) -> bool;
 auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, bool travelling, timer::time_point tick) -> bool;
 auto followOrder(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
 
-void travel(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos, const char* source = "travel");
+// Why travel() did not move. Refused* is a hold on purpose. Failed is any other miss.
+// Only Failed counts toward leaving a pool party. Moved is a zone change or a handoff.
+enum class TravelResult : uint8
+{
+    Moved = 0,
+    RefusedEvent,      // refuseEvent: Sky, Sea, or Dynamis this bot must not enter
+    RefusedZoneLoop,   // zoneLoopBlocked
+    RefusedSwap,       // moveSwapHeld
+    RefusedHarem,      // the Harem hunt gate
+    RefusedBazaar,     // bazaarHoldZone
+    RefusedZoneTravel, // zoneTravelHeld, the 30 minute drop
+    RefusedPass,       // zonePassHolds, a short deferral
+    RefusedFollow,     // zoneFollowHeld: own trips wait, and the party is not dropped
+    RefusedMission,    // a mission, hourglass, or bag trip owns the move
+    Failed,
+};
+
+auto travel(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos, const char* source = "travel") -> TravelResult;
 // refuseEvent and the harem hunt gate, the checks travel() runs before a handoff.
 auto travelRefused(CCharEntity* PChar, xi::ZoneId dest, const char* source) -> bool;
 // Shop, fish, craft, bazaar, and auction own the bot until the trip ends. For a minute after one of

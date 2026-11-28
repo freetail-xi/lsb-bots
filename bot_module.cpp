@@ -2014,7 +2014,7 @@ class BotModule : public CPPModule
                                         }
                                         if (stalled)
                                         {
-                                            ShowInfoFmt("bots: {} route failed: no path", bot.name);
+                                            ShowInfoFmt("bots: {} route failed (starter): no path", bot.name);
                                             bot.toStarter = false;
                                             starterGoals.erase(goal);
                                             starterNear.erase(bot.charId);
@@ -2040,7 +2040,42 @@ class BotModule : public CPPModule
                                 {
                                     // Back on a zone line. The in-zone clock starts again after the next arrival.
                                     starterNear.erase(bot.charId);
-                                    if (!bots::moveSwapHeld(PChar, goal->second.zone, "starter") && packets_ != nullptr)
+                                    // Past, or no zone line: the same instant move as the switch off. Do not walk and retry.
+                                    const bool instant = PChar->loc.zone != nullptr &&
+                                                         (bots::pastZone(PChar->getZone()) || bots::pastZone(goal->second.zone) ||
+                                                          !bots::zoneReach(PChar->getZone(), goal->second.zone));
+                                    if (instant)
+                                    {
+                                        if (!bots::moveSwapHeld(PChar, goal->second.zone, "starter"))
+                                        {
+                                            const auto zone    = goal->second.zone;
+                                            const auto standAt = goal->second.pos;
+                                            const auto moved   = bots::travel(PChar, zone, standAt, "starter");
+                                            if (moved == bots::TravelResult::Moved)
+                                            {
+                                                bot.toStarter = false;
+                                                starterGoals.erase(goal);
+                                                starterNear.erase(bot.charId);
+                                                starterRetry.erase(bot.charId);
+                                                ShowInfoFmt("bots: {} goes to {} to level (level {})", bot.name, zoneText(zone), static_cast<int>(PChar->GetMLevel()));
+                                            }
+                                            else
+                                            {
+                                                bot.toStarter = false;
+                                                starterGoals.erase(goal);
+                                                starterNear.erase(bot.charId);
+                                                if (bots::routeNamed(bot.charId, "starter"))
+                                                {
+                                                    bots::endRoute(bot.charId);
+                                                }
+                                                starterRetry[bot.charId] = StarterRetry{
+                                                    now + std::chrono::minutes(static_cast<std::chrono::minutes::rep>(bots::moveHopMinutes())),
+                                                    static_cast<uint8>(PChar->GetMJob()),
+                                                };
+                                            }
+                                        }
+                                    }
+                                    else if (!bots::moveSwapHeld(PChar, goal->second.zone, "starter") && packets_ != nullptr)
                                     {
                                         const auto step = bots::routeToZone(PChar, goal->second.zone, now, "starter", &bot, packets_.get(), goal->second.pos);
                                         if (step == bots::RouteMove::Failed)
