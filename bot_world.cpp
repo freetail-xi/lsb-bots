@@ -974,6 +974,27 @@ auto cohortGathered(const uint8 cohort, const xi::ZoneId zone) -> bool
     return inCohortCity(cohort, zone);
 }
 
+// A solo cohort member outside the meeting zone, before an errand has started. The home walk
+// brings them to the zone where a party can start. A trip already under way keeps walking:
+// pulling it home and letting the errand walk out again never finishes.
+auto cohortMeetFirst(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty != nullptr || PChar->loc.zone == nullptr || bot.withPlayer || bot.citizen)
+    {
+        return false;
+    }
+    if (cohortErrand(bot))
+    {
+        return false;
+    }
+    const auto side = botCohort(bot);
+    if (side == 0 || !cohortOn(side))
+    {
+        return false;
+    }
+    return !cohortGathered(side, PChar->getZone());
+}
+
 void noteCohortReturn(const Bot& bot, CCharEntity* PChar)
 {
     const auto cohort = botCohort(bot);

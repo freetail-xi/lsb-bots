@@ -2174,6 +2174,9 @@ class BotModule : public CPPModule
     {
         const auto on = countSides();
         // Yamato first, then Keystone, then Famiglia. One login per interval, same as before the third group.
+        // A Keystone login that cannot run does not take a pool slot when the pool is already full.
+        // That used to return before Famiglia and the Harem were tried.
+        bool keystoneBlocksPool = false;
         for (const uint8 id : { static_cast<uint8>(2), static_cast<uint8>(1), static_cast<uint8>(3), static_cast<uint8>(4) })
         {
             if (!bots::cohortOn(id) || on[id] >= sideTarget_[id])
@@ -2184,11 +2187,14 @@ class BotModule : public CPPModule
             {
                 return;
             }
-            // A Keystone login that cannot run does not take a pool slot when the pool is already full.
             if (id == 1 && on[0] >= sideTarget_[0])
             {
-                return;
+                keystoneBlocksPool = true;
             }
+        }
+        if (keystoneBlocksPool)
+        {
+            return;
         }
 
         const auto citizens = bots::citizenIds(pool_);
@@ -2717,8 +2723,11 @@ class BotModule : public CPPModule
             const auto eligible = [&](bots::Bot& candidate, const bool otherZone)
             {
                 auto* PCand = candidate.entity();
-                if (PCand == nullptr || candidate.leaving || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || candidate.mission ||
-                    candidate.hourglass || candidate.bag || bots::bstSoloer(PCand) ||
+                // A cohort errand waits once two of them share a party. Skipping it here meant Famiglia
+                // never got the invite, so the wait never started. Pool errands still stay out.
+                const bool poolErrand = bots::botCohort(candidate) == 0 && (candidate.mission || candidate.hourglass || candidate.bag);
+                if (PCand == nullptr || candidate.leaving || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || poolErrand ||
+                    bots::bstSoloer(PCand) ||
                     bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) ||
                     bots::inviteCooling(candidate.name, now) ||
                     PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
@@ -2817,7 +2826,7 @@ class BotModule : public CPPModule
                     pick = pickRole(folded, away, static_cast<int>(rec->center), lo, hi);
                 }
             }
-            if (pick != nullptr && (pick->mission || pick->hourglass || pick->bag || bots::charZoning(pick->entity()) || bots::groupedWith(PChar, pick->charId)))
+            if (pick != nullptr && (((pick->mission || pick->hourglass || pick->bag) && bots::botCohort(*pick) == 0) || bots::charZoning(pick->entity()) || bots::groupedWith(PChar, pick->charId)))
             {
                 // Already in this party (including mid-zone, when PParty is null) or still on a trip.
                 pick = nullptr;
@@ -2838,12 +2847,14 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             auto* PChar = bot.entity();
-            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || bot.mission || bot.hourglass || bot.bag || bots::bstSoloer(PChar) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
+            const uint8 side = bots::botCohort(bot);
+            // Same as eligible: a Famiglia (or Keystone, or Yamato) bot on an errand can still start the party.
+            const bool poolErrand = side == 0 && (bot.mission || bot.hourglass || bot.bag);
+            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || poolErrand || bots::bstSoloer(PChar) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
                 PChar->requestedZoneChange || PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {
                 continue;
             }
-            const uint8 side = bots::botCohort(bot);
             // Pool bots form at the gathering spot for their camp band, not wherever they finished soloing.
             // Keystone, Yamato, and Famiglia still meet in their own city.
             // A login job change has to land first. formParties runs before reviewJob, and the meet

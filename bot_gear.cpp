@@ -1843,6 +1843,25 @@ void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     {
         return;
     }
+    // The staff stays on until the result is logged. The roll is the next ability tick, and this
+    // pass used to put the axe back first, so the logged percent was the staff and the roll was not.
+    // A job change, or a charm that never got a result, must not leave this set forever.
+    if (bot.bstCharm != 0)
+    {
+        const auto now   = timer::now();
+        const bool stale = bot.bstCharmAt == timer::time_point{} || now >= bot.bstCharmAt + std::chrono::seconds(3);
+        if (!bstSoloer(PChar) || stale)
+        {
+            bot.bstCharm     = 0;
+            bot.bstCharmAt   = {};
+            bot.bstCharmHold = 0;
+            bot.bstRefuse    = 0;
+        }
+        else
+        {
+            return;
+        }
+    }
     // A charm piece was just put on. The next pass would swap the axe back before Charm is sent.
     if (bot.bstCharmHold > 0)
     {

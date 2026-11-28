@@ -1887,6 +1887,89 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     return true;
 }
 
+// A vendor who is open and will sell this item to this bot.
+auto rodVendorOk(CCharEntity* PChar, const uint16 item) -> bool
+{
+    const auto found = gByItem.find(item);
+    if (PChar == nullptr || found == gByItem.end())
+    {
+        return false;
+    }
+    for (const auto& shelf : found->second)
+    {
+        const auto& vendor = shops::kVendors[shelf.vendor];
+        const auto& offer  = shops::kOffers[shelf.offer];
+        if (openNow(vendor) && rankOk(PChar, offer))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The rod that broke, when a vendor still sells it and the level can use it.
+// Otherwise the cheapest rod this level can use that the purse can cover.
+// Most rods share a level, so ordering by req level was gByItem key order.
+auto replacementRod(CCharEntity* PChar, const uint16 broken) -> uint16
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    const auto level = PChar->GetMLevel();
+    // The same cap shopForFishing will spend: the share, or the small-purse floor when that is higher.
+    auto purse = budgetOf(PChar);
+    if (smallPurseOn() && gilOf(PChar) < kOldReserve)
+    {
+        const auto floor = shopGilFloor();
+        if (purse < floor)
+        {
+            purse = std::min(gilOf(PChar), floor);
+        }
+    }
+    if (broken != 0 && fishingPiece(broken, level, true) && rodVendorOk(PChar, broken))
+    {
+        uint32 price = 0xFFFFFFFFu;
+        if (const auto found = gByItem.find(broken); found != gByItem.end())
+        {
+            for (const auto& shelf : found->second)
+            {
+                const auto& vendor = shops::kVendors[shelf.vendor];
+                const auto& offer  = shops::kOffers[shelf.offer];
+                if (openNow(vendor) && rankOk(PChar, offer) && offer.price != 0 && offer.price < price)
+                {
+                    price = offer.price;
+                }
+            }
+        }
+        if (price <= purse)
+        {
+            return broken;
+        }
+    }
+    uint16     bestId    = 0;
+    uint32     bestPrice = 0xFFFFFFFFu;
+    for (const auto& [item, list] : gByItem)
+    {
+        if (!fishingPiece(item, level, true))
+        {
+            continue;
+        }
+        for (const auto& shelf : list)
+        {
+            const auto& vendor = shops::kVendors[shelf.vendor];
+            const auto& offer  = shops::kOffers[shelf.offer];
+            if (!openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0 || offer.price > purse || offer.price >= bestPrice)
+            {
+                continue;
+            }
+            bestId    = item;
+            bestPrice = offer.price;
+        }
+    }
+    return bestId;
+}
+
 auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const uint16 preferBait) -> bool
 {
     if (!shoppingOn() || PChar == nullptr || bot.shop)
@@ -1894,29 +1977,6 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
         return false;
     }
     const auto level = PChar->GetMLevel();
-    auto       holdingId = [&](const uint16 id) -> bool
-    {
-        if (id == 0)
-        {
-            return false;
-        }
-        auto* PBag = PChar->getStorage(xi::Container::Inventory);
-        if (PBag != nullptr)
-        {
-            for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
-            {
-                const auto* PItem = PBag->GetItem(slot);
-                if (PItem != nullptr && PItem->getID() == id)
-                {
-                    return true;
-                }
-            }
-        }
-        const auto* PRod  = PChar->getEquip(SLOT_RANGED);
-        const auto* PBait = PChar->getEquip(SLOT_AMMO);
-        return (PRod != nullptr && PRod->getID() == id) || (PBait != nullptr && PBait->getID() == id);
-    };
-
     // A stack already in the ammo slot is not in the bag. One worm used to count as stocked.
     auto qtyOf = [&](const uint16 id) -> uint32
     {
@@ -1969,16 +2029,22 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
     constexpr uint32 kStack = 12;
 
     std::vector<ShopBuy> wants;
-    if (preferRod != 0 && !holdingId(preferRod) && fishingPiece(preferRod, level, true))
+    // A spare usable rod is enough. The broken id is gone, and that used to buy another anyway.
+    if (!holdingFishing(PChar, true))
     {
-        wants.push_back(ShopBuy{ preferRod, 1 });
-    }
-    else if (!holdingFishing(PChar, true))
-    {
-        auto rod = cheapestFishing(PChar, true);
-        if (rod == 0 && fishingPiece(kWillowRod, level, true))
+        uint16 rod = 0;
+        if (preferRod != 0)
         {
-            rod = kWillowRod;
+            // Same rod when a vendor sells it. Otherwise the cheapest this purse can cover.
+            rod = replacementRod(PChar, preferRod);
+        }
+        else
+        {
+            rod = cheapestFishing(PChar, true);
+            if (rod == 0 && fishingPiece(kWillowRod, level, true))
+            {
+                rod = kWillowRod;
+            }
         }
         if (rod != 0)
         {
