@@ -767,6 +767,7 @@ std::set<uint32> poolChars;
 std::set<uint32> keyChars;
 std::set<uint32> jpChars;
 std::set<uint32> windyChars;
+std::set<uint32> haremChars;
 } // namespace
 
 void registerPoolChar(const uint32 charId)
@@ -809,6 +810,16 @@ auto isWindyChar(const uint32 charId) -> bool
     return windyChars.contains(charId);
 }
 
+void registerHaremChar(const uint32 charId)
+{
+    haremChars.insert(charId);
+}
+
+auto isHaremChar(const uint32 charId) -> bool
+{
+    return haremChars.contains(charId);
+}
+
 void flagKeyBots(std::vector<PoolEntry>& pool)
 {
     if (!keyBotsOn())
@@ -835,8 +846,8 @@ void flagKeyBots(std::vector<PoolEntry>& pool)
     std::vector<PoolEntry*> open;
     for (auto& entry : pool)
     {
-        // Cohort 2 is Yamato and 3 is Famiglia. Never flag those rows as Keystone, and the UPDATE
-        // below also requires key_bot = 0 so a re-run cannot change a 2 or a 3 into a 1.
+        // Cohort 2 is Yamato, 3 is Famiglia, 4 is the Harem. Never flag those rows as Keystone, and the
+        // UPDATE below also requires key_bot = 0 so a re-run cannot change a 2, a 3, or a 4 into a 1.
         if (entry.cohort != 0 || entry.keyBot || entry.charId == 0 || citizens.contains(entry.charId))
         {
             continue;
@@ -929,6 +940,134 @@ void flagKeyBots(std::vector<PoolEntry>& pool)
         const auto jobName = entry->job < jobColumns.size() && !jobColumns[entry->job].empty() ? std::string(jobColumns[entry->job])
                                                                                                 : std::to_string(entry->job);
         ShowInfoFmt("bots: key bot {} ({} {})", entry->name, jobName, static_cast<int>(entry->level));
+    }
+}
+
+void flagHarem(std::vector<PoolEntry>& pool)
+{
+    if (!haremOn())
+    {
+        return;
+    }
+
+    const auto cap = haremSize();
+    std::size_t have = 0;
+    for (const auto& entry : pool)
+    {
+        if (entry.cohort == 4)
+        {
+            ++have;
+        }
+    }
+    if (have >= cap)
+    {
+        return;
+    }
+
+    // Women already in Jeuno, level 20 or more, still in the pool. A card with no combat job is
+    // rewritten to the role the roster is short of, then she is flagged.
+    std::map<uint32, uint8> raceOf;
+    std::map<uint32, uint8> cardOf;
+    std::set<uint32>        reached;
+    if (const auto rset = db::preparedStmt(
+            "SELECT b.charid, cl.race, b.job, b.card_job, c.pos_zone, c.home_zone, b.zone AS pool_zone "
+            "FROM bot_pool b "
+            "JOIN chars c ON c.charid = b.charid "
+            "JOIN char_look cl ON cl.charid = b.charid "
+            "WHERE b.enabled = 1 AND b.key_bot = 0"))
+    {
+        while (rset->next())
+        {
+            const auto id   = rset->get<uint32>("charid");
+            const auto race = rset->get<uint8>("race");
+            raceOf[id]      = race;
+            const auto card = rset->get<uint8>("card_job");
+            cardOf[id]      = card != 0 ? card : rset->get<uint8>("job");
+            const auto inJeuno = [](const uint16 zone) { return zone >= 243 && zone <= 246; };
+            if (inJeuno(rset->get<uint16>("pos_zone")) || inJeuno(rset->get<uint16>("home_zone")) || inJeuno(rset->get<uint16>("pool_zone")))
+            {
+                reached.insert(id);
+            }
+        }
+    }
+
+    const auto citizens = citizenIds(pool);
+    std::vector<PoolEntry*> open;
+    for (auto& entry : pool)
+    {
+        const auto race = raceOf.find(entry.charId);
+        const bool female = race != raceOf.end() && (race->second == 2 || race->second == 4 || race->second == 6 || race->second == 7);
+        if (entry.cohort != 0 || entry.charId == 0 || entry.level < 20 || !female || !reached.contains(entry.charId) || citizens.contains(entry.charId))
+        {
+            continue;
+        }
+        open.push_back(&entry);
+    }
+    std::ranges::sort(open, [](const PoolEntry* a, const PoolEntry* b)
+                      {
+                          if (a->level != b->level)
+                          {
+                              return a->level > b->level;
+                          }
+                          return a->name < b->name;
+                      });
+
+    std::array<uint32, 4> haveRole{};
+    for (const auto& entry : pool)
+    {
+        if (entry.cohort == 4)
+        {
+            const auto role = keyRole(entry.job);
+            if (role < haveRole.size())
+            {
+                ++haveRole[role];
+            }
+        }
+    }
+    constexpr uint8 kRewrite[4] = { 7, 3, 5, 6 }; // PLD, WHM, RDM, THF
+
+    for (auto* entry : open)
+    {
+        if (have >= cap)
+        {
+            break;
+        }
+        auto job = cardOf.contains(entry->charId) ? cardOf[entry->charId] : entry->job;
+        if (job < 1 || job > 22)
+        {
+            const auto next = static_cast<uint32>(have + 1);
+            int        role = 3;
+            for (int candidate = 0; candidate < 3; ++candidate)
+            {
+                if (haveRole[static_cast<std::size_t>(candidate)] < keyQuota(next, static_cast<uint8>(candidate)))
+                {
+                    role = candidate;
+                    break;
+                }
+            }
+            job = kRewrite[role];
+            if (!db::preparedStmt("UPDATE bot_pool SET job = ?, card_job = ? WHERE charid = ? AND key_bot = 0", job, job, entry->charId))
+            {
+                ShowErrorFmt("bots: could not rewrite {}'s card", entry->name);
+                continue;
+            }
+            entry->job = job;
+            ShowInfoFmt("bots: harem rewrites {}'s card to job {} so she can hunt", entry->name, static_cast<int>(job));
+        }
+        if (!db::preparedStmt("UPDATE bot_pool SET key_bot = 4 WHERE charid = ? AND key_bot = 0", entry->charId))
+        {
+            ShowErrorFmt("bots: could not flag harem bot {}", entry->name);
+            continue;
+        }
+        entry->cohort = 4;
+        entry->keyBot = false;
+        ++have;
+        const auto role = keyRole(entry->job);
+        if (role < haveRole.size())
+        {
+            ++haveRole[role];
+        }
+        ShowInfoFmt("bots: harem bot {} (job {} {})", entry->name, static_cast<int>(entry->job), static_cast<int>(entry->level));
     }
 }
 

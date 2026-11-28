@@ -545,7 +545,7 @@ auto occupiedZones(const std::set<uint32>& botIds) -> std::set<xi::ZoneId>
 namespace
 {
 
-std::array<std::string, 4> cohortDeeds{};
+std::array<std::string, 5> cohortDeeds{};
 
 auto zoneLabel(const xi::ZoneId zone) -> std::string
 {

@@ -1,0 +1,1242 @@
+//
+// Vanadiel's Harem. Cohort 4 hunts the NM table. Before a party leaves, the leader
+// tells eligible real players and waits two minutes. A yes, or a join request, is
+// invited. Silence or a no: the bots hunt. A mob a real player already claimed is
+// left alone. Kings are scheduled from the era module; item-pop kings are skipped.
+//
+
+#include "bots.h"
+
+#include "bot_harem_data.h"
+
+#include "common/earth_time.h"
+#include "common/logging.h"
+#include "common/timer.h"
+#include "common/vana_time.h"
+
+#include "map/ai/ai_container.h"
+#include "map/spawn_handler.h"
+#include "map/alliance.h"
+#include "map/entities/char_entity.h"
+#include "map/entities/mob_entity.h"
+#include "map/party.h"
+#include "map/utils/serverutils.h"
+#include "map/utils/zoneutils.h"
+#include "map/zone.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+
+namespace bots
+{
+
+namespace
+{
+
+constexpr auto kAskWait    = std::chrono::minutes(2);
+constexpr auto kSoon       = std::chrono::seconds(30 * 60);
+constexpr auto kHuntMargin = std::chrono::minutes(15); // after the due window, still at the spot with no NM
+constexpr auto kRoomWait   = std::chrono::seconds(10); // kick is in flight; the invite waits for five members
+constexpr auto kEraProbe   = std::chrono::minutes(1);  // zones not on this map: don't compile the probe every tick
+constexpr int  kEraGiveUp  = 5;                        // then log the skip and stop
+constexpr int  kLevelCap   = 75;
+constexpr uint16 kJeunoLo  = 243;
+constexpr uint16 kJeunoHi  = 246;
+
+struct Ask
+{
+    uint32            charId{};
+    std::string       name;
+    int               answer{}; // 0 waiting, 1 yes, 2 no
+    bool              queued{};
+};
+
+struct Hunt
+{
+    uint16            index{ 0xFFFF };
+    position_t        spot{};
+    bool              going{};
+    bool              allied{};
+    bool              sawNm{};
+    uint32            focusId{};
+    timer::time_point goAt{};
+    timer::time_point deadline{}; // window plus margin; release if the NM was never seen
+    std::string       roomName;   // kick sent for this player; invite waits
+    timer::time_point roomSince{};
+    std::vector<Ask>  asks;
+};
+
+std::map<uint32, Hunt>             hunts;
+std::map<std::string, uint32>      held;     // nm name -> leader
+std::map<std::string, timer::time_point> resting;
+std::map<std::string, uint32>      windowGen;
+std::set<std::string>              told;
+std::set<std::string>              nmWasLive; // named mobs alive last tick, so any death advances the window
+bool                               eraRead{};
+bool                               eraOn{};
+bool                               kingLogged{};
+timer::time_point                  eraProbeAt{};
+int                                eraTries{};
+
+auto fold(std::string text) -> std::string
+{
+    for (auto& c : text)
+    {
+        if (c == '_')
+        {
+            c = ' ';
+        }
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return text;
+}
+
+auto apart(const position_t& a, const position_t& b) -> float
+{
+    const auto dx = a.x - b.x;
+    const auto dz = a.z - b.z;
+    return std::sqrt(dx * dx + dz * dz);
+}
+
+auto spotReal(const position_t& pos) -> bool
+{
+    return pos.x != 0.0f || pos.z != 0.0f;
+}
+
+auto hoursOpen(const harem::Nm& nm) -> bool
+{
+    if (nm.hourStart == 255)
+    {
+        return true;
+    }
+    const auto hour = static_cast<uint8>(vanadiel_time::get_hour());
+    if (nm.hourStart < nm.hourEnd)
+    {
+        return hour >= nm.hourStart && hour < nm.hourEnd;
+    }
+    return hour >= nm.hourStart || hour < nm.hourEnd;
+}
+
+auto ours(const CCharEntity* PChar, const uint32 id) -> bool
+{
+    if (PChar == nullptr || id == 0)
+    {
+        return false;
+    }
+    if (PChar->id == id)
+    {
+        return true;
+    }
+    const auto* party = PChar->PParty;
+    if (party == nullptr)
+    {
+        return false;
+    }
+    if (std::ranges::any_of(party->members, [&](const CBattleEntity* member) { return member != nullptr && member->id == id; }))
+    {
+        return true;
+    }
+    if (party->m_PAlliance == nullptr)
+    {
+        return false;
+    }
+    for (const auto* other : party->m_PAlliance->partyList)
+    {
+        if (other == nullptr)
+        {
+            continue;
+        }
+        if (std::ranges::any_of(other->members, [&](const CBattleEntity* member) { return member != nullptr && member->id == id; }))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto foreignClaim(const CCharEntity* PChar, const CMobEntity* mob) -> bool
+{
+    if (mob == nullptr || !mob->m_OwnerID.isSet())
+    {
+        return false;
+    }
+    const auto id = mob->m_OwnerID.UniqueNo;
+    return id != 0 && !ours(PChar, id) && !isPoolChar(id);
+}
+
+auto live(const CMobEntity* mob) -> bool
+{
+    return mob != nullptr && mob->isAlive() && mob->PAI != nullptr && mob->PAI->IsSpawned();
+}
+
+struct Sight
+{
+    position_t spot{};
+    uint32     liveId{};
+    bool       nm{};
+    bool       claimed{};
+    bool       placed{};
+};
+
+auto namesOf(const harem::Nm& nm) -> std::vector<std::string>
+{
+    std::vector<std::string> names;
+    names.push_back(fold(nm.name));
+    std::string holder;
+    const auto push = [&]()
+    {
+        const auto at  = holder.find_first_not_of(' ');
+        const auto end = holder.find_last_not_of(' ');
+        if (at != std::string::npos && end != std::string::npos)
+        {
+            names.push_back(fold(holder.substr(at, end - at + 1)));
+        }
+        holder.clear();
+    };
+    for (const char c : std::string(nm.placeholders))
+    {
+        if (c == ',')
+        {
+            push();
+        }
+        else
+        {
+            holder.push_back(c);
+        }
+    }
+    push();
+    return names;
+}
+
+auto sightOf(CCharEntity* PChar, const harem::Nm& nm) -> Sight
+{
+    Sight sight;
+    auto* zone = zoneutils::GetZone(static_cast<xi::ZoneId>(nm.zone));
+    if (zone == nullptr)
+    {
+        return sight;
+    }
+    const auto names = namesOf(nm);
+    const auto nmName = names.empty() ? std::string{} : names.front();
+    zone->ForEachMob([&](CMobEntity* mob)
+                     {
+                         if (mob == nullptr)
+                         {
+                             return;
+                         }
+                         const auto name = fold(mob->getName());
+                         if (std::ranges::find(names, name) == names.end())
+                         {
+                             return;
+                         }
+                         const auto pos = spotReal(mob->m_SpawnPoint) ? mob->m_SpawnPoint : mob->loc.p;
+                         if (!sight.placed && spotReal(pos))
+                         {
+                             sight.spot   = pos;
+                             sight.placed = true;
+                         }
+                         if (name == nmName && spotReal(pos))
+                         {
+                             sight.spot   = pos;
+                             sight.placed = true;
+                         }
+                         if (!live(mob))
+                         {
+                             return;
+                         }
+                         if (name == nmName)
+                         {
+                             sight.nm     = true;
+                             sight.liveId = mob->id;
+                             if (foreignClaim(PChar, mob))
+                             {
+                                 sight.claimed = true;
+                             }
+                         }
+                         else if (sight.liveId == 0 && !foreignClaim(PChar, mob))
+                         {
+                             sight.liveId = mob->id;
+                         }
+                     });
+    return sight;
+}
+
+auto soon(CMobEntity* mob) -> bool
+{
+    if (mob == nullptr || mob->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (const auto remaining = mob->loc.zone->spawnHandler().getRemainingRespawnTime(mob))
+    {
+        return timer::count_seconds(*remaining) <= static_cast<int64>(kSoon.count());
+    }
+    return false;
+}
+
+auto namedUp(const harem::Nm& nm) -> bool
+{
+    auto* zone = zoneutils::GetZone(static_cast<xi::ZoneId>(nm.zone));
+    if (zone == nullptr)
+    {
+        return false;
+    }
+    const auto want = fold(nm.name);
+    bool       up   = false;
+    zone->ForEachMob([&](CMobEntity* mob)
+                     {
+                         if (!up && live(mob) && fold(mob->getName()) == want)
+                         {
+                             up = true;
+                         }
+                     });
+    return up;
+}
+
+// The NQ and HQ rows share one server var. A live HQ is not a reason to walk to the NQ spot.
+auto otherFormUp(const harem::Nm& nm) -> bool
+{
+    if (nm.serverVar == nullptr)
+    {
+        return false;
+    }
+    const auto var = std::string_view(nm.serverVar);
+    for (const auto& other : harem::kNms)
+    {
+        if (other.kind != 2 || other.which == nm.which || other.serverVar == nullptr || std::string_view(other.serverVar) != var)
+        {
+            continue;
+        }
+        if (namedUp(other))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto kingDue(const harem::Nm& nm, const Sight& sight) -> bool
+{
+    if (!eraOn || nm.serverVar == nullptr)
+    {
+        return false;
+    }
+    // A king that is already up is the hunt. The 1-in-5 HQ roll is not stored, so the streak cannot veto a live mob.
+    if (sight.nm)
+    {
+        return !sight.claimed;
+    }
+    // The other form took this window. Don't stand on the empty placeholder the streak predicted.
+    if (otherFormUp(nm))
+    {
+        return false;
+    }
+    const auto streak = serverutils::GetServerVar(std::string(nm.serverVar) + "_C");
+    if (nm.which == 0 && streak > 6)
+    {
+        return false;
+    }
+    if (nm.which == 1 && streak <= 6)
+    {
+        return false;
+    }
+    const auto pop = serverutils::GetServerVar(nm.serverVar);
+    if (pop == 0)
+    {
+        return false;
+    }
+    const auto now = earth_time::timestamp();
+    return pop <= now + static_cast<uint32>(kSoon.count());
+}
+
+auto longDue(const harem::Nm& nm, const Sight& sight) -> bool
+{
+    if (sight.claimed)
+    {
+        return false;
+    }
+    if (sight.nm)
+    {
+        return true;
+    }
+    auto* zone = zoneutils::GetZone(static_cast<xi::ZoneId>(nm.zone));
+    if (zone == nullptr)
+    {
+        return false;
+    }
+    bool due = false;
+    const auto want = fold(nm.name);
+    zone->ForEachMob([&](CMobEntity* mob)
+                     {
+                         if (!due && mob != nullptr && fold(mob->getName()) == want && soon(mob))
+                         {
+                             due = true;
+                         }
+                     });
+    return due;
+}
+
+auto averageOf(const CCharEntity* PChar) -> int
+{
+    if (PChar->PParty == nullptr)
+    {
+        return static_cast<int>(PChar->GetMLevel());
+    }
+    int sum = 0;
+    int n   = 0;
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member == nullptr || member->objtype != TYPE_PC)
+        {
+            continue;
+        }
+        sum += static_cast<int>(member->GetMLevel());
+        ++n;
+    }
+    return n > 0 ? sum / n : static_cast<int>(PChar->GetMLevel());
+}
+
+// Fafnir and Nidhogg share one pop window (the server var). Field rows use the name.
+auto windowName(const harem::Nm& nm) -> std::string
+{
+    if (nm.serverVar != nullptr && nm.serverVar[0] != '\0')
+    {
+        return nm.serverVar;
+    }
+    return nm.name;
+}
+
+auto windowKey(const uint32 charId, const harem::Nm& nm) -> std::string
+{
+    const auto name = windowName(nm);
+    return fmt::format("{}|{}|{}", charId, name, windowGen[name]);
+}
+
+// Defined below. The ask uses the same band as the hunt pick.
+auto fitsLevel(int avg, const harem::Nm& nm) -> bool;
+
+auto askPlayers(Bot& bot, Hunt& hunt, const harem::Nm& nm, const Sight& sight)
+{
+    const auto  now  = earth_time::timestamp();
+    std::string when = "about now";
+    if (nm.kind == 2 && nm.serverVar != nullptr)
+    {
+        const auto pop = serverutils::GetServerVar(nm.serverVar);
+        if (pop > now)
+        {
+            const auto mins = std::max<uint32>(1, (pop - now + 59) / 60);
+            when = fmt::format("in about {} minutes", mins);
+        }
+    }
+    else if (!sight.nm)
+    {
+        when = "soon";
+    }
+    const auto line = fmt::format("{} is {} in {}, {}. Want in on the claim?", nm.name, sight.nm ? "up" : "due", nm.zoneName, when);
+
+    zoneutils::ForEachZone([&](CZone* PZone)
+                           {
+                               if (PZone == nullptr)
+                               {
+                                   return;
+                               }
+                               PZone->ForEachChar([&](CCharEntity* PChar)
+                                                  {
+                                                      if (PChar == nullptr || isPoolChar(PChar->id) || PChar->PParty != nullptr || invitesRefused(PChar->id))
+                                                      {
+                                                          return;
+                                                      }
+                                                      if (!fitsLevel(static_cast<int>(PChar->GetMLevel()), nm))
+                                                      {
+                                                          return;
+                                                      }
+                                                      const auto key = windowKey(PChar->id, nm);
+                                                      if (!told.insert(key).second)
+                                                      {
+                                                          return;
+                                                      }
+                                                      tell(bot, PChar->getName(), line);
+                                                      hunt.asks.push_back(Ask{ PChar->id, PChar->getName(), 0 });
+                                                      ShowInfoFmt("bots: harem {} asks {} in on {} ({})", bot.name, PChar->getName(), nm.name, nm.zoneName);
+                                                  });
+                           });
+    if (hunt.asks.empty())
+    {
+        hunt.going = true;
+    }
+    else
+    {
+        hunt.goAt = timer::now() + kAskWait;
+    }
+}
+
+auto pointHome(const uint32 leader)
+{
+    auto* rec = recruitByLeader(leader);
+    if (rec == nullptr)
+    {
+        return;
+    }
+    if (const auto place = cohortLoginPlace(4))
+    {
+        rec->zone   = place->zone;
+        rec->spot   = place->pos;
+        rec->atCamp = false;
+    }
+}
+
+auto release(const uint32 leader, const bool killed)
+{
+    const auto it = hunts.find(leader);
+    if (it == hunts.end() || it->second.index >= harem::kNms.size())
+    {
+        hunts.erase(leader);
+        return;
+    }
+    const auto& nm = harem::kNms[it->second.index];
+    if (held[nm.name] == leader)
+    {
+        held.erase(nm.name);
+    }
+    if (killed && nm.outMin > 0)
+    {
+        resting[nm.name] = timer::now() + std::chrono::minutes(nm.outMin);
+    }
+    pointHome(leader);
+    hunts.erase(it);
+}
+
+auto answersIn(const Hunt& hunt) -> bool
+{
+    return std::ranges::all_of(hunt.asks, [](const Ask& ask) { return ask.answer != 0; });
+}
+
+// The party's level through five above it has to meet the NM's own lo..hi.
+// A party at the 75 cap may also take an HNM or king above that reach.
+// Adamantoise, Behemoth, and Serket are 70: a 71-75 average is past their hi, and they are not above avg+5.
+auto fitsLevel(const int avg, const harem::Nm& nm) -> bool
+{
+    const int lo = static_cast<int>(nm.lo);
+    const int hi = static_cast<int>(nm.hi);
+    if (hi >= avg && lo <= avg + 5)
+    {
+        return true;
+    }
+    if (avg >= kLevelCap && lo > avg + 5 && nm.kind != 0)
+    {
+        return true;
+    }
+    return nm.kind != 0 && avg >= lo && avg >= kLevelCap - 5 && lo >= kLevelCap - 5;
+}
+
+auto wordsOf(const std::string& text) -> std::vector<std::string>
+{
+    std::vector<std::string> words;
+    std::string              word;
+    const auto push = [&]()
+    {
+        if (!word.empty())
+        {
+            words.push_back(word);
+            word.clear();
+        }
+    };
+    for (const unsigned char c : text)
+    {
+        if (std::isalnum(c) != 0 || c == '\'')
+        {
+            word.push_back(static_cast<char>(c));
+        }
+        else
+        {
+            push();
+        }
+    }
+    push();
+    return words;
+}
+
+auto nextWord(const std::vector<std::string>& words, const std::size_t i) -> std::string
+{
+    return i + 1 < words.size() ? words[i + 1] : std::string{};
+}
+
+// A decline, with the idioms that are not one. "no" wins over a yes later in the line.
+auto saysNo(const std::vector<std::string>& words) -> bool
+{
+    for (std::size_t i = 0; i < words.size(); ++i)
+    {
+        const auto& word = words[i];
+        if (word == "nah" || word == "nope")
+        {
+            return true;
+        }
+        if (word == "no")
+        {
+            const auto next = nextWord(words, i);
+            if (next != "problem" && next != "problems" && next != "worry" && next != "worries" && next != "issue" && next != "issues" && next != "prob")
+            {
+                return true;
+            }
+        }
+        if (word == "pass")
+        {
+            const auto next = nextWord(words, i);
+            if (next != "by" && next != "through")
+            {
+                return true;
+            }
+        }
+        if (word == "not" && nextWord(words, i) == "today")
+        {
+            return true;
+        }
+        if ((word == "i'm" || word == "im") && nextWord(words, i) == "out")
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto negated(const std::vector<std::string>& words, const std::size_t i) -> bool
+{
+    if (i == 0)
+    {
+        return false;
+    }
+    const auto& prev = words[i - 1];
+    return prev == "not" || prev == "no" || prev == "never" || prev == "dont" || prev == "don't" || prev == "cannot" || prev == "can't" || prev == "cant";
+}
+
+auto saysYes(const std::vector<std::string>& words) -> bool
+{
+    for (std::size_t i = 0; i < words.size(); ++i)
+    {
+        if (negated(words, i))
+        {
+            continue;
+        }
+        const auto& word = words[i];
+        if (word == "yes" || word == "yeah" || word == "yep" || word == "yup" || word == "sure" || word == "ok" || word == "okay")
+        {
+            return true;
+        }
+        const auto two = [&](const char* a, const char* b)
+        {
+            return word == a && nextWord(words, i) == b;
+        };
+        if (two("i'm", "in") || two("im", "in") || two("i'll", "come") || two("ill", "come"))
+        {
+            return true;
+        }
+        if (word == "count" && nextWord(words, i) == "me" && i + 2 < words.size() && words[i + 2] == "in")
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 0 unclear, 1 yes, 2 no. Negations are applied before a yes word, and no wins when both match.
+auto replyKind(const std::string& said) -> int
+{
+    const auto words = wordsOf(said);
+    if (saysNo(words))
+    {
+        return 2;
+    }
+    if (saysYes(words))
+    {
+        return 1;
+    }
+    return 0;
+}
+
+auto stillLeads(const uint32 leader) -> bool
+{
+    auto* PChar = zoneutils::GetChar(leader);
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
+    {
+        return false;
+    }
+    if (PChar->PParty->m_PAlliance != nullptr)
+    {
+        const auto* main = PChar->PParty->m_PAlliance->getMainParty();
+        if (main != nullptr && main != PChar->PParty)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Any death of a named mob, including one a real player landed, opens the next ask window.
+void noteDeaths()
+{
+    std::set<uint16>                         scanned;
+    std::map<uint16, std::set<std::string>>  liveNames;
+    for (const auto& nm : harem::kNms)
+    {
+        if (!scanned.insert(nm.zone).second)
+        {
+            continue;
+        }
+        auto* zone = zoneutils::GetZone(static_cast<xi::ZoneId>(nm.zone));
+        if (zone == nullptr)
+        {
+            continue;
+        }
+        auto& names = liveNames[nm.zone];
+        zone->ForEachMob([&](CMobEntity* mob)
+                         {
+                             if (live(mob))
+                             {
+                                 names.insert(fold(mob->getName()));
+                             }
+                         });
+    }
+
+    std::map<std::string, bool> up;
+    std::map<std::string, bool> loaded;
+    for (const auto& nm : harem::kNms)
+    {
+        if (!liveNames.contains(nm.zone))
+        {
+            continue;
+        }
+        loaded[nm.name] = true;
+        if (liveNames[nm.zone].contains(fold(nm.name)))
+        {
+            up[nm.name] = true;
+        }
+    }
+
+    std::set<std::string> nowLive;
+    std::set<std::string> bumped;
+    for (const auto& nm : harem::kNms)
+    {
+        if (!loaded.contains(nm.name))
+        {
+            continue;
+        }
+        if (up[nm.name])
+        {
+            nowLive.insert(nm.name);
+            continue;
+        }
+        if (!nmWasLive.contains(nm.name))
+        {
+            continue;
+        }
+        // One generation per pop window, so an NQ death and the HQ row do not each open a new tell.
+        if (bumped.insert(windowName(nm)).second)
+        {
+            windowGen[windowName(nm)]++;
+        }
+    }
+    nmWasLive = std::move(nowLive);
+}
+
+void releaseStale()
+{
+    std::vector<uint32> drop;
+    for (const auto& [leader, hunt] : hunts)
+    {
+        (void)hunt;
+        if (!stillLeads(leader))
+        {
+            drop.push_back(leader);
+        }
+    }
+    for (const auto leader : drop)
+    {
+        release(leader, false);
+    }
+    std::vector<std::string> names;
+    for (const auto& [name, leader] : held)
+    {
+        if (!stillLeads(leader))
+        {
+            names.push_back(name);
+        }
+    }
+    for (const auto& name : names)
+    {
+        held.erase(name);
+    }
+}
+
+auto pickIndex(CCharEntity* PChar, const uint32 leader) -> std::optional<uint16>
+{
+    const int avg = averageOf(PChar);
+    std::optional<uint16> field;
+    std::optional<uint16> windowed;
+    for (uint16 i = 0; i < harem::kNms.size(); ++i)
+    {
+        const auto& nm = harem::kNms[i];
+        if (!fitsLevel(avg, nm))
+        {
+            continue;
+        }
+        if (!hoursOpen(nm))
+        {
+            continue;
+        }
+        if (const auto rest = resting.find(nm.name); rest != resting.end() && timer::now() < rest->second)
+        {
+            continue;
+        }
+        if (const auto who = held.find(nm.name); who != held.end() && who->second != leader)
+        {
+            continue;
+        }
+        const auto sight = sightOf(PChar, nm);
+        if (!sight.placed || sight.claimed)
+        {
+            continue;
+        }
+        if (nm.kind == 2)
+        {
+            if (kingDue(nm, sight))
+            {
+                return i;
+            }
+            continue;
+        }
+        if (nm.kind == 1)
+        {
+            if (longDue(nm, sight) && !windowed)
+            {
+                windowed = i;
+            }
+            continue;
+        }
+        if (!field)
+        {
+            field = i;
+        }
+    }
+    return windowed ? windowed : field;
+}
+
+auto findAsk(const std::string& name) -> std::pair<uint32, Ask*>
+{
+    const auto want = fold(name);
+    for (auto& [leader, hunt] : hunts)
+    {
+        for (auto& ask : hunt.asks)
+        {
+            if (ask.answer == 0 && fold(ask.name) == want)
+            {
+                return { leader, &ask };
+            }
+        }
+    }
+    return { 0, nullptr };
+}
+
+auto queueYes(std::vector<Bot>& online, const uint32 leader, const std::string& name)
+{
+    const auto bot = std::ranges::find(online, leader, &Bot::charId);
+    if (bot == online.end())
+    {
+        return;
+    }
+    if (std::ranges::find(bot->invites, name) == bot->invites.end())
+    {
+        bot->invites.push_back(name);
+    }
+    for (auto& ask : hunts[leader].asks)
+    {
+        if (ask.name == name)
+        {
+            ask.queued = true;
+        }
+    }
+    const auto& hunt = hunts[leader];
+    const char* nm   = hunt.index < harem::kNms.size() ? harem::kNms[hunt.index].name : "the nm";
+    ShowInfoFmt("bots: harem {} invites {} on {}", bot->name, name, nm);
+}
+
+} // namespace
+
+void haremTick(sol::state& lua, const timer::time_point tick)
+{
+    if (!haremNmOn())
+    {
+        return;
+    }
+    // The loader empties xi.module.registry after each file, so the module's enabled flag is gone.
+    // The era script is on when its onMobDespawn override is the live function, or when it has
+    // written a pop time. 2: era override, 1: the stock despawns are in place, 0: zones not loaded yet.
+    // Split mode leaves those three zones on another process, so 0 would otherwise recompile this every tick.
+    if (!eraRead && (eraProbeAt == timer::time_point{} || tick >= eraProbeAt + kEraProbe))
+    {
+        eraProbeAt = tick;
+        const auto result = lua.safe_script(
+            R"lua(local function walk(path)
+  local cur = _G
+  for part in string.gmatch(path, '[^%.]+') do
+    if type(cur) ~= 'table' then return nil end
+    cur = cur[part]
+  end
+  return cur
+end
+local function fromEra(fn)
+  if type(fn) ~= 'function' then return false end
+  local info = debug.getinfo(fn, 'S')
+  local src = info and info.source or ''
+  return string.find(src, 'era_hnm_system', 1, true) ~= nil
+end
+local paths = {
+  'xi.zones.Dragons_Aery.mobs.Fafnir.onMobDespawn',
+  'xi.zones.Valley_of_Sorrows.mobs.Adamantoise.onMobDespawn',
+  'xi.zones.Behemoths_Dominion.mobs.Behemoth.onMobDespawn',
+}
+local seen = 0
+for _, path in ipairs(paths) do
+  local fn = walk(path)
+  if type(fn) == 'function' then
+    seen = seen + 1
+    if fromEra(fn) then return 2 end
+  end
+end
+if seen == #paths then return 1 end
+return 0)lua",
+            sol::script_pass_on_error);
+        int code = 0;
+        if (result.valid())
+        {
+            code = result.get<int>();
+        }
+        const bool varOn = serverutils::GetServerVar("[HNM]Fafnir") != 0;
+        if (code == 2 || varOn)
+        {
+            eraOn   = true;
+            eraRead = true;
+        }
+        else if (code == 1)
+        {
+            eraOn   = false;
+            eraRead = true;
+        }
+        else if (++eraTries >= kEraGiveUp)
+        {
+            // Still 0 after a minute between tries: the king zones are not on this process. Stop probing.
+            eraOn   = false;
+            eraRead = true;
+        }
+        if (eraRead && !eraOn && !kingLogged)
+        {
+            kingLogged = true;
+            ShowInfo("bots: harem skips kings (item-pop only; era_HNM_System is off)");
+        }
+    }
+    noteDeaths();
+    releaseStale();
+}
+
+auto haremHear(std::vector<Bot>& online, const uint32 hearer, const std::string& from, const std::string& text) -> bool
+{
+    if (!haremNmOn())
+    {
+        return false;
+    }
+    auto [leader, ask] = findAsk(from);
+    if (ask == nullptr || hearer != leader)
+    {
+        return false;
+    }
+    const auto kind = replyKind(fold(text));
+    if (kind == 2)
+    {
+        ask->answer = 2;
+        return true;
+    }
+    if (kind == 1)
+    {
+        ask->answer = 1;
+        queueYes(online, leader, ask->name);
+        return true;
+    }
+    // Unclear stays pending for the two minutes, and the tell is still a pearl or a chat line.
+    askHuntReply(from, text);
+    return false;
+}
+
+void haremJudge(const std::string& from, const bool yes)
+{
+    auto [leader, ask] = findAsk(from);
+    if (ask == nullptr)
+    {
+        return;
+    }
+    ask->answer = yes ? 1 : 2;
+    if (yes)
+    {
+        // The invite is queued on the next chat pass, which has the online list.
+        // Stash the name on the hunt; haremSteer flushes yeses that are not invited yet.
+        ask->answer = 1;
+    }
+}
+
+auto haremAccepted(const uint32 leader, const std::string& name) -> bool
+{
+    const auto it = hunts.find(leader);
+    if (it == hunts.end())
+    {
+        return false;
+    }
+    const auto want = fold(name);
+    return std::ranges::any_of(it->second.asks, [&](const Ask& ask) { return ask.answer == 1 && fold(ask.name) == want; });
+}
+
+auto haremExpects(const uint32 charId) -> bool
+{
+    for (const auto& [leader, hunt] : hunts)
+    {
+        (void)leader;
+        if (std::ranges::any_of(hunt.asks, [&](const Ask& ask) { return ask.charId == charId && ask.answer != 2 && !invitesRefused(charId); }))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void haremMarkYes(const uint32 leader, const uint32 charId)
+{
+    const auto it = hunts.find(leader);
+    if (it == hunts.end())
+    {
+        return;
+    }
+    for (auto& ask : it->second.asks)
+    {
+        if (ask.charId == charId && ask.answer == 0)
+        {
+            ask.answer = 1;
+            ask.queued = true;
+        }
+    }
+}
+
+void haremHoldRoom(const uint32 charId, const std::string& name)
+{
+    const auto it = hunts.find(charId);
+    if (it == hunts.end())
+    {
+        return;
+    }
+    it->second.roomName  = name;
+    it->second.roomSince = timer::now();
+}
+
+auto haremRoomWaiting(const uint32 charId, const std::string& name) -> bool
+{
+    const auto it = hunts.find(charId);
+    return it != hunts.end() && it->second.roomSince != timer::time_point{} && it->second.roomName == name;
+}
+
+auto haremRoomWaitOver(const uint32 charId) -> bool
+{
+    const auto it = hunts.find(charId);
+    return it != hunts.end() && it->second.roomSince != timer::time_point{} && timer::now() - it->second.roomSince >= kRoomWait;
+}
+
+void haremClearRoom(const uint32 charId)
+{
+    const auto it = hunts.find(charId);
+    if (it == hunts.end())
+    {
+        return;
+    }
+    it->second.roomName.clear();
+    it->second.roomSince = {};
+}
+
+auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const bool attacked) -> bool
+{
+    if (!haremNmOn() || PChar == nullptr)
+    {
+        return false;
+    }
+    // Logout, disband, or a new party leader. The hold would otherwise last until restart.
+    if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
+    {
+        release(bot.charId, false);
+        return false;
+    }
+    // An allied party follows the hunt leader. Only her party picks the NM.
+    if (PChar->PParty->m_PAlliance != nullptr)
+    {
+        const auto* PMain = PChar->PParty->m_PAlliance->getMainParty();
+        if (PMain != nullptr && PMain != PChar->PParty)
+        {
+            release(bot.charId, false);
+            return false;
+        }
+    }
+    // A mob already swinging at the party: think() engages. This tick does not walk away.
+    // Zoning or walking owns the tick. Standing, waiting, and idling return false so think() can rest, cast, and follow.
+
+    // A yes the party brain judged between ticks still needs an invite.
+    if (const auto it = hunts.find(bot.charId); it != hunts.end())
+    {
+        for (auto& ask : it->second.asks)
+        {
+            if (ask.answer != 1 || ask.queued)
+            {
+                continue;
+            }
+            ask.queued = true;
+            if (std::ranges::find(bot.invites, ask.name) == bot.invites.end())
+            {
+                bot.invites.push_back(ask.name);
+            }
+            const char* nm = it->second.index < harem::kNms.size() ? harem::kNms[it->second.index].name : "the nm";
+            ShowInfoFmt("bots: harem {} invites {} on {}", bot.name, ask.name, nm);
+        }
+    }
+
+    auto& hunt = hunts[bot.charId];
+    if (hunt.index >= harem::kNms.size())
+    {
+        if (const auto picked = pickIndex(PChar, bot.charId))
+        {
+            hunt           = Hunt{};
+            hunt.index     = *picked;
+            hunt.deadline  = timer::now() + kSoon + kHuntMargin;
+            held[harem::kNms[*picked].name] = bot.charId;
+            const auto sight = sightOf(PChar, harem::kNms[*picked]);
+            hunt.spot      = sight.spot;
+            askPlayers(bot, hunt, harem::kNms[*picked], sight);
+        }
+        else
+        {
+            hunts.erase(bot.charId);
+            pointHome(bot.charId);
+            if (!attacked)
+            {
+                if (const auto place = cohortLoginPlace(4); place && PChar->getZone() != place->zone)
+                {
+                    travel(PChar, place->zone, place->pos, "harem");
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    const auto& nm = harem::kNms[hunt.index];
+    const auto sight = sightOf(PChar, nm);
+    if (sight.claimed || !hoursOpen(nm))
+    {
+        release(bot.charId, false);
+        return false;
+    }
+    if (!hunt.going)
+    {
+        if (timer::now() >= hunt.goAt || answersIn(hunt))
+        {
+            hunt.going = true;
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    if (auto* rec = recruitByLeader(bot.charId))
+    {
+        rec->zone    = static_cast<xi::ZoneId>(nm.zone);
+        rec->spot    = hunt.spot;
+        rec->campAvg = static_cast<uint8>(std::clamp(averageOf(PChar), 1, 75));
+        rec->atCamp  = PChar->getZone() == rec->zone;
+    }
+
+    if (nm.kind != 0 && !hunt.allied && allianceOn())
+    {
+        hunt.allied = true;
+        int sent    = 0;
+        zoneutils::ForEachZone([&](CZone* PZone)
+                               {
+                                   if (PZone == nullptr || sent >= 2)
+                                   {
+                                       return;
+                                   }
+                                   PZone->ForEachChar([&](CCharEntity* other)
+                                                      {
+                                                          if (sent >= 2 || other == nullptr || other == PChar || !isPoolChar(other->id) || poolCohort(other->id) != 4)
+                                                          {
+                                                              return;
+                                                          }
+                                                          if (other->PParty == nullptr || other->PParty->GetLeader() != other || other->PParty->m_PAlliance != nullptr ||
+                                                              other->PParty->members.size() < 5)
+                                                          {
+                                                              return;
+                                                          }
+                                                          if (!fitsLevel(averageOf(other), nm))
+                                                          {
+                                                              return;
+                                                          }
+                                                          sendAllianceInvite(bot, packets, other->id, other->targid);
+                                                          ShowInfoFmt("bots: harem alliance {} invites {}", bot.name, other->getName());
+                                                          ++sent;
+                                                      });
+                               });
+    }
+
+    if (PChar->getZone() != static_cast<xi::ZoneId>(nm.zone))
+    {
+        if (!attacked)
+        {
+            travel(PChar, static_cast<xi::ZoneId>(nm.zone), hunt.spot, "harem");
+            return true;
+        }
+        return false;
+    }
+    if (!spotReal(hunt.spot) && sight.placed)
+    {
+        hunt.spot = sight.spot;
+    }
+    if (apart(PChar->loc.p, hunt.spot) > 20.0f)
+    {
+        if (!attacked)
+        {
+            moveToward(PChar, hunt.spot, 4.0f, tick);
+            return true;
+        }
+        return false;
+    }
+
+    // The named mob died. A live placeholder is the next spawn, not this hunt.
+    if (hunt.sawNm && !sight.nm)
+    {
+        release(bot.charId, true);
+        return false;
+    }
+    if (sight.liveId != 0 && !sight.claimed)
+    {
+        bot.focusTarget = sight.liveId;
+        hunt.focusId    = sight.liveId;
+        if (sight.nm)
+        {
+            hunt.sawNm = true;
+        }
+        return false;
+    }
+    if (hunt.deadline != timer::time_point{} && timer::now() >= hunt.deadline)
+    {
+        // Not a kill, so the Out timer and the ask window stay. A short rest stops the same
+        // leader taking this name again on the next tick (the NQ king while the HQ is up).
+        resting[nm.name] = timer::now() + kHuntMargin;
+        release(bot.charId, false);
+        return false;
+    }
+    return false;
+}
+
+} // namespace bots

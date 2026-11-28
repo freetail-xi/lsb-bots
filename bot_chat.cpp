@@ -1720,6 +1720,18 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
             ShowInfoFmt("bots: {} asked not to be invited", from);
         }
 
+        // A reply to the leader who asked. A clear yes or no is local. Anything else is a normal tell.
+        if (isTell(kind) && PSender != nullptr && !isPoolChar(PSender->id))
+        {
+            const auto& said = listeners.front().heard.text;
+            const bool hunt = std::ranges::any_of(listeners, [&](const Listener& listener)
+                                                  { return haremHear(online, listener.bot->charId, from, said); });
+            if (hunt)
+            {
+                continue;
+            }
+        }
+
         if (const auto quiet = saysQuiet(listeners.front().heard.text); quiet != 0)
         {
             for (const auto& listener : listeners)
@@ -2297,7 +2309,7 @@ void respond(std::vector<Listener>& listeners)
             if (isTell(kind) && (wantsPearl(listener.heard.text) || (jpBotsOn() && listener.bot->jpBot && wantsJpPearl(listener.heard.text))))
             {
                 // A JP bot gives Yamato, a key bot gives Keystone. Anyone else still gives Wanderers.
-                if (offersYamato(*listener.bot) || offersFamiglia(*listener.bot) || offersKeystone(*listener.bot) || offersPearls(*listener.bot))
+                if (offersYamato(*listener.bot) || offersFamiglia(*listener.bot) || offersHarem(*listener.bot) || offersKeystone(*listener.bot) || offersPearls(*listener.bot))
                 {
                     listener.bot->pearlFor.push_back(listener.heard.from);
                     ask(*listener.bot, listener.heard, false, "They asked to join your linkshell. You're giving them a linkpearl now; it's in their inventory to equip.");
@@ -2530,6 +2542,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
     static timer::time_point nextKeystone{};
     static timer::time_point nextYamato{};
     static timer::time_point nextFamiglia{};
+    static timer::time_point nextHarem{};
     uint32                   spoke = 0;
     if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextLinkshell)
     {
@@ -2623,6 +2636,36 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                            spoke);
             }
             nextFamiglia = tick + jitter(lsMinutes);
+        }
+    }
+    if (haremOn())
+    {
+        if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextHarem)
+        {
+            if (nextHarem != timer::time_point{} && !haremPlayers().empty())
+            {
+                std::vector<Bot*> wearers;
+                for (auto& bot : online)
+                {
+                    if (offersHarem(bot) && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead() && bot.charId != spoke)
+                    {
+                        wearers.push_back(&bot);
+                    }
+                }
+                if (!wearers.empty())
+                {
+                    static constexpr std::array<const char*, 4> topics = {
+                        "a notorious monster you heard is up, and where",
+                        "a claim the crew just took",
+                        "a spawn window you are watching",
+                        "whether anyone in the shell is free to hunt",
+                    };
+                    auto* speaker = wearers[xirand::GetRandomNumber<std::size_t>(wearers.size())];
+                    speakUp(*speaker, static_cast<uint8>(haremSecondSlot(speaker->entity()) ? MESSAGE_LINKSHELL2 : MESSAGE_LINKSHELL),
+                            fmt::format("Say something in linkshell chat about {}.", topics[xirand::GetRandomNumber<std::size_t>(topics.size())]));
+                }
+            }
+            nextHarem = tick + jitter(lsMinutes);
         }
     }
 

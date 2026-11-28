@@ -1074,10 +1074,10 @@ auto loopBot(CCharEntity* PChar) -> Bot*
     return bot;
 }
 
-// Keystone, Yamato, Famiglia. The flags are the exemption the drop already used. There is no Jeuno flag.
+// Keystone, Yamato, Famiglia, Vanadiel's Harem. The flags are the exemption the drop already used.
 auto loopCohort(const Bot* bot) -> bool
 {
-    return bot != nullptr && (bot->keyBot || bot->jpBot || bot->windyBot);
+    return bot != nullptr && (bot->keyBot || bot->jpBot || bot->windyBot || bot->haremBot);
 }
 
 // A real player is in this party or alliance. withPlayer covers the short gap while that player is zoning
@@ -8161,7 +8161,7 @@ auto yankHeld(const Bot& bot, CCharEntity* PChar, const xi::ZoneId camp, const t
 void dropZoneLoop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
     bot.zoneLoopDrop = false;
-    if (bot.keyBot || bot.jpBot || bot.windyBot || PChar == nullptr)
+    if (bot.keyBot || bot.jpBot || bot.windyBot || bot.haremBot || PChar == nullptr)
     {
         return;
     }
@@ -9802,6 +9802,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         const bool  inBand  = PAsk == nullptr || fitsBand(center, lo, hi, static_cast<int>(PAsk->GetMLevel()));
         const bool  botAsk  = PAsk != nullptr && isPoolChar(PAsk->id);
         const bool  realAsk = PAsk != nullptr && !isPoolChar(PAsk->id);
+        const bool  haremAsk = haremNmOn() && bot.haremBot && realAsk && haremExpects(PAsk->id);
         // A real player always gets a spot in a key alliance. Keystone parties are 75 and the tester is 99,
         // outside PARTY_LEVEL_SPREAD. The kick and the log below are still AL's. The key off leaves the band as it was.
         const bool raidSpot = keyAllianceOn() && realAsk && PChar->PParty != nullptr && PChar->PParty->m_PAlliance != nullptr;
@@ -9816,7 +9817,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 replyJpOnly(bot, MESSAGE_TELL, PAsk->getName());
             }
         }
-        else if (inBand || raidSpot)
+        else if (inBand || raidSpot || haremAsk)
         {
             const bool askZoning = PAsk != nullptr && charZoning(PAsk);
             const bool askTrip   = [&]()
@@ -9833,7 +9834,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             // A full bot party in an alliance gives its slot to a real player, then invites them.
             const bool full = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
             const bool free = PAsk == nullptr || PAsk->PParty == nullptr;
-            if (allianceOn() && full && free && PChar->PParty->m_PAlliance != nullptr && !isPoolChar(joinRequest->first))
+            if (full && free && (haremAsk || (allianceOn() && PChar->PParty->m_PAlliance != nullptr && !isPoolChar(joinRequest->first))))
             {
                 if (auto* PDrop = spareBot(PChar))
                 {
@@ -9845,12 +9846,17 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
             }
             invite(bot, packets, joinRequest->first, joinRequest->second);
+            if (haremAsk && PAsk != nullptr)
+            {
+                haremMarkYes(bot.charId, PAsk->id);
+            }
             }
         }
     }
     else if (!bot.invites.empty() && (PChar->PParty == nullptr ||
                                       (PChar->PParty->GetLeader() == PChar &&
-                                       (!PChar->PParty->IsFull() || (jpBotsOn() && bot.jpBot && jpInviteQueued(bot.charId, bot.invites.front()))))))
+                                       (!PChar->PParty->IsFull() || (jpBotsOn() && bot.jpBot && jpInviteQueued(bot.charId, bot.invites.front())) ||
+                                        (haremNmOn() && bot.haremBot && haremAccepted(bot.charId, bot.invites.front()))))))
     {
         const auto name     = bot.invites.front();
         const bool jpQueued = jpBotsOn() && bot.jpBot && jpInviteQueued(bot.charId, name);
@@ -9894,6 +9900,40 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 ShowInfoFmt("bots: jp no invite for {}: no bot to drop", name);
             }
         }
+        else if (haremNmOn() && bot.haremBot && haremAccepted(bot.charId, name) && full)
+        {
+            // The kick packet lands later, so the party is still full on the next ticks.
+            // Kick once, wait until five members show, and drop the name if nobody can be kicked.
+            hold = true;
+            if (charZoning(PChar))
+            {
+                bot.invites.erase(bot.invites.begin());
+                haremClearRoom(bot.charId);
+                ShowInfoFmt("bots: harem no invite for {}: leader is zoning", name);
+            }
+            else if (haremRoomWaiting(bot.charId, name))
+            {
+                if (haremRoomWaitOver(bot.charId))
+                {
+                    bot.invites.erase(bot.invites.begin());
+                    haremClearRoom(bot.charId);
+                    ShowInfoFmt("bots: harem no invite for {}: room did not open", name);
+                }
+            }
+            else if (auto* PDrop = spareBot(PChar))
+            {
+                kickFromParty(bot, packets, PDrop);
+                haremHoldRoom(bot.charId, name);
+                ShowInfoFmt("bots: {} makes room for {}", bot.name, name);
+                ShowInfoFmt("bots: harem {} waits for a slot ({})", name, bot.name);
+            }
+            else
+            {
+                bot.invites.erase(bot.invites.begin());
+                haremClearRoom(bot.charId);
+                ShowInfoFmt("bots: harem no invite for {}: no bot to drop", name);
+            }
+        }
         if (!hold)
         {
             bot.invites.erase(bot.invites.begin());
@@ -9934,8 +9974,21 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
                 else
                 {
-                    const bool jpReal = jpBotsOn() && bot.jpBot && !isPoolChar(PTarget->id);
-                    if ((!jpReal || jpOk(PTarget->id)) && fitsBand(center, lo, hi, static_cast<int>(PTarget->GetMLevel())))
+                    const bool huntYes = haremNmOn() && bot.haremBot && haremAccepted(bot.charId, name);
+                    const bool jpReal  = jpBotsOn() && bot.jpBot && !isPoolChar(PTarget->id);
+                    const bool room = PChar->PParty == nullptr || (!PChar->PParty->IsFull() && PChar->PParty->members.size() < 6);
+                    if (huntYes && room)
+                    {
+                        invite(bot, packets, PTarget->id, PTarget->getZone() == PChar->getZone() ? PTarget->targid : 0);
+                        haremClearRoom(bot.charId);
+                        ShowInfoFmt("bots: harem invite {} by {}", PTarget->getName(), bot.name);
+                    }
+                    else if (huntYes)
+                    {
+                        haremClearRoom(bot.charId);
+                        ShowInfoFmt("bots: harem no invite for {}: party is full", name);
+                    }
+                    else if ((!jpReal || jpOk(PTarget->id)) && fitsBand(center, lo, hi, static_cast<int>(PTarget->GetMLevel())))
                     {
                         invite(bot, packets, PTarget->id, PTarget->getZone() == PChar->getZone() ? PTarget->targid : 0);
                     }
@@ -10191,7 +10244,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
 
-    if (ownMove && !bot.citizen && !company.player && !keyGather && !missionHolds)
+    const bool haremHunt = haremNmOn() && bot.haremBot && PChar->PParty != nullptr;
+    // Same test the idle stand uses: a mob already attacking someone in the party is fought, not walked away from.
+    const bool haremAttacked = PTarget != nullptr && inParty(PChar, PTarget->GetBattleTarget());
+    if (ownMove && haremHunt && PChar->PParty->GetLeader() == PChar && haremSteer(bot, packets, PChar, tick, haremAttacked))
+    {
+        return;
+    }
+
+    if (ownMove && !bot.citizen && !company.player && !keyGather && !missionHolds && !haremHunt)
     {
         joinOuting(bot, PChar, botIds, tick);
         // The camp was picked at an average the party has since left behind. Between fights, pick another.
@@ -10289,7 +10350,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
     // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
-    if (ownMove && !virtueBack && !active && !keyGather && !holdGather && !bot.partyMeet && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
+    if (ownMove && !virtueBack && !active && !keyGather && !holdGather && !bot.partyMeet && !haremHunt && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
         bot.bagSeek == 0 && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         if (bot.citizen)
@@ -10414,7 +10475,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    if (ownMove && !bot.citizen && !company.player && !keyGather && pull(bot, packets, PChar, PLeader, tick))
+    if (ownMove && !bot.citizen && !company.player && !keyGather && !haremHunt && pull(bot, packets, PChar, PLeader, tick))
     {
         return;
     }
@@ -10688,7 +10749,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // No real player inside yet. The hourglass holder opens the markings; the others follow once that leader is in.
         approachDynamis(bot, packets, PChar, PChar, tick);
     }
-    else if (!company.player && !keyGather && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && (campSpot(PChar) || partyReady(PChar)) && autoCamp(PChar, bot.withPlayer))
+    else if (!company.player && !keyGather && !haremHunt && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && (campSpot(PChar) || partyReady(PChar)) && autoCamp(PChar, bot.withPlayer))
     {
         // A bot-led party at its camp: the leader stays there and the puller brings the fights in.
         if (const auto camp = campSpot(PChar); camp && distance(PChar->loc.p, *camp) > kCampSpread)

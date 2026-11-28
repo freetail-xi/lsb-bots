@@ -192,15 +192,55 @@ inline auto windyLinkshell() -> std::string
     return settingOr<std::string>("bots.WINDY_LINKSHELL", std::string("Famiglia"));
 }
 
-// Idle Famiglia bots gather in this city's zones. bastok, sandoria, or windurst.
+// Idle Famiglia bots gather in this city's zones. bastok, sandoria, windurst, or jeuno.
 inline auto windyHome() -> std::string
 {
     return settingOr<std::string>("bots.WINDY_HOME", std::string("windurst"));
 }
 
+// Jeuno hunt group, Vanadiel's Harem. false leaves the other cohorts and the pool as they are.
+inline auto haremOn() -> bool
+{
+    return settingOr<bool>("bots.HAREM", false);
+}
+
+inline auto haremOnline() -> uint32
+{
+    return settingOr<uint32>("bots.HAREM_ONLINE", 18);
+}
+
+// Roster and linkshell size. Online stays HAREM_ONLINE.
+inline auto haremSize() -> uint32
+{
+    return settingOr<uint32>("bots.HAREM_SIZE", 25);
+}
+
+inline auto haremLinkshell() -> std::string
+{
+    return settingOr<std::string>("bots.HAREM_LINKSHELL", std::string("VanadielsHarem"));
+}
+
+// Idle Harem bots gather in this city's zones. jeuno, bastok, sandoria, or windurst.
+inline auto haremHome() -> std::string
+{
+    return settingOr<std::string>("bots.HAREM_HOME", std::string("jeuno"));
+}
+
+// Field NMs, long-respawn NMs, and era kings. false keeps ordinary camps.
+inline auto haremNmOn() -> bool
+{
+    return haremOn() && settingOr<bool>("bots.HAREM_NM", false);
+}
+
+// How many of the CITIZENS live in Lower Jeuno instead of CITIZEN_ZONE. 0 leaves every citizen where they are.
+inline auto citizenJeuno() -> uint32
+{
+    return settingOr<uint32>("bots.CITIZEN_JEUNO", 0);
+}
+
 inline auto anyCohortOn() -> bool
 {
-    return keyBotsOn() || jpBotsOn() || windyBotsOn();
+    return keyBotsOn() || jpBotsOn() || windyBotsOn() || haremOn();
 }
 
 inline auto cohortOn(const uint8 id) -> bool
@@ -213,6 +253,8 @@ inline auto cohortOn(const uint8 id) -> bool
             return jpBotsOn();
         case 3:
             return windyBotsOn();
+        case 4:
+            return haremOn();
         default:
             return false;
     }
@@ -989,6 +1031,7 @@ struct Bot
     bool                        keyBot{};        // Keystone group (cohort 1). Ignored while KEY_BOTS is off
     bool                        jpBot{};         // Yamato group (cohort 2). Ignored while JP_BOTS is off
     bool                        windyBot{};      // Famiglia (cohort 3). Ignored while WINDY_BOTS is off
+    bool                        haremBot{};      // Vanadiel's Harem (cohort 4). Ignored while HAREM is off
     bool                        keyDeclineNoted{}; // an alliance decline for not being a key bot is already logged this login
     timer::time_point           nextWander{};
     position_t                  leaderLast{};    // leader position last tick, to tell when they stop
@@ -1311,7 +1354,10 @@ void registerJpChar(uint32 charId);
 auto isJpChar(uint32 charId) -> bool;
 void registerWindyChar(uint32 charId);
 auto isWindyChar(uint32 charId) -> bool;
+void registerHaremChar(uint32 charId);
+auto isHaremChar(uint32 charId) -> bool;
 void flagKeyBots(std::vector<PoolEntry>& pool); // KEY_BOTS: flag rows up to KEY_BOTS_POOL. Never clears a flag
+void flagHarem(std::vector<PoolEntry>& pool);   // HAREM: flag women who can hunt, up to HAREM_SIZE. Never clears a flag
 
 // 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia. A switch that is off makes that group look like the pool.
 inline auto poolCohort(const uint32 charId) -> uint8
@@ -1327,6 +1373,10 @@ inline auto poolCohort(const uint32 charId) -> uint8
     if (windyBotsOn() && isWindyChar(charId))
     {
         return 3;
+    }
+    if (haremOn() && isHaremChar(charId))
+    {
+        return 4;
     }
     return 0;
 }
@@ -1345,6 +1395,10 @@ inline auto botCohort(const Bot& bot) -> uint8
     {
         return 3;
     }
+    if (haremOn() && bot.haremBot)
+    {
+        return 4;
+    }
     return 0;
 }
 
@@ -1357,12 +1411,13 @@ struct CityAreas
     uint8       count{};
 };
 
-inline auto cityAreas() -> const std::array<CityAreas, 3>&
+inline auto cityAreas() -> const std::array<CityAreas, 4>&
 {
-    static constexpr std::array<CityAreas, 3> cities{ {
+    static constexpr std::array<CityAreas, 4> cities{ {
         { "bastok", 235, { 235, 234, 236, 237, 0 }, 4 },       // Markets, Mines, Port, Metalworks
         { "sandoria", 230, { 230, 231, 232, 233, 0 }, 4 },     // Southern, Northern, Port, Chateau
         { "windurst", 241, { 241, 238, 239, 240, 242 }, 5 },   // Woods, Waters, Walls, Port, Heavens Tower
+        { "jeuno", 245, { 245, 243, 244, 246, 0 }, 4 },        // Lower, Ru'Lude, Upper, Port
     } };
     return cities;
 }
@@ -1408,6 +1463,10 @@ inline auto cohortHomeName(const uint8 id) -> std::string
             name     = windyHome();
             fallback = "windurst";
             break;
+        case 4:
+            name     = haremHome();
+            fallback = "jeuno";
+            break;
         default:
             return {};
     }
@@ -1452,6 +1511,8 @@ inline auto cohortWord(const uint8 id) -> const char*
             return "yamato";
         case 3:
             return "famiglia";
+        case 4:
+            return "harem";
         default:
             return nullptr;
     }
@@ -1468,6 +1529,8 @@ inline auto cohortTitle(const uint8 id) -> const char*
             return "Yamato";
         case 3:
             return "Famiglia";
+        case 4:
+            return "Vanadiel's Harem";
         default:
             return nullptr;
     }
@@ -1483,6 +1546,8 @@ inline auto cohortShell(const uint8 id) -> std::string
             return jpLinkshell();
         case 3:
             return windyLinkshell();
+        case 4:
+            return haremLinkshell();
         default:
             return {};
     }
@@ -1498,6 +1563,8 @@ inline auto cohortOnlineCap(const uint8 id) -> uint32
             return jpBotsOnline();
         case 3:
             return windyBotsOnline();
+        case 4:
+            return haremOnline();
         default:
             return 0;
     }
@@ -1513,6 +1580,8 @@ inline auto cohortColor(const uint8 id) -> uint16
             return 0xC218; // Yamato
         case 3:
             return 0x6008; // Famiglia
+        case 4:
+            return 0xD14A; // Harem
         default:
             return 0;
     }
@@ -1529,6 +1598,8 @@ inline auto cohortCensus(const uint8 id) -> const char*
             return "jp bots";
         case 3:
             return "famiglia bots";
+        case 4:
+            return "harem bots";
         default:
             return nullptr;
     }
@@ -1551,6 +1622,10 @@ inline constexpr const char* kWindyVoice =
     "You are a Tarutaru who grew up on too many mob-family dramas. Talk about the family, loyalty, respect, sit-downs and favours. "
     "Give rivals a nickname. You are dramatically touchy when someone disrespects you, and you are three feet tall and very polite to Windurst's guards.";
 
+inline constexpr const char* kHaremVoice =
+    "You are in Vanadiel's Harem, a close all-woman crew that lives for notorious monsters. "
+    "Trade spawn rumours with the shell, boast when the claim was yours, and leave a mob a real hunter already claimed.";
+
 inline auto cohortVoice(const Bot& bot) -> const char*
 {
     switch (botCohort(bot))
@@ -1559,6 +1634,8 @@ inline auto cohortVoice(const Bot& bot) -> const char*
             return kJpVoice;
         case 3:
             return kWindyVoice;
+        case 4:
+            return kHaremVoice;
         default:
             return nullptr;
     }
@@ -1581,12 +1658,13 @@ struct CohortRow
     bool        japanese{};
 };
 
-inline auto cohortRows() -> std::array<CohortRow, 3>
+inline auto cohortRows() -> std::array<CohortRow, 4>
 {
     return { {
         { 1, "keystone", "Keystone", "key bots", keyBotsOn(), keyBotsOnline(), keyLinkshell(), cohortHomeName(1), cohortColor(1), nullptr, false, false },
         { 2, "yamato", "Yamato", "jp bots", jpBotsOn(), jpBotsOnline(), jpLinkshell(), cohortHomeName(2), cohortColor(2), kJpVoice, true, true },
         { 3, "famiglia", "Famiglia", "famiglia bots", windyBotsOn(), windyBotsOnline(), windyLinkshell(), cohortHomeName(3), cohortColor(3), kWindyVoice, true, false },
+        { 4, "harem", "Vanadiel's Harem", "harem bots", haremOn(), haremOnline(), haremLinkshell(), cohortHomeName(4), cohortColor(4), kHaremVoice, false, false },
     } };
 }
 
@@ -1595,6 +1673,22 @@ auto cohortLoginPlace(uint8 cohort) -> std::optional<Place>;
 auto cohortGathered(uint8 cohort, xi::ZoneId zone) -> bool; // standing where idle members of this cohort meet
 void noteCohortReturn(const Bot& bot, CCharEntity* PChar);  // a party zoned back into its home city
 auto cityGroupLine(xi::ZoneId zone) -> std::string;         // one line for a citizen of that city, or empty
+void bindCitizenHomes(const std::vector<PoolEntry>& pool);  // which citizens live in Jeuno
+auto citizenHomeZone(uint32 charId) -> xi::ZoneId;
+
+// bot_harem.cpp. HAREM_NM off: none of this runs.
+void haremTick(sol::state& lua, timer::time_point tick); // era kings, window deaths, hunts whose leader is gone
+auto haremHear(std::vector<Bot>& online, uint32 hearer, const std::string& from, const std::string& text) -> bool;
+void haremJudge(const std::string& from, bool yes);      // the party brain's hunt_yes / hunt_no
+auto haremAccepted(uint32 leader, const std::string& name) -> bool; // yes to this leader, so her invite skips the level band
+auto haremExpects(uint32 charId) -> bool;                // a join request during the ask is a yes
+void haremMarkYes(uint32 leader, uint32 charId);         // that join counts as yes on this leader's ask
+void haremHoldRoom(uint32 charId, const std::string& name); // kick sent; the invite waits for 5 members
+auto haremRoomWaiting(uint32 charId, const std::string& name) -> bool;
+auto haremRoomWaitOver(uint32 charId) -> bool;           // that wait has reached 10 seconds
+void haremClearRoom(uint32 charId);
+auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, bool attacked) -> bool;
+void askHuntReply(const std::string& from, const std::string& text); // party brain: does this tell mean yes
 void loadDiary(Bot& bot);                  // the column loadPool read, onto this bot
 void noteEvent(Bot& bot, std::string fact); // one short line, newest last, saved to bot_pool.diary
 auto recentEvents(const Bot& bot) -> std::string; // newest 2-3 lines for the prompt; empty when there are none
@@ -2022,17 +2116,21 @@ auto offersPearls(const Bot& bot) -> bool;
 auto offersKeystone(const Bot& bot) -> bool;
 auto offersYamato(const Bot& bot) -> bool;
 auto offersFamiglia(const Bot& bot) -> bool;
+auto offersHarem(const Bot& bot) -> bool;
 auto linkshellPlayers() -> std::vector<std::string>;
 auto keystonePlayers() -> std::vector<std::string>;
 auto yamatoPlayers() -> std::vector<std::string>;
 auto famigliaPlayers() -> std::vector<std::string>;
+auto haremPlayers() -> std::vector<std::string>;
 auto wearsKeystone(const CCharEntity* PChar) -> bool;
 auto wearsYamato(const CCharEntity* PChar) -> bool;
 auto wearsFamiglia(const CCharEntity* PChar) -> bool;
+auto wearsHarem(const CCharEntity* PChar) -> bool;
 auto wearsCohortShell(const CCharEntity* PChar, uint8 cohort) -> bool;
 auto keystoneSecondSlot(const CCharEntity* PChar) -> bool; // Keystone is equipped in linkshell slot 2
 auto yamatoSecondSlot(const CCharEntity* PChar) -> bool;   // Yamato is equipped in linkshell slot 2
 auto famigliaSecondSlot(const CCharEntity* PChar) -> bool; // Famiglia is equipped in linkshell slot 2
+auto haremSecondSlot(const CCharEntity* PChar) -> bool;    // Harem is equipped in linkshell slot 2
 void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
 void retryCohortPearl(Bot& bot, sol::state& lua); // census: one more handout if this key or JP bot is not wearing its pearl
 

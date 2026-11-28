@@ -524,6 +524,11 @@ void formAlliance(const uint8 cohort, Bot& holder, std::vector<Bot>& online, Pac
 
 void cohortPass(const uint8 cohort, std::vector<Bot>& online, PacketSystem& packets, const timer::time_point tick)
 {
+    // gClock is Keystone, Yamato, and Famiglia. Cohort 4 hunts NMs and must not walk Sky, Sea, or Dynamis.
+    if (cohort >= std::size(gClock))
+    {
+        return;
+    }
     auto& clock = gClock[cohort];
     if (clock.next != timer::time_point{} && tick < clock.next)
     {
@@ -567,7 +572,7 @@ void keyAllianceTick(std::vector<Bot>& online, PacketSystem& packets, const time
     }
     for (const auto& row : cohortRows())
     {
-        if (row.on)
+        if (row.on && row.id < std::size(gClock))
         {
             cohortPass(row.id, online, packets, tick);
         }
@@ -576,12 +581,31 @@ void keyAllianceTick(std::vector<Bot>& online, PacketSystem& packets, const time
 
 auto keyAllianceGather(const Bot& bot, CCharEntity* PChar) -> bool
 {
-    if (!keyAllianceOn() || PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->m_PAlliance == nullptr)
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->m_PAlliance == nullptr)
     {
         return false;
     }
     const auto cohort = botCohort(bot);
     if (cohort == 0)
+    {
+        return false;
+    }
+    // A Harem alliance follows the hunt leader. Her own party keeps the NM walk.
+    if (cohort == 4)
+    {
+        if (!haremNmOn())
+        {
+            return false;
+        }
+        auto* PMain = PChar->PParty->m_PAlliance->getMainParty();
+        if (PMain == nullptr || PMain == PChar->PParty)
+        {
+            return false;
+        }
+        auto* PLead = dynamic_cast<CCharEntity*>(PMain->GetLeader());
+        return PLead != nullptr && isPoolChar(PLead->id) && poolCohort(PLead->id) == 4;
+    }
+    if (!keyAllianceOn())
     {
         return false;
     }
@@ -596,11 +620,15 @@ auto keyAllianceGather(const Bot& bot, CCharEntity* PChar) -> bool
 
 auto keyAllianceAccepts(const Bot& bot, const uint32 fromId) -> bool
 {
+    const auto cohort = botCohort(bot);
+    if (cohort == 4)
+    {
+        return haremNmOn() && isPoolChar(fromId) && poolCohort(fromId) == 4;
+    }
     if (!keyAllianceOn() || !isPoolChar(fromId))
     {
         return false;
     }
-    const auto cohort = botCohort(bot);
     return cohort != 0 && poolCohort(fromId) == cohort;
 }
 
