@@ -769,6 +769,99 @@ auto shopSells(const uint16 itemId) -> bool
     return itemId != 0 && gByItem.contains(itemId);
 }
 
+auto shopGilBudget(CCharEntity* PChar) -> uint32
+{
+    return budgetOf(PChar);
+}
+
+auto cheapestShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint16& zone, bool& open) -> bool
+{
+    price = 0;
+    zone  = 0;
+    open  = false;
+    if (PChar == nullptr || itemId == 0)
+    {
+        return false;
+    }
+    const auto it = gByItem.find(itemId);
+    if (it == gByItem.end())
+    {
+        return false;
+    }
+
+    bool found     = false;
+    bool foundOpen = false;
+    int  bestScore = 0;
+    for (const auto& shelf : it->second)
+    {
+        const auto& offer  = shops::kOffers[shelf.offer];
+        const auto& vendor = shops::kVendors[shelf.vendor];
+        if (!rankOk(PChar, offer) || offer.price == 0)
+        {
+            continue;
+        }
+        const bool now = openNow(vendor);
+        if (foundOpen && !now)
+        {
+            continue;
+        }
+        const auto score  = vendorScore(PChar, vendor);
+        const bool better = !found || (now && !foundOpen) || (now == foundOpen && (offer.price < price || (offer.price == price && score < bestScore)));
+        if (!better)
+        {
+            continue;
+        }
+        found     = true;
+        foundOpen = now;
+        price     = offer.price;
+        zone      = vendor.zone;
+        open      = now;
+        bestScore = score;
+    }
+    return found;
+}
+
+// Same vendor shopForSupplies picks for a single item: lowest vendorScore among open shelves, then the lower price.
+// A price of 0 is kept so the caller can reject it; shopForSupplies would select that vendor and then buy nothing.
+auto supplyShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint16& zone) -> bool
+{
+    price = 0;
+    zone  = 0;
+    if (PChar == nullptr || itemId == 0)
+    {
+        return false;
+    }
+
+    bool   found     = false;
+    int    bestScore = 0;
+    uint32 bestPrice = 0;
+    uint16 bestZone  = 0;
+    for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
+    {
+        const auto& row   = shops::kVendors[vendor];
+        const auto* offer = offerOn(row, itemId);
+        if (offer == nullptr || !rankOk(PChar, *offer) || !openNow(row))
+        {
+            continue;
+        }
+        const auto score = vendorScore(PChar, row);
+        if (!found || score < bestScore || (score == bestScore && offer->price < bestPrice))
+        {
+            found     = true;
+            bestScore = score;
+            bestPrice = offer->price;
+            bestZone  = row.zone;
+        }
+    }
+    if (!found)
+    {
+        return false;
+    }
+    price = bestPrice;
+    zone  = bestZone;
+    return true;
+}
+
 auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const uint16 preferBait) -> bool
 {
     if (!shoppingOn() || PChar == nullptr || bot.shop)

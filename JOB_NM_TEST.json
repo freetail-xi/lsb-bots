@@ -1,0 +1,21 @@
+{
+  "name": "natural-magic",
+  "note": "Before the run: NATURAL_MAGIC on, FRESH_START off, PLAYER_ITEMS off, BOT_PARTIES off. One white mage at level 5 or higher, unpartied, not a citizen, idle (no activity), with no Cure spell, and gil above SHOP_GIL_RESERVE plus the scroll (Cure is 67 or 68; the example reserve is 1000). The first idle tick starts the shop trip and logs that trip's zone on the wants-scroll line. The bot walks the existing shop trip, uses the scroll, and the learn line follows. A blue mage instead logs that blue magic waits, and is not this test.",
+  "vars": {},
+  "steps": [
+    {
+      "name": "a bot wants a scroll from a vendor",
+      "do": "server_log",
+      "expect": "bots: .+ wants scroll .+ \\(.+\\)",
+      "timeout": 900,
+      "on_fail": "stop"
+    },
+    {
+      "name": "the bot learns the spell from the scroll",
+      "do": "server_log",
+      "expect": "bots: .+ learns .+",
+      "timeout": 900,
+      "on_fail": "stop"
+    }
+  ]
+}

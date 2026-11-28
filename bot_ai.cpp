@@ -20,7 +20,9 @@
 #include "data/enums/skill_type.h"
 
 #include "map/ai/ai_container.h"
+#include "map/ai/controllers/player_controller.h"
 #include "map/ai/helpers/pathfind.h"
+#include "map/ai/states/item_state.h"
 #include "map/autotranslate.h"
 #include "map/alliance.h"
 #include "map/entities/char_entity.h"
@@ -83,6 +85,7 @@
 #include <string_view>
 #include <cstddef>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -7743,10 +7746,677 @@ auto takeAmmo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     return false;
 }
 
+// A scroll item teaches one spell. Built once spells and items are loaded. Empty until then, and tried again.
+struct ScrollBook
+{
+    struct Row
+    {
+        uint16 spell{};
+        uint16 item{};
+    };
+
+    std::vector<Row>                   rows;
+    std::unordered_map<uint16, uint16> spellByItem;
+};
+
+auto scrollItemFor(CSpell* PSpell) -> uint16
+{
+    if (PSpell == nullptr)
+    {
+        return 0;
+    }
+    const auto& name = PSpell->getName();
+    if (name.empty())
+    {
+        return 0;
+    }
+    auto hyphen = name;
+    for (auto& ch : hyphen)
+    {
+        if (ch == '_')
+        {
+            ch = '-';
+        }
+    }
+    const std::string keys[] = {
+        "scroll_of_" + name,
+        "scroll_of_" + hyphen,
+        name + "_schema",
+        name + "_pact",
+        "plate_of_" + hyphen,
+    };
+    for (const auto& key : keys)
+    {
+        const auto id = xi::items::lookupIdByName(key);
+        if (!id)
+        {
+            continue;
+        }
+        const auto* PItem = xi::items::lookup(*id);
+        if (PItem == nullptr || !PItem->hasFlag(xi::ItemFlag::Scroll) || PItem->hasFlag(xi::ItemFlag::Exclusive))
+        {
+            continue;
+        }
+        return *id;
+    }
+    return 0;
+}
+
+auto scrollBook() -> const ScrollBook&
+{
+    static ScrollBook book;
+    static bool       ready = false;
+    if (ready)
+    {
+        return book;
+    }
+    ScrollBook built;
+    for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
+    {
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
+        if (PSpell == nullptr)
+        {
+            continue;
+        }
+        const auto group = PSpell->getSpellGroup();
+        if (group == SPELLGROUP_NONE || group == SPELLGROUP_TRUST || group == SPELLGROUP_BLUE)
+        {
+            continue;
+        }
+        const auto item = scrollItemFor(PSpell);
+        if (item == 0)
+        {
+            continue;
+        }
+        built.rows.push_back(ScrollBook::Row{ id, item });
+        built.spellByItem.emplace(item, id);
+    }
+    if (!built.rows.empty())
+    {
+        book  = std::move(built);
+        ready = true;
+    }
+    return book;
+}
+
+// Merit, addendum, and unbridled spells are not on a scroll the bot can read yet.
+auto jobCanCast(CCharEntity* PChar, CSpell* PSpell) -> bool
+{
+    if (PChar == nullptr || PSpell == nullptr)
+    {
+        return false;
+    }
+    const auto req = PSpell->getRequirements();
+    if ((req & (SPELLREQ_MERIT | SPELLREQ_ADDENDUM_BLACK | SPELLREQ_ADDENDUM_WHITE | SPELLREQ_TABULA_RASA | SPELLREQ_UNBRIDLED_LEARNING)) != 0)
+    {
+        return false;
+    }
+    const auto fits = [&](const xi::Job job, const uint8 level)
+    {
+        if (job == xi::Job::NONE || level == 0)
+        {
+            return false;
+        }
+        const auto need = PSpell->getJob(job);
+        return need > 0 && need <= level;
+    };
+    if (fits(PChar->GetMJob(), PChar->GetMLevel()))
+    {
+        return true;
+    }
+    if ((req & SPELLREQ_MAIN_JOB_ONLY) != 0)
+    {
+        return false;
+    }
+    return fits(PChar->GetSJob(), PChar->GetSLevel());
+}
+
+// 0 is the role's own kit. 1 is a cure, an enfeeble, or a nuke for someone else. 2 is the rest.
+auto scrollTier(CSpell* PSpell, const xi::Job job) -> uint8
+{
+    const bool cure  = PSpell->isCure();
+    const bool enf   = PSpell->isDebuff();
+    const bool nuke  = PSpell->dealsDamage();
+    const auto group = PSpell->getSpellGroup();
+    const auto skill = PSpell->getSkillType();
+    bool       own   = false;
+    switch (job)
+    {
+        case xi::Job::WHM:
+        case xi::Job::SCH:
+            own = cure;
+            break;
+        case xi::Job::RDM:
+            own = enf;
+            break;
+        case xi::Job::BLM:
+            own = nuke && skill == xi::SkillType::ElementalMagic;
+            break;
+        case xi::Job::BRD:
+            own = group == SPELLGROUP_SONG;
+            break;
+        case xi::Job::SMN:
+            own = group == SPELLGROUP_SUMMONING;
+            break;
+        case xi::Job::GEO:
+            own = group == SPELLGROUP_GEOMANCY;
+            break;
+        case xi::Job::NIN:
+            own = group == SPELLGROUP_NINJUTSU;
+            break;
+        case xi::Job::PLD:
+        case xi::Job::RUN:
+            own = cure || skill == xi::SkillType::DivineMagic;
+            break;
+        default:
+            break;
+    }
+    if (own)
+    {
+        return 0;
+    }
+    if (cure || enf || nuke)
+    {
+        return 1;
+    }
+    return 2;
+}
+
+void noteScroll(Bot& bot, CSpell* PSpell, const uint16 zone, const timer::time_point tick)
+{
+    const auto id = static_cast<uint16>(PSpell->getID());
+    if (bot.scrollNoted == id && bot.scrollNotedAt != timer::time_point{} && tick < bot.scrollNotedAt + std::chrono::hours(1))
+    {
+        return;
+    }
+    bot.scrollNoted   = id;
+    bot.scrollNotedAt = tick;
+    ShowInfoFmt("bots: {} wants scroll {} ({})", bot.name, prettyName(PSpell->getName()), zonePlaceName(static_cast<xi::ZoneId>(zone)));
+}
+
+namespace
+{
+
+auto scrollSkipped(const Bot& bot, const uint16 item, const timer::time_point tick) -> bool
+{
+    if (item == 0)
+    {
+        return false;
+    }
+    for (std::size_t i = 0; i < kScrollSkip; ++i)
+    {
+        if (bot.scrollSkip[i] == item && bot.scrollSkipAt[i] != timer::time_point{} && tick < bot.scrollSkipAt[i])
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void rememberScrollSkip(Bot& bot, const uint16 item, const timer::time_point tick)
+{
+    if (item == 0)
+    {
+        return;
+    }
+    const auto until = tick + std::chrono::minutes(5);
+    int        slot  = -1;
+    for (std::size_t i = 0; i < kScrollSkip; ++i)
+    {
+        const bool live = bot.scrollSkip[i] != 0 && bot.scrollSkipAt[i] != timer::time_point{} && tick < bot.scrollSkipAt[i];
+        if (live && bot.scrollSkip[i] == item)
+        {
+            bot.scrollSkipAt[i] = until;
+            return;
+        }
+        if (!live && slot < 0)
+        {
+            slot = static_cast<int>(i);
+        }
+    }
+    if (slot < 0)
+    {
+        slot = 0;
+        for (std::size_t i = 1; i < kScrollSkip; ++i)
+        {
+            if (bot.scrollSkipAt[i] < bot.scrollSkipAt[static_cast<std::size_t>(slot)])
+            {
+                slot = static_cast<int>(i);
+            }
+        }
+    }
+    bot.scrollSkip[static_cast<std::size_t>(slot)]   = item;
+    bot.scrollSkipAt[static_cast<std::size_t>(slot)] = until;
+}
+
+// The scroll taught the spell. Drop the want that was farming or buying copies of it.
+void releaseScrollFarm(Bot& bot, const uint16 item, const timer::time_point tick)
+{
+    if (item == 0)
+    {
+        return;
+    }
+    if (bot.farmItem == item)
+    {
+        if (bot.activity == Activity::Farm)
+        {
+            stopActivity(bot, tick, "scroll known");
+        }
+        else
+        {
+            bot.farmItem = 0;
+            bot.farmGoal = 0;
+        }
+    }
+    if (bot.wantedItem == item)
+    {
+        bot.wantedItem = 0;
+    }
+    if (bot.wantItem == item)
+    {
+        bot.wantItem   = 0;
+        bot.wantRecipe = 0;
+    }
+}
+
+void forgetKnownScrolls(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    const auto& book   = scrollBook();
+    const uint16 ids[] = { bot.farmItem, bot.wantedItem, bot.wantItem };
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        const auto item = ids[i];
+        if (item == 0)
+        {
+            continue;
+        }
+        bool earlier = false;
+        for (std::size_t j = 0; j < i; ++j)
+        {
+            if (ids[j] == item)
+            {
+                earlier = true;
+                break;
+            }
+        }
+        if (earlier)
+        {
+            continue;
+        }
+        const auto found = book.spellByItem.find(item);
+        if (found == book.spellByItem.end() || charutils::hasSpell(PChar, found->second) == 0)
+        {
+            continue;
+        }
+        releaseScrollFarm(bot, item, tick);
+    }
+}
+
+// Engaged, claimed by a mob, or a mob already swinging at this bot. A fresh aggro can set the battle target before hate does.
+auto scrollThreatened(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (PChar->PAI != nullptr && (PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr))
+    {
+        return true;
+    }
+    if (PChar->PNotorietyContainer != nullptr)
+    {
+        for (auto* entity : *PChar->PNotorietyContainer)
+        {
+            if (entity == nullptr || entity->isDead())
+            {
+                continue;
+            }
+            if (entity->GetBattleTarget() == PChar)
+            {
+                return true;
+            }
+            if (entity->objtype == TYPE_MOB)
+            {
+                const auto* PMob = static_cast<const CMobEntity*>(entity);
+                if (PMob->m_OwnerID.isSet() && PMob->m_OwnerID.UniqueNo == PChar->id)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if (PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    bool hit = false;
+    PChar->loc.zone->ForEachMob(
+        [&](CMobEntity* PMob)
+        {
+            if (hit || PMob == nullptr || PMob->isDead())
+            {
+                return;
+            }
+            if (PMob->GetBattleTarget() == PChar || (PMob->m_OwnerID.isSet() && PMob->m_OwnerID.UniqueNo == PChar->id))
+            {
+                hit = true;
+            }
+        });
+    return hit;
+}
+
+// The use would be refused for every item: another state still owns the bot, or the cast lock has not opened.
+auto scrollUseBlocked(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PAI == nullptr || !PChar->PAI->CanChangeState())
+    {
+        return true;
+    }
+    auto* PController = dynamic_cast<CPlayerController*>(PChar->PAI->GetController());
+    return PController != nullptr && !PController->canAct();
+}
+
+} // namespace
+
+// One missing spell. A scroll the vendor the bot would actually walk to sells, and that the bot can pay for, comes first.
+// Then a drop, then a scroll to save for. A trip that does not start yields to the next scroll.
+auto considerScrolls(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    forgetKnownScrolls(bot, PChar, tick);
+    const auto& book = scrollBook();
+    if (book.rows.empty())
+    {
+        return false;
+    }
+
+    constexpr uint8 kBuy  = 0;
+    constexpr uint8 kFarm = 1;
+    constexpr uint8 kSave = 2;
+    struct Pick
+    {
+        uint16 spell{};
+        uint16 item{};
+        uint8  tier{ 255 };
+        uint8  source{ 255 };
+        uint32 price{ 0xFFFFFFFFu };
+        uint16 zone{};
+    };
+    const auto budget = shopGilBudget(PChar);
+    const auto job    = PChar->GetMJob();
+    std::vector<Pick> picks;
+    for (const auto& row : book.rows)
+    {
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(row.spell));
+        if (PSpell == nullptr || charutils::hasSpell(PChar, row.spell) || !jobCanCast(PChar, PSpell))
+        {
+            continue;
+        }
+        if (charutils::getItemCount(PChar, row.item) > 0)
+        {
+            continue;
+        }
+        uint32     tripPrice = 0;
+        uint16     tripZone  = 0;
+        const bool trip      = supplyShelf(PChar, row.item, tripPrice, tripZone);
+        uint32     cheap     = 0;
+        uint16     cheapZone = 0;
+        bool       open      = false;
+        const bool sold      = cheapestShelf(PChar, row.item, cheap, cheapZone, open);
+        static_cast<void>(open);
+        Pick       cand{ row.spell, row.item, scrollTier(PSpell, job), 255, 0xFFFFFFFFu, 0 };
+        if (trip && tripPrice > 0 && tripPrice <= budget)
+        {
+            cand.source = kBuy;
+            cand.price  = tripPrice;
+            cand.zone   = tripZone;
+        }
+        else if (!sold && canFarmItem(PChar, row.item))
+        {
+            cand.source = kFarm;
+        }
+        else if (sold)
+        {
+            cand.source = kSave;
+            cand.price  = cheap;
+            cand.zone   = cheapZone;
+        }
+        else
+        {
+            continue;
+        }
+        picks.push_back(cand);
+    }
+    if (picks.empty())
+    {
+        return false;
+    }
+    // Something the bot can get now beats a scroll it has to save for. Among those, the role's spells, then the cheaper one.
+    std::sort(picks.begin(), picks.end(), [kSave](const Pick& a, const Pick& b)
+    {
+        const bool aNow = a.source < kSave;
+        const bool bNow = b.source < kSave;
+        if (aNow != bNow)
+        {
+            return aNow;
+        }
+        if (a.tier != b.tier)
+        {
+            return a.tier < b.tier;
+        }
+        if (a.source != b.source)
+        {
+            return a.source < b.source;
+        }
+        if (a.price != b.price)
+        {
+            return a.price < b.price;
+        }
+        return a.spell < b.spell;
+    });
+
+    Pick save{};
+    bool haveSave = false;
+    for (const auto& cand : picks)
+    {
+        if (cand.source == kSave)
+        {
+            if (!haveSave)
+            {
+                save     = cand;
+                haveSave = true;
+            }
+            continue;
+        }
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(cand.spell));
+        if (PSpell == nullptr)
+        {
+            continue;
+        }
+        if (takeItem(bot, packets, PChar, cand.item, 1, false, tick, 0) != Take::Started)
+        {
+            // A failed farm leaves the want set. Drop it so the next scroll is not stuck behind this one.
+            if (bot.wantItem == cand.item)
+            {
+                bot.wantItem   = 0;
+                bot.wantRecipe = 0;
+            }
+            if (bot.wantedItem == cand.item)
+            {
+                bot.wantedItem = 0;
+            }
+            continue;
+        }
+        // The line names the vendor the walk just chose. A farm trip does not use it.
+        if (cand.source == kBuy && bot.shop)
+        {
+            noteScroll(bot, PSpell, static_cast<uint16>(bot.shop->zone), tick);
+        }
+        return true;
+    }
+    if (haveSave)
+    {
+        if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(save.spell)); PSpell != nullptr)
+        {
+            noteScroll(bot, PSpell, save.zone, tick);
+        }
+    }
+    return false;
+}
+
+// The scroll is already in the bag. Use it, the same item packet a player sends.
+// Stand only while that item state is still running and nothing is fighting the bot.
+auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!naturalMagicOn() || PChar == nullptr || bot.citizen)
+    {
+        return false;
+    }
+    forgetKnownScrolls(bot, PChar, tick);
+    if (bot.learnSpell != 0)
+    {
+        if (charutils::hasSpell(PChar, bot.learnSpell))
+        {
+            if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(bot.learnSpell)); PSpell != nullptr)
+            {
+                ShowInfoFmt("bots: {} learns {}", bot.name, prettyName(PSpell->getName()));
+            }
+            releaseScrollFarm(bot, bot.learnItem, tick);
+            bot.learnSpell = 0;
+            bot.learnItem  = 0;
+            bot.learnSent  = {};
+            return false;
+        }
+        const bool reading = PChar->PAI != nullptr && PChar->PAI->IsCurrentState<CItemState>();
+        const bool threat  = scrollThreatened(PChar);
+        if (reading && !threat)
+        {
+            if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+            {
+                PChar->PAI->PathFind->Clear();
+            }
+            return true;
+        }
+        // The read ended, or a fight started. Stop holding. A fight does not burn the scroll; a finished miss does.
+        const auto item = bot.learnItem;
+        bot.learnSpell  = 0;
+        bot.learnItem   = 0;
+        if (threat)
+        {
+            return false;
+        }
+        rememberScrollSkip(bot, item, tick);
+    }
+    else if (bot.learnSent != timer::time_point{} && tick < bot.learnSent)
+    {
+        return false;
+    }
+    if (PChar->isDead() || PChar->status != xi::Status::Normal || PChar->PAI == nullptr || PChar->PAI->IsEngaged() || PChar->isInEvent() ||
+        PChar->PAI->IsCurrentState<CItemState>() || charZoning(PChar) || errandBusy(bot) || PChar->isMounted() || bot.mission || bot.hourglass ||
+        bot.order)
+    {
+        return false;
+    }
+
+    const auto& book = scrollBook();
+    auto*       PBag = PChar->getStorage(xi::Container::Inventory);
+    if (PBag == nullptr || book.spellByItem.empty())
+    {
+        return false;
+    }
+    struct Cand
+    {
+        uint16 spell{};
+        uint16 item{};
+        uint8  tier{};
+    };
+    std::vector<Cand> cands;
+    const auto        job = PChar->GetMJob();
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* PItem = PBag->GetItem(slot);
+        if (PItem == nullptr || PItem->isBusy() || scrollSkipped(bot, PItem->getID(), tick))
+        {
+            continue;
+        }
+        const auto found = book.spellByItem.find(PItem->getID());
+        if (found == book.spellByItem.end())
+        {
+            continue;
+        }
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(found->second));
+        if (PSpell == nullptr || charutils::hasSpell(PChar, found->second) || !jobCanCast(PChar, PSpell))
+        {
+            continue;
+        }
+        if (!spell::CanUseSpell(PChar, PSpell))
+        {
+            // jobCanCast allowed it and the server will not. Remember it so the next scroll is read.
+            rememberScrollSkip(bot, PItem->getID(), tick);
+            continue;
+        }
+        cands.push_back(Cand{ found->second, PItem->getID(), scrollTier(PSpell, job) });
+    }
+    if (cands.empty())
+    {
+        return false;
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b)
+    {
+        if (a.tier != b.tier)
+        {
+            return a.tier < b.tier;
+        }
+        return a.spell < b.spell;
+    });
+    if (scrollThreatened(PChar))
+    {
+        return false;
+    }
+    if (scrollUseBlocked(PChar))
+    {
+        // Not this scroll's fault. The same one is tried again once the bot can act.
+        bot.learnSent = tick + std::chrono::minutes(5);
+        return false;
+    }
+    if (PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+    for (const auto& cand : cands)
+    {
+        if (scrollSkipped(bot, cand.item, tick))
+        {
+            continue;
+        }
+        if (scrollUseBlocked(PChar))
+        {
+            bot.learnSent = tick + std::chrono::minutes(5);
+            return false;
+        }
+        if (!useItem(bot, packets, cand.item, PChar) || !PChar->PAI->IsCurrentState<CItemState>())
+        {
+            // The server refused this scroll (check failed, or the item is locked). Leave the rest of the bag usable.
+            rememberScrollSkip(bot, cand.item, tick);
+            continue;
+        }
+        bot.learnSpell = cand.spell;
+        bot.learnItem  = cand.item;
+        bot.learnSent  = tick;
+        return true;
+    }
+    return false;
+}
+
 // Once per five minutes, and only while this bot is idle. One trip at a time, so a missing piece never stalls it.
 auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
-    if (!playerItemsOn() || PChar == nullptr || PChar->PParty != nullptr || bot.citizen || bot.bag || bot.bagSeek != 0)
+    const bool items = playerItemsOn();
+    const bool magic = naturalMagicOn();
+    if ((!items && !magic) || PChar == nullptr || PChar->PParty != nullptr || bot.citizen || bot.bag || bot.bagSeek != 0)
     {
         return false;
     }
@@ -7773,6 +8443,12 @@ auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         }
         bot.wantItem   = 0;
         bot.wantRecipe = 0;
+    }
+
+    // NATURAL_MAGIC on its own still looks for a scroll. Gear, ammo, and medicine stay behind PLAYER_ITEMS.
+    if (!items)
+    {
+        return considerScrolls(bot, packets, PChar, tick);
     }
 
     uint16 plan[16]{};
@@ -7879,6 +8555,10 @@ auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
                 noteNoSource(bot, item, whyNone(false), tick);
             }
         }
+    }
+    if (magic && considerScrolls(bot, packets, PChar, tick))
+    {
+        return true;
     }
     return false;
 }
@@ -10376,9 +11056,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A free bot buys supplies or sells loot before it picks another activity. A party never reaches this.
         if (PChar->PParty == nullptr && !bot.citizen)
         {
+            // A scroll already in the bag is read before another trip. The bot stands only while that item state runs.
+            if (readScroll(bot, packets, PChar, tick))
+            {
+                return;
+            }
             // Idle, and at most once per five minutes: one vendor, synth, gather, or hunt. Real players still come first
-            // inside those trips. A miss here does not stop the hunt below.
-            if (playerItemsOn() && considerWants(bot, packets, PChar, tick))
+            // inside those trips. A miss here does not stop the hunt below. NATURAL_MAGIC adds a scroll to that list.
+            if ((playerItemsOn() || naturalMagicOn()) && considerWants(bot, packets, PChar, tick))
             {
                 if (bot.shop)
                 {
@@ -10431,6 +11116,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 {
                     return;
                 }
+            }
+            // A scroll bought on this tick is read before a hunt starts walking.
+            if (readScroll(bot, packets, PChar, tick))
+            {
+                return;
             }
         }
 
