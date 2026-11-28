@@ -22,7 +22,8 @@ xi.settings.bots =
     -- Bots begin as new players. false: nothing in this switch runs, and the keys below win.
     -- true forces the player way, whatever those keys say: no creation at the pool level,
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
-    -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, LIMIT_BREAKS, MOVE_MISSIONS, MOVE_TOUCH, and MOVE_WARPS treated as on.
+    -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, LIMIT_BREAKS, MOVE_MISSIONS, MOVE_TOUCH, MOVE_WARPS,
+    -- and ENDGAME_WAKE treated as on.
     -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
     -- NATURAL_MAGIC is forced on. The character wipe is fresh-start-reset.sql, run by hand
     -- with the map stopped. Citizens (the CITIZENS lowest char ids) are not in that wipe.
@@ -177,6 +178,12 @@ xi.settings.bots =
     LOOT_PASS            = false, -- A bot passes one treasure slot a tick while a real player shares its pool. false leaves passes as they are
     LOOT_AFTER_PASS      = false, -- Once every real player in the pool has passed, one bot may lot a drop it wants. false keeps that as a pass
     ALLIANCE             = false, -- A bot party may join a real player's alliance and stay when that player leaves. false rewrites the invite into a party invite
+    -- Cohort endgame stays asleep until six members of that cohort are at the duty's level.
+    -- The count is char_stats and char_jobs, not the card. false: nothing here runs.
+    -- FRESH_START forces this on. SKY, SEA, DYNAMIS, DYNA_HOURGLASS, KEY_ALLIANCE, and HAREM_NM
+    -- stay the master off switches: a duty that is false does not run. A member below the
+    -- duty's level is not pulled into that zone. KEY_BOTS_POOL does not fill while this is on.
+    ENDGAME_WAKE         = false,
     SKY                  = false, -- Follow that alliance's leader into Hall of the Gods, Ru'Aun Gardens, and the Shrine of Ru'Avitau. false waits outside
     SEA                  = false, -- Follow that alliance's leader into Al'Taieu, the Grand Palace of Hu'Xzoi, and the Garden of Ru'Hmet. false waits outside
     DYNAMIS              = false, -- Enter classic Dynamis with that alliance through the Trail Markings, after a real player is already inside. false waits outside

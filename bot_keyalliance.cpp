@@ -115,6 +115,8 @@ auto prefer(Bot* const current, Bot& candidate) -> Bot*
     return current;
 }
 
+auto partyAtEndgame(const CParty* PParty) -> bool;
+
 // Prismatic Hourglass while DYNAMIS is on, otherwise a Sky or Sea pop item while that switch is on.
 auto entryHolder(const uint8 cohort, std::vector<Bot>& online) -> Bot*
 {
@@ -129,6 +131,12 @@ auto entryHolder(const uint8 cohort, std::vector<Bot>& online) -> Bot*
         }
         auto* PChar = bot.entity();
         if (PChar == nullptr)
+        {
+            continue;
+        }
+        // A member below the duty level does not lead the alliance into the event.
+        // A party with anyone below that level is left out, so the lower member is not walked to the entrance.
+        if (endgameWakeOn() && (PChar->GetMLevel() < kEndgameLevel || (PChar->PParty != nullptr && !partyAtEndgame(PChar->PParty))))
         {
             continue;
         }
@@ -194,6 +202,27 @@ auto headCount(const CParty* PParty) -> HeadCount
         }
     }
     return count;
+}
+
+// Every PC in the party is at the duty level. One lower member keeps the whole party out.
+auto partyAtEndgame(const CParty* PParty) -> bool
+{
+    if (PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* PMember : PParty->members)
+    {
+        if (PMember == nullptr || PMember->objtype != TYPE_PC)
+        {
+            continue;
+        }
+        if (PMember->GetMLevel() < kEndgameLevel)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Same zone, or a city this process can zone to. No zone-wide scan: the other party leader is already online.
@@ -434,6 +463,12 @@ void formAlliance(const uint8 cohort, Bot& holder, std::vector<Bot>& online, Pac
         }
     }
 
+    // Anyone under 75 in this party would be walked to the entrance with the alliance.
+    if (endgameWakeOn() && !partyAtEndgame(PChar->PParty))
+    {
+        return;
+    }
+
     auto* PAlliance = PChar->PParty->m_PAlliance;
     if (PAlliance != nullptr && PAlliance->getMainParty() != PChar->PParty)
     {
@@ -477,6 +512,10 @@ void formAlliance(const uint8 cohort, Bot& holder, std::vector<Bot>& online, Pac
         }
         const auto count = headCount(POther->PParty);
         if (count.real || count.pcs < 5 || !partyInReach(PChar, POther))
+        {
+            continue;
+        }
+        if (endgameWakeOn() && !partyAtEndgame(POther->PParty))
         {
             continue;
         }
@@ -538,6 +577,11 @@ void cohortPass(const uint8 cohort, std::vector<Bot>& online, PacketSystem& pack
     clock.next         = tick + std::chrono::minutes(minutes);
 
     const bool ended = endRuns(cohort, online, packets, tick);
+    // Entering Sky, Sea, or Dynamis waits until six of this cohort are at 75. Parties, missions, and camps still run.
+    if (endgameWakeOn() && !endgameDutyReady(cohort, "alliance", kEndgameLevel))
+    {
+        return;
+    }
     auto*      holder = entryHolder(cohort, online);
     if (holder == nullptr)
     {

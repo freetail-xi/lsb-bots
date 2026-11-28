@@ -571,8 +571,8 @@ inline constexpr uint8 kBstJob = 9;
 // Bots begin as new players. false leaves every path below as the individual keys set it.
 // On, it forces the player way: no creation at the pool level, no catch-up, no skill cap,
 // no granted spells or Corsair rolls, and the player-items, player-jobs, player-bags, subjob-quest,
-// pool-errands, limit-break, and move switches below. It also forces NATURAL_MAGIC on. The card is bot_pool.card_*,
-// copied once by fresh-start-reset.sql.
+// pool-errands, limit-break, and move switches below. It also forces NATURAL_MAGIC and ENDGAME_WAKE on.
+// The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
 inline auto freshStartOn() -> bool
 {
     return settingOr<bool>("bots.FRESH_START", false);
@@ -584,6 +584,19 @@ inline auto freshStartOn() -> bool
 inline auto poolErrandsOn() -> bool
 {
     return freshStartOn() || settingOr<bool>("bots.POOL_ERRANDS", false);
+}
+
+// Six members of a cohort, at the duty's level, before that duty runs.
+constexpr uint8 kEndgameLevel = 75;
+constexpr int   kEndgameNeed  = 6;
+
+// Cohort endgame stays asleep until kEndgameNeed members are at the duty's level.
+// false: Sky, Sea, Dynamis, the hourglass, a cohort alliance, and Harem HNM and king hunts
+// run exactly as those switches set them. FRESH_START forces this on. A duty switch that is
+// false stays off.
+inline auto endgameWakeOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.ENDGAME_WAKE", false);
 }
 
 // The card's goal list. false: think does not plan, and the job plan is unchanged.
@@ -2127,6 +2140,18 @@ auto haremRoomWaiting(uint32 charId, const std::string& name) -> bool;
 auto haremRoomWaitOver(uint32 charId) -> bool;           // that wait has reached 10 seconds
 void haremClearRoom(uint32 charId);
 auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, bool attacked) -> bool;
+
+// An active Harem HNM or king walk into `zone` that this character is on: their party or alliance
+// leader owns it, the trip is that hunt (`source` "harem"), or the trip follows that leader.
+// Empty when HAREM_NM is off, ENDGAME_WAKE is off, no such hunt is walking there, or the hunt
+// belongs to another party. `level` is the lowest party level that hunt accepts. `name` is the log word.
+struct HaremHuntGate
+{
+    uint8       level{};
+    std::string name;
+};
+
+auto haremHuntGate(CCharEntity* PChar, xi::ZoneId zone, const char* source) -> std::optional<HaremHuntGate>;
 void askHuntReply(const std::string& from, const std::string& text); // party brain: does this tell mean yes
 void loadDiary(Bot& bot);                  // the column loadPool read, onto this bot
 void noteEvent(Bot& bot, std::string fact); // one short line, newest last, saved to bot_pool.diary
@@ -2281,6 +2306,12 @@ auto bazaarHeldSource(uint32 charId) -> const char*; // the source travel() pass
 void bazaarDropHold(uint32 charId);
 auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;
 auto beginFarmSit(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool; // Lower Jeuno row. EG farm parties only
+
+// Cohort endgame gate. ENDGAME_WAKE off: endgameDutyReady is true and endgameWakeTick does nothing.
+// The count is char_stats and char_jobs, never bot_pool.level or the card. Logs once per change:
+// "bots: <cohort> <duty> asleep (<n>/6 at <level>)" and "bots: <cohort> <duty> wakes".
+auto endgameDutyReady(uint8 cohort, std::string_view duty, uint8 level) -> bool;
+void endgameWakeTick(timer::time_point tick);
 
 // Endgame farm parties (Halvung, Mount Zhayolm, Aydeewa, then a Lower Jeuno bazaar).
 // EG_FARM false: each of these returns without touching a bot, a party, or a pull.

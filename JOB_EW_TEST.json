@@ -1,0 +1,20 @@
+{
+  "name": "endgame-wake",
+  "note": "Restart the map with the test already watching the log. ENDGAME_WAKE on (FRESH_START forces it if that is on instead). ALLIANCE, KEY_BOTS, DYNAMIS, and DYNA_HOURGLASS on. The 25 Keystone rows stay key_bot 1. char_stats.mlvl for those 25 is 1. char_jobs, bot_pool.level, and card_level are not counted; they may stay 75. With those 25 already flagged there is no 'bots: key bot' line, and key_bot 1 is still 25. FRESH_START skips the fill even when the cohort is short. The wakes half is not in this file. After this step, set six of those char ids to mlvl 75, leave the other 19 at 1, and log the six in so the loaded main is 75. Do not rely on a char_jobs column. Expect 'bots: keystone dynamis wakes' and 'bots: keystone hourglass wakes'. Those six may walk the Trail Markings. A loaded level 1 Keystone bot may not. A cohort that is already ready on the first tick does not log wakes.",
+  "steps": [
+    {
+      "name": "keystone dynamis stays asleep while fewer than six are at 75",
+      "do": "server_log",
+      "expect": "bots: keystone dynamis asleep \\([0-5]/6 at 75\\)",
+      "timeout": 180,
+      "on_fail": "stop"
+    },
+    {
+      "name": "keystone hourglass stays asleep on the same count",
+      "do": "server_log",
+      "expect": "bots: keystone hourglass asleep \\([0-5]/6 at 75\\)",
+      "timeout": 180,
+      "on_fail": "stop"
+    }
+  ]
+}

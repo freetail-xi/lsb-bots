@@ -5963,6 +5963,29 @@ auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
         }
         return true;
     }
+    // The duty switch is on. The cohort still needs six members at 75, and this member has to be one of them.
+    // A pool bot (no cohort) is unchanged. ENDGAME_WAKE off does not enter here.
+    if (endgameWakeOn() && eventZoneOn(dest))
+    {
+        const char* duty = "dynamis";
+        if (skyZone(dest))
+        {
+            duty = "sky";
+        }
+        else if (seaZone(dest))
+        {
+            duty = "sea";
+        }
+        const auto cohort = botCohort(bot);
+        if (cohort != 0 && (!endgameDutyReady(cohort, duty, kEndgameLevel) || PChar->GetMLevel() < kEndgameLevel))
+        {
+            if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+            {
+                PChar->PAI->PathFind->Clear();
+            }
+            return true;
+        }
+    }
     if (!look.player || eventZoneOn(dest))
     {
         bot.eventWaitZone = 0;
@@ -6209,6 +6232,19 @@ void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharE
     if (keyBotsOn() && !endgameBot(bot))
     {
         return;
+    }
+    // Six of this cohort at 75, and this member one of them. Otherwise no Trail Markings walk.
+    if (endgameWakeOn())
+    {
+        const auto cohort = botCohort(bot);
+        if (cohort != 0 && (PChar == nullptr || !endgameDutyReady(cohort, "dynamis", kEndgameLevel) || PChar->GetMLevel() < kEndgameLevel))
+        {
+            if (PChar != nullptr && PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+            {
+                PChar->PAI->PathFind->Clear();
+            }
+            return;
+        }
     }
     const DynaGate* gate = nullptr;
     if (PLeader != nullptr && PLeader->loc.zone != nullptr && dynamisZone(PLeader->getZone()))
@@ -8089,6 +8125,22 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, co
     if (gEventBot != nullptr && gEventBot->entity() == PChar && refuseEvent(*gEventBot, PChar, dest))
     {
         return;
+    }
+    // A Harem member below their own party's HNM or king hunt is not pulled into that zone.
+    // Another party's hunt in the same zone does not block a camp or a quest.
+    if (endgameWakeOn() && gEventBot != nullptr && gEventBot->entity() == PChar && botCohort(*gEventBot) == 4)
+    {
+        if (const auto gate = haremHuntGate(PChar, dest, source))
+        {
+            if (!endgameDutyReady(4, gate->name, gate->level) || PChar->GetMLevel() < gate->level)
+            {
+                if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+                {
+                    PChar->PAI->PathFind->Clear();
+                }
+                return;
+            }
+        }
     }
 
     // A priced bazaar is cleared with the same packets before the zone change. travel() is called again once that is done.

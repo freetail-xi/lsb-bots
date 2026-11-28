@@ -991,6 +991,8 @@ class BotModule : public CPPModule
         // passLoot picks one lotter from this list. Cleared before anyone erases a bot.
         bots::setLootBots(online_);
         // One pass per cohort per KEY_ALLIANCE_MINUTES. Invites are pending before think() accepts them.
+        // The wake tick logs a duty that is still asleep before that pass tries to enter.
+        bots::endgameWakeTick(now);
         bots::keyAllianceTick(online_, *packets_, now);
         bots::haremTick(lua, now);
         for (auto& bot : online_)
