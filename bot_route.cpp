@@ -273,6 +273,7 @@ struct Walk
     std::vector<Planned>    hops;
     std::size_t             at{};
     timer::time_point       started{};
+    timer::time_point       dockApproach{}; // clock for the walk toward a ride that is still ahead
     bool                    rideCounted{}; // this walk's Ride hop is already in gRidesPlanned
     bool                    announced{};
     bool                    replanned{};
@@ -544,6 +545,19 @@ constexpr auto kPartyRetry = std::chrono::seconds(60);
 constexpr auto kMemberSearchGap = std::chrono::seconds(10);
 
 std::map<uint32, timer::time_point> gClosedHold;
+// char id in the high 32, start zone in the next 16, goal in the low 16.
+// Set only when the plan is already over the cap before the walk starts. A wall-clock
+// cap mid-trip does not write one: the bot may be closer on the next try.
+// endRoute clears the 60s party hold and must not clear this. Logout does.
+// The window is moveHopMinutes.
+std::map<uint64, timer::time_point> gHopDeny;
+
+auto hopDenyKey(const uint32 id, const uint16 from, const uint16 goal) -> uint64
+{
+    return (static_cast<uint64>(id) << 32) | (static_cast<uint64>(from) << 16) | goal;
+}
+
+void noteUnboardedRide(const Walk& walk, const std::string_view name, const std::string_view why);
 std::map<uint32, timer::time_point> gMemberSearch; // when this member last started a pfollow or camp search
 
 // One list. Party labels and the free-time labels both refuse the instant hop.
@@ -580,6 +594,9 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
     bool dropFallback = false;
     if (const auto it = gWalks.find(id); it != gWalks.end())
     {
+        // The hop-cap deny is not written here. Only an up-front plan that is already
+        // over the cap records it. A wall-clock failure just ends this walk.
+        noteUnboardedRide(it->second, name, why);
         if (partyClosed(it->second.tripWhat))
         {
             gClosedHold[id] = timer::now() + kPartyRetry;
@@ -3230,15 +3247,18 @@ void noteWarp(CCharEntity* PChar, Walk& walk, const WarpLink& link)
     }
 }
 
-void dropPaidPlan(Walk& walk)
+void dropPaidPlan(Walk& walk, const std::string_view why = "plan dropped")
 {
+    const auto who = walk.routeBot != nullptr ? std::string_view(walk.routeBot->name) : std::string_view("?");
+    noteUnboardedRide(walk, who, why);
     walk.hops.clear();
     walk.at         = 0;
     walk.announced  = false;
     walk.refusals   = 0;
     walk.backing     = false;
-    walk.started     = {};
-    walk.rideCounted = false;
+    walk.started      = {};
+    walk.dockApproach = {};
+    walk.rideCounted  = false;
     walk.replanned   = false;
     walk.hadFailure  = false;
     walk.meshSet     = false;
@@ -4256,6 +4276,29 @@ auto rideRow(const Planned& hop) -> const RideDef*
     return &kRides[hop.warp.index];
 }
 
+// A planned ride that never boards. The miss line only runs once the bot is already waiting at the dock.
+void noteUnboardedRide(const Walk& walk, const std::string_view name, const std::string_view why)
+{
+    if (!walk.rideCounted || walk.ride.boarded)
+    {
+        return;
+    }
+    const char* which = "ship";
+    for (const auto& hop : walk.hops)
+    {
+        if (hop.kind != HopKind::Ride)
+        {
+            continue;
+        }
+        if (const auto* ride = rideRow(hop); ride != nullptr && ride->name != nullptr)
+        {
+            which = ride->name;
+        }
+        break;
+    }
+    ShowInfoFmt("bots: {} drops the {} ({})", name, which, why);
+}
+
 auto exitRow(const Planned& hop) -> const ExitDef*
 {
     if (hop.kind != HopKind::Exit || hop.warp.index >= std::size(kExits))
@@ -4324,7 +4367,8 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
         {
             missRide(walk, hop.warp.index);
         }
-        dropPaidPlan(walk);
+        // An exit hop is not a dock. Naming the ship and the dock here skewed the ride tally.
+        dropPaidPlan(walk, hop.kind == HopKind::Ride ? "could not reach the dock" : "could not reach the exit");
         return RouteMove::Moving;
     };
     const auto stepToward = [&](const position_t& at, const float within, const std::string_view what) -> std::optional<RouteMove>
@@ -4533,6 +4577,9 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
             walk.ride.boarded = true;
             ++gRidesBoarded;
             ShowInfoFmt("bots: {} boards the {} toward {}", PChar->getName(), ride->name, zoneLabel(static_cast<xi::ZoneId>(ride->to)));
+            // The walk to the dock is over. The cap clock starts again when the ship lands.
+            walk.started      = tick;
+            walk.dockApproach = {};
         }
         walk.ride.phase = RidePhase::Aboard;
         walk.progressOn = false;
@@ -4541,7 +4588,7 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     }
     if (zone != ride->from)
     {
-        dropPaidPlan(walk);
+        dropPaidPlan(walk, "not at the dock");
         return RouteMove::Moving;
     }
     if (walk.ride.at != walk.at)
@@ -5764,6 +5811,257 @@ auto zoneReach(const xi::ZoneId from, const xi::ZoneId to) -> std::optional<Zone
     return rows[id];
 }
 
+void noteHopDeny(const uint32 id, const xi::ZoneId from, const xi::ZoneId goal)
+{
+    if (id == 0)
+    {
+        return;
+    }
+    gHopDeny[hopDenyKey(id, static_cast<uint16>(from), static_cast<uint16>(goal))] =
+        timer::now() + std::chrono::minutes(static_cast<std::chrono::minutes::rep>(moveHopMinutes()));
+}
+
+void pruneHopDeny(const timer::time_point now)
+{
+    for (auto it = gHopDeny.begin(); it != gHopDeny.end();)
+    {
+        if (now >= it->second)
+        {
+            it = gHopDeny.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+void clearHopDeny(const uint32 charId)
+{
+    if (charId != 0)
+    {
+        const auto lo = static_cast<uint64>(charId) << 32;
+        const auto hi = lo + (static_cast<uint64>(1) << 32);
+        for (auto it = gHopDeny.lower_bound(lo); it != gHopDeny.end() && it->first < hi;)
+        {
+            it = gHopDeny.erase(it);
+        }
+    }
+    pruneHopDeny(timer::now());
+}
+
+auto routeHopUntil(const uint32 charId, const xi::ZoneId from, const xi::ZoneId zone) -> timer::time_point
+{
+    const auto it = gHopDeny.find(hopDenyKey(charId, static_cast<uint16>(from), static_cast<uint16>(zone)));
+    if (it == gHopDeny.end())
+    {
+        return {};
+    }
+    if (timer::now() >= it->second)
+    {
+        gHopDeny.erase(it);
+        return {};
+    }
+    return it->second;
+}
+
+auto routeHopHeld(const uint32 charId, const xi::ZoneId from, const xi::ZoneId zone, const timer::time_point tick) -> bool
+{
+    const auto until = routeHopUntil(charId, from, zone);
+    return until != timer::time_point{} && tick < until;
+}
+
+// The zone-line half of resume(): past zones stay out, a paired return is not a shortcut,
+// and the price is secondsAt plus the zone-change allowance. The home city also pays the
+// walk from the middle of its gates to the line, which the old search left out.
+// Straight-line minutes still run short of the wall clock, so the last fifth of the cap
+// is not offered. One search per home city. warmFootReach runs it at startup.
+namespace
+{
+// A plan in the last fifth of the cap still turns back on the wall clock.
+constexpr float kFootSlack = 1.25f;
+
+auto footReach(const xi::ZoneId from) -> const std::vector<float>&
+{
+    struct Key
+    {
+        uint16 zone{};
+        uint32 minutes{};
+        auto   operator<(const Key& other) const -> bool
+        {
+            return zone < other.zone || (zone == other.zone && minutes < other.minutes);
+        }
+    };
+    static std::map<Key, std::vector<float>> cache;
+    static const std::vector<float>          none;
+    const auto                               start   = static_cast<uint16>(from);
+    const auto                               minutes = moveHopMinutes();
+    if (start >= MAX_ZONEID)
+    {
+        return none;
+    }
+    const Key key{ start, minutes };
+    if (const auto it = cache.find(key); it != cache.end())
+    {
+        return it->second;
+    }
+
+    const float             cap = static_cast<float>(minutes) * 60.0f;
+    const float             inf = cap + 1.0f;
+    std::vector<float>      dist(MAX_ZONEID, inf);
+    std::vector<position_t> entry(MAX_ZONEID);
+    std::vector<int32>      via(MAX_ZONEID, -1);
+    std::vector<uint8>      settled(MAX_ZONEID, 0);
+    dist[start] = 0.0f;
+
+    loadZone(start, true);
+    float cross = 0.0f;
+    if (start < gExits.size())
+    {
+        position_t mid{};
+        int        gates = 0;
+        for (const auto ei : gExits[start])
+        {
+            if (ei >= gEdges.size())
+            {
+                continue;
+            }
+            const auto& origin = gEdges[ei].origin;
+            mid.x += origin.x;
+            mid.y += origin.y;
+            mid.z += origin.z;
+            ++gates;
+        }
+        if (gates > 1)
+        {
+            const auto n = static_cast<float>(gates);
+            mid.x /= n;
+            mid.y /= n;
+            mid.z /= n;
+            for (const auto ei : gExits[start])
+            {
+                if (ei >= gEdges.size())
+                {
+                    continue;
+                }
+                cross = std::max(cross, secondsAt(nullptr, mid, gEdges[ei].origin, false));
+            }
+        }
+    }
+
+    for (;;)
+    {
+        int   best     = -1;
+        float bestCost = inf;
+        for (uint16 i = 0; i < MAX_ZONEID; ++i)
+        {
+            if (settled[i] == 0 && dist[i] < bestCost)
+            {
+                best     = static_cast<int>(i);
+                bestCost = dist[i];
+            }
+        }
+        if (best < 0 || bestCost * kFootSlack > cap)
+        {
+            break;
+        }
+        const auto zoneId = static_cast<uint16>(best);
+        settled[zoneId]   = 1;
+        loadZone(zoneId, true);
+        if (zoneId >= gExits.size())
+        {
+            continue;
+        }
+        int openExits = 0;
+        for (const auto ei : gExits[zoneId])
+        {
+            if (ei >= gEdges.size())
+            {
+                continue;
+            }
+            const auto& edge = gEdges[ei];
+            if (pastZone(edge.to))
+            {
+                continue;
+            }
+            const auto next = static_cast<uint16>(edge.to);
+            if (next >= MAX_ZONEID || settled[next] != 0)
+            {
+                continue;
+            }
+            ++openExits;
+        }
+        const auto viaEdge = via[zoneId];
+        for (const auto ei : gExits[zoneId])
+        {
+            if (ei >= gEdges.size())
+            {
+                continue;
+            }
+            const auto& edge = gEdges[ei];
+            // A present-day town is not reached by walking into a [S] zone. resume() skips the same edges.
+            if (pastZone(edge.to))
+            {
+                continue;
+            }
+            const auto next = static_cast<uint16>(edge.to);
+            if (next >= MAX_ZONEID || settled[next] != 0)
+            {
+                continue;
+            }
+            // The door just used, taken backwards, does not move the bot. resume() skips it when another exit is open.
+            if (viaEdge >= 0 && static_cast<std::size_t>(viaEdge) < gEdges.size() && pairedDoor(gEdges[static_cast<std::size_t>(viaEdge)], edge) && openExits > 1)
+            {
+                continue;
+            }
+            float step = kZoneSeconds;
+            if (zoneId == start)
+            {
+                step = cross + kZoneSeconds;
+            }
+            else if (spotSet(entry[zoneId]) && spotSet(edge.origin))
+            {
+                step = secondsAt(nullptr, entry[zoneId], edge.origin, false) + kZoneSeconds;
+            }
+            const float nextCost = dist[zoneId] + step;
+            if (nextCost < dist[next] && nextCost * kFootSlack <= cap)
+            {
+                dist[next]  = nextCost;
+                entry[next] = edge.destination;
+                via[next]   = static_cast<int32>(ei);
+            }
+        }
+    }
+    const auto placed = cache.emplace(key, std::move(dist));
+    return placed.first->second;
+}
+} // namespace
+
+auto onFootWithinCap(const xi::ZoneId from, const xi::ZoneId to) -> bool
+{
+    if (from == to)
+    {
+        return true;
+    }
+    const auto  id   = static_cast<uint16>(to);
+    const auto& dist = footReach(from);
+    const float cap  = static_cast<float>(moveHopMinutes()) * 60.0f;
+    return id < dist.size() && dist[id] <= cap;
+}
+
+void warmFootReach()
+{
+    // Citizen anchors. Filling these here keeps the first visit off the tick.
+    static constexpr xi::ZoneId kHomes[] = {
+        xi::ZoneId::SouthernSanDoria, xi::ZoneId::BastokMarkets, xi::ZoneId::WindurstWoods, xi::ZoneId::LowerJeuno, xi::ZoneId::Selbina,
+        xi::ZoneId::Mhaura,           xi::ZoneId::Kazham,        xi::ZoneId::Norg,          xi::ZoneId::Rabao,
+    };
+    for (const auto home : kHomes)
+    {
+        (void)footReach(home);
+    }
+}
+
 void dropRoute(const uint32 charId)
 {
     gWalks.erase(charId);
@@ -5799,6 +6097,7 @@ void endRoute(const uint32 charId)
                 ++it;
             }
         }
+        pruneHopDeny(now);
     }
 }
 
@@ -6176,6 +6475,20 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         return RouteMove::Moving;
     }
 
+    // This start zone and goal already failed the hop cap up front. Do not search it again
+    // inside that window. A walk that is already on the way keeps going; a different start zone is not held.
+    // Checked before gWalks[] so a refusal does not insert an empty walk.
+    if (const auto until = routeHopUntil(PChar->id, PChar->getZone(), zone); until != timer::time_point{} && tick < until)
+    {
+        const auto it       = gWalks.find(PChar->id);
+        const bool underway = it != gWalks.end() && it->second.used && it->second.goal == zone &&
+                              (static_cast<bool>(it->second.search) || !it->second.hops.empty());
+        if (!underway)
+        {
+            return RouteMove::Failed;
+        }
+    }
+
     auto& walk     = gWalks[PChar->id];
     auto  goal     = zone;
     bool  keptGoal = false;
@@ -6194,9 +6507,13 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     if (!walk.used || walk.goal != goal)
     {
         // A discarded free-time walk must not leave its warp count for the next trip.
-        if (walk.used && moveFreeLabel(walk.tripWhat))
+        if (walk.used)
         {
-            gFallback.erase(PChar->id);
+            noteUnboardedRide(walk, PChar->getName(), "plan replaced");
+            if (moveFreeLabel(walk.tripWhat))
+            {
+                gFallback.erase(PChar->id);
+            }
         }
         walk      = Walk{};
         walk.used = true;
@@ -6236,6 +6553,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             if (walk.deckZone != 0 && !walk.deckGaveUp)
             {
                 ShowInfoFmt("bots: {} lands in {}", PChar->getName(), zoneLabel(PChar->getZone()));
+                // The voyage is not the next walk's clock.
+                walk.started = tick;
             }
             walk.deckZone   = 0;
             walk.deckSince  = {};
@@ -6304,8 +6623,38 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     const auto cap = std::chrono::minutes(static_cast<std::chrono::minutes::rep>(moveHopMinutes()));
     const bool onService = walk.at < walk.hops.size() &&
                            (walk.hops[walk.at].kind == HopKind::Ride || walk.hops[walk.at].kind == HopKind::Exit);
+    // The walk to the dock is still this ride. The cap used to cancel it before the ride hop was current,
+    // so the boat was counted and never boarded, and the miss line never ran.
+    bool rideAhead = false;
+    for (std::size_t i = walk.at; i < walk.hops.size(); ++i)
+    {
+        if (walk.hops[i].kind == HopKind::Ride)
+        {
+            rideAhead = true;
+            break;
+        }
+    }
     // Standing at the dock is the schedule. The hop cap was cancelling the boat before it boarded.
-    if (!onService && walk.started != timer::time_point{} && tick - walk.started >= cap)
+    // The walk to that dock is not free of a cap: a slow approach used to run until stuck.
+    const bool exitService = onService && walk.hops[walk.at].kind == HopKind::Exit;
+    const bool rideWait    = walk.ride.boarded || walk.ride.phase == RidePhase::Waiting || walk.ride.phase == RidePhase::Aboard ||
+                          onAnyVoyage(static_cast<uint16>(PChar->getZone()));
+    if (rideAhead && !rideWait && !exitService)
+    {
+        if (walk.dockApproach == timer::time_point{})
+        {
+            walk.dockApproach = tick;
+        }
+        else if (tick - walk.dockApproach >= cap)
+        {
+            return failRoute(PChar->id, PChar->getName(), "over the hop cap");
+        }
+    }
+    else if (!rideAhead || rideWait)
+    {
+        walk.dockApproach = {};
+    }
+    if (!onService && !rideAhead && walk.started != timer::time_point{} && tick - walk.started >= cap)
     {
         return failRoute(PChar->id, PChar->getName(), "over the hop cap");
     }
@@ -6340,6 +6689,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         if (result == PlanResult::Over)
         {
             // Land route past the cap, and no ship was the crossing. Do not instant-hop a boat.
+            // This start zone only. A later plan from a closer zone is not refused.
+            noteHopDeny(PChar->id, PChar->getZone(), walk.goal);
             return failRoute(PChar->id, PChar->getName(), "over the hop cap");
         }
         if (result == PlanResult::Same)
@@ -6376,8 +6727,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 walk.refusals  = 0;
                 walk.backing   = false;
                 walk.ride      = RideRun{};
-                // The voyage is not the next walk's clock. A line after the ship used to fail the hop cap on landing.
-                walk.started   = {};
+                // The voyage is not the next walk's clock. Restart it so the cap does not fire for the walk already done.
+                walk.started   = tick;
                 continue;
             }
             return runService(walk, PChar, bot, packets, planned, tick);

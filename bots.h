@@ -3434,6 +3434,10 @@ auto partyRowLeads(uint32 charId) -> bool;
 // A party row holds the home walk and stillLeads only until this window closes.
 void notePartyGap(uint32 charId);
 auto partyGapOpen(uint32 charId) -> bool;
+// A pool bot, loaded, not zoning, party pointer already null, and the zone-in gap has closed.
+// The row is dropped only when no other member of that party is loaded on this map.
+// A leader row takes the other members' rows with it. A real player's row is never deleted.
+auto releaseStaleParty(CCharEntity* PChar) -> bool;
 void dropOuting(uint32 charId); // the head-out stored under this leader; cleared when they log out
 
 // MP a healer keeps for an emergency cure. Other spells wait. Cures, -na, and Raise still spend it.

@@ -363,22 +363,42 @@ void dropTrip(Bot& bot)
 // The line is one per failure. missionNext stops the step being started again on the next tick.
 void armMissionWait(Bot& bot, const timer::time_point tick)
 {
+    // A hop-cap failure stores the hop-window expiry before this runs. Do not pull that clock back to the short gap.
+    const auto extend = [&](timer::time_point& slot, const timer::time_point until)
+    {
+        if (slot < until)
+        {
+            slot = until;
+        }
+    };
+    const auto waited = [&](const timer::time_point slot) -> int64
+    {
+        if (slot <= tick)
+        {
+            return 0;
+        }
+        return std::chrono::duration_cast<std::chrono::seconds>(slot - tick).count();
+    };
     // A subjob stop waits on subjobNext only. missionNext would also hold the nation walk.
     if (bot.mission && bot.mission->subjob)
     {
-        bot.subjobNext = tick + checkGap();
-        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
+        const auto own = tick + checkGap();
+        extend(bot.subjobNext, own);
+        const auto seconds = waited(bot.subjobNext);
+        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, seconds > 0 ? seconds : static_cast<int64>(missionCheckSeconds()));
         return;
     }
     if (bot.mission && (bot.mission->job || bot.mission->lb))
     {
         // A limit break has its own hour on the planner. This gap only keeps the next tick from restarting the step.
-        bot.missionNext = tick + checkGap();
+        const auto own = tick + checkGap();
+        extend(bot.missionNext, own);
         if (bot.mission->job)
         {
-            bot.jobNext = tick + checkGap();
+            extend(bot.jobNext, own);
         }
-        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
+        const auto seconds = waited(bot.missionNext);
+        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, seconds > 0 ? seconds : static_cast<int64>(missionCheckSeconds()));
         return;
     }
     const bool step = moveMissionsOn() && bot.mission && !bot.mission->rank && bot.mission->act != MissionAct::Follow;
@@ -386,8 +406,10 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
     {
         // Rank, follow, and a switch that is off keep the short gap. The line was only on the long wait,
         // so a stop on those trips never printed and the backoff looked like it had not run.
-        bot.missionNext = tick + checkGap();
-        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
+        const auto own = tick + checkGap();
+        extend(bot.missionNext, own);
+        const auto seconds = waited(bot.missionNext);
+        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, seconds > 0 ? seconds : static_cast<int64>(missionCheckSeconds()));
         return;
     }
     const auto nation  = bot.mission->nation;
@@ -406,8 +428,14 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
     }
     static constexpr uint8 kWaitMin[] = { 5, 10, 20, 40 };
     const auto             minutes    = kWaitMin[bot.missionFails - 1];
-    bot.missionNext                   = tick + std::chrono::minutes(minutes);
-    ShowInfoFmt("bots: {} backoff {} minutes before this mission step", bot.name, minutes);
+    const auto             own        = tick + std::chrono::minutes(minutes);
+    if (bot.missionNext < own)
+    {
+        bot.missionNext = own;
+        ShowInfoFmt("bots: {} backoff {} minutes before this mission step", bot.name, minutes);
+        return;
+    }
+    ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, waited(bot.missionNext));
 }
 
 void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why)
@@ -1455,6 +1483,17 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
             const auto step = routeToZone(PChar, zone, tick, "mission", &bot, &packets, pos);
             if (step == RouteMove::Failed)
             {
+                const auto until = routeHopUntil(PChar->id, PChar->getZone(), zone);
+                // Stored before the stop, so the short gap does not replace the hop window.
+                // Only the clock for this trip. A nation walk must not hold a job or subjob, or the reverse.
+                if (until != timer::time_point{} && until > tick)
+                {
+                    auto& slot = trip.subjob ? bot.subjobNext : (trip.job ? bot.jobNext : bot.missionNext);
+                    if (slot < until)
+                    {
+                        slot = until;
+                    }
+                }
                 stopTrip(bot, tick, "no path");
                 return Step::Stopped;
             }
@@ -4955,6 +4994,18 @@ auto vanaDay() -> uint32
     return vanadiel_time::count_days(vanadiel_time::now().time_since_epoch());
 }
 
+// Stock Chocobo's Wounds stores GetSystemTime()+45. The era module stores VanadielUniqueDay()
+// and refuses the next feed while that day is still today. A day number is far below unix time.
+auto woundsWaiting(const int32 timed) -> bool
+{
+    constexpr int32 kUnixFloor = 100000000;
+    if (timed > kUnixFloor)
+    {
+        return timed > static_cast<int32>(std::time(nullptr));
+    }
+    return timed > 0 && vanaDay() <= static_cast<uint32>(timed);
+}
+
 auto mustZoneKey(const char* name) -> const char*
 {
     if (sameStep(name, "door road item wait") || sameStep(name, "door road item permit") || sameStep(name, "door road gil wait") ||
@@ -5115,7 +5166,7 @@ auto stepReady(CCharEntity* PChar, const ju::Step& step) -> bool
         clock = step.also;
     }
     const auto timed = charAt(PChar, clock);
-    if ((step.flags & ju::kTimerWait) != 0 && timed > now)
+    if ((step.flags & ju::kTimerWait) != 0 && woundsWaiting(timed))
     {
         return false;
     }
@@ -5951,7 +6002,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
     if (step == nullptr)
     {
-        if (licenceOnly && charutils::getQuestStatus(PChar, 3, 4) == 1 && PChar->getCharVar("Quest[3][4]Timer") > static_cast<int32>(std::time(nullptr)))
+        if (licenceOnly && charutils::getQuestStatus(PChar, 3, 4) == 1 && woundsWaiting(PChar->getCharVar("Quest[3][4]Timer")))
         {
             return true;
         }
@@ -8118,11 +8169,15 @@ auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     {
         return false;
     }
-    // The feed timer is 45 seconds at the chocobo. Standing there is a clock compare, not another mesh query.
-    if (charutils::getQuestStatus(PChar, 3, 4) == 1 && PChar->getCharVar("Quest[3][4]Timer") > static_cast<int32>(std::time(nullptr)))
+    // The stock feed gap is 45 seconds. The era module waits one Vana'diel day. Either way this is a clock, not a trade.
+    if (charutils::getQuestStatus(PChar, 3, 4) == 1 && woundsWaiting(PChar->getCharVar("Quest[3][4]Timer")))
     {
         if (PChar->getZone() != static_cast<xi::ZoneId>(244))
         {
+            if (routeHopHeld(PChar->id, PChar->getZone(), static_cast<xi::ZoneId>(244), tick))
+            {
+                return false;
+            }
             return routeToZone(PChar, static_cast<xi::ZoneId>(244), tick, "mission", &bot, &packets) != RouteMove::Failed;
         }
         position_t standAt{};

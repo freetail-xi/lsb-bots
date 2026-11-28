@@ -603,6 +603,10 @@ void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 t
     {
         return;
     }
+    if (PChar->PParty == nullptr)
+    {
+        releaseStaleParty(PChar);
+    }
     if (PChar->PParty == nullptr && partyRow(PChar->id))
     {
         return;
@@ -1681,6 +1685,10 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
         // The zone the member is standing in has to be walkable too. There is no line out of those three.
         if (movePartyOn() && partyWalkZone(PChar->getZone()) && partyWalkZone(PLeader->getZone()))
         {
+            if (routeHopHeld(PChar->id, PChar->getZone(), PLeader->getZone(), tick))
+            {
+                return;
+            }
             const auto step = routeToZone(PChar, PLeader->getZone(), tick, "pfollow", gEventBot, packets, PLeader->loc.p);
             if (step != RouteMove::Arrived)
             {
@@ -5548,6 +5556,10 @@ auto goToSpot(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Place& 
         bot.focusTarget = 0;
         if (moveFreeOn())
         {
+            if (routeHopHeld(PChar->id, PChar->getZone(), spot.zone, tick))
+            {
+                return false;
+            }
             const auto step = routeFree(PChar, spot.zone, spot.pos, activityName(bot.activity), tick, &bot, &packets);
             if (step == RouteMove::Failed)
             {
@@ -8302,7 +8314,12 @@ void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharE
             const auto step = routeFree(PChar, gate->entry, gate->at, "dynamis", tick, &bot, &packets);
             if (step == RouteMove::Failed)
             {
-                again[PChar->id] = tick + std::chrono::seconds(60);
+                auto waitUntil = tick + std::chrono::seconds(60);
+                if (const auto until = routeHopUntil(PChar->id, PChar->getZone(), gate->entry); until != timer::time_point{} && until > waitUntil)
+                {
+                    waitUntil = until;
+                }
+                again[PChar->id] = waitUntil;
                 clear();
                 return;
             }
@@ -10746,6 +10763,12 @@ auto groupedWith(const CCharEntity* PLeader, const uint32 charId) -> bool
     {
         return false;
     }
+    // A loaded character with no party, after the zone-in gap, still had this row. Drop it
+    // before treating them as grouped, or the invite is never sent.
+    if (auto* PWho = zoneutils::GetChar(charId); PWho != nullptr && PWho->PParty == nullptr && releaseStaleParty(PWho))
+    {
+        return false;
+    }
     if (PLeader->PParty == nullptr)
     {
         return true;
@@ -10873,6 +10896,88 @@ auto partyGapOpen(const uint32 charId) -> bool
         gaps.erase(it);
         return false;
     }
+    return true;
+}
+
+// The zone-in gap is ReloadParty attaching a real party. After that, a null party pointer
+// and a leftover row is the insert that blocks the next Famiglia invite.
+// Real players are never deleted. A party with anyone still loaded on this map is left alone.
+// A leader's id is the next party's id, so that release takes the other rows with it.
+auto releaseStaleParty(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty != nullptr || charZoning(PChar) || partyGapOpen(PChar->id))
+    {
+        return false;
+    }
+    if (!isPoolChar(PChar->id))
+    {
+        return false;
+    }
+    uint32 partyId = 0;
+    {
+        const auto row = ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("SELECT partyid FROM accounts_parties WHERE charid = ? LIMIT 1", PChar->id);
+        }());
+        if (!row || row->rowsCount() == 0 || !row->next())
+        {
+            return false;
+        }
+        partyId = row->get<uint32>("partyid");
+    }
+    std::vector<uint32> others;
+    bool                playerRow = false;
+    if (partyId != 0)
+    {
+        const auto members = ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("SELECT charid FROM accounts_parties WHERE partyid = ?", partyId);
+        }());
+        if (!members)
+        {
+            return false;
+        }
+        while (members->next())
+        {
+            const auto id = members->get<uint32>("charid");
+            if (id == 0 || id == PChar->id)
+            {
+                continue;
+            }
+            // Still on this map. The party is live even if this bot's pointer is null.
+            if (zoneutils::GetChar(id) != nullptr)
+            {
+                return false;
+            }
+            if (!isPoolChar(id))
+            {
+                playerRow = true;
+                continue;
+            }
+            others.push_back(id);
+        }
+    }
+    // A leader row's party id is reused by the next party. Do not drop it while a real player's row still points at it.
+    if (partyId != 0 && partyId == PChar->id)
+    {
+        if (playerRow)
+        {
+            return false;
+        }
+        db::preparedStmt("DELETE FROM accounts_parties WHERE partyid = ?", partyId);
+        for (const auto id : others)
+        {
+            partyRowCache().erase(id);
+        }
+    }
+    else
+    {
+        db::preparedStmt("DELETE FROM accounts_parties WHERE charid = ?", PChar->id);
+    }
+    partyRowCache().erase(PChar->id);
+    ShowInfoFmt("bots: {} drops a leftover party row", PChar->getName());
     return true;
 }
 
@@ -12898,9 +13003,18 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     // The 60 second loop block inside travel() still applies.
     releaseZoneTravel(PChar->id);
     const bool partyWalk = movePartyOn() && partyWalkZone(PChar->getZone()) && partyWalkZone(dest);
+    // The hop hold is a closed party walk. Follow, and MOVE_MISSIONS with the party switch off, still travel().
+    if (partyWalk && routeHopHeld(PChar->id, PChar->getZone(), dest, tick))
+    {
+        return;
+    }
     if (partyWalk || moveMissionsOn())
     {
         const auto step = routeToZone(PChar, dest, tick, partyWalk ? "pfollow" : "follow", &bot, &packets, usableSpot(at) ? at : position_t{});
+        if (step == RouteMove::Failed && partyWalk && routeHopHeld(PChar->id, PChar->getZone(), dest, tick))
+        {
+            return;
+        }
         if (step == RouteMove::Arrived)
         {
             if (lead->who != nullptr && lead->who->loc.zone != nullptr && lead->who->getZone() == PChar->getZone() && lead->who->status == xi::Status::Normal &&
@@ -13017,6 +13131,14 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
         const auto step = routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
         if (step == RouteMove::Failed)
         {
+            if (const auto until = routeHopUntil(bot.charId, PChar->getZone(), spot.zone); until != timer::time_point{})
+            {
+                auto& row = meetGiveUps()[bot.charId];
+                row.fails = 0;
+                row.until = until;
+                clearPartyMeet(bot);
+                return false;
+            }
             auto& row = meetGiveUps()[bot.charId];
             ++row.fails;
             if (row.fails >= kPartyMeetFails)
@@ -13033,9 +13155,20 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     {
         if (routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos) == RouteMove::Failed)
         {
-            // This trip is not closed, so failRoute keeps the fallback row. The next walk would
-            // take the rest hop at once. Drop it before travel, as this branch used to.
-            endRoute(bot.charId);
+            // A hop-cap deny from another caller used to return here with the meet still set,
+            // so the band waited out the window. Clear it, then travel: this trip is not closed.
+            if (const auto until = routeHopUntil(PChar->id, PChar->getZone(), spot.zone); until != timer::time_point{} && tick < until)
+            {
+                auto& row = meetGiveUps()[bot.charId];
+                row.fails = 0;
+                row.until = until;
+                clearPartyMeet(bot);
+            }
+            else
+            {
+                // failRoute keeps the fallback row. The next walk would take the rest hop at once.
+                endRoute(bot.charId);
+            }
             travel(PChar, spot.zone, spot.pos, "party");
         }
         return true;
@@ -14103,7 +14236,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             // PopMember already dropped the pointer. The row is still there until reload, and accepting
             // a party while it is there inserts a second one.
-            if (PChar->PParty == nullptr && partyRow(PChar->id))
+            if (PChar->PParty == nullptr && partyRow(PChar->id) && !releaseStaleParty(PChar))
             {
                 declineInvite(bot, packets);
                 return;
@@ -15119,7 +15252,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     }
                     else if (static_cast<uint16>(followTo) != 0)
                     {
-                        routeToZone(PChar, followTo, tick, "pfollow", &bot, &packets, followAt);
+                        if (!routeHopHeld(PChar->id, PChar->getZone(), followTo, tick))
+                        {
+                            routeToZone(PChar, followTo, tick, "pfollow", &bot, &packets, followAt);
+                        }
                     }
                     else
                     {

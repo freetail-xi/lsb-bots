@@ -13,7 +13,7 @@ constexpr uint8_t  kNoPre    = 255;
 constexpr uint8_t  kAnyState = 255;
 
 constexpr uint16_t kNight     = 1;   // Vanadiel 21:30 through 05:40
-constexpr uint16_t kTimerWait = 2;   // char var is a unix time; not ready while it is still ahead
+constexpr uint16_t kTimerWait = 2;   // not ready while the feed timer is ahead. A large value is unix time; a small one is a Vana'diel day.
 constexpr uint16_t kTimerLive = 4;   // ready only while that time is still ahead
 constexpr uint16_t kTimerDone = 8;   // ready once that time has passed and is not zero
 constexpr uint16_t kBitOff    = 16;  // (var & arg) == 0

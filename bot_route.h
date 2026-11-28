@@ -36,6 +36,18 @@ struct ZoneReach
 
 auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
 
+// On-foot zone lines only, priced the way the planner prices them, inside the hop cap
+// with a margin. Ships and passes are not in this answer. warmFootReach fills the citizen homes at startup.
+auto onFootWithinCap(xi::ZoneId from, xi::ZoneId to) -> bool;
+void warmFootReach();
+
+// An up-front plan from `from` to `zone` was already over the hop cap. True until that window ends.
+// A different start zone is not held. A wall-clock cap mid-trip does not set this.
+// endRoute does not clear it. clearHopDeny does, on logout.
+auto routeHopHeld(uint32 charId, xi::ZoneId from, xi::ZoneId zone, timer::time_point tick) -> bool;
+auto routeHopUntil(uint32 charId, xi::ZoneId from, xi::ZoneId zone) -> timer::time_point;
+void clearHopDeny(uint32 charId);
+
 // Walk zone lines from the bot's zone to `zone`. The caller walks the last yards inside that zone.
 // Party callers (pfollow, camp, recruit, starter, party) and free-time labels never finish the rest of the trip with travel.
 // A switch that is off does not call this. There is no instant move on failure.

@@ -560,47 +560,22 @@ auto ferryFare(const CCharEntity* PChar, const int legs) -> bool
     return item != nullptr && item->isType(ITEM_CURRENCY) && item->getQuantity() >= static_cast<uint32>(uncovered) * 100u;
 }
 
-// A neighbouring city by land. These walks do not need a pass, a permit, or a ship.
-auto landNeighbor(const xi::ZoneId home, const xi::ZoneId dest) -> bool
+// The old land-neighbour list. Both ways, except Rabao, which walks to Bastok and not back
+// (the desert the other way is the trip the walker does not finish).
+auto landNeighbor(const xi::ZoneId from, const xi::ZoneId to) -> bool
 {
-    const auto link = [&](const xi::ZoneId a, const xi::ZoneId b) -> bool
+    const auto both = [&](const xi::ZoneId a, const xi::ZoneId b)
     {
-        return (home == a && dest == b) || (home == b && dest == a);
+        return (from == a && to == b) || (from == b && to == a);
     };
-    if (link(xi::ZoneId::SouthernSanDoria, xi::ZoneId::BastokMarkets))
+    if (both(xi::ZoneId::SouthernSanDoria, xi::ZoneId::BastokMarkets) || both(xi::ZoneId::SouthernSanDoria, xi::ZoneId::LowerJeuno) ||
+        both(xi::ZoneId::BastokMarkets, xi::ZoneId::LowerJeuno) || both(xi::ZoneId::WindurstWoods, xi::ZoneId::LowerJeuno) ||
+        both(xi::ZoneId::WindurstWoods, xi::ZoneId::Mhaura) || both(xi::ZoneId::Selbina, xi::ZoneId::SouthernSanDoria) ||
+        both(xi::ZoneId::Selbina, xi::ZoneId::BastokMarkets) || both(xi::ZoneId::Kazham, xi::ZoneId::Norg))
     {
         return true;
     }
-    if (link(xi::ZoneId::SouthernSanDoria, xi::ZoneId::LowerJeuno))
-    {
-        return true;
-    }
-    if (link(xi::ZoneId::BastokMarkets, xi::ZoneId::LowerJeuno))
-    {
-        return true;
-    }
-    if (link(xi::ZoneId::WindurstWoods, xi::ZoneId::LowerJeuno))
-    {
-        return true;
-    }
-    if (link(xi::ZoneId::WindurstWoods, xi::ZoneId::Mhaura))
-    {
-        return true;
-    }
-    if (link(xi::ZoneId::Selbina, xi::ZoneId::SouthernSanDoria))
-    {
-        return true;
-    }
-    if (link(xi::ZoneId::Selbina, xi::ZoneId::BastokMarkets))
-    {
-        return true;
-    }
-    if (link(xi::ZoneId::Kazham, xi::ZoneId::Norg))
-    {
-        return true;
-    }
-    // Rabao's road is Bastok. The other way is the long desert, so Bastok does not pick Rabao.
-    return home == xi::ZoneId::Rabao && dest == xi::ZoneId::BastokMarkets;
+    return from == xi::ZoneId::Rabao && to == xi::ZoneId::BastokMarkets;
 }
 
 // A town the citizen can reach the way a player would. A city with no route is not offered.
@@ -624,7 +599,9 @@ auto canVisit(const CCharEntity* PChar, const xi::ZoneId home, const Town& town)
         }
         return true;
     }
-    if (landNeighbor(from, town.zone))
+    // A land neighbour, and only when the planner's own search says the walk fits.
+    // Bastok does not pick Rabao: that direction is not a neighbour.
+    if (landNeighbor(from, town.zone) && onFootWithinCap(from, town.zone))
     {
         return true;
     }

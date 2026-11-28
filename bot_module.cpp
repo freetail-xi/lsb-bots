@@ -1074,6 +1074,7 @@ class BotModule : public CPPModule
         bots::startChat();
         bots::loadTradeData();
         bots::loadShopData();
+        bots::warmFootReach();
 
         // For the !bots and !rotatebots commands (bot_commands.lua).
         lua.set_function("BotsStatus",
@@ -4552,6 +4553,7 @@ class BotModule : public CPPModule
             bots::breakCamp(PChar);
         }
         bots::dropOuting(bot.charId);
+        bots::clearHopDeny(bot.charId);
         if (bot.citizen)
         {
             bots::noteCitizenLogout(bot.charId);
