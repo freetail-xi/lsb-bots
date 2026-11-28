@@ -1496,6 +1496,7 @@ struct Bot
     std::string                 name;
     uint8                       job{};
     std::unique_ptr<MapSession> session;
+    bool                        leaving{}; // deferred logout is waiting on the zone pass; other passes skip this bot
     timer::time_point           diedAt{};
     bool                        deathNoted{};    // this death is already a diary line
     bool                        loginNoted{};    // this login is already a diary line

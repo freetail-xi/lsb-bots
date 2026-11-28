@@ -626,7 +626,7 @@ auto supportJob(const xi::Job job) -> bool
 auto free75(const Bot& bot) -> bool
 {
     // Key bots party through formParties, not the farm roster. The Harem hunts its own table.
-    if (endgameBot(bot) || (haremOn() && bot.haremBot))
+    if (bot.leaving || endgameBot(bot) || (haremOn() && bot.haremBot))
     {
         return false;
     }
@@ -798,7 +798,7 @@ auto recruitRow(const EgRun& run, std::vector<Bot>& online) -> PartyRecruit*
 {
     for (auto& bot : online)
     {
-        if (std::ranges::find(run.roster, bot.charId) == run.roster.end() || bot.entity() == nullptr)
+        if (std::ranges::find(run.roster, bot.charId) == run.roster.end() || bot.leaving || bot.entity() == nullptr)
         {
             continue;
         }
@@ -810,7 +810,7 @@ auto recruitRow(const EgRun& run, std::vector<Bot>& online) -> PartyRecruit*
     }
     for (auto& bot : online)
     {
-        if (bot.charId == run.leaderId && bot.entity() != nullptr)
+        if (bot.charId == run.leaderId && !bot.leaving && bot.entity() != nullptr)
         {
             beginRecruit(bot.entity(), timer::now());
             if (auto* rec = recruitByLeader(bot.charId))
@@ -900,7 +900,7 @@ void refill(EgRun& run, std::vector<Bot>& online)
             break;
         }
     }
-    if (leader == nullptr || leader->entity() == nullptr || !leader->invites.empty())
+    if (leader == nullptr || leader->leaving || leader->entity() == nullptr || !leader->invites.empty())
     {
         return;
     }
@@ -921,7 +921,7 @@ void refill(EgRun& run, std::vector<Bot>& online)
         }
         for (auto& bot : online)
         {
-            if (bot.charId != id || bot.entity() == nullptr || bot.entity()->PParty != nullptr)
+            if (bot.charId != id || bot.leaving || bot.entity() == nullptr || bot.entity()->PParty != nullptr)
             {
                 continue;
             }

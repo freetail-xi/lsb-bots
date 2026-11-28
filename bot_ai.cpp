@@ -6971,7 +6971,7 @@ auto lowestLotter(CTreasurePool* PPool, const uint16 id) -> uint32
                 break;
             }
         }
-        if (other == nullptr || !wantsDrop(*other, id) || !canHoldDrop(PMember, id))
+        if (other == nullptr || other->leaving || !wantsDrop(*other, id) || !canHoldDrop(PMember, id))
         {
             continue;
         }

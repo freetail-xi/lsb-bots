@@ -16,7 +16,11 @@
 #include "map/ai/ai_container.h"
 #include "map/ai/helpers/pathfind.h"
 #include "map/alliance.h"
+#include "map/enmity_container.h"
 #include "map/entities/char_entity.h"
+#include "map/entities/mob_entity.h"
+#include "map/entities/pet_entity.h"
+#include "map/packets/basic.h"
 #include "map/party.h"
 #include "map/map_constants.h"
 #include "map/packet_system.h"
@@ -40,6 +44,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <vector>
 
 #include <fmt/ranges.h>
 
@@ -48,6 +53,7 @@ namespace
 
 constexpr auto kPresenceInterval = std::chrono::seconds(5);
 constexpr auto kHandoffInterval  = std::chrono::seconds(3); // arrivals and expired handoffs, not every tick
+constexpr auto kHandoffBusyRetry = std::chrono::seconds(3); // zone pass may still hold them; try the row again after this
 constexpr auto kBalanceInterval  = std::chrono::seconds(30);
 constexpr auto kGroupingInterval = std::chrono::seconds(4); // one recruit step: an invite, or a new party
 constexpr auto kSlowStep         = std::chrono::milliseconds(200);
@@ -422,6 +428,240 @@ auto inCutscene(const bots::Bot& bot) -> bool
     return PChar != nullptr && (PChar->isInEvent() || (bot.gather && bot.gather->waiting));
 }
 
+// The logout branch of removeCharFromZone. The zone pass skips it when a zone change already
+// in flight finishes as Disappear instead of Shutdown.
+void releaseParty(CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return;
+    }
+
+    if (PChar->PParty->m_PAlliance != nullptr)
+    {
+        if (PChar->PParty->GetLeader() == PChar)
+        {
+            if (PChar->PParty->HasOnlyOneMember())
+            {
+                if (PChar->PParty->m_PAlliance->hasOnlyOneParty())
+                {
+                    PChar->PParty->m_PAlliance->dissolveAlliance();
+                }
+                else
+                {
+                    PChar->PParty->m_PAlliance->removeParty(PChar->PParty);
+                }
+            }
+            else
+            {
+                PChar->PParty->RemoveMember(PChar);
+            }
+        }
+        else
+        {
+            PChar->PParty->RemoveMember(PChar);
+        }
+    }
+    else
+    {
+        PChar->PParty->RemoveMember(PChar);
+    }
+}
+
+struct RecruitKeep
+{
+    bool   keep{ false };
+    uint32 partyId{ 0 };
+};
+
+// Read before removeCharFromZone. That call's Shutdown branch clears PParty, so a later read is always false.
+auto recruitKeep(const CCharEntity* PChar, const uint32 charId) -> RecruitKeep
+{
+    RecruitKeep out;
+    if (PChar == nullptr || PChar->PParty == nullptr || bots::recruitByLeader(charId) == nullptr)
+    {
+        return out;
+    }
+
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        if (PMember != PChar && PMember->objtype == TYPE_PC && bots::isPoolChar(PMember->id))
+        {
+            out.keep = true;
+            break;
+        }
+    }
+    if (out.keep)
+    {
+        if (const auto* rec = bots::recruitByLeader(charId); rec != nullptr && rec->partyId == 0)
+        {
+            out.partyId = PChar->PParty->GetPartyID();
+        }
+    }
+    return out;
+}
+
+void applyRecruit(const bots::Bot& bot, const bool keep, const uint32 partyId)
+{
+    if (keep)
+    {
+        if (auto* rec = bots::recruitByLeader(bot.charId); rec != nullptr && rec->partyId == 0 && partyId != 0)
+        {
+            rec->partyId = partyId;
+        }
+    }
+    else
+    {
+        bots::dropRecruit(bot.charId);
+    }
+}
+
+// Allies are not in the mob list DecreaseZoneCounter walks, so a logout does not clear them.
+// Another character's event can also still name this one. Both are raw pointers.
+// PZone is the zone they were in: loc.zone is null by the time a deferred free runs.
+void clearOutsideRefs(CCharEntity* PChar, CZone* PZone)
+{
+    if (PChar == nullptr || PZone == nullptr)
+    {
+        return;
+    }
+
+    const auto dropAlly = [PChar](CMobEntity* PAlly)
+    {
+        if (PAlly == nullptr || PAlly->PEnmityContainer == nullptr)
+        {
+            return;
+        }
+        PAlly->PEnmityContainer->LogoutReset(PChar->id);
+        if (PAlly->battleTarget() == PChar)
+        {
+            PAlly->setBattleTarget(std::nullopt);
+        }
+    };
+
+    const auto forget = [PChar](auto* info)
+    {
+        if (info != nullptr && info->targetEntity == PChar)
+        {
+            info->targetEntity = nullptr;
+        }
+    };
+    const auto dropEvents = [&](CCharEntity* POther)
+    {
+        if (POther == nullptr || POther == PChar)
+        {
+            return;
+        }
+        forget(POther->currentEvent);
+        forget(POther->eventPreparation);
+        for (auto* info : POther->eventQueue)
+        {
+            forget(info);
+        }
+    };
+
+    if (PChar->PInstance != nullptr)
+    {
+        PZone->ForEachAllyInstance(PChar, dropAlly);
+        PZone->ForEachCharInstance(PChar, dropEvents);
+    }
+    else
+    {
+        PZone->ForEachAlly(dropAlly);
+        PZone->ForEachChar(dropEvents);
+    }
+}
+
+// DecreaseZoneCounter's pet block, run before the pet tick can delete a Disappear pet.
+// The zone pass then sees PPet null and does not despawn a pet that is already gone.
+void quietFollowers(CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+
+    if (PChar->PPet != nullptr && PChar->PPet->objtype != TYPE_PET)
+    {
+        petutils::DespawnPet(PChar);
+    }
+
+    if (PChar->PPet != nullptr)
+    {
+        auto* PPet = static_cast<CPetEntity*>(PChar->PPet);
+        charutils::BuildingCharPetAbilityTable(PChar, PPet, 0);
+
+        if (PChar->PPet->isCharmed)
+        {
+            petutils::DespawnPet(PChar);
+        }
+        else
+        {
+            PChar->PPet->status = xi::Status::Disappear;
+            if (PPet->getPetType() == PET_TYPE::AVATAR)
+            {
+                PChar->setModifier(xi::Mod::AVATAR_PERPETUATION, 0);
+            }
+        }
+
+        if (PChar->shouldPetPersistThroughZoning())
+        {
+            PChar->setPetZoningInfo();
+        }
+
+        if (PChar->PPet != nullptr)
+        {
+            if (PChar->PPet->PAI != nullptr)
+            {
+                PChar->PPet->PAI->Disengage();
+            }
+            PChar->PPet->PMaster = nullptr;
+
+            const auto petId = PChar->PPet->id;
+            auto*      PLive = PChar->PPet;
+            const auto clearMob = [petId](CMobEntity* PMob)
+            {
+                if (PMob != nullptr && PMob->PEnmityContainer != nullptr)
+                {
+                    PMob->PEnmityContainer->Clear(petId);
+                }
+            };
+            const auto despawn = [PLive](CCharEntity* POther)
+            {
+                if (POther == nullptr)
+                {
+                    return;
+                }
+                auto itr = POther->SpawnPETList.find(PLive->id);
+                if (itr != POther->SpawnPETList.end())
+                {
+                    POther->SpawnPETList.erase(itr);
+                    POther->updateEntityPacket(PLive, ENTITY_DESPAWN, UPDATE_NONE);
+                }
+            };
+
+            if (PChar->PInstance != nullptr)
+            {
+                PChar->loc.zone->ForEachMobInstance(PChar, clearMob);
+                PChar->loc.zone->ForEachCharInstance(PChar, despawn);
+            }
+            else
+            {
+                PChar->loc.zone->ForEachMob(clearMob);
+                PChar->loc.zone->ForEachChar(despawn);
+            }
+
+            PChar->PPet->PMaster = nullptr;
+            PChar->PPet          = nullptr;
+        }
+    }
+
+    if (!PChar->PTrusts.empty())
+    {
+        PChar->ClearTrusts();
+    }
+}
+
 } // namespace
 
 // "LFM 18-24, need WHM + 2 DD". Empty when the party is already full. Role names are the job that slot is usually filled by.
@@ -535,6 +775,18 @@ class BotModule : public CPPModule
         uint32    charId{};
         LogoutWhy why{};
         bool      force{};
+    };
+
+    // Saved at defer time. loc.zone is null by the time the free runs.
+    struct HeldLogout
+    {
+        CZone*     zone{ nullptr };
+        xi::ZoneId zoneId{};
+        xi::ZoneId prevZone{};
+        position_t pos{};
+        uint16     boundary{};
+        bool       keepRecruit{ false };
+        uint32     partyId{ 0 };
     };
 
     void OnInit() override
@@ -795,6 +1047,9 @@ class BotModule : public CPPModule
             }
         } timing{ *this, now };
 
+        // Free anyone the zone pass has already dropped, then drop the null entities, before census and parties.
+        releaseFinishedLogouts();
+
         // Commands can log bots out between ticks.
         std::erase_if(online_,
                       [](const auto& bot)
@@ -865,7 +1120,7 @@ class BotModule : public CPPModule
             // An empty server queues everyone. The saves themselves run later, under the logout budget.
             for (auto& bot : online_)
             {
-                if (bot.entity() == nullptr || inCutscene(bot))
+                if (bot.entity() == nullptr || inCutscene(bot) || releaseAfterZone_.contains(bot.charId))
                 {
                     continue;
                 }
@@ -891,7 +1146,7 @@ class BotModule : public CPPModule
             {
                 // A handoff just landed. Over the share, a free bot can wait.
                 const bool justArrived = bot.arrivedAt != timer::time_point{} && now - bot.arrivedAt < std::chrono::seconds(60);
-                return !justArrived && isFree(bot);
+                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId);
             };
             auto it = online_.rend();
             for (uint8 id = 0; id < on.size() && it == online_.rend(); ++id)
@@ -936,7 +1191,7 @@ class BotModule : public CPPModule
             std::size_t wearing = 0;
             for (auto& bot : online_)
             {
-                if (bots::botCohort(bot) != row.id)
+                if (bots::botCohort(bot) != row.id || leaving(bot))
                 {
                     continue;
                 }
@@ -999,6 +1254,12 @@ class BotModule : public CPPModule
         {
             // Logged out this tick; a logout also leaves the session pending a zone, so check this first.
             if (bot.entity() == nullptr)
+            {
+                continue;
+            }
+
+            // Shutdown is set and the zone pass has not dropped them yet. enterZone would load a second character.
+            if (leaving(bot))
             {
                 continue;
             }
@@ -1165,11 +1426,15 @@ class BotModule : public CPPModule
         }
         bots::clearLootBots();
 
+        // After this tick's enterZone, so a zone change just finished is visible to the hold check.
+        noteZones(now);
+
         for (const auto& row : bots::takeHandoffs())
         {
             const auto bot = std::ranges::find_if(online_, [&](const bots::Bot& candidate) { return candidate.charId == row.charId; });
             if (bot == online_.end() || bot->entity() == nullptr)
             {
+                handoffWait_.erase(row.charId);
                 continue;
             }
             if (logoutQueued_.contains(bot->charId))
@@ -1178,6 +1443,20 @@ class BotModule : public CPPModule
                 bots::queueHandoff(row.charId, row.zone, row.pos);
                 continue;
             }
+            const auto wait = handoffWait_.find(bot->charId);
+            if (wait != handoffWait_.end() && now < wait->second)
+            {
+                bots::queueHandoff(row.charId, row.zone, row.pos);
+                continue;
+            }
+            if (zonePassHolds(*bot, now))
+            {
+                // Freeing a character the zone pass still has is the soak crash. Try again in a few seconds.
+                handoffWait_[bot->charId] = now + kHandoffBusyRetry;
+                bots::queueHandoff(row.charId, row.zone, row.pos);
+                continue;
+            }
+            handoffWait_.erase(bot->charId);
             if (inCutscene(*bot) || !handoff(*bot, row.zone, row.pos))
             {
                 bots::queueHandoff(row.charId, row.zone, row.pos);
@@ -1549,7 +1828,7 @@ class BotModule : public CPPModule
                     continue;
                 }
                 auto* PChar = bot.entity();
-                if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || PChar->PParty->members.size() < 2)
+                if (leaving(bot) || PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || PChar->PParty->members.size() < 2)
                 {
                     continue;
                 }
@@ -1716,12 +1995,12 @@ class BotModule : public CPPModule
             const auto leads = [](const bots::Bot& candidate)
             {
                 auto* P = candidate.entity();
-                return P != nullptr && !candidate.citizen && P->PParty != nullptr && P->PParty->GetLeader() == P;
+                return P != nullptr && !candidate.leaving && !candidate.citizen && P->PParty != nullptr && P->PParty->GetLeader() == P;
             };
             const auto solo = [&](const bots::Bot& candidate)
             {
                 auto* P = candidate.entity();
-                return P != nullptr && !candidate.citizen && P->PParty == nullptr && rec->partyId == 0 && rec->campAvg == 0 && !rec->atCamp;
+                return P != nullptr && !candidate.leaving && !candidate.citizen && P->PParty == nullptr && rec->partyId == 0 && rec->campAvg == 0 && !rec->atCamp;
             };
             const auto inThisParty = [&](const bots::Bot& candidate)
             {
@@ -1831,7 +2110,7 @@ class BotModule : public CPPModule
             const auto eligible = [&](bots::Bot& candidate, const bool otherZone)
             {
                 auto* PCand = candidate.entity();
-                if (PCand == nullptr || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || candidate.mission ||
+                if (PCand == nullptr || candidate.leaving || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || candidate.mission ||
                     candidate.hourglass || candidate.bag || bots::bstSoloer(PCand) ||
                     bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) ||
                     bots::inviteCooling(candidate.name, now) ||
@@ -1950,7 +2229,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             auto* PChar = bot.entity();
-            if (PChar == nullptr || bot.citizen || bot.egFarm || bot.withPlayer || bot.mission || bot.hourglass || bot.bag || bots::bstSoloer(PChar) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
+            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || bot.mission || bot.hourglass || bot.bag || bots::bstSoloer(PChar) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
                 PChar->requestedZoneChange || PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {
                 continue;
@@ -2097,7 +2376,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             auto* PChar = bot.entity();
-            if (PChar == nullptr || bot.citizen || bot.egFarm || bots::botCohort(bot) == 2 || PChar->loc.zone == nullptr || !bot.invites.empty())
+            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bots::botCohort(bot) == 2 || PChar->loc.zone == nullptr || !bot.invites.empty())
             {
                 continue;
             }
@@ -2308,7 +2587,7 @@ class BotModule : public CPPModule
                           }
 
                           const auto bot = std::ranges::find_if(online_, [&](const bots::Bot& candidate) { return candidate.charId == due.charId; });
-                          if (bot != online_.end() && !bot->citizen && bot->entity() != nullptr)
+                          if (bot != online_.end() && !bot->leaving && !bot->citizen && bot->entity() != nullptr)
                           {
                               auto*       PLeader = bot->entity();
                               const auto* PPlayer = zoneutils::GetCharByName(due.name);
@@ -2719,9 +2998,74 @@ class BotModule : public CPPModule
         return true;
     }
 
+    // Zone id last seen, and when it last changed. The first sight is not a change.
+    struct ZoneSeen
+    {
+        uint16            zone{};
+        timer::time_point changed{};
+    };
+
+    // True when m_charsToChangeZone may still hold this character. handoff() frees in the same call,
+    // so it waits until none of these are set.
+    auto zonePassHolds(const bots::Bot& bot, const timer::time_point now) const -> bool
+    {
+        if (bot.leaving || releaseAfterZone_.contains(bot.charId))
+        {
+            return true;
+        }
+        const auto* PChar = bot.entity();
+        if (PChar == nullptr)
+        {
+            return true;
+        }
+        if (PChar->requestedZoneChange || PChar->requestedWarp != WarpRequest::None)
+        {
+            return true;
+        }
+        if (PChar->status == xi::Status::Disappear || PChar->status == xi::Status::Shutdown)
+        {
+            return true;
+        }
+        if (bot.session != nullptr && bot.session->blowfish.status == BLOWFISH_PENDING_ZONE)
+        {
+            return true;
+        }
+        const auto seen = zoneSeen_.find(bot.charId);
+        return seen != zoneSeen_.end() && seen->second.changed != timer::time_point{} &&
+               now - seen->second.changed <= 2 * kLogicUpdateInterval;
+    }
+
+    void noteZones(const timer::time_point now)
+    {
+        std::set<uint32> live;
+        for (const auto& bot : online_)
+        {
+            live.insert(bot.charId);
+            auto* PChar = bot.entity();
+            if (PChar == nullptr || PChar->loc.zone == nullptr)
+            {
+                continue;
+            }
+            const auto zone = static_cast<uint16>(PChar->getZone());
+            auto       it   = zoneSeen_.find(bot.charId);
+            if (it == zoneSeen_.end())
+            {
+                zoneSeen_.emplace(bot.charId, ZoneSeen{ zone, {} });
+                continue;
+            }
+            if (it->second.zone != zone)
+            {
+                it->second.zone    = zone;
+                it->second.changed = now;
+            }
+        }
+        std::erase_if(zoneSeen_, [&](const auto& item) { return !live.contains(item.first); });
+    }
+
     // The destination map logs this bot back in. The session row stays, pointed at that map, so the
     // accounts_parties cascade does not fire. Status is not Shutdown, so removeCharFromZone does not
     // drop the party either, and destroying the character only pops the in-memory member.
+    // takeHandoffs does not call this while the zone pass may still hold the character.
     auto handoff(bots::Bot& bot, const xi::ZoneId zone, const position_t& pos) -> bool
     {
         auto* PChar = bot.entity();
@@ -2871,6 +3215,12 @@ class BotModule : public CPPModule
     // True when this bot was not already waiting. Session and rotate log the decision off that.
     auto enqueueLogout(bots::Bot& bot, const LogoutWhy why, const bool force, const bool front) -> bool
     {
+        // Already waiting on the zone pass. Queuing them spends a logout slot on a no-op.
+        if (releaseAfterZone_.contains(bot.charId))
+        {
+            return false;
+        }
+
         if (auto it = logoutQueued_.find(bot.charId); it != logoutQueued_.end())
         {
             if (force || why == LogoutWhy::Rotate || why == LogoutWhy::Session)
@@ -3106,16 +3456,116 @@ class BotModule : public CPPModule
         }
     }
 
+    // Party bookkeeping, session row, and the free. keepRecruit was decided before Shutdown cleared PParty.
+    // The log counts whoever still has a character.
+    void finishLogout(bots::Bot& bot, const bool keepRecruit, const uint32 partyId)
+    {
+        auto* PChar = bot.entity();
+        if (PChar != nullptr)
+        {
+            bots::breakCamp(PChar);
+        }
+        bots::dropOuting(bot.charId);
+        applyRecruit(bot, keepRecruit, partyId);
+
+        bots::noteLastSeen(bot);
+        bots::releaseBot(bot.charId);
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
+        }
+        if (bot.session != nullptr)
+        {
+            bot.session->PChar.reset();
+        }
+
+        const auto stillOn = std::ranges::count_if(online_, [](const bots::Bot& other) { return other.entity() != nullptr; });
+        ShowInfoFmt("bots: {} logged out ({} online)", bot.name, stillOn);
+    }
+
+    // The zone pass took the zone-change branch (it had already passed the Shutdown test, inside
+    // IsZoneReady). Put the logout bookkeeping back: party, zoning, and the position SendToZone wrote.
+    void repairZonedLogout(bots::Bot& bot, CCharEntity* PChar, const HeldLogout& held)
+    {
+        releaseParty(PChar);
+        if (PChar->playerConfig.RecruitFlg)
+        {
+            PChar->playerConfig.RecruitFlg = false;
+            charutils::SavePlayerSettings(PChar);
+        }
+        if (PChar->PSession != nullptr)
+        {
+            PChar->PSession->shuttingDown = 1;
+        }
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("UPDATE char_stats SET zoning = 0 WHERE charid = ?", bot.charId);
+            db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, boundary = ? "
+                             "WHERE charid = ?",
+                             held.zoneId, held.prevZone, held.pos.x, held.pos.y, held.pos.z, held.pos.rotation, held.boundary, bot.charId);
+        }
+    }
+
+    // Free characters whose zone pass has already taken them out of m_charsToChangeZone.
+    void releaseFinishedLogouts()
+    {
+        if (releaseAfterZone_.empty())
+        {
+            return;
+        }
+
+        std::vector<uint32> done;
+        for (const auto& [charId, held] : releaseAfterZone_)
+        {
+            const auto bot = std::ranges::find_if(online_, [&](const bots::Bot& candidate) { return candidate.charId == charId; });
+            if (bot == online_.end())
+            {
+                done.push_back(charId);
+                continue;
+            }
+            auto* PChar = bot->entity();
+            // CharZoneOut nulls loc.zone inside removeCharFromZone, and that same zone pass
+            // erases the pending-zone pointer before it yields. A null zone means the erase finished.
+            if (PChar != nullptr && PChar->loc.zone != nullptr)
+            {
+                continue;
+            }
+            if (PChar != nullptr)
+            {
+                // Allies and event targets can be set again during the wait. loc.zone is null, so use the saved zone.
+                clearOutsideRefs(PChar, held.zone);
+                if (PChar->PSession == nullptr || PChar->PSession->shuttingDown != 1)
+                {
+                    repairZonedLogout(*bot, PChar, held);
+                }
+            }
+            finishLogout(*bot, held.keepRecruit, held.partyId);
+            done.push_back(charId);
+        }
+        for (const auto charId : done)
+        {
+            releaseAfterZone_.erase(charId);
+        }
+    }
+
     // Mirrors the session cleanup a timed-out client gets.
     // force is the failed zone-in path: the character never finished arriving, so it cannot wait out a cutscene.
     // Only drainLogouts calls this. A loop of saves here is what trips the watchdog.
     void logout(bots::Bot& bot, const bool force = false)
     {
+        if (releaseAfterZone_.contains(bot.charId))
+        {
+            return;
+        }
+
         auto* PChar = bot.entity();
         if (!force && inCutscene(bot))
         {
             return;
         }
+
+        // Before Shutdown. removeCharFromZone's shutdown branch clears PParty, so a later read cannot see the party.
+        const auto recruit = recruitKeep(PChar, bot.charId);
 
         if (PChar != nullptr && PChar->loc.zone != nullptr)
         {
@@ -3144,50 +3594,33 @@ class BotModule : public CPPModule
                 petutils::DespawnPet(PChar);
             }
 
-            PChar->status = xi::Status::Shutdown;
-            charutils::removeCharFromZone(PChar);
+            clearOutsideRefs(PChar, PChar->loc.zone);
+            // Despawn the pet the way DecreaseZoneCounter does, then drop PPet. The pet tick deletes
+            // a Disappear pet before the zone pass, and that pass must not use the freed pet.
+            quietFollowers(PChar);
+
+            HeldLogout held;
+            held.zone        = PChar->loc.zone;
+            held.zoneId      = PChar->getZone();
+            held.prevZone    = PChar->loc.prevzone;
+            held.pos         = PChar->loc.p;
+            held.boundary    = PChar->loc.boundary;
+            held.keepRecruit = recruit.keep;
+            held.partyId     = recruit.partyId;
+
+            // charTick inserts into the pending-zone set for requestedZoneChange, requestedWarp, or Shutdown.
+            // It does not insert for Disappear, and HomePoint can clear requestedWarp while leaving the
+            // pointer in the set. Shutdown is what makes the pass take its logout branch and erase it.
+            // The free waits until that erase: loc.zone is null only after it.
+            PChar->requestedWarp       = WarpRequest::None;
+            PChar->requestedZoneChange = true;
+            PChar->status              = xi::Status::Shutdown;
+            bot.leaving                = true;
+            releaseAfterZone_.insert_or_assign(bot.charId, held);
+            return;
         }
 
-        if (PChar != nullptr)
-        {
-            bots::breakCamp(PChar);
-        }
-        bots::dropOuting(bot.charId);
-        // Another bot is still in this party: keep the row so the next formParties moves it onto whoever leads.
-        bool keepRecruit = false;
-        if (PChar != nullptr && PChar->PParty != nullptr && bots::recruitByLeader(bot.charId) != nullptr)
-        {
-            for (const auto* PMember : PChar->PParty->members)
-            {
-                if (PMember != PChar && PMember->objtype == TYPE_PC && bots::isPoolChar(PMember->id))
-                {
-                    keepRecruit = true;
-                    break;
-                }
-            }
-            if (keepRecruit)
-            {
-                if (auto* rec = bots::recruitByLeader(bot.charId); rec != nullptr && rec->partyId == 0)
-                {
-                    rec->partyId = PChar->PParty->GetPartyID();
-                }
-            }
-        }
-        if (!keepRecruit)
-        {
-            bots::dropRecruit(bot.charId);
-        }
-
-        bots::noteLastSeen(bot);
-        bots::releaseBot(bot.charId);
-        {
-            bots::BotDbTimer t;
-            db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
-        }
-        bot.session->PChar.reset();
-
-        const auto stillOn = std::ranges::count_if(online_, [](const bots::Bot& other) { return other.entity() != nullptr; });
-        ShowInfoFmt("bots: {} logged out ({} online)", bot.name, stillOn);
+        finishLogout(bot, recruit.keep, recruit.partyId);
     }
 
     // Inclusive minutes in [SESSION_MIN, SESSION_MAX]. Null when SESSION_MAX is 0 (sessions off).
@@ -3233,6 +3666,12 @@ class BotModule : public CPPModule
         const auto* PChar = bot.entity();
         // A leader standing alone while the first invite is out is not free: balance and rotate would walk them off the spot.
         return PChar != nullptr && PChar->PParty == nullptr && !bot.egFarm && bot.returnUntil == timer::time_point{} && bots::recruitByLeader(bot.charId) == nullptr;
+    }
+
+    // Logout marked Shutdown and is waiting for the zone pass to drop the character.
+    auto leaving(const bots::Bot& bot) const -> bool
+    {
+        return bot.leaving || releaseAfterZone_.contains(bot.charId);
     }
 
     auto isOnline(const uint32 charId) const -> bool
@@ -3371,6 +3810,10 @@ class BotModule : public CPPModule
 
     std::deque<uint32>              logoutOrder_;
     std::map<uint32, LogoutRequest> logoutQueued_;
+    // Character is out of the think loop but not freed: the zone tick still has the pointer.
+    std::map<uint32, HeldLogout>        releaseAfterZone_;
+    std::map<uint32, ZoneSeen>          zoneSeen_;
+    std::map<uint32, timer::time_point> handoffWait_;
     std::size_t                     drainTarget_{};
     std::array<std::size_t, 5>       sideTarget_{};
     std::array<std::size_t, 5>       sideRows_{};

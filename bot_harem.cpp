@@ -739,7 +739,8 @@ auto replyKind(const std::string& said) -> int
 auto stillLeads(const uint32 leader) -> bool
 {
     auto* PChar = zoneutils::GetChar(leader);
-    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
+    // Shutdown is a deferred logout. The hunt ends with them; haremTick drops it on the next pass.
+    if (PChar == nullptr || PChar->status == xi::Status::Shutdown || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
     {
         return false;
     }
@@ -984,7 +985,7 @@ auto findAsk(const std::string& name) -> std::pair<uint32, Ask*>
 auto queueYes(std::vector<Bot>& online, const uint32 leader, const std::string& name)
 {
     const auto bot = std::ranges::find(online, leader, &Bot::charId);
-    if (bot == online.end())
+    if (bot == online.end() || bot->leaving)
     {
         return;
     }
