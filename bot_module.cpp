@@ -390,7 +390,11 @@ auto jobAbbr(const xi::Job job) -> std::string
 // chars.nation, readable before the character is loaded. 0 San d'Oria, 1 Bastok, 2 Windurst. 255: not known.
 auto charNation(const uint32 charId) -> uint8
 {
-    if (const auto rset = db::preparedStmt("SELECT nation FROM chars WHERE charid = ?", charId); rset && rset->next() && !rset->isNull("nation"))
+    if (const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT nation FROM chars WHERE charid = ?", charId);
+    }()); rset && rset->next() && !rset->isNull("nation"))
     {
         const auto nation = rset->get<uint8>("nation");
         if (nation < 3)
@@ -751,6 +755,8 @@ class BotModule : public CPPModule
 
     void tick()
     {
+        bots::tickprof::setOn(bots::settingOr<bool>("bots.TICK_PROFILE", false));
+        bots::clearMobTargets();
         const auto now = timer::now();
 
         // How long the bots take each tick, logged once a minute; the server watchdog fires at 2 s.
@@ -766,9 +772,21 @@ class BotModule : public CPPModule
                 module.tickWorst_ = std::max(module.tickWorst_, took);
                 if (timer::now() - module.tickReported_ >= std::chrono::minutes(1))
                 {
-                    const auto ms = [](const timer::duration d) { return std::chrono::duration_cast<std::chrono::microseconds>(d).count() / 1000.0; };
-                    ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online", ms(module.tickTotal_ / std::max<int64>(1, module.tickCount_)),
-                                ms(module.tickWorst_), module.tickCount_, module.online_.size());
+                    const auto ms    = [](const timer::duration d) { return std::chrono::duration_cast<std::chrono::microseconds>(d).count() / 1000.0; };
+                    const auto ticks = module.tickCount_;
+                    const auto avg   = ms(module.tickTotal_ / std::max<int64>(1, ticks));
+                    const auto worst = ms(module.tickWorst_);
+                    if (bots::tickprof::on)
+                    {
+                        const auto p = bots::tickprof::takeMs(ticks);
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f}",
+                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db);
+                    }
+                    else
+                    {
+                        bots::tickprof::reset();
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online", avg, worst, ticks, module.online_.size());
+                    }
                     module.tickReported_ = timer::now();
                     module.tickCount_    = 0;
                     module.tickTotal_    = {};
@@ -2459,7 +2477,10 @@ class BotModule : public CPPModule
         {
             // Failed zone-in. A handoff that did not finish arriving drops the session here (that cascade
             // is wanted) and releaseBot clears the claim (handoff_zone is already 0).
-            db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
+            {
+                bots::BotDbTimer t;
+                db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
+            }
             bots::releaseBot(bot.charId);
             return;
         }
@@ -2546,20 +2567,32 @@ class BotModule : public CPPModule
             // An arrival already has the row from handoff. Deleting it would cascade accounts_parties.
             if (arriving)
             {
-                const auto existing = db::preparedStmt("SELECT charid FROM accounts_sessions WHERE charid = ? LIMIT 1", bot.charId);
+                const auto existing = ([&]
+                {
+                    bots::BotDbTimer t;
+                    return db::preparedStmt("SELECT charid FROM accounts_sessions WHERE charid = ? LIMIT 1", bot.charId);
+                }());
                 const bool kept     = existing && existing->rowsCount() != 0;
                 if (kept)
                 {
-                    if (!db::preparedStmt("UPDATE accounts_sessions SET session_key = ?, server_addr = ?, server_port = ?, client_addr = 0, client_port = ? WHERE charid = ?",
-                                          key, PZone->GetIP(), PZone->GetPort(), bot.session->client_ipp.getPort(), bot.charId))
+                    if (!([&]
+                    {
+                        bots::BotDbTimer t;
+                        return db::preparedStmt("UPDATE accounts_sessions SET session_key = ?, server_addr = ?, server_port = ?, client_addr = 0, client_port = ? WHERE charid = ?",
+                                                key, PZone->GetIP(), PZone->GetPort(), bot.session->client_ipp.getPort(), bot.charId);
+                    }()))
                     {
                         ShowErrorFmt("bots: could not create a session for {}", bot.name);
                         return false;
                     }
                 }
-                else if (!db::preparedStmt("INSERT INTO accounts_sessions (accid, charid, session_key, server_addr, server_port, client_addr, client_port) "
-                                          "VALUES (?, ?, ?, ?, ?, 0, ?)",
-                                          bot.accId, bot.charId, key, PZone->GetIP(), PZone->GetPort(), bot.session->client_ipp.getPort()))
+                else if (!([&]
+                {
+                    bots::BotDbTimer t;
+                    return db::preparedStmt("INSERT INTO accounts_sessions (accid, charid, session_key, server_addr, server_port, client_addr, client_port) "
+                                           "VALUES (?, ?, ?, ?, ?, 0, ?)",
+                                           bot.accId, bot.charId, key, PZone->GetIP(), PZone->GetPort(), bot.session->client_ipp.getPort());
+                }()))
                 {
                     ShowErrorFmt("bots: could not create a session for {}", bot.name);
                     return false;
@@ -2567,10 +2600,17 @@ class BotModule : public CPPModule
             }
             else
             {
-                db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
-                if (!db::preparedStmt("INSERT INTO accounts_sessions (accid, charid, session_key, server_addr, server_port, client_addr, client_port) "
-                                      "VALUES (?, ?, ?, ?, ?, 0, ?)",
-                                      bot.accId, bot.charId, key, PZone->GetIP(), PZone->GetPort(), bot.session->client_ipp.getPort()))
+                {
+                    bots::BotDbTimer t;
+                    db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
+                }
+                if (!([&]
+                {
+                    bots::BotDbTimer t;
+                    return db::preparedStmt("INSERT INTO accounts_sessions (accid, charid, session_key, server_addr, server_port, client_addr, client_port) "
+                                            "VALUES (?, ?, ?, ?, ?, 0, ?)",
+                                            bot.accId, bot.charId, key, PZone->GetIP(), PZone->GetPort(), bot.session->client_ipp.getPort());
+                }()))
                 {
                     ShowErrorFmt("bots: could not create a session for {}", bot.name);
                     return false;
@@ -2590,12 +2630,21 @@ class BotModule : public CPPModule
                 else
                 {
                     PChar->loc.p = *spot;
-                    db::preparedStmt("UPDATE bot_pool SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ? AND pos_x = 0 AND pos_z = 0",
-                                     spot->x, spot->y, spot->z, bot.charId);
+                    {
+                        bots::BotDbTimer t;
+                        db::preparedStmt("UPDATE bot_pool SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ? AND pos_x = 0 AND pos_z = 0",
+                                         spot->x, spot->y, spot->z, bot.charId);
+                    }
                     // The homepoint too: createChar copied the pool's (0,0,0) into home_*, so every death sent the bot back to the origin.
-                    db::preparedStmt("UPDATE chars SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ?", spot->x, spot->y, spot->z, bot.charId);
-                    db::preparedStmt("UPDATE chars SET home_x = ?, home_y = ?, home_z = ? WHERE charid = ? AND home_zone = ? AND home_x = 0 AND home_z = 0",
-                                     spot->x, spot->y, spot->z, bot.charId, static_cast<uint16>(PChar->loc.destination));
+                    {
+                        bots::BotDbTimer t;
+                        db::preparedStmt("UPDATE chars SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ?", spot->x, spot->y, spot->z, bot.charId);
+                    }
+                    {
+                        bots::BotDbTimer t;
+                        db::preparedStmt("UPDATE chars SET home_x = ?, home_y = ?, home_z = ? WHERE charid = ? AND home_zone = ? AND home_x = 0 AND home_z = 0",
+                                         spot->x, spot->y, spot->z, bot.charId, static_cast<uint16>(PChar->loc.destination));
+                    }
                     if (auto& home = PChar->profile.home_point; home.destination == PChar->loc.destination && home.p.x == 0.0f && home.p.z == 0.0f)
                     {
                         home.p.x = spot->x;
@@ -2685,6 +2734,7 @@ class BotModule : public CPPModule
         PChar->m_moghouseID    = 0;
         if (PChar->status != xi::Status::Disappear)
         {
+            bots::tickprof::Span save(bots::tickprof::Part::Db);
             charutils::SaveCharPosition(PChar);
         }
 
@@ -2705,9 +2755,12 @@ class BotModule : public CPPModule
             charutils::removeCharFromZone(PChar);
         }
 
-        db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
-                         "WHERE charid = ?",
-                         dest, prev, at.x, at.y, at.z, at.rotation, bot.charId);
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
+                             "WHERE charid = ?",
+                             dest, prev, at.x, at.y, at.z, at.rotation, bot.charId);
+        }
 
         bots::breakCamp(PChar);
         bots::dropOuting(bot.charId);
@@ -2741,13 +2794,19 @@ class BotModule : public CPPModule
         bot.session->PChar.reset();
 
         const auto ipp = IPP(zoneutils::GetZoneIPP(dest));
-        db::preparedStmt("UPDATE accounts_sessions SET server_addr = ?, server_port = ? WHERE charid = ?",
-                         ipp.getIP(), ipp.getPort(), bot.charId);
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("UPDATE accounts_sessions SET server_addr = ?, server_port = ? WHERE charid = ?",
+                             ipp.getIP(), ipp.getPort(), bot.charId);
+        }
 
         if (!bots::noteHandoff(bot.charId, dest, toPort))
         {
             // Not published. Drop the session (that cascade is wanted) and the claim.
-            db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
+            {
+                bots::BotDbTimer t;
+                db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
+            }
             ShowErrorFmt("bots: could not hand {} to map {} (zone {})", bot.name, toPort, static_cast<uint16>(dest));
             bots::releaseBot(bot.charId);
             return true;
@@ -3052,8 +3111,12 @@ class BotModule : public CPPModule
                 bots::bazaarShut(bot, *packets_, PChar);
             }
 
-            persist::flush(PChar, IsLogout::Yes);
-            charutils::SaveCharPosition(PChar);
+            bots::repairPosition(PChar, "logout");
+            {
+                bots::tickprof::Span save(bots::tickprof::Part::Db);
+                persist::flush(PChar, IsLogout::Yes);
+                charutils::SaveCharPosition(PChar);
+            }
 
             if (PChar->PPet != nullptr && PChar->PPet->objtype == TYPE_MOB)
             {
@@ -3096,7 +3159,10 @@ class BotModule : public CPPModule
 
         bots::noteLastSeen(bot);
         bots::releaseBot(bot.charId);
-        db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", bot.charId);
+        }
         bot.session->PChar.reset();
 
         const auto stillOn = std::ranges::count_if(online_, [](const bots::Bot& other) { return other.entity() != nullptr; });

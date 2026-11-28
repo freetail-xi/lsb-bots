@@ -914,7 +914,11 @@ auto personalityOf(const Bot& bot) -> const std::string&
     }
 
     std::string text;
-    if (const auto rset = db::preparedStmt("SELECT personality FROM bot_pool WHERE charid = ?", bot.charId); rset && rset->next() && !rset->isNull("personality"))
+    if (const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT personality FROM bot_pool WHERE charid = ?", bot.charId);
+    }()); rset && rset->next() && !rset->isNull("personality"))
     {
         text = rset->get<std::string>("personality");
     }
@@ -931,7 +935,10 @@ auto personalityOf(const Bot& bot) -> const std::string&
             "Polite. You write only in Japanese, a little more formal.",
         };
         text = traits[bot.charId % traits.size()];
-        db::preparedStmt("UPDATE bot_pool SET personality = ? WHERE charid = ?", text, bot.charId);
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("UPDATE bot_pool SET personality = ? WHERE charid = ?", text, bot.charId);
+        }
     }
     else if (text.empty())
     {
@@ -948,7 +955,10 @@ auto personalityOf(const Bot& bot) -> const std::string&
             "Proud of their nation; otherwise talks like a normal player.",
         };
         text = traits[bot.charId % traits.size()];
-        db::preparedStmt("UPDATE bot_pool SET personality = ? WHERE charid = ?", text, bot.charId);
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("UPDATE bot_pool SET personality = ? WHERE charid = ?", text, bot.charId);
+        }
     }
 
     return personalities[bot.charId] = text;
@@ -966,13 +976,20 @@ auto chattinessOf(const Bot& bot) -> uint8
     static constexpr std::array<uint8, 10> defaults = { 80, 15, 70, 65, 40, 30, 85, 45, 55, 60 };
 
     uint8 value = defaults[bot.charId % defaults.size()];
-    if (const auto rset = db::preparedStmt("SELECT chattiness FROM bot_pool WHERE charid = ?", bot.charId); rset && rset->next() && !rset->isNull("chattiness"))
+    if (const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT chattiness FROM bot_pool WHERE charid = ?", bot.charId);
+    }()); rset && rset->next() && !rset->isNull("chattiness"))
     {
         value = std::min<uint8>(100, rset->get<uint8>("chattiness"));
     }
     else
     {
-        db::preparedStmt("UPDATE bot_pool SET chattiness = ? WHERE charid = ?", value, bot.charId);
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("UPDATE bot_pool SET chattiness = ? WHERE charid = ?", value, bot.charId);
+        }
     }
 
     return chattiness[bot.charId] = value;
@@ -1051,7 +1068,7 @@ auto nearbyMonsters(const CCharEntity* PChar) -> std::string
     std::set<std::string> names;
     if (PChar->loc.zone != nullptr)
     {
-        PChar->loc.zone->ForEachMob(
+        profiledMobs(PChar->loc.zone, 
             [&](CMobEntity* PMob)
             {
                 if (names.size() < 4 && PMob->isAlive() && PMob->status != xi::Status::Disappear && distance(PChar->loc.p, PMob->loc.p) < 50.0f)

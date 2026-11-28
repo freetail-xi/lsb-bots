@@ -112,7 +112,7 @@ auto spotsFor(const uint8 level, const std::vector<xi::ZoneId>& zones) -> std::v
             continue;
         }
 
-        PZone->ForEachMob(
+        profiledMobs(PZone,
             [&](CMobEntity* PMob)
             {
                 if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel <= level + 1 && hasSpawnPoint(PMob))
@@ -137,10 +137,28 @@ auto chooseSpot(const std::vector<Place>& spots) -> std::optional<Place>
 
 } // namespace
 
+// One walk of every loaded field, shared by every caller at this level. The band is the same
+// window findCamps has always used (min at least level-1, max at most level+2). Each Place
+// names its zone, so a later filter does not walk the mobs again. 60s, then the list is rebuilt.
+constexpr auto kCampCache = std::chrono::seconds(60);
+
+struct CachedCamps
+{
+    timer::time_point  when{};
+    std::vector<Place> camps;
+};
+
 auto findCamps(const uint8 level) -> std::vector<Place>
 {
-    std::vector<Place> camps;
+    static std::array<CachedCamps, 256> cache{};
+    auto&                               row = cache[level];
+    const auto                          now = timer::now();
+    if (row.when != timer::time_point{} && now >= row.when && now - row.when < kCampCache)
+    {
+        return row.camps;
+    }
 
+    std::vector<Place> camps;
     for (auto& [zoneId, PZone] : g_PZoneList)
     {
         if (PZone == nullptr || !isField(PZone) || afterEra(static_cast<uint16>(zoneId)))
@@ -148,17 +166,19 @@ auto findCamps(const uint8 level) -> std::vector<Place>
             continue;
         }
 
-        PZone->ForEachMob(
-            [&](CMobEntity* PMob)
-            {
-                if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel + 1 >= level && PMob->m_maxLevel <= level + 2 && hasSpawnPoint(PMob))
-                {
-                    camps.push_back(Place{ zoneId, PMob->m_SpawnPoint });
-                }
-            });
+        profiledMobs(PZone,
+                     [&](CMobEntity* PMob)
+                     {
+                         if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel + 1 >= level && PMob->m_maxLevel <= level + 2 && hasSpawnPoint(PMob))
+                         {
+                             camps.push_back(Place{ zoneId, PMob->m_SpawnPoint });
+                         }
+                     });
     }
 
-    return camps;
+    row.when  = now;
+    row.camps = camps;
+    return row.camps;
 }
 
 auto campZoneNames(const uint8 level, const std::size_t count) -> std::vector<std::string>
@@ -402,7 +422,12 @@ void placeAt(const uint32 charId, const Place& place)
     if (!charsPosOk(place.pos))
     {
         std::string name = std::to_string(charId);
-        if (const auto rset = db::preparedStmt("SELECT charname FROM chars WHERE charid = ? LIMIT 1", charId); rset && rset->next() && !rset->isNull("charname"))
+        if (const auto rset = ([&]
+            {
+                bots::BotDbTimer t;
+                return db::preparedStmt("SELECT charname FROM chars WHERE charid = ? LIMIT 1", charId);
+            }());
+            rset && rset->next() && !rset->isNull("charname"))
         {
             name = rset->get<std::string>("charname");
         }
@@ -415,9 +440,12 @@ void placeAt(const uint32 charId, const Place& place)
                        place.pos.y, place.pos.z);
         return;
     }
-    db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
-                     "WHERE charid = ?",
-                     place.zone, place.zone, place.pos.x, place.pos.y, place.pos.z, place.pos.rotation, charId);
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
+                         "WHERE charid = ?",
+                         place.zone, place.zone, place.pos.x, place.pos.y, place.pos.z, place.pos.rotation, charId);
+    }
 }
 
 // Every bot_pool home was seeded at (0,0,0). A random NPC in town, else a random mob spawn, then a navmesh point near it.
@@ -439,7 +467,7 @@ auto homeSpot(const xi::ZoneId zone) -> std::optional<position_t>
         });
     if (anchors.empty())
     {
-        PZone->ForEachMob(
+        profiledMobs(PZone,
             [&](CMobEntity* PMob)
             {
                 if (hasSpawnPoint(PMob))
@@ -463,9 +491,13 @@ auto homeSpot(const xi::ZoneId zone) -> std::optional<position_t>
 void placeAtHome(const uint32 charId)
 {
     // bot_pool.pos_y is a plain float. Copying it straight into chars fails when it is NaN or past float(7,3).
-    const auto rset = db::preparedStmt("SELECT c.charname, b.zone, b.pos_x, b.pos_y, b.pos_z, b.pos_rot FROM bot_pool b "
-                                       "JOIN chars c ON c.charid = b.charid WHERE b.charid = ? AND (b.pos_x <> 0 OR b.pos_z <> 0) LIMIT 1",
-                                       charId);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT c.charname, b.zone, b.pos_x, b.pos_y, b.pos_z, b.pos_rot FROM bot_pool b "
+                                "JOIN chars c ON c.charid = b.charid WHERE b.charid = ? AND (b.pos_x <> 0 OR b.pos_z <> 0) LIMIT 1",
+                                charId);
+    }());
     if (!rset || !rset->next())
     {
         return;
@@ -482,9 +514,12 @@ void placeAtHome(const uint32 charId)
         noteSavePosition(name, charId, pos, zone, "placeAtHome");
         return;
     }
-    db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
-                     "WHERE charid = ?",
-                     zone, zone, pos.x, pos.y, pos.z, pos.rotation, charId);
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
+                         "WHERE charid = ?",
+                         zone, zone, pos.x, pos.y, pos.z, pos.rotation, charId);
+    }
 }
 
 // Zones with real players in them, each with the highest of their levels.

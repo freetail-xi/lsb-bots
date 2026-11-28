@@ -1725,7 +1725,11 @@ auto skipOffer(const char* reason) -> bool
 
 auto medianSale(const uint16 itemId) -> std::optional<uint32>
 {
-    const auto          rows = db::preparedStmt("SELECT sale FROM auction_house WHERE itemid = ? AND sale > 0 ORDER BY sell_date DESC LIMIT 10", itemId);
+    const auto          rows = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT sale FROM auction_house WHERE itemid = ? AND sale > 0 ORDER BY sell_date DESC LIMIT 10", itemId);
+    }());
     std::vector<uint32> sales;
     FOR_DB_MULTIPLE_RESULTS(rows)
     {

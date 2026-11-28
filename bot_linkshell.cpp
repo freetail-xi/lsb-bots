@@ -61,7 +61,11 @@ auto openShell(const std::string& name, const uint16 color) -> uint32
         return 0;
     }
 
-    if (const auto rset = db::preparedStmt("SELECT linkshellid FROM linkshells WHERE name = ? AND broken = 0", name); rset && rset->next())
+    if (const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT linkshellid FROM linkshells WHERE name = ? AND broken = 0", name);
+    }()); rset && rset->next())
     {
         return rset->get<uint32>("linkshellid");
     }

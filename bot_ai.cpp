@@ -81,6 +81,8 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <cstddef>
 #include <optional>
 #include <utility>
@@ -169,15 +171,7 @@ auto moveSwapHeld(CCharEntity* PChar, const xi::ZoneId dest, const char* source)
     return true;
 }
 
-// chars.pos_x/y/z are float(7,3). A navmesh height can be finite and under the ±100000 walk
-// check and still be out of range for that column.
-auto charsPosOk(const position_t& pos) -> bool
-{
-    constexpr float kColumn = 9999.999f;
-    return std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z) && std::fabs(pos.x) <= kColumn && std::fabs(pos.y) <= kColumn &&
-           std::fabs(pos.z) <= kColumn;
-}
-
+// Save sites that refuse a write. A live loc.p goes through repairPosition, which logs the other line.
 void noteSavePosition(const std::string& name, const uint32 charId, const position_t& pos, const uint16 zone, const char* caller)
 {
     if (caller == nullptr)
@@ -195,84 +189,88 @@ void noteSavePosition(const std::string& name, const uint32 charId, const positi
     ShowInfoFmt("bots: {} bad position {} {} {} in {} from {}", name, pos.x, pos.y, pos.z, zone, caller);
 }
 
-// FollowPath and a bad warp write y onto loc.p. Put a column-legal value back before the zone save.
-// The profile home point belongs to the home zone. A mesh point in this zone, then the wander
-// anchor enterZone stored for this visit, come first. The home point is used only in its own zone.
-void scrubPosition(CCharEntity* PChar, const char* caller)
+namespace
 {
-    if (PChar == nullptr || charsPosOk(PChar->loc.p))
+
+struct MobAim
+{
+    // Closest living mob that currently has this character as its battle target.
+    std::unordered_map<const void*, std::unordered_map<uint32, position_t>> ids;
+    std::unordered_set<const void*>                                         ready;
+};
+
+auto mobAim() -> MobAim&
+{
+    static MobAim held;
+    return held;
+}
+
+} // namespace
+
+void clearMobTargets()
+{
+    auto& aim = mobAim();
+    aim.ids.clear();
+    aim.ready.clear();
+}
+
+void noteMobTarget(const void* zone, CMobEntity* PMob)
+{
+    if (zone == nullptr || PMob == nullptr || !PMob->isAlive())
     {
         return;
     }
-    const auto zone = PChar->loc.zone != nullptr ? static_cast<uint16>(PChar->getZone()) : static_cast<uint16>(0);
-    noteSavePosition(PChar->getName(), PChar->id, PChar->loc.p, zone, caller);
-
-    constexpr float kColumn = 9999.999f;
-    const auto      axisOk  = [](const float value) { return std::isfinite(value) && std::fabs(value) <= kColumn; };
-    const auto      take    = [&](const float x, const float y, const float z)
+    const auto* target = PMob->GetBattleTarget();
+    if (target == nullptr)
     {
-        if (!axisOk(PChar->loc.p.x))
-        {
-            PChar->loc.p.x = axisOk(x) ? x : 0.0f;
-        }
-        if (!axisOk(PChar->loc.p.y))
-        {
-            PChar->loc.p.y = axisOk(y) ? y : 0.0f;
-        }
-        if (!axisOk(PChar->loc.p.z))
-        {
-            PChar->loc.p.z = axisOk(z) ? z : 0.0f;
-        }
-    };
-
-    if (PChar->loc.zone != nullptr)
-    {
-        position_t query = PChar->loc.p;
-        if (!axisOk(query.x))
-        {
-            query.x = 0.0f;
-        }
-        if (!axisOk(query.y))
-        {
-            query.y = 0.0f;
-        }
-        if (!axisOk(query.z))
-        {
-            query.z = 0.0f;
-        }
-        if (const auto* mesh = PChar->loc.zone->navMesh(); mesh != nullptr)
-        {
-            if (const auto near = mesh->findClosestValidPoint(query); near && charsPosOk(*near))
-            {
-                take(near->x, near->y, near->z);
-                if (charsPosOk(PChar->loc.p))
-                {
-                    return;
-                }
-            }
-        }
+        return;
     }
-
-    // bot.home is rewritten from loc.p when this character enters a zone, so it is this zone's anchor.
-    if (const auto* bot = missionBot(PChar->id); bot != nullptr && PChar->loc.zone != nullptr && charsPosOk(bot->home))
+    auto&       at    = mobAim().ids[zone];
+    const auto  found = at.find(target->id);
+    if (found == at.end() || distance(target->loc.p, PMob->loc.p) < distance(target->loc.p, found->second))
     {
-        take(bot->home.x, bot->home.y, bot->home.z);
-        if (charsPosOk(PChar->loc.p))
-        {
-            return;
-        }
+        at[target->id] = PMob->loc.p;
     }
+}
 
-    const auto& home = PChar->profile.home_point;
-    if (PChar->loc.zone != nullptr && home.destination == PChar->getZone())
+void finishMobTargets(const void* zone)
+{
+    if (zone != nullptr)
     {
-        take(home.p.x, home.p.y, home.p.z);
-        if (charsPosOk(PChar->loc.p))
-        {
-            return;
-        }
+        mobAim().ready.insert(zone);
     }
-    take(0.0f, 0.0f, 0.0f);
+}
+
+auto mobTargetsReady(const void* zone) -> bool
+{
+    return zone != nullptr && mobAim().ready.contains(zone);
+}
+
+// True when a living mob within `within` already has this character as its battle target.
+// Aggro sets that before anyone is on the hate list. The walk is once per zone per tick.
+// `within` is the scan's threat range, so a mob the scan would ignore does not wake an idle bot.
+auto mobTargetsChar(CCharEntity* PChar, const float within) -> bool
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (!mobTargetsReady(PChar->loc.zone))
+    {
+        profiledMobs(PChar->loc.zone,[](CMobEntity*) {});
+    }
+    const auto& aim  = mobAim();
+    const auto  zone = aim.ids.find(PChar->loc.zone);
+    if (zone == aim.ids.end())
+    {
+        return false;
+    }
+    const auto it = zone->second.find(PChar->id);
+    if (it == zone->second.end())
+    {
+        return false;
+    }
+    return distance(PChar->loc.p, it->second) < within;
 }
 
 namespace
@@ -672,7 +670,32 @@ auto inParty(const CCharEntity* PChar, const CBattleEntity* PEntity) -> bool
     return PChar->PParty != nullptr && std::ranges::contains(withTrusts(PChar), PEntity);
 }
 
+// A fight already started, hate already recorded, or a mob that has this character as its battle
+// target. Aggro engages before anyone is on the hate list, which is the gap hasEnmity misses.
+auto underAttack(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        return true;
+    }
+    if (PChar->GetBattleTarget() != nullptr)
+    {
+        return true;
+    }
+    if (PChar->PNotorietyContainer != nullptr && PChar->PNotorietyContainer->hasEnmity())
+    {
+        return true;
+    }
+    return mobTargetsChar(PChar, kThreatRange);
+}
+
 // The leader's target, or else the nearest mob attacking anyone in the party.
+// A solo who is idle and not under attack has already returned. Everyone else still scans:
+// a mob on a party member is not this bot's own hate list.
 auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattleEntity*
 {
     // Sky or Sea: no focus orders and no following a bot leader's pick, so a bot never starts a fight there.
@@ -770,8 +793,12 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
 
     // A monster that aggros engages before anyone is on its hate list, so look for whatever is attacking the party.
     // A sleeping link waits until nothing awake is left.
+    if (PChar->loc.zone == nullptr)
+    {
+        return nullptr;
+    }
     CBattleEntity* PNearest = nullptr;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
             // Animation can leave Attack while the mob is performing an action; its battle target is the stable
@@ -797,11 +824,30 @@ auto navMeshOf(const CCharEntity* PChar) -> NavMesh*
     return PChar->loc.zone != nullptr ? PChar->loc.zone->navMesh() : nullptr;
 }
 
+// FollowPath copies each waypoint's y onto the character. A bad poly height is repaired
+// before the next zone save can write it.
+void followStep(CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar == nullptr || PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
+    {
+        return;
+    }
+    {
+        tickprof::Span span(tickprof::Part::Path);
+        PChar->PAI->PathFind->FollowPath(tick);
+    }
+    repairPosition(PChar, "path");
+}
+
 // A path to pos, or else to the nearest point on the navmesh to it: a spot worked out from angles can be inside a wall.
 auto pathNear(CCharEntity* PChar, const position_t& pos, const float within) -> bool
 {
     auto&      path  = *PChar->PAI->PathFind;
-    const auto start = [&](const position_t& to) { return within > 0.0f ? path.PathAround(to, within, PATHFLAG_RUN) : path.PathTo(to, PATHFLAG_RUN); };
+    const auto start = [&](const position_t& to)
+    {
+        tickprof::Span span(tickprof::Part::Path);
+        return within > 0.0f ? path.PathAround(to, within, PATHFLAG_RUN) : path.PathTo(to, PATHFLAG_RUN);
+    };
     if (start(pos))
     {
         return true;
@@ -835,6 +881,7 @@ void stepSafely(CCharEntity* PChar, const position_t& pos)
         if (distance(reached, PChar->loc.p) > 0.1f)
         {
             path.StepTo(reached, true);
+            repairPosition(PChar, "navmesh");
         }
         return;
     }
@@ -846,6 +893,7 @@ void stepSafely(CCharEntity* PChar, const position_t& pos)
             return;
         }
         path.WarpTo(*back, 0.0f);
+        repairPosition(PChar, "unstuck");
         return;
     }
     if (!charsPosOk(pos))
@@ -854,6 +902,7 @@ void stepSafely(CCharEntity* PChar, const position_t& pos)
         return;
     }
     path.StepTo(pos, true);
+    repairPosition(PChar, "navmesh");
 }
 
 // Walks to an exact spot, repathing only when the spot has moved on (the target turned or moved).
@@ -875,10 +924,7 @@ void moveToSpot(CCharEntity* PChar, const position_t& spot, const timer::time_po
 
     if (path.IsFollowingPath())
     {
-        path.FollowPath(tick);
-        // FollowPath copies each waypoint's y onto the character. A bad poly height is not finite
-        // or sits outside the chars column, and the next zone save would fail.
-        scrubPosition(PChar, "path");
+        followStep(PChar, tick);
     }
 }
 
@@ -1274,6 +1320,8 @@ auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest, const char* sour
 
 void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick)
 {
+    // Party members and an alliance following its main leader both come through here.
+    tickprof::Span party(tickprof::Part::Party);
     if (PLeader == nullptr || PLeader->loc.zone == nullptr || PLeader->status != xi::Status::Normal || PLeader->inMogHouse())
     {
         return;
@@ -1337,6 +1385,7 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
             return;
         }
         PChar->PAI->PathFind->WarpTo(PLeader->loc.p, kFollowDistance);
+        repairPosition(PChar, "follow");
         const auto* mesh = navMeshOf(PChar);
         if (const auto onMesh = mesh != nullptr ? mesh->findClosestValidPoint(PChar->loc.p) : std::nullopt; onMesh && distance(*onMesh, PChar->loc.p) > 1.0f)
         {
@@ -1346,6 +1395,7 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
                 return;
             }
             PChar->PAI->PathFind->WarpTo(*onMesh, 0.0f);
+            repairPosition(PChar, "unstuck");
         }
         return;
     }
@@ -1406,10 +1456,20 @@ auto answerEntry(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     const auto* PTarget = PChar->currentEvent->targetEntity;
     auto        packet  = makePacket<GP_CLI_COMMAND_EVENTENDXZY>();
     auto*       answer  = packet->as<GP_CLI_COMMAND_EVENTENDXZY>();
-    answer->x           = PLeader->loc.p.x;
-    answer->y           = PLeader->loc.p.y;
-    answer->z           = PLeader->loc.p.z;
-    answer->dir         = static_cast<int8_t>(PLeader->loc.p.rotation);
+    auto        at      = PLeader->loc.p;
+    auto        zone    = PChar->getZone();
+    const auto  here    = zone;
+    const bool  atOk    = charsPosOk(at);
+    const bool  kept    = keepPosition(PChar, at, zone, "entry");
+    // A repaired spot can be the home point of another zone. That must not go out as this zone's menu answer.
+    if (!atOk || !kept || zone != here)
+    {
+        return false;
+    }
+    answer->x           = at.x;
+    answer->y           = at.y;
+    answer->z           = at.z;
+    answer->dir         = static_cast<int8_t>(at.rotation);
     answer->UniqueNo    = PTarget ? PTarget->id : PChar->id;
     answer->ActIndex    = PTarget ? PTarget->targid : PChar->targid;
     answer->EndPara     = (static_cast<uint32>(std::countr_zero(options)) << 4) | PLeader->PBattlefield->GetArea();
@@ -1479,8 +1539,7 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
 
     if (path.IsFollowingPath())
     {
-        path.FollowPath(tick);
-        scrubPosition(PChar, "path");
+        followStep(PChar, tick);
         return;
     }
 
@@ -1493,10 +1552,14 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     if (!town)
     {
         bot.nextWander = tick + std::chrono::seconds(xirand::GetRandomNumber(20, 90));
-        if (path.RoamAround(bot.home, kWanderRadius, 1, 3))
+        bool roaming = false;
         {
-            path.FollowPath(tick);
-            scrubPosition(PChar, "path");
+            tickprof::Span span(tickprof::Part::Path);
+            roaming = path.RoamAround(bot.home, kWanderRadius, 1, 3);
+        }
+        if (roaming)
+        {
+            followStep(PChar, tick);
         }
         return;
     }
@@ -1539,10 +1602,14 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     {
         setSitting(bot, packets, false);
     }
-    if (path.PathAround(spots[xirand::GetRandomNumber<std::size_t>(spots.size())], 2.5f))
+    bool strolling = false;
     {
-        path.FollowPath(tick);
-        scrubPosition(PChar, "path");
+        tickprof::Span span(tickprof::Part::Path);
+        strolling = path.PathAround(spots[xirand::GetRandomNumber<std::size_t>(spots.size())], 2.5f);
+    }
+    if (strolling)
+    {
+        followStep(PChar, tick);
     }
 }
 
@@ -1588,7 +1655,7 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
     const int   level    = PChar->GetMLevel();
     const int   toughest = PChar->PParty != nullptr && withTrusts(PChar).size() >= 3 ? 3 : 1;
     CMobEntity* PBest    = nullptr;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
             if (PMob->isDead() || !PMob->PAI->IsSpawned() || PMob->PAI->IsEngaged() || PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal ||
@@ -1658,8 +1725,7 @@ void keepRange(CCharEntity* PChar, CBattleEntity* PTarget, const float range, co
     {
         if (path.IsFollowingPath())
         {
-            path.FollowPath(tick);
-            scrubPosition(PChar, "path");
+            followStep(PChar, tick);
         }
         else
         {
@@ -2498,7 +2564,7 @@ void noteSeen(TableStay& stay, CZone* PZone, const int level, const timer::time_
         return;
     }
     const auto targets = camps::kCamps[stay.index].targets;
-    PZone->ForEachMob(
+    profiledMobs(PZone,
         [&](CMobEntity* PMob)
         {
             if (campMob(PMob, targets, level))
@@ -2637,7 +2703,7 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
         }
 
         std::vector<position_t> spots;
-        PZone->ForEachMob(
+        profiledMobs(PZone,
             [&](CMobEntity* PMob)
             {
                 if (campMob(PMob, row.targets, level))
@@ -3820,7 +3886,7 @@ auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const in
             continue;
         }
         std::vector<position_t> spots;
-        PZone->ForEachMob(
+        profiledMobs(PZone,
             [&](CMobEntity* PMob)
             {
                 if (soloMob(PMob, row.targets, level, loGap, hiGap))
@@ -4148,7 +4214,7 @@ auto farmIndex() -> const FarmIndex&
         {
             continue;
         }
-        PZone->ForEachMob(
+        profiledMobs(PZone,
             [&](CMobEntity* PMob)
             {
                 // campMob's NM and fished filters: Normal, and not somebody's pet. Dead mobs stay, at m_SpawnPoint.
@@ -4236,37 +4302,61 @@ auto craftRows(const int index) -> std::unique_ptr<db::ResultSet>
     switch (index)
     {
         case 0:
-            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
-                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
-                                                 "FROM synth_recipes r WHERE r.Wood > 0"));
+            {
+                bots::BotDbTimer t;
+                return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                     "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                     "FROM synth_recipes r WHERE r.Wood > 0"));
+            }
         case 1:
-            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
-                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
-                                                 "FROM synth_recipes r WHERE r.Smith > 0"));
+            {
+                bots::BotDbTimer t;
+                return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                     "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                     "FROM synth_recipes r WHERE r.Smith > 0"));
+            }
         case 2:
-            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
-                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
-                                                 "FROM synth_recipes r WHERE r.Gold > 0"));
+            {
+                bots::BotDbTimer t;
+                return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                     "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                     "FROM synth_recipes r WHERE r.Gold > 0"));
+            }
         case 3:
-            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
-                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
-                                                 "FROM synth_recipes r WHERE r.Cloth > 0"));
+            {
+                bots::BotDbTimer t;
+                return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                     "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                     "FROM synth_recipes r WHERE r.Cloth > 0"));
+            }
         case 4:
-            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
-                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
-                                                 "FROM synth_recipes r WHERE r.Leather > 0"));
+            {
+                bots::BotDbTimer t;
+                return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                     "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                     "FROM synth_recipes r WHERE r.Leather > 0"));
+            }
         case 5:
-            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
-                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
-                                                 "FROM synth_recipes r WHERE r.Bone > 0"));
+            {
+                bots::BotDbTimer t;
+                return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                     "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                     "FROM synth_recipes r WHERE r.Bone > 0"));
+            }
         case 6:
-            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
-                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
-                                                 "FROM synth_recipes r WHERE r.Alchemy > 0"));
+            {
+                bots::BotDbTimer t;
+                return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                     "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                     "FROM synth_recipes r WHERE r.Alchemy > 0"));
+            }
         case 7:
-            return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
-                                                 "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
-                                                 "FROM synth_recipes r WHERE r.Cook > 0"));
+            {
+                bots::BotDbTimer t;
+                return db::preparedStmt(db::selected("SELECT r.Ingredient1 AS i1, r.Ingredient2 AS i2, r.Ingredient3 AS i3, r.Ingredient4 AS i4, "
+                                                     "r.Ingredient5 AS i5, r.Ingredient6 AS i6, r.Ingredient7 AS i7, r.Ingredient8 AS i8 "
+                                                     "FROM synth_recipes r WHERE r.Cook > 0"));
+            }
         default:
             return {};
     }
@@ -4872,7 +4962,7 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
     const auto gaps    = soloGaps(PChar->GetMJob());
     const auto targets = camps::kCamps[bot.activityCamp].targets;
     CMobEntity* PBest  = nullptr;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
             if (skipMob(PChar, PMob) || !soloMob(PMob, targets, level, gaps.first, gaps.second) || distance(PChar->loc.p, PMob->loc.p) > kHuntRange)
@@ -4986,7 +5076,7 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     {
         std::vector<position_t> spots;
         const auto              targets = camps::kCamps[bot.activityCamp].targets;
-        PZone->ForEachMob(
+        profiledMobs(PZone,
             [&](CMobEntity* PMob)
             {
                 if (soloMob(PMob, targets, level, gaps.first, gaps.second))
@@ -5067,7 +5157,7 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         }
     }
     CMobEntity* PBest = nullptr;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
             if (skipMob(PChar, PMob) || distance(PChar->loc.p, PMob->loc.p) > kHuntRange)
@@ -5524,10 +5614,14 @@ auto partyLeaderName(CParty* PParty) -> std::string
             return PLead->getName();
         }
     }
-    const auto rset = db::preparedStmt("SELECT chars.charname FROM accounts_parties "
-                                       "JOIN chars ON chars.charid = accounts_parties.charid "
-                                       "WHERE accounts_parties.partyid = ? AND (accounts_parties.partyflag & ?) != 0 LIMIT 1",
-                                       PParty->GetPartyID(), PARTY_LEADER);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT chars.charname FROM accounts_parties "
+                                "JOIN chars ON chars.charid = accounts_parties.charid "
+                                "WHERE accounts_parties.partyid = ? AND (accounts_parties.partyflag & ?) != 0 LIMIT 1",
+                                PParty->GetPartyID(), PARTY_LEADER);
+    }());
     if (rset && rset->rowsCount() && rset->next())
     {
         return rset->get<std::string>("charname");
@@ -6349,8 +6443,7 @@ void moveToward(CCharEntity* PChar, const position_t& pos, const float within, c
 
     if (path.IsFollowingPath())
     {
-        path.FollowPath(tick);
-        scrubPosition(PChar, "path");
+        followStep(PChar, tick);
     }
 }
 
@@ -7537,10 +7630,60 @@ void weaponSkill(Bot& bot, PacketSystem& packets, const uint16 skillId, const CB
 // A zone another map process runs is not zoned here: that would disappear the bot with nowhere to land.
 // This does not walk to a zone line and it is not a teleport spell. The character is placed at `pos`
 // and the map moves them on the next zone tick (enterZone loads them there). Same path for a mission.
+
+namespace
+{
+
+// float(7,3). 9999.999f is the largest value the column comparison uses.
+constexpr float kCharsLimit = 9999.999f;
+
+auto charsAxisOk(const float v) -> bool
+{
+    return std::isfinite(v) && std::fabs(v) <= kCharsLimit;
+}
+
+void zeroCharsAxis(float& v)
+{
+    if (!charsAxisOk(v))
+    {
+        v = 0.0f;
+    }
+}
+
+// Axes zeroed so a later write fits the column. That value is not a place to stand: copying it
+// puts the bot at the origin, and the next death does too. A later real home point differs, and is used.
+auto synthesizedHome() -> std::map<uint32, position_t>&
+{
+    static std::map<uint32, position_t> homes;
+    return homes;
+}
+
+auto homeSynthesized(const uint32 id, const position_t& home) -> bool
+{
+    const auto it = synthesizedHome().find(id);
+    if (it == synthesizedHome().end())
+    {
+        return false;
+    }
+    if (it->second.x == home.x && it->second.y == home.y && it->second.z == home.z)
+    {
+        return true;
+    }
+    synthesizedHome().erase(it);
+    return false;
+}
+
+} // namespace
+
 auto positionOk(const position_t& pos) -> bool
 {
     return std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z) && std::fabs(pos.x) <= 100000.0f && std::fabs(pos.y) <= 100000.0f &&
            std::fabs(pos.z) <= 100000.0f;
+}
+
+auto charsPosOk(const position_t& pos) -> bool
+{
+    return charsAxisOk(pos.x) && charsAxisOk(pos.y) && charsAxisOk(pos.z);
 }
 
 void noteBadPosition(CCharEntity* PChar, const position_t& pos, const char* source)
@@ -7571,7 +7714,8 @@ auto keepPosition(CCharEntity* PChar, position_t& pos, xi::ZoneId& zone, const c
     }
     noteBadPosition(PChar, pos, source);
     const auto& home = PChar->profile.home_point;
-    if (!charsPosOk(home.p))
+    // A home point zeroed to fit the column is not a destination. A real home point set later differs.
+    if (homeSynthesized(PChar->id, home.p) || !charsPosOk(home.p))
     {
         return false;
     }
@@ -7581,6 +7725,138 @@ auto keepPosition(CCharEntity* PChar, position_t& pos, xi::ZoneId& zone, const c
         zone = home.destination;
     }
     return true;
+}
+
+void repairPosition(CCharEntity* PChar, const char* source)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    auto&      home       = PChar->profile.home_point;
+    const bool homeWasBad = !charsPosOk(home.p);
+    if (homeWasBad)
+    {
+        noteBadPosition(PChar, home.p, "home point");
+    }
+
+    const auto publish = [&]()
+    {
+        // The server homepoint copies this memory value. A zeroed home would send the next death to the origin.
+        // In the home zone, keep the spot the bot is actually standing on. Otherwise zero only the bad axis
+        // and remember those coordinates so they are never copied into loc.p.
+        const bool here = PChar->loc.zone != nullptr && home.destination == PChar->getZone();
+        const bool real = charsPosOk(PChar->loc.p) && (PChar->loc.p.x != 0.0f || PChar->loc.p.y != 0.0f || PChar->loc.p.z != 0.0f);
+        if (here && real)
+        {
+            home.p.x        = PChar->loc.p.x;
+            home.p.y        = PChar->loc.p.y;
+            home.p.z        = PChar->loc.p.z;
+            home.p.rotation = PChar->loc.p.rotation;
+            synthesizedHome().erase(PChar->id);
+            return;
+        }
+        zeroCharsAxis(home.p.x);
+        zeroCharsAxis(home.p.y);
+        zeroCharsAxis(home.p.z);
+        synthesizedHome()[PChar->id] = home.p;
+    };
+
+    if (charsPosOk(PChar->loc.p))
+    {
+        if (homeWasBad)
+        {
+            publish();
+        }
+        return;
+    }
+
+    const position_t before = PChar->loc.p;
+    noteBadPosition(PChar, PChar->loc.p, source != nullptr ? source : "stood");
+
+    const bool xzFine = charsAxisOk(PChar->loc.p.x) && charsAxisOk(PChar->loc.p.z);
+    // A home repaired this call, or on an earlier one, is not a standing spot. Another zone's numbers stay out.
+    const bool homeUsable = !homeWasBad && !homeSynthesized(PChar->id, home.p) && charsPosOk(home.p) && PChar->loc.zone != nullptr &&
+                            home.destination == PChar->getZone();
+
+    auto take = [&](const position_t& from, const bool rotation)
+    {
+        PChar->loc.p.x = from.x;
+        PChar->loc.p.y = from.y;
+        PChar->loc.p.z = from.z;
+        if (rotation)
+        {
+            PChar->loc.p.rotation = from.rotation;
+        }
+    };
+
+    auto tryMesh = [&]() -> bool
+    {
+        if (PChar->loc.zone == nullptr || PChar->loc.zone->navMesh() == nullptr || !std::isfinite(PChar->loc.p.x) || !std::isfinite(PChar->loc.p.z))
+        {
+            return false;
+        }
+        position_t seed = PChar->loc.p;
+        if (!std::isfinite(seed.y))
+        {
+            seed.y = 0.0f;
+        }
+        const auto near = PChar->loc.zone->navMesh()->findClosestValidPoint(seed);
+        if (!near || !charsPosOk(*near))
+        {
+            return false;
+        }
+        take(*near, false);
+        return true;
+    };
+
+    auto tryHome = [&]() -> bool
+    {
+        if (!homeUsable)
+        {
+            return false;
+        }
+        take(home.p, true);
+        return true;
+    };
+
+    auto trySettled = [&]() -> bool
+    {
+        Bot* stood = missionBot(PChar->id);
+        if (stood == nullptr && gEventBot != nullptr && gEventBot->entity() == PChar)
+        {
+            stood = gEventBot;
+        }
+        // settledAt starts at the origin and stays there until settle runs. That origin is not a last spot.
+        // A spot from the previous zone is far from this x/z, so it is not copied in either.
+        const float dx      = PChar->loc.p.x - (stood != nullptr ? stood->settledAt.x : 0.0f);
+        const float dz      = PChar->loc.p.z - (stood != nullptr ? stood->settledAt.z : 0.0f);
+        const bool  settled = stood != nullptr && charsPosOk(stood->settledAt) && std::isfinite(PChar->loc.p.x) && std::isfinite(PChar->loc.p.z) &&
+                             (stood->settledAt.x != 0.0f || stood->settledAt.y != 0.0f || stood->settledAt.z != 0.0f) && dx * dx + dz * dz <= 200.0f * 200.0f;
+        if (!settled)
+        {
+            return false;
+        }
+        take(stood->settledAt, true);
+        return true;
+    };
+
+    // x and z are fine: stay on the route. A bad y used to teleport to the home point first.
+    const bool fixed = xzFine ? (tryMesh() || trySettled() || tryHome()) : (tryHome() || tryMesh() || trySettled());
+    if (!fixed)
+    {
+        zeroCharsAxis(PChar->loc.p.x);
+        zeroCharsAxis(PChar->loc.p.y);
+        zeroCharsAxis(PChar->loc.p.z);
+    }
+    if (PChar->loc.p.x != before.x || PChar->loc.p.y != before.y || PChar->loc.p.z != before.z || PChar->loc.p.rotation != before.rotation)
+    {
+        PChar->updatemask |= UPDATE_POS;
+    }
+    if (homeWasBad)
+    {
+        publish();
+    }
 }
 
 void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, const char* source)
@@ -7743,7 +8019,11 @@ auto groupedWith(const CCharEntity* PLeader, const uint32 charId) -> bool
     }
     // Zone-in destroys the character and PopMember drops the in-memory slot. The row stays,
     // so AddMember's INSERT hits the primary key. Any row is already a party.
-    const auto rset = db::preparedStmt("SELECT partyid, allianceid FROM accounts_parties WHERE charid = ? LIMIT 1", charId);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT partyid, allianceid FROM accounts_parties WHERE charid = ? LIMIT 1", charId);
+    }());
     if (!rset || rset->rowsCount() == 0 || !rset->next())
     {
         return false;
@@ -7776,7 +8056,11 @@ auto partyRow(const uint32 charId) -> bool
     {
         return false;
     }
-    const auto rset = db::preparedStmt("SELECT charid FROM accounts_parties WHERE charid = ? LIMIT 1", charId);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT charid FROM accounts_parties WHERE charid = ? LIMIT 1", charId);
+    }());
     return rset && rset->rowsCount() > 0;
 }
 
@@ -9194,6 +9478,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     lootPassCensus(tick);
     eventCensus(tick);
     auto* PChar = bot.entity();
+    // A path step last tick can leave a NaN or a huge y. Fix it before a homepoint or a zone-out saves chars.
+    repairPosition(PChar, "stood");
+    const auto idleBegan   = tickprof::clock();
+    const auto idleCovered = tickprof::coverNs();
 
     // Damage, talk, or the sit packet can drop Healing without setResting. Clear the sit marks or the next kneel logs nothing.
     if (PChar->StatusEffectContainer == nullptr || !PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
@@ -10372,6 +10660,47 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.dynamisEntered = 0;
     }
 
+    // The same stand the idle return below takes. Idle time is this think minus spans already in another section.
+    const auto standIdle = [&]()
+    {
+        tickprof::addIdleSince(idleBegan, idleCovered);
+        if (bot.citizen)
+        {
+            citizenPause(bot);
+        }
+        // A line left in the water, or a synth left counting, would sit there until a player came back.
+        if (bot.fishing)
+        {
+            stopFishing(bot, packets, tick, "idle");
+        }
+        if (bot.crafting)
+        {
+            stopCrafting(bot, tick, "idle");
+        }
+        if (bot.activity == Activity::Fish || bot.activity == Activity::Craft)
+        {
+            stopActivity(bot, tick, "idle");
+        }
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+    };
+
+    // Idle, and no mob within threat range has this bot as its battle target. The scan cannot change that decision.
+    // A party, a recruit, or an endgame runner still continues, and still scans: a mob on a member is not this bot's hate list.
+    const auto* recIdle       = recruitFor(PChar);
+    const bool  holdGatherNow = recIdle != nullptr && !recIdle->atCamp && bot.returnUntil == timer::time_point{};
+    const bool  idleNow       = !active && !keyGather && !holdGatherNow && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass &&
+                          !bot.mission && !bot.bag && bot.bagSeek == 0;
+    const bool struck = underAttack(PChar);
+    if (idleNow && !struck && bot.focusTarget == 0 && !company.player && PChar->PParty == nullptr && recIdle == nullptr && !bot.egFarm && !bot.zoneLoopDrop &&
+        !(endgameBot(bot) && (missionsOn() || hourglassOn() || playerBagsOn() || playerJobsOn())))
+    {
+        standIdle();
+        return;
+    }
+
     auto* PTarget = combatTarget(bot, PChar, partner(PChar, bot.assistId, PLeader));
     // Inside an allowed event zone the alliance walk picked the mob a real member is already fighting. Without one,
     // PTarget is only combatTarget's self-defence pick (a mob already attacking this party); nothing new is started.
@@ -10644,27 +10973,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     if (ownMove && !virtueBack && !active && !keyGather && !holdGather && !bot.partyMeet && !haremHunt && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
         bot.bagSeek == 0 && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
-        if (bot.citizen)
-        {
-            citizenPause(bot);
-        }
-        // A line left in the water, or a synth left counting, would sit there until a player came back.
-        if (bot.fishing)
-        {
-            stopFishing(bot, packets, tick, "idle");
-        }
-        if (bot.crafting)
-        {
-            stopCrafting(bot, tick, "idle");
-        }
-        if (bot.activity == Activity::Fish || bot.activity == Activity::Craft)
-        {
-            stopActivity(bot, tick, "idle");
-        }
-        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
-        {
-            PChar->PAI->PathFind->Clear();
-        }
+        standIdle();
         return;
     }
 

@@ -294,10 +294,14 @@ auto history(const uint16 item, const bool stack) -> const History&
     row.sales.clear();
     row.newestSeller = 0;
     row.at           = now;
-    const auto rows = db::preparedStmt("SELECT sale, seller FROM auction_house "
-                                       "WHERE itemid = ? AND stack = ? AND buyer_name IS NOT NULL "
-                                       "ORDER BY sell_date DESC LIMIT 10",
-                                       item, stack ? 1 : 0);
+    const auto rows = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT sale, seller FROM auction_house "
+                                "WHERE itemid = ? AND stack = ? AND buyer_name IS NOT NULL "
+                                "ORDER BY sell_date DESC LIMIT 10",
+                                item, stack ? 1 : 0);
+    }());
     if (!rows)
     {
         row.known = false;
@@ -550,10 +554,14 @@ auto openBook(const bool force) -> const Book&
     gBook.items.clear();
     gBook.total = 0;
     gBook.at    = now;
-    const auto rows = db::preparedStmt("SELECT a.seller, a.itemid, a.stack, COUNT(*) AS n FROM auction_house a "
-                                       "INNER JOIN bot_pool p ON p.charid = a.seller "
-                                       "WHERE a.sale = 0 AND a.buyer_name IS NULL "
-                                       "GROUP BY a.seller, a.itemid, a.stack");
+    const auto rows = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT a.seller, a.itemid, a.stack, COUNT(*) AS n FROM auction_house a "
+                                "INNER JOIN bot_pool p ON p.charid = a.seller "
+                                "WHERE a.sale = 0 AND a.buyer_name IS NULL "
+                                "GROUP BY a.seller, a.itemid, a.stack");
+    }());
     if (!rows)
     {
         gBook.ok = false;
@@ -792,7 +800,11 @@ auto findCounter(CCharEntity* PChar) -> CNpcEntity*
 
 auto deliveryWaiting(const uint32 charId) -> bool
 {
-    const auto rows = db::preparedStmt("SELECT slot FROM delivery_box WHERE charid = ? AND box = 1 LIMIT 1", charId);
+    const auto rows = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT slot FROM delivery_box WHERE charid = ? AND box = 1 LIMIT 1", charId);
+    }());
     return rows && rows->rowsCount() > 0;
 }
 
@@ -969,7 +981,11 @@ auto emptyBox(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     }
     for (int pulled = 0; !blocked && pulled < kCollectMax; ++pulled)
     {
-        const auto next = db::preparedStmt("SELECT itemid FROM delivery_box WHERE charid = ? AND box = 1 AND slot >= 8 ORDER BY slot ASC LIMIT 1", PChar->id);
+        const auto next = ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("SELECT itemid FROM delivery_box WHERE charid = ? AND box = 1 AND slot >= 8 ORDER BY slot ASC LIMIT 1", PChar->id);
+        }());
         uint16     item = 0;
         bool       queued = false;
         FOR_DB_SINGLE_RESULT(next)
@@ -1241,10 +1257,14 @@ auto playerOpen(const uint16 item, const bool stack, const bool fresh) -> std::o
     {
         return row.n;
     }
-    const auto rows = db::preparedStmt("SELECT COUNT(*) AS n FROM auction_house a "
-                                       "LEFT JOIN bot_pool p ON p.charid = a.seller "
-                                       "WHERE a.itemid = ? AND a.stack = ? AND a.sale = 0 AND a.buyer_name IS NULL AND p.charid IS NULL",
-                                       item, stack ? 1 : 0);
+    const auto rows = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT COUNT(*) AS n FROM auction_house a "
+                                "LEFT JOIN bot_pool p ON p.charid = a.seller "
+                                "WHERE a.itemid = ? AND a.stack = ? AND a.sale = 0 AND a.buyer_name IS NULL AND p.charid IS NULL",
+                                item, stack ? 1 : 0);
+    }());
     if (!rows)
     {
         row.known = false;

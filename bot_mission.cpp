@@ -1143,11 +1143,21 @@ void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32
 }
 
 // Arena in the low nibble, menu index in bits 4-8. These mission battlefields are index 0.
-void sendRegister(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint8 area, const uint8 menu)
+// False: nothing was sent. The caller must not mark the trip registered.
+auto sendRegister(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint8 area, const uint8 menu) -> bool
 {
     const auto* target = PChar->currentEvent != nullptr ? PChar->currentEvent->targetEntity : nullptr;
-    const auto  at     = target != nullptr ? target->loc.p : PChar->loc.p;
-    auto        packet = makePacket<GP_CLI_COMMAND_EVENTENDXZY>();
+    auto        at     = target != nullptr ? target->loc.p : PChar->loc.p;
+    auto        zone   = PChar->getZone();
+    const auto  here   = zone;
+    const bool  atOk   = charsPosOk(at);
+    const bool  kept   = keepPosition(PChar, at, zone, "battlefield");
+    // A repaired spot can be the home point of another zone. That must not go out as this zone's entry.
+    if (!atOk || !kept || zone != here)
+    {
+        return false;
+    }
+    auto  packet = makePacket<GP_CLI_COMMAND_EVENTENDXZY>();
     auto*       answer = packet->as<GP_CLI_COMMAND_EVENTENDXZY>();
     answer->x          = at.x;
     answer->y          = at.y;
@@ -1160,6 +1170,7 @@ void sendRegister(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uin
     answer->EventPara  = ms::kEntryEvent;
     answer->Mode       = 1;
     send(bot, packets, *packet);
+    return true;
 }
 
 auto realPlayerNear(CCharEntity* PChar, const position_t& at) -> bool
@@ -2354,8 +2365,10 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
                 trip.acted = false;
                 return true;
             }
-            sendRegister(bot, packets, PChar, area, circle->menu);
-            trip.registered = true;
+            if (sendRegister(bot, packets, PChar, area, circle->menu))
+            {
+                trip.registered = true;
+            }
         }
         if (PChar->PBattlefield != nullptr)
         {
@@ -3201,7 +3214,7 @@ auto copperQuadav(CCharEntity* PChar) -> CMobEntity*
     }
     CMobEntity* best     = nullptr;
     auto        bestDist = 0.0f;
-    PChar->loc.zone->ForEachMob([&](CMobEntity* mob) {
+    profiledMobs(PChar->loc.zone, [&](CMobEntity* mob) {
         if (mob == nullptr || mob->isDead() || mob->PAI == nullptr || !mob->PAI->IsSpawned())
         {
             return;
@@ -4864,7 +4877,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
         dropFocus(bot);
         CMobEntity* pick = nullptr;
-        PChar->loc.zone->ForEachMob([&](CMobEntity* mob) {
+        profiledMobs(PChar->loc.zone, [&](CMobEntity* mob) {
             if (pick != nullptr || mob == nullptr || mob->isDead() || mob->PAI == nullptr || !mob->PAI->IsSpawned() || mob->m_Type != xi::MobType::Normal)
             {
                 return;

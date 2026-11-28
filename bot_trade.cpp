@@ -1851,10 +1851,14 @@ void loadTradeData()
         mats.clear();
     }
 
-    const auto areas = db::preparedStmt("SELECT fa.zoneid, fa.areaid, fa.name AS area_name, fa.bound_type, fa.bound_height, "
-                                        "fa.bound_radius, fa.bounds, fa.center_x, fa.center_y, fa.center_z, fz.name AS zone_name "
-                                        "FROM fishing_area fa "
-                                        "LEFT JOIN fishing_zone fz ON fz.zoneid = fa.zoneid");
+    const auto areas = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT fa.zoneid, fa.areaid, fa.name AS area_name, fa.bound_type, fa.bound_height, "
+                                "fa.bound_radius, fa.bounds, fa.center_x, fa.center_y, fa.center_z, fz.name AS zone_name "
+                                "FROM fishing_area fa "
+                                "LEFT JOIN fishing_zone fz ON fz.zoneid = fa.zoneid");
+    }());
     if (!areas)
     {
         ShowWarningFmt("bots: fishing areas did not load");
@@ -1891,7 +1895,11 @@ void loadTradeData()
         gAreas.push_back(std::move(area));
     }
 
-    const auto rods = db::preparedStmt("SELECT rodid FROM fishing_rod");
+    const auto rods = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT rodid FROM fishing_rod");
+    }());
     if (!rods)
     {
         ShowWarningFmt("bots: fishing rods did not load");
@@ -1901,7 +1909,11 @@ void loadTradeData()
         gRods.insert(rods->get<uint16>("rodid"));
     }
 
-    const auto baits = db::preparedStmt("SELECT baitid FROM fishing_bait");
+    const auto baits = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT baitid FROM fishing_bait");
+    }());
     if (!baits)
     {
         ShowWarningFmt("bots: fishing bait did not load");
@@ -1911,7 +1923,11 @@ void loadTradeData()
         gBaits.insert(baits->get<uint16>("baitid"));
     }
 
-    const auto fish = db::preparedStmt("SELECT fishid FROM fishing_fish WHERE disabled = 0");
+    const auto fish = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT fishid FROM fishing_fish WHERE disabled = 0");
+    }());
     if (!fish)
     {
         ShowWarningFmt("bots: fishing fish did not load");
@@ -1921,7 +1937,11 @@ void loadTradeData()
         gFish.insert(fish->get<uint16>("fishid"));
     }
 
-    const auto prices = db::preparedStmt("SELECT itemid, BaseSell FROM item_basic");
+    const auto prices = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT itemid, BaseSell FROM item_basic");
+    }());
     if (!prices)
     {
         ShowWarningFmt("bots: item prices did not load");
@@ -1932,11 +1952,15 @@ void loadTradeData()
     }
 
     // content_tag marks expansions past the 75 era. An empty tag is a recipe this server will accept.
-    const auto recipes = db::preparedStmt("SELECT ID, Wood, Smith, Gold, Cloth, Leather, Bone, Alchemy, Cook, Crystal, "
-                                          "Ingredient1, Ingredient2, Ingredient3, Ingredient4, Ingredient5, Ingredient6, "
-                                          "Ingredient7, Ingredient8, Result, KeyItem "
-                                          "FROM synth_recipes "
-                                          "WHERE Desynth = 0 AND (content_tag IS NULL OR content_tag = '')");
+    const auto recipes = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT ID, Wood, Smith, Gold, Cloth, Leather, Bone, Alchemy, Cook, Crystal, "
+                                "Ingredient1, Ingredient2, Ingredient3, Ingredient4, Ingredient5, Ingredient6, "
+                                "Ingredient7, Ingredient8, Result, KeyItem "
+                                "FROM synth_recipes "
+                                "WHERE Desynth = 0 AND (content_tag IS NULL OR content_tag = '')");
+    }());
     if (!recipes)
     {
         ShowWarningFmt("bots: synth recipes did not load");

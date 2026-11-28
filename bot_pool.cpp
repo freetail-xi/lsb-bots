@@ -106,7 +106,11 @@ constexpr std::array<db::Query, 22> jobLevelQueries = {
 
 auto nextId(const db::Query query) -> uint32
 {
-    const auto rset = db::preparedStmt(db::selected(query));
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt(db::selected(query));
+    }());
     FOR_DB_SINGLE_RESULT(rset)
     {
         return rset->get<uint32>("id") + 1;
@@ -117,7 +121,11 @@ auto nextId(const db::Query query) -> uint32
 
 auto nameTaken(const std::string& name) -> bool
 {
-    const auto rset = db::preparedStmt("SELECT charid FROM chars WHERE charname = ? LIMIT 1", name);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT charid FROM chars WHERE charname = ? LIMIT 1", name);
+    }());
     return !rset || rset->rowsCount() > 0;
 }
 
@@ -138,10 +146,14 @@ auto freshStartZone(const uint8 nation) -> uint16
 // Mirrors loginHelpers::saveCharacter, plus the level, position and home point the pool row asks for.
 auto createCharacter(const std::string& name) -> bool
 {
-    const auto rset = db::preparedStmt("SELECT race, face, size, nation, job, level, zone, pos_x, pos_y, pos_z, pos_rot, "
-                                       "start_job, start_zone "
-                                       "FROM bot_pool WHERE name = ?",
-                                       name);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT race, face, size, nation, job, level, zone, pos_x, pos_y, pos_z, pos_rot, "
+                                "start_job, start_zone "
+                                "FROM bot_pool WHERE name = ?",
+                                name);
+    }());
     if (!rset || !rset->next())
     {
         return false;
@@ -193,15 +205,21 @@ auto createCharacter(const std::string& name) -> bool
     if (freshStartOn())
     {
         // Once. A later create of the same name does not roll a different card. Level stops at 75.
-        db::preparedStmt("UPDATE bot_pool SET card_job = job, card_level = LEAST(level, 75), card_subjob = subjob, "
-                         "card_sublevel = NULL WHERE name = ? AND card_job = 0",
-                         name);
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("UPDATE bot_pool SET card_job = job, card_level = LEAST(level, 75), card_subjob = subjob, "
+                             "card_sublevel = NULL WHERE name = ? AND card_job = 0",
+                             name);
+        }
         if (startJob == 0)
         {
             startJob  = freshStartJob(job, race);
             startZone = freshStartZone(nation);
-            db::preparedStmt("UPDATE bot_pool SET start_job = ?, start_zone = ? WHERE name = ? AND start_job = 0",
-                             startJob, startZone, name);
+            {
+                bots::BotDbTimer t;
+                db::preparedStmt("UPDATE bot_pool SET start_job = ?, start_zone = ? WHERE name = ? AND start_job = 0",
+                                 startJob, startZone, name);
+            }
         }
         useJob   = startJob;
         useLevel = 1;
@@ -217,35 +235,122 @@ auto createCharacter(const std::string& name) -> bool
         }
     }
 
+    // chars pos and home are float(7,3). An axis that does not fit is zeroed so the insert is not rejected.
+    {
+        position_t born{};
+        born.x = useX;
+        born.y = useY;
+        born.z = useZ;
+        if (!charsPosOk(born))
+        {
+            const auto fit = [](float& axis)
+            {
+                position_t one{};
+                one.x = axis;
+                if (!charsPosOk(one))
+                {
+                    axis = 0.0f;
+                }
+            };
+            fit(useX);
+            fit(useY);
+            fit(useZ);
+        }
+    }
+
     // status 0 and an impossible hash: the login server refuses this account.
-    if (!db::preparedStmt("INSERT INTO accounts (id, login, password, timecreate, status) VALUES (?, ?, '!', NOW(), 0)",
-                          accId,
-                          fmt::format("bot{}", accId)))
+    if (!([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("INSERT INTO accounts (id, login, password, timecreate, status) VALUES (?, ?, '!', NOW(), 0)",
+                                accId,
+                                fmt::format("bot{}", accId));
+    }()))
     {
         return false;
     }
 
     const bool ok =
-        db::preparedStmt("INSERT INTO chars (charid, accid, charname, pos_zone, nation, pos_x, pos_y, pos_z, pos_rot, "
-                         "home_zone, home_x, home_y, home_z, home_rot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                         charId, accId, name, useZone, nation, useX, useY, useZ, useRot, useZone, useX, useY, useZ, useRot) &&
-        db::preparedStmt("INSERT INTO char_look (charid, face, race, size) VALUES (?, ?, ?, ?)", charId, face, race, size) &&
-        db::preparedStmt("INSERT INTO char_stats (charid, mjob) VALUES (?, ?)", charId, useJob) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO chars (charid, accid, charname, pos_zone, nation, pos_x, pos_y, pos_z, pos_rot, "
+                                    "home_zone, home_x, home_y, home_z, home_rot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                    charId, accId, name, useZone, nation, useX, useY, useZ, useRot, useZone, useX, useY, useZ, useRot);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO char_look (charid, face, race, size) VALUES (?, ?, ?, ?)", charId, face, race, size);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO char_stats (charid, mjob) VALUES (?, ?)", charId, useJob);
+        }()) &&
         // The chars insert trigger already made most of these rows.
-        db::preparedStmt("INSERT INTO char_exp (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId) &&
-        db::preparedStmt("INSERT INTO char_flags (charid) VALUES (?) ON DUPLICATE KEY UPDATE disconnecting = disconnecting", charId) &&
-        db::preparedStmt("INSERT INTO char_jobs (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId) &&
-        db::preparedStmt("INSERT INTO char_points (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId) &&
-        db::preparedStmt("INSERT INTO char_unlocks (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId) &&
-        db::preparedStmt("INSERT INTO char_profile (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId) &&
-        db::preparedStmt("INSERT INTO char_storage (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId) &&
-        db::preparedStmt("DELETE FROM char_inventory WHERE charid = ?", charId) &&
-        db::preparedStmt("INSERT INTO char_inventory (charid) VALUES (?)", charId) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO char_exp (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO char_flags (charid) VALUES (?) ON DUPLICATE KEY UPDATE disconnecting = disconnecting", charId);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO char_jobs (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO char_points (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO char_unlocks (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO char_profile (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO char_storage (charid) VALUES (?) ON DUPLICATE KEY UPDATE charid = charid", charId);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("DELETE FROM char_inventory WHERE charid = ?", charId);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("INSERT INTO char_inventory (charid) VALUES (?)", charId);
+        }()) &&
         // FRESH_START leaves the trigger default. Otherwise the card job and level are written now.
-        (freshStartOn() || db::preparedStmt(db::selected(jobLevelQueries[job - 1]), 1u << job, level, charId)) &&
+        (freshStartOn() || ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt(db::selected(jobLevelQueries[job - 1]), 1u << job, level, charId);
+        }())) &&
         // char_stats.mlvl stays 1 until the first login saves it, and loadPool reads it: set it now.
-        db::preparedStmt("UPDATE char_stats SET mlvl = ? WHERE charid = ?", useLevel, charId) &&
-        db::preparedStmt("UPDATE bot_pool SET charid = ?, accid = ? WHERE name = ?", charId, accId, name);
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("UPDATE char_stats SET mlvl = ? WHERE charid = ?", useLevel, charId);
+        }()) &&
+        ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("UPDATE bot_pool SET charid = ?, accid = ? WHERE name = ?", charId, accId, name);
+        }());
 
     if (!ok)
     {
@@ -269,53 +374,104 @@ auto createCharacter(const std::string& name) -> bool
 
 void ensureSchema()
 {
-    db::preparedStmt("CREATE TABLE IF NOT EXISTS bot_pool ("
-                     "name varchar(15) NOT NULL, "
-                     "enabled tinyint(1) unsigned NOT NULL DEFAULT 1, "
-                     "charid int(10) unsigned NOT NULL DEFAULT 0, "
-                     "accid int(10) unsigned NOT NULL DEFAULT 0, "
-                     "race tinyint(2) unsigned NOT NULL DEFAULT 1, "
-                     "face tinyint(2) unsigned NOT NULL DEFAULT 0, "
-                     "size tinyint(1) unsigned NOT NULL DEFAULT 0, "
-                     "nation tinyint(1) unsigned NOT NULL DEFAULT 0, "
-                     "job tinyint(2) unsigned NOT NULL DEFAULT 1, "
-                     "level tinyint(2) unsigned NOT NULL DEFAULT 1, "
-                     "key_bot tinyint(1) unsigned NOT NULL DEFAULT 0, "
-                     "zone smallint(3) unsigned NOT NULL DEFAULT 230, "
-                     "pos_x float NOT NULL DEFAULT 0, "
-                     "pos_y float NOT NULL DEFAULT 0, "
-                     "pos_z float NOT NULL DEFAULT 0, "
-                     "pos_rot tinyint(3) unsigned NOT NULL DEFAULT 0, "
-                     "personality text NULL, "
-                     "chattiness tinyint(3) unsigned NULL, "
-                     "diary text NULL, "
-                     "last_seen int(10) unsigned NULL, "
-                     "play_style tinyint(3) unsigned NULL, "
-                     "PRIMARY KEY (name)"
-                     ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("CREATE TABLE IF NOT EXISTS bot_pool ("
+                         "name varchar(15) NOT NULL, "
+                         "enabled tinyint(1) unsigned NOT NULL DEFAULT 1, "
+                         "charid int(10) unsigned NOT NULL DEFAULT 0, "
+                         "accid int(10) unsigned NOT NULL DEFAULT 0, "
+                         "race tinyint(2) unsigned NOT NULL DEFAULT 1, "
+                         "face tinyint(2) unsigned NOT NULL DEFAULT 0, "
+                         "size tinyint(1) unsigned NOT NULL DEFAULT 0, "
+                         "nation tinyint(1) unsigned NOT NULL DEFAULT 0, "
+                         "job tinyint(2) unsigned NOT NULL DEFAULT 1, "
+                         "level tinyint(2) unsigned NOT NULL DEFAULT 1, "
+                         "key_bot tinyint(1) unsigned NOT NULL DEFAULT 0, "
+                         "zone smallint(3) unsigned NOT NULL DEFAULT 230, "
+                         "pos_x float NOT NULL DEFAULT 0, "
+                         "pos_y float NOT NULL DEFAULT 0, "
+                         "pos_z float NOT NULL DEFAULT 0, "
+                         "pos_rot tinyint(3) unsigned NOT NULL DEFAULT 0, "
+                         "personality text NULL, "
+                         "chattiness tinyint(3) unsigned NULL, "
+                         "diary text NULL, "
+                         "last_seen int(10) unsigned NULL, "
+                         "play_style tinyint(3) unsigned NULL, "
+                         "PRIMARY KEY (name)"
+                         ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+    }
 
     // Added after the table first shipped.
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS chattiness tinyint(3) unsigned NULL AFTER personality");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS subjob tinyint(2) unsigned NULL AFTER level");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS key_bot tinyint(1) unsigned NOT NULL DEFAULT 0 AFTER subjob");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS diary text NULL AFTER chattiness");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS last_seen int(10) unsigned NULL AFTER diary");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS play_style tinyint(3) unsigned NULL AFTER last_seen");
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS chattiness tinyint(3) unsigned NULL AFTER personality");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS subjob tinyint(2) unsigned NULL AFTER level");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS key_bot tinyint(1) unsigned NOT NULL DEFAULT 0 AFTER subjob");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS diary text NULL AFTER chattiness");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS last_seen int(10) unsigned NULL AFTER diary");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS play_style tinyint(3) unsigned NULL AFTER last_seen");
+    }
     // Which map process currently has this bot, and a zone change onto a map this process doesn't run.
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS owner_port smallint(5) unsigned NOT NULL DEFAULT 0 AFTER play_style");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS handoff_zone smallint(3) unsigned NOT NULL DEFAULT 0 AFTER owner_port");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS handoff_at int(10) unsigned NOT NULL DEFAULT 0 AFTER handoff_zone");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS handoff_from smallint(5) unsigned NOT NULL DEFAULT 0 AFTER handoff_at");
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS owner_port smallint(5) unsigned NOT NULL DEFAULT 0 AFTER play_style");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS handoff_zone smallint(3) unsigned NOT NULL DEFAULT 0 AFTER owner_port");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS handoff_at int(10) unsigned NOT NULL DEFAULT 0 AFTER handoff_zone");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS handoff_from smallint(5) unsigned NOT NULL DEFAULT 0 AFTER handoff_at");
+    }
     // The card. Copied once from job, level, and subjob. The reset and a level-up do not write these.
     // card_sublevel stays NULL: the pool has no sub level. 0 in card_job means the copy has not been taken.
     // The level stored here stops at 75.
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_job tinyint(2) unsigned NOT NULL DEFAULT 0 AFTER level");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_level tinyint(2) unsigned NOT NULL DEFAULT 0 AFTER card_job");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_subjob tinyint(2) unsigned NULL AFTER card_level");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_sublevel tinyint(2) unsigned NULL AFTER card_subjob");
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_job tinyint(2) unsigned NOT NULL DEFAULT 0 AFTER level");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_level tinyint(2) unsigned NOT NULL DEFAULT 0 AFTER card_job");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_subjob tinyint(2) unsigned NULL AFTER card_level");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_sublevel tinyint(2) unsigned NULL AFTER card_subjob");
+    }
     // Where a fresh character starts. 0 means not chosen yet. A re-run does not roll these again.
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS start_job tinyint(2) unsigned NOT NULL DEFAULT 0 AFTER card_sublevel");
-    db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS start_zone smallint(3) unsigned NOT NULL DEFAULT 0 AFTER start_job");
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS start_job tinyint(2) unsigned NOT NULL DEFAULT 0 AFTER card_sublevel");
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS start_zone smallint(3) unsigned NOT NULL DEFAULT 0 AFTER start_job");
+    }
 }
 
 namespace
@@ -327,7 +483,11 @@ auto loadPool() -> std::vector<PoolEntry>
 {
     std::vector<std::string> missing;
 
-    if (const auto rset = db::preparedStmt("SELECT name FROM bot_pool WHERE enabled = 1 AND charid = 0"))
+    if (const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT name FROM bot_pool WHERE enabled = 1 AND charid = 0");
+    }()))
     {
         while (rset->next())
         {
@@ -365,19 +525,27 @@ auto loadPool() -> std::vector<PoolEntry>
     };
     if (settings::get<bool>("bots.JOB_CHANGE") || freshStartOn())
     {
-        auto rset = db::preparedStmt(db::selected(db::Query(
-            "SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, b.job AS mjob, IF(s.mlvl > 0, s.mlvl, b.level) AS mlvl FROM bot_pool b "
-            "JOIN chars c ON c.charid = b.charid "
-            "JOIN char_stats s ON s.charid = b.charid "
-            "WHERE b.enabled = 1")));
+        auto rset = ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt(db::selected(db::Query(
+           "SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, b.job AS mjob, IF(s.mlvl > 0, s.mlvl, b.level) AS mlvl FROM bot_pool b "
+           "JOIN chars c ON c.charid = b.charid "
+           "JOIN char_stats s ON s.charid = b.charid "
+           "WHERE b.enabled = 1")));
+        }());
         readPool(rset);
     }
     else
     {
-        auto rset = db::preparedStmt("SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl FROM bot_pool b "
-                                     "JOIN chars c ON c.charid = b.charid "
-                                     "JOIN char_stats s ON s.charid = b.charid "
-                                     "WHERE b.enabled = 1");
+        auto rset = ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("SELECT b.name, b.charid, b.accid, b.diary, b.key_bot, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl FROM bot_pool b "
+                                    "JOIN chars c ON c.charid = b.charid "
+                                    "JOIN char_stats s ON s.charid = b.charid "
+                                    "WHERE b.enabled = 1");
+        }());
         readPool(rset);
     }
 
@@ -447,7 +615,11 @@ auto prepareSplit() -> MapSplit
     }
 
     // zoneport for zones that are assigned but not loaded yet (lazy). Loaded zones already noted GetPort().
-    if (const auto rset = db::preparedStmt("SELECT zoneid, zoneport FROM zone_settings"))
+    if (const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT zoneid, zoneport FROM zone_settings");
+    }()))
     {
         while (rset->next())
         {
@@ -466,7 +638,11 @@ auto prepareSplit() -> MapSplit
     const bool servesEvery = allCount_ > 0 && localCount_ >= allCount_;
 
     uint32 endpoints = 0;
-    if (const auto rset = db::preparedStmt("SELECT COUNT(*) AS n FROM (SELECT zoneip, zoneport FROM zone_settings GROUP BY zoneip, zoneport) endpoints"))
+    if (const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT COUNT(*) AS n FROM (SELECT zoneip, zoneport FROM zone_settings GROUP BY zoneip, zoneport) endpoints");
+    }()))
     {
         if (rset->next())
         {
@@ -482,8 +658,12 @@ auto prepareSplit() -> MapSplit
     split_ = !servesEvery && endpoints > 1 && port_ != 0;
 
     uint32 botZones = 0;
-    if (const auto rset = db::preparedStmt("SELECT DISTINCT c.pos_zone AS z FROM bot_pool b "
-                                           "JOIN chars c ON c.charid = b.charid WHERE b.enabled = 1 AND b.charid <> 0"))
+    if (const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT DISTINCT c.pos_zone AS z FROM bot_pool b "
+                                "JOIN chars c ON c.charid = b.charid WHERE b.enabled = 1 AND b.charid <> 0");
+    }()))
     {
         while (rset->next())
         {
@@ -544,7 +724,11 @@ auto localOnlineCap() -> uint32
 
 auto homeZone(const uint32 charId) -> xi::ZoneId
 {
-    const auto rset = db::preparedStmt("SELECT zone AS z FROM bot_pool WHERE charid = ? LIMIT 1", charId);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT zone AS z FROM bot_pool WHERE charid = ? LIMIT 1", charId);
+    }());
     if (rset && rset->next())
     {
         return rset->get<xi::ZoneId>("z");
@@ -554,7 +738,11 @@ auto homeZone(const uint32 charId) -> xi::ZoneId
 
 auto charZone(const uint32 charId) -> xi::ZoneId
 {
-    const auto rset = db::preparedStmt("SELECT pos_zone AS z FROM chars WHERE charid = ? LIMIT 1", charId);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT pos_zone AS z FROM chars WHERE charid = ? LIMIT 1", charId);
+    }());
     if (rset && rset->next())
     {
         return rset->get<xi::ZoneId>("z");
@@ -570,14 +758,22 @@ auto claimBot(const uint32 charId) -> bool
     }
 
     // Changed rows only: already owning the bot updates nothing, so the SELECT confirms it.
-    const auto updated = db::preparedStmt("UPDATE bot_pool SET owner_port = ? WHERE charid = ? AND owner_port IN (0, ?) AND handoff_zone = 0",
-                                          port_, charId, port_);
+    const auto updated = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("UPDATE bot_pool SET owner_port = ? WHERE charid = ? AND owner_port IN (0, ?) AND handoff_zone = 0",
+                                port_, charId, port_);
+    }());
     if (updated && updated->rowsAffected() > 0)
     {
         return true;
     }
 
-    const auto rset = db::preparedStmt("SELECT owner_port, handoff_zone FROM bot_pool WHERE charid = ? LIMIT 1", charId);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT owner_port, handoff_zone FROM bot_pool WHERE charid = ? LIMIT 1", charId);
+    }());
     if (rset && rset->next())
     {
         return rset->get<uint16>("owner_port") == port_ && rset->get<uint16>("handoff_zone") == 0;
@@ -592,7 +788,10 @@ void releaseBot(const uint32 charId)
         return;
     }
 
-    db::preparedStmt("UPDATE bot_pool SET owner_port = 0 WHERE charid = ? AND owner_port = ? AND handoff_zone = 0", charId, port_);
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("UPDATE bot_pool SET owner_port = 0 WHERE charid = ? AND owner_port = ? AND handoff_zone = 0", charId, port_);
+    }
 }
 
 auto noteHandoff(const uint32 charId, const xi::ZoneId zone, const uint16 toPort) -> bool
@@ -602,9 +801,13 @@ auto noteHandoff(const uint32 charId, const xi::ZoneId zone, const uint16 toPort
         return false;
     }
 
-    const auto updated = db::preparedStmt("UPDATE bot_pool SET owner_port = ?, handoff_zone = ?, handoff_at = ?, handoff_from = ? "
-                                          "WHERE charid = ? AND owner_port = ?",
-                                          toPort, zone, unixNow(), port_, charId, port_);
+    const auto updated = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("UPDATE bot_pool SET owner_port = ?, handoff_zone = ?, handoff_at = ?, handoff_from = ? "
+                                "WHERE charid = ? AND owner_port = ?",
+                                toPort, zone, unixNow(), port_, charId, port_);
+    }());
     return updated && updated->rowsAffected() > 0;
 }
 
@@ -648,9 +851,13 @@ void expireHandoffs()
     }
     const auto cutoff = now - kHandoffSeconds;
 
-    const auto rset = db::preparedStmt("SELECT charid, name, handoff_zone FROM bot_pool "
-                                       "WHERE handoff_zone <> 0 AND handoff_at > 0 AND handoff_at < ?",
-                                       cutoff);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT charid, name, handoff_zone FROM bot_pool "
+                                "WHERE handoff_zone <> 0 AND handoff_at > 0 AND handoff_at < ?",
+                                cutoff);
+    }());
     if (!rset)
     {
         return;
@@ -661,13 +868,20 @@ void expireHandoffs()
         const auto charId = rset->get<uint32>("charid");
         const auto name   = rset->get<std::string>("name");
         const auto zone   = rset->get<uint16>("handoff_zone");
-        const auto updated = db::preparedStmt("UPDATE bot_pool SET owner_port = 0, handoff_zone = 0, handoff_at = 0, handoff_from = 0 "
-                                              "WHERE charid = ? AND handoff_zone <> 0 AND handoff_at > 0 AND handoff_at < ?",
-                                              charId, cutoff);
+        const auto updated = ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("UPDATE bot_pool SET owner_port = 0, handoff_zone = 0, handoff_at = 0, handoff_from = 0 "
+                                    "WHERE charid = ? AND handoff_zone <> 0 AND handoff_at > 0 AND handoff_at < ?",
+                                    charId, cutoff);
+        }());
         if (updated && updated->rowsAffected() > 0)
         {
             // The handoff kept the session so the party row would survive the crossing. Nobody took it.
-            db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", charId);
+            {
+                bots::BotDbTimer t;
+                db::preparedStmt("DELETE FROM accounts_sessions WHERE charid = ?", charId);
+            }
             ShowInfoFmt("bots: {} handoff expired (zone {}); back in the pool", name, zone);
         }
     }
@@ -683,12 +897,16 @@ auto listArrivals() -> std::vector<Arrival>
 
     const auto now = unixNow();
     const auto cutoff = now >= kHandoffSeconds ? now - kHandoffSeconds : 0;
-    const auto rset = db::preparedStmt("SELECT b.name, b.charid, b.accid, b.handoff_zone, b.handoff_from, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl "
-                                       "FROM bot_pool b "
-                                       "JOIN chars c ON c.charid = b.charid "
-                                       "JOIN char_stats s ON s.charid = b.charid "
-                                       "WHERE b.enabled = 1 AND b.handoff_zone <> 0 AND b.handoff_at >= ?",
-                                       cutoff);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT b.name, b.charid, b.accid, b.handoff_zone, b.handoff_from, s.mjob, GREATEST(s.mlvl, b.level) AS mlvl "
+                                "FROM bot_pool b "
+                                "JOIN chars c ON c.charid = b.charid "
+                                "JOIN char_stats s ON s.charid = b.charid "
+                                "WHERE b.enabled = 1 AND b.handoff_zone <> 0 AND b.handoff_at >= ?",
+                                cutoff);
+    }());
     if (!rset)
     {
         return rows;
@@ -722,9 +940,13 @@ auto claimArrival(const uint32 charId, const xi::ZoneId zone) -> bool
     }
 
     // handoff_zone changes, so a row we already own still counts as affected. Another map's claim does not match.
-    const auto updated = db::preparedStmt("UPDATE bot_pool SET owner_port = ?, handoff_zone = 0, handoff_at = 0, handoff_from = 0 "
-                                          "WHERE charid = ? AND handoff_zone = ? AND owner_port IN (0, ?)",
-                                          port_, charId, zone, port_);
+    const auto updated = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("UPDATE bot_pool SET owner_port = ?, handoff_zone = 0, handoff_at = 0, handoff_from = 0 "
+                                "WHERE charid = ? AND handoff_zone = ? AND owner_port IN (0, ?)",
+                                port_, charId, zone, port_);
+    }());
     return updated && updated->rowsAffected() > 0;
 }
 
@@ -734,25 +956,44 @@ void clearStaleState(const uint16 port, const bool split)
 {
     if (!split)
     {
-        db::preparedStmt("DELETE s FROM accounts_sessions s JOIN bot_pool b ON b.charid = s.charid");
-        db::preparedStmt("DELETE p FROM accounts_parties p JOIN bot_pool b ON b.charid = p.charid");
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("DELETE s FROM accounts_sessions s JOIN bot_pool b ON b.charid = s.charid");
+        }
+        {
+            bots::BotDbTimer t;
+            db::preparedStmt("DELETE p FROM accounts_parties p JOIN bot_pool b ON b.charid = p.charid");
+        }
         return;
     }
 
-    db::preparedStmt("DELETE s FROM accounts_sessions s JOIN bot_pool b ON b.charid = s.charid WHERE s.server_port = ?", port);
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("DELETE s FROM accounts_sessions s JOIN bot_pool b ON b.charid = s.charid WHERE s.server_port = ?", port);
+    }
     // owner_port 0 with no session is a leftover from before the column existed, or a logout that kept a party row.
     // A bot online on another map has a session, or already has that map's port, and is left alone.
-    db::preparedStmt("DELETE p FROM accounts_parties p JOIN bot_pool b ON b.charid = p.charid "
-                     "LEFT JOIN accounts_sessions s ON s.charid = p.charid "
-                     "WHERE b.owner_port = ? OR (b.owner_port = 0 AND s.charid IS NULL)",
-                     port);
-    db::preparedStmt("UPDATE bot_pool SET owner_port = 0, handoff_zone = 0, handoff_at = 0, handoff_from = 0 WHERE owner_port = ?", port);
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("DELETE p FROM accounts_parties p JOIN bot_pool b ON b.charid = p.charid "
+                         "LEFT JOIN accounts_sessions s ON s.charid = p.charid "
+                         "WHERE b.owner_port = ? OR (b.owner_port = 0 AND s.charid IS NULL)",
+                         port);
+    }
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("UPDATE bot_pool SET owner_port = 0, handoff_zone = 0, handoff_at = 0, handoff_from = 0 WHERE owner_port = ?", port);
+    }
 }
 
 auto countRealPlayers() -> uint32
 {
-    const auto rset = db::preparedStmt("SELECT COUNT(*) AS n FROM accounts_sessions s "
-                                       "LEFT JOIN bot_pool b ON b.charid = s.charid WHERE b.charid IS NULL");
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT COUNT(*) AS n FROM accounts_sessions s "
+                                "LEFT JOIN bot_pool b ON b.charid = s.charid WHERE b.charid IS NULL");
+    }());
     FOR_DB_SINGLE_RESULT(rset)
     {
         return rset->get<uint32>("n");
@@ -930,7 +1171,11 @@ void flagKeyBots(std::vector<PoolEntry>& pool)
 
     for (auto* entry : picked)
     {
-        if (!db::preparedStmt("UPDATE bot_pool SET key_bot = 1 WHERE name = ? AND key_bot = 0", entry->name))
+        if (!([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("UPDATE bot_pool SET key_bot = 1 WHERE name = ? AND key_bot = 0", entry->name);
+        }()))
         {
             ShowErrorFmt("bots: could not flag key bot {}", entry->name);
             continue;
@@ -1200,7 +1445,11 @@ void noteEvent(Bot& bot, std::string fact)
 
     const auto stored        = formatDiary(bot.diary);
     diaryStored[bot.charId]  = stored;
-    if (!db::preparedStmt("UPDATE bot_pool SET diary = ? WHERE charid = ?", stored, bot.charId))
+    if (!([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("UPDATE bot_pool SET diary = ? WHERE charid = ?", stored, bot.charId);
+    }()))
     {
         ShowErrorFmt("bots: could not save {}'s diary", bot.name);
     }
@@ -1255,7 +1504,11 @@ auto levelsPerDay(const uint8 style, const uint8 level) -> double
 
 auto storeLastSeen(const Bot& bot, const uint32 now) -> bool
 {
-    if (!db::preparedStmt("UPDATE bot_pool SET last_seen = ? WHERE charid = ?", now, bot.charId))
+    if (!([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("UPDATE bot_pool SET last_seen = ? WHERE charid = ?", now, bot.charId);
+    }()))
     {
         ShowErrorFmt("bots: could not store {}'s last seen time", bot.name);
         return false;
@@ -1285,7 +1538,11 @@ auto catchUp(Bot& bot) -> uint8
         return 0;
     }
 
-    const auto rset = db::preparedStmt("SELECT last_seen, play_style FROM bot_pool WHERE charid = ?", bot.charId);
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT last_seen, play_style FROM bot_pool WHERE charid = ?", bot.charId);
+    }());
     if (!rset || !rset->next() || rset->isNull("last_seen"))
     {
         return 0;
@@ -1308,7 +1565,11 @@ auto catchUp(Bot& bot) -> uint8
     if (rset->isNull("play_style"))
     {
         style = xirand::GetRandomNumber<uint8>(3);
-        if (!db::preparedStmt("UPDATE bot_pool SET play_style = ? WHERE charid = ? AND play_style IS NULL", style, bot.charId))
+        if (!([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("UPDATE bot_pool SET play_style = ? WHERE charid = ? AND play_style IS NULL", style, bot.charId);
+        }()))
         {
             ShowErrorFmt("bots: could not store {}'s play style", bot.name);
         }

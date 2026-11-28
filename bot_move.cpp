@@ -321,8 +321,20 @@ auto makePathFind(CCharEntity* PChar) -> std::unique_ptr<CPathFind>
 // Puts the bot on the ground after it moves; other clients draw it at exactly the height it's given.
 void settle(Bot& bot)
 {
-    auto* PChar = bot.entity();
-    if (PChar->loc.zone == nullptr || (PChar->loc.p.x == bot.settledAt.x && PChar->loc.p.z == bot.settledAt.z))
+    tickprof::Span span(tickprof::Part::Settle);
+    auto*          PChar = bot.entity();
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    // x and z can match the last settle while y is already NaN, or past the chars column. That used to skip the check.
+    if (!charsPosOk(PChar->loc.p))
+    {
+        repairPosition(PChar, "ground");
+        bot.settledAt = PChar->loc.p;
+        return;
+    }
+    if (PChar->loc.p.x == bot.settledAt.x && PChar->loc.p.z == bot.settledAt.z)
     {
         return;
     }
@@ -332,32 +344,10 @@ void settle(Bot& bot)
     next.y           = y;
     if (!charsPosOk(next))
     {
-        noteSavePosition(PChar->getName(), PChar->id, next, static_cast<uint16>(PChar->getZone()), "ground");
-        const auto legalY = [](const float value) { return std::isfinite(value) && std::fabs(value) <= 9999.999f; };
-        // A mesh point in this zone, then the wander anchor from zone entry. The profile home point
-        // is another zone's height unless that point is in the zone the bot is standing in.
-        std::optional<float> grounded;
-        if (const auto* mesh = PChar->loc.zone->navMesh(); mesh != nullptr)
-        {
-            position_t query = PChar->loc.p;
-            if (!legalY(query.y))
-            {
-                query.y = 0.0f;
-            }
-            if (const auto near = mesh->findClosestValidPoint(query); near && legalY(near->y))
-            {
-                grounded = near->y;
-            }
-        }
-        if (!grounded && legalY(bot.home.y))
-        {
-            grounded = bot.home.y;
-        }
-        if (!grounded && PChar->profile.home_point.destination == PChar->getZone() && legalY(PChar->profile.home_point.p.y))
-        {
-            grounded = PChar->profile.home_point.p.y;
-        }
-        PChar->loc.p.y = grounded ? *grounded : 0.0f;
+        // The sampled height does not fit the column. repairPosition snaps to the navmesh, then the
+        // last settled spot, and uses the home point only after those.
+        PChar->loc.p.y = next.y;
+        repairPosition(PChar, "ground");
     }
     else
     {
