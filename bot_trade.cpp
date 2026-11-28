@@ -209,27 +209,60 @@ struct Claim
 
 std::vector<Claim> gClaims;
 
+// (kind, key) packed, and how many of this char hold that slot. Duplicates stay counted.
+auto claimSlot(const uint8 kind, const uint32 key) -> uint64
+{
+    return (static_cast<uint64>(kind) << 32) | key;
+}
+
+std::unordered_map<uint64, int>                         gClaimTotal;
+std::unordered_map<uint32, std::unordered_map<uint64, int>> gClaimByChar;
+
 void dropClaims(const uint32 charId)
 {
+    if (const auto who = gClaimByChar.find(charId); who != gClaimByChar.end())
+    {
+        for (const auto& [slot, n] : who->second)
+        {
+            if (const auto it = gClaimTotal.find(slot); it != gClaimTotal.end())
+            {
+                it->second -= n;
+                if (it->second <= 0)
+                {
+                    gClaimTotal.erase(it);
+                }
+            }
+        }
+        gClaimByChar.erase(who);
+    }
     std::erase_if(gClaims, [&](const Claim& claim) { return claim.charId == charId; });
 }
 
 void takeClaim(const uint32 charId, const uint8 kind, const uint32 key)
 {
     gClaims.push_back(Claim{ charId, kind, key });
+    const auto slot = claimSlot(kind, key);
+    ++gClaimTotal[slot];
+    ++gClaimByChar[charId][slot];
 }
 
 auto claimCount(const uint8 kind, const uint32 key, const uint32 self) -> int
 {
-    int count = 0;
-    for (const auto& claim : gClaims)
+    const auto slot = claimSlot(kind, key);
+    const auto all  = gClaimTotal.find(slot);
+    if (all == gClaimTotal.end())
     {
-        if (claim.kind == kind && claim.key == key && claim.charId != self)
+        return 0;
+    }
+    int mine = 0;
+    if (const auto who = gClaimByChar.find(self); who != gClaimByChar.end())
+    {
+        if (const auto held = who->second.find(slot); held != who->second.end())
         {
-            ++count;
+            mine = held->second;
         }
     }
-    return count;
+    return all->second - mine;
 }
 std::unordered_set<uint16>       gMats[8]; // crystal and ingredients of recipes whose main craft is this one
 
@@ -700,6 +733,7 @@ auto campIn(const xi::ZoneId zone, const uint8 level) -> std::optional<position_
 
 auto pickWater(CCharEntity* PChar) -> std::optional<Stand>
 {
+    tickprof::Span spot(tickprof::Part::Spot);
     const auto here = PChar->getZone();
     const auto near = neighborZones(here);
 
@@ -1343,6 +1377,7 @@ auto cookWaitingOnFish(CCharEntity* PChar, const Recipe& recipe, const int fishS
 
 auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType second, const Bot& bot) -> SynthPick
 {
+    tickprof::Span spot(tickprof::Part::Spot);
     SynthPick  pick;
     const bool supplyOn  = settingOr<bool>("bots.CRAFT_SUPPLY", false);
     const auto supplyNow = timer::now();
@@ -2146,6 +2181,8 @@ void loadTradeData()
     gRecipeById.clear();
     gByResult.clear();
     gClaims.clear();
+    gClaimTotal.clear();
+    gClaimByChar.clear();
     for (auto& mats : gMats)
     {
         mats.clear();
@@ -2664,16 +2701,15 @@ auto playerFishingNear(const xi::ZoneId zone, const position_t& pos, const float
     {
         return false;
     }
-    bool near = false;
-    PZone->ForEachChar(
-        [&](CCharEntity* POther)
+    for (const auto id : realPlayerIds(zone))
+    {
+        const auto* POther = PZone->GetCharByID(id);
+        if (POther != nullptr && !POther->inMogHouse() && POther->isFishing() && distance(pos, POther->loc.p) <= leeway)
         {
-            if (!near && !isPoolChar(POther->id) && !POther->inMogHouse() && POther->isFishing() && distance(pos, POther->loc.p) <= leeway)
-            {
-                near = true;
-            }
-        });
-    return near;
+            return true;
+        }
+    }
+    return false;
 }
 
 auto spotForGuide(const Area& area, CCharEntity* PChar) -> std::optional<position_t>
@@ -2692,6 +2728,7 @@ auto spotForGuide(const Area& area, CCharEntity* PChar) -> std::optional<positio
 // 1 started the trip, 2 walked off to buy the guide's bait or rod, 0 fish as today.
 auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> int
 {
+    tickprof::Span                  spot(tickprof::Part::Spot);
     const int                       skill     = fishingutils::GetFishingSkill(PChar);
     const auto                      combat    = PChar->GetMLevel();
     const craftguide::FishStep*     best      = nullptr;

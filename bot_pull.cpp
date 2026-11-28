@@ -40,6 +40,7 @@
 #include <iterator>
 #include <map>
 #include <numeric>
+#include <unordered_map>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -112,6 +113,30 @@ struct Pull
 
 // By party leader.
 std::map<uint32, Pull> pulls;
+
+// Leaders camping in each zone. Rebuilt when a camp is set, moved, or dropped.
+// Lookups read the live Pull, so a puller change does not rebuild this.
+bool                                    pullZonesDirty = true;
+std::unordered_map<uint16, std::vector<uint32>> pullLeadersByZone;
+
+void notePullZones()
+{
+    pullZonesDirty = true;
+}
+
+void ensurePullZones()
+{
+    if (!pullZonesDirty)
+    {
+        return;
+    }
+    pullLeadersByZone.clear();
+    for (const auto& [id, pull] : pulls)
+    {
+        pullLeadersByZone[static_cast<uint16>(pull.zone)].push_back(id);
+    }
+    pullZonesDirty = false;
+}
 
 // What the party told the puller to go for or leave alone, by monster name as shown ("Siege Bat"). By party leader.
 struct Choice
@@ -659,13 +684,24 @@ auto takenByPuller(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
     const auto* PLeader = leaderOfParty(PChar);
     const auto  skip    = PLeader != nullptr ? PLeader->id : 0;
     const auto  id      = EntityId(PMob);
-    for (const auto& [leaderId, other] : pulls)
+    ensurePullZones();
+    const auto zone = pullLeadersByZone.find(static_cast<uint16>(PMob->getZone()));
+    if (zone == pullLeadersByZone.end())
     {
-        if (leaderId == skip || other.stage == Stage::Waiting || other.zone != PMob->getZone())
+        return false;
+    }
+    for (const auto leaderId : zone->second)
+    {
+        if (leaderId == skip)
         {
             continue;
         }
-        if (other.mob == id)
+        const auto other = pulls.find(leaderId);
+        if (other == pulls.end() || other->second.stage == Stage::Waiting || other->second.zone != PMob->getZone())
+        {
+            continue;
+        }
+        if (other->second.mob == id)
         {
             return true;
         }
@@ -928,6 +964,7 @@ void setPuller(CBattleEntity* PLeader, const uint32 pullerId)
     else
     {
         pulls[PLeader->id] = Pull{ .pullerId = pullerId, .zone = PLeader->getZone(), .camp = PLeader->loc.p };
+        notePullZones();
     }
     const auto* PPuller = zoneutils::GetChar(pullerId);
     ShowInfoFmt("bots: {} is pulling for {}'s party", PPuller != nullptr ? PPuller->getName() : std::to_string(pullerId), PLeader->getName());
@@ -955,6 +992,7 @@ void setCamp(CBattleEntity* PLeader)
     auto& pull = pulls[PLeader->id];
     pull.zone  = PLeader->getZone();
     pull.camp  = PLeader->loc.p;
+    notePullZones();
     ShowInfoFmt("bots: {}'s party camps at {:.0f},{:.0f}", PLeader->getName(), pull.camp.x, pull.camp.z);
 }
 
@@ -966,6 +1004,7 @@ void breakCamp(CBattleEntity* PLeader)
     }
     pulls.erase(PLeader->id);
     choices.erase(PLeader->id);
+    notePullZones();
 }
 
 // The party is standing in some other zone than the one this pull was made for. Left in place, hasPull stays
@@ -988,6 +1027,7 @@ void dropCampIfLeft(CCharEntity* PChar)
     }
     pulls.erase(it);
     choices.erase(PLeader->id);
+    notePullZones();
 }
 
 auto pullerOf(const CCharEntity* PChar) -> uint32
@@ -1309,13 +1349,24 @@ auto campPlace(const CCharEntity* PChar) -> std::optional<Place>
 // Another leader's camp is this spot. Same zone, within the distance a party holds. The party's own camp is not in the way.
 auto campBlocked(const xi::ZoneId zone, const position_t& pos, const uint32 exceptLeader) -> bool
 {
-    for (const auto& [id, pull] : pulls)
+    ensurePullZones();
+    const auto leaders = pullLeadersByZone.find(static_cast<uint16>(zone));
+    if (leaders == pullLeadersByZone.end())
     {
-        if (id == exceptLeader || pull.zone != zone)
+        return false;
+    }
+    for (const auto id : leaders->second)
+    {
+        if (id == exceptLeader)
         {
             continue;
         }
-        if (distance(pull.camp, pos) < 40.0f)
+        const auto pull = pulls.find(id);
+        if (pull == pulls.end() || pull->second.zone != zone)
+        {
+            continue;
+        }
+        if (distance(pull->second.camp, pos) < 40.0f)
         {
             return true;
         }
@@ -1325,13 +1376,16 @@ auto campBlocked(const xi::ZoneId zone, const position_t& pos, const uint32 exce
 
 auto partiesCamping(const xi::ZoneId zone, const uint32 exceptLeader) -> int
 {
-    int count = 0;
-    for (const auto& [id, pull] : pulls)
+    ensurePullZones();
+    const auto leaders = pullLeadersByZone.find(static_cast<uint16>(zone));
+    if (leaders == pullLeadersByZone.end())
     {
-        if (id != exceptLeader && pull.zone == zone)
-        {
-            ++count;
-        }
+        return 0;
+    }
+    int count = static_cast<int>(leaders->second.size());
+    if (const auto self = pulls.find(exceptLeader); self != pulls.end() && self->second.zone == zone)
+    {
+        --count;
     }
     return count;
 }

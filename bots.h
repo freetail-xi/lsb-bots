@@ -121,6 +121,13 @@ enum class Part : uint8_t
     Checks,   // the idle-stand checks in think
     Chat,     // chat packets inside think, and handleChat after the think loop
     Cohort,   // cohort home walks and the harem steer in think
+    // Pieces of Activity. The minute line lists each one, and Activity still includes that time.
+    // They do not enter the cover, so Body still includes them the way it includes Activity.
+    // Camp and Spot also record picks made outside that span (a party camp, a hunt look).
+    Roll,   // adjustedWeights and rollActivity
+    Camp,   // solo and party camp picks
+    Spot,   // fish, craft, farm, and helm place picks
+    Errand, // want, bazaar, and sell checks inside the activity span
 };
 
 struct Ms
@@ -154,6 +161,10 @@ struct Ms
     double checks{};
     double chat{};
     double cohort{};
+    double roll{};
+    double camp{};
+    double spot{};
+    double errand{};
 };
 
 struct Totals
@@ -187,6 +198,10 @@ struct Totals
     int64 checks{};
     int64 chat{};
     int64 cohort{};
+    int64 roll{};
+    int64 camp{};
+    int64 spot{};
+    int64 errand{};
 };
 
 inline bool    on = false;
@@ -290,6 +305,18 @@ inline void add(const Part part, const int64 ns)
         case Part::Cohort:
             held.cohort += ns;
             break;
+        case Part::Roll:
+            held.roll += ns;
+            break;
+        case Part::Camp:
+            held.camp += ns;
+            break;
+        case Part::Spot:
+            held.spot += ns;
+            break;
+        case Part::Errand:
+            held.errand += ns;
+            break;
     }
 }
 
@@ -310,7 +337,8 @@ inline auto takeMs(const int64 ticks) -> Ms
                ms(held.rest),     ms(held.harem),  ms(held.gear),   ms(held.body),  ms(held.upkeep), ms(held.meet),     ms(held.review),
                ms(held.prepare),  ms(held.wear),   ms(held.starter), ms(held.sort), ms(held.restock), ms(held.lsupkeep), ms(held.navq),
                static_cast<double>(held.navqN) / ticksD, ms(held.pkt), ms(held.lead), ms(held.activity), ms(held.combat),
-               ms(held.checks), ms(held.chat), ms(held.cohort) };
+               ms(held.checks), ms(held.chat), ms(held.cohort), ms(held.roll), ms(held.camp), ms(held.spot),
+               ms(held.errand) };
 }
 
 inline auto clock() -> std::chrono::steady_clock::time_point
@@ -440,6 +468,10 @@ inline auto covers(const Part which) -> bool
         case Part::Checks:
         case Part::Chat:
         case Part::Cohort:
+        case Part::Roll:
+        case Part::Camp:
+        case Part::Spot:
+        case Part::Errand:
             return false;
         default:
             return true;
@@ -517,7 +549,7 @@ struct Span
     {
         // One past the last Part. A new bucket has to fit here or the depth read walks off the array.
         static int held[32]{};
-        static_assert(static_cast<uint8_t>(Part::Cohort) < 32);
+        static_assert(static_cast<uint8_t>(Part::Errand) < 32);
         return held[static_cast<uint8_t>(which)];
     }
 };
@@ -3011,6 +3043,13 @@ auto countPoolMissionStep(uint8 nation, uint16 fact) -> int; // pool bots alread
 auto npcQueuePlace(CCharEntity* self, const position_t& at) -> int;
 void setLootBots(std::vector<Bot>& online); // this tick's online bots, so one of them can lot a passed drop
 void clearLootBots();                       // drop that pointer when the tick's think loop ends
+auto tickBots() -> std::vector<Bot>*;       // the same list. Valid only while setLootBots is in effect. Not kept.
+void noteInvitesChanged();                  // a leader's invite list changed during this tick
+void noteRecruitChanged();                  // a recruit row was added, dropped, or retargeted
+auto recruitLeadersIn(xi::ZoneId zone) -> const std::vector<uint32>&; // leaders whose camp zone is this one
+// Real players standing in the zone, built once per tick. Ids only: look the character up in that zone.
+auto realPlayerIds(xi::ZoneId zone) -> const std::vector<uint32>&;
+void clearRealPlayers();
 auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob in this bot's farm window drops it
 auto farmSupplyZone(CCharEntity* PChar, uint16 itemId) -> std::optional<xi::ZoneId>; // where that farm would stand
 auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot>;   // a loaded, safe HELM point that yields it

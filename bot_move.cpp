@@ -16,6 +16,7 @@
 #include "map/party.h"
 #include "map/ximesh/ximesh.h"
 #include "map/zone.h"
+#include "map/utils/zoneutils.h"
 
 #include <cmath>
 #include <map>
@@ -98,19 +99,26 @@ private:
             return false;
         }
 
+        auto* PZone = zoneutils::GetZone(PChar->getZone());
+        if (PZone == nullptr)
+        {
+            return false;
+        }
+
         const auto& pos = PChar->loc.p;
-        PChar->loc.zone->ForEachChar(
-            [&](CCharEntity* POther)
+        for (const auto id : realPlayerIds(PChar->getZone()))
+        {
+            const auto* POther = PZone->GetCharByID(id);
+            if (POther == nullptr || POther == PChar || POther->inMogHouse())
             {
-                if (slow_ || POther == nullptr || POther == PChar || isPoolChar(POther->id) || POther->inMogHouse())
-                {
-                    return;
-                }
-                if (distance(pos, POther->loc.p) < 5.0f)
-                {
-                    slow_ = true;
-                }
-            });
+                continue;
+            }
+            if (distance(pos, POther->loc.p) < 5.0f)
+            {
+                slow_ = true;
+                break;
+            }
+        }
         return slow_;
     }
 
