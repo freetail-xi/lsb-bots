@@ -1,0 +1,49 @@
+{
+  "name": "beastmasters who solo",
+  "note": "Before the run: bots.BST_SOLO true on the test server. Do not change settings/bots.lua in the repo. About 16 pool bots are already BST, so the solo line should show without a fresh start. Charm, a call, or a miss can take the walk to camp. The census is hourly. unlocks BST needs PLAYER_JOBS or FRESH_START and a pool bot whose card_job is 9 and whose BST bit is still unset; the bots already on BST will not print it. Fishing and Cooking are between solo sessions, so those two lines can take a couple of hours. map.FISHING_ENABLE has to be on.",
+  "vars": {},
+  "steps": [
+    {
+      "name": "a beastmaster logs the zone it is soloing",
+      "do": "server_log",
+      "expect": "bots: .+ solos as BST at .+",
+      "timeout": 900,
+      "on_fail": "stop"
+    },
+    {
+      "name": "it charms, misses, or calls a jug",
+      "do": "server_log",
+      "expect": "bots: .+ (charms .+ \\([0-9]+%\\)|charm failed on .+|calls .+)",
+      "timeout": 900,
+      "on_fail": "continue"
+    },
+    {
+      "name": "the hourly census counts soloers, pets, fishing, and cooking",
+      "do": "server_log",
+      "expect": "bots: bst soloers: [0-9]+ online, [0-9]+ with a pet, [0-9]+ fishing, [0-9]+ cooking",
+      "timeout": 3900,
+      "on_fail": "continue"
+    },
+    {
+      "name": "a locked BST card logs the unlock",
+      "do": "server_log",
+      "expect": "bots: .+ unlocks BST",
+      "timeout": 180,
+      "on_fail": "continue"
+    },
+    {
+      "name": "a beastmaster starts a fishing trip",
+      "do": "server_log",
+      "expect": "bots: .+ (goes fishing at .+|fishes .+ for .+)",
+      "timeout": 7200,
+      "on_fail": "continue"
+    },
+    {
+      "name": "a beastmaster starts a Cooking synth",
+      "do": "server_log",
+      "expect": "bots: .+ goes crafting \\(cooking\\)",
+      "timeout": 7200,
+      "on_fail": "continue"
+    }
+  ]
+}

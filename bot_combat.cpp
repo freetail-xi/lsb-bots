@@ -2542,17 +2542,61 @@ auto pets(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::
     }
 
     // A jug pet for each fight; it stays out between them.
+    // BST_SOLO: a solo beastmaster charms instead, until charm is unsafe. Sic and a jug's own pet skill are that switch only.
     if (PChar->GetMJob() == Job::BST)
     {
         if (PTarget == nullptr)
         {
             return false;
         }
+        const bool asked    = bot.bstAskedUntil != timer::time_point{} && tick < bot.bstAskedUntil;
+        const bool charming = bstSoloer(PChar) && (PChar->PParty == nullptr || asked) &&
+                              (bot.bstJugUntil == timer::time_point{} || tick >= bot.bstJugUntil);
         if (PPet == nullptr)
         {
-            return PChar->getEquip(SLOT_AMMO) != nullptr && tryAbility(bot, packets, ABILITY_CALL_BEAST, PChar, tick);
+            if (charming)
+            {
+                return false;
+            }
+            const auto* PAmmo = PChar->getEquip(SLOT_AMMO);
+            if (PAmmo == nullptr || !tryAbility(bot, packets, ABILITY_CALL_BEAST, PChar, tick))
+            {
+                return false;
+            }
+            if (bstSoloer(PChar))
+            {
+                ShowInfoFmt("bots: {} calls {}", bot.name, bstJugName(PAmmo));
+            }
+            return true;
         }
-        return PPet->GetBattleTarget() != PTarget && tryAbility(bot, packets, ABILITY_FIGHT, PTarget, tick);
+        if (PPet->GetBattleTarget() != PTarget && tryAbility(bot, packets, ABILITY_FIGHT, PTarget, tick))
+        {
+            return true;
+        }
+        if (!bstSoloer(PChar))
+        {
+            return false;
+        }
+        // Sic takes self or the pet (validTarget 257). Ready (251) is only the menu and takes self, with no script.
+        if (PPet->isCharmed)
+        {
+            return tryAbility(bot, packets, ABILITY_SIC, PChar, tick);
+        }
+        const auto* PJug = dynamic_cast<CPetEntity*>(PPet);
+        if (PJug == nullptr || PJug->getPetType() != PET_TYPE::JUG_PET || PJug->PAI == nullptr || !PJug->PAI->IsEngaged() || PJug->health.tp < 1000)
+        {
+            return false;
+        }
+        // The packet is the pet skill itself (Foot Kick through Pentapeck), aimed at the master. The pet uses its battle target.
+        const auto& skills = battleutils::GetMobSkillList(PJug->m_MobSkillList);
+        for (const auto id : skills)
+        {
+            if (id >= ABILITY_FOOT_KICK && id <= ABILITY_PENTAPECK && knowsAbility(PChar, id))
+            {
+                return tryAbility(bot, packets, id, PChar, tick);
+            }
+        }
+        return false;
     }
 
     if (PChar->GetMJob() != Job::SMN)
@@ -3917,6 +3961,14 @@ auto followOrder(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
             if (PChar->PParty != nullptr)
             {
                 setCamp(PChar->PParty->GetLeader());
+            }
+            break;
+        case OrderKind::Charm:
+            bot.bstAskedUntil = tick + std::chrono::minutes(3);
+            if (PMonster != nullptr)
+            {
+                bot.focusTarget = PMonster->id;
+                bot.holdTarget  = 0;
             }
             break;
         case OrderKind::HeadOut:

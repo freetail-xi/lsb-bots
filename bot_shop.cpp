@@ -305,13 +305,18 @@ auto findNpc(CCharEntity* PChar, const std::string& name) -> CNpcEntity*
 }
 
 // Medicines, ninja tools, and automaton oil. The restock puts these back by id; selling them would just buy the same trip again.
-// Rods, bait, and fish are tradeKept. Rare, Ex, and NoSale never go to a vendor.
+// Rods, bait, and fish are tradeKept. A beastmaster's extra fish is the exception. Rare, Ex, and NoSale never go to a vendor.
 auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
 {
-    // The auction house already claimed this stack. NPC sell gets what that left behind.
-    if (auctionProtects(bot, PChar, PItem))
+    // An auction or bazaar claim always wins. NPC sell, including a beastmaster's extra fish, gets what that left behind.
+    if (auctionProtects(bot, PChar, PItem) || bazaarProtects(bot, PChar, PItem))
     {
         return true;
+    }
+    // Ahead of the craft-material keep. A stack an in-band recipe still needs does not come back true here.
+    if (bstFishToVendor(bot, PChar, PItem))
+    {
+        return false;
     }
     const auto id = PItem->getID();
     if (id == kEchoDrops || id == kSilentOil || id == kPrismPowder || id == 18731 || id == static_cast<uint16>(ITEMID::SHIHEI))

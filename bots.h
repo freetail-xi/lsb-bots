@@ -564,7 +564,8 @@ inline constexpr uint32 kPoolStartSpread = 120;
 // Pool bots already walking one mission fact. Another one waits and tries again later.
 inline constexpr int kPoolStepCap = 6;
 
-// Beastmaster's unlock is Job BS. Pool errands do not start it.
+// Beastmaster's unlock is Job BS. The pool jobWant path does not start it.
+// A pool errand bot whose card is BST does, and that is the only pool path.
 inline constexpr uint8 kBstJob = 9;
 
 // Bots begin as new players. false leaves every path below as the individual keys set it.
@@ -726,6 +727,12 @@ inline auto playerItemsOn() -> bool
 inline auto playerJobsOn() -> bool
 {
     return freshStartOn() || settingOr<bool>("bots.PLAYER_JOBS", false);
+}
+
+// Beastmasters who solo. false leaves parties, camps, and Call Beast as they are.
+inline auto bstSoloOn() -> bool
+{
+    return settingOr<bool>("bots.BST_SOLO", false);
 }
 
 // Inventory stays the size the character already has. A key bot earns the rest from Gobbiebag.
@@ -931,6 +938,7 @@ enum class OrderKind : uint8
     Assist,   // fight whatever the subject fights, from now on
     Ability,  // a job ability once: on the speaker's monster or on itself
     HeadOut,  // a real player told the party to leave for a camp
+    Charm,    // a real player told a beastmaster to charm
 };
 
 struct Order
@@ -1448,6 +1456,17 @@ struct Bot
     timer::time_point           lbBlockUntil{};  // the other card job levels until this
     uint32                      lbMob{};         // a seal mob already chosen; 0 when the break is not hunting one
     timer::time_point           lbMobAt{};       // when that mob was chosen
+    mutable uint8               cardJob{};       // bot_pool.card_job, 0 until read. The BST unlock reads this
+    mutable bool                cardJobRead{};   // cardJobOf fills this from a const caller (craft, a vendor sell)
+    uint32                      bstCharm{};      // mob a Charm was just sent at
+    int                         bstChance{};     // that attempt's chance, for the log once the result is known
+    timer::time_point           bstCharmAt{};
+    uint8                       bstFails{};      // charms in a row that did not stick
+    timer::time_point           bstJugUntil{};   // Call Beast until this, after charm stays unsafe
+    timer::time_point           bstAskedUntil{}; // a real player asked this beastmaster to charm
+    uint16                      bstZone{};       // zone already logged as a BST solo
+    uint16                      bstAmmo{};       // ammo worn before Reward swapped in pet food; equipped back after
+    bool                        bstFoodOn{};     // pet food was equipped for Reward; the jug goes back on after
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
     bool                        poolSpread{};    // this login already applied the pool errand start delay
     uint8                       poolMission{ 255 }; // last mission id this pool bot logged; 255 has not been logged
@@ -2147,6 +2166,14 @@ auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withR
 // think already calls it while SUBJOB_QUEST is on, so the quest runs without the planner.
 auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+
+// bot_bst.cpp. BST_SOLO false: bstSoloer is false and the fight hooks do nothing.
+auto bstSoloer(const CCharEntity* PChar) -> bool; // BST main, level 30+, job unlocked, switch on
+auto cardJobOf(const Bot& bot) -> uint8;          // bot_pool.card_job, read once
+auto bstClaimTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEntity* PTarget, timer::time_point tick) -> bool;
+auto bstUpkeep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+void noteBstCensus(const Bot& bot, const CCharEntity* PChar, timer::time_point tick);
+auto bstJugName(const CItem* PAmmo) -> std::string;
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 // True when this character must not talk their way into the party's battlefield. followIn stays put.
 auto missionHoldsEntry(CCharEntity* PChar) -> bool;
@@ -2198,6 +2225,7 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool
 auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& botIds, timer::time_point tick) -> bool;
 void stopCrafting(Bot& bot, timer::time_point tick, std::string_view reason);
 auto tradeKept(uint16 itemId) -> bool; // a rod, bait, or fish the bag purge should not throw away
+auto bstFishToVendor(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool; // BST_SOLO: this extra fish stack can be sold
 auto knownFishingRod(uint16 itemId) -> bool;
 auto knownFishingBait(uint16 itemId) -> bool;
 auto knownFish(uint16 itemId) -> bool;

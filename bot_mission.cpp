@@ -4948,8 +4948,10 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
-    const bool cohort = endgameBot(bot);
-    const bool pool   = poolErrandBot(bot);
+    const bool cohort  = endgameBot(bot);
+    const bool pool    = poolErrandBot(bot);
+    // Beastmaster on a pool card. Same gate as the other pool unlocks. Endgame bots use the plan scan.
+    const bool poolBst = pool && cardJobOf(bot) == static_cast<uint8>(xi::Job::BST);
     if ((!cohort && !pool) || bot.citizen || bot.hourglass || bot.bag)
     {
         if (bot.mission && bot.mission->job)
@@ -4962,10 +4964,6 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     if (pool && !(bot.mission && bot.mission->job) && poolStagger(bot, tick))
     {
         spreadJob = bot.jobNext;
-    }
-    if (pool && !cohort && bot.jobWant == kBstJob)
-    {
-        bot.jobWant = 0;
     }
     if (withRealPlayer)
     {
@@ -4986,6 +4984,10 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
 
     if (bot.jobWant != 0 && jobOpen(PChar, bot.jobWant))
     {
+        if (bot.jobWant == static_cast<uint8>(xi::Job::BST))
+        {
+            ShowInfoFmt("bots: {} unlocks BST", bot.name);
+        }
         ShowInfoFmt("bots: {} unlocked {}", bot.name, jobName(bot.jobWant));
         if (bot.mission && bot.mission->job)
         {
@@ -5005,7 +5007,13 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
 
     uint8 job = 0;
-    if (bot.jobWant != 0 && !jobOpen(PChar, bot.jobWant) && !(pool && !cohort && bot.jobWant == kBstJob))
+    // One beastmaster path: the card, when this bot is not already earning a different unlock.
+    // A pool jobWant of beastmaster does not start it.
+    if (poolBst && !jobOpen(PChar, kBstJob) && (bot.jobWant == 0 || bot.jobWant == kBstJob))
+    {
+        job = kBstJob;
+    }
+    else if (bot.jobWant != 0 && !jobOpen(PChar, bot.jobWant) && !(pool && !cohort && bot.jobWant == kBstJob))
     {
         job = bot.jobWant;
     }

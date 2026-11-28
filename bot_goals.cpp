@@ -231,7 +231,8 @@ auto jobOpen(const CCharEntity* PChar, const uint8 job) -> bool
 
 // PLD through SMN have rows in ju::kSteps. The seven after that do not.
 // The subjob quest is its own walk. Limit breaks walk when LIMIT_BREAKS is on.
-// A pool bot walks the unlock rows while POOL_ERRANDS is on, except beastmaster.
+// A pool bot walks the unlock rows while POOL_ERRANDS is on. Beastmaster is the BST card,
+// and only while PLAYER_JOBS is on. The pool jobWant path does not start that one.
 auto unlockHasRunner(const Bot& bot, const uint8 job) -> bool
 {
     if (job < 7 || job > 15)
@@ -242,7 +243,11 @@ auto unlockHasRunner(const Bot& bot, const uint8 job) -> bool
     {
         return true;
     }
-    return poolErrandBot(bot) && job != kBstJob;
+    if (job == kBstJob)
+    {
+        return poolErrandBot(bot) && cardJobOf(bot) == static_cast<uint8>(xi::Job::BST) && playerJobsOn();
+    }
+    return poolErrandBot(bot);
 }
 
 // Jeuno quest log 3. LB1-LB4 are quests 128-131. Maat is 132. Accepted means the break is already underway.
@@ -791,6 +796,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         bot.goalReady    = true;
     }
 
+    cardJobOf(bot);
     const bool steer = freshStartOn() && !bot.citizen && !bot.goals.empty();
     bot.goalAt       = chooseGoal(bot, PChar, tick, steer);
     // The list still steers when every remaining step is blocked. Otherwise the mission gate

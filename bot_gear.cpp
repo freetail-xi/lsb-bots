@@ -385,11 +385,19 @@ auto planGear(const xi::Job job, const uint8 level, const uint8 race, const uint
     }
 
     // A beastmaster's ammo slot holds the jug its pet comes from: the highest level one.
+    // BST_SOLO with PLAYER_ITEMS buys that jug, so the plan is one a vendor sells at this level.
     if (job == xi::Job::BST)
     {
         uint8 bestJug = 0;
         for (const auto* PJug : ammo)
         {
+            if (bstSoloOn() && playerItemsOn())
+            {
+                if (PJug->getSkillType() != xi::SkillType::None || PJug->getSubSkillType() < 21 || !shopSells(PJug->getID()))
+                {
+                    continue;
+                }
+            }
             if (PJug->getReqLvl() > bestJug)
             {
                 bestJug         = PJug->getReqLvl();

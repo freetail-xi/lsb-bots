@@ -24,6 +24,7 @@
 #include "map/enums/chat_message_type.h"
 #include "map/items.h"
 #include "map/items/craft_state.h"
+#include "map/items/item_usable.h"
 #include "map/items/item_weapon.h"
 #include "map/packet_system.h"
 #include "map/packets/c2s/0x01a_action.h"
@@ -284,6 +285,25 @@ auto craftName(const uint8 skill) -> const char*
     }
 }
 
+// BST_SOLO: Cooking is this bot's craft. Main job BST, the job it logged in on, or a card
+// that has not unlocked BST yet. Off, this is false and the job table stands.
+auto bstCook(const Bot& bot) -> bool
+{
+    if (!bstSoloOn())
+    {
+        return false;
+    }
+    if (static_cast<xi::Job>(bot.job) == xi::Job::BST || cardJobOf(bot) == static_cast<uint8>(xi::Job::BST))
+    {
+        return true;
+    }
+    if (const auto* PChar = bot.entity(); PChar != nullptr && PChar->GetMJob() == xi::Job::BST)
+    {
+        return true;
+    }
+    return false;
+}
+
 auto craftsFor(const Bot& bot) -> std::pair<xi::SkillType, xi::SkillType>
 {
     const auto    hash = nameHash(bot.name);
@@ -306,6 +326,10 @@ auto craftsFor(const Bot& bot) -> std::pair<xi::SkillType, xi::SkillType>
     if ((hash & 2u) != 0 && main != xi::SkillType::Cooking)
     {
         second = xi::SkillType::Cooking;
+    }
+    if (bstCook(bot))
+    {
+        return { xi::SkillType::Cooking, xi::SkillType::None };
     }
     return { main, second };
 }
@@ -1103,6 +1127,63 @@ struct SynthPick
     uint16 missing{};
 };
 
+auto sellsToVendor(const uint16 id) -> bool
+{
+    const auto price = gPrice.find(id);
+    return price != gPrice.end() && price->second > 0;
+}
+
+// A fish the guide says this fishing skill can hook.
+auto catchableFish(const uint16 id, const int skill) -> bool
+{
+    if (id == 0 || !gFish.contains(id))
+    {
+        return false;
+    }
+    for (const auto& step : craftguide::kFish)
+    {
+        if (step.fishId == id && skill >= step.fromLevel && skill <= step.toLevel)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Pet food, then food the bot can use, then a recipe that eats a fish this skill can catch,
+// then anything a vendor buys. A catchable fish ranks above the others in the same group,
+// so the fish is cooked before it is sold. Skill-up still wins inside one number.
+auto cookRank(const Recipe& recipe, const int fishSkill) -> int
+{
+    bool fish = false;
+    for (const auto id : recipe.ingredient)
+    {
+        if (catchableFish(id, fishSkill))
+        {
+            fish = true;
+            break;
+        }
+    }
+    if (recipe.result >= 17016 && recipe.result <= 17023)
+    {
+        return fish ? 9 : 8;
+    }
+    if (const auto* PItem = xi::items::lookup(recipe.result);
+        PItem != nullptr && dynamic_cast<const CItemUsable*>(PItem) != nullptr && !PItem->hasFlag(xi::ItemFlag::Scroll))
+    {
+        return fish ? 7 : 6;
+    }
+    if (fish)
+    {
+        return 4;
+    }
+    if (sellsToVendor(recipe.result))
+    {
+        return 2;
+    }
+    return 1;
+}
+
 auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType second, const Bot& bot) -> SynthPick
 {
     SynthPick  pick;
@@ -1188,6 +1269,9 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
         }
         const auto craftId = static_cast<uint8>(craft);
         const int  level   = levelOf(PChar, craftId);
+        const bool cook = craft == xi::SkillType::Cooking && bstCook(bot);
+        const int fishSkill = cook ? fishingutils::GetFishingSkill(PChar) : 0;
+        const auto rankOf   = [&](const Recipe& recipe) { return cook ? cookRank(recipe, fishSkill) : 0; };
         if (settingOr<bool>("bots.CRAFT_GUIDE", false))
         {
             if (claimCount(kClaimGuild, guildKey(craft, PChar->profile.nation), PChar->id) >= kGuideRoom)
@@ -1198,9 +1282,11 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
             const craftguide::Step* madeStep  = nullptr;
             int                     madeCrowd = kGuideRoom;
             int                     madeCap   = -1;
+            int                     madeRank  = -1;
             const Recipe*           buy       = nullptr;
             const craftguide::Step* buyStep   = nullptr;
             int                     buyCrowd  = kGuideRoom;
+            int                     buyRank   = -1;
             uint32                  buyCost   = 0xFFFFFFFFu;
             uint16                  buyGap    = 0;
             for (const auto& step : stepsFor(craftId))
@@ -1231,16 +1317,19 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
                 {
                     continue;
                 }
+                const int rank = rankOf(*recipe);
                 if (canMake(PChar, *recipe))
                 {
-                    const bool better = made == nullptr || crowd < madeCrowd ||
-                                        (crowd == madeCrowd && (cap > madeCap || (cap == madeCap && recipe->id < made->id)));
+                    const bool better = made == nullptr || rank > madeRank ||
+                                        (rank == madeRank && (crowd < madeCrowd ||
+                                                              (crowd == madeCrowd && (cap > madeCap || (cap == madeCap && recipe->id < made->id)))));
                     if (better)
                     {
                         made      = recipe;
                         madeStep  = &step;
                         madeCrowd = crowd;
                         madeCap   = cap;
+                        madeRank  = rank;
                     }
                 }
                 else if (made == nullptr && settingOr<bool>("bots.SHOPPING", true))
@@ -1251,13 +1340,15 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
                         continue;
                     }
                     const auto cost   = priceOf(gap);
-                    const bool better = buy == nullptr || crowd < buyCrowd ||
-                                        (crowd == buyCrowd && (cost < buyCost || (cost == buyCost && recipe->id < buy->id)));
+                    const bool better = buy == nullptr || rank > buyRank ||
+                                        (rank == buyRank && (crowd < buyCrowd ||
+                                                             (crowd == buyCrowd && (cost < buyCost || (cost == buyCost && recipe->id < buy->id)))));
                     if (better)
                     {
                         buy      = recipe;
                         buyStep  = &step;
                         buyCrowd = crowd;
+                        buyRank  = rank;
                         buyCost  = cost;
                         buyGap   = gap;
                     }
@@ -1287,7 +1378,10 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
             }
         }
         std::vector<const Recipe*> ready;
-        int                        bestCap = -1;
+        int                        bestCap  = -1;
+        int                        bestRank = -1;
+        int                        missRank = -1;
+        int                        missCap  = -1;
         for (const auto& recipe : gRecipes)
         {
             if (skipped(recipe.id) || !inBand(recipe, craftId, level))
@@ -1296,13 +1390,15 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
             }
             if (canMake(PChar, recipe))
             {
-                const int cap = mainCap(recipe, craftId);
-                if (cap > bestCap)
+                const int cap  = mainCap(recipe, craftId);
+                const int rank = rankOf(recipe);
+                if (rank > bestRank || (rank == bestRank && cap > bestCap))
                 {
-                    bestCap = cap;
+                    bestRank = rank;
+                    bestCap  = cap;
                     ready.clear();
                 }
-                if (cap == bestCap)
+                if (rank == bestRank && cap == bestCap)
                 {
                     ready.push_back(&recipe);
                 }
@@ -1310,13 +1406,32 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
             else if (!pick.ok)
             {
                 const auto gap = gapOf(PChar, recipe);
-                if (gap != 0)
+                if (gap == 0)
                 {
-                    const auto cost = priceOf(gap);
-                    if (pick.missing == 0 || cost < missCost || (cost == missCost && gap < pick.missing))
+                    continue;
+                }
+                // A fish the shop does not sell is caught on the fishing trip, not remembered as a farm.
+                if (cook && knownFish(gap) && !shopSells(gap))
+                {
+                    continue;
+                }
+                const auto cost = priceOf(gap);
+                const int  rank = rankOf(recipe);
+                const int  cap  = mainCap(recipe, craftId);
+                const bool better = cook
+                                        ? pick.missing == 0 || rank > missRank ||
+                                              (rank == missRank && (cap > missCap ||
+                                                                    (cap == missCap && (cost < missCost || (cost == missCost && gap < pick.missing)))))
+                                        : pick.missing == 0 || cost < missCost || (cost == missCost && gap < pick.missing);
+                if (better)
+                {
+                    pick.missing = gap;
+                    missCost     = cost;
+                    if (cook)
                     {
-                        pick.missing = gap;
-                        missCost     = cost;
+                        pick.recipe = recipe;
+                        missRank    = rank;
+                        missCap     = cap;
                     }
                 }
             }
@@ -2078,6 +2193,73 @@ auto knownFish(const uint16 itemId) -> bool
     return gFish.contains(itemId);
 }
 
+// A stack past what an in-band cooking recipe still needs. Rods and bait are not fish.
+// The bag purge still keeps every fish; this only lets a vendor take the extra.
+auto bstFishToVendor(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (PChar == nullptr || PItem == nullptr || PItem->isBusy() || PItem->getBasePrice() == 0)
+    {
+        return false;
+    }
+    if (PItem->hasFlag(xi::ItemFlag::NoSale) || PItem->hasFlag(xi::ItemFlag::Rare) || PItem->hasFlag(xi::ItemFlag::Exclusive))
+    {
+        return false;
+    }
+    const auto id = PItem->getID();
+    if (!knownFish(id) || !bstCook(bot) || id == bot.wantedItem || id == bot.farmItem)
+    {
+        return false;
+    }
+    for (uint8 slot = 0; slot < 16; ++slot)
+    {
+        if (PChar->getEquip(static_cast<SLOTTYPE>(slot)) == PItem)
+        {
+            return false;
+        }
+    }
+    const auto [main, second] = craftsFor(bot);
+    uint32     keep           = 0;
+    auto       needOf         = [&](const xi::SkillType craft)
+    {
+        if (craft != xi::SkillType::Cooking)
+        {
+            return;
+        }
+        const auto craftId = static_cast<uint8>(craft);
+        const int  level   = levelOf(PChar, craftId);
+        for (const auto& recipe : gRecipes)
+        {
+            if (!inBand(recipe, craftId, level))
+            {
+                continue;
+            }
+            uint32 n = 0;
+            for (const auto itemId : recipe.ingredient)
+            {
+                if (itemId == id)
+                {
+                    ++n;
+                }
+            }
+            if (n > keep)
+            {
+                keep = n;
+            }
+        }
+    };
+    needOf(main);
+    needOf(second);
+    // A few synths, the same count a supply buy asks for, and never more than one stack.
+    keep *= 4;
+    if (keep > 12)
+    {
+        keep = 12;
+    }
+    const auto have = held(PChar, id);
+    const auto qty  = static_cast<uint32>(PItem->getQuantity());
+    return have >= qty && have - qty >= keep;
+}
+
 // True when this missing stack can be bought, gathered, fished, or taken off a mob in the farm window.
 auto matObtainable(CCharEntity* PChar, const uint16 id, const uint32 need) -> bool
 {
@@ -2745,6 +2927,7 @@ auto craftToBuy(const Bot& bot, CCharEntity* PChar, std::vector<ShopBuy>& wants)
     const Recipe* best        = nullptr;
     uint32        bestCost    = 0xFFFFFFFFu;
     int           bestCap     = -1;
+    int           bestRank    = -1;
     bool          bestMain    = false;
     bool          anyReady    = false;
 
@@ -2754,8 +2937,10 @@ auto craftToBuy(const Bot& bot, CCharEntity* PChar, std::vector<ShopBuy>& wants)
         {
             return;
         }
-        const auto craftId = static_cast<uint8>(craft);
-        const int  level   = levelOf(PChar, craftId);
+        const auto craftId   = static_cast<uint8>(craft);
+        const int  level     = levelOf(PChar, craftId);
+        const bool cook      = craft == xi::SkillType::Cooking && bstCook(bot);
+        const int  fishSkill = cook ? fishingutils::GetFishingSkill(PChar) : 0;
         for (const auto& recipe : gRecipes)
         {
             if (!inBand(recipe, craftId, level))
@@ -2797,27 +2982,39 @@ auto craftToBuy(const Bot& bot, CCharEntity* PChar, std::vector<ShopBuy>& wants)
 
             uint32 sum       = 0;
             bool   shortItem = false;
+            bool   buyable   = true;
             for (uint8 i = 0; i < count; ++i)
             {
                 if (held(PChar, ids[i]) >= need[i])
                 {
                     continue;
                 }
-                shortItem     = true;
+                shortItem = true;
+                if (cook && !shopSells(ids[i]))
+                {
+                    buyable = false;
+                }
                 const auto cost = priceOf(ids[i]);
-                sum           = sum > 0xFFFFFFFFu - cost ? 0xFFFFFFFFu : sum + cost;
+                sum             = sum > 0xFFFFFFFFu - cost ? 0xFFFFFFFFu : sum + cost;
             }
-            if (!shortItem)
+            if (!shortItem || (cook && !buyable))
             {
                 continue;
             }
-            const int  cap    = mainCap(recipe, craftId);
-            const bool better = best == nullptr || sum < bestCost || (sum == bestCost && (cap > bestCap || (cap == bestCap && isMain && !bestMain)));
+            const int cap  = mainCap(recipe, craftId);
+            const int rank = cook ? cookRank(recipe, fishSkill) : 0;
+            // Cooking aims at pet food and food the bot uses. Other crafts still buy the cheapest.
+            const bool better = cook
+                                    ? best == nullptr || rank > bestRank ||
+                                          (rank == bestRank && (cap > bestCap ||
+                                                                (cap == bestCap && (sum < bestCost || (sum == bestCost && isMain && !bestMain)))))
+                                    : best == nullptr || sum < bestCost || (sum == bestCost && (cap > bestCap || (cap == bestCap && isMain && !bestMain)));
             if (better)
             {
                 best     = &recipe;
                 bestCost = sum;
                 bestCap  = cap;
+                bestRank = rank;
                 bestMain = isMain;
             }
         }

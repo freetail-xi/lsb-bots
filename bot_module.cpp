@@ -1766,6 +1766,11 @@ class BotModule : public CPPModule
 
             bots::Bot* bot   = &*holder;
             auto*      PChar = bot->entity();
+            if (bots::bstSoloer(PChar))
+            {
+                bot->invites.clear();
+                continue;
+            }
             if (PChar->PParty != nullptr)
             {
                 rec->partyId = PChar->PParty->GetPartyID();
@@ -1812,7 +1817,7 @@ class BotModule : public CPPModule
             {
                 auto* PCand = candidate.entity();
                 if (PCand == nullptr || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || candidate.mission ||
-                    candidate.hourglass || candidate.bag ||
+                    candidate.hourglass || candidate.bag || bots::bstSoloer(PCand) ||
                     bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) ||
                     bots::inviteCooling(candidate.name, now) ||
                     PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
@@ -1930,7 +1935,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             auto* PChar = bot.entity();
-            if (PChar == nullptr || bot.citizen || bot.egFarm || bot.withPlayer || bot.mission || bot.hourglass || bot.bag || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
+            if (PChar == nullptr || bot.citizen || bot.egFarm || bot.withPlayer || bot.mission || bot.hourglass || bot.bag || bots::bstSoloer(PChar) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
                 PChar->requestedZoneChange || PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {
                 continue;

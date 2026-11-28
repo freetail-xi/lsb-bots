@@ -121,6 +121,11 @@ xi.settings.bots =
     -- Elder Memories (Isacio, Selbina). A party that has already started one stays on that one.
     -- FRESH_START forces this on.
     SUBJOB_QUEST          = false,
+    -- Beastmaster solo. false leaves parties, camps, and jug pets as they are.
+    -- On: a BST main at 30 or higher, with the job unlocked, does not seek or join a bot party.
+    -- It charms a tough mob and fights easier ones with it, and calls a jug when charm is unsafe.
+    -- A real player's invite is still accepted. The BST unlock for a pool card is PLAYER_JOBS, not this switch.
+    BST_SOLO              = false,
 
     -- Auction house. AH_ENABLED false means no trip and no packets.
     -- When freetail_storehouse_prices has rows, a deposit is paid immediately and a bid is that table's stock price.
@@ -202,7 +207,7 @@ xi.settings.bots =
     DYNA_HOURGLASS         = false, -- Key bots earn a Prismatic Hourglass in game: the vial cutscene, then the goblin trade. Needs KEY_BOTS and DYNAMIS
     DYNA_HOURGLASS_AT_ONCE = 2, -- How many of those errands may run at once, so a Keystone party is not emptied
     DYNA_HOURGLASS_COST    = 50000, -- Gil for the hourglass when main.PRISMATIC_HOURGLASS_COST is not loaded. The bot spends its own gil
-    POOL_ERRANDS           = false, -- Pool bots (key_bot 0) do nation missions, the card's job unlocks except beastmaster, and Gobbiebag. FRESH_START forces this on. false leaves those to cohort bots
+    POOL_ERRANDS           = false, -- Pool bots (key_bot 0) do nation missions, the card's job unlocks, and Gobbiebag. Beastmaster runs only for a BST card. FRESH_START forces this on. false leaves those to cohort bots
     MISSIONS               = false, -- Cohort bots do their nation's missions 1-1 through 1-3 in game. Needs that cohort's switch. Pool bots need this and POOL_ERRANDS
     MOVE_MISSIONS          = false, -- Key bots walk zone lines on a mission trip, and on the hourglass errand. Needs MISSIONS
     MOVE_TOUCH             = false, -- On that walk, register one Home Point or Survival Guide per hop. Needs MOVE_MISSIONS
