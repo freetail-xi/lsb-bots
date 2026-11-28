@@ -7496,6 +7496,60 @@ void setPartyMeet(Bot& bot, const Place& spot)
     }
 }
 
+void retargetPartyMeet(Bot& bot)
+{
+    if (!bot.partyMeet)
+    {
+        return;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    // The same trips formParties and onPartyMeet leave alone. setPartyMeet and clearPartyMeet
+    // both call endRoute, and that route belongs to the farm, shop, or mission, not the meet.
+    const bool busy = bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.activity == Activity::Farm ||
+                      bot.activity == Activity::Gather || bot.activity == Activity::Fish || bot.activity == Activity::Craft ||
+                      bot.activity == Activity::Bazaar || bot.activity == Activity::Auction;
+    if (busy || bot.mission || bot.hourglass || bot.bag)
+    {
+        return;
+    }
+    const auto level     = static_cast<uint8>(std::min(75, static_cast<int>(PChar->GetMLevel())));
+    const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    // Under 10 there is no band. Under SOLO_BELOW, formParties will not take them, and a meet
+    // set here is what the next pass skips without clearing.
+    if (level < 10 || (soloBelow > 0 && static_cast<uint32>(level) < soloBelow))
+    {
+        clearPartyMeet(bot);
+        return;
+    }
+    const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+    const auto meet   = partyMeetFor(level, nation, PChar->getZone());
+    if (static_cast<uint16>(meet.spot.zone) == 0)
+    {
+        return;
+    }
+    // Already somewhere this band accepts. A door is not a walk into town: the next formParties
+    // pass would clear it. Still inside the town, the walk to the stand stays.
+    if (partyMeetZone(PChar->getZone(), meet))
+    {
+        if (!(bot.partyMeet && PChar->getZone() == bot.partyMeet->zone))
+        {
+            clearPartyMeet(bot);
+        }
+        return;
+    }
+    // This process does not run that town. travel() there would repeat every tick.
+    if (splitMode() && !zoneLocal(meet.spot.zone))
+    {
+        clearPartyMeet(bot);
+        return;
+    }
+    setPartyMeet(bot, meet.spot);
+}
+
 void clearPartyMeet(Bot& bot)
 {
     if (!bot.partyMeet)
@@ -12008,6 +12062,49 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
+    // A shop a cohort invite just started, in a zone with nobody watching. Standing idle below
+    // used to return before the walk, so the buy never finished and the invite was declined.
+    // Pool bots keep that idle stand. A mob already on this bot is fought, not walked past.
+    const bool onMe = PTarget != nullptr && PTarget->GetBattleTarget() == PChar;
+    if (ownMove && !active && !onMe && botCohort(bot) != 0 && bot.shop && onShopTrip(bot, packets, PChar, tick))
+    {
+        return;
+    }
+
+    // Idle cohort members in an empty zone walk to their home city. An occupied zone still reaches
+    // the copy below, after a cast, a rest, a follow, and a fight. The idle stand used to return
+    // before either walk, so a Harem bot outside Lower Jeuno never arrived.
+    // Under SOLO_BELOW the starter-area trip owns them. Walking home from there loops.
+    const auto soloBelowHome = settings::get<uint32>("bots.SOLO_BELOW");
+    const bool skipHome      = bot.toStarter || (soloBelowHome > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelowHome &&
+                                                  PChar->loc.zone != nullptr && inStartingArea(PChar->getZone()));
+    if (ownMove && !active && bot.playerFollowParty == 0 && !onMe && !skipHome && PChar->PParty == nullptr && botCohort(bot) != 0 && !bot.citizen &&
+        !bot.mission && !bot.hourglass && !bot.bag && !bot.withPlayer && !bot.headingOut && bot.returnUntil == timer::time_point{} && !bot.egFarm &&
+        !bot.egSit && recruitByLeader(bot.charId) == nullptr && PChar->status == xi::Status::Normal && !PChar->isDead() && !PChar->isInEvent() &&
+        !charZoning(PChar) && PChar->PAI != nullptr && PChar->PAI->CanChangeState() && !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr &&
+        !cohortGathered(botCohort(bot), PChar->getZone()))
+    {
+        if (bot.activity != Activity::None)
+        {
+            stopActivity(bot, tick, "home city");
+        }
+        if (const auto place = cohortLoginPlace(botCohort(bot)))
+        {
+            travel(PChar, place->zone, place->pos, "home");
+            return;
+        }
+    }
+
+    // Unarmed in the meeting city, and nobody is around to watch. Buy the weapon before the idle
+    // stand, or a party invite from another bot is declined and the cohort never fills.
+    // A mob already on this bot is fought first. holdForWeapon is what starts the buy.
+    if (ownMove && !active && !onMe && PChar->PParty == nullptr && botCohort(bot) != 0 && !bot.citizen && playerItemsOn() && !mainWeaponReady(PChar) &&
+        PChar->loc.zone != nullptr && cohortGathered(botCohort(bot), PChar->getZone()) && holdForWeapon(bot, PChar, tick) && bot.shop &&
+        onShopTrip(bot, packets, PChar, tick))
+    {
+        return;
+    }
+
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
     // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
@@ -12423,7 +12520,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     else if (!company.player && !keyGather && (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && partyReady(PChar))))
     {
         // Idle cohort members walk to their home city and wait there for a party. travel() is the same zone change any other bot uses.
-        if (PChar->PParty == nullptr && botCohort(bot) != 0 && !bot.citizen && !bot.mission && !bot.hourglass && !bot.bag && !bot.withPlayer &&
+        // skipHome: under SOLO_BELOW they were sent to a starting area, and walking home from there loops.
+        if (PChar->PParty == nullptr && botCohort(bot) != 0 && !skipHome && !bot.citizen && !bot.mission && !bot.hourglass && !bot.bag && !bot.withPlayer &&
             !bot.headingOut && bot.returnUntil == timer::time_point{} && !bot.egFarm && !bot.egSit && recruitByLeader(bot.charId) == nullptr &&
             PChar->status == xi::Status::Normal && !PChar->isDead() && !PChar->isInEvent() && !charZoning(PChar) &&
             (PChar->PAI == nullptr || !PChar->PAI->IsEngaged()))

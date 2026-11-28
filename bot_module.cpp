@@ -1155,6 +1155,7 @@ class BotModule : public CPPModule
                     {
                         bot.levelSeen = levelNow;
                         bot.leveledAt = now;
+                        bots::retargetPartyMeet(bot);
                     }
                     else if (levelNow < bot.levelSeen)
                     {
@@ -1944,7 +1945,9 @@ class BotModule : public CPPModule
             bots::recruitInvited(PChar->id, now);
         }
 
-        // One new party per pass. Bots a party in this zone can still take are left to it. A lone bot waits if any open party fits them.
+        // One new party per side per pass. The pool used to take the only seed, so a smaller cohort
+        // standing in its own city never started. Bots a party in this zone can still take are left to it.
+        // A lone bot waits if any open party on its side fits them.
         // Key bots are a separate cluster, so they never seed a party with the normal pool.
         std::map<std::pair<uint16, uint8>, std::vector<bots::Bot*>> byZone;
         for (auto& bot : online_)
@@ -1958,8 +1961,29 @@ class BotModule : public CPPModule
             const uint8 side = bots::botCohort(bot);
             // Pool bots form at the gathering spot for their camp band, not wherever they finished soloing.
             // Keystone, Yamato, and Famiglia still meet in their own city.
+            // A login job change has to land first. formParties runs before reviewJob, and the meet
+            // would otherwise be the level they logged in on.
             if (side == 0)
             {
+                bots::reviewJob(bot);
+                // The leveling filter above ran at the old job. A switch under SOLO_BELOW would
+                // walk to a meet the next pass skips without clearing.
+                if (leveling(PChar->GetMLevel()))
+                {
+                    const bool busy = bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.activity == bots::Activity::Farm ||
+                                      bot.activity == bots::Activity::Gather || bot.activity == bots::Activity::Fish || bot.activity == bots::Activity::Craft ||
+                                      bot.activity == bots::Activity::Bazaar || bot.activity == bots::Activity::Auction;
+                    // That trip owns the zone-line route. Drop the meet without endRoute.
+                    if (busy)
+                    {
+                        bot.partyMeet.reset();
+                    }
+                    else
+                    {
+                        bots::clearPartyMeet(bot);
+                    }
+                    continue;
+                }
                 const auto level  = static_cast<uint8>(std::min(75, static_cast<int>(PChar->GetMLevel())));
                 const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
                 const auto meet   = bots::partyMeetFor(level, nation, PChar->getZone());
@@ -1990,8 +2014,12 @@ class BotModule : public CPPModule
             byZone[{ static_cast<uint16>(PChar->getZone()), side }].push_back(&bot);
         }
 
-        std::pair<uint16, uint8> bestCluster{};
-        int                      bestCount = 0;
+        struct Best
+        {
+            std::pair<uint16, uint8> cluster{};
+            int                      count{};
+        };
+        std::map<uint8, Best> bestOf;
         for (auto& [cluster, bots] : byZone)
         {
             const auto zone = static_cast<xi::ZoneId>(cluster.first);
@@ -2022,53 +2050,64 @@ class BotModule : public CPPModule
                 continue;
             }
             std::erase_if(bots, [&](const bots::Bot* candidate) { return held(*candidate, 0) || bots::leaderCooling(candidate->charId, now); });
-            if (static_cast<int>(bots.size()) > bestCount)
+            if (bots.empty())
             {
-                bestCount   = static_cast<int>(bots.size());
-                bestCluster = cluster;
+                continue;
+            }
+            auto& best = bestOf[cluster.second];
+            if (static_cast<int>(bots.size()) > best.count)
+            {
+                best.cluster = cluster;
+                best.count   = static_cast<int>(bots.size());
             }
         }
-        if (bestCount == 0)
+        for (const auto& [side, best] : bestOf)
         {
-            return;
-        }
-        if (bestCount < 2)
-        {
-            auto*       only  = byZone[bestCluster].front();
-            const auto* POnly = only->entity();
-            if (POnly != nullptr)
+            (void)side;
+            if (best.count < 2)
             {
-                const int level = static_cast<int>(POnly->GetMLevel());
-                for (const auto other : bots::recruitLeaderIds())
+                auto*       only  = byZone[best.cluster].front();
+                const auto* POnly = only->entity();
+                if (POnly != nullptr)
                 {
-                    if (!sameSide(*only, other))
+                    const int level = static_cast<int>(POnly->GetMLevel());
+                    bool      wait  = false;
+                    for (const auto other : bots::recruitLeaderIds())
+                    {
+                        if (!sameSide(*only, other))
+                        {
+                            continue;
+                        }
+                        if (const auto* row = bots::recruitByLeader(other); row != nullptr && couldTake(*row, level))
+                        {
+                            wait = true;
+                            break;
+                        }
+                    }
+                    if (wait)
                     {
                         continue;
                     }
-                    if (const auto* row = bots::recruitByLeader(other); row != nullptr && couldTake(*row, level))
-                    {
-                        return;
-                    }
                 }
             }
-        }
 
-        auto seeds = byZone[bestCluster];
-        if (seeds.empty())
-        {
-            return;
-        }
+            auto seeds = byZone[best.cluster];
+            if (seeds.empty())
+            {
+                continue;
+            }
 
-        auto* leader = chooseLeader(seeds);
-        if (leader == nullptr || leader->entity() == nullptr)
-        {
-            return;
+            auto* leader = chooseLeader(seeds);
+            if (leader == nullptr || leader->entity() == nullptr)
+            {
+                continue;
+            }
+            bots::beginRecruit(leader->entity(), now);
+            const int center = static_cast<int>(leader->entity()->GetMLevel());
+            const int spread = bots::partySpread();
+            ShowInfoFmt("bots: {} recruiting (band {}-{}) in zone {}", leader->name, std::max(1, center - spread), std::min(75, center + spread),
+                        zoneText(leader->entity()->getZone()));
         }
-        bots::beginRecruit(leader->entity(), now);
-        const int center = static_cast<int>(leader->entity()->GetMLevel());
-        const int spread = bots::partySpread();
-        ShowInfoFmt("bots: {} recruiting (band {}-{}) in zone {}", leader->name, std::max(1, center - spread), std::min(75, center + spread),
-                    zoneText(leader->entity()->getZone()));
     }
 
     // One seeking player, told once, then invited a few seconds later. A recruiting party asks while it is short.
