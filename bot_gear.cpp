@@ -1587,6 +1587,12 @@ void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     {
         return;
     }
+    // A charm piece was just put on. The next pass would swap the axe back before Charm is sent.
+    if (bot.bstCharmHold > 0)
+    {
+        --bot.bstCharmHold;
+        return;
+    }
     if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
     {
         return;
@@ -2053,7 +2059,8 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         {
             if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isBusy() && PItem->getCharPrice() == 0 &&
                                                          !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) &&
-                                                         !tradeKept(PItem->getID()) && !keptScroll(PChar, PItem) && !bazaarProtects(bot, PChar, PItem) &&
+                                                         !tradeKept(PItem->getID()) && !(bstCook(bot) && ownsCraftMaterial(bot, PItem->getID())) && !keptScroll(PChar, PItem) &&
+                                                         !bazaarProtects(bot, PChar, PItem) &&
                                                          !auctionProtects(bot, PChar, PItem))
             {
                 bool worn = false;

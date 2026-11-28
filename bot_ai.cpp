@@ -4006,10 +4006,11 @@ auto soloGaps(const CCharEntity* PChar) -> std::pair<int, int>
 {
     if (bstSoloer(PChar))
     {
-        const int level = static_cast<int>(PChar->GetMLevel());
-        if (freeSoloCamp(PChar, level, 2, 7))
+        const int  level = static_cast<int>(PChar->GetMLevel());
+        const auto band  = bstCharmBand(level);
+        if (freeSoloCamp(PChar, level, band.first, band.second))
         {
-            return { 2, 7 };
+            return band;
         }
         // No camp in the charm band. A jug can take the usual solo band; an empty one leaves solo weight at 0.
         return { -1, 2 };
@@ -5138,7 +5139,7 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
     if (bstSoloOn() && (PChar->GetMJob() == xi::Job::BST || cardJobOf(bot) == static_cast<uint8>(xi::Job::BST)))
     {
         const int fishFloor  = bot.goalStyle >= 2 ? 12 : bot.goalStyle == 1 ? 20 : 28;
-        const int craftFloor = bot.goalStyle >= 2 ? 8 : bot.goalStyle == 1 ? 14 : 20;
+        const int craftFloor = bot.goalStyle >= 2 ? 12 : bot.goalStyle == 1 ? 18 : 24;
         if (weights.fish < fishFloor)
         {
             weights.fish = fishFloor;
@@ -5151,6 +5152,19 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
         if (slotsFree >= 10)
         {
             weights.fish += bot.goalStyle >= 2 ? 4 : 8;
+        }
+        // Ingredients and a crystal are already in the bag. Cook before the next solo hour, and stay under solo.
+        if (bstCookReady(bot, PChar))
+        {
+            int ready = std::max(40, weights.solo / 2);
+            if (weights.solo > 0)
+            {
+                ready = std::min(ready, weights.solo - 1);
+            }
+            if (weights.craft < ready)
+            {
+                weights.craft = ready;
+            }
         }
     }
     if (!settings::get<bool>("map.FISHING_ENABLE") || PChar->GetMLevel() < settings::get<uint8>("map.FISHING_MIN_LEVEL"))
@@ -5262,8 +5276,8 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
     bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 25));
     const int  level   = static_cast<int>(PChar->GetMLevel());
     auto       gaps    = soloGaps(PChar);
-    // The camp is the tough band. Once something is charmed, the pet hunts an easier mob there.
-    // The camp was picked for its +2..+7 names, so the name filter would find nothing in this band.
+    // The camp is Decent Challenge through Even Match (bstCharmBand: gap at or under the bot).
+    // Once something is charmed, the hunt is level -4 through +2 and the camp's name list is dropped.
     const bool charmed = bstSoloer(PChar) && PChar->PPet != nullptr && PChar->PPet->isCharmed;
     if (charmed)
     {
@@ -11202,9 +11216,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // Before the event return, so a gather cutscene still counts. Dead and zoning bots have already left.
+    // A fishing or cooking trip can continue when this bot is not free, so that census still sees it.
     if (freeBot(bot, PChar))
     {
         noteCensus(bot, tick);
+    }
+    else
+    {
+        noteBstCensus(bot, PChar, tick, false);
     }
 
     if (PChar->isInEvent())
