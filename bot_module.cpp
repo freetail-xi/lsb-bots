@@ -1048,8 +1048,8 @@ class BotModule : public CPPModule
                     if (bots::tickprof::on)
                     {
                         const auto p = bots::tickprof::takeMs(ticks);
-                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f}",
-                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet);
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f}",
+                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep);
                     }
                     else
                     {
@@ -1262,6 +1262,7 @@ class BotModule : public CPPModule
         const bool soloActive       = settings::get<bool>("bots.SOLO_ACTIVE");
         const bool activeEverywhere = settings::get<bool>("bots.ACTIVE_EVERYWHERE");
         const bool crowd            = bots::crowdOn();
+        const bool jobChange        = settings::get<bool>("bots.JOB_CHANGE");
 
         // passLoot picks one lotter from this list. Cleared before anyone erases a bot.
         bots::setLootBots(online_);
@@ -1270,6 +1271,32 @@ class BotModule : public CPPModule
         bots::endgameWakeTick(now);
         bots::keyAllianceTick(online_, *packets_, now);
         bots::haremTick(lua, now);
+        // reviewJob, the starter check, sortBags, restock, and linkshellUpkeep are the same work every
+        // tick. Each bot does them once every 2 seconds, on a tick chosen from its character id, so the
+        // load is spread instead of landing on one tick. prepare stays on a level change or a regear.
+        // wearOwned stays within a second of a fight or a party change. A login job review cannot wait
+        // for that clock, and neither can a one-tick standstill in town or a gathering tool the trip
+        // is already waiting for. Those run on the tick.
+        const auto routineDue = [&](bots::Bot& bot) -> bool
+        {
+            constexpr auto kGap   = std::chrono::seconds(2);
+            constexpr auto kSlots = 5; // 2 seconds / the 400 ms logic tick
+            if (bot.routineAt == timer::time_point{})
+            {
+                const auto slot = static_cast<int>(bot.charId % static_cast<uint32>(kSlots));
+                bot.routineAt   = now + std::chrono::milliseconds(400 * slot);
+            }
+            if (now < bot.routineAt)
+            {
+                return false;
+            }
+            bot.routineAt += kGap;
+            if (bot.routineAt <= now)
+            {
+                bot.routineAt = now + kGap;
+            }
+            return true;
+        };
         for (auto& bot : online_)
         {
             // Logged out this tick; a logout also leaves the session pending a zone, so check this first.
@@ -1350,10 +1377,18 @@ class BotModule : public CPPModule
 
                 {
                 bots::tickprof::Span upkeep(bots::tickprof::Part::Upkeep);
-                bots::reviewJob(bot);
+                const bool           due = routineDue(bot);
+                // Login cannot wait for the 2 second slot: think() on the ticks before it would start
+                // a trip, or a cohort party would form, and the login roll would then be used up.
+                if (due || (jobChange && (!bot.jobSeenLogin || bots::jobRollPending(bot))))
+                {
+                    bots::tickprof::Span review(bots::tickprof::Part::Review);
+                    bots::reviewJob(bot);
+                }
                 bool prepared = false;
                 if ((PChar->GetMLevel() != bot.preparedLevel || bot.regear) && !PChar->PAI->IsEngaged() && PChar->loc.zone != nullptr)
                 {
+                    bots::tickprof::Span prepare(bots::tickprof::Part::Prepare);
                     timed("prepare", [&] { bots::prepare(bot, lua); });
                     prepared = true;
                 }
@@ -1368,10 +1403,37 @@ class BotModule : public CPPModule
                     }
                     bot.wasInParty = inParty;
                     bot.wasEngaged = engaged;
-                    if (calm && (bot.wearCheck || prepared))
+                    // prepare equips in its own script. wearOwned is the bag pass, and it has to stick
+                    // if this tick cannot wear yet (a cutscene). The character id spreads a wave of
+                    // fight endings across the second instead of equipping every bot on one tick.
+                    // A prepare that can wear now does it this tick, before think() can pull a mob.
+                    // wearAt is dropped while the bot is busy, and chosen again when it is calm, so a
+                    // fight that starts before the scheduled tick does not dump every bot onto one tick.
+                    if (prepared)
                     {
-                        timed("wear", [&] { bots::wearOwned(bot, *packets_, PChar); });
-                        bot.wearCheck = false;
+                        bot.wearCheck = true;
+                    }
+                    if (!calm)
+                    {
+                        bot.wearAt = {};
+                    }
+                    else if (bot.wearCheck)
+                    {
+                        if (prepared)
+                        {
+                            bot.wearAt = now;
+                        }
+                        else if (bot.wearAt == timer::time_point{})
+                        {
+                            bot.wearAt = now + std::chrono::milliseconds(400 * static_cast<int>(bot.charId % 3u));
+                        }
+                        if (now >= bot.wearAt)
+                        {
+                            bots::tickprof::Span wear(bots::tickprof::Part::Wear);
+                            timed("wear", [&] { bots::wearOwned(bot, *packets_, PChar); });
+                            bot.wearCheck = false;
+                            bot.wearAt    = {};
+                        }
                     }
                 }
                 if (bot.regear)
@@ -1386,26 +1448,63 @@ class BotModule : public CPPModule
                 {
                     // Home nation sent a San d'Orian shopping in Windurst to East Ronfaure. Use the
                     // starter area of the city the bot is in, or the home nation when that city has none.
-                    // An errand trip keeps the move until it ends.
+                    // Qualifying is cheap, so a flag that no longer applies drops this tick. soloPlace
+                    // walks camps and the navmesh, so the spot itself stays on the 2 second clock.
+                    // An errand does not pick the spot. It only asks whether a camp exists, and drops
+                    // the flag on the tick the answer is no, which is what the old every-tick call did.
                     const bool qualify = !bot.mission && soloBelow > 0 && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal &&
                                          static_cast<uint32>(PChar->GetMLevel()) < soloBelow && !bots::inStartingArea(PChar->getZone());
-                    const auto home   = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
-                    const auto nation = qualify ? bots::starterNation(PChar->getZone(), home) : uint8{};
-                    const auto place  = qualify ? bots::soloPlace(PChar->GetMLevel(), nation) : std::nullopt;
-                    if (!qualify || !place)
+                    if (!qualify)
                     {
                         bot.toStarter = false;
                     }
-                    else if (!bots::errandBusy(bot) && !bots::moveSwapHeld(PChar, place->zone, "starter"))
+                    else if (bots::errandBusy(bot))
                     {
-                        bot.toStarter = false;
-                        ShowInfoFmt("bots: {} goes to {} to level (level {})", bot.name, zoneText(place->zone), static_cast<int>(PChar->GetMLevel()));
-                        bots::travel(PChar, place->zone, place->pos, "starter");
+                        const auto home   = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+                        const auto nation = bots::starterNation(PChar->getZone(), home);
+                        if (!bots::starterSpotExists(PChar->GetMLevel(), nation))
+                        {
+                            bot.toStarter = false;
+                        }
+                    }
+                    else if (due)
+                    {
+                        bots::tickprof::Span starter(bots::tickprof::Part::Starter);
+                        const auto home   = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+                        const auto nation = bots::starterNation(PChar->getZone(), home);
+                        const auto place  = bots::soloPlace(PChar->GetMLevel(), nation);
+                        if (!place)
+                        {
+                            bot.toStarter = false;
+                        }
+                        else if (!bots::moveSwapHeld(PChar, place->zone, "starter"))
+                        {
+                            bot.toStarter = false;
+                            ShowInfoFmt("bots: {} goes to {} to level (level {})", bot.name, zoneText(place->zone), static_cast<int>(PChar->GetMLevel()));
+                            bots::travel(PChar, place->zone, place->pos, "starter");
+                        }
                     }
                 }
-                timed("sort", [&] { bots::sortBags(bot, *packets_, now); });
-                timed("restock", [&] { bots::restock(bot, lua, now); });
-                timed("linkshell", [&] { bots::linkshellUpkeep(bot, lua, now); });
+                if (due)
+                {
+                    {
+                        bots::tickprof::Span sort(bots::tickprof::Part::Sort);
+                        timed("sort", [&] { bots::sortBags(bot, *packets_, now); });
+                    }
+                    {
+                        bots::tickprof::Span restock(bots::tickprof::Part::Restock);
+                        timed("restock", [&] { bots::restock(bot, lua, now); });
+                    }
+                    {
+                        bots::tickprof::Span linkshell(bots::tickprof::Part::LsUpkeep);
+                        timed("linkshell", [&] { bots::linkshellUpkeep(bot, lua, now); });
+                    }
+                }
+                else if (bot.gather && bot.gather->giveTool != 0)
+                {
+                    bots::tickprof::Span restock(bots::tickprof::Part::Restock);
+                    timed("restock", [&] { bots::grantGatherTool(bot, lua); });
+                }
                 }
                 // ACTIVE_EVERYWHERE (test): every bot plays as if a real player were in its zone, to measure what that costs.
                 // SOLO_ACTIVE or CROWD: a bot below SOLO_BELOW, alone in a starting area, hunts with nobody else in the zone.
