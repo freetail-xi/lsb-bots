@@ -1462,8 +1462,9 @@ class BotModule : public CPPModule
         }
     }
 
-    // A recruiting party invites one bot at a time: same zone first, then an idle bot in another zone.
-    // Tank, then healer from 15, then one support, then damage. The band is the leader's level at the start.
+    // A recruiting party invites one bot at a time: same zone first, then a bot in this band's gathering
+    // zone or already walking there. Tank, then healer from 15, then one support, then damage.
+    // The band is the leader's level at the start. A new party starts only at that gathering spot.
     void formParties()
     {
         if (!settings::get<bool>("bots.BOT_PARTIES"))
@@ -1762,8 +1763,20 @@ class BotModule : public CPPModule
                 {
                     return PCand->getZone() == rec->zone;
                 }
-                // Idle, and not someone a party already recruiting in their own zone can still take.
-                return PCand->getZone() != rec->zone && idle(candidate) && !held(candidate, PChar->id);
+                // Keystone, Yamato, and Famiglia still invite an idle bot from another zone.
+                if (bots::botCohort(*bot) != 0)
+                {
+                    return PCand->getZone() != rec->zone && idle(candidate) && !held(candidate, PChar->id);
+                }
+                // The other gathering spot for this band, or a bot already walking to one of them.
+                // Not an idle bot standing in a starting zone.
+                const auto zone   = PCand->getZone();
+                const auto listed = [&](const xi::ZoneId meet)
+                {
+                    return static_cast<uint16>(meet) != 0 && (zone == meet || (candidate.partyMeet && candidate.partyMeet->zone == meet));
+                };
+                const bool toward = listed(rec->meetTown) || listed(rec->meetDoor) || listed(rec->meetDoor2);
+                return zone != rec->zone && toward && idle(candidate) && !held(candidate, PChar->id);
             };
 
             std::vector<bots::Bot*> same;
@@ -1861,6 +1874,37 @@ class BotModule : public CPPModule
                 continue;
             }
             const uint8 side = bots::botCohort(bot);
+            // Pool bots form at the gathering spot for their camp band, not wherever they finished soloing.
+            // Keystone, Yamato, and Famiglia still meet in their own city.
+            if (side == 0)
+            {
+                const auto level  = static_cast<uint8>(std::min(75, static_cast<int>(PChar->GetMLevel())));
+                const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+                const auto meet   = bots::partyMeetFor(level, nation, PChar->getZone());
+                if (!bots::partyMeetZone(PChar->getZone(), meet))
+                {
+                    const bool busy = bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.activity == bots::Activity::Farm ||
+                                      bot.activity == bots::Activity::Gather || bot.activity == bots::Activity::Fish || bot.activity == bots::Activity::Craft ||
+                                      bot.activity == bots::Activity::Bazaar || bot.activity == bots::Activity::Auction;
+                    // This process does not run that town. travel() there would repeat every tick.
+                    const bool remote = bots::splitMode() && !bots::zoneLocal(meet.spot.zone);
+                    if (!busy && remote)
+                    {
+                        bots::clearPartyMeet(bot);
+                    }
+                    else if (!busy)
+                    {
+                        bots::setPartyMeet(bot, meet.spot);
+                    }
+                    continue;
+                }
+                // In the town, still walking from the zone line to the stand. Clearing here drops them on the boundary.
+                if (bot.partyMeet && PChar->getZone() == bot.partyMeet->zone)
+                {
+                    continue;
+                }
+                bots::clearPartyMeet(bot);
+            }
             byZone[{ static_cast<uint16>(PChar->getZone()), side }].push_back(&bot);
         }
 
@@ -1869,10 +1913,26 @@ class BotModule : public CPPModule
         for (auto& [cluster, bots] : byZone)
         {
             const auto zone = static_cast<xi::ZoneId>(cluster.first);
-            // Key bots group with each other even in a zone with no real player. Everyone else still waits for one.
+            // Key bots group with each other even in a zone with no real player.
+            // A pool gathering town or entrance does too: that is where the party forms.
+            // Any other pool zone still waits for a real player.
             if (cluster.second == 0 && !activeEverywhere && !occupied.contains(zone))
             {
-                continue;
+                const bool gathering = std::ranges::any_of(bots, [&](const bots::Bot* candidate)
+                                                           {
+                                                               const auto* PCand = candidate->entity();
+                                                               if (PCand == nullptr)
+                                                               {
+                                                                   return false;
+                                                               }
+                                                               const auto candLevel  = static_cast<uint8>(std::min(75, static_cast<int>(PCand->GetMLevel())));
+                                                               const auto candNation = static_cast<uint8>(static_cast<std::size_t>(PCand->profile.nation));
+                                                               return bots::partyMeetZone(zone, bots::partyMeetFor(candLevel, candNation, zone));
+                                                           });
+                if (!gathering)
+                {
+                    continue;
+                }
             }
             // Idle cohort members meet in their home city, and that is where a new party starts.
             if (cluster.second != 0 && !bots::cohortGathered(cluster.second, zone))
@@ -2083,6 +2143,25 @@ class BotModule : public CPPModule
             {
                 const auto level = static_cast<int>(PPlayer->GetMLevel());
                 if (!bots::fitsBand(offer.center, offer.lo, offer.hi, level))
+                {
+                    continue;
+                }
+                // Pool recruit rows: the gathering zone, or the camp once the party has one.
+                // A player who asks in chat is invited apart from this. Cohort parties, and a pool
+                // party with no recruit row, keep the old check (no zone gate).
+                const auto* rec  = bots::recruitFor(PLeader);
+                const auto  zone = PPlayer->getZone();
+                bool        here = true;
+                if (rec != nullptr && bots::botCohort(*offer.leader) == 0)
+                {
+                    const auto listed = [&](const xi::ZoneId meet)
+                    {
+                        return static_cast<uint16>(meet) != 0 && zone == meet;
+                    };
+                    const bool camp = (rec->atCamp || rec->campAvg > 0) && zone == rec->zone;
+                    here            = listed(rec->meetTown) || listed(rec->meetDoor) || listed(rec->meetDoor2) || camp;
+                }
+                if (!here)
                 {
                     continue;
                 }

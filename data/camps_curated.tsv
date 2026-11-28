@@ -1,41 +1,45 @@
 ﻿# zone (data/zones folder)	lo	hi	source	optional mob template prefixes
-# "classic" = the 75-era party camp circuit; "bgwiki" = New Player Leveling Guide (modern guide; kept only where the
-# server's own mob levels fit). build_camps.py drops any row the mob data does not support.
-La_Theine_Plateau	8	12	classic
-Konschtat_Highlands	8	12	classic
-Tahrongi_Canyon	8	12	classic
-Buburimu_Peninsula	10	15	classic
-Valkurm_Dunes	12	18	classic
-Jugner_Forest	14	20	classic
-Pashhow_Marshlands	15	20	classic
-Meriphataud_Mountains	15	20	classic
-Qufim_Island	18	24	classic
-Korroloka_Tunnel	20	25	classic
-Yuhtunga_Jungle	22	30	classic
-Yhoator_Jungle	25	32	classic
-Bibiki_Bay	28	36	bgwiki
-Crawlers_Nest	30	40	bgwiki
-Eastern_Altepa_Desert	30	38	bgwiki
-Garlaige_Citadel	32	42	bgwiki
-Attohwa_Chasm	32	38	bgwiki
-The_Sanctuary_of_ZiTah	35	42	bgwiki
-Sea_Serpent_Grotto	38	45	classic
-Labyrinth_of_Onzozo	38	47	bgwiki
+# "classic" = the 75-era party camp circuit (Party Areas and Levels, Camps for Experience Points Parties).
+# "bgwiki" = the later camping guide, kept where it still matches a party band.
+# "solo" = starter-adjacent fields. Not party camps. The header keeps them so a level 10-11
+# solo still has a camp when Valkurm is taken. partyCampZone skips those three zones.
+# The lo/hi pair is the party band. The generator does not widen past it.
+# bot_camps_data.h is hand-maintained. build_camps.py writes it only with --write.
+La_Theine_Plateau	6	15	solo
+Konschtat_Highlands	6	15	solo
+Tahrongi_Canyon	6	15	solo
+Buburimu_Peninsula	12	19	classic
+Valkurm_Dunes	10	18	classic
+Jugner_Forest	18	25	classic
+Pashhow_Marshlands	18	25	classic
+Meriphataud_Mountains	18	25	classic
+Qufim_Island	18	25	classic
+Korroloka_Tunnel	20	27	classic
+Yuhtunga_Jungle	24	33	classic
+Yhoator_Jungle	27	36	classic
+Bibiki_Bay	28	37	bgwiki
+Crawlers_Nest	32	44	bgwiki
+Eastern_Altepa_Desert	30	39	bgwiki
+Garlaige_Citadel	32	44	bgwiki
+Attohwa_Chasm	31	40	bgwiki
+The_Sanctuary_of_ZiTah	35	44	bgwiki
+Sea_Serpent_Grotto	37	46	classic
+Labyrinth_of_Onzozo	40	50	bgwiki
 The_Eldieme_Necropolis	40	50	bgwiki
-Western_Altepa_Desert	40	48	classic
-Kuftal_Tunnel	58	68	classic
-Ifrits_Cauldron	55	68	classic
-Gustav_Tunnel	45	55	classic
+Western_Altepa_Desert	40	49	classic
+Kuftal_Tunnel	52	62	classic
+Ifrits_Cauldron	55	66	classic
+Gustav_Tunnel	40	48	classic
 The_Boyahda_Tree	50	60	classic
-Bostaunieux_Oubliette	50	60	bgwiki
+Bostaunieux_Oubliette	51	60	bgwiki
 Cape_Teriggan	55	65	classic
-Quicksand_Caves	55	65	classic
+Quicksand_Caves	56	65	classic
 Uleguerand_Range	60	70	classic
 Wajaom_Woodlands	55	65	bgwiki
-Bhaflau_Thickets	60	70	bgwiki
-Caedarva_Mire	55	70	bgwiki
+Bhaflau_Thickets	61	70	bgwiki
+Caedarva_Mire	55	67	bgwiki
 Mount_Zhayolm	65	75	classic
 Aydeewa_Subterrane	65	75	classic
 Halvung	65	75	classic
-Lufaise_Meadows	65	75	classic
+Lufaise_Meadows	70	75	classic
 Misareaux_Coast	70	75	bgwiki

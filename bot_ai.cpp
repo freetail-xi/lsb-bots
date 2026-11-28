@@ -5,6 +5,7 @@
 #include "bots.h"
 #include "bot_camps_data.h"
 #include "bot_helm_data.h"
+#include "bot_route.h"
 
 #include "common/database.h"
 #include "common/earth_time.h"
@@ -87,6 +88,7 @@ namespace bots
 {
 
 auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*;
+void applyMeetZones(PartyRecruit& rec, const CCharEntity* PChar);
 
 namespace
 {
@@ -1576,13 +1578,23 @@ auto neighborZones(const xi::ZoneId here) -> std::vector<xi::ZoneId>
     return zones;
 }
 
+// Starting areas, and the three fields beside them, are solo and duo below 10. Not a party camp.
+auto partyCampZone(const uint16 zone) -> bool
+{
+    if (inStartingArea(static_cast<xi::ZoneId>(zone)))
+    {
+        return false;
+    }
+    return zone != 102 && zone != 108 && zone != 117;
+}
+
 // Average level, mobs from findCamps at that level. Skip a spot another party is already camped on. Prefer this zone, then a neighbor.
 auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Place>
 {
     std::vector<Place> open;
     for (const auto& camp : findCamps(level))
     {
-        if (zoneLocal(camp.zone) && !campBlocked(camp.zone, camp.pos, PLeader->id))
+        if (zoneLocal(camp.zone) && partyCampZone(static_cast<uint16>(camp.zone)) && !campBlocked(camp.zone, camp.pos, PLeader->id))
         {
             open.push_back(camp);
         }
@@ -1882,7 +1894,7 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
             continue;
         }
         const auto& row = camps::kCamps[index];
-        if (level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi) || afterEra(row.zone) || !zoneLocal(row.zone, managed))
+        if (level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi) || afterEra(row.zone) || !partyCampZone(row.zone) || !zoneLocal(row.zone, managed))
         {
             continue;
         }
@@ -2177,6 +2189,9 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
         rec->depart  = false;
         rec->zone    = camp->zone;
         rec->spot    = camp->pos;
+        // The gathering towns were stored from the level the party started at. A party that
+        // has since left that band has to invite from the new one.
+        applyMeetZones(*rec, PChar);
     }
     if (table)
     {
@@ -4083,6 +4098,27 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
     return true;
 }
 
+// A pool bot old enough to form a party is walked to its gathering zones. A solo or seeking
+// camp outside those zones is stopped on the next pass and started again.
+auto soloOutsideGather(const Bot& bot, const CCharEntity* PChar, const xi::ZoneId zone) -> bool
+{
+    if (!settings::get<bool>("bots.BOT_PARTIES") || botCohort(bot) != 0 || PChar == nullptr)
+    {
+        return false;
+    }
+    const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    const int  level     = static_cast<int>(PChar->GetMLevel());
+    if (soloBelow > 0 && static_cast<uint32>(level) < soloBelow)
+    {
+        return false;
+    }
+    const auto lv     = static_cast<uint8>(std::min(75, level));
+    const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+    // Zone 0 is not a meeting place, so "already standing here" does not pick a lower band.
+    const auto meet = partyMeetFor(lv, nation, xi::ZoneId{});
+    return !partyMeetZone(zone, meet);
+}
+
 void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
     if (tick >= bot.activityUntil)
@@ -4172,10 +4208,13 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, bot.activityCamp))
     {
-        bot.activityCamp = camp->index;
-        bot.activitySpot = camp->place;
-        bot.preyDrySince = {};
-        return;
+        if (!soloOutsideGather(bot, PChar, camp->place.zone))
+        {
+            bot.activityCamp = camp->index;
+            bot.activitySpot = camp->place;
+            bot.preyDrySince = {};
+            return;
+        }
     }
     stopActivity(bot, tick, "outgrown");
 }
@@ -4401,19 +4440,22 @@ auto startSolo(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
 {
     const int  level = static_cast<int>(PChar->GetMLevel());
     const auto gaps  = soloGaps(PChar->GetMJob());
-    // A job JC just started is under SOLO_BELOW and belongs in a starting area. The table's lowest row is 6-15,
-    // and those mobs are a party's. A level-1 job is not sent there.
+    // A job JC just started is under SOLO_BELOW and belongs in a starting area. Party camps start at Valkurm, level 10.
+    // A level-1 job is not sent there.
     const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
     if (soloBelow == 0 || static_cast<uint32>(level) >= soloBelow)
     {
         if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF))
         {
-            bot.preySpot.reset();
-            bot.preyDrySince = {};
-            bot.activityCamp = camp->index;
-            bot.activitySpot = camp->place;
-            beginActivity(bot, PChar, Activity::Solo, "camp under level", tick + kActivityFor);
-            return true;
+            if (!soloOutsideGather(bot, PChar, camp->place.zone))
+            {
+                bot.preySpot.reset();
+                bot.preyDrySince = {};
+                bot.activityCamp = camp->index;
+                bot.activitySpot = camp->place;
+                beginActivity(bot, PChar, Activity::Solo, "camp under level", tick + kActivityFor);
+                return true;
+            }
         }
         if (level >= 10)
         {
@@ -4539,7 +4581,7 @@ auto startSeeking(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     const bool inTown = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
     if (!inTown)
     {
-        if (const auto stand = townStand(town))
+        if (const auto stand = townStand(town); stand && !soloOutsideGather(bot, PChar, town))
         {
             bot.activitySpot = Place{ town, *stand };
             beginActivity(bot, PChar, Activity::Seeking, "town", tick + kActivityFor);
@@ -4549,9 +4591,12 @@ auto startSeeking(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
         const auto gaps  = soloGaps(PChar->GetMJob());
         if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF))
         {
-            bot.activitySpot = camp->place;
-            beginActivity(bot, PChar, Activity::Seeking, "camp entrance", tick + kActivityFor);
-            return true;
+            if (!soloOutsideGather(bot, PChar, camp->place.zone))
+            {
+                bot.activitySpot = camp->place;
+                beginActivity(bot, PChar, Activity::Seeking, "camp entrance", tick + kActivityFor);
+                return true;
+            }
         }
     }
     bot.activitySpot.reset();
@@ -6058,6 +6103,140 @@ auto fitsBand(const int center, const int lo, const int hi, const int level) -> 
     return std::max(hi, level) - std::min(lo, level) <= spread * 2;
 }
 
+// Classic meeting places. Positions are zone-line arrivals and the Lower Jeuno / Whitegate auction counters
+// (server zone.yaml and npcs.yaml). A bot already standing in one of a band's zones stays there.
+struct MeetBand
+{
+    uint8      lo{};
+    uint8      hi{};
+    uint16     town{};
+    position_t at{};
+    uint16     door{};
+    uint16     door2{};
+    bool       windy{}; // Mhaura, only when this nation is still on the dunes band
+};
+
+const std::array<MeetBand, 6> kMeetBands{ {
+    MeetBand{ 10, 18, 248, { 57.496f, -15.273f, 20.229f, 0, 60 }, 103, 0, false },    // Selbina (Valgeir), Valkurm entrance
+    MeetBand{ 12, 18, 249, { -47.161f, -4.096f, 35.298f, 0, 61 }, 118, 0, true },     // Mhaura (Pikini-Mikini), Buburimu entrance
+    MeetBand{ 18, 31, 245, { -16.089f, -0.101f, -32.041f, 0, 250 }, 126, 0, false },   // Lower Jeuno, Qufim entrance
+    MeetBand{ 32, 49, 245, { -16.089f, -0.101f, -32.041f, 0, 250 }, 197, 200, false }, // Lower Jeuno, Crawlers' Nest and Garlaige
+    MeetBand{ 50, 64, 245, { -16.089f, -0.101f, -32.041f, 0, 250 }, 0, 0, false },
+    MeetBand{ 65, 75, 50, { -137.709f, -6.999f, 73.858f, 0, 127 }, 0, 0, false },      // Aht Urhgan Whitegate
+} };
+
+auto bandHolds(const MeetBand& band, const xi::ZoneId zone) -> bool
+{
+    const auto id = static_cast<uint16>(zone);
+    return id != 0 && (id == band.town || id == band.door || (band.door2 != 0 && id == band.door2));
+}
+
+auto meetFrom(const MeetBand& band) -> PartyMeet
+{
+    PartyMeet meet;
+    meet.town  = static_cast<xi::ZoneId>(band.town);
+    meet.door  = static_cast<xi::ZoneId>(band.door);
+    meet.door2 = static_cast<xi::ZoneId>(band.door2);
+    meet.spot  = Place{ meet.town, band.at };
+    return meet;
+}
+
+auto partyMeetFor(const uint8 level, const uint8 nation, const xi::ZoneId here) -> PartyMeet
+{
+    const auto lv = level > 75 ? static_cast<uint8>(75) : level;
+    const MeetBand* stayed = nullptr;
+    const MeetBand* windy  = nullptr;
+    const MeetBand* best   = nullptr;
+    for (const auto& band : kMeetBands)
+    {
+        if (lv < band.lo || lv > band.hi)
+        {
+            continue;
+        }
+        if (bandHolds(band, here) && (stayed == nullptr || band.lo >= stayed->lo))
+        {
+            stayed = &band;
+        }
+        if (band.windy)
+        {
+            windy = &band;
+        }
+        else if (best == nullptr || band.lo >= best->lo)
+        {
+            best = &band;
+        }
+    }
+    // Stay only on the highest band that contains this level. A lower band that also
+    // holds the zone (an 18 still standing in Selbina or Valkurm) does not win.
+    if (stayed != nullptr && (best == nullptr || stayed->lo >= best->lo))
+    {
+        return meetFrom(*stayed);
+    }
+    if (nation == 2 && windy != nullptr && lv < 18)
+    {
+        return meetFrom(*windy);
+    }
+    if (best != nullptr)
+    {
+        return meetFrom(*best);
+    }
+    return {};
+}
+
+auto partyMeetZone(const xi::ZoneId zone, const PartyMeet& meet) -> bool
+{
+    const auto id = static_cast<uint16>(zone);
+    if (id == 0)
+    {
+        return false;
+    }
+    return zone == meet.town || zone == meet.door || (static_cast<uint16>(meet.door2) != 0 && zone == meet.door2);
+}
+
+void setPartyMeet(Bot& bot, const Place& spot)
+{
+    if (static_cast<uint16>(spot.zone) == 0)
+    {
+        return;
+    }
+    if (bot.partyMeet && bot.partyMeet->zone == spot.zone)
+    {
+        return;
+    }
+    if (bot.partyMeet)
+    {
+        endRoute(bot.charId);
+    }
+    bot.partyMeet = spot;
+    if (auto* PChar = bot.entity())
+    {
+        ShowInfoFmt("bots: {} heads to {} to form a party (level {})", bot.name, campZoneText(PChar, spot.zone), static_cast<int>(PChar->GetMLevel()));
+    }
+}
+
+void clearPartyMeet(Bot& bot)
+{
+    if (!bot.partyMeet)
+    {
+        return;
+    }
+    endRoute(bot.charId);
+    bot.partyMeet.reset();
+}
+
+void applyMeetZones(PartyRecruit& rec, const CCharEntity* PChar)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+    const auto meet   = partyMeetFor(rec.center, nation, rec.zone);
+    rec.meetTown      = meet.town;
+    rec.meetDoor      = meet.door;
+    rec.meetDoor2     = meet.door2;
+}
+
 void beginRecruit(CCharEntity* PLeader, const timer::time_point now)
 {
     if (PLeader == nullptr || PLeader->loc.zone == nullptr)
@@ -6072,6 +6251,7 @@ void beginRecruit(CCharEntity* PLeader, const timer::time_point now)
     rec.spot       = PLeader->loc.p;
     rec.since      = now;
     rec.nextInvite = now;
+    applyMeetZones(rec, PLeader);
     recruits[PLeader->id] = rec;
     tableStays.erase(PLeader->id);
 }
@@ -7371,6 +7551,93 @@ void dropZoneLoop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     ShowInfoFmt("bots: {} drops the zone loop for 30 minutes", bot.name);
 }
 
+// True while this bot is still on the way to the town where its band forms. Arriving clears the trip.
+// MOVE_* walks zone lines when that movement is on; otherwise this is the same instant zone change as a recruit yank.
+auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (PChar->PParty != nullptr)
+    {
+        clearPartyMeet(bot);
+        return false;
+    }
+    // A shop, fish, craft, auction, bazaar, or farm trip already owns the bot. Leave it,
+    // and leave partyMeet set so the gather resumes when the trip ends.
+    const bool busy = bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.activity == Activity::Farm ||
+                      bot.activity == Activity::Gather || bot.activity == Activity::Fish || bot.activity == Activity::Craft ||
+                      bot.activity == Activity::Bazaar || bot.activity == Activity::Auction;
+    if (busy)
+    {
+        return false;
+    }
+    // A citizen or a mission is not walking to town. A stale partyMeet would skip the empty-zone idle forever.
+    // Do not endRoute: the walker may be the mission, hourglass, or bag trip.
+    if (bot.mission || bot.hourglass || bot.bag)
+    {
+        bot.partyMeet.reset();
+        return false;
+    }
+    if (bot.citizen || bot.egFarm || bot.withPlayer)
+    {
+        clearPartyMeet(bot);
+        return false;
+    }
+    if (!bot.partyMeet)
+    {
+        return false;
+    }
+    if (PChar->isDead() || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange || PChar->isInEvent())
+    {
+        return true;
+    }
+    if (PChar->PAI != nullptr && (PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr))
+    {
+        return false;
+    }
+    const auto spot = *bot.partyMeet;
+    // Arrived in the town at the zone line. The stand is further in; routeToZone stops at the line.
+    if (PChar->loc.zone != nullptr && PChar->getZone() == spot.zone)
+    {
+        constexpr float kMeetNear = 5.0f;
+        if (distance(PChar->loc.p, spot.pos) > kMeetNear)
+        {
+            if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+            {
+                setResting(bot, packets, false);
+            }
+            walkTo(PChar, spot.pos, kMeetNear, tick, "party");
+            return true;
+        }
+        clearPartyMeet(bot);
+        return false;
+    }
+    // A town on another map process is that process's recruit. Zoning at it here repeats every tick.
+    if (splitMode() && !zoneLocal(spot.zone))
+    {
+        clearPartyMeet(bot);
+        return false;
+    }
+    if (bot.activity == Activity::Solo || bot.activity == Activity::Seeking)
+    {
+        stopActivity(bot, tick, "party");
+    }
+    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+    {
+        setResting(bot, packets, false);
+    }
+    if (moveMissionsOn())
+    {
+        const auto step = routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
+        if (step == RouteMove::Failed)
+        {
+            endRoute(bot.charId);
+            travel(PChar, spot.zone, spot.pos, "party");
+        }
+        return true;
+    }
+    travel(PChar, spot.zone, spot.pos, "party");
+    return true;
+}
+
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
 {
     [[maybe_unused]] const EventScope eventThink(bot, tick);
@@ -8528,6 +8795,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             // follow() is the pool zone loop.
             if (!(splitMode() && !zoneLocal(rec->zone)) && !yankHeld(bot, PChar, rec->zone, tick))
             {
+                // The gather walk is over: this yank is the join. Don't also step a zone-line route.
+                clearPartyMeet(bot);
                 const auto pos = spotNear(rec->zone, rec->spot, 2.0f, 8.0f);
                 travel(PChar, rec->zone, pos, "recruit");
                 return;
@@ -8575,10 +8844,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.leaderAwayAt = {};
     }
 
+    // Still walking to the town where this level forms a party. An empty zone does not freeze that walk.
+    if (onPartyMeet(bot, packets, PChar, tick))
+    {
+        return;
+    }
+
     // No real player around to see it: the bot stands idle, only fighting back if something attacks it.
     // A party still walking back to its camp, or still filling at its spot, is exempt until that is done.
     // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
-    if (!virtueBack && !active && !keyGather && !holdGather && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
+    if (!virtueBack && !active && !keyGather && !holdGather && !bot.partyMeet && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
         bot.bagSeek == 0 && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         if (bot.citizen)
