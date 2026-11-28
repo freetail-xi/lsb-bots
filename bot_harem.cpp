@@ -25,7 +25,9 @@
 #include "map/zone.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <string>
 
 namespace bots
@@ -530,6 +532,48 @@ auto fitsLevel(const int avg, const harem::Nm& nm) -> bool
     return nm.kind != 0 && avg >= lo && avg >= kLevelCap - 5 && lo >= kLevelCap - 5;
 }
 
+// Lowest party average fitsLevel accepts. Field NMs are not asked; the caller skips kind 0.
+auto huntFloor(const harem::Nm& nm) -> int
+{
+    for (int avg = 1; avg <= 99; ++avg)
+    {
+        if (fitsLevel(avg, nm))
+        {
+            return avg;
+        }
+    }
+    return static_cast<int>(nm.lo);
+}
+
+auto dutyWord(const char* name) -> std::string
+{
+    return fold(name != nullptr ? name : "hnm");
+}
+
+// Once a minute, each HNM and king logs asleep or wakes. Field lotteries are not duties.
+void noteEndgameHunts(const timer::time_point tick)
+{
+    if (!endgameWakeOn())
+    {
+        return;
+    }
+    static timer::time_point next{};
+    if (next != timer::time_point{} && tick < next)
+    {
+        return;
+    }
+    next = tick + std::chrono::minutes(1);
+    for (const auto& nm : harem::kNms)
+    {
+        if (nm.kind == 0)
+        {
+            continue;
+        }
+        const auto floor = static_cast<uint8>(std::min(huntFloor(nm), 99));
+        endgameDutyReady(4, dutyWord(nm.name), floor);
+    }
+}
+
 auto wordsOf(const std::string& text) -> std::vector<std::string>
 {
     std::vector<std::string> words;
@@ -780,6 +824,15 @@ auto pickIndex(CCharEntity* PChar, const uint32 leader) -> std::optional<uint16>
         {
             continue;
         }
+        // HNM and king hunts wait until six Harem members are at this hunt's level. The leader has to be one of them.
+        if (nm.kind != 0 && endgameWakeOn())
+        {
+            const auto floor = huntFloor(nm);
+            if (PChar->GetMLevel() < floor || !endgameDutyReady(4, dutyWord(nm.name), static_cast<uint8>(std::min(floor, 99))))
+            {
+                continue;
+            }
+        }
         if (!hoursOpen(nm))
         {
             continue;
@@ -868,6 +921,7 @@ void haremTick(sol::state& lua, const timer::time_point tick)
     {
         return;
     }
+    noteEndgameHunts(tick);
     // The loader empties xi.module.registry after each file, so the module's enabled flag is gone.
     // The era script is on when its onMobDespawn override is the live function, or when it has
     // written a pop time. 2: era override, 1: the stock despawns are in place, 0: zones not loaded yet.
@@ -1139,6 +1193,17 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     if (!hunt.going)
     {
+        // Before the walk starts, a leader below the hunt's level does not take the party out,
+        // and a cohort under six does not start. Once the walk has started, the fight is left alone.
+        if (nm.kind != 0 && endgameWakeOn())
+        {
+            const auto floor = huntFloor(nm);
+            if (PChar->GetMLevel() < floor || !endgameDutyReady(4, dutyWord(nm.name), static_cast<uint8>(std::min(floor, 99))))
+            {
+                release(bot.charId, false);
+                return false;
+            }
+        }
         if (timer::now() >= hunt.goAt || answersIn(hunt))
         {
             hunt.going = true;
@@ -1179,6 +1244,10 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                                                               return;
                                                           }
                                                           if (!fitsLevel(averageOf(other), nm))
+                                                          {
+                                                              return;
+                                                          }
+                                                          if (endgameWakeOn() && nm.kind != 0 && other->GetMLevel() < huntFloor(nm))
                                                           {
                                                               return;
                                                           }
@@ -1237,6 +1306,60 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         return false;
     }
     return false;
+}
+
+auto haremHuntGate(CCharEntity* PChar, const xi::ZoneId zone, const char* source) -> std::optional<HaremHuntGate>
+{
+    if (!endgameWakeOn() || !haremNmOn() || PChar == nullptr)
+    {
+        return std::nullopt;
+    }
+
+    uint32 partyLead    = 0;
+    uint32 allianceLead = 0;
+    if (PChar->PParty != nullptr)
+    {
+        if (auto* PLead = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader()))
+        {
+            partyLead = PLead->id;
+        }
+        if (auto* PAlliance = PChar->PParty->m_PAlliance)
+        {
+            if (auto* PMain = PAlliance->getMainParty())
+            {
+                if (auto* PLead = dynamic_cast<CCharEntity*>(PMain->GetLeader()))
+                {
+                    allianceLead = PLead->id;
+                }
+            }
+        }
+    }
+
+    const bool fromHunt = source != nullptr && std::strcmp(source, "harem") == 0;
+
+    for (const auto& [leader, hunt] : hunts)
+    {
+        if (!hunt.going || hunt.index >= harem::kNms.size())
+        {
+            continue;
+        }
+        const auto& nm = harem::kNms[hunt.index];
+        if (nm.kind == 0 || static_cast<xi::ZoneId>(nm.zone) != zone)
+        {
+            continue;
+        }
+        // A follow travels toward the party or alliance leader, so that leader owning the hunt
+        // is a follow of it. A harem trip is the hunt leader's own walk. Another party's hunt
+        // does not block a camp or a quest.
+        const bool ownLeader = leader == partyLead || leader == allianceLead;
+        const bool huntTrip  = fromHunt && leader == PChar->id;
+        if (!ownLeader && !huntTrip)
+        {
+            continue;
+        }
+        return HaremHuntGate{ static_cast<uint8>(std::min(huntFloor(nm), 99)), dutyWord(nm.name) };
+    }
+    return std::nullopt;
 }
 
 } // namespace bots

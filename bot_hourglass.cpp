@@ -770,6 +770,26 @@ auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool
         return false;
     }
 
+    // The duty stays asleep until six of this cohort are at 75. A member below that does not start an errand.
+    // ENDGAME_WAKE off skips this, and the checks below are the ones that already existed.
+    // Releasing while a zone change is in flight used to end the route. That tick falls through.
+    if (endgameWakeOn() && isEndgameBot(bot))
+    {
+        const auto cohort = botCohort(bot);
+        if (cohort != 0 && (!endgameDutyReady(cohort, "hourglass", kEndgameLevel) || PChar->GetMLevel() < kEndgameLevel))
+        {
+            const bool zoning = PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+            if (!(zoning && bot.hourglass))
+            {
+                if (bot.hourglass)
+                {
+                    release(bot);
+                }
+                return false;
+            }
+        }
+    }
+
     // A cohort party stays together. An errand already started waits; joining does not drop it.
     if (holdsCohortParty(bot, PChar))
     {

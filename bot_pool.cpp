@@ -1068,6 +1068,15 @@ void flagKeyBots(std::vector<PoolEntry>& pool)
         return;
     }
 
+    // FRESH_START's SQL rows are the cohort. After that reset every live level is 1, so this
+    // fill would flag pool bots into Keystone. It does not run then, and it does not clear a
+    // flag that is already set. ENDGAME_WAKE alone still fills. The UPDATE requires key_bot = 0,
+    // so it cannot take a flag off a row the SQL already set.
+    if (freshStartOn())
+    {
+        return;
+    }
+
     const auto cap = keyBotsPool();
     std::size_t have = 0;
     for (const auto& entry : pool)

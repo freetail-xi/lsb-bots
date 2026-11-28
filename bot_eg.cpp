@@ -31,7 +31,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <iterator>
+#include <map>
 #include <ranges>
 #include <set>
 #include <string>
@@ -1347,6 +1349,173 @@ auto egPlace(CCharEntity* PLeader, timer::time_point) -> std::optional<Place>
         ShowInfoFmt("bots: eg party {} has no open camp", partyNumber(PLeader) != 0 ? partyNumber(PLeader) : run->leaderId);
     }
     return std::nullopt;
+}
+
+namespace
+{
+
+constexpr auto kLevelCache = std::chrono::seconds(60);
+
+struct LevelCache
+{
+    timer::time_point  at{};
+    std::vector<uint8> levels;
+};
+
+struct DutyState
+{
+    bool asleep{};
+    bool woke{};
+};
+
+std::map<uint8, LevelCache>  gLevels;
+std::map<std::string, DutyState> gDuty;
+timer::time_point            gWakeTick{};
+
+auto dutyKey(const uint8 cohort, const std::string_view duty) -> std::string
+{
+    std::string key;
+    key.push_back(static_cast<char>('0' + cohort));
+    key.push_back(' ');
+    key.append(duty);
+    return key;
+}
+
+// The current main: char_stats.mlvl, or the loaded GetMLevel() when this process has the body.
+// That is the number the entry gates check. char_jobs, bot_pool.level, and the card are not read.
+auto levelsOf(const uint8 cohort) -> const std::vector<uint8>&
+{
+    auto& cache = gLevels[cohort];
+    const auto now = timer::now();
+    if (cache.at != timer::time_point{} && now < cache.at + kLevelCache)
+    {
+        return cache.levels;
+    }
+
+    std::vector<uint8> levels;
+    bool               ok = false;
+    if (const auto rset = ([&] {
+            BotDbTimer t;
+            return db::preparedStmt(
+                "SELECT b.charid, s.mlvl "
+                "FROM bot_pool b "
+                "JOIN char_stats s ON s.charid = b.charid "
+                "WHERE b.enabled = 1 AND b.key_bot = ?",
+                cohort);
+        }()))
+    {
+        ok = true;
+        while (rset->next())
+        {
+            int level = rset->get<uint8>("mlvl");
+            if (auto* PChar = zoneutils::GetChar(rset->get<uint32>("charid")))
+            {
+                level = static_cast<int>(PChar->GetMLevel());
+            }
+            levels.push_back(static_cast<uint8>(std::clamp(level, 0, 255)));
+        }
+    }
+    // A failed read keeps the levels already cached and still waits out the minute.
+    if (ok)
+    {
+        cache.levels = std::move(levels);
+    }
+    cache.at = now;
+    return cache.levels;
+}
+
+auto membersAtLevel(const uint8 cohort, const uint8 level) -> int
+{
+    int n = 0;
+    for (const auto have : levelsOf(cohort))
+    {
+        if (have >= level)
+        {
+            ++n;
+        }
+    }
+    return n;
+}
+
+} // namespace
+
+auto endgameDutyReady(const uint8 cohort, const std::string_view duty, const uint8 level) -> bool
+{
+    if (!endgameWakeOn())
+    {
+        return true;
+    }
+    const char* word = cohortWord(cohort);
+    if (word == nullptr || duty.empty() || level == 0)
+    {
+        return false;
+    }
+
+    const int  n     = membersAtLevel(cohort, level);
+    const bool awake = n >= kEndgameNeed;
+    auto&      state = gDuty[dutyKey(cohort, duty)];
+    if (!awake)
+    {
+        if (!state.asleep)
+        {
+            ShowInfoFmt("bots: {} {} asleep ({}/{} at {})", word, duty, n, kEndgameNeed, static_cast<int>(level));
+            state.asleep = true;
+            state.woke   = false;
+        }
+        return false;
+    }
+    if (!state.woke)
+    {
+        // The first ready call is not a wake. Log only when this duty had been asleep.
+        if (state.asleep)
+        {
+            ShowInfoFmt("bots: {} {} wakes", word, duty);
+        }
+        state.woke   = true;
+        state.asleep = false;
+    }
+    return true;
+}
+
+void endgameWakeTick(const timer::time_point tick)
+{
+    if (!endgameWakeOn())
+    {
+        return;
+    }
+    if (gWakeTick != timer::time_point{} && tick < gWakeTick)
+    {
+        return;
+    }
+    gWakeTick = tick + std::chrono::minutes(1);
+
+    for (const auto& row : cohortRows())
+    {
+        if (!row.on || row.id == 4)
+        {
+            continue;
+        }
+        if (skyOn())
+        {
+            endgameDutyReady(row.id, "sky", kEndgameLevel);
+        }
+        if (seaOn())
+        {
+            endgameDutyReady(row.id, "sea", kEndgameLevel);
+        }
+        if (dynamisOn())
+        {
+            endgameDutyReady(row.id, "dynamis", kEndgameLevel);
+        }
+        if (hourglassOn())
+        {
+            endgameDutyReady(row.id, "hourglass", kEndgameLevel);
+        }
+        if (keyAllianceOn())
+        {
+            endgameDutyReady(row.id, "alliance", kEndgameLevel);
+        }
+    }
 }
 
 } // namespace bots
