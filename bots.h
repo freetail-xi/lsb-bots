@@ -2024,7 +2024,10 @@ struct Bot
     timer::time_point           leveledAt{};     // when that job level last rose; unset until a level-up
     bool                        jobSeenLogin{};  // this login has been considered for a job change
     bool                        jobRolledTown{}; // this stay in a town has been considered
-    timer::time_point           nextSort{};      // next inventory sort (0x03A) that merges partial stacks
+    timer::time_point           nextSort{};      // a failed inventory sort waits until this. The wait grows, then the stamp is kept
+    uint32                      sortStamp{};     // inventory stamp once nothing is left to merge
+    bool                        sortStampSet{};  // sortStamp is meaningful. A pass that stopped early leaves this clear
+    uint8                       sortFails{};     // consecutive failed sort writes. Cleared when one commits or the bag is given up
     timer::time_point           routineAt{};     // next review, sort, restock, linkshell, and starter check. charId spreads these across ticks
     bool                        regear{};        // one prepare for a real change, even when the level did not. Stays set until that prepare runs
     const char*                 regearWhy{};     // literal for the change already asked. "weapon" stays until the main hand is ready
