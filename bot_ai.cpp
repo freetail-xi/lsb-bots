@@ -10185,10 +10185,24 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         return;
     }
+    // Limit breaks use the same runner. The switch off leaves the walk unmade, and a trip
+    // left from when it was on is dropped so a nation mission is not stuck behind it.
+    // A steered bot only walks the break that is the current goal, and levels the other card job while it is blocked.
+    if (ownMove && limitBreaksOn())
+    {
+        if (onLimitBreak(bot, packets, PChar, hourglassReal, tick))
+        {
+            return;
+        }
+    }
+    else if (ownMove && bot.mission && bot.mission->lb)
+    {
+        dropMissionTrip(bot);
+    }
     // A steered bot whose appetite gate is closed used to skip onMission entirely, so a nation
     // trip already in bot.mission was never dropped and pursueGoalJob would not change jobs.
     // An in-flight trip is cleared here. The gate still refuses to start a new one.
-    if (ownMove && bot.bagSeek == 0 && !(bot.mission && bot.mission->job))
+    if (ownMove && bot.bagSeek == 0 && !(bot.mission && (bot.mission->job || bot.mission->lb)))
     {
         if (!goalMissionRuns(bot))
         {

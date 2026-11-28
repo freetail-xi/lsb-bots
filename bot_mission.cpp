@@ -34,6 +34,7 @@
 #include <ctime>
 
 #include "data/enums/key_item.h"
+#include "data/enums/zone.h"
 
 #include "map/ai/ai_container.h"
 #include "map/ai/helpers/pathfind.h"
@@ -45,6 +46,7 @@
 #include "map/entities/npc_entity.h"
 #include "map/item_container.h"
 #include "map/items/item.h"
+#include "map/items/exdata/worn_item.h"
 #include "map/items/item_equipment.h"
 #include "map/packet_system.h"
 #include "map/status_effect.h"
@@ -63,8 +65,11 @@
 #include "map/party.h"
 #include "map/status_effect_container.h"
 #include "map/treasure_pool.h"
+#include "map/lua/luautils.h"
 #include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
+
+#include "common/enum_traits.h"
 #include "map/zone.h"
 
 #include "common/vana_time.h"
@@ -86,6 +91,8 @@ namespace
 
 auto jobFactRows() -> const std::vector<ms::Fact>&;
 auto jobRainbow() -> ms::Fact*;
+constexpr std::size_t kLbFactCount = 80;
+auto                  lbFactAt(std::size_t index) -> const ms::Fact*;
 
 constexpr uint32 kCancelOption = 1u << 30; // utils.EVENT_CANCELLED_OPTION
 constexpr float  kStand        = 4.0f;
@@ -344,10 +351,14 @@ void dropTrip(Bot& bot)
 // The line is one per failure. missionNext stops the step being started again on the next tick.
 void armMissionWait(Bot& bot, const timer::time_point tick)
 {
-    if (bot.mission && bot.mission->job)
+    if (bot.mission && (bot.mission->job || bot.mission->lb))
     {
+        // A limit break has its own hour on the planner. This gap only keeps the next tick from restarting the step.
         bot.missionNext = tick + checkGap();
-        bot.jobNext     = tick + checkGap();
+        if (bot.mission->job)
+        {
+            bot.jobNext = tick + checkGap();
+        }
         ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
         return;
     }
@@ -382,13 +393,31 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
 
 void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why)
 {
-    ShowInfoFmt("bots: {} {} stopped: {}", bot.name, bot.mission && bot.mission->job ? "job quest" : "mission", why);
+    if (bot.mission && bot.mission->lb)
+    {
+        bot.lbStop = std::string(why);
+    }
+    const char* what = "mission";
+    if (bot.mission && bot.mission->lb)
+    {
+        what = "limit break";
+    }
+    else if (bot.mission && bot.mission->job)
+    {
+        what = "job quest";
+    }
+    ShowInfoFmt("bots: {} {} stopped: {}", bot.name, what, why);
     armMissionWait(bot, tick);
     dropTrip(bot);
 }
 
 void backoff(Bot& bot, const timer::time_point tick)
 {
+    // A real player at the NPC. walkLimit would otherwise call this "no path".
+    if (bot.mission && bot.mission->lb && bot.lbStop.empty())
+    {
+        bot.lbStop = "player";
+    }
     dropTrip(bot);
     bot.missionNext = tick + checkGap();
     ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
@@ -773,6 +802,13 @@ auto factIndex(const ms::Fact* fact) -> uint16
             return static_cast<uint16>(1000 + i);
         }
     }
+    for (std::size_t i = 0; i < kLbFactCount; ++i)
+    {
+        if (fact == lbFactAt(i))
+        {
+            return static_cast<uint16>(2000 + i);
+        }
+    }
     return 0xFFFF;
 }
 
@@ -1004,7 +1040,8 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 
 void noteMission(Bot& bot, CCharEntity* PChar)
 {
-    if (!bot.mission || bot.mission->act == MissionAct::Follow || bot.mission->job)
+    // A limit break leaves nation at 0. Reading it would log a San d'Oria mission and clear the fail counter.
+    if (!bot.mission || bot.mission->act == MissionAct::Follow || bot.mission->job || bot.mission->lb)
     {
         return;
     }
@@ -1746,11 +1783,127 @@ auto mapFor(const uint16 zone) -> const MapDoor*
 
 auto leaderChar(CCharEntity* PChar) -> CCharEntity*;
 
+// Shattering Stars. One circle per old job. maxPlayers on the server is 1, so minPlayers stays 0.
+// The entrance, parent line, and exits are the same burning circles the rank battles use.
+auto maatCircle(const uint8 job) -> const Circle*
+{
+    struct JobRow
+    {
+        uint16 zone;
+        uint16 bcnm;
+        uint8  menu;
+    };
+    // WAR MNK WHM BLM RDM THF PLD DRK BST BRD RNG SAM NIN DRG SMN
+    static constexpr JobRow kJob[15] = {
+        { 139, 5, 5 },   { 146, 101, 5 }, { 146, 102, 6 }, { 139, 6, 6 },  { 144, 70, 6 },
+        { 144, 71, 7 },  { 206, 517, 5 }, { 206, 518, 6 }, { 144, 72, 8 },  { 206, 519, 7 },
+        { 139, 7, 7 },   { 168, 194, 2 }, { 168, 195, 3 }, { 168, 196, 4 }, { 146, 103, 7 },
+    };
+    static Circle rows[15]{};
+    static bool   init = false;
+    if (!init)
+    {
+        init = true;
+        for (uint8 i = 0; i < 15; ++i)
+        {
+            auto& row = rows[i];
+            row.name       = "maat";
+            row.bcnmId     = kJob[i].bcnm;
+            row.zone       = kJob[i].zone;
+            row.menu       = kJob[i].menu;
+            row.minPlayers = 0;
+            row.fixedArea  = 0;
+            row.levelCap   = 0;
+            row.nFacts     = 0;
+            switch (kJob[i].zone)
+            {
+                case 139:
+                    row.entry  = 17347120u;
+                    row.ex     = -502.952f;
+                    row.ey     = 158.290f;
+                    row.ez     = -212.555f;
+                    row.parent = 142;
+                    row.line   = packLine('z', '3', 'y', '8');
+                    row.lx     = 443.240f;
+                    row.ly     = -43.033f;
+                    row.lz     = 169.684f;
+                    row.exits[0] = { 17347121u, -416.581f, 118.290f, -27.347f };
+                    row.exits[1] = { 17347122u, -176.798f, -1.709f, 152.569f };
+                    row.exits[2] = { 17347123u, 63.131f, -121.709f, 332.551f };
+                    break;
+                case 144:
+                    row.entry  = 17367784u;
+                    row.ex     = -339.601f;
+                    row.ey     = 104.304f;
+                    row.ez     = -260.341f;
+                    row.parent = 143;
+                    row.line   = packLine('z', '3', 'z', '2');
+                    row.lx     = 117.365f;
+                    row.ly     = -43.612f;
+                    row.lz     = -140.074f;
+                    row.exits[0] = { 17367785u, -260.800f, 60.304f, -139.564f };
+                    row.exits[1] = { 17367786u, -60.971f, 0.304f, 20.262f };
+                    row.exits[2] = { 17367787u, 139.246f, -59.695f, 140.031f };
+                    break;
+                case 146:
+                    row.entry  = 17375822u;
+                    row.ex     = 298.946f;
+                    row.ey     = -124.124f;
+                    row.ez     = 341.304f;
+                    row.parent = 145;
+                    row.line   = packLine('z', '4', '1', '2');
+                    row.lx     = -139.999f;
+                    row.ly     = -7.532f;
+                    row.lz     = -300.329f;
+                    row.exits[0] = { 17375823u, -139.043f, 55.885f, -140.739f };
+                    row.exits[1] = { 17375824u, 21.007f, -4.114f, 59.248f };
+                    row.exits[2] = { 17375825u, 180.940f, -64.114f, 259.256f };
+                    break;
+                case 206:
+                    row.entry  = 17621587u;
+                    row.ex     = -213.708f;
+                    row.ey     = -24.624f;
+                    row.ez     = 20.092f;
+                    row.parent = 204;
+                    row.line   = packLine('z', '5', 'o', '2');
+                    row.lx     = 244.965f;
+                    row.ly     = -26.953f;
+                    row.lz     = 59.998f;
+                    row.exits[0] = { 17621588u, -399.882f, -199.500f, 496.178f };
+                    row.exits[1] = { 17621589u, 0.015f, 0.499f, 96.205f };
+                    row.exits[2] = { 17621590u, 399.915f, 200.499f, -303.828f };
+                    break;
+                default:
+                    // Chamber of Oracles. The quest teleport lands on this entrance. There is no parent line here.
+                    row.entry  = 17465524u;
+                    row.ex     = -220.147f;
+                    row.ey     = -1.882f;
+                    row.ez     = 22.995f;
+                    row.parent = 0;
+                    row.exits[0] = { 17465525u, -0.039f, 97.124f, -306.483f };
+                    row.exits[1] = { 17465526u, -0.014f, -2.874f, -66.402f };
+                    row.exits[2] = { 17465527u, 0.016f, -102.874f, 173.852f };
+                    break;
+            }
+        }
+    }
+    if (job < 1 || job > 15)
+    {
+        return nullptr;
+    }
+    return &rows[job - 1];
+}
+
 auto circleFor(const ms::Fact* fact) -> const Circle*
 {
     if (fact == nullptr)
     {
         return nullptr;
+    }
+    // Shattering Stars. Nation 255 and a job in mission, and not Ghelsba, where Holy Crest lives.
+    if (fact->kind == ms::Kind::Bcnm && fact->nation == 255 && fact->zone != 140 && fact->mission >= 1 && fact->mission <= 15)
+    {
+        return maatCircle(static_cast<uint8>(fact->mission));
     }
     // Holy Crest is a job-quest battlefield. Its fact is not in the mission table. Nation 255 marks those rows.
     if (fact->kind == ms::Kind::Bcnm && fact->zone == 140 && fact->nation == 255)
@@ -1789,6 +1942,10 @@ auto circleOfTrip(const MissionTrip& trip) -> const Circle*
     if (trip.fact == 900)
     {
         return circleFor(jobRainbow());
+    }
+    if (trip.fact >= 2000 && trip.fact < 2000 + kLbFactCount)
+    {
+        return circleFor(lbFactAt(static_cast<std::size_t>(trip.fact - 2000)));
     }
     if (trip.fact >= 1000)
     {
@@ -2254,13 +2411,17 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     }
     if (!missionsOn())
     {
-        if (!bot.mission)
+        // A limit break finishes its own cutscenes. MISSIONS does not have to be on for that.
+        if (!(bot.mission && bot.mission->lb && limitBreaksOn()))
         {
-            return false;
+            if (!bot.mission)
+            {
+                return false;
+            }
+            endCutscene(bot, packets, PChar, kCancelOption);
+            dropTrip(bot);
+            return true;
         }
-        endCutscene(bot, packets, PChar, kCancelOption);
-        dropTrip(bot);
-        return true;
     }
     if (bot.mission && bot.mission->rank && !missionRankOn())
     {
@@ -2304,7 +2465,7 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         const auto winOpt = eventId == ms::kWinEvent && bot.mission && bot.mission->job && bot.mission->jobWin != 0 ? bot.mission->jobWin : ms::kWinOption;
         return finishKnown(bot, packets, PChar, eventId == 32003 ? 4u : winOpt);
     }
-    if (eventId == ms::kEntryEvent && !missionBcnmOn() && !(bot.mission && bot.mission->job))
+    if (eventId == ms::kEntryEvent && !missionBcnmOn() && !(bot.mission && (bot.mission->job || bot.mission->lb)))
     {
         // Option 0 is cancel (battlefield.lua redirectEventUpdate, line 800).
         endCutscene(bot, packets, PChar, 0);
@@ -2559,6 +2720,10 @@ auto walkNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     if (fact.gate == 7 && (!hasKi(PChar, ms::kKiRosary) || !hasKi(PChar, ms::kKiNecklace)))
     {
         ShowInfoFmt("bots: {} mission blocked: Qulun Dome door (needs Beadeaux quests)", bot.name);
+        if (bot.mission && bot.mission->lb && bot.lbStop.empty())
+        {
+            bot.lbStop = "door";
+        }
         dropTrip(bot);
         bot.missionNext = tick + std::chrono::hours(1);
         return true;
@@ -2879,6 +3044,13 @@ auto fightCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     {
         return walkExit(bot, packets, PChar, tick, fact, circle);
     }
+    // Maat's win cutscene has already run. The exit is the same burning circle the other battlefields use.
+    // A leftover target must not keep the bot standing in the arena.
+    if (field->GetStatus() == BATTLEFIELD_STATUS_WON && bot.mission && bot.mission->lb && !PChar->isInEvent())
+    {
+        dropFocus(bot);
+        return walkExit(bot, packets, PChar, tick, fact, circle);
+    }
     if (field->GetStatus() != BATTLEFIELD_STATUS_WON && stillAtDoor(peers, PChar, circle) && trip.actedAt != timer::time_point{} && tick - trip.actedAt < kEntryGrace)
     {
         return true;
@@ -2920,7 +3092,7 @@ auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         return fightCircle(bot, packets, PChar, tick, fact, peers, *circle);
     }
-    if (!missionBcnmOn() && !(bot.mission && bot.mission->job))
+    if (!missionBcnmOn() && !(bot.mission && (bot.mission->job || bot.mission->lb)))
     {
         // The switch does not pull a bot out of a map it already walked into, and it does not talk.
         // A job-unlock battlefield is not that switch. Holy Crest still registers.
@@ -2942,6 +3114,10 @@ auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     if (lossesFull(bot, circle->bcnmId, tick))
     {
+        if (bot.mission && bot.mission->lb && bot.lbStop.empty())
+        {
+            bot.lbStop = "losses";
+        }
         bot.missionNext = bot.bcnmLossAt + kLossWindow;
         dropTrip(bot);
         return true;
@@ -2993,7 +3169,8 @@ auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     menu.kind     = ms::Kind::Bcnm;
     menu.csid     = ms::kEntryEvent;
     menu.option   = 0;
-    return talkAt(bot, packets, PChar, tick, trip.at, trip.npcId, trip.targid, menu, false);
+    // Shattering Stars opens the menu on a testimony trade. A talk does not list that fight.
+    return talkAt(bot, packets, PChar, tick, trip.at, trip.npcId, trip.targid, menu, menu.nItems > 0);
 }
 
 // A member who may enter walks the same zoneline, then followIn. Anyone else stays outside it.
@@ -3166,7 +3343,16 @@ auto walkNm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
         dropFocus(bot);
         if (!trip.farmNoted)
         {
-            ShowInfoFmt("bots: {} {} yields camp", bot.name, trip.job ? "job quest" : "mission");
+            const char* what = "mission";
+            if (trip.lb)
+            {
+                what = "limit break";
+            }
+            else if (trip.job)
+            {
+                what = "job quest";
+            }
+            ShowInfoFmt("bots: {} {} yields camp", bot.name, what);
             trip.farmNoted = true;
         }
         auto away = camp;
@@ -4754,6 +4940,12 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
+    // An open limit break owns this trip. Taking it over retargets every tick and neither walk finishes.
+    if (bot.mission && bot.mission->lb)
+    {
+        return false;
+    }
+
     if (bot.mission && !bot.mission->job)
     {
         const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
@@ -4988,7 +5180,1170 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     return runFact(bot, packets, PChar, tick, jobFactRows()[at], peers);
 }
 
+// --- limit breaks. LB1 through LB5, the Jeuno scripts, packets only. No LB6. ---
+
+auto lbFacts() -> std::array<ms::Fact, kLbFactCount>&
+{
+    static std::array<ms::Fact, kLbFactCount> rows{};
+    return rows;
+}
+
+auto lbFactAt(const std::size_t index) -> const ms::Fact*
+{
+    if (index >= kLbFactCount)
+    {
+        return nullptr;
+    }
+    return &lbFacts()[index];
+}
+
+auto capNow(const CCharEntity* PChar) -> uint8
+{
+    return PChar->jobs.genkai == 0 ? static_cast<uint8>(50) : PChar->jobs.genkai;
+}
+
+auto jeunoQuest(CCharEntity* PChar, const uint16 quest) -> uint8
+{
+    return static_cast<uint8>(charutils::getQuestStatus(PChar, 3, quest));
+}
+
+auto breakParty(const CCharEntity* PChar) -> bool
+{
+    // A cohort party, a party formParties built, or a real player in the party. One bot alone is none of those.
+    return PChar != nullptr && PChar->PParty != nullptr && PChar->PParty->members.size() >= 2;
+}
+
+auto otherJobCanLevel(const Bot& bot, const CCharEntity* PChar, const uint8 job) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    const auto cap = capNow(PChar);
+    for (const auto& step : bot.goals)
+    {
+        if (step.kind != GoalKind::Level || step.job == 0 || step.job == job || step.job >= MAX_JOBTYPE)
+        {
+            continue;
+        }
+        if ((PChar->jobs.unlocked & (1u << step.job)) == 0 || PChar->jobs.job[step.job] == 0)
+        {
+            continue;
+        }
+        if (PChar->jobs.job[step.job] >= step.level || PChar->jobs.job[step.job] >= cap)
+        {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+void noteLimitStart(Bot& bot, const uint8 number)
+{
+    if (bot.lbActive == number)
+    {
+        return;
+    }
+    bot.lbActive = number;
+    ShowInfoFmt("bots: {} starts limit break {}", bot.name, static_cast<unsigned>(number));
+}
+
+// True when this break's cap is already on the character. The quest script wrote it.
+auto noteLimitDone(Bot& bot, CCharEntity* PChar) -> bool
+{
+    if (bot.lbActive < 1 || bot.lbActive > 5 || PChar == nullptr)
+    {
+        return false;
+    }
+    static constexpr uint8 kRaise[] = { 0, 55, 60, 65, 70, 75 };
+    const auto             have     = capNow(PChar);
+    if (have < kRaise[bot.lbActive])
+    {
+        return false;
+    }
+    ShowInfoFmt("bots: {} limit break {} done (cap {})", bot.name, static_cast<unsigned>(bot.lbActive), static_cast<unsigned>(have));
+    bot.lbActive      = 0;
+    bot.lbJob         = 0;
+    bot.lbBlockLogged = 0;
+    bot.lbReason.clear();
+    bot.lbBlockUntil = {};
+    bot.lbMob        = 0;
+    bot.lbMobAt      = {};
+    if (bot.mission && bot.mission->lb)
+    {
+        dropTrip(bot);
+    }
+    return true;
+}
+
+void noteLimitBlock(Bot& bot, const uint8 number, const std::string& reason, const timer::time_point tick)
+{
+    const bool again = bot.lbBlockLogged == number && bot.lbReason == reason && tick < bot.lbBlockUntil;
+    bot.lbReason       = reason;
+    bot.lbBlockLogged  = number;
+    bot.lbBlockUntil   = tick + std::chrono::hours(1);
+    if (bot.mission && bot.mission->lb)
+    {
+        dropTrip(bot);
+    }
+    if (again)
+    {
+        return;
+    }
+    ShowInfoFmt("bots: {} limit break {} blocked ({})", bot.name, static_cast<unsigned>(number), reason);
+}
+
+// -1 when the testimony is not in the bag. Otherwise the worn count. Three uses, and the era module spends all three on one entry.
+auto testimonyUses(CCharEntity* PChar, const uint16 item) -> int
+{
+    auto* bag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
+    if (bag == nullptr)
+    {
+        return -1;
+    }
+    const auto slot = bag->SearchItem(item);
+    if (slot == ERROR_SLOTID)
+    {
+        return -1;
+    }
+    auto* held = bag->GetItem(slot);
+    if (held == nullptr)
+    {
+        return -1;
+    }
+    return held->exdata<Exdata::WornItem>().UseCount;
+}
+
+// A torn testimony is Rare, so it has to leave the bag before another can drop.
+void dropTornTestimony(CCharEntity* PChar, const uint16 item)
+{
+    auto* bag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
+    if (bag == nullptr)
+    {
+        return;
+    }
+    const auto slot = bag->SearchItem(item);
+    if (slot == ERROR_SLOTID || testimonyUses(PChar, item) < 3)
+    {
+        return;
+    }
+    charutils::DropItem(PChar, xi::Container::Inventory, slot, 1, item);
+}
+
+void forgetPiece(Bot& bot, const uint16 item)
+{
+    if (bot.wantedItem == item)
+    {
+        bot.wantedItem = 0;
+    }
+    if (bot.wantItem == item)
+    {
+        bot.wantItem = 0;
+    }
+    if (bot.farmItem == item)
+    {
+        bot.farmItem = 0;
+        bot.farmGoal = 0;
+    }
+}
+
+auto lbSlot(const std::size_t index) -> ms::Fact&
+{
+    auto& fact     = lbFacts()[index];
+    fact           = ms::Fact{};
+    fact.nation    = 255;
+    fact.mission   = 255;
+    fact.statusEq  = 255;
+    return fact;
+}
+
+void fillMaat(ms::Fact& fact, const uint16 cs, const uint32 option, const char* name)
+{
+    fact.kind   = ms::Kind::Npc;
+    fact.zone   = 243;
+    fact.npc    = 17772593u;
+    fact.x      = 10.877f;
+    fact.y      = 3.101f;
+    fact.z      = 119.468f;
+    fact.csid   = cs;
+    fact.option = option;
+    fact.name   = name;
+}
+
+void fillClick(ms::Fact& fact, const uint16 zone, const uint32 npc, const float x, const float y, const float z, const char* name)
+{
+    fact.kind  = ms::Kind::Npc;
+    fact.zone  = zone;
+    fact.npc   = npc;
+    fact.x     = x;
+    fact.y     = y;
+    fact.z     = z;
+    fact.quiet = 1;
+    fact.name  = name;
+}
+
+void armLimit(Bot& bot)
+{
+    if (!bot.mission)
+    {
+        bot.mission = MissionTrip{};
+    }
+    bot.mission->lb   = true;
+    bot.mission->job  = false;
+    bot.mission->rank = false;
+}
+
+// True when this tick is owned here. False lets combat, a shop, or the rest of think run.
+auto walkLimit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const std::size_t slot) -> bool
+{
+    auto& fact = lbFacts()[slot];
+    if (fighting(PChar) && fact.kind != ms::Kind::Nm && fact.kind != ms::Kind::Bcnm)
+    {
+        armLimit(bot);
+        return false;
+    }
+    armLimit(bot);
+    bot.lbBlockUntil  = {};
+    bot.lbReason.clear();
+    bot.lbBlockLogged = 0;
+    const std::vector<Peer> peers;
+    const auto              going = runFact(bot, packets, PChar, tick, fact, peers);
+    if (!bot.mission)
+    {
+        const auto why = bot.lbStop.empty() ? std::string("no path") : bot.lbStop;
+        bot.lbStop.clear();
+        noteLimitBlock(bot, bot.lbActive, why, tick);
+        return false;
+    }
+    return going;
+}
+
+// GetEligibleSeals reads GetMLevel. That is the live roll, and it is 0 or stale while the mob is despawned.
+// The spawn range is the check then: both ends at least 50, and not a crest-only Abyssea band.
+auto kindredRange(const CMobEntity* mob) -> bool
+{
+    if (mob->m_minLevel < 50 || mob->m_maxLevel < 50)
+    {
+        return false;
+    }
+    return !luautils::IsContentEnabled("ABYSSEA") || mob->m_minLevel < 80;
+}
+
+auto kindredSeal(const CMobEntity* mob) -> bool
+{
+    const bool up = mob->PAI != nullptr && mob->PAI->IsSpawned() && !mob->isDead();
+    if (up)
+    {
+        for (const auto drop : mob->GetEligibleSeals())
+        {
+            if (drop == 1127)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    return kindredRange(mob);
+}
+
+// A field the walk can enter. The current zone always counts. Sky, past zones, and instances do not.
+auto sealZone(const CCharEntity* PChar, const xi::ZoneId zone) -> bool
+{
+    if (PChar->getZone() == zone)
+    {
+        return true;
+    }
+    if (battlefieldMap(zone) || eventArea(zone) || afterEra(static_cast<uint16>(zone)) || !zoneLocal(zone) || static_cast<uint16>(zone) == 168)
+    {
+        return false;
+    }
+    auto* area = zoneutils::GetZone(zone);
+    if (area == nullptr)
+    {
+        return false;
+    }
+    const auto type = static_cast<uint16>(area->GetTypeMask());
+    if ((type & static_cast<uint16>(xi::ZoneType::Instanced)) != 0)
+    {
+        return false;
+    }
+    if ((type & (static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon))) == 0)
+    {
+        return false;
+    }
+    const auto past = [](const std::string_view name) {
+        return name.size() >= 2 && name.ends_with("_s");
+    };
+    if (past(xi::data::EnumTraits<xi::ZoneId>::toName(zone)) && !past(xi::data::EnumTraits<xi::ZoneId>::toName(PChar->getZone())))
+    {
+        return false;
+    }
+    return true;
+}
+
+// A loaded normal mob the server can roll a Kindred's Seal on. Not a battlefield.
+auto sealMob(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
+{
+    if (bot.lbMob != 0 && tick < bot.lbMobAt + checkGap())
+    {
+        if (auto* held = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(bot.lbMob, TYPE_MOB)); held != nullptr)
+        {
+            return held;
+        }
+    }
+    CMobEntity* best  = nullptr;
+    int         score = 100000;
+    const int   level = static_cast<int>(PChar->GetMLevel());
+    zoneutils::ForEachZone([&](CZone* zone) {
+        if (zone == nullptr)
+        {
+            return;
+        }
+        const auto id = static_cast<uint16>(zone->GetID());
+        if (battlefieldMap(static_cast<xi::ZoneId>(id)) || id == 168)
+        {
+            return;
+        }
+        zone->ForEachMob([&](CMobEntity* mob) {
+            if (mob == nullptr || mob->m_Type != xi::MobType::Normal || mob->PMaster != nullptr || !kindredSeal(mob))
+            {
+                return;
+            }
+            if (mob->m_SpawnPoint.x == 0.0f && mob->m_SpawnPoint.z == 0.0f)
+            {
+                return;
+            }
+            if (!sealZone(PChar, mob->getZone()))
+            {
+                return;
+            }
+            const int diff = static_cast<int>(mob->m_maxLevel) - level;
+            int       rank = diff < 0 ? -diff : diff;
+            // The current zone wins over a closer level match on the other side of the world.
+            if (mob->getZone() == PChar->getZone())
+            {
+                rank -= 100;
+            }
+            if (!mob->isDead() && mob->PAI != nullptr && mob->PAI->IsSpawned())
+            {
+                rank -= 5;
+            }
+            if (rank < score)
+            {
+                best  = mob;
+                score = rank;
+            }
+        });
+    });
+    if (best != nullptr)
+    {
+        bot.lbMob   = best->id;
+        bot.lbMobAt = tick;
+    }
+    return best;
+}
+
+// have: the bag already holds the piece. step: what the caller returns when it does not.
+struct Piece
+{
+    bool have{};
+    bool step{};
+};
+
+// The piece is not in the bag. The other card job levels when it still can. Otherwise the piece is bought,
+// crafted, gathered, or hunted. Kindred's Seals are not on the static drop list; the seal roll is the hunt.
+// A shop or a farm cannot travel while a mission trip is set, so the trip is dropped for that fetch.
+auto needPiece(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint8 number, const uint8 job, const uint16 item, const uint16 qty) -> Piece
+{
+    if (inventoryCount(PChar, item) >= qty)
+    {
+        forgetPiece(bot, item);
+        return { true, false };
+    }
+    if (otherJobCanLevel(bot, PChar, job))
+    {
+        bot.wantedItem = item;
+        bot.wantItem   = item;
+        if (bot.farmItem == item)
+        {
+            bot.farmItem = 0;
+            bot.farmGoal = 0;
+        }
+        noteLimitBlock(bot, number, fmt::format("missing {}", item), tick);
+        return { false, false };
+    }
+    if (item == 1127)
+    {
+        bot.wantedItem = item;
+        bot.wantItem   = item;
+        auto* mob      = sealMob(bot, PChar, tick);
+        if (mob == nullptr)
+        {
+            noteLimitBlock(bot, number, "no source", tick);
+            return { false, false };
+        }
+        auto& fact = lbSlot(76);
+        fact.kind  = ms::Kind::Nm;
+        fact.zone  = static_cast<uint16>(mob->getZone());
+        fact.npc   = mob->id;
+        fact.x     = mob->m_SpawnPoint.x;
+        fact.y     = mob->m_SpawnPoint.y;
+        fact.z     = mob->m_SpawnPoint.z;
+        fact.name  = "kindred seal";
+        return { false, walkLimit(bot, packets, PChar, tick, 76) };
+    }
+    const bool ours = bot.wantItem == item || bot.farmItem == item || bot.wantedItem == item;
+    const bool busy = ours && (bot.shop.has_value() || bot.gather.has_value() || bot.crafting.has_value() || bot.fishing.has_value() ||
+                               bot.activity == Activity::Farm || bot.activity == Activity::Gather || bot.activity == Activity::Fish ||
+                               bot.activity == Activity::Craft);
+    if (bot.mission && bot.mission->lb)
+    {
+        dropTrip(bot);
+    }
+    bot.wantedItem  = item;
+    bot.wantItem    = item;
+    bot.farmItem    = item;
+    bot.farmGoal    = qty;
+    bot.missionNext = tick + checkGap();
+    if (busy)
+    {
+        return { false, false };
+    }
+    const auto took = seekPlayerItem(bot, packets, PChar, item, qty, tick);
+    if (took < 0)
+    {
+        bot.farmItem = 0;
+        bot.farmGoal = 0;
+        noteLimitBlock(bot, number, "no source", tick);
+    }
+    return { false, false };
+}
+
+// canChangeJob refuses for a party, a fight, or being out of town. That clears on its own. It is not an hour block.
+auto jobChangeWaits(Bot& bot, CCharEntity* PChar) -> bool
+{
+    if (!settings::get<bool>("bots.JOB_CHANGE") || PChar == nullptr)
+    {
+        return false;
+    }
+    if (PChar->PParty != nullptr || PChar->isInEvent() || PChar->m_PMonstrosity != nullptr || bot.citizen || bot.gather || bot.fishing ||
+        bot.crafting || bot.activity != Activity::None)
+    {
+        return true;
+    }
+    if (PChar->isDead() || PChar->status != xi::Status::Normal)
+    {
+        return true;
+    }
+    if (PChar->PAI != nullptr && (PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr))
+    {
+        return true;
+    }
+    const bool town = PChar->loc.zone != nullptr &&
+                      ((static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0 || PChar->inMogHouse() ||
+                       PChar->loc.zone->CanUseMisc(xi::ZoneMisc::Mogmenu));
+    if (!town)
+    {
+        return true;
+    }
+    const auto minutes = settingOr<uint32>("bots.JOB_CHANGE_MINUTES", 120);
+    if (minutes == 0)
+    {
+        return false;
+    }
+    const auto played = static_cast<int32>(timer::count_seconds(PChar->GetPlayTime(true)));
+    const auto at     = PChar->getCharVar("bot-job-play");
+    return at > 0 && played < at + static_cast<int32>(minutes) * 60;
+}
+
+auto partyMateNear(const CCharEntity* PChar, const position_t& at, const float range) -> bool
+{
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member == nullptr || member == PChar || member->loc.zone == nullptr || member->getZone() != PChar->getZone())
+        {
+            continue;
+        }
+        if (distance(member->loc.p, at) <= range)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The leader walks to the Xarcabard camp and stands there. The click and the fight wait until a member arrives.
+auto holdLimitCamp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint8 number, const position_t& camp) -> bool
+{
+    if (!bot.mission)
+    {
+        bot.mission = MissionTrip{};
+    }
+    armLimit(bot);
+    bot.mission->zone = static_cast<xi::ZoneId>(112);
+    bot.mission->act  = MissionAct::Walk;
+    goTo(bot, packets, PChar, tick, 112, camp, 20.0f);
+    if (!bot.mission)
+    {
+        const auto why = bot.lbStop.empty() ? std::string("no path") : bot.lbStop;
+        bot.lbStop.clear();
+        noteLimitBlock(bot, number, why, tick);
+        return false;
+    }
+    return true;
+}
+
+// A member whose leader is on the LB2 field walk. Once the leader is fighting and this bot is close, combat assists.
+auto followLimitParty(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!settings::get<bool>("main.OLDSCHOOL_G2") || PChar->PParty == nullptr || leaderChar(PChar) == PChar)
+    {
+        return false;
+    }
+    // A job quest or a nation trip stays put. An lb follow trip is this walk.
+    if (bot.mission && !bot.mission->lb)
+    {
+        return false;
+    }
+    auto* lead    = leaderChar(PChar);
+    auto* leadBot = lead != nullptr ? missionBot(lead->id) : nullptr;
+    const bool field = lead != nullptr && lead->loc.zone != nullptr && leadBot != nullptr && leadBot->mission && leadBot->mission->lb &&
+                       leadBot->lbActive == 2 &&
+                       (static_cast<uint16>(lead->getZone()) == 112 || static_cast<uint16>(leadBot->mission->zone) == 112);
+    if (!field)
+    {
+        if (bot.mission && bot.mission->lb && bot.mission->act == MissionAct::Follow)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    const bool leadFight = lead->PAI != nullptr && (lead->PAI->IsEngaged() || lead->GetBattleTarget() != nullptr);
+    if (lead->getZone() == PChar->getZone() && distance(PChar->loc.p, lead->loc.p) <= 15.0f && (leadFight || fighting(PChar)))
+    {
+        if (bot.mission && bot.mission->act == MissionAct::Follow)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (!bot.mission)
+    {
+        bot.mission = MissionTrip{};
+    }
+    armLimit(bot);
+    bot.mission->act  = MissionAct::Follow;
+    bot.mission->zone = lead->getZone();
+    goTo(bot, packets, PChar, tick, static_cast<uint16>(lead->getZone()), lead->loc.p, 8.0f);
+    if (!bot.mission)
+    {
+        return false;
+    }
+    bot.mission->act = MissionAct::Follow;
+    return true;
+}
+
+auto limitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (noteLimitDone(bot, PChar))
+    {
+        return false;
+    }
+    // Pool bots walk when POOL_ERRANDS is on. freshStartOn forces the switch. Job PE replaces this gate.
+    const bool errand = endgameBot(bot) || settingOr<bool>("bots.POOL_ERRANDS", false) || freshStartOn();
+    if (!errand)
+    {
+        if (bot.mission && bot.mission->lb)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (bot.citizen || bot.hourglass || bot.bag)
+    {
+        return false;
+    }
+    if (withRealPlayer)
+    {
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        return false;
+    }
+    if (eventArea(PChar->getZone()))
+    {
+        if (bot.mission && bot.mission->lb)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    // A job quest owns its trip. Retargeting it onto a break clears the talk every tick.
+    if (bot.mission && bot.mission->job)
+    {
+        return false;
+    }
+    if (followLimitParty(bot, packets, PChar, tick))
+    {
+        return true;
+    }
+    if (!partyAllows(bot, PChar))
+    {
+        if (bot.mission && bot.mission->lb)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    // The planner moved on. The old break must not keep walking, or Maat follows the job just equipped.
+    if (bot.goalSteer && bot.goalKind != GoalKind::Limit && bot.goalKind != GoalKind::Maat)
+    {
+        if (bot.mission && bot.mission->lb)
+        {
+            dropTrip(bot);
+            bot.lbActive = 0;
+            bot.lbJob    = 0;
+        }
+        return false;
+    }
+    const bool walking = bot.mission && bot.mission->lb;
+    if (!walking)
+    {
+        // The hour block, and the short gap a stop, a backoff, or a piece fetch set. Starting again
+        // the next tick reprints the stop and calls seekPlayerItem every tick.
+        if (tick < bot.lbBlockUntil)
+        {
+            return false;
+        }
+        // The short gap only. A nation failure's long wait is a different step.
+        if (bot.lbActive != 0 && bot.missionNext != timer::time_point{} && tick < bot.missionNext && bot.missionNext <= tick + checkGap())
+        {
+            return false;
+        }
+    }
+    if (!goalLimitRuns(bot))
+    {
+        return false;
+    }
+
+    uint8 number = 0;
+    uint8 job    = static_cast<uint8>(PChar->GetMJob());
+    if (bot.goalSteer && bot.goalAt != 0xFF && bot.goalAt < bot.goals.size())
+    {
+        const auto& step = bot.goals[bot.goalAt];
+        if (step.kind == GoalKind::Maat)
+        {
+            number = 5;
+        }
+        else if (step.kind == GoalKind::Limit)
+        {
+            number = step.level;
+        }
+        if (number != 0 && step.job != 0)
+        {
+            job = step.job;
+        }
+    }
+    if (number == 0 && bot.mission && bot.mission->lb && bot.lbActive != 0)
+    {
+        number = bot.lbActive;
+        if (bot.lbJob != 0)
+        {
+            job = bot.lbJob;
+        }
+    }
+    if (number == 0 && !bot.goalSteer)
+    {
+        const auto cap = capNow(PChar);
+        const auto lvl = PChar->GetMLevel();
+        const auto now = static_cast<uint8>(PChar->GetMJob());
+        if (jeunoQuest(PChar, 128) == 1 || (lvl == 50 && cap == 50))
+        {
+            number = 1;
+        }
+        else if (jeunoQuest(PChar, 129) == 1 || (lvl >= 51 && cap == 55))
+        {
+            number = 2;
+        }
+        else if (jeunoQuest(PChar, 130) == 1 || (lvl >= 56 && cap == 60))
+        {
+            number = 3;
+        }
+        else if (jeunoQuest(PChar, 131) == 1 || (lvl >= 61 && cap == 65))
+        {
+            number = 4;
+        }
+        else if (now >= 1 && now <= 15 && (jeunoQuest(PChar, 132) == 1 || (lvl >= 66 && cap == 70)))
+        {
+            number = 5;
+            job    = bot.lbJob != 0 ? bot.lbJob : now;
+        }
+    }
+    if (number < 1 || number > 5)
+    {
+        return false;
+    }
+
+    if (bot.mission && !bot.mission->lb)
+    {
+        const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
+        const bool plain = bot.mission->act == MissionAct::Walk && !fighting(PChar) && !field;
+        if (!plain)
+        {
+            return false;
+        }
+        dropTrip(bot);
+    }
+
+    bot.lbJob = job;
+    if (static_cast<uint8>(PChar->GetMJob()) != job)
+    {
+        if (jobChangeWaits(bot, PChar))
+        {
+            if (bot.mission && bot.mission->lb)
+            {
+                dropTrip(bot);
+            }
+            // In a party, out of town, or mid-fight. The hour block would still be running after that clears.
+            bot.lbReason     = "job";
+            bot.lbBlockUntil = tick + checkGap();
+            return false;
+        }
+        if (!takeJob(bot, job, "limit break"))
+        {
+            noteLimitStart(bot, number);
+            noteLimitBlock(bot, number, "job", tick);
+            return false;
+        }
+    }
+    noteLimitStart(bot, number);
+
+    const auto serverCap = settings::get<uint8>("main.MAX_LEVEL");
+    static constexpr uint8 kNeedCap[] = { 0, 55, 60, 65, 70, 75 };
+    if (serverCap < kNeedCap[number])
+    {
+        noteLimitBlock(bot, number, "level cap", tick);
+        return false;
+    }
+
+    const auto status = jeunoQuest(PChar, number == 5 ? 132 : static_cast<uint16>(127 + number));
+    const auto level  = PChar->GetMLevel();
+    const auto cap    = capNow(PChar);
+
+    // In Defiant Challenge. Level exactly 50, cap exactly 50. Three ??? sets, then the trade.
+    if (number == 1)
+    {
+        if (status == 0)
+        {
+            if (level != 50 || cap != 50)
+            {
+                noteLimitBlock(bot, number, "level", tick);
+                return false;
+            }
+            fillMaat(lbSlot(0), 79, 1, "lb1 accept");
+            return walkLimit(bot, packets, PChar, tick, 0);
+        }
+        if (status != 1)
+        {
+            return false;
+        }
+        struct Crumb
+        {
+            uint16      zone;
+            uint16      item;
+            uint16      ki[3];
+            uint32      npc[3];
+            float       x[3];
+            float       y[3];
+            float       z[3];
+            const char* name;
+        };
+        static constexpr Crumb kCrumbs[] = {
+            { 197, 1089, { 2137, 2138, 2139 }, { 17584482u, 17584483u, 17584484u }, { -83.391f, 98.081f, 99.326f }, { -8.222f, -38.750f, -0.126f }, { 79.065f, -181.198f, -188.870f }, "exoray mold" },
+            { 200, 1090, { 2140, 2141, 2142 }, { 17596842u, 17596843u, 17596844u }, { -13.425f, -50.175f, -137.047f }, { 6.169f, 6.264f, 0.0f }, { 191.669f, 251.669f, 347.502f }, "bomb coal" },
+            { 195, 1088, { 2134, 2135, 2136 }, { 17576429u, 17576428u, 17576427u }, { 252.824f, 105.275f, 92.272f }, { -32.0f, -32.0f, -32.0f }, { -64.803f, 92.551f, -64.676f }, "ancient papyrus" },
+        };
+        const bool oldSchool = settings::get<bool>("main.OLDSCHOOL_G1");
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            const auto& row = kCrumbs[i];
+            if (inventoryCount(PChar, row.item) > 0)
+            {
+                forgetPiece(bot, row.item);
+                continue;
+            }
+            if (oldSchool)
+            {
+                const auto piece = needPiece(bot, packets, PChar, tick, number, job, row.item, 1);
+                if (!piece.have)
+                {
+                    return piece.step;
+                }
+                continue;
+            }
+            int have    = 0;
+            int missing = -1;
+            for (int c = 0; c < 3; ++c)
+            {
+                if (hasKi(PChar, row.ki[c]))
+                {
+                    ++have;
+                }
+                else if (missing < 0)
+                {
+                    missing = c;
+                }
+            }
+            auto* bag = PChar->getStorage(xi::Container::Inventory);
+            const auto slots = bag != nullptr ? bag->GetFreeSlotsCount() : 0;
+            if ((have >= 2) && slots == 0)
+            {
+                noteLimitBlock(bot, number, "inventory", tick);
+                return false;
+            }
+            const auto at = missing < 0 ? 0 : missing;
+            auto&      fact = lbSlot(1 + i * 3 + static_cast<std::size_t>(at));
+            fillClick(fact, row.zone, row.npc[at], row.x[at], row.y[at], row.z[at], row.name);
+            return walkLimit(bot, packets, PChar, tick, 1 + i * 3 + static_cast<std::size_t>(at));
+        }
+        auto& fact = lbSlot(10);
+        fillMaat(fact, 81, 0, "lb1 trade");
+        fact.items[0]  = 1089;
+        fact.counts[0] = 1;
+        fact.items[1]  = 1090;
+        fact.counts[1] = 1;
+        fact.items[2]  = 1088;
+        fact.counts[2] = 1;
+        fact.nItems    = 3;
+        return walkLimit(bot, packets, PChar, tick, 10);
+    }
+
+    // Atop the Highest Mountains. Cap 55, level at least 51. Three ??? in Xarcabard.
+    if (number == 2)
+    {
+        if (status == 0)
+        {
+            if (level < 51 || cap != 55)
+            {
+                noteLimitBlock(bot, number, "level", tick);
+                return false;
+            }
+            fillMaat(lbSlot(11), 82, 1, "lb2 accept");
+            return walkLimit(bot, packets, PChar, tick, 11);
+        }
+        if (status != 1)
+        {
+            return false;
+        }
+        struct Bore
+        {
+            uint32      mob;
+            uint32      npc;
+            float       x;
+            float       y;
+            float       z;
+            uint16      ki;
+            const char* name;
+        };
+        static constexpr Bore kBore[] = {
+            { 17236204u, 17236312u, 338.797f, -28.185f, 381.323f, 222, "round frigicite" },
+            { 17236203u, 17236313u, 578.489f, -8.228f, 300.138f, 223, "square frigicite" },
+            { 17236202u, 17236314u, -18.827f, -24.172f, -501.646f, 224, "triangular frigicite" },
+        };
+        const bool oldSchool = settings::get<bool>("main.OLDSCHOOL_G2");
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            if (hasKi(PChar, kBore[i].ki))
+            {
+                continue;
+            }
+            if (oldSchool)
+            {
+                // Before the click and before the fight. members.size() is not the party standing at the NM.
+                if (!breakParty(PChar))
+                {
+                    noteLimitBlock(bot, number, "party", tick);
+                    return false;
+                }
+                if (mobAlive(kBore[i].mob) != nullptr)
+                {
+                    if (PChar->PParty != nullptr && leaderChar(PChar) != PChar)
+                    {
+                        return false;
+                    }
+                    const auto camp = spotAt(kBore[i].x, kBore[i].y, kBore[i].z);
+                    if (static_cast<uint16>(PChar->getZone()) != 112 || distance(PChar->loc.p, camp) > 20.0f || !partyMateNear(PChar, camp, 30.0f))
+                    {
+                        return holdLimitCamp(bot, packets, PChar, tick, number, camp);
+                    }
+                    auto& fact = lbSlot(15 + i);
+                    fact.kind  = ms::Kind::Nm;
+                    fact.zone  = 112;
+                    fact.npc   = kBore[i].mob;
+                    fact.x     = kBore[i].x;
+                    fact.y     = kBore[i].y;
+                    fact.z     = kBore[i].z;
+                    fact.name  = kBore[i].name;
+                    return walkLimit(bot, packets, PChar, tick, 15 + i);
+                }
+            }
+            auto& fact = lbSlot(12 + i);
+            fillClick(fact, 112, kBore[i].npc, kBore[i].x, kBore[i].y, kBore[i].z, kBore[i].name);
+            return walkLimit(bot, packets, PChar, tick, 12 + i);
+        }
+        fillMaat(lbSlot(18), 84, 0, "lb2 done");
+        return walkLimit(bot, packets, PChar, tick, 18);
+    }
+
+    // Whence Blows the Wind. Cap 60, level at least 56. Three crest ???.
+    if (number == 3)
+    {
+        if (status == 0)
+        {
+            if (level < 56 || cap != 60)
+            {
+                noteLimitBlock(bot, number, "level", tick);
+                return false;
+            }
+            fillMaat(lbSlot(19), 85, 1, "lb3 accept");
+            return walkLimit(bot, packets, PChar, tick, 19);
+        }
+        if (status != 1)
+        {
+            return false;
+        }
+        struct Crest
+        {
+            uint16      zone;
+            uint32      npc;
+            float       x;
+            float       y;
+            float       z;
+            uint16      ki;
+            const char* name;
+        };
+        static constexpr Crest kCrests[] = {
+            { 150, 17391852u, 167.836f, -2.066f, -21.340f, 336, "orcish crest" },
+            { 148, 17383483u, 259.918f, 39.802f, 79.468f, 337, "quadav crest" },
+            { 151, 17396216u, -100.536f, -63.197f, 60.287f, 338, "yagudo crest" },
+        };
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            if (hasKi(PChar, kCrests[i].ki))
+            {
+                continue;
+            }
+            auto& fact = lbSlot(20 + i);
+            fillClick(fact, kCrests[i].zone, kCrests[i].npc, kCrests[i].x, kCrests[i].y, kCrests[i].z, kCrests[i].name);
+            return walkLimit(bot, packets, PChar, tick, 20 + i);
+        }
+        fillMaat(lbSlot(23), 87, 0, "lb3 done");
+        return walkLimit(bot, packets, PChar, tick, 23);
+    }
+
+    // Riding on the Clouds. Cap 65, level at least 61. The script picks one NPC in each nation. One Kindred's Seal each.
+    if (number == 4)
+    {
+        if (status == 0)
+        {
+            if (level < 61 || cap != 65)
+            {
+                noteLimitBlock(bot, number, "level", tick);
+                return false;
+            }
+            fillMaat(lbSlot(24), 88, 1, "lb4 accept");
+            return walkLimit(bot, packets, PChar, tick, 24);
+        }
+        if (status != 1)
+        {
+            return false;
+        }
+        struct Stone
+        {
+            const char* var;
+            uint16      ki;
+            const char* name;
+        };
+        static constexpr Stone kStones[] = {
+            { "Quest[3][131]npcSandoria", 467, "scowling stone" },
+            { "Quest[3][131]npcBastok", 466, "smiling stone" },
+            { "Quest[3][131]npcWindurst", 469, "spirited stone" },
+            { "Quest[3][131]npcOtherlands", 468, "somber stone" },
+        };
+        struct Npc
+        {
+            uint16 zone;
+            uint32 id;
+            float  x;
+            float  y;
+            float  z;
+        };
+        static constexpr Npc kNpcs[4][8] = {
+            {
+                { 230, 17719326u, -74.159f, 0.687f, -8.425f },   { 230, 17719322u, -189.033f, -2.949f, 99.154f },
+                { 231, 17723517u, -161.845f, 0.0f, 89.975f },    { 231, 17723551u, 35.118f, -0.199f, 60.354f },
+                { 232, 17727554u, -19.150f, -8.0f, -129.728f },  { 232, 17727504u, -10.633f, -8.0f, -122.199f },
+                { 232, 17727565u, -19.298f, -4.0f, -74.169f },   { 232, 17727508u, 71.360f, -8.102f, -73.724f },
+            },
+            {
+                { 234, 17735718u, 73.458f, -0.047f, 34.724f },    { 235, 17739781u, -317.829f, -15.948f, -177.375f },
+                { 235, 17739813u, -90.197f, -4.302f, -108.509f }, { 236, 17743910u, 48.350f, -6.872f, 69.181f },
+                { 236, 17743936u, -159.641f, -10.535f, 16.276f }, { 237, 17748013u, 66.865f, -13.999f, -4.562f },
+                { 237, 17748012u, -26.263f, -10.0f, -3.596f },    { 237, 17747992u, 59.959f, -16.390f, -42.321f },
+            },
+            {
+                { 238, 17752124u, 132.891f, -5.749f, 162.510f },  { 238, 17752148u, -246.916f, -5.314f, -308.059f },
+                { 238, 17752111u, 13.048f, -4.711f, -157.394f },  { 239, 17756193u, -121.688f, -5.500f, 122.428f },
+                { 240, 17760344u, -1.299f, -6.0f, 186.699f },     { 241, 17764373u, -9.581f, -2.750f, -26.062f },
+                { 241, 17764370u, 109.383f, -4.999f, -25.925f },  { 242, 17768467u, 2.050f, 0.0f, 32.400f },
+            },
+            {
+                { 248, 17793051u, 12.578f, -7.287f, -7.576f },    { 248, 17793063u, 37.940f, -14.558f, 81.159f },
+                { 248, 17793049u, 25.606f, -6.558f, 4.254f },     { 248, 17793048u, -17.741f, -7.287f, 11.232f },
+                { 249, 17797132u, -37.624f, -16.050f, 75.681f },  { 249, 17797136u, -77.916f, -24.624f, 27.983f },
+                { 249, 17797146u, -28.457f, -8.0f, 40.851f },     { 249, 17797151u, -13.545f, -15.880f, 58.618f },
+            },
+        };
+        for (std::size_t i = 0; i < 4; ++i)
+        {
+            if (hasKi(PChar, kStones[i].ki))
+            {
+                continue;
+            }
+            const auto which = PChar->getCharVar(kStones[i].var);
+            if (which < 0 || which > 7)
+            {
+                noteLimitBlock(bot, number, "no path", tick);
+                return false;
+            }
+            if (inventoryCount(PChar, 1127) < 1)
+            {
+                const auto piece = needPiece(bot, packets, PChar, tick, number, job, 1127, 1);
+                if (!piece.have)
+                {
+                    return piece.step;
+                }
+            }
+            const auto& npc  = kNpcs[i][which];
+            const auto  slot = 25 + i * 8 + static_cast<std::size_t>(which);
+            auto&       fact = lbSlot(slot);
+            fact.kind        = ms::Kind::Npc;
+            fact.zone        = npc.zone;
+            fact.npc         = npc.id;
+            fact.x           = npc.x;
+            fact.y           = npc.y;
+            fact.z           = npc.z;
+            fact.items[0]    = 1127;
+            fact.counts[0]   = 1;
+            fact.nItems      = 1;
+            fact.quiet       = 1;
+            fact.name        = kStones[i].name;
+            return walkLimit(bot, packets, PChar, tick, slot);
+        }
+        fillMaat(lbSlot(57), 90, 0, "lb4 done");
+        return walkLimit(bot, packets, PChar, tick, 57);
+    }
+
+    // Shattering Stars. Old jobs only, level at least 66, cap exactly 70. The battlefield allows one player.
+    if (job < 1 || job > 15)
+    {
+        noteLimitBlock(bot, number, "main job", tick);
+        return false;
+    }
+    if (status == 0)
+    {
+        if (level < 66 || cap != 70)
+        {
+            noteLimitBlock(bot, number, "level", tick);
+            return false;
+        }
+        fillMaat(lbSlot(58), 92, 0, "lb5 accept");
+        return walkLimit(bot, packets, PChar, tick, 58);
+    }
+    if (status != 1)
+    {
+        return false;
+    }
+    if (PChar->PBattlefield == nullptr && PChar->getCharVar("Quest[3][132]Prog") >= 1)
+    {
+        fillMaat(lbSlot(75), 93, 0, "lb5 done");
+        return walkLimit(bot, packets, PChar, tick, 75);
+    }
+    const auto  testimony = static_cast<uint16>(1426 + job - 1);
+    const auto* circle    = maatCircle(job);
+    if (circle == nullptr)
+    {
+        noteLimitBlock(bot, number, "main job", tick);
+        return false;
+    }
+    if (PChar->PBattlefield == nullptr && PChar->getCharVar("Quest[3][132]Prog") < 1)
+    {
+        if (testimonyUses(PChar, testimony) >= 3)
+        {
+            dropTornTestimony(PChar, testimony);
+        }
+        const auto uses = testimonyUses(PChar, testimony);
+        if (uses < 0 || uses >= 3)
+        {
+            const auto piece = needPiece(bot, packets, PChar, tick, number, job, testimony, 1);
+            if (!piece.have)
+            {
+                return piece.step;
+            }
+        }
+        // Option 1 is the quest teleport. A later trade still offers it while Prog is 0, including after a loss outside.
+        // Chamber of Oracles has no parent line, so this option is the move in. goTo would be a grant.
+        if (static_cast<uint16>(PChar->getZone()) != circle->zone)
+        {
+            if (zoning(PChar))
+            {
+                armLimit(bot);
+                return true;
+            }
+            auto& fact     = lbSlot(59);
+            fillMaat(fact, 64, 1, "lb5 testimony");
+            fact.items[0]  = testimony;
+            fact.counts[0] = 1;
+            fact.nItems    = 1;
+            return walkLimit(bot, packets, PChar, tick, 59);
+        }
+    }
+    auto& fact   = lbSlot(59 + job);
+    fact.kind    = ms::Kind::Bcnm;
+    fact.nation  = 255;
+    fact.mission = job;
+    fact.zone    = circle->zone;
+    fact.npc     = circle->entry;
+    fact.x       = circle->ex;
+    fact.y       = circle->ey;
+    fact.z       = circle->ez;
+    fact.items[0]  = testimony;
+    fact.counts[0] = 1;
+    fact.nItems    = 1;
+    fact.name      = "maat";
+    return walkLimit(bot, packets, PChar, tick, 59 + job);
+}
+
 } // namespace
+
+auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+{
+    if (!limitBreaksOn())
+    {
+        return false;
+    }
+    return limitBreak(bot, packets, PChar, withRealPlayer, tick);
+}
 
 void dropMissionTrip(Bot& bot)
 {

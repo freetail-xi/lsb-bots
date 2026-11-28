@@ -3,7 +3,8 @@
 // unlocks, the genkai breaks, then those jobs' levels. One current goal, and the call
 // is code that already exists (takeJob, the job runner, the mission runner, the activity roll).
 // A step with no runner is blocked for an hour, logged once, and the next goal that can
-// still be done becomes current. Nothing here fights, shops, talks, teleports, or grants.
+// still be done becomes current. Limit breaks walk when LIMIT_BREAKS is on (FRESH_START
+// forces that). Nothing here fights, shops, talks, teleports, or grants.
 //
 
 #include "bots.h"
@@ -16,6 +17,7 @@
 #include "map/entities/char_entity.h"
 #include "map/item_container.h"
 #include "map/items.h"
+#include "map/utils/charutils.h"
 
 #include <array>
 #include <cctype>
@@ -227,11 +229,55 @@ auto jobOpen(const CCharEntity* PChar, const uint8 job) -> bool
     return job > 0 && job < MAX_JOBTYPE && (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;
 }
 
-// PLD through SMN have rows in ju::kSteps. The seven after that, and the subjob quest, and the
-// limit breaks, do not. A pool bot is not walked by onJobUnlock either.
+// PLD through SMN have rows in ju::kSteps. The seven after that, and the subjob quest, do not.
+// Limit breaks walk when LIMIT_BREAKS is on. A pool bot is not walked by onJobUnlock either.
 auto unlockHasRunner(const Bot& bot, const uint8 job) -> bool
 {
     return job >= 7 && job <= 15 && endgameBot(bot);
+}
+
+// Jeuno quest log 3. LB1-LB4 are quests 128-131. Maat is 132. Accepted means the break is already underway.
+auto limitQuestAccepted(const CCharEntity* PChar, const uint8 number) -> bool
+{
+    if (PChar == nullptr || number < 1 || number > 5)
+    {
+        return false;
+    }
+    const auto quest = static_cast<uint16>(number == 5 ? 132 : 127 + number);
+    return charutils::getQuestStatus(const_cast<CCharEntity*>(PChar), 3, quest) == 1;
+}
+
+// The script's accept check. An accepted quest stays ready so a fetch already started is finished.
+// LB1 is level exactly 50 and cap exactly 50. Maat is an old job, level at least 66, cap exactly 70.
+auto limitReady(const CCharEntity* PChar, const GoalStep& step) -> bool
+{
+    if (PChar == nullptr || step.job == 0 || step.job >= MAX_JOBTYPE)
+    {
+        return false;
+    }
+    const auto number = step.kind == GoalKind::Maat ? static_cast<uint8>(5) : step.level;
+    if (limitQuestAccepted(PChar, number))
+    {
+        return true;
+    }
+    const auto cap = genkaiOf(PChar);
+    const auto lvl = PChar->jobs.job[step.job];
+    if (step.kind == GoalKind::Limit)
+    {
+        switch (step.level)
+        {
+            case 1: return lvl == 50 && cap == 50;
+            case 2: return lvl >= 51 && cap == 55;
+            case 3: return lvl >= 56 && cap == 60;
+            case 4: return lvl >= 61 && cap == 65;
+            default: return false;
+        }
+    }
+    if (step.kind == GoalKind::Maat)
+    {
+        return step.job <= 15 && lvl >= 66 && cap == 70;
+    }
+    return false;
 }
 
 auto stepDone(const CCharEntity* PChar, const GoalStep& step) -> bool
@@ -271,9 +317,11 @@ auto missingRunner(const Bot& bot, const GoalStep& step) -> bool
     switch (step.kind)
     {
         case GoalKind::Subjob:
+            return true;
         case GoalKind::Limit:
         case GoalKind::Maat:
-            return true;
+            // Pool bots walk these when POOL_ERRANDS is on. freshStartOn forces the switch. Job PE replaces the gate.
+            return !limitBreaksOn() || !(endgameBot(bot) || settingOr<bool>("bots.POOL_ERRANDS", false) || freshStartOn());
         case GoalKind::Unlock:
             return !unlockHasRunner(bot, step.job);
         default:
@@ -627,6 +675,31 @@ auto chooseGoal(Bot& bot, CCharEntity* PChar, const timer::time_point tick, cons
             blockStep(bot, step, fmt::format("not built yet: {}", goalLabel(step)), tick + std::chrono::hours(1));
             continue;
         }
+        if (limitBreaksOn() && (step.kind == GoalKind::Limit || step.kind == GoalKind::Maat))
+        {
+            // The script refuses Maat for the jobs after SMN. LB1 refuses anyone who walked past 50.
+            if (step.kind == GoalKind::Maat && step.job > 15)
+            {
+                blockStep(bot, step, "main job", tick + std::chrono::hours(1));
+                continue;
+            }
+            if (step.kind == GoalKind::Limit && step.level == 1 && genkaiOf(PChar) == 50 && step.job < MAX_JOBTYPE &&
+                PChar->jobs.job[step.job] > 50 && !limitQuestAccepted(PChar, 1))
+            {
+                blockStep(bot, step, "level", tick + std::chrono::hours(1));
+                continue;
+            }
+            if (!limitReady(PChar, step))
+            {
+                continue;
+            }
+            // A party fight, or a piece that is not in the bag, waits an hour. The other card job levels.
+            if (tick < bot.lbBlockUntil)
+            {
+                blockStep(bot, step, bot.lbReason.empty() ? std::string("limit break") : bot.lbReason, bot.lbBlockUntil);
+                continue;
+            }
+        }
         if (step.kind == GoalKind::Level && !canLevel(PChar, step))
         {
             continue;
@@ -781,7 +854,7 @@ void pursueGoalJob(Bot& bot)
     }
     uint8       job    = 0;
     const char* reason = "goal";
-    if (bot.goalKind == GoalKind::Level && bot.goalJob != 0)
+    if ((bot.goalKind == GoalKind::Level || bot.goalKind == GoalKind::Limit || bot.goalKind == GoalKind::Maat) && bot.goalJob != 0)
     {
         job = bot.goalJob;
     }
@@ -813,6 +886,16 @@ auto goalUnlockRuns(const Bot& bot) -> bool
         return true;
     }
     return bot.goalKind == GoalKind::Unlock;
+}
+
+auto goalLimitRuns(const Bot& bot) -> bool
+{
+    if (!bot.goalSteer)
+    {
+        return true;
+    }
+    // A leftover lb trip is not the current goal. limitBreak drops it.
+    return bot.goalKind == GoalKind::Limit || bot.goalKind == GoalKind::Maat;
 }
 
 auto goalMissionRuns(const Bot& bot) -> bool
