@@ -125,7 +125,7 @@ auto entryHolder(const uint8 cohort, std::vector<Bot>& online) -> Bot*
     Bot* sea   = nullptr;
     for (auto& bot : online)
     {
-        if (botCohort(bot) != cohort)
+        if (botCohort(bot) != cohort || bot.leaving)
         {
             continue;
         }
@@ -342,7 +342,7 @@ auto endRuns(const uint8 cohort, std::vector<Bot>& online, PacketSystem& packets
     std::map<uint32, Snap> snaps;
     for (auto& bot : online)
     {
-        if (botCohort(bot) != cohort)
+        if (botCohort(bot) != cohort || bot.leaving)
         {
             continue;
         }
@@ -417,7 +417,7 @@ auto otherCohortReady(const uint8 cohort, std::vector<Bot>& online) -> bool
     for (auto& bot : online)
     {
         const auto theirs = botCohort(bot);
-        if (theirs == 0 || theirs == cohort)
+        if (theirs == 0 || theirs == cohort || bot.leaving)
         {
             continue;
         }
@@ -497,7 +497,7 @@ void formAlliance(const uint8 cohort, Bot& holder, std::vector<Bot>& online, Pac
     std::vector<Candidate> candidates;
     for (auto& bot : online)
     {
-        if (&bot == &holder || botCohort(bot) != cohort)
+        if (&bot == &holder || bot.leaving || botCohort(bot) != cohort)
         {
             continue;
         }

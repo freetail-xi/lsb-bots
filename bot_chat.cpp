@@ -1605,7 +1605,7 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         std::vector<Listener> listeners;
         for (const auto& [charId, heard] : line->second)
         {
-            if (const auto bot = std::ranges::find(online, charId, &Bot::charId); bot != online.end() && bot->entity() != nullptr)
+            if (const auto bot = std::ranges::find(online, charId, &Bot::charId); bot != online.end() && !bot->leaving && bot->entity() != nullptr)
             {
                 listeners.push_back(Listener{ &*bot, heard });
             }
@@ -1653,6 +1653,11 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 
     for (auto& bot : online)
     {
+        if (bot.leaving)
+        {
+            bot.heard.clear();
+            continue;
+        }
         for (auto& heard : bot.heard)
         {
             if (heard.from.empty() || heard.from == bot.name || isCallout(heard.from, heard.text))
@@ -2231,7 +2236,7 @@ auto queueJpInvite(std::vector<Bot>& online, Bot& asked, const std::string& play
 
     // Own party first, when it has a free slot. Zoning still does not count. An event zone does:
     // only a handoff target is skipped for standing in one.
-    if (askedLeader != nullptr && jpOpenSlots(*askedLeader, true) > 0)
+    if (askedLeader != nullptr && !askedLeader->leaving && jpOpenSlots(*askedLeader, true) > 0)
     {
         queueOn(online, *askedLeader, player, false);
         return JpInvitePlan{ true, false };
@@ -2241,7 +2246,7 @@ auto queueJpInvite(std::vector<Bot>& online, Bot& asked, const std::string& play
     int  slots = 0;
     for (auto& bot : online)
     {
-        if (askedLeader != nullptr && bot.charId == askedLeader->charId)
+        if (bot.leaving || (askedLeader != nullptr && bot.charId == askedLeader->charId))
         {
             continue;
         }
@@ -2598,7 +2603,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
             std::vector<Bot*> wearers;
             for (auto& bot : online)
             {
-                if (offersPearls(bot) && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
+                if (offersPearls(bot) && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
                 {
                     wearers.push_back(&bot);
                 }
@@ -2616,7 +2621,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                 std::vector<Bot*> wearers;
                 for (auto& bot : online)
                 {
-                    if (offersKeystone(bot) && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
+                    if (offersKeystone(bot) && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
                     {
                         wearers.push_back(&bot);
                     }
@@ -2640,7 +2645,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                 std::vector<Bot*> wearers;
                 for (auto& bot : online)
                 {
-                    if (offersYamato(bot) && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead() && bot.charId != spoke)
+                    if (offersYamato(bot) && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead() && bot.charId != spoke)
                     {
                         wearers.push_back(&bot);
                     }
@@ -2670,7 +2675,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                 std::vector<Bot*> wearers;
                 for (auto& bot : online)
                 {
-                    if (offersFamiglia(bot) && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
+                    if (offersFamiglia(bot) && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
                     {
                         wearers.push_back(&bot);
                     }
@@ -2694,7 +2699,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                 std::vector<Bot*> wearers;
                 for (auto& bot : online)
                 {
-                    if (offersHarem(bot) && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead() && bot.charId != spoke)
+                    if (offersHarem(bot) && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead() && bot.charId != spoke)
                     {
                         wearers.push_back(&bot);
                     }
@@ -2719,7 +2724,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
     for (auto& bot : online)
     {
         auto* PChar = bot.entity();
-        if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->isDead() || bot.citizen)
+        if (bot.leaving || PChar == nullptr || PChar->loc.zone == nullptr || PChar->isDead() || bot.citizen)
         {
             continue;
         }
@@ -2829,7 +2834,7 @@ void deliverChat(std::vector<Bot>& online, PacketSystem& packets)
     for (const auto& reply : due)
     {
         const auto bot = std::ranges::find(online, reply.charId, &Bot::charId);
-        if (bot != online.end() && bot->entity() != nullptr && bot->entity()->loc.zone != nullptr)
+        if (bot != online.end() && !bot->leaving && bot->entity() != nullptr && bot->entity()->loc.zone != nullptr)
         {
             if (say(*bot, packets, reply) && !reply.to.empty())
             {
@@ -3019,7 +3024,7 @@ auto passJpInvite(std::vector<Bot>& online, Bot& from, const std::string& player
     int  slots = 0;
     for (auto& bot : online)
     {
-        if (bot.charId == from.charId)
+        if (bot.leaving || bot.charId == from.charId)
         {
             continue;
         }

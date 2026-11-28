@@ -457,7 +457,7 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
 void retryCohortPearl(Bot& bot, sol::state& lua)
 {
     auto* PChar = bot.entity();
-    if (PChar == nullptr || charZoning(PChar))
+    if (bot.leaving || PChar == nullptr || charZoning(PChar))
     {
         return;
     }
