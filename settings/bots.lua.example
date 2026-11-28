@@ -50,6 +50,10 @@ xi.settings.bots =
     -- job can cast and does not know is a scroll from the vendor that sells it, or a drop
     -- when no vendor does. FRESH_START forces this on. Blue magic is not a scroll.
     NATURAL_MAGIC  = false,
+    -- While NATURAL_MAGIC is on, a Blue Mage learns a spell by killing a mob that used it
+    -- and sets the spells it has learned. true is the default even when this line is absent.
+    -- false leaves the "waits on a mob" line and does not hunt or set blue spells.
+    BLUE_LEARN     = true,
     -- Maat's limit breaks, LB1 through LB5 (In Defiant Challenge through Shattering Stars).
     -- false: nothing in that walk runs. The planner still lists the breaks and logs them not built yet.
     -- FRESH_START forces this on. It does not change MAX_LEVEL, and it does not walk LB6 or higher.

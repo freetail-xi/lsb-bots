@@ -1140,11 +1140,56 @@ inline auto goalsOn() -> bool
 
 // Skills rise only from use, and a spell the job can cast is learned from its scroll.
 // false leaves prepare's skill cap, spell grant, blue magic, and Corsair rolls as they are.
-// FRESH_START forces this on.
+// FRESH_START forces this on. Blue magic is not a scroll: BLUE_LEARN (default true) hunts a mob for it.
 inline auto naturalMagicOn() -> bool
 {
     return freshStartOn() || settingOr<bool>("bots.NATURAL_MAGIC", false);
 }
+
+// A Blue Mage learns a spell by defeating a mob that used it, the same roll the server already makes.
+// No effect unless NATURAL_MAGIC is on. Default true, so a missing key still hunts. false keeps the
+// "waits on a mob" line and does not set spells.
+inline auto blueLearnOn() -> bool
+{
+    return naturalMagicOn() && settingOr<bool>("bots.BLUE_LEARN", true);
+}
+
+// What a Blue Mage sets next, once it has learned the spell. The level is the BLU job level.
+enum class BlueRole : uint8
+{
+    Cure = 0,
+    Damage,
+    Buff,
+};
+
+struct BluePlan
+{
+    uint16   spell;
+    uint8    level;
+    BlueRole role;
+};
+
+inline constexpr std::array<BluePlan, 19> kBluePlan{ {
+    { 549, 1, BlueRole::Cure },    // Pollen
+    { 551, 4, BlueRole::Damage },  // Power Attack
+    { 547, 8, BlueRole::Buff },    // Cocoon
+    { 517, 8, BlueRole::Buff },    // Metallic Body
+    { 623, 12, BlueRole::Damage }, // Head Butt
+    { 581, 16, BlueRole::Cure },   // Healing Breeze
+    { 584, 16, BlueRole::Buff },   // Sheep Song
+    { 529, 18, BlueRole::Damage }, // Bludgeon
+    { 587, 20, BlueRole::Damage }, // Claw Cyclone
+    { 519, 26, BlueRole::Damage }, // Screwdriver
+    { 578, 30, BlueRole::Cure },   // Wild Carrot
+    { 572, 32, BlueRole::Damage }, // Sound Blast
+    { 522, 34, BlueRole::Damage }, // Death Ray
+    { 569, 38, BlueRole::Damage }, // Jet Stream
+    { 545, 48, BlueRole::Damage }, // Sickle Slash
+    { 530, 48, BlueRole::Buff },   // Refueling
+    { 593, 58, BlueRole::Cure },   // Magic Fruit
+    { 641, 69, BlueRole::Damage }, // Hysteric Barrage
+    { 611, 72, BlueRole::Damage }, // Disseverment
+} };
 
 // Maat's quests, LB1 through LB5. false: no break is walked, and the planner still marks those
 // goals not built yet. FRESH_START forces this on. It does not change main.MAX_LEVEL. There is no LB6.
@@ -2150,6 +2195,19 @@ struct Bot
     uint16                      scrollNoted{};   // spell already logged as a scroll want
     timer::time_point           scrollNotedAt{};
     bool                        blueMagicNoted{}; // the blue-magic wait line has been logged for this job
+    uint16                      blueSpell{};      // the spell this hunt is for. 0 when the bot is not hunting one
+    uint16                      blueSkill{};      // that spell's mob skill, so a live mob can be recognised
+    uint16                      blueFamily{};     // family the hunt is standing on
+    uint16                      blueNoted{};      // spell already logged as a blue want
+    uint16                      blueNotedZone{};
+    uint16                      blueNotedFamily{};
+    uint8                       blueSetLevel{};   // main level the set was last planned at. 0 plans again
+    bool                        blueDirty{};      // a blue spell was just learned; the set is planned again
+    bool                        blueSeeded{};     // spells already known were recorded, so they are not logged as learns
+    timer::time_point           blueCheck{};      // next look at which blue spells are known
+    timer::time_point           blueRest{};       // after a blue hunt stops without learning, no new one before this
+    timer::time_point           bluePlanAt{};     // party camp look, and the retry when activities are off
+    std::array<uint64_t, 16>    blueKnown{};      // spell ids already known. 1024 bits
     uint8                       emoteBack{};     // an emote to answer a player's with, once emoteAt comes
     uint32                      emoteTo{};
     timer::time_point           emoteAt{};
@@ -3419,6 +3477,7 @@ void retryCohortPearl(Bot& bot, sol::state& lua); // census: one more handout if
 auto nextGearBuy(CCharEntity* PChar) -> uint16; // first planned piece it does not hold; the ammo slot is a separate bid
 void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out); // 16 slots. PLAYER_ITEMS applies skips and a no-ammo ranged weapon
 void prepare(Bot& bot, sol::state& lua);
+void equipLearnedBlue(Bot& bot, CCharEntity* PChar); // learned blue spells only, within set points and level
 void notePrepareRun(bool fromRegear, bool fromLevel, const char* why); // one prepare that just started
 void reportPrepareRuns();                                              // minute line, then the counters clear
 void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // PLAYER_ITEMS: client equip packet, then save

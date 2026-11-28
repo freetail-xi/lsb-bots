@@ -65,7 +65,12 @@
 #include "map/party.h"
 #include "map/treasure_pool.h"
 #include "map/spell.h"
+#include "map/blue_spell.h"
 #include "map/status_effect_container.h"
+#include "map/utils/battleutils.h"
+#include "data/enums/mob_mod.h"
+
+#include <fstream>
 #include "map/map_engine.h"
 #include "map/items.h"
 #include "map/items/item_weapon.h"
@@ -3685,6 +3690,15 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
     bot.activityCamp = 0xFFFF;
     bot.farmItem     = 0;
     bot.farmGoal     = 0;
+    // Learned is the stop that may pick the next spell at once. Any other stop waits, so a hunt
+    // that cannot begin does not start again on this same tick.
+    if (bot.blueSpell != 0 && std::string_view(reason) != "learned")
+    {
+        bot.blueRest = tick + std::chrono::minutes(15);
+    }
+    bot.blueSpell    = 0;
+    bot.blueSkill    = 0;
+    bot.blueFamily   = 0;
     bot.bazaar.reset();
     bot.auction.reset();
     if (which == Activity::Fish || which == Activity::Craft || which == Activity::Gather)
@@ -5547,6 +5561,857 @@ auto soloOutsideGather(const Bot& bot, const CCharEntity* PChar, const xi::ZoneI
     return !partyMeetZone(zone, meet);
 }
 
+// Packet and script names for one template. A suffix match needs both, the way matchesToken does.
+struct BlueMobName
+{
+    std::string packet;
+    std::string script;
+};
+
+// One place a loaded mob teaches a blue spell. Built from the mobs this process has loaded.
+// names keeps every distinct template in the band, not only the first.
+struct BlueDen
+{
+    uint16     spell{};
+    uint16     skill{};
+    uint16     family{};
+    xi::ZoneId zone{};
+    uint8      minLevel{};
+    uint8      maxLevel{};
+    position_t pos{};
+    std::vector<BlueMobName> names;
+    std::string              familyName;
+};
+
+struct BlueIndex
+{
+    bool                                      ready{ false };
+    std::size_t                               zones{ 0 };
+    timer::time_point                         built{};
+    std::unordered_map<uint16, std::vector<BlueDen>> bySpell;
+};
+
+auto blueBitOn(const Bot& bot, const uint16 id) -> bool
+{
+    return id < 1024 && (bot.blueKnown[id >> 6] & (uint64_t{ 1 } << (id & 63))) != 0;
+}
+
+void blueBitSet(Bot& bot, const uint16 id)
+{
+    if (id < 1024)
+    {
+        bot.blueKnown[id >> 6] |= uint64_t{ 1 } << (id & 63);
+    }
+}
+
+// "BEE" / "sea_monk" -> "Bee" / "Sea Monk". The enum file is the family's name.
+auto bluePrettyKey(std::string raw) -> std::string
+{
+    for (char& c : raw)
+    {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return prettyName(raw);
+}
+
+auto blueFamilyNames() -> const std::unordered_map<uint16, std::string>&
+{
+    static std::unordered_map<uint16, std::string> names;
+    static bool                                    tried = false;
+    if (tried)
+    {
+        return names;
+    }
+    tried = true;
+    std::ifstream in("scripts/enum/mob_family.codegen.lua");
+    if (!in)
+    {
+        return names;
+    }
+    std::string line;
+    while (std::getline(in, line))
+    {
+        const auto eq = line.find('=');
+        if (eq == std::string::npos)
+        {
+            continue;
+        }
+        auto num = eq + 1;
+        while (num < line.size() && std::isspace(static_cast<unsigned char>(line[num])))
+        {
+            ++num;
+        }
+        if (num >= line.size() || !std::isdigit(static_cast<unsigned char>(line[num])))
+        {
+            continue;
+        }
+        unsigned id = 0;
+        for (; num < line.size() && std::isdigit(static_cast<unsigned char>(line[num])); ++num)
+        {
+            id = id * 10u + static_cast<unsigned>(line[num] - '0');
+        }
+        if (id == 0 || id > 65535)
+        {
+            continue;
+        }
+        auto end = eq;
+        while (end > 0 && std::isspace(static_cast<unsigned char>(line[end - 1])))
+        {
+            --end;
+        }
+        auto start = end;
+        while (start > 0 && (std::isalnum(static_cast<unsigned char>(line[start - 1])) || line[start - 1] == '_'))
+        {
+            --start;
+        }
+        if (start == end)
+        {
+            continue;
+        }
+        auto raw = line.substr(start, end - start);
+        if (raw == "UNCLASSIFIED" || raw.find_first_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos)
+        {
+            continue;
+        }
+        names.try_emplace(static_cast<uint16>(id), bluePrettyKey(std::move(raw)));
+    }
+    return names;
+}
+
+// Skill-list title, used when the family enum cannot be read. "CureRabbit" becomes "Cure Rabbit".
+auto blueListLabel(std::string name) -> std::string
+{
+    std::string spaced;
+    spaced.reserve(name.size() + 4);
+    for (std::size_t i = 0; i < name.size(); ++i)
+    {
+        const auto c = static_cast<unsigned char>(name[i]);
+        if (c == '_')
+        {
+            spaced.push_back(' ');
+            continue;
+        }
+        if (i > 0 && std::isupper(c) && std::islower(static_cast<unsigned char>(name[i - 1])))
+        {
+            spaced.push_back(' ');
+        }
+        spaced.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return prettyName(spaced);
+}
+
+auto blueListNames() -> const std::unordered_map<uint16, std::string>&
+{
+    static std::unordered_map<uint16, std::string> names;
+    static bool                                    tried = false;
+    if (tried)
+    {
+        return names;
+    }
+    tried = true;
+    const auto rset = [&]
+    {
+        BotDbTimer t;
+        return db::preparedStmt(db::selected("SELECT skill_list_id, skill_list_name FROM mob_skill_lists"));
+    }();
+    if (!rset)
+    {
+        return names;
+    }
+    while (rset->next())
+    {
+        if (rset->isNull("skill_list_name"))
+        {
+            continue;
+        }
+        const auto id = rset->get<uint16>("skill_list_id");
+        if (!names.contains(id))
+        {
+            names.emplace(id, blueListLabel(rset->get<std::string>("skill_list_name")));
+        }
+    }
+    return names;
+}
+
+auto blueFamilyLabel(const uint16 family, const uint16 listId) -> std::string
+{
+    if (const auto it = blueFamilyNames().find(family); it != blueFamilyNames().end())
+    {
+        return it->second;
+    }
+    if (const auto it = blueListNames().find(listId); it != blueListNames().end())
+    {
+        return it->second;
+    }
+    return "a mob";
+}
+
+auto mobSkillListId(const CMobEntity* PMob) -> uint16
+{
+    if (PMob == nullptr)
+    {
+        return 0;
+    }
+    const auto mod = PMob->getMobMod(xi::MobMod::SkillList);
+    if (mod > 0)
+    {
+        return static_cast<uint16>(mod);
+    }
+    return PMob->m_MobSkillList;
+}
+
+auto mobTeaches(const CMobEntity* PMob, const uint16 skill, const uint16 family) -> bool
+{
+    if (PMob == nullptr || skill == 0)
+    {
+        return false;
+    }
+    if (family != 0 && PMob->m_Family != family)
+    {
+        return false;
+    }
+    const auto list = mobSkillListId(PMob);
+    if (list == 0)
+    {
+        return false;
+    }
+    const auto& skills = battleutils::GetMobSkillList(list);
+    return std::ranges::find(skills, skill) != skills.end();
+}
+
+// The plan spells, and the mob skill each one is learned from. Empty until the spell table is loaded.
+auto bluePlanSkills() -> const std::unordered_map<uint16, uint16>&
+{
+    static std::unordered_map<uint16, uint16> skillToSpell;
+    static bool                               ready = false;
+    if (ready)
+    {
+        return skillToSpell;
+    }
+    if (spell::GetSpell(SpellID::Pollen) == nullptr)
+    {
+        return skillToSpell;
+    }
+    for (const auto& row : kBluePlan)
+    {
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(row.spell));
+        auto* PBlue  = dynamic_cast<CBlueSpell*>(PSpell);
+        if (PBlue == nullptr || PBlue->getMonsterSkillId() == 0)
+        {
+            continue;
+        }
+        skillToSpell.emplace(PBlue->getMonsterSkillId(), row.spell);
+    }
+    ready = !skillToSpell.empty();
+    return skillToSpell;
+}
+
+auto blueIndex() -> const BlueIndex&
+{
+    static BlueIndex index;
+    if (bluePlanSkills().empty())
+    {
+        return index;
+    }
+    const auto zones = g_PZoneList.size();
+    // The zone count does not change once the process is up, so this used to keep an empty build forever.
+    // A build that found dens stays until that count changes. An empty one is not ready, and retries after the check.
+    if (index.ready && index.zones == zones)
+    {
+        return index;
+    }
+    if (index.built != timer::time_point{} && timer::now() < index.built + std::chrono::seconds(missionCheckSeconds()))
+    {
+        return index;
+    }
+
+    index.bySpell.clear();
+    index.zones = zones;
+    index.ready = false;
+    index.built = timer::now();
+    const auto& wanted = bluePlanSkills();
+    std::unordered_map<uint64_t, std::size_t> seen;
+    for (auto& [zoneId, PZone] : g_PZoneList)
+    {
+        if (PZone == nullptr || !fieldZone(zoneId))
+        {
+            continue;
+        }
+        profiledMobs(PZone, [&](CMobEntity* PMob)
+                     {
+                         if (PMob == nullptr || PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || PMob->m_maxLevel == 0 ||
+                             (PMob->m_SpawnPoint.x == 0.0f && PMob->m_SpawnPoint.z == 0.0f))
+                         {
+                             return;
+                         }
+                         const auto list = mobSkillListId(PMob);
+                         if (list == 0)
+                         {
+                             return;
+                         }
+                         const auto& skills = battleutils::GetMobSkillList(list);
+                         for (const auto skill : skills)
+                         {
+                             const auto spell = wanted.find(skill);
+                             if (spell == wanted.end())
+                             {
+                                 continue;
+                             }
+                             const auto band = static_cast<uint64_t>(PMob->m_minLevel / 5);
+                             const auto key  = (static_cast<uint64_t>(spell->second) << 40) |
+                                              (static_cast<uint64_t>(static_cast<uint16>(zoneId)) << 24) |
+                                              (static_cast<uint64_t>(PMob->m_Family) << 8) | band;
+                             auto&              dens   = index.bySpell[spell->second];
+                             const std::string& packet = PMob->packetName;
+                             const std::string& script = PMob->getName();
+                             const auto         prior  = seen.find(key);
+                             if (prior != seen.end())
+                             {
+                                 auto&      names = dens[prior->second].names;
+                                 const bool have  = std::ranges::any_of(names, [&](const BlueMobName& mob)
+                                                                        { return mob.packet == packet && mob.script == script; });
+                                 if (!have)
+                                 {
+                                     names.push_back(BlueMobName{ packet, script });
+                                 }
+                                 continue;
+                             }
+                             BlueDen den;
+                             den.spell      = spell->second;
+                             den.skill      = skill;
+                             den.family     = PMob->m_Family;
+                             den.zone       = zoneId;
+                             den.minLevel   = PMob->m_minLevel;
+                             den.maxLevel   = PMob->m_maxLevel;
+                             den.pos        = PMob->m_SpawnPoint;
+                             den.names.push_back(BlueMobName{ packet, script });
+                             den.familyName = blueFamilyLabel(PMob->m_Family, list);
+                             dens.push_back(std::move(den));
+                             seen.emplace(key, dens.size() - 1);
+                         }
+                     });
+    }
+    index.ready = !index.bySpell.empty();
+    return index;
+}
+
+auto blueSpellIds() -> const std::vector<uint16>&
+{
+    static std::vector<uint16> ids;
+    static bool                ready = false;
+    if (ready || spell::GetSpell(SpellID::Pollen) == nullptr)
+    {
+        return ids;
+    }
+    for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
+    {
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
+        if (PSpell != nullptr && PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+        {
+            ids.push_back(id);
+        }
+    }
+    ready = true;
+    return ids;
+}
+
+auto blueBandsOverlap(const int lo, const int hi, const int wantLo, const int wantHi) -> bool
+{
+    return hi >= wantLo && lo <= wantHi;
+}
+
+// Same rule as matchesToken: an exact packet or script name, and a suffix only when those two names are the same.
+auto blueNameListed(const std::string_view packet, const std::string_view script, std::string_view targets) -> bool
+{
+    while (!targets.empty())
+    {
+        const auto cut   = targets.find(',');
+        const auto token = targets.substr(0, cut == std::string_view::npos ? targets.size() : cut);
+        if (!token.empty() && (packet == token || script == token ||
+                               (!packet.empty() && packet == script && token.size() > packet.size() + 1 && token.starts_with(packet) &&
+                                token[packet.size()] == '_')))
+        {
+            return true;
+        }
+        if (cut == std::string_view::npos)
+        {
+            break;
+        }
+        targets.remove_prefix(cut + 1);
+    }
+    return false;
+}
+
+// The server learns when blue skill is within 29 of the spell's own cap, and the mage can set it at this level.
+auto blueCanLearn(CCharEntity* PChar, CBlueSpell* PBlue) -> bool
+{
+    if (PChar == nullptr || PBlue == nullptr)
+    {
+        return false;
+    }
+    const auto lv = PBlue->getJob(xi::Job::BLU);
+    if (lv == 0 || lv > PChar->GetMLevel() || PBlue->getMonsterSkillId() == 0)
+    {
+        return false;
+    }
+    const int cap  = battleutils::GetMaxSkill(xi::SkillType::BlueMagic, xi::Job::BLU, lv);
+    const int have = static_cast<int>(PChar->GetSkill(xi::SkillType::BlueMagic));
+    return have >= cap - 29;
+}
+
+auto blueBestDen(CCharEntity* PChar, const uint16 spellId, const camps::Camp* partyCamp) -> std::optional<BlueDen>
+{
+    const auto& index = blueIndex();
+    const auto  found = index.bySpell.find(spellId);
+    if (found == index.bySpell.end())
+    {
+        return std::nullopt;
+    }
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(PChar);
+    const int  soloLo = std::max(1, level + gaps.first);
+    const int  soloHi = level + gaps.second;
+
+    const BlueDen* best     = nullptr;
+    int            bestTravel = 99;
+    int            bestFit    = 9999;
+    bool           sawStart   = false;
+    bool           sawOpen    = false;
+    if (partyCamp == nullptr && level < 10)
+    {
+        for (const auto& den : found->second)
+        {
+            if (inStartingArea(den.zone) && blueBandsOverlap(den.minLevel, den.maxLevel, soloLo, soloHi))
+            {
+                sawStart = true;
+                break;
+            }
+        }
+    }
+    if (partyCamp == nullptr)
+    {
+        for (const auto& den : found->second)
+        {
+            if (!blueBandsOverlap(den.minLevel, den.maxLevel, soloLo, soloHi))
+            {
+                continue;
+            }
+            if (sawStart && !inStartingArea(den.zone))
+            {
+                continue;
+            }
+            if (partiesCamping(den.zone, PChar->id) == 0)
+            {
+                sawOpen = true;
+                break;
+            }
+        }
+    }
+
+    for (const auto& den : found->second)
+    {
+        if (zoneutils::GetZone(den.zone) == nullptr)
+        {
+            continue;
+        }
+        int wantLo = soloLo;
+        int wantHi = soloHi;
+        if (partyCamp != nullptr)
+        {
+            if (static_cast<uint16>(den.zone) != partyCamp->zone)
+            {
+                continue;
+            }
+            const bool listed = std::ranges::any_of(den.names, [&](const BlueMobName& mob)
+                                                         {
+                                                             return blueNameListed(mob.packet, mob.script, partyCamp->targets);
+                                                         });
+            if (!listed)
+            {
+                continue;
+            }
+            wantLo = partyCamp->lo;
+            wantHi = partyCamp->hi;
+        }
+        else if (sawStart && !inStartingArea(den.zone))
+        {
+            continue;
+        }
+        else if (sawOpen && partiesCamping(den.zone, PChar->id) > 0)
+        {
+            continue;
+        }
+        if (!blueBandsOverlap(den.minLevel, den.maxLevel, wantLo, wantHi))
+        {
+            continue;
+        }
+        const int mid    = (static_cast<int>(den.minLevel) + static_cast<int>(den.maxLevel)) / 2;
+        const int fit    = level > mid ? level - mid : mid - level;
+        const int travel = partyCamp != nullptr ? 0 : zoneRank(PChar->getZone(), den.zone);
+        if (best == nullptr || travel < bestTravel || (travel == bestTravel && fit < bestFit))
+        {
+            best       = &den;
+            bestTravel = travel;
+            bestFit    = fit;
+        }
+    }
+    if (best == nullptr)
+    {
+        return std::nullopt;
+    }
+    return *best;
+}
+
+// Next spell for this level: a missing cure, then a missing damage spell, then a missing buff, then the lowest left.
+auto blueChoose(CCharEntity* PChar, const camps::Camp* partyCamp) -> std::optional<BlueDen>
+{
+    if (PChar == nullptr || PChar->GetMJob() != xi::Job::BLU)
+    {
+        return std::nullopt;
+    }
+    int have[3]{};
+    for (const auto& row : kBluePlan)
+    {
+        if (row.level > PChar->GetMLevel() || !charutils::hasSpell(PChar, row.spell))
+        {
+            continue;
+        }
+        ++have[static_cast<int>(row.role)];
+    }
+    const auto need = have[0] == 0 ? BlueRole::Cure : have[1] == 0 ? BlueRole::Damage : have[2] == 0 ? BlueRole::Buff : BlueRole::Cure;
+    const bool any  = have[0] > 0 && have[1] > 0 && have[2] > 0;
+
+    auto tryRows = [&](const bool restrict) -> std::optional<BlueDen>
+    {
+        std::optional<BlueDen> best;
+        int                    bestLevel = 999;
+        std::size_t            bestIndex = 999;
+        for (std::size_t i = 0; i < kBluePlan.size(); ++i)
+        {
+            const auto& row = kBluePlan[i];
+            if (restrict && !any && row.role != need)
+            {
+                continue;
+            }
+            if (charutils::hasSpell(PChar, row.spell))
+            {
+                continue;
+            }
+            auto* PBlue = dynamic_cast<CBlueSpell*>(spell::GetSpell(static_cast<SpellID>(row.spell)));
+            if (!blueCanLearn(PChar, PBlue))
+            {
+                continue;
+            }
+            auto den = blueBestDen(PChar, row.spell, partyCamp);
+            if (!den)
+            {
+                continue;
+            }
+            const int lv = PBlue->getJob(xi::Job::BLU);
+            if (best && (lv > bestLevel || (lv == bestLevel && i >= bestIndex)))
+            {
+                continue;
+            }
+            bestLevel = lv;
+            bestIndex = i;
+            best      = std::move(den);
+        }
+        return best;
+    };
+
+    if (auto chosen = tryRows(true))
+    {
+        return chosen;
+    }
+    if (!any)
+    {
+        return tryRows(false);
+    }
+    return std::nullopt;
+}
+
+void blueLogWant(Bot& bot, CCharEntity* PChar, const BlueDen& den)
+{
+    const auto zone = static_cast<uint16>(den.zone);
+    if (bot.blueNoted == den.spell && bot.blueNotedZone == zone && bot.blueNotedFamily == den.family)
+    {
+        return;
+    }
+    auto* PSpell = spell::GetSpell(static_cast<SpellID>(den.spell));
+    if (PSpell == nullptr)
+    {
+        return;
+    }
+    bot.blueNoted       = den.spell;
+    bot.blueNotedZone   = zone;
+    bot.blueNotedFamily = den.family;
+    ShowInfoFmt("bots: {} wants blue {} (from {} in {})", bot.name, prettyName(PSpell->getName()), den.familyName, campZoneText(PChar, den.zone));
+}
+
+// New blue spells since the last look. The first look only records what the character already knew.
+void noteBlue(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar == nullptr || PChar->GetMJob() != xi::Job::BLU || !blueLearnOn() || PChar->isDead())
+    {
+        return;
+    }
+    const bool due = !bot.blueSeeded || tick >= bot.blueCheck;
+    if (due)
+    {
+        const auto& ids = blueSpellIds();
+        if (!bot.blueSeeded)
+        {
+            if (!ids.empty() || spell::GetSpell(SpellID::Pollen) != nullptr)
+            {
+                for (const auto id : ids)
+                {
+                    if (charutils::hasSpell(PChar, id))
+                    {
+                        blueBitSet(bot, id);
+                    }
+                }
+                bot.blueSeeded = true;
+                if (bot.blueSetLevel == 0)
+                {
+                    bot.blueDirty = true;
+                }
+            }
+        }
+        else
+        {
+            for (const auto id : ids)
+            {
+                if (!charutils::hasSpell(PChar, id) || blueBitOn(bot, id))
+                {
+                    continue;
+                }
+                blueBitSet(bot, id);
+                bot.blueDirty = true;
+                if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(id)); PSpell != nullptr)
+                {
+                    ShowInfoFmt("bots: {} learns blue {}", bot.name, prettyName(PSpell->getName()));
+                }
+            }
+        }
+        bot.blueCheck = tick + std::chrono::seconds(5);
+    }
+    // Not mid-fight or mid-zone: unequipping the set rebuilds stats.
+    const bool calm = PChar->status == xi::Status::Normal && !PChar->isInEvent() && !PChar->requestedZoneChange &&
+                      (PChar->PAI == nullptr || !PChar->PAI->IsEngaged());
+    if (calm && (bot.blueDirty || bot.blueSetLevel != PChar->GetMLevel()))
+    {
+        equipLearnedBlue(bot, PChar);
+    }
+
+    // A party Blue Mage learns from what that party kills. It does not pick a new camp.
+    if (PChar->PParty == nullptr || tick < bot.bluePlanAt)
+    {
+        return;
+    }
+    bot.bluePlanAt = tick + std::chrono::seconds(30);
+    auto* PLead    = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
+    if (PLead == nullptr)
+    {
+        return;
+    }
+    const auto* stay = stayOf(PLead->id);
+    if (stay == nullptr || !stay->active || stay->index >= camps::kCamps.size())
+    {
+        return;
+    }
+    if (const auto den = blueChoose(PChar, &camps::kCamps[stay->index]))
+    {
+        blueLogWant(bot, PChar, *den);
+    }
+}
+
+void runBlue(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar->GetMJob() != xi::Job::BLU || !blueLearnOn())
+    {
+        stopActivity(bot, tick, "not blue");
+        return;
+    }
+    if (charutils::hasSpell(PChar, bot.blueSpell))
+    {
+        stopActivity(bot, tick, "learned");
+        return;
+    }
+    if (tick >= bot.activityUntil)
+    {
+        stopActivity(bot, tick, "time");
+        return;
+    }
+    if (!bot.activitySpot)
+    {
+        stopActivity(bot, tick, "no mob");
+        return;
+    }
+    if (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear)
+    {
+        if (!goToSpot(bot, PChar, *bot.activitySpot, tick))
+        {
+            stopActivity(bot, tick, "zone unloaded");
+        }
+        return;
+    }
+    if (!canHunt(PChar) || tick < bot.nextHunt)
+    {
+        wander(bot, packets, PChar, tick);
+        return;
+    }
+    bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 25));
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(PChar);
+    const int  lo    = std::max(1, level + gaps.first);
+    const int  hi    = level + gaps.second;
+    CMobEntity* PBest = nullptr;
+    profiledMobs(PChar->loc.zone, [&](CMobEntity* PMob)
+                 {
+                     if (skipMob(PChar, PMob) || !mobTeaches(PMob, bot.blueSkill, bot.blueFamily) || distance(PChar->loc.p, PMob->loc.p) > kHuntRange)
+                     {
+                         return;
+                     }
+                     const int lv = static_cast<int>(PMob->GetMLevel());
+                     if (lv < lo || lv > hi)
+                     {
+                         return;
+                     }
+                     if (PBest == nullptr || distance(PChar->loc.p, PMob->loc.p) < distance(PChar->loc.p, PBest->loc.p))
+                     {
+                         PBest = PMob;
+                     }
+                 });
+    if (PBest != nullptr)
+    {
+        bot.focusTarget = PBest->id;
+        return;
+    }
+    if (tick < bot.activityMove)
+    {
+        wander(bot, packets, PChar, tick);
+        return;
+    }
+    bot.activityMove = tick + kPreyMove;
+    const auto& index = blueIndex();
+    const auto  dens  = index.bySpell.find(bot.blueSpell);
+    const position_t* next = nullptr;
+    float             dist = 0.0f;
+    if (dens != index.bySpell.end())
+    {
+        for (const auto& den : dens->second)
+        {
+            if (den.zone != PChar->getZone() || (bot.blueFamily != 0 && den.family != bot.blueFamily))
+            {
+                continue;
+            }
+            const float away = distance(PChar->loc.p, den.pos);
+            if (away <= kHuntRange)
+            {
+                continue;
+            }
+            if (next == nullptr || away < dist)
+            {
+                next = &den.pos;
+                dist = away;
+            }
+        }
+    }
+    if (next == nullptr)
+    {
+        wander(bot, packets, PChar, tick);
+        return;
+    }
+    bot.activitySpot = Place{ PChar->getZone(), spotNear(PChar->getZone(), *next, 5.0f, 25.0f, true).point };
+    walkTo(PChar, bot.activitySpot->pos, kPreyNear, tick, "solo");
+}
+
+auto startBlue(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!blueLearnOn() || PChar == nullptr || PChar->GetMJob() != xi::Job::BLU || PChar->PParty != nullptr || bot.blueSpell != 0)
+    {
+        return false;
+    }
+    if (tick < bot.blueRest || bot.citizen || bot.mission || bot.hourglass || bot.bag || bot.withPlayer || bot.egFarm || bot.egSit)
+    {
+        return false;
+    }
+    // A fish, craft, gather, or shop trip already owns movement. A hunt would walk off and leave it set.
+    if (bot.fishing || bot.crafting || bot.gather || bot.shop)
+    {
+        return false;
+    }
+    if (PChar->isDead() || PChar->status != xi::Status::Normal || PChar->isInEvent())
+    {
+        return false;
+    }
+    const auto den = blueChoose(PChar, nullptr);
+    if (!den)
+    {
+        return false;
+    }
+    auto* PSpell = spell::GetSpell(static_cast<SpellID>(den->spell));
+    if (PSpell == nullptr)
+    {
+        return false;
+    }
+    blueLogWant(bot, PChar, *den);
+    bot.blueSpell    = den->spell;
+    bot.blueSkill    = den->skill;
+    bot.blueFamily   = den->family;
+    bot.activityCamp = 0xFFFF;
+    bot.activitySpot = Place{ den->zone, spotNear(den->zone, den->pos, 5.0f, 25.0f, true).point };
+    const auto why   = fmt::format("blue {}", prettyName(PSpell->getName()));
+    beginActivity(bot, PChar, Activity::Solo, why.c_str(), tick + farmLength());
+    return true;
+}
+
+// Activities off: the same hunt, without the activity roll. A party is never moved.
+auto pursueBlue(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (activitiesOn() || !blueLearnOn() || PChar == nullptr || PChar->GetMJob() != xi::Job::BLU || PChar->PParty != nullptr)
+    {
+        return false;
+    }
+    if (bot.citizen || bot.mission || bot.hourglass || bot.bag || bot.withPlayer || bot.egFarm || bot.egSit)
+    {
+        return false;
+    }
+    // A fish, craft, gather, or shop trip already owns movement. A hunt would walk off and leave it set.
+    if (bot.fishing || bot.crafting || bot.gather || bot.shop)
+    {
+        return false;
+    }
+    if (PChar->isDead() || PChar->status != xi::Status::Normal || PChar->isInEvent())
+    {
+        return false;
+    }
+    if (bot.blueSpell != 0)
+    {
+        runBlue(bot, packets, PChar, tick);
+        return true;
+    }
+    if (bot.activity != Activity::None || tick < bot.blueRest)
+    {
+        return false;
+    }
+    if (bot.bluePlanAt == timer::time_point{})
+    {
+        bot.bluePlanAt = tick + std::chrono::seconds(nameHash(bot.name) % 180);
+        return false;
+    }
+    if (tick < bot.bluePlanAt)
+    {
+        return false;
+    }
+    if (!startBlue(bot, PChar, tick))
+    {
+        bot.bluePlanAt = tick + std::chrono::seconds(30);
+        return false;
+    }
+    return true;
+}
+
 void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
     if (tick >= bot.activityUntil)
@@ -6083,7 +6948,14 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
     switch (bot.activity)
     {
         case Activity::Solo:
-            runSolo(bot, packets, PChar, tick);
+            if (bot.blueSpell != 0)
+            {
+                runBlue(bot, packets, PChar, tick);
+            }
+            else
+            {
+                runSolo(bot, packets, PChar, tick);
+            }
             return;
         case Activity::Farm:
             runFarm(bot, packets, PChar, tick);
@@ -6133,6 +7005,11 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
     }
 
     bot.nextActivity = tick + kActivityGap;
+    // A missing blue spell is the next trip. After it times out, blueRest lets the roll run.
+    if (startBlue(bot, PChar, tick))
+    {
+        return;
+    }
     auto weights     = adjustedWeights(bot, PChar);
     for (int attempt = 0; attempt < 8; ++attempt)
     {
@@ -11264,6 +12141,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.fightRest = false;
     }
 
+    // Known blue spells, and a party camp that already teaches the next one. Not a zone walk.
+    if (PChar->GetMJob() == xi::Job::BLU && blueLearnOn())
+    {
+        noteBlue(bot, PChar, tick);
+    }
+
     // Chat, a join request, and a call for help. The rest is dropped without clearPacketList, which also resets the spawn lists.
     std::optional<std::pair<uint32, uint16>> joinRequest;
     tickprof::Span                           pktSpan(tickprof::Part::Packets);
@@ -13442,6 +14325,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 return;
             }
+        }
+
+        // ACTIVITIES off still hunts the blue spell. A party is not pulled along.
+        if (pursueBlue(bot, packets, PChar, tick))
+        {
+            return;
         }
 
         // ACTIVITIES: a free bot keeps one activity. The hunt, in-view gather, and seek below are today's path.
