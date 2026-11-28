@@ -14,6 +14,7 @@
 //
 
 #include "bots.h"
+#include "bot_route.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -1813,8 +1814,25 @@ auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
             bot.tripReason = "zone";
             return false;
         }
-        travel(PChar, trip.zone, trip.counter, "auction");
-        return true;
+        if (moveFreeOn())
+        {
+            const auto step = routeFree(PChar, trip.zone, trip.counter, "auction", tick, &bot, &packets);
+            if (step == RouteMove::Failed)
+            {
+                noteFail(bot, "zone", true);
+                bot.tripReason = "zone";
+                return false;
+            }
+            if (step != RouteMove::Arrived)
+            {
+                return true;
+            }
+        }
+        else
+        {
+            travel(PChar, trip.zone, trip.counter, "auction");
+            return true;
+        }
     }
 
     auto at = trip.counter;

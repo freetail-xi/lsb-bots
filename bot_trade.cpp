@@ -8,6 +8,7 @@
 
 #include "bots.h"
 #include "bot_craft_guide_data.h"
+#include "bot_route.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -2611,6 +2612,7 @@ void stopFishing(Bot& bot, PacketSystem& packets, const timer::time_point tick, 
     {
         return;
     }
+    endFreeRoute(bot.charId, "fish");
     if (auto* PChar = bot.entity(); PChar != nullptr)
     {
         releaseLine(bot, packets, PChar);
@@ -2789,6 +2791,8 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         trip.phase = kFishPause;
         trip.next  = tick;
     }
+    endFreeRoute(bot.charId, "prey");
+    endFreeRoute(bot.charId, "roam");
     bot.preySpot.reset();
     bot.preyDrySince = {};
     bot.fishing      = std::move(trip);
@@ -2877,6 +2881,8 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
         trip.next  = tick;
     }
 
+    endFreeRoute(bot.charId, "prey");
+    endFreeRoute(bot.charId, "roam");
     bot.preySpot.reset();
     bot.preyDrySince = {};
     bot.fishing      = std::move(trip);
@@ -3003,9 +3009,29 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
     {
         if (PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
         {
-            travel(PChar, trip.zone, trip.spot, "fish");
+            if (moveFreeOn())
+            {
+                const auto step = routeFree(PChar, trip.zone, trip.spot, "fish", tick, &bot, &packets);
+                if (step == RouteMove::Failed)
+                {
+                    stopFishing(bot, packets, tick, "no path");
+                    return false;
+                }
+                if (step != RouteMove::Arrived)
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                travel(PChar, trip.zone, trip.spot, "fish");
+                return true;
+            }
         }
-        return true;
+        else
+        {
+            return true;
+        }
     }
 
     // A real player on the cast. Reel in first, then another spot in the same water. INTERACTIONS off never looks.
@@ -3162,6 +3188,7 @@ void stopCrafting(Bot& bot, const timer::time_point tick, const std::string_view
     {
         return;
     }
+    endFreeRoute(bot.charId, "craft");
     if (auto* PChar = bot.entity(); PChar != nullptr)
     {
         finishSynth(bot, PChar, tick);
@@ -3479,6 +3506,8 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     }
 
     bot.wantedItem = 0;
+    endFreeRoute(bot.charId, "prey");
+    endFreeRoute(bot.charId, "roam");
     bot.preySpot.reset();
     bot.preyDrySince = {};
     bot.crafting     = std::move(trip);
@@ -3533,9 +3562,30 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     {
         if (PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
         {
-            travel(PChar, trip.zone, trip.placed ? trip.spot : trip.anchor, "craft");
+            const auto at = trip.placed ? trip.spot : trip.anchor;
+            if (moveFreeOn())
+            {
+                const auto step = routeFree(PChar, trip.zone, at, "craft", tick, &bot, &packets);
+                if (step == RouteMove::Failed)
+                {
+                    stopCrafting(bot, tick, "no path");
+                    return false;
+                }
+                if (step != RouteMove::Arrived)
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                travel(PChar, trip.zone, at, "craft");
+                return true;
+            }
         }
-        return true;
+        else
+        {
+            return true;
+        }
     }
     if (!trip.placed)
     {
