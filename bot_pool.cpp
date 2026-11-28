@@ -472,6 +472,16 @@ void ensureSchema()
         bots::BotDbTimer t;
         db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS start_zone smallint(3) unsigned NOT NULL DEFAULT 0 AFTER start_job");
     }
+    // One row per map process. The beat is unix seconds, written while that process is up.
+    // A port that stops beating is not running: its cohort sessions no longer hold a share.
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("CREATE TABLE IF NOT EXISTS bot_map_beat ("
+                         "port smallint(5) unsigned NOT NULL, "
+                         "beat int(10) unsigned NOT NULL DEFAULT 0, "
+                         "PRIMARY KEY (port)"
+                         ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+    }
 }
 
 namespace
@@ -564,6 +574,7 @@ uint32               localCount_ = 0;
 uint32               allCount_   = 0;
 std::set<xi::ZoneId> localZones_;
 std::vector<Handoff> handoffs_;
+std::map<uint16, uint16> assignedPort_; // zone id -> zone_settings.zoneport, filled by prepareSplit
 
 constexpr uint32 kHandoffSeconds = 60;
 
@@ -578,6 +589,7 @@ auto prepareSplit() -> MapSplit
 {
     localZones_.clear();
     handoffs_.clear();
+    assignedPort_.clear();
     split_      = false;
     port_       = 0;
     localCount_ = 0;
@@ -624,10 +636,12 @@ auto prepareSplit() -> MapSplit
     {
         while (rset->next())
         {
-            const auto zoneId = rset->get<xi::ZoneId>("zoneid");
+            const auto zoneId   = rset->get<xi::ZoneId>("zoneid");
+            const auto zonePort = rset->get<uint16>("zoneport");
+            assignedPort_[static_cast<uint16>(zoneId)] = zonePort;
             if (localZones_.contains(zoneId))
             {
-                note(rset->get<uint16>("zoneport"));
+                note(zonePort);
             }
         }
     }
@@ -676,6 +690,7 @@ auto prepareSplit() -> MapSplit
     }
 
     const auto logPort = port_ != 0 ? port_ : settings::get<uint16>("network.MAP_PORT");
+    noteMapBeat();
     return MapSplit{
         .split      = split_,
         .port       = logPort,
@@ -706,8 +721,320 @@ auto zonePort(const xi::ZoneId zone) -> uint16
     return ipp.getPort();
 }
 
+namespace
+{
+
+// A port with no beat this recent is not running. Long enough that a slow tick is not a crash.
+constexpr uint32 kBeatStaleSeconds = 30;
+
+auto beatCutoff() -> uint32
+{
+    const auto now = unixNow();
+    return now >= kBeatStaleSeconds ? now - kBeatStaleSeconds : 0;
+}
+
+auto assignedZonePort(const uint16 zone) -> uint16
+{
+    const auto it = assignedPort_.find(zone);
+    return it == assignedPort_.end() ? 0 : it->second;
+}
+
+// Ports that have beaten recently. This process is included even if its row has not landed yet.
+// Empty optional: the read failed and there is no earlier answer.
+auto livePorts() -> std::optional<std::set<uint16>>
+{
+    struct Cache
+    {
+        timer::time_point at{};
+        std::set<uint16>  ports{};
+        bool              have{ false };
+    };
+    static Cache cache;
+
+    const auto now = timer::now();
+    if (cache.at != timer::time_point{} && now - cache.at < std::chrono::seconds(3))
+    {
+        if (!cache.have)
+        {
+            return std::nullopt;
+        }
+        return cache.ports;
+    }
+
+    const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT port FROM bot_map_beat WHERE beat >= ?", beatCutoff());
+    }());
+    cache.at = now;
+    if (!rset)
+    {
+        if (!cache.have)
+        {
+            return std::nullopt;
+        }
+        return cache.ports;
+    }
+
+    std::set<uint16> ports;
+    while (rset->next())
+    {
+        ports.insert(rset->get<uint16>("port"));
+    }
+    if (port_ != 0)
+    {
+        ports.insert(port_);
+    }
+    cache.ports = std::move(ports);
+    cache.have  = true;
+    return cache.ports;
+}
+
+// Cohort rows left by a process that used to beat and then stopped. A port with no row yet
+// is still starting, and is left alone. A live port's beat is newer than the cutoff.
+void releaseDeadCohorts()
+{
+    if (!split_ || port_ == 0)
+    {
+        return;
+    }
+
+    const auto cutoff = beatCutoff();
+    const auto dropped = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("DELETE s FROM accounts_sessions s "
+                                "JOIN bot_pool b ON b.charid = s.charid "
+                                "JOIN bot_map_beat m ON m.port = s.server_port "
+                                "WHERE b.enabled = 1 AND b.key_bot BETWEEN 1 AND 4 "
+                                "AND s.server_port <> ? AND m.beat < ?",
+                                port_, cutoff);
+    }());
+    if (dropped && dropped->rowsAffected() > 0)
+    {
+        ShowInfoFmt("bots: released {} cohort session(s) on a map that is not running", dropped->rowsAffected());
+    }
+
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("UPDATE bot_pool b "
+                         "JOIN bot_map_beat m ON m.port = b.owner_port "
+                         "LEFT JOIN accounts_sessions s ON s.charid = b.charid "
+                         "SET b.owner_port = 0, b.handoff_zone = 0, b.handoff_at = 0, b.handoff_from = 0 "
+                         "WHERE b.enabled = 1 AND b.key_bot BETWEEN 1 AND 4 "
+                         "AND b.owner_port <> ? AND m.beat < ? "
+                         "AND (s.charid IS NULL OR s.server_port = b.owner_port)",
+                         port_, cutoff);
+    }
+}
+
+} // namespace
+
+void noteMapBeat()
+{
+    if (!split_ || port_ == 0)
+    {
+        return;
+    }
+
+    // The time-server tick is a couple of seconds. One write per three seconds is enough:
+    // a dead port is only noticed after kBeatStaleSeconds.
+    static timer::time_point next{};
+    const auto now = timer::now();
+    if (next != timer::time_point{} && now < next)
+    {
+        return;
+    }
+    next = now + std::chrono::seconds(3);
+
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("INSERT INTO bot_map_beat (port, beat) VALUES (?, ?) "
+                         "ON DUPLICATE KEY UPDATE beat = VALUES(beat)",
+                         port_, unixNow());
+    }
+}
+
+void warnUnknownHome(const uint8 id, const std::string& name)
+{
+    static std::array<bool, 5> warned{};
+    if (id >= warned.size() || warned[id])
+    {
+        return;
+    }
+    warned[id] = true;
+    const auto* word = cohortWord(id);
+    ShowWarningFmt("bots: {} home '{}' is not a city name; using the default", word != nullptr ? word : "cohort", name);
+}
+
+void warnNoCohortCity(const uint8 id)
+{
+    static std::array<bool, 5> warned{};
+    if (id >= warned.size() || warned[id])
+    {
+        return;
+    }
+    warned[id] = true;
+    ShowWarningFmt("bots: cohort {} has no home city; it will not log in", id);
+}
+
+auto cohortFallbackHost(const uint8 id) -> bool
+{
+    if (!split_ || port_ == 0)
+    {
+        return false;
+    }
+    const auto* city = cohortCity(id);
+    if (city == nullptr)
+    {
+        return false;
+    }
+
+    const auto ports = livePorts();
+    if (!ports)
+    {
+        return false;
+    }
+
+    // The meeting zone's process is up. It recruits, even if this process has other zones of the city.
+    const auto gatherPort = assignedZonePort(city->gather);
+    if (gatherPort != 0 && ports->contains(gatherPort))
+    {
+        return false;
+    }
+
+    uint16 best = 0;
+    for (uint8 i = 0; i < city->count; ++i)
+    {
+        const auto zonePort = assignedZonePort(city->zones[i]);
+        if (zonePort == 0 || !ports->contains(zonePort))
+        {
+            continue;
+        }
+        if (best == 0 || zonePort < best)
+        {
+            best = zonePort;
+        }
+    }
+
+    const auto* word = cohortWord(id);
+    const char* name = word != nullptr ? word : "cohort";
+    if (best == 0)
+    {
+        static std::array<bool, 5> warned{};
+        if (id < warned.size() && !warned[id])
+        {
+            warned[id] = true;
+            ShowWarningFmt("bots: {} meeting zone {} is not on a running map, and no running map has another zone of that city",
+                           name, city->gather);
+        }
+        return false;
+    }
+    if (best != port_)
+    {
+        return false;
+    }
+
+    static std::array<bool, 5> took{};
+    if (id < took.size() && !took[id])
+    {
+        took[id] = true;
+        ShowWarningFmt("bots: {} meeting zone {} is not on a running map; this map ({}) is recruiting them",
+                       name, city->gather, port_);
+    }
+    return true;
+}
+
+auto writtenMapCap() -> uint32
+{
+    // A port key is for a split. One map ignores it, so a shared file prepared for later
+    // still follows MAX_ONLINE until split mode is actually on. MAP_CAP itself still applies.
+    if (split_)
+    {
+        const auto port = port_ != 0 ? port_ : settings::get<uint16>("network.MAP_PORT");
+        if (port != 0)
+        {
+            const auto key = fmt::format("bots.MAP_CAP_{}", port);
+            if (settings::settingsMap.find(std::string_view{ key }) != settings::settingsMap.end())
+            {
+                return settings::get<uint32>(key);
+            }
+        }
+    }
+    return settingOr<uint32>("bots.MAP_CAP", 0);
+}
+
+auto mapCensusOn() -> bool
+{
+    return split_ || writtenMapCap() > 0;
+}
+
+auto cohortSessionCount(const uint8 cohort) -> std::optional<uint32>
+{
+    if (cohort == 0 || cohort >= 5 || !split_)
+    {
+        return std::nullopt;
+    }
+
+    // One query for every cohort, on the handoff interval, not once a second per cohort.
+    // The number is sessions on other ports that are still beating. Loading bots on this
+    // map have no session yet, so they are not subtracted from a world total.
+    // A failed read keeps the last good numbers. Empty means no count has succeeded yet.
+    struct Cache
+    {
+        timer::time_point     at{};
+        std::array<uint32, 5> n{};
+        bool                  ok{ false };
+    };
+    static Cache cache;
+
+    const auto now = timer::now();
+    if (cache.at == timer::time_point{} || now - cache.at >= std::chrono::seconds(3))
+    {
+        releaseDeadCohorts();
+        const auto rset = ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("SELECT b.key_bot AS id, COUNT(*) AS n FROM bot_pool b "
+                                    "JOIN accounts_sessions s ON s.charid = b.charid "
+                                    "JOIN bot_map_beat m ON m.port = s.server_port AND m.beat >= ? "
+                                    "WHERE b.enabled = 1 AND b.key_bot BETWEEN 1 AND 4 AND s.server_port <> ? "
+                                    "GROUP BY b.key_bot",
+                                    beatCutoff(), port_);
+        }());
+        cache.at = now;
+        if (rset)
+        {
+            cache.n.fill(0);
+            while (rset->next())
+            {
+                const auto id = rset->get<uint8>("id");
+                if (id < cache.n.size())
+                {
+                    cache.n[id] = rset->get<uint32>("n");
+                }
+            }
+            cache.ok = true;
+        }
+    }
+
+    if (!cache.ok)
+    {
+        return std::nullopt;
+    }
+    return cache.n[cohort];
+}
+
 auto localOnlineCap() -> uint32
 {
+    // A written cap is this process's own ceiling. 0 leaves the rule below, so one map with
+    // MAP_CAP at 0 still returns MAX_ONLINE and a split with no cap still uses the zone share.
+    const auto written = writtenMapCap();
+    if (written > 0)
+    {
+        return written;
+    }
+
     const auto cap = settings::get<uint32>("bots.MAX_ONLINE");
     if (!split_ || allCount_ == 0)
     {

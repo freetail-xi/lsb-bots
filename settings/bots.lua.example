@@ -10,6 +10,15 @@ xi.settings.bots =
 {
     ENABLED        = true,
     MAX_ONLINE     = 36,  -- Bots online at once while real players are connected; those in a zone with no real player stand idle
+    -- This process's pool ceiling, citizens included. 0 keeps today's rule: MAX_ONLINE on one
+    -- map, or that number shared by how many zones this process serves. Cohort bots stay outside
+    -- it (KEY_BOTS_ONLINE and the other ONLINE counts). While split, each process reads
+    -- MAP_CAP_<zoneport> when that key is present, and MAP_CAP when it is not. One map
+    -- ignores the port keys. The port is the one in "bots: map <port> serves". A shared
+    -- settings file can hold both, for example MAP_CAP_54230 = 400 and MAP_CAP_54231 = 400.
+    -- Those keys are not set here, so an env var for one of them does nothing until the
+    -- key is added. 0 on one map changes nothing.
+    MAP_CAP        = 0,
     LOGIN_INTERVAL = 8,   -- Seconds between bot logins
     KEEP_ONLINE      = false, -- Test servers: keep the pool logged in with no real player on (overnight watches)
     LOGOUT_GRACE     = 180, -- Seconds after the last real player leaves before the bots go
@@ -215,23 +224,26 @@ xi.settings.bots =
     SKY                  = false, -- Follow that alliance's leader into Hall of the Gods, Ru'Aun Gardens, and the Shrine of Ru'Avitau. false waits outside
     SEA                  = false, -- Follow that alliance's leader into Al'Taieu, the Grand Palace of Hu'Xzoi, and the Garden of Ru'Hmet. false waits outside
     DYNAMIS              = false, -- Enter classic Dynamis with that alliance through the Trail Markings, after a real player is already inside. false waits outside
+    -- Several maps: each group logs in only on the map that serves its home city's meeting zone
+    -- (Bastok Markets, Southern San d'Oria, Windurst Woods, Lower Jeuno, unless HOME names another city).
+    -- The ONLINE count is that one map's share of the roster. It is not copied onto every map.
     KEY_BOTS             = false, -- Keystone group: 50 key bots, 25 online, the only bots that alliance, follow into Sky/Sea/Dynamis, and party together. false leaves every bot as it is
     KEY_BOTS_POOL        = 50, -- How many bot_pool rows stay flagged key_bot. Missing ones are filled once, highest level first
-    KEY_BOTS_ONLINE      = 25, -- Key bots kept online. They do not count toward MAX_ONLINE, and a logout is replaced by another key bot
+    KEY_BOTS_ONLINE      = 25, -- Key bots kept online. They do not count toward MAX_ONLINE or MAP_CAP, and a logout is replaced by another key bot
     KEY_LINKSHELL        = 'Keystone', -- Pearl every key bot wears. Letters only; '' turns that shell off
     KEY_HOME             = 'bastok', -- Keystone's home city. Idle members gather there. bastok, sandoria, or windurst
     JP_BOTS              = false, -- Japanese endgame group: 18 bots, all online, Japanese only. false leaves Keystone and the pool as they are
-    JP_BOTS_ONLINE       = 18, -- JP bots kept online. They do not count toward MAX_ONLINE or KEY_BOTS_ONLINE
+    JP_BOTS_ONLINE       = 18, -- JP bots kept online. They do not count toward MAX_ONLINE, MAP_CAP, or KEY_BOTS_ONLINE
     JP_LINKSHELL         = 'Yamato', -- Pearl every JP bot wears. Letters only; '' turns that shell off
     JP_HOME              = 'sandoria', -- Yamato's home city. Idle members gather there. bastok, sandoria, or windurst
     JP_ONLY_MINUTES      = 10, -- How often one player hears "jp only". Other lines from them are ignored until this passes
     JP_LLM_MODEL         = '', -- JP bots' chat model on the router. '' uses LLM_MODEL
     WINDY_BOTS           = false, -- Windurst group, Famiglia: 18 Tarutaru. Parties and endgame only with each other. false leaves the others as they are
-    WINDY_BOTS_ONLINE    = 18, -- Famiglia bots kept online. They do not count toward MAX_ONLINE, KEY_BOTS_ONLINE, or JP_BOTS_ONLINE
+    WINDY_BOTS_ONLINE    = 18, -- Famiglia bots kept online. They do not count toward MAX_ONLINE, MAP_CAP, KEY_BOTS_ONLINE, or JP_BOTS_ONLINE
     WINDY_LINKSHELL      = 'Famiglia', -- Pearl every Famiglia bot wears. Letters only; '' turns that shell off
     WINDY_HOME           = 'windurst', -- Famiglia's home city. Idle members gather there. bastok, sandoria, windurst, or jeuno
     HAREM                = false, -- Vanadiel's Harem: women who can hunt, roster 25, Jeuno. false leaves them in the pool
-    HAREM_ONLINE         = 18, -- Harem bots kept online. They do not count toward MAX_ONLINE or the other cohort caps
+    HAREM_ONLINE         = 18, -- Harem bots kept online. They do not count toward MAX_ONLINE, MAP_CAP, or the other cohort caps
     HAREM_SIZE           = 25, -- How many pool rows may be flagged into the Harem, and how many pearls that shell holds
     HAREM_LINKSHELL      = 'VanadielsHarem', -- Pearl every Harem bot wears. Letters only; '' turns that shell off
     HAREM_HOME           = 'jeuno', -- Harem's home city. Idle members gather in Lower Jeuno. jeuno, bastok, sandoria, or windurst
