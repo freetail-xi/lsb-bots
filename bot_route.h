@@ -47,4 +47,13 @@ auto routeWarpOption(const CCharEntity* PChar) -> std::optional<uint32>;
 // After that option is sent. Logs the gil the script took, and a changed death homepoint.
 void routeWarpNote(CCharEntity* PChar);
 
+// The open event is a ferry ticket, a boarding cutscene, or a dungeon exit this walk is using.
+// Empty means this event is not that one, or MOVE_SHIPS is off. The value is the option the script reads.
+// A Selbina ticket is not answered here until routeRideHold has walked the bot across the dock line.
+auto routeRideOption(CCharEntity* PChar) -> std::optional<uint32>;
+
+// Selbina's ticket event stays open while the bot is still outside the dock line.
+// One step toward the dock. True means the caller must not end the event yet.
+auto routeRideHold(CCharEntity* PChar, timer::time_point tick) -> bool;
+
 } // namespace bots

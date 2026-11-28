@@ -6,7 +6,9 @@
 //   The zone graph is built the first time a plan needs a zone, from the same zone.yaml lines
 //   LoadZoneLines stored. m_zoneLineList is private, so the list is not walked in place. The
 //   cross itself uses the live line (GetZoneLine, nextSpawnPosition) and the fields 0x05E writes.
-//   A failed walk does not call travel(). Ships, chocobos, and outposts are not in this stage.
+//   A failed walk does not call travel(). Chocobos and outposts are not in this stage.
+//   MOVE_SHIPS adds ferry, airship, and dungeon-exit edges. The edges are a static table.
+//   A ship wait compares the transport clock. It does not search again.
 //   The registration is a talk packet. The stock script writes the teleport bit. This file only reads it.
 //   The Home Point menu is then ended with option 0, which is not "set home point" and not a warp.
 //   A paid warp sends the stock teleport option. The script deletes the gil and setPos.
@@ -17,6 +19,7 @@
 
 #include "bot_route.h"
 
+#include "common/earth_time.h"
 #include "common/logging.h"
 #include "common/utils.h"
 
@@ -78,6 +81,10 @@ constexpr int   kExpandPerPlan = 48;
 constexpr float kCrowd = 6.0f;
 // A menu that never opens. The same 30 seconds goTo uses for a zone change.
 constexpr auto kTouchWait = std::chrono::seconds(30);
+// A ticket talk, an exit talk, or a porter stand that never starts. Then that hop is dropped.
+constexpr uint8 kServiceTries = 2;
+// Lucia.lua: event 221 starts at z >= -28.75 and grants the ticket only once the finish is inside it.
+constexpr float kSelbinaLine = -28.75f;
 // enhancing_teleport.lua: Warp and Warp II apply TELEPORT for 3 seconds, then player:warp().
 constexpr float kWarpEffect = 3.0f;
 // homepoint.lua selection.TELEPORT. The destination index is the high 16 bits (onEventFinish).
@@ -104,6 +111,8 @@ enum class HopKind : uint8
     Home,
     Guide,
     Spell,
+    Ride,
+    Exit,
 };
 
 struct WarpLink
@@ -145,6 +154,8 @@ struct Search
     int                     bestGoal{-1};
     float                   bestGoalTime{std::numeric_limits<float>::infinity()};
     uint32                  bestGoalGil{};
+    bool                    serviceOver{}; // the over-cap chain used a ship or a dungeon exit
+    uint16                  overAt{};
 };
 
 enum class PlanResult : uint8
@@ -193,6 +204,26 @@ enum class WarpPhase : uint8
     Casting,
 };
 
+enum class RidePhase : uint8
+{
+    Idle = 0,
+    ToTicket,
+    ToDock,
+    Waiting,
+    Aboard,
+};
+
+// The ship or exit hop in `at`. Waiting is a clock compare. The transport event is the server's.
+struct RideRun
+{
+    RidePhase         phase{RidePhase::Idle};
+    std::size_t       at{static_cast<std::size_t>(-1)};
+    bool              noted{};
+    bool              boarded{};
+    timer::time_point talked{};
+    uint8             tries{}; // ticket and exit talks. kServiceTries drops the hop
+};
+
 // The paid hop in `at`. Menu is waiting on the event hook to send the teleport option.
 struct WarpRun
 {
@@ -223,8 +254,12 @@ struct Walk
     uint8                   refusals{};
     bool                    backing{};
     std::unique_ptr<Search> search;
+    bool                    serviceOver{}; // resume copied this before resetting an over-cap search
     Touch                   touch{};
     WarpRun                 warp{};
+    RideRun                 ride{};
+    std::vector<uint16>     exitMiss; // dungeon exits that could not be walked this trip
+    std::vector<uint16>     rideMiss; // ferries and airships that could not be walked this trip
     std::vector<uint32>     blocked; // line indexes that could not be walked or crossed
     bool                    escaped{}; // already walked out of a zone that cannot reach the goal
     bool                    meshSet{};
@@ -426,6 +461,7 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
 
 void beginSearch(Walk& walk, CCharEntity* PChar)
 {
+    walk.serviceOver = false;
     auto search    = std::make_unique<Search>();
     search->start  = static_cast<uint16>(PChar->getZone());
     search->goal   = static_cast<uint16>(walk.goal);
@@ -513,6 +549,11 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
 
 // Defined after the crystal and guide tables. Adds one Home Point, Survival Guide, or Warp out of a layer-0 zone.
 void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental, float cap, float tie);
+
+// Ferry, airship, and dungeon-exit edges. Same layer as the node they leave, so the walk can continue.
+void considerRides(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, const std::vector<uint16>& missed, const std::vector<uint16>& missedRides);
+
+auto chainHasService(const Search& search, uint16 node) -> bool;
 
 // Take the new label when it is faster by more than the tie band, or faster without costing more gil,
 // or within the band and cheaper. A settled node is left alone. An over-cap label does not replace a legal one.
@@ -696,7 +737,9 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         {
             if (search.dist[u] > cap && (search.bestGoal < 0 || search.bestGoalTime > cap))
             {
-                over = true;
+                search.overAt      = u;
+                search.serviceOver = moveShipsOn() && chainHasService(search, u);
+                over               = true;
                 break;
             }
             const bool better = search.bestGoal < 0 || search.dist[u] + tie < search.bestGoalTime ||
@@ -730,6 +773,10 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         if (search.warps && !layer1)
         {
             considerWarps(search, PChar, zone, rental, cap, tie);
+        }
+        if (moveShipsOn())
+        {
+            considerRides(search, PChar, u, rental, cap, tie, walk.exitMiss, walk.rideMiss);
         }
         std::vector<uint32> exits;
         if (zone < gExits.size())
@@ -813,6 +860,8 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     }
     if (over)
     {
+        // routeToZone reads this after the search is gone. A line-only chain leaves it false.
+        walk.serviceOver = walk.search != nullptr && walk.search->serviceOver;
         walk.search.reset();
         return PlanResult::Over;
     }
@@ -828,6 +877,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     }
     if (done)
     {
+        walk.serviceOver = walk.search != nullptr && walk.search->serviceOver;
         walk.search.reset();
         return none ? PlanResult::None : PlanResult::Over;
     }
@@ -872,6 +922,7 @@ auto replan(const uint32 id, const std::string_view name, const position_t& at, 
     walk.search.reset();
     resetTouch(walk);
     resetWarp(walk);
+    walk.ride = RideRun{};
     ShowInfoFmt("bots: {} route replanned", name);
     return RouteMove::Moving;
 }
@@ -1769,6 +1820,357 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
     }
 }
 
+// What a ride costs the bot before it will board. Passes are earned, never bought.
+enum class RideNeed : uint8
+{
+    None = 0,
+    Pass,    // AIRSHIP_PASS
+    Kazham,  // AIRSHIP_PASS_FOR_KAZHAM
+    Ferry,   // FERRY_TICKET, 100 gil
+    Silver,  // SILVER_SEA_FERRY_TICKET, 100 gil
+    OpenSea, // boarding permit and a ferry ticket
+};
+
+// One precomputed boarding. The clock is earth seconds since the Vana'diel epoch, the same clock ShipHandler uses.
+struct RideDef
+{
+    uint16      from{};
+    uint16      to{};
+    uint16      voyage{};
+    uint16      voyageAlt{}; // pirate ship. It still docks at `to`.
+    uint16      boardEvent{};
+    uint16      arriveEvent{};
+    uint16      ticketEvent{};
+    uint32      ticketOption{};
+    uint32      gil{};
+    RideNeed    need{RideNeed::None};
+    uint32      every{};
+    uint32      offset{};
+    uint32      dockStart{}; // seconds into the cycle when the ship is alongside
+    uint32      departAt{};  // seconds into the cycle when TransportDepart runs
+    uint32      voyageSec{};
+    bool        stepIn{}; // Selbina: the sale starts outside the dock line; the bot walks across before it finishes
+    float       sx{}, sy{}, sz{}; // where to stand to buy, outside a shared berth
+    float       dx{}, dy{}, dz{}; // inside the boarding boundary
+    float       lx{}, ly{}, lz{}; // estimate of the landing, for the walk after
+    const char* npc{};
+    const char* name{};
+};
+
+// A door or aureole. `npc` empty means the zone starts the cutscene when the bot stands at the point.
+struct ExitDef
+{
+    uint16      from{};
+    uint16      to{};
+    uint16      event{};
+    uint32      option{1};
+    float       x{}, y{}, z{};
+    float       lx{}, ly{}, lz{};
+    const char* npc{};
+    const char* name{};
+};
+
+// Schedules are the transport blocks in each dock's zone.yaml. Voyage seconds are
+// (disembark + every - depart) mod every, the span Voyage::aboard uses.
+const RideDef kRides[] = {
+    // Selbina -> Mhaura. Lucia sells only from outside the dock line, and only grants the ticket once inside it.
+    { 248, 249, 221, 228, 200, 512, 221, 0, 100, RideNeed::Ferry, 1152, 920, 41, 234, 943, true, 30.552f, -2.558f, -28.2f, 9.294f, 0.0f, -69.775f, 14.960f, -3.430f, 18.423f, "Lucia", "selbina ferry" },
+    // Mhaura -> Selbina. The berth is shared with the Al Zahbi boat; the script sends hour % 8 == 0 to Selbina.
+    { 249, 248, 220, 227, 200, 255, 221, 333, 100, RideNeed::Ferry, 1152, 920, 41, 234, 944, false, 45.441f, -7.999f, 39.381f, -0.516f, 0.026f, -8.409f, 32.500f, -2.500f, -45.500f, "Felisa", "mhaura ferry" },
+    // Mhaura -> Whitegate. Same berth, hour % 8 == 4, and the boarding permit.
+    { 249, 50, 46, 0, 200, 1028, 221, 333, 100, RideNeed::OpenSea, 1152, 344, 41, 234, 944, false, 45.441f, -7.999f, 39.381f, -0.516f, 0.026f, -8.409f, -20.726f, 3.389f, -154.231f, "Felisa", "mhaura ship" },
+    // Whitegate -> Mhaura. The zone checks the ferry ticket only, not the boarding permit.
+    { 50, 249, 47, 0, 200, 1028, 221, 333, 100, RideNeed::Ferry, 1152, 344, 42, 234, 944, false, -5.195f, 0.0f, -98.966f, -20.726f, 3.389f, -154.231f, 14.960f, -3.430f, 18.423f, "Tazhaal", "whitegate ferry" },
+    // Whitegate -> Nashmau.
+    { 50, 53, 58, 0, 203, 1028, 223, 333, 100, RideNeed::Silver, 1152, 680, 42, 474, 703, false, 5.195f, 0.0f, 98.966f, 20.726f, 3.389f, 154.231f, 11.0f, 2.0f, -102.0f, "Atiza", "silver sea ferry" },
+    // Nashmau -> Whitegate.
+    { 53, 50, 59, 0, 200, 1028, 221, 333, 100, RideNeed::Silver, 1152, 680, 40, 474, 704, false, 5.148f, 0.0f, -59.025f, 3.273f, 3.389f, -114.213f, 20.726f, 3.389f, 154.231f, "Abihaal", "nashmau ferry" },
+    // Airships. The pass is the quest reward. Without it the edge is not offered.
+    { 232, 246, 223, 0, 700, 100, 0, 0, 0, RideNeed::Pass, 864, 434, 23, 178, 264, false, 20.0f, -2.0f, 44.0f, 20.0f, -2.0f, 44.0f, -87.0f, 12.0f, 116.0f, "", "san d'oria airship" },
+    { 246, 232, 223, 0, 10010, 100, 0, 0, 0, RideNeed::Pass, 864, 2, 26, 180, 260, false, -68.0f, 10.45f, 117.0f, -68.0f, 10.45f, 117.0f, -1.0f, 0.0f, 44.0f, "", "jeuno airship" },
+    { 236, 246, 224, 0, 71, 100, 0, 0, 0, RideNeed::Pass, 864, 2, 29, 176, 265, false, -36.458f, 6.365f, -77.322f, -36.458f, 6.365f, -77.322f, -50.0f, 12.0f, -116.0f, "", "bastok airship" },
+    { 246, 236, 224, 0, 10012, 100, 0, 0, 0, RideNeed::Pass, 864, 434, 26, 180, 266, false, -70.0f, 10.45f, -117.0f, -70.0f, 10.45f, -117.0f, -36.458f, 6.365f, -77.322f, "", "jeuno airship" },
+    { 240, 246, 225, 0, 10002, 100, 0, 0, 0, RideNeed::Pass, 864, 650, 40, 183, 259, false, 242.281f, -3.522f, 61.994f, 242.281f, -3.522f, 61.994f, 16.0f, 12.0f, -117.0f, "", "windurst airship" },
+    { 246, 240, 225, 0, 10011, 100, 0, 0, 0, RideNeed::Pass, 864, 218, 26, 180, 277, false, -6.0f, 10.45f, -117.0f, -6.0f, 10.45f, -117.0f, 242.281f, -3.522f, 61.994f, "", "jeuno airship" },
+    { 250, 246, 226, 0, 10000, 10, 0, 0, 0, RideNeed::Kazham, 864, 218, 40, 175, 285, false, -4.0f, -3.497f, 32.125f, -4.0f, -3.497f, 32.125f, -24.0f, 12.0f, 116.0f, "", "kazham airship" },
+    { 246, 250, 226, 0, 10013, 10, 0, 0, 0, RideNeed::Kazham, 864, 650, 45, 166, 290, false, -4.0f, 10.45f, 117.0f, -4.0f, 10.45f, 117.0f, -4.0f, -3.0f, 14.0f, "", "jeuno airship" },
+};
+
+// The real way out of a dungeon whose zone lines never leave it.
+const ExitDef kExits[] = {
+    { 158, 184, 2, 1, 320.0f, 13.511f, 20.0f, 524.0f, 16.0f, 20.0f, "_4e1", "delkfutt door" },
+    { 157, 184, 0, 1, -33.0f, -49.5f, 86.0f, 412.0f, -32.0f, 80.0f, "", "delkfutt porter" },
+    { 19, 108, 14, 1, -0.074f, -119.249f, -359.984f, 139.974f, 19.103f, 219.989f, "Radiant_Aureole", "spire exit" },
+    { 17, 102, 14, 1, 0.044f, -119.249f, 360.028f, 340.082f, 19.103f, -59.979f, "Radiant_Aureole", "spire exit" },
+    { 21, 117, 14, 1, 0.062f, -119.249f, -359.975f, 179.92f, 35.15f, 260.137f, "Radiant_Aureole", "spire exit" },
+    { 23, 9, 15, 1, -0.074f, -119.249f, -359.957f, -379.947f, 48.045f, 334.059f, "Radiant_Aureole", "spire exit" },
+};
+
+// Elshimo. No zone line reaches Quon or Mindartia. The Kazham airship is the bridge.
+constexpr uint16 kElshimo[] = { 123, 124, 159, 160, 163, 176, 205, 207, 211, 250, 252 };
+
+// Aht Urhgan. The Mhaura ship is the bridge, and it asks for a boarding permit.
+constexpr uint16 kToau[] = { 48, 50, 51, 52, 53, 54, 57, 58, 59, 61, 62, 64, 65, 67, 68, 72, 78, 79 };
+
+auto listed(const uint16 zone, const uint16* rows, const std::size_t n) -> bool
+{
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        if (rows[i] == zone)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto elshimoZone(const uint16 zone) -> bool
+{
+    return listed(zone, kElshimo, std::size(kElshimo));
+}
+
+auto toauZone(const uint16 zone) -> bool
+{
+    return listed(zone, kToau, std::size(kToau));
+}
+
+auto holdsPass(const CCharEntity* PChar, const RideNeed need) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    switch (need)
+    {
+        case RideNeed::None:
+            return true;
+        case RideNeed::Pass:
+            return charutils::hasKeyItem(PChar, xi::KeyItem::AirshipPass);
+        case RideNeed::Kazham:
+            return charutils::hasKeyItem(PChar, xi::KeyItem::AirshipPassForKazham);
+        case RideNeed::Ferry:
+            return true;
+        case RideNeed::Silver:
+            return true;
+        case RideNeed::OpenSea:
+            return charutils::hasKeyItem(PChar, xi::KeyItem::BoardingPermit);
+    }
+    return false;
+}
+
+auto ticketKey(const RideNeed need) -> xi::KeyItem
+{
+    if (need == RideNeed::Silver)
+    {
+        return xi::KeyItem::SilverSeaFerryTicket;
+    }
+    return xi::KeyItem::FerryTicket;
+}
+
+auto hasTicket(const CCharEntity* PChar, const RideDef& ride) -> bool
+{
+    if (ride.gil == 0 || PChar == nullptr)
+    {
+        return true;
+    }
+    return charutils::hasKeyItem(PChar, ticketKey(ride.need));
+}
+
+// Seconds until TransportDepart, measured from `at`. Matches ShipHandler's (at - offset) % every.
+auto untilDepart(const RideDef& ride, const uint32 at) -> uint32
+{
+    if (ride.every == 0)
+    {
+        return 0;
+    }
+    const auto into = (at - ride.offset) % ride.every;
+    if (into < ride.departAt)
+    {
+        return ride.departAt - into;
+    }
+    return ride.every - into + ride.departAt;
+}
+
+auto inBoardWindow(const RideDef& ride) -> bool
+{
+    if (ride.every == 0)
+    {
+        return true;
+    }
+    const auto now  = earth_time::vanadiel_timestamp();
+    const auto into = (now - ride.offset) % ride.every;
+    return into >= ride.dockStart && into < ride.departAt;
+}
+
+auto chainHasService(const Search& search, const uint16 node) -> bool
+{
+    auto at = node;
+    for (int n = 0; n < 64 && at != search.start; ++n)
+    {
+        if (at >= search.width)
+        {
+            return false;
+        }
+        const auto via = search.via[at];
+        if (via <= -2)
+        {
+            const auto li = static_cast<std::size_t>(-via - 2);
+            if (li < search.links.size())
+            {
+                const auto kind = search.links[li].kind;
+                if (kind == HopKind::Ride || kind == HopKind::Exit)
+                {
+                    return true;
+                }
+            }
+        }
+        at = search.prev[at];
+    }
+    return false;
+}
+
+auto placed(const float x, const float y, const float z) -> position_t
+{
+    position_t at{};
+    at.x = x;
+    at.y = y;
+    at.z = z;
+    return at;
+}
+
+// An earlier hop in this chain already boarded on a held ticket of this kind. The next one has to buy its own.
+auto chainSpentTicket(const Search& search, const uint16 node, const RideNeed need) -> bool
+{
+    const auto key = ticketKey(need);
+    auto       at  = node;
+    for (int n = 0; n < 64 && at != search.start; ++n)
+    {
+        if (at >= search.width)
+        {
+            return false;
+        }
+        const auto via = search.via[at];
+        if (via <= -2)
+        {
+            const auto li = static_cast<std::size_t>(-via - 2);
+            if (li < search.links.size() && search.links[li].kind == HopKind::Ride && search.links[li].gil == 0)
+            {
+                const auto index = search.links[li].index;
+                if (index < std::size(kRides) && kRides[index].gil > 0 && ticketKey(kRides[index].need) == key)
+                {
+                    return true;
+                }
+            }
+        }
+        at = search.prev[at];
+    }
+    return false;
+}
+
+// A ship or an exit stays on the layer it left, so the rest of the route can still walk.
+void offerSame(Search& search, const uint16 fromNode, WarpLink link, const float seconds, const float cap, const float tie)
+{
+    const auto dest = zoneIndex(link.to);
+    if (dest < 0 || fromNode >= search.width)
+    {
+        return;
+    }
+    const bool layer1 = search.warps && fromNode >= MAX_ZONEID;
+    const auto v      = static_cast<uint16>(layer1 ? dest + MAX_ZONEID : dest);
+    if (v >= search.width)
+    {
+        return;
+    }
+    const auto  idx  = static_cast<int32>(search.links.size());
+    const auto  land = link.land;
+    const auto  gil  = search.gil[fromNode] + link.gil;
+    search.links.push_back(std::move(link));
+    const float next = search.dist[fromNode] + seconds;
+    relaxNode(search, v, next, gil, -2 - idx, fromNode, land, cap, tie);
+}
+
+void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const bool rental, const float cap, const float tie, const std::vector<uint16>& missed, const std::vector<uint16>& missedRides)
+{
+    if (PChar == nullptr || node >= search.width)
+    {
+        return;
+    }
+    const auto zone = static_cast<uint16>(node >= MAX_ZONEID ? node - MAX_ZONEID : node);
+    if (zone >= MAX_ZONEID)
+    {
+        return;
+    }
+    const auto here = search.entry[node];
+    const auto gil  = gilOf(PChar);
+    const auto blockMount = [&](const uint16 dest) {
+        return rental && !zoneutils::CanZoneUseMisc(static_cast<xi::ZoneId>(dest), xi::ZoneMisc::Mount);
+    };
+
+    for (uint16 i = 0; i < std::size(kExits); ++i)
+    {
+        const auto& ex = kExits[i];
+        if (ex.from != zone || blockMount(ex.to) || std::ranges::find(missed, i) != missed.end())
+        {
+            continue;
+        }
+        if (pastZone(static_cast<xi::ZoneId>(ex.to)) && !pastZone(static_cast<xi::ZoneId>(search.goal)))
+        {
+            continue;
+        }
+        const auto stand = placed(ex.x, ex.y, ex.z);
+        const auto walk  = walkSeconds(PChar, here, stand);
+        WarpLink   link;
+        link.kind  = HopKind::Exit;
+        link.index = static_cast<uint8>(i);
+        link.option = ex.option;
+        link.from  = static_cast<xi::ZoneId>(ex.from);
+        link.to    = static_cast<xi::ZoneId>(ex.to);
+        link.stand = stand;
+        link.land  = placed(ex.lx, ex.ly, ex.lz);
+        offerSame(search, node, std::move(link), walk + kZoneSeconds, cap, tie);
+    }
+
+    for (uint16 i = 0; i < std::size(kRides); ++i)
+    {
+        const auto& ride = kRides[i];
+        if (ride.from != zone || blockMount(ride.to) || !holdsPass(PChar, ride.need) || std::ranges::find(missedRides, i) != missedRides.end())
+        {
+            continue;
+        }
+        if (pastZone(static_cast<xi::ZoneId>(ride.to)) && !pastZone(static_cast<xi::ZoneId>(search.goal)))
+        {
+            continue;
+        }
+        // A ticket spent by an earlier hop in this chain is not still in the inventory.
+        const bool held  = hasTicket(PChar, ride);
+        const bool owned = held && (ride.gil == 0 || !chainSpentTicket(search, node, ride.need));
+        if (!owned && gil < search.gil[node] + ride.gil)
+        {
+            continue;
+        }
+        const auto stand  = placed(ride.dx, ride.dy, ride.dz);
+        const auto walk   = walkSeconds(PChar, here, stand);
+        const auto ahead  = std::max(0.0f, search.dist[node] + walk);
+        const auto arrive = earth_time::vanadiel_timestamp() + static_cast<uint32>(ahead);
+        const auto wait   = static_cast<float>(untilDepart(ride, arrive) + ride.voyageSec);
+        const auto cost  = search.dist[node] + walk + wait + kZoneSeconds;
+        if (cost > cap)
+        {
+            continue;
+        }
+        WarpLink link;
+        link.kind   = HopKind::Ride;
+        link.index  = static_cast<uint8>(i);
+        link.gil    = owned ? 0u : ride.gil;
+        link.option = ride.ticketOption;
+        link.from   = static_cast<xi::ZoneId>(ride.from);
+        link.to     = static_cast<xi::ZoneId>(ride.to);
+        link.stand  = stand;
+        link.land   = placed(ride.lx, ride.ly, ride.lz);
+        offerSame(search, node, std::move(link), walk + wait + kZoneSeconds, cap, tie);
+    }
+}
+
 // A real player, not another bot. Dead and vanished characters are not standing on the crystal.
 auto crowded(CCharEntity* PChar, const position_t& at) -> bool
 {
@@ -2231,6 +2633,7 @@ void dropPaidPlan(Walk& walk)
     walk.search.reset();
     resetTouch(walk);
     resetWarp(walk);
+    walk.ride = RideRun{};
 }
 
 auto spotSet(const position_t& at) -> bool
@@ -2500,7 +2903,9 @@ void noteWalkGap(const xi::ZoneId from, const xi::ZoneId to, const std::string_v
     {
         return;
     }
-    if (reason != "no path" && reason != "no zone line")
+    // "no path" and "no zone line" are the line-only gaps. The ship reasons are what is left once MOVE_SHIPS is on.
+    if (reason != "no path" && reason != "no zone line" && reason != "needs kazham airship pass" && reason != "needs boarding permit" &&
+        reason != "needs ferry ticket" && reason != "ship wait" && reason != "hop cap")
     {
         return;
     }
@@ -2633,13 +3038,47 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
     return travelHop(walk, PChar, to, at);
 }
 
+// Why a pair still has no player route once ships and exits are in the graph.
+auto shipGapReason(const xi::ZoneId from, const xi::ZoneId to, const CCharEntity* PChar) -> std::string_view
+{
+    const auto a = static_cast<uint16>(from);
+    const auto b = static_cast<uint16>(to);
+    if (elshimoZone(a) != elshimoZone(b))
+    {
+        if (PChar == nullptr || !charutils::hasKeyItem(PChar, xi::KeyItem::AirshipPassForKazham))
+        {
+            return "needs kazham airship pass";
+        }
+        return "ship wait";
+    }
+    if (toauZone(a) != toauZone(b))
+    {
+        if (PChar == nullptr || !charutils::hasKeyItem(PChar, xi::KeyItem::BoardingPermit))
+        {
+            return "needs boarding permit";
+        }
+        const auto ticket = PChar != nullptr && charutils::hasKeyItem(PChar, xi::KeyItem::FerryTicket);
+        if (!ticket && gilOf(PChar) < 100)
+        {
+            return "needs ferry ticket";
+        }
+        return "ship wait";
+    }
+    return "no zone line";
+}
+
 auto giveUp(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> RouteMove
 {
+    auto why = reason;
+    if (why == "no zone line" && moveShipsOn() && PChar != nullptr)
+    {
+        why = shipGapReason(PChar->getZone(), walk.goal, PChar);
+    }
     if (moveFallbackSeconds() > 0)
     {
-        return doFallback(walk, PChar, reason);
+        return doFallback(walk, PChar, why);
     }
-    return failRoute(PChar->id, PChar->getName(), reason);
+    return failRoute(PChar != nullptr ? PChar->id : 0, PChar != nullptr ? PChar->getName() : "", why);
 }
 
 auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, const Planned& hop, const timer::time_point tick) -> RouteMove
@@ -3007,6 +3446,321 @@ auto installEscape(Walk& walk, CCharEntity* PChar) -> bool
     return true;
 }
 
+auto rideRow(const Planned& hop) -> const RideDef*
+{
+    if (hop.kind != HopKind::Ride || hop.warp.index >= std::size(kRides))
+    {
+        return nullptr;
+    }
+    return &kRides[hop.warp.index];
+}
+
+auto exitRow(const Planned& hop) -> const ExitDef*
+{
+    if (hop.kind != HopKind::Exit || hop.warp.index >= std::size(kExits))
+    {
+        return nullptr;
+    }
+    return &kExits[hop.warp.index];
+}
+
+auto onVoyage(const RideDef& ride, const uint16 zone) -> bool
+{
+    return zone == ride.voyage || (ride.voyageAlt != 0 && zone == ride.voyageAlt);
+}
+
+void missExit(Walk& walk, const uint16 index)
+{
+    if (std::ranges::find(walk.exitMiss, index) == walk.exitMiss.end())
+    {
+        walk.exitMiss.push_back(index);
+    }
+}
+
+void missRide(Walk& walk, const uint16 index)
+{
+    if (std::ranges::find(walk.rideMiss, index) == walk.rideMiss.end())
+    {
+        walk.rideMiss.push_back(index);
+    }
+}
+
+// Walk to a ticket seller, a dock, or a dungeon exit. The wait is a clock. The zone script does the setPos.
+auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, const Planned& hop, const timer::time_point tick) -> RouteMove
+{
+    if (PChar == nullptr)
+    {
+        return RouteMove::Failed;
+    }
+    if (bot == nullptr || packets == nullptr)
+    {
+        if (moveFallbackSeconds() > 0)
+        {
+            return doFallback(walk, PChar, "no path");
+        }
+        return failRoute(PChar->id, PChar->getName(), "no path");
+    }
+    if (!moveShipsOn())
+    {
+        dropPaidPlan(walk);
+        return RouteMove::Moving;
+    }
+
+    enum class Talk : uint8
+    {
+        Wait = 0,
+        Send,
+        Drop,
+    };
+    // No seller, no path, or a talk that never opens. Remember the hop and search again without it.
+    const auto missHop = [&]() -> RouteMove
+    {
+        if (hop.kind == HopKind::Exit)
+        {
+            missExit(walk, hop.warp.index);
+        }
+        else
+        {
+            missRide(walk, hop.warp.index);
+        }
+        dropPaidPlan(walk);
+        return RouteMove::Moving;
+    };
+    const auto stepToward = [&](const position_t& at, const float within, const std::string_view what) -> std::optional<RouteMove>
+    {
+        if (progressStalled(walk, PChar, at, tick))
+        {
+            return doFallback(walk, PChar, "no progress");
+        }
+        const auto goal = guardWalk(PChar, at, within, tick, what);
+        if (!goal)
+        {
+            return std::nullopt;
+        }
+        moveToward(PChar, *goal, within, tick);
+        return RouteMove::Moving;
+    };
+    // Two waits, then the hop is dropped. A dock clock is not this: that wait is the ship's schedule.
+    const auto talkTurn = [&]() -> Talk
+    {
+        const bool due = walk.ride.talked == timer::time_point{} || tick - walk.ride.talked >= kTouchWait;
+        if (!due)
+        {
+            return Talk::Wait;
+        }
+        if (walk.ride.tries >= kServiceTries)
+        {
+            return Talk::Drop;
+        }
+        ++walk.ride.tries;
+        walk.ride.talked = tick;
+        return Talk::Send;
+    };
+
+    const auto zone = static_cast<uint16>(PChar->getZone());
+    if (hop.kind == HopKind::Exit)
+    {
+        const auto* ex = exitRow(hop);
+        if (ex == nullptr || zone != ex->from)
+        {
+            dropPaidPlan(walk);
+            return RouteMove::Moving;
+        }
+        if (walk.ride.at != walk.at)
+        {
+            walk.ride          = RideRun{};
+            walk.ride.at       = walk.at;
+            walk.announced     = false;
+        }
+        const auto exitStand = placed(ex->x, ex->y, ex->z);
+        if (!walk.announced)
+        {
+            ShowInfoFmt("bots: {} walks to the {} toward {}", PChar->getName(), ex->name, zoneLabel(static_cast<xi::ZoneId>(ex->to)));
+            walk.announced = true;
+            if (walk.started == timer::time_point{})
+            {
+                walk.started = tick;
+            }
+        }
+        if (ex->npc[0] != '\0')
+        {
+            auto* npc = findNamedNpc(PChar, ex->npc);
+            if (npc == nullptr)
+            {
+                missExit(walk, hop.warp.index);
+                dropPaidPlan(walk);
+                return RouteMove::Moving;
+            }
+            if (distance(PChar->loc.p, npc->loc.p) > kCrowd)
+            {
+                if (const auto stepped = stepToward(exitStand, kLineStand, ex->name))
+                {
+                    return *stepped;
+                }
+                return missHop();
+            }
+            if (!PChar->isInEvent())
+            {
+                const auto turn = talkTurn();
+                if (turn == Talk::Drop)
+                {
+                    return missHop();
+                }
+                if (turn == Talk::Send)
+                {
+                    sendTouchTalk(*bot, *packets, npc);
+                }
+            }
+            stand(PChar);
+            walk.progressOn = false;
+            return RouteMove::Moving;
+        }
+        // The Middle Delkfutt porter is a cuboid about a yalm tall. Stop on the point, not four yalms short.
+        const auto near = 1.0f;
+        if (distance(PChar->loc.p, exitStand, true) > near)
+        {
+            if (const auto stepped = stepToward(exitStand, near, ex->name))
+            {
+                return *stepped;
+            }
+            return missHop();
+        }
+        // Already inside the cuboid: onTriggerAreaEnter does not fire again. Leave after two waits.
+        if (walk.ride.talked == timer::time_point{})
+        {
+            walk.ride.talked = tick;
+        }
+        else if (tick - walk.ride.talked >= kTouchWait * static_cast<int>(kServiceTries))
+        {
+            return missHop();
+        }
+        stand(PChar);
+        walk.progressOn = false;
+        return RouteMove::Moving;
+    }
+
+    const auto* ride = rideRow(hop);
+    if (ride == nullptr)
+    {
+        dropPaidPlan(walk);
+        return RouteMove::Moving;
+    }
+    if (onVoyage(*ride, zone))
+    {
+        if (!walk.ride.boarded)
+        {
+            walk.ride.boarded = true;
+            ShowInfoFmt("bots: {} boards the {} toward {}", PChar->getName(), ride->name, zoneLabel(static_cast<xi::ZoneId>(ride->to)));
+        }
+        walk.ride.phase = RidePhase::Aboard;
+        walk.progressOn = false;
+        stand(PChar);
+        return RouteMove::Moving;
+    }
+    if (zone != ride->from)
+    {
+        dropPaidPlan(walk);
+        return RouteMove::Moving;
+    }
+    if (walk.ride.at != walk.at)
+    {
+        walk.ride      = RideRun{};
+        walk.ride.at   = walk.at;
+        walk.announced = false;
+    }
+
+    const bool needTicket = ride->gil > 0 && !hasTicket(PChar, *ride);
+    if (needTicket)
+    {
+        if (gilOf(PChar) < ride->gil)
+        {
+            return giveUp(walk, PChar, "needs ferry ticket");
+        }
+        if (ride->npc[0] == '\0')
+        {
+            return missHop();
+        }
+        auto* npc = findNamedNpc(PChar, ride->npc);
+        if (npc == nullptr)
+        {
+            return missHop();
+        }
+        const auto talkAt = placed(ride->sx, ride->sy, ride->sz);
+        if (!walk.announced)
+        {
+            ShowInfoFmt("bots: {} walks to buy a ticket for the {} toward {}", PChar->getName(), ride->name, zoneLabel(hop.warp.to));
+            walk.announced = true;
+            if (walk.started == timer::time_point{})
+            {
+                walk.started = tick;
+            }
+        }
+        // Lucia starts the sale only from outside the dock line. Standing on her, inside it, opens a different event.
+        const bool atSeller = ride->stepIn ? distance(PChar->loc.p, talkAt, true) <= kLineStand
+                                           : distance(PChar->loc.p, talkAt, true) <= kLineStand || distance(PChar->loc.p, npc->loc.p) <= kCrowd;
+        if (!atSeller)
+        {
+            if (const auto stepped = stepToward(talkAt, kLineStand, "a ticket"))
+            {
+                return *stepped;
+            }
+            return missHop();
+        }
+        if (!PChar->isInEvent())
+        {
+            const auto turn = talkTurn();
+            if (turn == Talk::Drop)
+            {
+                return missHop();
+            }
+            if (turn == Talk::Send)
+            {
+                walk.ride.phase = RidePhase::ToTicket;
+                sendTouchTalk(*bot, *packets, npc);
+            }
+        }
+        stand(PChar);
+        walk.progressOn = false;
+        return RouteMove::Moving;
+    }
+
+    // Mhaura's two boats share one boundary. Stand off it until this boat's docked window.
+    const bool waitOutside = ride->from == 249 && !inBoardWindow(*ride);
+    const auto dock        = placed(ride->dx, ride->dy, ride->dz);
+    const auto hold        = waitOutside ? placed(ride->sx, ride->sy, ride->sz) : dock;
+    if (walk.ride.phase != RidePhase::Waiting)
+    {
+        if (!walk.announced || walk.ride.phase == RidePhase::ToTicket)
+        {
+            ShowInfoFmt("bots: {} walks to the {} toward {}", PChar->getName(), ride->name, zoneLabel(hop.warp.to));
+            walk.announced = true;
+            if (walk.started == timer::time_point{})
+            {
+                walk.started = tick;
+            }
+        }
+        walk.ride.phase = RidePhase::ToDock;
+    }
+    if (distance(PChar->loc.p, hold, true) > kLineStand)
+    {
+        walk.ride.phase = RidePhase::ToDock;
+        if (const auto stepped = stepToward(hold, kLineStand, ride->name))
+        {
+            return *stepped;
+        }
+        return missHop();
+    }
+    if (!walk.ride.noted)
+    {
+        walk.ride.noted = true;
+        ShowInfoFmt("bots: {} waits for the {} toward {}", PChar->getName(), ride->name, zoneLabel(hop.warp.to));
+    }
+    walk.ride.phase = RidePhase::Waiting;
+    walk.progressOn = false;
+    stand(PChar);
+    return RouteMove::Moving;
+}
+
 } // namespace
 
 void dropRoute(const uint32 charId)
@@ -3102,6 +3856,96 @@ void routeWarpNote(CCharEntity* PChar)
     noteWarp(PChar, it->second, hop.warp);
 }
 
+// Selbina's ticket event stays open while the bot is still outside the dock line.
+// One step toward the dock. True means the caller must not end the event yet.
+auto routeRideHold(CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!moveShipsOn() || PChar == nullptr || PChar->currentEvent == nullptr)
+    {
+        return false;
+    }
+    const auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end() || it->second.at >= it->second.hops.size())
+    {
+        return false;
+    }
+    const auto& hop = it->second.hops[it->second.at];
+    if (hop.kind != HopKind::Ride)
+    {
+        return false;
+    }
+    const auto* ride = rideRow(hop);
+    if (ride == nullptr || !ride->stepIn)
+    {
+        return false;
+    }
+    const auto zone = static_cast<uint16>(PChar->getZone());
+    if (zone != ride->from || ride->ticketEvent == 0 || PChar->currentEvent->eventId != ride->ticketEvent)
+    {
+        return false;
+    }
+    if (PChar->loc.p.z < kSelbinaLine)
+    {
+        return false;
+    }
+    const auto dock = placed(ride->dx, ride->dy, ride->dz);
+    const auto goal = guardWalk(PChar, dock, kLineStand, tick, "the dock");
+    if (!goal)
+    {
+        return false;
+    }
+    moveToward(PChar, *goal, kLineStand, tick);
+    return PChar->loc.p.z >= kSelbinaLine;
+}
+
+auto routeRideOption(CCharEntity* PChar) -> std::optional<uint32>
+{
+    if (!moveShipsOn() || PChar == nullptr || PChar->currentEvent == nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end() || it->second.at >= it->second.hops.size())
+    {
+        return std::nullopt;
+    }
+    const auto& hop     = it->second.hops[it->second.at];
+    const auto  eventId = PChar->currentEvent->eventId;
+    const auto  zone    = static_cast<uint16>(PChar->getZone());
+    if (hop.kind == HopKind::Exit)
+    {
+        const auto* ex = exitRow(hop);
+        if (ex == nullptr || zone != ex->from || eventId != ex->event)
+        {
+            return std::nullopt;
+        }
+        return ex->option;
+    }
+    if (hop.kind != HopKind::Ride)
+    {
+        return std::nullopt;
+    }
+    const auto* ride = rideRow(hop);
+    if (ride == nullptr)
+    {
+        return std::nullopt;
+    }
+    if (zone == ride->from && ride->ticketEvent != 0 && eventId == ride->ticketEvent)
+    {
+        // Lucia's event is held open by routeRideHold until the bot has walked across the line.
+        return ride->ticketOption;
+    }
+    if (zone == ride->from && eventId == ride->boardEvent)
+    {
+        return 0u;
+    }
+    if (onVoyage(*ride, zone) && eventId == ride->arriveEvent)
+    {
+        return 0u;
+    }
+    return std::nullopt;
+}
+
 auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_point tick, const std::string_view what, Bot* bot, PacketSystem* packets, const position_t& goalAt) -> RouteMove
 {
     if (PChar == nullptr)
@@ -3180,6 +4024,15 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     const auto cap = std::chrono::minutes(static_cast<std::chrono::minutes::rep>(moveHopMinutes()));
     if (walk.started != timer::time_point{} && tick - walk.started >= cap)
     {
+        // A dock wait or a dungeon exit that runs past the cap is still no walk the bot can finish.
+        if (moveShipsOn() && walk.at < walk.hops.size())
+        {
+            const auto kind = walk.hops[walk.at].kind;
+            if (kind == HopKind::Ride || kind == HopKind::Exit)
+            {
+                return giveUp(walk, PChar, "hop cap");
+            }
+        }
         return failRoute(PChar->id, PChar->getName(), "over the hop cap");
     }
 
@@ -3196,6 +4049,12 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         }
         if (result == PlanResult::Over)
         {
+            // A ship or a dungeon exit that does not fit the hop cap is still no route the bot can walk.
+            // A line-only route over the cap keeps failing the errand.
+            if (moveShipsOn() && walk.serviceOver)
+            {
+                return giveUp(walk, PChar, "hop cap");
+            }
             return failRoute(PChar->id, PChar->getName(), "over the hop cap");
         }
         if (result == PlanResult::Same)
@@ -3219,6 +4078,19 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     while (walk.at < walk.hops.size())
     {
         const auto& planned = walk.hops[walk.at];
+        if (planned.kind == HopKind::Ride || planned.kind == HopKind::Exit)
+        {
+            if (PChar->getZone() == planned.warp.to)
+            {
+                ++walk.at;
+                walk.announced = false;
+                walk.refusals  = 0;
+                walk.backing   = false;
+                walk.ride      = RideRun{};
+                continue;
+            }
+            return runService(walk, PChar, bot, packets, planned, tick);
+        }
         if (planned.kind != HopKind::Line)
         {
             const auto& link = planned.warp;

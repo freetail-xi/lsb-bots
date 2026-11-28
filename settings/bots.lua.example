@@ -23,7 +23,7 @@ xi.settings.bots =
     -- true forces the player way, whatever those keys say: no creation at the pool level,
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
     -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, LIMIT_BREAKS, JOB_UNLOCKS_EX, SMALL_PURSE, MOVE_MISSIONS,
-    -- MOVE_TOUCH, MOVE_WARPS, ENDGAME_WAKE and CROWD treated as on.
+    -- MOVE_TOUCH, MOVE_WARPS, MOVE_SHIPS, ENDGAME_WAKE and CROWD treated as on.
     -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
     -- NATURAL_MAGIC is forced on. The character wipe is fresh-start-reset.sql, run by hand
     -- with the map stopped. Citizens (the CITIZENS lowest char ids) are not in that wipe.
@@ -240,6 +240,7 @@ xi.settings.bots =
     MOVE_MISSIONS          = false, -- Key bots walk zone lines on a mission trip, and on the hourglass errand. Needs MISSIONS
     MOVE_TOUCH             = false, -- On that walk, register one Home Point or Survival Guide per hop. Needs MOVE_MISSIONS
     MOVE_WARPS             = false, -- On that walk, take one Home Point, Survival Guide, or Warp the bot can pay for. Needs MOVE_MISSIONS
+    MOVE_SHIPS             = false, -- On that walk, buy a ferry ticket and ride the schedule, board an airship the bot already has a pass for, and take a spire or Delkfutt exit. Needs MOVE_MISSIONS
     MOVE_FALLBACK_SECONDS  = 60, -- Seconds without progress before that walk warps or takes one instant hop. 0 leaves a failed walk as a stop
     MISSION_RANK           = false, -- After rank 2, key bots trade crystals to the home gate guard until the next mission's rank bar. Needs MISSIONS
     MISSION_RANK_FARM_MINUTES = 60, -- Minutes to hunt for a crystal before a key bot goes back to normal play for an hour

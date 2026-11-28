@@ -5523,7 +5523,8 @@ auto ferryHop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     return Hop::Busy;
 }
 
-// Ships, chocobos, and outposts are not in the zone graph. The bot takes the ferry, the maw, or a waypoint.
+// Chocobos and outposts are not in the zone graph. A job trip still boards the ToAU ferry itself.
+// MOVE_SHIPS puts ferries, airships, and the spire and Delkfutt exits on the route planner.
 auto ensureReach(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ju::Step& step, const uint16 index) -> Hop
 {
     if (!bot.mission)

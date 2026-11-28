@@ -475,7 +475,7 @@ void acceptInvite(Bot& bot, PacketSystem& packets)
 }
 
 // Ends a cutscene with its default choice, as a client skipping through it would.
-void finishEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+void finishEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option = 0)
 {
     if (PChar == nullptr || PChar->currentEvent == nullptr)
     {
@@ -487,8 +487,8 @@ void finishEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     auto* end      = packet->as<GP_CLI_COMMAND_EVENTEND>();
     end->UniqueNo  = PTarget ? PTarget->id : PChar->id;
     end->ActIndex  = PTarget ? PTarget->targid : PChar->targid;
-    end->EndPara   = 0; // option 0. Sky and Sea optional scenes do not setPos for that option.
-                         // Dynamis Trail Markings: option 0 enters. Cutscene 100, no Dynamis status, ejects.
+    end->EndPara   = option; // 0 skips. A ferry ticket and a dungeon exit pass the option the script reads.
+                             // Dynamis Trail Markings: option 0 enters. Cutscene 100, no Dynamis status, ejects.
     end->Mode      = static_cast<uint16_t>(GP_CLI_COMMAND_EVENTEND_MODE::End);
     end->EventNum  = static_cast<uint16_t>(PChar->getZone());
     end->EventPara = static_cast<uint16_t>(PChar->currentEvent->eventId);
@@ -10989,6 +10989,17 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         if (PChar->currentEvent == nullptr)
         {
+            return;
+        }
+        // Lucia's ticket stays open while the bot walks across the dock line. Finishing outside does not buy it.
+        if (routeRideHold(PChar, tick))
+        {
+            return;
+        }
+        // A ferry ticket, a boarding cutscene, or a dungeon exit. Option 0 would not buy the ticket or take the exit.
+        if (const auto ride = routeRideOption(PChar))
+        {
+            finishEvent(bot, packets, PChar, *ride);
             return;
         }
         // These finish a trade or a trip before option 0. A real leader used to close the event first, so a gather yield was never counted.
