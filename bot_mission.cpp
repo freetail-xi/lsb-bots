@@ -81,6 +81,8 @@
 namespace bots
 {
 
+auto npcQueuePlace(CCharEntity* self, const position_t& at) -> int;
+
 namespace
 {
 
@@ -1247,6 +1249,11 @@ auto otherBotNear(CCharEntity* PChar, const position_t& at) -> bool
     {
         return false;
     }
+    // One party talks. The rest keep their place. Off, any other bot still holds the spot, as before.
+    if (poolErrandsOn())
+    {
+        return npcQueuePlace(PChar, at) > 0;
+    }
     bool near = false;
     PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
         if (near || other == nullptr || other->id == PChar->id || !isPoolChar(other->id) || other->isDead())
@@ -1520,6 +1527,9 @@ void retarget(MissionTrip& trip, const ms::Fact& fact)
     trip.mobId      = 0;
     trip.farmItem   = 0;
     trip.jobUpdated = false;
+    trip.queueLogged = false;
+    trip.queueAt     = 0;
+    trip.queueSince  = {};
 }
 
 void armCircleDoor(Bot& bot, CCharEntity* PChar);
@@ -1543,12 +1553,26 @@ auto sameCohort(const Bot& a, const Bot& b) -> bool
     return side != 0 && side == botCohort(b);
 }
 
+// Cohort bots only walk with their own cohort. Pool bots only walk with other pool bots.
+auto errandMate(const Bot& a, const Bot& b) -> bool
+{
+    if (a.citizen || b.citizen)
+    {
+        return false;
+    }
+    if (endgameBot(a) || endgameBot(b))
+    {
+        return endgameBot(a) && endgameBot(b) && sameCohort(a, b);
+    }
+    return poolErrandBot(a) && poolErrandBot(b);
+}
+
 auto collectPeers(Bot& bot, CCharEntity* PChar) -> std::vector<Peer>
 {
     std::vector<Peer> peers;
     const auto        nation = nationId(PChar);
     auto              add    = [&](Bot& who, CCharEntity* ch) {
-        if (ch == nullptr || nationId(ch) != nation || !endgameBot(who) || who.citizen || !sameCohort(bot, who))
+        if (ch == nullptr || nationId(ch) != nation || !errandMate(bot, who))
         {
             return;
         }
@@ -2492,6 +2516,46 @@ auto talkTarget(CCharEntity* PChar, const uint32 npc, const uint16 targid) -> co
     return entity;
 }
 
+// A pool party takes its turn. Anyone else still waits the old way, with no new line.
+// A lower ticket that never moves on gives up after the same minute a real player does.
+auto waitNpcQueue(Bot& bot, CCharEntity* PChar, const position_t& at, MissionTrip& trip, const uint32 npc, const uint16 targid, const timer::time_point tick) -> bool
+{
+    if (!poolErrandBot(bot))
+    {
+        return otherBotNear(PChar, at);
+    }
+    const auto place = npcQueuePlace(PChar, at);
+    if (place <= 0)
+    {
+        trip.queueLogged = false;
+        trip.queueAt     = 0;
+        trip.queueSince  = {};
+        return false;
+    }
+    if (trip.queueSince == timer::time_point{})
+    {
+        trip.queueSince = tick;
+    }
+    else if (tick - trip.queueSince >= kPlayerWait)
+    {
+        backoff(bot, tick);
+        return true;
+    }
+    const auto shown = static_cast<uint8>(std::min(place, 255));
+    if (!trip.queueLogged || trip.queueAt != shown)
+    {
+        trip.queueLogged = true;
+        trip.queueAt     = shown;
+        const char* name = "npc";
+        if (const auto* entity = PChar->GetEntity(targid, TYPE_NPC); entity != nullptr && entity->id == npc && !entity->getName().empty())
+        {
+            name = entity->getName().c_str();
+        }
+        ShowInfoFmt("bots: {} waits for {} (queue {})", bot.name, name, place);
+    }
+    return true;
+}
+
 auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const position_t& at, const uint32 npc, const uint16 targid, const ms::Fact& fact, const bool trade) -> bool
 {
     auto& trip = *bot.mission;
@@ -2509,7 +2573,8 @@ auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
         return true;
     }
     trip.playerAt = {};
-    if (otherBotNear(PChar, at))
+    // A talk already sent, or a cutscene already open, has to finish. A later arrival must not freeze it.
+    if (!trip.acted && !PChar->isInEvent() && waitNpcQueue(bot, PChar, at, trip, npc, targid, tick))
     {
         return true;
     }
@@ -3470,6 +3535,13 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         trip.act = MissionAct::Walk;
     }
     retarget(trip, fact);
+    if (poolErrandBot(bot) && !trip.job && fact.mission != 255 &&
+        (bot.poolMissionNation != fact.nation || bot.poolMission != fact.mission))
+    {
+        bot.poolMissionNation = fact.nation;
+        bot.poolMission       = fact.mission;
+        ShowInfoFmt("bots: {} (pool) starts mission {} {}", bot.name, nationWord(fact.nation), fact.mission);
+    }
     noteMission(bot, PChar);
 
     // The switch is off: hold the trip so rank farming does not start, and do not path in.
@@ -3618,7 +3690,7 @@ auto partyAllows(Bot& bot, CCharEntity* PChar) -> bool
         return true;
     }
     auto* leadBot = missionBot(leader->id);
-    if (leadBot == nullptr || !endgameBot(*leadBot) || !sameCohort(bot, *leadBot) || nationId(leader) != nationId(PChar))
+    if (leadBot == nullptr || !errandMate(bot, *leadBot) || nationId(leader) != nationId(PChar))
     {
         return false;
     }
@@ -4689,13 +4761,24 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
-    if (!endgameBot(bot) || bot.citizen || bot.hourglass || bot.bag)
+    const bool cohort = endgameBot(bot);
+    const bool pool   = poolErrandBot(bot);
+    if ((!cohort && !pool) || bot.citizen || bot.hourglass || bot.bag)
     {
         if (bot.mission && bot.mission->job)
         {
             dropTrip(bot);
         }
         return false;
+    }
+    timer::time_point spreadJob{};
+    if (pool && !(bot.mission && bot.mission->job) && poolStagger(bot, tick))
+    {
+        spreadJob = bot.jobNext;
+    }
+    if (pool && !cohort && bot.jobWant == kBstJob)
+    {
+        bot.jobWant = 0;
     }
     if (withRealPlayer)
     {
@@ -4723,7 +4806,11 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
         bot.jobWant  = 0;
         bot.jobNoted = 0;
-        bot.jobNext  = {};
+        // The stagger just set this. Clearing it used to skip the login spread on the same tick.
+        if (spreadJob == timer::time_point{})
+        {
+            bot.jobNext = {};
+        }
     }
     if (!bot.mission && tick < bot.jobNext)
     {
@@ -4731,11 +4818,11 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
 
     uint8 job = 0;
-    if (bot.jobWant != 0 && !jobOpen(PChar, bot.jobWant))
+    if (bot.jobWant != 0 && !jobOpen(PChar, bot.jobWant) && !(pool && !cohort && bot.jobWant == kBstJob))
     {
         job = bot.jobWant;
     }
-    else
+    else if (cohort)
     {
         const uint8 home = bot.plan.home != 0 ? bot.plan.home : bot.job;
         const uint8 ids[] = { home, bot.plan.support, bot.plan.extra[0], bot.plan.extra[1] };
@@ -5547,7 +5634,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
         return false;
     }
-    if (!endgameBot(bot) || bot.citizen)
+    if (bot.citizen || (!endgameBot(bot) && !poolErrandBot(bot)))
     {
         if (bot.mission)
         {
@@ -5637,6 +5724,10 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
+    if (!bot.mission && poolStagger(bot, tick))
+    {
+        return false;
+    }
 
     if (!bot.mission)
     {
@@ -5701,6 +5792,21 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
+    if (poolErrandBot(bot))
+    {
+        const auto index = factIndex(stepPeer->fact);
+        const bool onIt  = bot.mission && bot.mission->fact == index;
+        if (!onIt && countPoolMissionStep(nation, index) >= kPoolStepCap)
+        {
+            if (bot.mission)
+            {
+                dropTrip(bot);
+            }
+            bot.missionNext = tick + checkGap();
+            return false;
+        }
+    }
+
     if (!bot.mission)
     {
         MissionTrip trip;
@@ -5716,11 +5822,100 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
     noteBeadeaux(bot, PChar, peers, stepPeer->fact);
 
+    // The cap counts this fact. Leaving it at 0xFFFF until retarget let every bot in a fight slip past.
+    if (poolErrandBot(bot) && bot.mission && bot.mission->fact == 0xFFFF)
+    {
+        bot.mission->fact = factIndex(stepPeer->fact);
+    }
+
     if (fighting(PChar) && !fightStep(stepPeer->fact->kind))
     {
         return false;
     }
     return runFact(bot, packets, PChar, tick, *stepPeer->fact, peers);
+}
+
+auto npcQueuePlace(CCharEntity* self, const position_t& at) -> int
+{
+    if (self == nullptr || self->loc.zone == nullptr)
+    {
+        return 0;
+    }
+    auto ticketOf = [](CCharEntity* who) -> uint32 {
+        uint32 ticket = who->id;
+        if (who->PParty != nullptr)
+        {
+            for (const auto* member : who->PParty->members)
+            {
+                if (member != nullptr && member->id < ticket)
+                {
+                    ticket = member->id;
+                }
+            }
+        }
+        return ticket;
+    };
+    // Idle bots, citizens, and anyone zoning are not in line. A trip aimed somewhere else is not either.
+    auto waitingHere = [&](CCharEntity* other) -> bool {
+        if (other->status != xi::Status::Normal)
+        {
+            return false;
+        }
+        const auto* who = missionBot(other->id);
+        if (who == nullptr || who->citizen)
+        {
+            return false;
+        }
+        if (who->bag && distance(who->bag->at, at) <= 6.0f)
+        {
+            return true;
+        }
+        if (!who->mission || who->mission->act == MissionAct::Follow || who->mission->npcId == 0)
+        {
+            return false;
+        }
+        return who->mission->lookedZone == other->getZone() && distance(who->mission->at, at) <= 6.0f;
+    };
+    const auto          ours = ticketOf(self);
+    std::array<uint32, 32> ahead{};
+    int                 count    = 0;
+    bool                overflow = false;
+    self->loc.zone->ForEachChar([&](CCharEntity* other) {
+        if (other == nullptr || other == self || other->id == self->id || !isPoolChar(other->id) || other->isDead())
+        {
+            return;
+        }
+        if (self->PParty != nullptr && other->PParty == self->PParty)
+        {
+            return;
+        }
+        if (distance(other->loc.p, at) > 6.0f || !waitingHere(other))
+        {
+            return;
+        }
+        const auto ticket = ticketOf(other);
+        if (ticket >= ours)
+        {
+            return;
+        }
+        for (int i = 0; i < count; ++i)
+        {
+            if (ahead[static_cast<std::size_t>(i)] == ticket)
+            {
+                return;
+            }
+        }
+        if (count < static_cast<int>(ahead.size()))
+        {
+            ahead[static_cast<std::size_t>(count)] = ticket;
+            ++count;
+        }
+        else
+        {
+            overflow = true;
+        }
+    });
+    return overflow ? count + 1 : count;
 }
 
 } // namespace bots

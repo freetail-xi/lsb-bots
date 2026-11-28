@@ -558,14 +558,31 @@ inline auto missionsOn() -> bool
     return settingOr<bool>("bots.MISSIONS", false);
 }
 
+// Seconds. A pool bot's first errand waits charId % this, so the pool does not start together.
+inline constexpr uint32 kPoolStartSpread = 120;
+
+// Pool bots already walking one mission fact. Another one waits and tries again later.
+inline constexpr int kPoolStepCap = 6;
+
+// Beastmaster's unlock is Job BS. Pool errands do not start it.
+inline constexpr uint8 kBstJob = 9;
+
 // Bots begin as new players. false leaves every path below as the individual keys set it.
 // On, it forces the player way: no creation at the pool level, no catch-up, no skill cap,
 // no granted spells or Corsair rolls, and the player-items, player-jobs, player-bags, subjob-quest,
-// and move switches below. It also forces NATURAL_MAGIC on. The card is bot_pool.card_*,
+// pool-errands, and move switches below. It also forces NATURAL_MAGIC on. The card is bot_pool.card_*,
 // copied once by fresh-start-reset.sql.
 inline auto freshStartOn() -> bool
 {
     return settingOr<bool>("bots.FRESH_START", false);
+}
+
+// Pool bots (key_bot 0) walk nation missions, the card's job unlocks, and Gobbiebag.
+// false leaves those walks to cohort bots. FRESH_START forces this on.
+// How far a mission goes is still MISSIONS and the rank switches. Beastmaster is not this walk.
+inline auto poolErrandsOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.POOL_ERRANDS", false);
 }
 
 // The card's goal list. false: think does not plan, and the job plan is unchanged.
@@ -704,7 +721,8 @@ inline auto playerJobsOn() -> bool
     return freshStartOn() || settingOr<bool>("bots.PLAYER_JOBS", false);
 }
 
-// Inventory stays the size the character already has. A key bot earns the rest from Gobbiebag. false keeps the grant to 80.
+// Inventory stays the size the character already has. A key bot earns the rest from Gobbiebag.
+// A pool bot does too while POOL_ERRANDS is on. false keeps the grant to 80.
 // FRESH_START forces this on. Size stays 30 until Gobbiebag.
 inline auto playerBagsOn() -> bool
 {
@@ -1240,6 +1258,9 @@ struct MissionTrip
     xi::ZoneId        walkZone{};
     position_t        walkGoal{}; // the stand walkAt is measuring; a new NPC in this zone starts the clock over
     bool              walkHop{}; // already took the in-zone hop to the NPC this arrival
+    bool              queueLogged{}; // the NPC queue line has been printed for this wait
+    uint8             queueAt{};     // the place that line named
+    timer::time_point queueSince{};  // when this wait for a lower ticket started; unset while not waiting
 };
 
 // A loaded field mob that drops a mission item. The solo level window is not applied: a level-75 key bot
@@ -1294,6 +1315,9 @@ struct BagTrip
     xi::ZoneId        lookedZone{};
     uint32            npcId{};
     uint16            targid{};
+    bool              queueLogged{}; // the Bluffnix queue line has been printed for this wait
+    uint8             queueAt{};
+    timer::time_point queueSince{}; // when this wait for a lower ticket started; unset while not waiting
 };
 
 // How many "no player source" lines one bot remembers. A newer line does not replace one from the last hour.
@@ -1349,6 +1373,7 @@ struct Bot
     uint8                       goalAppetite{ 2 }; // 0 none, 1 some (1-1 through 1-3), 2 all
     position_t                  home{};          // where it logged in, for idle wandering
     bool                        citizen{};       // townsfolk: one city, no parties, hunts, or camps
+    uint8                       cohort{};        // key_bot column: 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia, 4 Harem. Kept when that switch is off
     bool                        keyBot{};        // Keystone group (cohort 1). Ignored while KEY_BOTS is off
     bool                        jpBot{};         // Yamato group (cohort 2). Ignored while JP_BOTS is off
     bool                        windyBot{};      // Famiglia (cohort 3). Ignored while WINDY_BOTS is off
@@ -1408,6 +1433,9 @@ struct Bot
     bool                        subjobNoted{};   // the unlock line has been printed
     timer::time_point           subjobNext{};    // no new subjob check before this
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
+    bool                        poolSpread{};    // this login already applied the pool errand start delay
+    uint8                       poolMission{ 255 }; // last mission id this pool bot logged; 255 has not been logged
+    uint8                       poolMissionNation{ 255 }; // nation that id belongs to. 0 San d'Oria, 1 Bastok, 2 Windurst
     uint8                       missionFails{};   // failures of missionFailFact: wait 5, 10, 20, then 40 minutes
     uint8                       missionFailNation{ 0xFF };
     uint8                       missionFailStep{ 0xFF };
@@ -1530,6 +1558,47 @@ struct Bot
 inline auto endgameBot(const Bot& bot) -> bool
 {
     return (keyBotsOn() && bot.keyBot) || (jpBotsOn() && bot.jpBot) || (windyBotsOn() && bot.windyBot);
+}
+
+// key_bot 0. A cohort row keeps its cohort when that switch is off, so it is not a pool bot.
+inline auto poolBot(const Bot& bot) -> bool
+{
+    return bot.cohort == 0;
+}
+
+// A pool bot who may walk missions, job unlocks, and Gobbiebag. Citizens stay in town.
+inline auto poolErrandBot(const Bot& bot) -> bool
+{
+    return poolErrandsOn() && poolBot(bot) && !bot.citizen;
+}
+
+// The first errand this login waits, once. Later checks use the normal gap. False when there is nothing to wait.
+inline auto poolStagger(Bot& bot, const timer::time_point tick) -> bool
+{
+    if (!poolErrandBot(bot) || bot.poolSpread)
+    {
+        return false;
+    }
+    bot.poolSpread = true;
+    const auto wait = std::chrono::seconds(bot.charId % kPoolStartSpread);
+    if (wait.count() == 0)
+    {
+        return false;
+    }
+    const auto until = tick + wait;
+    if (bot.missionNext < until)
+    {
+        bot.missionNext = until;
+    }
+    if (bot.jobNext < until)
+    {
+        bot.jobNext = until;
+    }
+    if (bot.bagNext < until)
+    {
+        bot.bagNext = until;
+    }
+    return true;
 }
 
 // Same as endgameBot (Keystone or JP while that switch is on). Kept for bot_hourglass.cpp.
@@ -2067,6 +2136,10 @@ auto missionFarmSpot(CCharEntity* PChar, uint16 itemId) -> std::optional<Mission
 // Same index as missionFarmSpot. A living mob in preferZone wins, then any living drop, then a spawn in that zone.
 auto farmSpotPrefer(CCharEntity* PChar, uint16 itemId, uint16 preferZone) -> std::optional<MissionFarmSpot>;
 auto missionBot(uint32 charId) -> Bot*; // this tick's online bot, or null. Valid only while setLootBots is in effect.
+auto countPoolMissionStep(uint8 nation, uint16 fact) -> int; // pool bots already walking this fact. 0 when the tick list is unset
+// Parties already waiting on this NPC whose ticket is ahead of ours. 0 means this party may talk.
+// Only a Normal, non-citizen bot whose mission or bag trip is aimed here. Same 6 yalms as the mission wait.
+auto npcQueuePlace(CCharEntity* self, const position_t& at) -> int;
 void setLootBots(std::vector<Bot>& online); // this tick's online bots, so one of them can lot a passed drop
 void clearLootBots();                       // drop that pointer when the tick's think loop ends
 auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob in this bot's farm window drops it
@@ -2075,6 +2148,7 @@ auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot
 void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
 void leaveParty(Bot& bot, PacketSystem& packets);
 // True when this bot is in a party with another member of the same cohort. Solo errands do not pull them out.
+// A pool errand bot is held the same way by another pool errand bot in the party.
 auto holdsCohortParty(const Bot& bot, const CCharEntity* PChar) -> bool;
 void leaveAlliance(Bot& bot, PacketSystem& packets); // party leader only: 0x06F Kind Alliance, the party stays
 void disbandParty(Bot& bot, PacketSystem& packets); // leader breaks the party up; anyone else just leaves

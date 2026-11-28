@@ -6909,6 +6909,27 @@ auto missionBot(const uint32 charId) -> Bot*
     return nullptr;
 }
 
+auto countPoolMissionStep(const uint8 nation, const uint16 fact) -> int
+{
+    if (gOnline == nullptr || fact == 0xFFFF)
+    {
+        return 0;
+    }
+    int count = 0;
+    for (const auto& other : *gOnline)
+    {
+        if (!poolErrandBot(other) || !other.mission || other.mission->job || other.mission->rank || other.mission->act == MissionAct::Follow)
+        {
+            continue;
+        }
+        if (other.mission->nation == nation && other.mission->fact == fact)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
 void clearLootBots()
 {
     gOnline = nullptr;
@@ -8208,9 +8229,30 @@ void leaveParty(Bot& bot, PacketSystem& packets)
 
 auto holdsCohortParty(const Bot& bot, const CCharEntity* PChar) -> bool
 {
-    const auto side = botCohort(bot);
-    if (side == 0 || PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->members.size() < 2)
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->members.size() < 2)
     {
+        return false;
+    }
+    const auto side = botCohort(bot);
+    // A pool camp party has no cohort. Gobbiebag and an unlock fetch used to walk out of it.
+    if (side == 0)
+    {
+        if (!poolErrandBot(bot))
+        {
+            return false;
+        }
+        for (const auto* member : PChar->PParty->members)
+        {
+            if (member == nullptr || member == PChar || member->objtype != TYPE_PC || !isPoolChar(member->id))
+            {
+                continue;
+            }
+            const auto* other = missionBot(member->id);
+            if (other != nullptr && poolErrandBot(*other))
+            {
+                return true;
+            }
+        }
         return false;
     }
     for (const auto* member : PChar->PParty->members)
