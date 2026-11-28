@@ -47,6 +47,12 @@ xi.settings.bots =
     LIMIT_BREAKS   = false,
     ACTIVE_EVERYWHERE = false, -- Test: bots in zones with no real player hunt and fight too, instead of standing idle. Costs tick time
     TICK_PROFILE      = false, -- Once a minute, next to the tick line: ms in idle think, mob walks, pathing, route search, settle, party walks, and bot SQL
+    -- A zone with no real player does not build or keep position packets from one bot to another.
+    -- Chat, party invites, and call for help still arrive. A player who walks in still sees every bot.
+    -- false leaves packets alone only if this has not been on since the process started. Turning it
+    -- on clears each bot's SpawnPCList, and bots never send 0x015 to refill it. Turning it off, or a
+    -- player entering, does not restore bot-to-bot updates until a restart or each bot zones again.
+    QUIET_ZONES       = false,
 
     BOTS_PER_PLAYER_ZONE = 10, -- Bots outside a party kept in every zone a real player is in. 0 turns it off
     CAMP_CHANCE          = 70, -- Percent of logins that start at a camp for the bot's level instead of the pool home

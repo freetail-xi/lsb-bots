@@ -20,6 +20,7 @@
 #include "map/entities/char_entity.h"
 #include "map/entities/mob_entity.h"
 #include "map/entities/pet_entity.h"
+#include "map/enums/packet_s2c.h"
 #include "map/packets/basic.h"
 #include "map/party.h"
 #include "map/map_constants.h"
@@ -764,6 +765,90 @@ class BotModule;
 namespace
 {
 BotModule* gModule = nullptr;
+
+// Zones the cut ran in, and SpawnPCList entries dropped on a first clear, since the last minute line.
+std::set<uint16> quietZoneIds;
+uint64           quietSpawnDropped = 0;
+
+// think() reads these four off the bot's own list. Everything else on that list is for a client.
+auto quietKeep(const uint16 type) -> bool
+{
+    switch (static_cast<PacketS2C>(type))
+    {
+        case PacketS2C::GP_SERV_COMMAND_CHAT_STD:
+        case PacketS2C::GP_SERV_COMMAND_MOTIONMES:
+        case PacketS2C::GP_SERV_COMMAND_PARTYREQ:
+        case PacketS2C::GP_SERV_COMMAND_BATTLE_MESSAGE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Drop position, appearance, and action packets already queued, when think() will not run
+// this tick. think() pops the list itself and keeps the same four types. popPacket clears
+// the entity-update map and a pending 0x5B. Kept packets go back through pushPacket; those
+// four are not ITEM_MAX, so the wardrobe hook does not run again.
+void quietDrain(CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->isPacketListEmpty())
+    {
+        return;
+    }
+
+    std::vector<std::unique_ptr<CBasicPacket>> keep;
+    while (!PChar->isPacketListEmpty())
+    {
+        auto packet = PChar->popPacket();
+        if (packet == nullptr)
+        {
+            continue;
+        }
+        if (quietKeep(packet->getType()))
+        {
+            keep.push_back(std::move(packet));
+        }
+    }
+    for (auto& packet : keep)
+    {
+        PChar->pushPacket(std::move(packet));
+    }
+}
+
+// SpawnPCList is who this bot would be shown updates for. Empty, UpdateEntityPacket's
+// hasEntitySpawned check and the 0x028 spawn-list check do not copy those onto this bot.
+// PushPacket still walks the zone. SpawnMOBList stays: aggro and mob AoE read it.
+// No despawn packet, because a bot has no client. The list is full on the first clear
+// and empty after that, until a zone-in runs TryAdd, so that size is the minute line.
+// Only UPDATE_POS is cleared. PostTick sends GP_SERV_COMMAND_GROUP_ATTR to the alliance
+// when UPDATE_HP is set, including a real player in another zone on this map. A
+// movement-only mask becomes 0, so the spatial walk does not run for a bot that only moved.
+void quietRelease(CCharEntity* PChar)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    if (const auto listed = PChar->SpawnPCList.size(); listed != 0)
+    {
+        quietSpawnDropped += static_cast<uint64>(listed);
+    }
+    PChar->SpawnPCList.clear();
+    PChar->updatemask &= static_cast<uint8>(~UPDATE_POS);
+    if (PChar->loc.zone != nullptr)
+    {
+        quietZoneIds.insert(static_cast<uint16>(PChar->getZone()));
+    }
+}
+
+auto takeQuietReport() -> std::pair<uint32, uint64>
+{
+    const auto report = std::make_pair(static_cast<uint32>(quietZoneIds.size()), quietSpawnDropped);
+    quietZoneIds.clear();
+    quietSpawnDropped = 0;
+    return report;
+}
+
 } // namespace
 
 class BotModule : public CPPModule
@@ -1056,6 +1141,15 @@ class BotModule : public CPPModule
                         bots::tickprof::reset();
                         ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online", avg, worst, ticks, module.online_.size());
                     }
+                    if (bots::quietZonesOn())
+                    {
+                        const auto [zones, dropped] = takeQuietReport();
+                        ShowInfoFmt("bots: quiet zones: {} zones, {} spawn entries dropped", zones, dropped);
+                    }
+                    else
+                    {
+                        (void)takeQuietReport();
+                    }
                     module.tickReported_ = timer::now();
                     module.tickCount_    = 0;
                     module.tickTotal_    = {};
@@ -1257,6 +1351,23 @@ class BotModule : public CPPModule
         }
 
         const auto occupied = bots::occupiedZones(poolIds_);
+        // QUIET_ZONES off: this returns immediately, so quietRelease does not run.
+        const auto forQuietBots = [&](auto&& step)
+        {
+            if (!bots::quietZonesOn())
+            {
+                return;
+            }
+            for (auto& bot : online_)
+            {
+                auto* PChar = bot.entity();
+                if (PChar == nullptr || PChar->loc.zone == nullptr || occupied.contains(PChar->getZone()))
+                {
+                    continue;
+                }
+                step(PChar);
+            }
+        };
         // Once per tick, not once per bot. SOLO_BELOW 0 leaves the active line as it was.
         const auto soloBelow        = settings::get<uint32>("bots.SOLO_BELOW");
         const bool soloActive       = settings::get<bool>("bots.SOLO_ACTIVE");
@@ -1297,6 +1408,22 @@ class BotModule : public CPPModule
             }
             return true;
         };
+        // think() pops the list and keeps chat, an emote, a party request, and a call for help.
+        // Drain only when this tick will not call think(), so a queued logout or a pending zone
+        // does not keep every copy PushPacket already made. Draining a bot that thinks re-queues
+        // those four through pushPacket and handles them twice.
+        const auto drainIfQuiet = [&](CCharEntity* PChar)
+        {
+            if (!bots::quietZonesOn() || PChar == nullptr || PChar->loc.zone == nullptr)
+            {
+                return;
+            }
+            if (occupied.contains(PChar->getZone()))
+            {
+                return;
+            }
+            quietDrain(PChar);
+        };
         for (auto& bot : online_)
         {
             // Logged out this tick; a logout also leaves the session pending a zone, so check this first.
@@ -1308,6 +1435,7 @@ class BotModule : public CPPModule
             // Shutdown is set and the zone pass has not dropped them yet. enterZone would load a second character.
             if (leaving(bot))
             {
+                drainIfQuiet(bot.entity());
                 continue;
             }
 
@@ -1316,6 +1444,7 @@ class BotModule : public CPPModule
             // A failed zone-in is already waiting to log out. enterZone again would load the character twice.
             if (queued && queuedIt->second.why == LogoutWhy::ZoneFail)
             {
+                drainIfQuiet(bot.entity());
                 continue;
             }
 
@@ -1334,10 +1463,12 @@ class BotModule : public CPPModule
                 {
                     enqueueLogout(bot, LogoutWhy::ZoneFail, true, true);
                 }
+                drainIfQuiet(bot.entity());
             }
             else if (queued)
             {
                 // Already chosen. Skipping think keeps a mass drain from doing every bot's work and every save in one tick.
+                drainIfQuiet(bot.entity());
                 continue;
             }
             else if (auto* PChar = bot.entity(); PChar != nullptr)
@@ -1360,6 +1491,7 @@ class BotModule : public CPPModule
                     {
                         ShowInfoFmt("bots: {}'s session is over", bot.name);
                     }
+                    drainIfQuiet(PChar);
                     continue;
                 }
 
@@ -1594,6 +1726,11 @@ class BotModule : public CPPModule
         bots::handleChat(online_, poolNames_);
         bots::chatter(online_, poolNames_, now);
         bots::deliverChat(online_, *packets_);
+
+        // After settle, chat, and any zone-in this tick. The PC spawn list is cleared and the
+        // position bit is dropped, so a move is not fanned out to other bots. HP stays set so
+        // PostTick can still push the alliance group update.
+        forQuietBots(quietRelease);
 
         std::erase_if(online_,
                       [](const auto& bot)

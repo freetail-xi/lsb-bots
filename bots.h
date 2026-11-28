@@ -63,6 +63,12 @@ auto settingOr(const std::string_view key, const T def) -> T
     return settings::get<T>(key);
 }
 
+// QUIET_ZONES (default false). A zone with no real player does not keep position packets between bots.
+inline auto quietZonesOn() -> bool
+{
+    return settingOr<bool>("bots.QUIET_ZONES", false);
+}
+
 // TICK_PROFILE (default false). One bool checked per span, and a steady-clock read only while the
 // switch is on, so a profiled tick stays under 1% and an unprofiled tick does not take the clock.
 namespace tickprof
