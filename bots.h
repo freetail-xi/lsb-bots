@@ -1250,6 +1250,13 @@ inline auto moveShipsOn() -> bool
     return freshStartOn() || settingOr<bool>("bots.MOVE_SHIPS", false);
 }
 
+// Chocobo rental and outpost teleporters on a walk that is already using the planner.
+// FRESH_START forces this on. Off, those edges are not offered and the licence quest does not start.
+inline auto moveServicesOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.MOVE_SERVICES", false);
+}
+
 // Hunting, roaming, fishing, crafting, a shop, a bazaar, the auction house, and the Dynamis
 // entry zone walk zone lines. false keeps travel(). It does not need MISSIONS.
 // FRESH_START forces this on. balance and placeAt stay instant. The Dynamis interior stays refused.
@@ -2971,6 +2978,10 @@ void dropMissionTrip(Bot& bot);   // a real player's party: end the nation or jo
 void dropHourglassErrand(Bot& bot); // same, for the vial or the hourglass purchase
 void dropBagErrand(Bot& bot);     // same, for the Gobbiebag walk
 auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+// Chocobo's Wounds, once, when a route wanted a rental and this bot is level 20 or more. The quest script grants the licence.
+auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+// Supply run for an outpost a route wanted and this nation owns. The overseer script sets the teleport bit.
+auto onOutpostSupply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 // The Old Lady or Elder Memories. True while the walk owns this tick. Job GB's planner calls this for goal step 2
 // from the start of think (bot_ai.cpp, the same arguments as onJobUnlock) and returns when this returns true.
 // think already calls it while SUBJOB_QUEST is on, so the quest runs without the planner.

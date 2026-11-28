@@ -6,8 +6,9 @@
 //   The zone graph is built the first time a plan needs a zone, from the same zone.yaml lines
 //   LoadZoneLines stored. m_zoneLineList is private, so the list is not walked in place. The
 //   cross itself uses the live line (GetZoneLine, nextSpawnPosition) and the fields 0x05E writes.
-//   A failed walk does not call travel(). Chocobos and outposts are not in this stage.
+//   A failed walk does not call travel().
 //   MOVE_SHIPS adds ferry, airship, and dungeon-exit edges. The edges are a static table.
+//   MOVE_SERVICES adds chocobo rental and outpost teleporter edges. The licence is the quest, not a grant.
 //   A ship wait compares the transport clock. It does not search again.
 //   The registration is a talk packet. The stock script writes the teleport bit. This file only reads it.
 //   The Home Point menu is then ended with option 0, which is not "set home point" and not a warp.
@@ -23,6 +24,7 @@
 #include "common/earth_time.h"
 #include "common/logging.h"
 #include "common/utils.h"
+#include "common/vana_time.h"
 
 #include "map/ai/ai_container.h"
 #include "map/ai/helpers/pathfind.h"
@@ -42,12 +44,14 @@
 #include "map/spell.h"
 #include "map/status_effect.h"
 #include "map/status_effect_container.h"
+#include "map/conquest_system.h"
 #include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -115,6 +119,8 @@ enum class HopKind : uint8
     Spell,
     Ride,
     Exit,
+    Chocobo,
+    Outpost,
 };
 
 struct WarpLink
@@ -162,6 +168,13 @@ struct Search
     uint16                  rideNode{};
     int32                   rideVia{-1};
     float                   rideReal{std::numeric_limits<float>::infinity()};
+    std::vector<uint8>      mounted;    // best path into this node is on a rental chocobo
+    std::vector<float>      mountEpoch; // dist when that rental started
+    std::vector<float>      mountCap;   // seconds of ride from that epoch
+    uint8                   level{};
+    bool                    chocoboNoted{};
+    bool                    outpostNoted{};
+    int32                   notes{}; // allied notes, read once at beginSearch while MOVE_SERVICES is on
 };
 
 enum class PlanResult : uint8
@@ -296,6 +309,8 @@ struct Walk
     uint16                  deckZone{}; // voyage zone this walk is waiting out; 0 when not aboard without a ride hop
     timer::time_point       deckSince{}; // when deckZone was first set
     bool                    deckGaveUp{}; // the voyage cap elapsed; the old fallback may run
+    std::size_t             dismountHop{static_cast<std::size_t>(-1)};
+    timer::time_point       dismountAt{};
 };
 
 // Counted per trip. dropRoute keeps it so the next zone of the same trip still counts.
@@ -446,7 +461,39 @@ auto rentalChocobo(const CCharEntity* PChar) -> bool
         return false;
     }
     const auto* effect = PChar->StatusEffectContainer->GetStatusEffect(xi::StatusEffect::Mounted);
-    return effect != nullptr && effect->GetPower() == static_cast<uint16>(xi::Mount::Chocobo) && effect->GetSubPower() == 0;
+    // xi.mount.CHOCOBO is 0. A personal chocobo sets a sub power, so this is a rental.
+    return effect != nullptr && effect->GetPower() == 0 && effect->GetSubPower() == 0;
+}
+
+// rental_chocobo.lua: 15 minutes under 20, else 30 plus CHOCOBO_RIDING_TIME. Seconds still on the effect when already mounted.
+auto rideSeconds(const CCharEntity* PChar) -> float
+{
+    if (PChar == nullptr)
+    {
+        return 15.0f * 60.0f;
+    }
+    float minutes = PChar->GetMLevel() >= 20 ? 30.0f : 15.0f;
+    if (PChar->GetMLevel() >= 20)
+    {
+        minutes += static_cast<float>(PChar->getMod(xi::Mod::CHOCOBO_RIDING_TIME));
+    }
+    return minutes * 60.0f;
+}
+
+auto rideLeft(const CCharEntity* PChar) -> float
+{
+    if (!rentalChocobo(PChar))
+    {
+        return rideSeconds(PChar);
+    }
+    const auto* effect = PChar->StatusEffectContainer->GetStatusEffect(xi::StatusEffect::Mounted);
+    if (effect == nullptr)
+    {
+        return 0.0f;
+    }
+    const auto end  = effect->GetStartTime() + effect->GetDuration();
+    const auto left = std::chrono::duration_cast<std::chrono::seconds>(end - timer::now());
+    return left.count() > 0 ? static_cast<float>(left.count()) : 0.0f;
 }
 
 auto takePlanSlot(const timer::time_point tick) -> bool
@@ -494,6 +541,19 @@ void beginSearch(Walk& walk, CCharEntity* PChar)
     search->prev.assign(wide, 0);
     search->entry.assign(wide, position_t{});
     search->settled.assign(wide, 0);
+    search->mounted.assign(wide, 0);
+    search->mountEpoch.assign(wide, 0);
+    search->mountCap.assign(wide, 0);
+    search->level = PChar->GetMLevel();
+    if (moveServicesOn())
+    {
+        search->notes = charutils::GetPoints(PChar, "allied_notes");
+    }
+    if (moveServicesOn() && rentalChocobo(PChar) && search->start < search->width)
+    {
+        search->mounted[search->start]  = 1;
+        search->mountCap[search->start] = rideLeft(PChar);
+    }
     if (search->start < MAX_ZONEID)
     {
         search->dist[search->start]  = 0.0f;
@@ -591,6 +651,15 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
 // Ferry, airship, and dungeon-exit edges. Same layer as the node they leave, so the walk can continue.
 void considerRides(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, const std::vector<uint16>& missed, const std::vector<uint16>& missedRides);
 
+// Chocobo rentals and outpost teleporters. Same hop cap as the other edges.
+void considerServices(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie);
+
+// One zone line, on foot or mounted. A rental chocobo is not offered into a zone without the Mount flag.
+void relaxLine(Search& search, CCharEntity* PChar, uint16 u, uint16 v, const Edge& edge, uint32 ei, bool rental, float cap, float tie);
+
+// The chocobo hop that was priced into a stay-stable line. Empty when that zone does not rent in place.
+auto stayRentHop(const Search& search, uint16 zone) -> std::optional<Planned>;
+
 auto chainHasService(const Search& search, uint16 node) -> bool;
 
 // Take the new label when it is faster by more than the tie band, or faster without costing more gil,
@@ -630,6 +699,42 @@ void relaxNode(Search& search, uint16 v, float next, uint32 gil, int32 via, uint
     search.via[v]   = via;
     search.prev[v]  = prevNode;
     search.entry[v] = entry;
+    // A warp or a foot line that replaces a mounted label must not keep the old ride.
+    if (v < search.mounted.size())
+    {
+        search.mounted[v]    = 0;
+        search.mountEpoch[v] = 0.0f;
+        search.mountCap[v]   = 0.0f;
+    }
+}
+
+auto nodeZone(const Search& search, const uint16 node) -> uint16
+{
+    if (search.warps && node >= MAX_ZONEID)
+    {
+        return static_cast<uint16>(node - MAX_ZONEID);
+    }
+    return node;
+}
+
+auto nodeMounted(const Search& search, const uint16 node) -> bool
+{
+    return node < search.mounted.size() && search.mounted[node] != 0;
+}
+
+// via and prev matching means relaxNode took this label. A rejected label leaves the old mount flag.
+void markMount(Search& search, const uint16 v, const float next, const bool on, const float epoch, const float rideCap, const int32 via, const uint16 prev, const uint32 gil)
+{
+    if (v >= search.mounted.size() || search.dist[v] != next || search.via[v] != via || search.prev[v] != prev || search.gil[v] != gil)
+    {
+        return;
+    }
+    search.mounted[v] = on ? 1 : 0;
+    if (on)
+    {
+        search.mountEpoch[v] = epoch;
+        search.mountCap[v]   = rideCap;
+    }
 }
 
 // via >= 0 is a zone line. via <= -2 is an index into search.links (-2 is the first).
@@ -669,6 +774,14 @@ auto chainOf(const Search& search, uint16 node) -> std::vector<Planned>
             return {};
         }
         rev.push_back(std::move(hop));
+        // A stay-stable rental does not change zone. The line after it is mounted, and the hop is inserted here.
+        if (rev.back().kind == HopKind::Line && nodeMounted(search, at) && !nodeMounted(search, search.prev[at]))
+        {
+            if (auto rent = stayRentHop(search, nodeZone(search, search.prev[at])))
+            {
+                rev.push_back(*rent);
+            }
+        }
         at = search.prev[at];
     }
     if (at != search.start)
@@ -907,6 +1020,10 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         {
             considerRides(search, PChar, u, rental, cap, tie, walk.exitMiss, walk.rideMiss);
         }
+        if (moveServicesOn())
+        {
+            considerServices(search, PChar, u, rental, cap, tie);
+        }
         std::vector<uint32> exits;
         if (zone < gExits.size())
         {
@@ -933,7 +1050,9 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             {
                 return false;
             }
-            if (rental && !zoneutils::CanZoneUseMisc(out.to, xi::ZoneMisc::Mount))
+            // MOVE_SERVICES off: a bot already on a rental still cannot enter a no-mount zone.
+            // On, the line is a dismount and then a walk, so it counts as open.
+            if (!moveServicesOn() && rental && !zoneutils::CanZoneUseMisc(out.to, xi::ZoneMisc::Mount))
             {
                 return false;
             }
@@ -969,10 +1088,6 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             {
                 continue;
             }
-            if (rental && !zoneutils::CanZoneUseMisc(edge.to, xi::ZoneMisc::Mount))
-            {
-                continue;
-            }
             // Entering through a door and leaving through the door you are standing on does not move you.
             // The way back stays when it is the goal or the only exit. 40 yalms is the cross, not the landing.
             const auto via = u < search.via.size() ? search.via[u] : -1;
@@ -982,8 +1097,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             {
                 continue;
             }
-            const float next = search.dist[u] + walkSeconds(PChar, search.entry[u], edge.origin) + kZoneSeconds;
-            relaxNode(search, v, next, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+            relaxLine(search, PChar, u, v, edge, ei, rental, cap, tie);
         }
         ++steps;
     }
@@ -1845,10 +1959,11 @@ void offerWarp(Search& search, uint16 fromNode, WarpLink link, float seconds, fl
     {
         return;
     }
-    const auto idx = static_cast<int32>(search.links.size());
+    const auto spent = search.gil[fromNode] + link.gil;
+    const auto idx   = static_cast<int32>(search.links.size());
     search.links.push_back(std::move(link));
     const float next = search.dist[fromNode] + seconds;
-    relaxNode(search, v, next, search.links.back().gil, -2 - idx, fromNode, search.links.back().land, cap, tie);
+    relaxNode(search, v, next, spent, -2 - idx, fromNode, search.links.back().land, cap, tie);
 }
 
 // One warp out of this zone, onto layer 1. Later zones on that layer only walk lines.
@@ -4494,6 +4609,958 @@ void rideCensus(const timer::time_point tick)
     gRidesBoarded = 0;
 }
 
+// --- chocobo rental and outpost teleporters. Prices and gates are the server scripts. ---
+
+// One renter. raceDay 255 never starts A Chocobo Riding Game. A matching day is skipped so option 0 is a rental.
+struct Stable
+{
+    uint16      zone{};
+    uint16      to{};
+    float       x{};
+    float       y{};
+    float       z{};
+    float       lx{};
+    float       ly{};
+    float       lz{};
+    uint16      event{};
+    const char* npc{};
+    uint8       level{};
+    bool        premium{};
+    bool        past{};
+    bool        stay{};
+    uint8       raceDay{255};
+};
+
+// rental_chocobo.lua chocoboInfo, and one renter script per row. Field rows stay in the zone.
+constexpr Stable kStables[] = {
+    { 230, 100, -8.595f, 1.548f, -101.450f, -134.940f, -62.500f, 270.874f, 599, "Camereine", 15, false, false, false, 0 },
+    { 230, 100, -12.591f, 1.548f, -101.450f, -134.940f, -62.500f, 270.874f, 600, "Emoussine", 15, false, false, false, 1 },
+    { 230, 100, -16.233f, 1.548f, -101.450f, -134.940f, -62.500f, 270.874f, 601, "Meuneille", 15, false, false, false, 2 },
+    { 234, 107, 43.882f, 0.750f, -108.629f, 580.0f, 0.0f, -305.0f, 61, "Azette", 15, false, false, false, 0 },
+    { 234, 107, 38.975f, 0.750f, -108.629f, 580.0f, 0.0f, -305.0f, 62, "Eulaphe", 15, false, false, false, 1 },
+    { 234, 107, 33.998f, 0.750f, -108.625f, 580.0f, 0.0f, -305.0f, 63, "Quelle", 15, false, false, false, 2 },
+    { 241, 116, 133.24f, -5.250f, -126.76f, -122.0f, -4.0f, -520.0f, 10002, "Orlaine", 15, false, false, false, 0 },
+    { 241, 116, 133.24f, -5.250f, -126.76f, -122.0f, -4.0f, -520.0f, 10003, "Sariale", 15, false, false, false, 1 },
+    { 241, 116, 133.24f, -5.250f, -126.76f, -122.0f, -4.0f, -520.0f, 10004, "Amimi", 15, false, false, false, 2 },
+    { 244, 105, -56.308f, 7.999f, 109.080f, 486.0f, 8.0f, -160.0f, 10002, "Mairee", 20, true, false, false, 255 },
+    { 245, 110, -89.6f, -0.100f, -197.4f, 340.0f, 24.0f, 608.0f, 10002, "Audee", 20, true, false, false, 255 },
+    { 246, 120, -2.51f, 8.0f, -1.0f, -574.0f, 2.0f, 400.0f, 10002, "Caffie", 20, true, false, false, 255 },
+    { 247, 125, 6.666f, -0.515f, -77.944f, 420.0f, 8.0f, 360.0f, 79, "Guinavie", 20, false, false, false, 255 },
+    { 250, 123, -55.339f, -9.999f, -94.936f, -240.0f, 0.0f, 528.0f, 10016, "Tielleque", 20, false, false, false, 0 },
+    { 252, 123, -11.309f, -0.749f, -51.162f, -456.0f, 17.0f, -348.0f, 131, "Marilleune", 20, false, false, false, 255 },
+    { 48, 51, -65.309f, -1.0f, -39.585f, 610.0f, -24.0f, 356.0f, 270, "Dahaaba", 20, false, false, false, 255 },
+    { 102, 102, 441.782f, 24.231f, 20.254f, 441.782f, 24.231f, 20.254f, 120, "Coumaine", 20, true, false, true, 255 },
+    { 108, 108, 244.705f, 24.034f, 296.973f, 244.705f, 24.034f, 296.973f, 910, "Plaiaude", 20, true, false, true, 255 },
+    { 114, 114, -55.715f, 3.949f, 232.524f, -55.715f, 3.949f, 232.524f, 6, "Eulaclaire", 20, true, false, true, 255 },
+    { 117, 117, 101.591f, 39.999f, 360.898f, 101.591f, 39.999f, 360.898f, 910, "Pucotte", 20, true, false, true, 255 },
+    { 124, 124, -273.301f, 0.300f, -149.800f, -273.301f, 0.300f, -149.800f, 12, "Paurelde", 20, true, false, true, 255 },
+    { 51, 51, -201.0f, -11.0f, 93.0f, -201.0f, -11.0f, 93.0f, 9, "Watisa", 20, true, false, true, 255 },
+    { 80, 81, 85.0f, 1.0f, -51.0f, 94.0f, -62.0f, 266.0f, 106, "Chauxnatte", 15, false, true, false, 255 },
+    { 87, 88, -210.667f, 0.0f, 75.819f, 380.0f, 0.0f, 147.0f, 6, "Melina", 15, false, true, false, 255 },
+    { 94, 95, -34.972f, -5.815f, 221.845f, 320.0f, -4.0f, -46.0f, 6, "Yasmina", 15, false, true, false, 255 },
+    { 82, 82, -120.853f, 0.0f, -152.582f, -120.853f, 0.0f, -152.582f, 208, "Helmyre", 20, true, true, true, 255 },
+    { 90, 90, 336.765f, 24.416f, -124.592f, 336.765f, 24.416f, -124.592f, 103, "Milloure", 20, true, true, true, 255 },
+    { 97, 97, 312.021f, -10.921f, 28.494f, 312.021f, -10.921f, 28.494f, 106, "Lidaise", 20, true, true, true, 255 },
+};
+
+// conquest.lua outposts, and teleports.lua outpostDestinations. The names are the log line.
+struct Outpost
+{
+    uint8       region{};
+    uint8       level{};
+    uint16      fee{};
+    uint16      zone{};
+    float       x{};
+    float       y{};
+    float       z{};
+    const char* name{};
+    const char* sandy{};
+    const char* bastok{};
+    const char* windy{};
+    xi::KeyItem ki{xi::KeyItem::None};
+};
+
+constexpr Outpost kOutposts[] = {
+    { 0, 10, 100, 100, -448.0f, -19.0f, -214.0f, "Ronfaure", "Doladepaiton_RK", "Yoshihiro_IM", "Kyanta-Pakyanta_WW", xi::KeyItem::RonfaureSupplies },
+    { 1, 10, 100, 103, 144.0f, -7.0f, 104.0f, "Zulkheim", "Quanteilleron_RK", "Tsunashige_IM", "Nyata-Mobuta_WW", xi::KeyItem::ZulkheimSupplies },
+    { 2, 15, 150, 104, 54.0f, 0.0f, -11.0f, "Norvallen", "Chaplion_RK", "Takamoto_IM", "Bubchu-Bibinchu_WW", xi::KeyItem::NorvallenSupplies },
+    { 3, 10, 100, 106, -584.687f, 39.107f, 54.281f, "Gustaberg", "Ennigreaud_RK", "Shigezane_IM", "Kuuwari-Aori_WW", xi::KeyItem::GustabergSupplies },
+    { 4, 15, 150, 109, 470.843f, 23.465f, 415.520f, "Derfland", "Mesachedeau_RK", "Souun_IM", "Mokto-Lankto_WW", xi::KeyItem::DerflandSupplies },
+    { 5, 10, 100, 115, -11.322f, -13.459f, 317.696f, "Sarutabaruta", "Naguipeillont_RK", "Ryokei_IM", "Roshina-Kuleshuna_WW", xi::KeyItem::SarutabarutaSupplies },
+    { 6, 10, 100, 118, -481.164f, -32.858f, 49.188f, "Kolshushu", "Bonbavour_RK", "Ishin_IM", "Ganemu-Punnemu_WW", xi::KeyItem::KolshushuSupplies },
+    { 7, 15, 150, 119, -295.0f, 16.0f, 418.0f, "Aragoneu", "Chegourt_RK", "Akane_IM", "Donmo-Boronmo_WW", xi::KeyItem::AragoneuSupplies },
+    { 8, 35, 350, 111, -24.351f, -60.421f, -114.215f, "Fauregandi", "Parledaire_RK", "Akane_IM", "Ryunchi-Pauchi_WW", xi::KeyItem::FauregandiSupplies },
+    { 9, 40, 400, 112, 207.548f, -24.795f, -203.694f, "Valdeaunia", "Jeantelas_RK", "Kaya_IM", "Magumo-Yagimo_WW", xi::KeyItem::ValdeauniaSupplies },
+    { 10, 15, 150, 126, -245.366f, -20.344f, 299.502f, "Qufim", "Pitoire_RK", "Sasa_IM", "Tsonga-Hoponga_WW", xi::KeyItem::QufimSupplies },
+    { 11, 25, 250, 121, -40.079f, -0.642f, -148.785f, "Li'Telor", "Credaurion_RK", "Calliope_IM", "Ajimo-Majimo_WW", xi::KeyItem::LitelorSupplies },
+    { 12, 30, 300, 114, -257.0f, 8.0f, -249.0f, "Kuzotz", "Eaulevisat_RK", "Lindgard_IM", "Variko-Njariko_WW", xi::KeyItem::KuzotzSupplies },
+    { 13, 50, 500, 113, -185.0f, 7.0f, -63.0f, "Vollbow", "Salimardi_RK", "Sarmistha_IM", "Voranbo-Natanbo_WW", xi::KeyItem::VollbowSupplies },
+    { 14, 25, 250, 123, -242.487f, -1.0f, -402.772f, "Elshimo Lowlands", "Zorchorevi_RK", "Mahol_IM", "Uphra-Kophra_WW", xi::KeyItem::ElshimoLowlandsSupplies },
+    { 15, 35, 350, 124, 200.254f, -1.0f, -80.324f, "Elshimo Uplands", "Ilieumort_RK", "Mintoo_IM", "Etaj-Pohtaj_WW", xi::KeyItem::ElshimoUplandsSupplies },
+    { 16, 70, 500, 130, 4.0f, -54.0f, -600.0f, "Tu'Lia", "", "", "", xi::KeyItem::None },
+    { 18, 30, 300, 24, -542.418f, -7.124f, -53.521f, "Tavnazia", "Jemmoquel_RK", "Yoram_IM", "Teldo-Moroldo_WW", xi::KeyItem::TavnazianArchipelagoSupplies },
+};
+
+// teleports.lua outpostDestinations. The warp lands here. The guard stand above is only the supply visit.
+struct OutLand
+{
+    uint8  region{};
+    uint16 zone{};
+    float  x{};
+    float  y{};
+    float  z{};
+};
+
+constexpr OutLand kOutLands[] = {
+    { 0, 100, -437.688f, -20.255f, -219.227f }, { 1, 103, 148.231f, -7.975f, 93.479f },
+    { 2, 104, 62.030f, 0.463f, -2.025f },       { 3, 106, -580.161f, 39.578f, 62.680f },
+    { 4, 109, 465.820f, 23.625f, 423.164f },    { 5, 115, -17.921f, -13.335f, 318.156f },
+    { 6, 118, -480.237f, -30.943f, 58.079f },   { 7, 119, -297.047f, 16.988f, 418.026f },
+    { 8, 111, -18.690f, -60.048f, -109.243f },  { 9, 112, 211.210f, -24.016f, -207.338f },
+    { 10, 126, -243.049f, -19.983f, 306.712f }, { 11, 121, -37.669f, 0.419f, -141.216f },
+    { 12, 114, -249.983f, 7.965f, -252.976f },  { 13, 113, -176.360f, 7.624f, -63.580f },
+    { 14, 123, -240.860f, -0.031f, -388.434f }, { 15, 124, 207.821f, -0.128f, -86.623f },
+    { 16, 130, 4.0f, -54.0f, -600.0f },         { 18, 24, -535.861f, -7.149f, -53.628f },
+};
+
+struct Porter
+{
+    uint8       nation{};
+    uint16      zone{};
+    float       x{};
+    float       y{};
+    float       z{};
+    uint16      event{};
+    const char* npc{};
+};
+
+constexpr Porter kPorters[] = {
+    { 0, 231, 111.0f, -0.199f, -6.0f, 716, "Jeanvirgaud" },
+    { 1, 234, 94.457f, -0.375f, -66.161f, 581, "Conrad" },
+    { 2, 240, 193.111f, -12.999f, 215.638f, 552, "Rottata" },
+};
+
+struct CityGuard
+{
+    uint8       nation{};
+    uint16      zone{};
+    float       x{};
+    float       y{};
+    float       z{};
+    uint16      event{};
+    const char* npc{};
+};
+
+constexpr CityGuard kCityGuards[] = {
+    { 0, 230, -104.935f, 0.0f, -53.120f, 32762, "Aravoge_TK" },
+    { 1, 234, -3.127f, -1.0f, -123.878f, 32761, "Crying_Wind_IM" },
+    { 2, 241, 106.974f, -5.0f, -49.121f, 32759, "Harara_WW" },
+};
+
+std::map<uint32, uint8> gChocoWant;
+std::map<uint32, uint8> gOutpostWant;
+
+struct SupplyRun
+{
+    uint8             tries{};
+    timer::time_point talked{};
+    uint16            event{};
+    uint32            option{};
+    bool              armed{};
+    const char*       npc{};
+    timer::time_point progressAt{};
+    timer::time_point progressCheck{};
+    float             progressDist{};
+    bool              progressOn{};
+};
+
+std::map<uint32, SupplyRun>            gSupply;
+std::map<uint32, timer::time_point> gDismountSent;
+
+// A ignored Dismount is sent again after this. The walk still gives up if the bot stays mounted.
+constexpr auto kDismountRetry = std::chrono::seconds(5);
+
+auto mountYalms(const CCharEntity* PChar) -> float
+{
+    float speed = settings::get<uint8>("map.MOUNT_SPEED");
+    if (PChar != nullptr)
+    {
+        speed *= 1.0f + static_cast<float>(PChar->getMod(xi::Mod::MOUNT_MOVE)) / 100.0f;
+    }
+    return speed * kYalmsPerSpeed;
+}
+
+auto secondsAt(const CCharEntity* PChar, const position_t& from, const position_t& to, const bool mounted) -> float
+{
+    const float speed = mounted ? mountYalms(PChar) : yalmsPerSecond(PChar);
+    if (speed <= 0.0f)
+    {
+        return kZoneSeconds;
+    }
+    return distance(from, to, true) / speed;
+}
+
+auto raceDay() -> uint8
+{
+    // chocobo_riding_game.lua: floor(VanadielTime() / 3456) % 3. VanadielTime is earth seconds since the epoch.
+    return static_cast<uint8>((earth_time::vanadiel_timestamp() / 3456u) % 3u);
+}
+
+auto pastReady(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && PChar->m_missionLog[5].complete[1];
+}
+
+auto chocoPrice(const uint8 level, const bool premium) -> uint32
+{
+    // rental_chocobo.lua getPrice with sales at 0, which is where initZone leaves the counter.
+    const uint32 base = premium ? 100u : 50u;
+    const uint32 mult = premium ? 2u : 1u;
+    return base + static_cast<uint32>(level) * mult;
+}
+
+void noteChoco(const uint32 id)
+{
+    gChocoWant[id] = 1;
+}
+
+std::map<uint32, timer::time_point> gChocoHold;
+std::map<uint32, timer::time_point> gOutpostHold;
+
+auto serviceHeld(const std::map<uint32, timer::time_point>& rows, const uint32 id) -> bool
+{
+    const auto it = rows.find(id);
+    return it != rows.end() && timer::now() < it->second;
+}
+
+void noteOutpost(const uint32 id, const uint8 region)
+{
+    if (serviceHeld(gOutpostHold, id) || gOutpostWant.contains(id))
+    {
+        return;
+    }
+    gOutpostWant[id] = region;
+}
+
+auto hasOutpostBit(const CCharEntity* PChar, const uint8 region) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    const auto unlock = settings::get<uint8>("main.UNLOCK_OUTPOST_WARPS");
+    if (unlock == 2)
+    {
+        return true;
+    }
+    if (unlock == 1 && region <= static_cast<uint8>(xi::Region::ElshimoUplands))
+    {
+        return true;
+    }
+    const auto nation = static_cast<uint8>(PChar->profile.nation);
+    const auto bit    = 1u << (region + 5);
+    if (nation == static_cast<uint8>(xi::Nation::Sandoria))
+    {
+        return (PChar->teleport.outpostSandy & bit) != 0;
+    }
+    if (nation == static_cast<uint8>(xi::Nation::Bastok))
+    {
+        return (PChar->teleport.outpostBastok & bit) != 0;
+    }
+    if (nation == static_cast<uint8>(xi::Nation::Windurst))
+    {
+        return (PChar->teleport.outpostWindy & bit) != 0;
+    }
+    return false;
+}
+
+auto outpostFeeOf(const CCharEntity* PChar, const Outpost& row) -> uint32
+{
+    if (!hasOutpostBit(PChar, row.region))
+    {
+        return 0;
+    }
+    const auto nation = static_cast<xi::Nation>(PChar->profile.nation);
+    if (conquest::GetRegionOwner(static_cast<xi::Region>(row.region)) == nation)
+    {
+        return row.fee;
+    }
+    return static_cast<uint32>(row.fee) * 3u;
+}
+
+auto chainHasKind(const Search& search, uint16 node, const HopKind kind) -> bool
+{
+    auto at = node;
+    for (int n = 0; n < 64 && at != search.start; ++n)
+    {
+        if (at >= search.width)
+        {
+            return false;
+        }
+        const auto via = search.via[at];
+        if (via <= -2)
+        {
+            const auto li = static_cast<std::size_t>(-via - 2);
+            if (li < search.links.size() && search.links[li].kind == kind)
+            {
+                return true;
+            }
+        }
+        at = search.prev[at];
+    }
+    return false;
+}
+
+// A stay rental is a mounted child, not a link. Either one means this chain already rented.
+auto chainRode(const Search& search, const uint16 node) -> bool
+{
+    if (chainHasKind(search, node, HopKind::Chocobo) || nodeMounted(search, node))
+    {
+        return true;
+    }
+    auto at = node;
+    for (int n = 0; n < 64 && at != search.start; ++n)
+    {
+        if (at >= search.width)
+        {
+            return false;
+        }
+        at = search.prev[at];
+        if (nodeMounted(search, at))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto pickStable(const CCharEntity* PChar, const uint16 zone) -> const Stable*
+{
+    const auto day   = raceDay();
+    const auto raced = PChar != nullptr && PChar->getCharVar("[ChocoGame]NextEntryTime") != 0;
+    for (const auto& row : kStables)
+    {
+        if (row.zone != zone)
+        {
+            continue;
+        }
+        if (row.raceDay == 255 || raced || row.raceDay != day)
+        {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+auto canAffordChoco(CCharEntity* PChar, const Stable& row, const uint32 already, const int32 notes) -> bool
+{
+    const auto price = chocoPrice(PChar->GetMLevel(), row.premium);
+    if (row.past)
+    {
+        // Allied notes are not gil. A warp paid earlier in the chain does not spend them.
+        return notes >= static_cast<int32>(price);
+    }
+    return gilOf(PChar) >= already + price;
+}
+
+auto chocoLegal(CCharEntity* PChar, const Stable& row) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (!charutils::hasKeyItem(PChar, xi::KeyItem::ChocoboLicense))
+    {
+        return false;
+    }
+    if (charutils::hasKeyItem(PChar, xi::KeyItem::GladiatorialWritOfSummons))
+    {
+        return false;
+    }
+    if (PChar->GetMLevel() < row.level)
+    {
+        return false;
+    }
+    if (row.past && !pastReady(PChar))
+    {
+        return false;
+    }
+    if (!zoneutils::CanZoneUseMisc(static_cast<xi::ZoneId>(row.to), xi::ZoneMisc::Mount))
+    {
+        return false;
+    }
+    return true;
+}
+
+auto stayRentHop(const Search& search, const uint16 zone) -> std::optional<Planned>
+{
+    const Stable* row = nullptr;
+    for (const auto& stable : kStables)
+    {
+        if (stable.zone == zone && stable.stay && (stable.raceDay == 255 || stable.raceDay != raceDay()))
+        {
+            row = &stable;
+            break;
+        }
+    }
+    if (row == nullptr)
+    {
+        return std::nullopt;
+    }
+    Planned hop;
+    hop.kind         = HopKind::Chocobo;
+    hop.warp.kind    = HopKind::Chocobo;
+    hop.warp.spell   = row->event;
+    hop.warp.gil     = chocoPrice(search.level, row->premium);
+    hop.warp.option  = 0;
+    hop.warp.from    = static_cast<xi::ZoneId>(row->zone);
+    hop.warp.to      = static_cast<xi::ZoneId>(row->zone);
+    hop.warp.stand   = placed(row->x, row->y, row->z);
+    hop.warp.land    = hop.warp.stand;
+    return hop;
+}
+
+void offerMount(Search& search, const uint16 fromNode, WarpLink link, const float seconds, const float cap, const float tie, const float epoch, const float rideCap)
+{
+    const auto before = search.links.size();
+    const auto dest   = zoneIndex(link.to);
+    if (dest < 0)
+    {
+        return;
+    }
+    const bool layer1 = search.warps && fromNode >= MAX_ZONEID;
+    const auto v      = static_cast<uint16>(layer1 ? dest + MAX_ZONEID : dest);
+    const auto expect = search.dist[fromNode] + seconds;
+    const auto spent  = search.gil[fromNode] + link.gil;
+    offerSame(search, fromNode, std::move(link), seconds, cap, tie);
+    if (search.links.size() == before + 1)
+    {
+        markMount(search, v, expect, true, epoch, rideCap, static_cast<int32>(-2 - static_cast<int32>(before)), fromNode, spent);
+    }
+}
+
+void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 v, const Edge& edge, const uint32 ei, const bool rental, const float cap, const float tie)
+{
+    const bool fromMount = nodeMounted(search, u) || (rental && u == search.start);
+    const bool mountDest = zoneutils::CanZoneUseMisc(edge.to, xi::ZoneMisc::Mount);
+    const auto here      = u < search.entry.size() ? search.entry[u] : position_t{};
+    if (!moveServicesOn())
+    {
+        // The switch off keeps the old foot price, and a rental still cannot enter a no-mount zone.
+        if (rental && !mountDest)
+        {
+            return;
+        }
+        const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+        markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
+        return;
+    }
+    if (fromMount && !mountDest)
+    {
+        // A rental is not ridden across this line. Dismount, then walk it.
+        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+        markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
+        return;
+    }
+    if (fromMount && mountDest)
+    {
+        const float epoch = u < search.mountEpoch.size() ? search.mountEpoch[u] : 0.0f;
+        const float allow = u < search.mountCap.size() ? search.mountCap[u] : 0.0f;
+        const float next  = search.dist[u] + secondsAt(PChar, here, edge.origin, true) + kZoneSeconds;
+        if (next <= epoch + allow)
+        {
+            relaxNode(search, v, next, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+            markMount(search, v, next, true, epoch, allow, static_cast<int32>(ei), u, search.gil[u]);
+            return;
+        }
+        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+        markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
+        return;
+    }
+
+    const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+    relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+    markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
+
+    const auto* stable = pickStable(PChar, nodeZone(search, u));
+    if (PChar == nullptr || stable == nullptr || !stable->stay || !mountDest || !moveServicesOn() || chainRode(search, u) || serviceHeld(gChocoHold, PChar->id))
+    {
+        return;
+    }
+    if (!chocoLegal(PChar, *stable) || !canAffordChoco(PChar, *stable, search.gil[u], search.notes))
+    {
+        if (!search.chocoboNoted && PChar->GetMLevel() >= 20 && !charutils::hasKeyItem(PChar, xi::KeyItem::ChocoboLicense) &&
+            !charutils::hasKeyItem(PChar, xi::KeyItem::GladiatorialWritOfSummons) &&
+            charutils::getQuestStatus(PChar, 3, 4) != 2)
+        {
+            const auto from = static_cast<xi::ZoneId>(nodeZone(search, u));
+            const auto goal = static_cast<xi::ZoneId>(search.goal);
+            const auto hereHops = zoneReach(from, goal);
+            const auto rideHops = zoneReach(static_cast<xi::ZoneId>(stable->to), goal);
+            if (stable->to == search.goal || (rideHops && (!hereHops || rideHops->hops < hereHops->hops)))
+            {
+                search.chocoboNoted = true;
+                noteChoco(PChar->id);
+            }
+        }
+        return;
+    }
+    const auto stand = placed(stable->x, stable->y, stable->z);
+    const auto rent  = secondsAt(PChar, here, stand, false) + kZoneSeconds;
+    const auto ride  = secondsAt(PChar, stand, edge.origin, true);
+    const auto next  = search.dist[u] + rent + ride + kZoneSeconds;
+    const auto price = stable->past ? 0u : chocoPrice(PChar->GetMLevel(), stable->premium);
+    const auto spent = search.gil[u] + price;
+    relaxNode(search, v, next, spent, static_cast<int32>(ei), u, edge.destination, cap, tie);
+    markMount(search, v, next, true, search.dist[u] + rent, rideSeconds(PChar), static_cast<int32>(ei), u, spent);
+}
+
+void considerServices(Search& search, CCharEntity* PChar, const uint16 node, const bool rental, const float cap, const float tie)
+{
+    if (!moveServicesOn() || PChar == nullptr || node >= search.width)
+    {
+        return;
+    }
+    const auto zone = nodeZone(search, node);
+    if (zone >= MAX_ZONEID || nodeMounted(search, node) || rental)
+    {
+        // Already up. A second rental is not a player path.
+    }
+    else if (!chainRode(search, node) && !serviceHeld(gChocoHold, PChar->id))
+    {
+        if (const auto* stable = pickStable(PChar, zone); stable != nullptr && !stable->stay)
+        {
+            const bool wanted = PChar->GetMLevel() >= 20 && !charutils::hasKeyItem(PChar, xi::KeyItem::ChocoboLicense) &&
+                                !charutils::hasKeyItem(PChar, xi::KeyItem::GladiatorialWritOfSummons) &&
+                                charutils::getQuestStatus(PChar, 3, 4) != 2;
+            if (chocoLegal(PChar, *stable) && canAffordChoco(PChar, *stable, search.gil[node], search.notes))
+            {
+                const auto stand = placed(stable->x, stable->y, stable->z);
+                const auto walk  = secondsAt(PChar, search.entry[node], stand, false);
+                const auto epoch = search.dist[node] + walk + kZoneSeconds;
+                WarpLink   link;
+                link.kind   = HopKind::Chocobo;
+                link.spell  = stable->event;
+                link.gil    = stable->past ? 0u : chocoPrice(PChar->GetMLevel(), stable->premium);
+                link.option = 0;
+                link.from   = static_cast<xi::ZoneId>(stable->zone);
+                link.to     = static_cast<xi::ZoneId>(stable->to);
+                link.stand  = stand;
+                link.land   = placed(stable->lx, stable->ly, stable->lz);
+                offerMount(search, node, std::move(link), walk + kZoneSeconds, cap, tie, epoch, rideSeconds(PChar));
+            }
+            else if (wanted && !search.chocoboNoted)
+            {
+                const auto from     = static_cast<xi::ZoneId>(zone);
+                const auto goal     = static_cast<xi::ZoneId>(search.goal);
+                const auto hereHops = zoneReach(from, goal);
+                const auto rideHops = zoneReach(static_cast<xi::ZoneId>(stable->to), goal);
+                if (stable->to == search.goal || (rideHops && (!hereHops || rideHops->hops < hereHops->hops)))
+                {
+                    search.chocoboNoted = true;
+                    noteChoco(PChar->id);
+                }
+            }
+        }
+    }
+
+    const bool layer1 = search.warps && node >= MAX_ZONEID;
+    if (layer1 || chainHasKind(search, node, HopKind::Outpost))
+    {
+        return;
+    }
+    const auto nation = static_cast<uint8>(PChar->profile.nation);
+    const Porter* porter = nullptr;
+    for (const auto& row : kPorters)
+    {
+        if (row.nation == nation && row.zone == zone)
+        {
+            porter = &row;
+            break;
+        }
+    }
+    if (porter == nullptr)
+    {
+        return;
+    }
+    const auto stand = placed(porter->x, porter->y, porter->z);
+    const auto walk  = secondsAt(PChar, search.entry[node], stand, false);
+    for (const auto& row : kOutposts)
+    {
+        const OutLand* land = nullptr;
+        for (const auto& at : kOutLands)
+        {
+            if (at.region == row.region)
+            {
+                land = &at;
+                break;
+            }
+        }
+        if (land == nullptr || land->zone == zone)
+        {
+            continue;
+        }
+        if (pastZone(static_cast<xi::ZoneId>(land->zone)) && !pastZone(static_cast<xi::ZoneId>(search.goal)))
+        {
+            continue;
+        }
+        if (PChar->GetMLevel() < row.level)
+        {
+            continue;
+        }
+        if (!hasOutpostBit(PChar, row.region))
+        {
+            const auto owner = conquest::GetRegionOwner(static_cast<xi::Region>(row.region));
+            const bool owns  = owner == static_cast<xi::Nation>(nation);
+            const bool cop   = row.region != 18 || PChar->m_missionLog[6].current > 358;
+            if (!search.outpostNoted && owns && cop && row.ki != xi::KeyItem::None && gilOf(PChar) >= row.fee)
+            {
+                const auto from = static_cast<xi::ZoneId>(zone);
+                const auto goal = static_cast<xi::ZoneId>(search.goal);
+                const auto hereHops = zoneReach(from, goal);
+                const auto warpHops = zoneReach(static_cast<xi::ZoneId>(land->zone), goal);
+                if (land->zone == search.goal || (warpHops && (!hereHops || warpHops->hops < hereHops->hops)))
+                {
+                    search.outpostNoted = true;
+                    noteOutpost(PChar->id, row.region);
+                }
+            }
+            continue;
+        }
+        const auto fee = outpostFeeOf(PChar, row);
+        if (gilOf(PChar) < search.gil[node] + fee)
+        {
+            continue;
+        }
+        if (rental && !zoneutils::CanZoneUseMisc(static_cast<xi::ZoneId>(land->zone), xi::ZoneMisc::Mount))
+        {
+            continue;
+        }
+        WarpLink link;
+        link.kind   = HopKind::Outpost;
+        link.spell  = porter->event;
+        link.gil    = fee;
+        link.option = static_cast<uint32>(row.region) + 5u;
+        link.index  = row.region;
+        link.from   = static_cast<xi::ZoneId>(zone);
+        link.to     = static_cast<xi::ZoneId>(land->zone);
+        link.stand  = stand;
+        link.land   = placed(land->x, land->y, land->z);
+        if (search.warps)
+        {
+            offerWarp(search, zone, std::move(link), walk + kZoneSeconds, cap, tie);
+        }
+        else
+        {
+            offerSame(search, node, std::move(link), walk + kZoneSeconds, cap, tie);
+        }
+    }
+}
+
+void sendDismount(Bot& bot, PacketSystem& packets)
+{
+    auto  packet     = makePacket<GP_CLI_COMMAND_ACTION>();
+    auto* action     = packet->as<GP_CLI_COMMAND_ACTION>();
+    action->ActionID = GP_CLI_COMMAND_ACTION_ACTIONID::Dismount;
+    send(bot, packets, *packet);
+}
+
+void dismountOnce(CCharEntity* PChar, Bot* bot, PacketSystem* packets, const char* why, const timer::time_point tick)
+{
+    if (!moveServicesOn() || PChar == nullptr || bot == nullptr || packets == nullptr || why == nullptr || !rentalChocobo(PChar) || !PChar->isMounted())
+    {
+        return;
+    }
+    const auto it = gDismountSent.find(PChar->id);
+    if (it != gDismountSent.end() && tick - it->second < kDismountRetry)
+    {
+        return;
+    }
+    const bool first = it == gDismountSent.end();
+    gDismountSent[PChar->id] = tick;
+    sendDismount(*bot, *packets);
+    if (first)
+    {
+        ShowInfoFmt("bots: {} dismounts ({})", PChar->getName(), why);
+    }
+}
+
+const Outpost* outpostRow(const uint8 region)
+{
+    for (const auto& row : kOutposts)
+    {
+        if (row.region == region)
+        {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+const char* guardName(const Outpost& row, const uint8 nation)
+{
+    if (nation == static_cast<uint8>(xi::Nation::Bastok))
+    {
+        return row.bastok;
+    }
+    if (nation == static_cast<uint8>(xi::Nation::Windurst))
+    {
+        return row.windy;
+    }
+    return row.sandy;
+}
+
+uint16 guardEvent(const uint8 nation)
+{
+    if (nation == static_cast<uint8>(xi::Nation::Bastok))
+    {
+        return 32761;
+    }
+    if (nation == static_cast<uint8>(xi::Nation::Windurst))
+    {
+        return 32759;
+    }
+    return 32763;
+}
+
+void holdService(uint32 id, HopKind kind, timer::time_point tick);
+
+auto runMenuHop(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, const Planned& hop, const timer::time_point tick, const char* what) -> RouteMove
+{
+    if (bot == nullptr || packets == nullptr)
+    {
+        return failRoute(PChar->id, PChar->getName(), "no path");
+    }
+    const char* npcName = nullptr;
+    if (hop.kind == HopKind::Chocobo)
+    {
+        if (const auto* stable = pickStable(PChar, static_cast<uint16>(hop.warp.from)))
+        {
+            npcName = stable->npc;
+        }
+    }
+    else if (hop.kind == HopKind::Outpost)
+    {
+        const auto nation = static_cast<uint8>(PChar->profile.nation);
+        for (const auto& porter : kPorters)
+        {
+            if (porter.nation == nation)
+            {
+                npcName = porter.npc;
+                break;
+            }
+        }
+    }
+    if (walk.ride.at != walk.at)
+    {
+        walk.ride       = RideRun{};
+        walk.ride.at    = walk.at;
+        walk.warp.phase = WarpPhase::Idle;
+        walk.warp.sent  = {};
+    }
+    if (npcName == nullptr || npcName[0] == '\0')
+    {
+        holdService(PChar->id, hop.kind, tick);
+        dropPaidPlan(walk);
+        return RouteMove::Moving;
+    }
+    auto* npc = findNamedNpc(PChar, npcName);
+    if (npc == nullptr)
+    {
+        dropPaidPlan(walk);
+        return RouteMove::Moving;
+    }
+    const auto stand = npc->loc.p;
+    if (distance(PChar->loc.p, stand) > kCrowd)
+    {
+        if (progressStalled(walk, PChar, stand, tick))
+        {
+            return doFallback(walk, PChar, "no progress");
+        }
+        const auto goal = guardWalk(PChar, stand, kLineStand, tick, what);
+        if (goal.take == WalkTake::Stop)
+        {
+            dropPaidPlan(walk);
+            return RouteMove::Moving;
+        }
+        moveToward(PChar, goal.point, kLineStand, tick);
+        return RouteMove::Moving;
+    }
+    if (!PChar->isInEvent())
+    {
+        const bool due = walk.warp.sent == timer::time_point{} || tick - walk.warp.sent >= kTouchWait;
+        if (!due)
+        {
+            bots::stand(PChar);
+            walk.progressOn = false;
+            return RouteMove::Moving;
+        }
+        if (walk.ride.tries >= kServiceTries)
+        {
+            holdService(PChar->id, hop.kind, tick);
+            dropPaidPlan(walk);
+            return RouteMove::Moving;
+        }
+        ++walk.ride.tries;
+        walk.warp.sent   = tick;
+        walk.warp.phase  = WarpPhase::Menu;
+        walk.warp.at     = walk.at;
+        sendTouchTalk(*bot, *packets, npc);
+    }
+    bots::stand(PChar);
+    walk.progressOn = false;
+    return RouteMove::Moving;
+}
+
+void holdService(const uint32 id, const HopKind kind, const timer::time_point tick)
+{
+    auto& rows = kind == HopKind::Chocobo ? gChocoHold : gOutpostHold;
+    rows[id]   = tick + std::chrono::minutes(10);
+}
+
+void noteServiceLand(CCharEntity* PChar, const Planned& hop)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    if (hop.kind == HopKind::Chocobo)
+    {
+        ShowInfoFmt("bots: {} rents a chocobo at {}", PChar->getName(), zoneLabel(hop.warp.from));
+        return;
+    }
+    if (hop.kind == HopKind::Outpost)
+    {
+        const auto* row = outpostRow(static_cast<uint8>(hop.warp.index));
+        ShowInfoFmt("bots: {} takes the {} teleporter", PChar->getName(), row != nullptr ? row->name : "outpost");
+    }
+}
+
+auto failSupply(const uint32 id) -> RouteMove
+{
+    gSupply.erase(id);
+    gOutpostWant.erase(id);
+    gOutpostHold[id] = timer::now() + std::chrono::minutes(10);
+    return RouteMove::Failed;
+}
+
+auto serviceGiveUp() -> std::chrono::seconds
+{
+    const auto seconds = moveFallbackSeconds();
+    return std::chrono::seconds(seconds > 0 ? seconds : 60);
+}
+
+// The same clock as progressStalled. MOVE_FALLBACK_SECONDS 0 still gives up, so this walk cannot own the tick forever.
+auto supplyStalled(SupplyRun& run, CCharEntity* PChar, const position_t& target, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return true;
+    }
+    if (!run.progressOn)
+    {
+        run.progressOn    = true;
+        run.progressAt    = tick;
+        run.progressCheck = tick;
+        run.progressDist  = distance(PChar->loc.p, target, true);
+        return false;
+    }
+    if (tick - run.progressCheck < std::chrono::seconds(1))
+    {
+        return false;
+    }
+    run.progressCheck = tick;
+    const auto dist   = distance(PChar->loc.p, target, true);
+    if (dist <= 5.0f || run.progressDist - dist >= 5.0f)
+    {
+        run.progressAt   = tick;
+        run.progressDist = dist;
+        return false;
+    }
+    return tick - run.progressAt >= serviceGiveUp();
+}
+
+auto walkSupplyNpc(CCharEntity* PChar, Bot* bot, PacketSystem* packets, const timer::time_point tick, const uint16 zone, const char* npcName, const uint16 event, const uint32 option) -> RouteMove
+{
+    if (PChar->getZone() != static_cast<xi::ZoneId>(zone))
+    {
+        const auto step = routeToZone(PChar, static_cast<xi::ZoneId>(zone), tick, "mission", bot, packets);
+        if (step == RouteMove::Failed)
+        {
+            return failSupply(PChar->id);
+        }
+        if (step != RouteMove::Arrived)
+        {
+            return RouteMove::Moving;
+        }
+    }
+    if (npcName == nullptr || npcName[0] == '\0')
+    {
+        return failSupply(PChar->id);
+    }
+    auto* npc = findNamedNpc(PChar, npcName);
+    if (npc == nullptr)
+    {
+        return failSupply(PChar->id);
+    }
+    auto& run = gSupply[PChar->id];
+    if (run.npc != npcName)
+    {
+        run.npc        = npcName;
+        run.progressOn = false;
+    }
+    if (distance(PChar->loc.p, npc->loc.p) > kCrowd)
+    {
+        const auto standAt = npc->loc.p;
+        if (supplyStalled(run, PChar, standAt, tick))
+        {
+            return failSupply(PChar->id);
+        }
+        const auto goal = guardWalk(PChar, standAt, kLineStand, tick, "mission");
+        if (goal.take == WalkTake::Stop)
+        {
+            return failSupply(PChar->id);
+        }
+        moveToward(PChar, goal.point, kLineStand, tick);
+        return RouteMove::Moving;
+    }
+    run.progressOn = false;
+    if (run.armed && (run.event != event || run.option != option))
+    {
+        run.tries  = 0;
+        run.talked = {};
+        run.armed  = false;
+    }
+    if (PChar->isInEvent())
+    {
+        run.armed  = true;
+        run.event  = event;
+        run.option = option;
+        stand(PChar);
+        return RouteMove::Moving;
+    }
+    if (run.talked != timer::time_point{} && tick - run.talked < kTouchWait)
+    {
+        stand(PChar);
+        return RouteMove::Moving;
+    }
+    if (run.tries >= kServiceTries)
+    {
+        return failSupply(PChar->id);
+    }
+    ++run.tries;
+    run.talked = tick;
+    run.armed  = true;
+    run.event  = event;
+    run.option = option;
+    sendTouchTalk(*bot, *packets, npc);
+    stand(PChar);
+    return RouteMove::Moving;
+}
+
 } // namespace
 
 // One zone-line search from `from`, kept for the process. A camp pick asks this for every row in range.
@@ -4772,6 +5839,139 @@ auto routeRideOption(CCharEntity* PChar) -> std::optional<uint32>
     return std::nullopt;
 }
 
+auto routeServiceOption(const CCharEntity* PChar) -> std::optional<uint32>
+{
+    if (!moveServicesOn() || PChar == nullptr || PChar->currentEvent == nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto eventId = PChar->currentEvent->eventId;
+    if (const auto it = gSupply.find(PChar->id); it != gSupply.end() && it->second.armed && it->second.event == eventId)
+    {
+        const auto* target = PChar->currentEvent->targetEntity;
+        if (target != nullptr && it->second.npc != nullptr && target->getName() == it->second.npc)
+        {
+            return it->second.option;
+        }
+    }
+    const auto walk = gWalks.find(PChar->id);
+    if (walk == gWalks.end() || walk->second.at >= walk->second.hops.size())
+    {
+        return std::nullopt;
+    }
+    const auto& hop = walk->second.hops[walk->second.at];
+    if (hop.kind == HopKind::Chocobo && eventId == hop.warp.spell)
+    {
+        return 0u;
+    }
+    if (hop.kind == HopKind::Outpost && eventId == hop.warp.spell)
+    {
+        return hop.warp.option;
+    }
+    return std::nullopt;
+}
+
+auto chocoboWanted(const uint32 charId) -> bool
+{
+    return gChocoWant.contains(charId);
+}
+
+void clearChocoboWant(const uint32 charId)
+{
+    gChocoWant.erase(charId);
+}
+
+auto outpostWanted(const uint32 charId) -> uint8
+{
+    const auto it = gOutpostWant.find(charId);
+    return it == gOutpostWant.end() ? static_cast<uint8>(0xFF) : it->second;
+}
+
+void clearOutpostWant(const uint32 charId)
+{
+    gOutpostWant.erase(charId);
+}
+
+void clearSupplyRun(const uint32 charId)
+{
+    gSupply.erase(charId);
+}
+
+auto routeSupply(CCharEntity* PChar, Bot* bot, PacketSystem* packets, const timer::time_point tick) -> RouteMove
+{
+    if (!moveServicesOn() || PChar == nullptr || PChar->loc.zone == nullptr || bot == nullptr || packets == nullptr)
+    {
+        return RouteMove::Failed;
+    }
+    const auto want = outpostWanted(PChar->id);
+    if (want == 0xFF)
+    {
+        gSupply.erase(PChar->id);
+        return RouteMove::Failed;
+    }
+    if (hasOutpostBit(PChar, want))
+    {
+        clearOutpostWant(PChar->id);
+        gSupply.erase(PChar->id);
+        gOutpostHold.erase(PChar->id);
+        return RouteMove::Arrived;
+    }
+    const auto nation = static_cast<uint8>(PChar->profile.nation);
+    if (nation > static_cast<uint8>(xi::Nation::Windurst))
+    {
+        return failSupply(PChar->id);
+    }
+    const CityGuard* city = nullptr;
+    for (const auto& row : kCityGuards)
+    {
+        if (row.nation == nation)
+        {
+            city = &row;
+            break;
+        }
+    }
+    if (city == nullptr)
+    {
+        return failSupply(PChar->id);
+    }
+    // Region 0 is Ronfaure. An unset var is also 0, so the key item is what means "held".
+    const auto  heldId = PChar->getCharVar("supplyQuest_region");
+    const auto* held   = heldId >= 0 && heldId <= 255 ? outpostRow(static_cast<uint8>(heldId)) : nullptr;
+    const bool  hasKi  = held != nullptr && held->ki != xi::KeyItem::None && charutils::hasKeyItem(PChar, held->ki);
+    const auto  fresh  = PChar->getCharVar("supplyQuest_fresh");
+    // conquest.lua only disposes when the region is above 0, so Ronfaure supplies are still delivered.
+    const bool  rotten = hasKi && held != nullptr && held->region > 0 && fresh > 0 && fresh <= static_cast<int32>(std::time(nullptr));
+    if (rotten)
+    {
+        // The trigger disposes of rotten supplies. There is no finish option.
+        return walkSupplyNpc(PChar, bot, packets, tick, city->zone, city->npc, city->event, 0u);
+    }
+    if (hasKi)
+    {
+        // A key item already in hand is delivered, even when it is not the region this route wanted.
+        return walkSupplyNpc(PChar, bot, packets, tick, held->zone, guardName(*held, nation), guardEvent(nation), 2u);
+    }
+    const auto* row = outpostRow(want);
+    if (row == nullptr || row->ki == xi::KeyItem::None)
+    {
+        return failSupply(PChar->id);
+    }
+    if (conquest::GetRegionOwner(static_cast<xi::Region>(want)) != static_cast<xi::Nation>(nation))
+    {
+        return failSupply(PChar->id);
+    }
+    if (want == 18 && !(PChar->m_missionLog[6].current > 358))
+    {
+        return failSupply(PChar->id);
+    }
+    const auto today = static_cast<int32>(vanadiel_time::count_days(vanadiel_time::now().time_since_epoch()));
+    if (PChar->getCharVar("supplyQuest_started") == today)
+    {
+        return failSupply(PChar->id);
+    }
+    return walkSupplyNpc(PChar, bot, packets, tick, city->zone, city->npc, city->event, 65541u + want);
+}
+
 auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_point tick, const std::string_view what, Bot* bot, PacketSystem* packets, const position_t& goalAt) -> RouteMove
 {
     if (PChar == nullptr)
@@ -4784,8 +5984,26 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     }
     if (PChar->getZone() == zone)
     {
+        if (const auto it = gWalks.find(PChar->id); it != gWalks.end() && it->second.at < it->second.hops.size())
+        {
+            const auto& hop = it->second.hops[it->second.at];
+            if ((hop.kind == HopKind::Chocobo || hop.kind == HopKind::Outpost) && PChar->getZone() == hop.warp.to &&
+                (hop.kind != HopKind::Chocobo || hop.warp.from != hop.warp.to || rentalChocobo(PChar)))
+            {
+                noteServiceLand(PChar, hop);
+            }
+        }
+        dismountOnce(PChar, bot, packets, "arrived", tick);
         dropRoute(PChar->id);
         return RouteMove::Arrived;
+    }
+    if (!rentalChocobo(PChar))
+    {
+        gDismountSent.erase(PChar->id);
+    }
+    else if (rideLeft(PChar) <= 1.0f)
+    {
+        dismountOnce(PChar, bot, packets, "expired", tick);
     }
     if (paused(PChar))
     {
@@ -4955,6 +6173,30 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             }
             return runService(walk, PChar, bot, packets, planned, tick);
         }
+        if (planned.kind == HopKind::Chocobo || planned.kind == HopKind::Outpost)
+        {
+            const auto& link = planned.warp;
+            const bool  stay = planned.kind == HopKind::Chocobo && link.from == link.to;
+            const bool  there = PChar->getZone() == link.to && (!stay || rentalChocobo(PChar));
+            if (there)
+            {
+                noteServiceLand(PChar, planned);
+                ++walk.at;
+                walk.announced = false;
+                walk.refusals  = 0;
+                walk.backing   = false;
+                walk.ride      = RideRun{};
+                walk.started   = {};
+                resetWarp(walk);
+                continue;
+            }
+            if (PChar->getZone() != link.from)
+            {
+                dropPaidPlan(walk);
+                return RouteMove::Moving;
+            }
+            return runMenuHop(walk, PChar, bot, packets, planned, tick, "mission");
+        }
         if (planned.kind != HopKind::Line)
         {
             const auto& link = planned.warp;
@@ -5103,6 +6345,35 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                     return RouteMove::Holding;
                 }
                 return step;
+            }
+            if (rentalChocobo(PChar) && !zoneutils::CanZoneUseMisc(hop.to, xi::ZoneMisc::Mount))
+            {
+                if (!moveServicesOn() || bot == nullptr || packets == nullptr)
+                {
+                    if (takeNextLine(walk, PChar, hop, lineIndex))
+                    {
+                        continue;
+                    }
+                    return replan(PChar->id, PChar->getName(), hop.origin, HopKind::Line, lineIndex);
+                }
+                if (walk.dismountHop != walk.at)
+                {
+                    walk.dismountHop = walk.at;
+                    walk.dismountAt  = tick;
+                }
+                dismountOnce(PChar, bot, packets, "no mount zone", tick);
+                if (tick - walk.dismountAt >= serviceGiveUp())
+                {
+                    walk.dismountHop = static_cast<std::size_t>(-1);
+                    walk.dismountAt  = {};
+                    if (takeNextLine(walk, PChar, hop, lineIndex))
+                    {
+                        continue;
+                    }
+                    return replan(PChar->id, PChar->getName(), hop.origin, HopKind::Line, lineIndex);
+                }
+                stand(PChar);
+                return RouteMove::Moving;
             }
             const auto cross  = tryCross(PChar, hop);
             if (cross == Cross::Held)

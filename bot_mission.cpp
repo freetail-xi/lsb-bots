@@ -5722,7 +5722,7 @@ auto rewardRoom(const ju::Step& step) -> int
     return 0;
 }
 
-auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool licenceOnly = false) -> bool
 {
     if (bot.mission && bot.mission->subjob)
     {
@@ -5732,7 +5732,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
-    if (!playerJobsOn() && !jobUnlocksExOn())
+    if (!licenceOnly && !playerJobsOn() && !jobUnlocksExOn())
     {
         return false;
     }
@@ -5743,7 +5743,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     // Classic unlocks need PLAYER_JOBS. Expansion unlocks need JOB_UNLOCKS_EX. Either admits the bot.
     const bool classicWalk = playerJobsOn() && (cohort || pool);
     const bool exWalk      = jobUnlocksExOn() && (cohort || pool);
-    if ((!classicWalk && !exWalk) || bot.citizen || bot.hourglass || bot.bag)
+    if (!licenceOnly && ((!classicWalk && !exWalk) || bot.citizen || bot.hourglass || bot.bag))
     {
         if (bot.mission && bot.mission->job)
         {
@@ -5783,7 +5783,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
-    if (bot.jobWant != 0 && jobOpen(PChar, bot.jobWant))
+    if (!licenceOnly && bot.jobWant != 0 && jobOpen(PChar, bot.jobWant))
     {
         if (bot.jobWant == static_cast<uint8>(xi::Job::BST))
         {
@@ -5805,7 +5805,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     // A nation trip started after a stop must not clear this wait. Only an open job trip continues.
     // The old test was !bot.mission, so a mission the stop had just handed back was paused again
     // on the next tick. Expansion unlocks and the beastmaster card use this same wait.
-    if (!(bot.mission && bot.mission->job) && tick < bot.jobNext)
+    if (!licenceOnly && !(bot.mission && bot.mission->job) && tick < bot.jobNext)
     {
         return false;
     }
@@ -5823,9 +5823,13 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return playerJobsOn() && endgameBot(bot);
     };
     uint8 job = 0;
+    if (licenceOnly)
+    {
+        job = kBstJob;
+    }
     // One beastmaster path: the card, when this bot is not already earning a different unlock.
     // A pool jobWant of beastmaster does not start it. The unlock itself is PLAYER_JOBS.
-    if (poolBst && playerJobsOn() && !jobOpen(PChar, kBstJob) && (bot.jobWant == 0 || bot.jobWant == kBstJob))
+    else if (poolBst && playerJobsOn() && !jobOpen(PChar, kBstJob) && (bot.jobWant == 0 || bot.jobWant == kBstJob))
     {
         job = kBstJob;
     }
@@ -5863,8 +5867,11 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
         return false;
     }
-    bot.jobWant = job;
-    if (job >= 16 && job <= 22 && jobUnlocksExOn() && !expansionOpen(job))
+    if (!licenceOnly)
+    {
+        bot.jobWant = job;
+    }
+    if (!licenceOnly && job >= 16 && job <= 22 && jobUnlocksExOn() && !expansionOpen(job))
     {
         if (bot.jobNoted != job)
         {
@@ -5878,7 +5885,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
         return false;
     }
-    if (!rowsFor(job))
+    if (!licenceOnly && !rowsFor(job))
     {
         if (bot.jobNoted != job)
         {
@@ -5933,6 +5940,10 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
             {
                 continue;
             }
+            if (licenceOnly && (ju::kSteps[i].quest != 4 || ju::kSteps[i].name == nullptr || std::string_view(ju::kSteps[i].name).find("wounds") != 0))
+            {
+                continue;
+            }
             step = &ju::kSteps[i];
             at   = i;
             break;
@@ -5940,6 +5951,10 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
     if (step == nullptr)
     {
+        if (licenceOnly && charutils::getQuestStatus(PChar, 3, 4) == 1 && PChar->getCharVar("Quest[3][4]Timer") > static_cast<int32>(std::time(nullptr)))
+        {
+            return true;
+        }
         if (bot.mission && bot.mission->job)
         {
             dropTrip(bot);
@@ -7978,6 +7993,195 @@ void dropMissionTrip(Bot& bot)
 auto missionHoldsEntry(CCharEntity* PChar) -> bool
 {
     return holdsEntry(PChar);
+}
+
+// Job fact indexes for ju::kSteps start at 1000. A wounds step is Chocobo's Wounds, not Save My Son.
+auto woundsTrip(const Bot& bot) -> bool
+{
+    if (!bot.mission || !bot.mission->job || bot.mission->fact < 1000)
+    {
+        return false;
+    }
+    const auto at = static_cast<std::size_t>(bot.mission->fact - 1000);
+    if (at >= std::size(ju::kSteps))
+    {
+        return false;
+    }
+    const auto* name = ju::kSteps[at].name;
+    return ju::kSteps[at].quest == 4 && name != nullptr && std::string_view(name).find("wounds") == 0;
+}
+
+struct LicencePace
+{
+    timer::time_point hold{};
+    timer::time_point progressAt{};
+    timer::time_point progressCheck{};
+    float             progressDist{};
+    bool              progressOn{};
+};
+
+auto licencePace(const uint32 id) -> LicencePace&
+{
+    static std::map<uint32, LicencePace> rows;
+    return rows[id];
+}
+
+auto licenceStalled(const uint32 id, CCharEntity* PChar, const position_t& standAt, const timer::time_point tick) -> bool
+{
+    auto& row  = licencePace(id);
+    const auto wait = std::chrono::seconds(moveFallbackSeconds() > 0 ? moveFallbackSeconds() : 60);
+    if (!row.progressOn)
+    {
+        row.progressOn    = true;
+        row.progressAt    = tick;
+        row.progressCheck = tick;
+        row.progressDist  = distance(PChar->loc.p, standAt, true);
+        return false;
+    }
+    if (tick - row.progressCheck < std::chrono::seconds(1))
+    {
+        return false;
+    }
+    row.progressCheck = tick;
+    const auto dist   = distance(PChar->loc.p, standAt, true);
+    if (dist <= 5.0f || row.progressDist - dist >= 5.0f)
+    {
+        row.progressAt   = tick;
+        row.progressDist = dist;
+        return false;
+    }
+    return tick - row.progressAt >= wait;
+}
+
+void licenceGiveUp(Bot& bot, const uint32 id, const timer::time_point tick)
+{
+    auto& row       = licencePace(id);
+    row.hold        = tick + std::chrono::minutes(10);
+    row.progressOn  = false;
+    if (woundsTrip(bot))
+    {
+        dropTrip(bot);
+    }
+}
+
+auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+{
+    if (!moveServicesOn() || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    const bool licensed = charutils::hasKeyItem(PChar, xi::KeyItem::ChocoboLicense);
+    const bool done     = charutils::getQuestStatus(PChar, 3, 4) == 2;
+    if (licensed || done)
+    {
+        if (licensed && chocoboWanted(PChar->id))
+        {
+            ShowInfoFmt("bots: {} earns a chocobo licence", PChar->getName());
+            clearChocoboWant(PChar->id);
+        }
+        else if (done && chocoboWanted(PChar->id))
+        {
+            clearChocoboWant(PChar->id);
+        }
+        if (woundsTrip(bot))
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (!chocoboWanted(PChar->id) || PChar->GetMLevel() < 20 || withRealPlayer || bot.hourglass)
+    {
+        return false;
+    }
+    if (charutils::hasKeyItem(PChar, xi::KeyItem::GladiatorialWritOfSummons))
+    {
+        return false;
+    }
+    if (bot.mission && (bot.mission->subjob || bot.mission->lb))
+    {
+        return false;
+    }
+    // licenceOnly used to skip the citizen and bag gates, and to take over a nation or job trip.
+    if (bot.citizen || bot.bag)
+    {
+        if (woundsTrip(bot))
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    if (bot.mission && !woundsTrip(bot))
+    {
+        return false;
+    }
+    if (const auto& pace = licencePace(PChar->id); pace.hold != timer::time_point{} && tick < pace.hold)
+    {
+        return false;
+    }
+    // The feed timer is 45 seconds at the chocobo. Standing there is a clock compare, not another mesh query.
+    if (charutils::getQuestStatus(PChar, 3, 4) == 1 && PChar->getCharVar("Quest[3][4]Timer") > static_cast<int32>(std::time(nullptr)))
+    {
+        if (PChar->getZone() != static_cast<xi::ZoneId>(244))
+        {
+            return routeToZone(PChar, static_cast<xi::ZoneId>(244), tick, "mission", &bot, &packets) != RouteMove::Failed;
+        }
+        position_t standAt{};
+        standAt.x = -61.257f;
+        standAt.y = 8.199f;
+        standAt.z = 92.925f;
+        if (distance(PChar->loc.p, standAt) > 6.0f)
+        {
+            if (licenceStalled(PChar->id, PChar, standAt, tick))
+            {
+                licenceGiveUp(bot, PChar->id, tick);
+                return false;
+            }
+            const auto goal = guardWalk(PChar, standAt, 4.0f, tick, "mission");
+            if (goal.take == WalkTake::Stop)
+            {
+                licenceGiveUp(bot, PChar->id, tick);
+                return false;
+            }
+            moveToward(PChar, goal.point, 4.0f, tick);
+            return true;
+        }
+        licencePace(PChar->id).progressOn = false;
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        return true;
+    }
+    return jobUnlock(bot, packets, PChar, withRealPlayer, tick, true);
+}
+
+auto onOutpostSupply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+{
+    if (!moveServicesOn() || PChar == nullptr || PChar->loc.zone == nullptr || withRealPlayer || bot.hourglass)
+    {
+        if (PChar != nullptr)
+        {
+            clearSupplyRun(PChar->id);
+        }
+        return false;
+    }
+    if (outpostWanted(PChar->id) == 0xFF)
+    {
+        clearSupplyRun(PChar->id);
+        return false;
+    }
+    // A nation trip keeps the road. The want stays until that trip is done. The armed option does not.
+    if (bot.mission)
+    {
+        clearSupplyRun(PChar->id);
+        return false;
+    }
+    if (chocoboWanted(PChar->id) && !charutils::hasKeyItem(PChar, xi::KeyItem::ChocoboLicense))
+    {
+        clearSupplyRun(PChar->id);
+        return false;
+    }
+    return routeSupply(PChar, &bot, &packets, tick) == RouteMove::Moving;
 }
 
 auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool

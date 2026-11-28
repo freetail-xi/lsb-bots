@@ -13101,6 +13101,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             finishEvent(bot, packets, PChar, *ride);
             return;
         }
+        // A chocobo rental is option 0. An outpost teleporter and a supply run are not, so this is before the mission finish.
+        if (const auto service = routeServiceOption(PChar))
+        {
+            finishEvent(bot, packets, PChar, *service);
+            return;
+        }
         // These finish a trade or a trip before option 0. A real leader used to close the event first, so a gather yield was never counted.
         if (hourglassFinish(bot, packets, PChar, tick))
         {
@@ -14160,6 +14166,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // for goal step 2; this is that hook, and it also runs while the switch is on without the planner.
     // A job unlock is next, and a job trip is not a nation mission.
     if (ownMove && subjobQuestStep(bot, packets, PChar, hourglassReal, tick))
+    {
+        return;
+    }
+    if (ownMove && moveServicesOn() && onChocoboLicence(bot, packets, PChar, hourglassReal, tick))
+    {
+        return;
+    }
+    if (ownMove && moveServicesOn() && onOutpostSupply(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }

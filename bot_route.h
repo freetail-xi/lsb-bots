@@ -72,6 +72,25 @@ void routeWarpNote(CCharEntity* PChar);
 // A Selbina ticket is not answered here until routeRideHold has walked the bot across the dock line.
 auto routeRideOption(CCharEntity* PChar) -> std::optional<uint32>;
 
+// The open event is a chocobo rental, an outpost teleporter, or a supply run this walk is using.
+// Empty means this event is not that one, or MOVE_SERVICES is off. The value is the option the script reads.
+auto routeServiceOption(const CCharEntity* PChar) -> std::optional<uint32>;
+
+// A route would have rented, and this bot has no licence yet. Cleared once the quest script grants it.
+auto chocoboWanted(uint32 charId) -> bool;
+void clearChocoboWant(uint32 charId);
+
+// A route would have used this outpost, and the bit is not set. 0xFF means none.
+auto outpostWanted(uint32 charId) -> uint8;
+void clearOutpostWant(uint32 charId);
+
+// Pick up supplies at the home guard, or hand them to the outpost overseer. The script writes the bit.
+// Arrived: the bit is set. Failed: this region cannot be unlocked right now. Moving: still walking or talking.
+auto routeSupply(CCharEntity* PChar, Bot* bot, PacketSystem* packets, timer::time_point tick) -> RouteMove;
+
+// The supply run is not walking this tick. Drops an armed event option so a later menu is not answered with it.
+void clearSupplyRun(uint32 charId);
+
 // Selbina's ticket event stays open while the bot is still outside the dock line.
 // One step toward the dock. True means the caller must not end the event yet.
 auto routeRideHold(CCharEntity* PChar, timer::time_point tick) -> bool;
