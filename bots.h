@@ -2702,6 +2702,7 @@ struct PartyMeet
 auto partyMeetFor(uint8 level, uint8 nation, xi::ZoneId here) -> PartyMeet;
 auto partyMeetZone(xi::ZoneId zone, const PartyMeet& meet) -> bool;
 void setPartyMeet(Bot& bot, const Place& spot); // one log line; a walk aimed at another zone is dropped
+void retargetPartyMeet(Bot& bot);              // after a job or level change: the town for the level they are now
 void clearPartyMeet(Bot& bot);
 
 // Recruiting a party up to six. The map lives for the process; logout drops that leader's row.

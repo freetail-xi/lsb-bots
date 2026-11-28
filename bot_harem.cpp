@@ -211,7 +211,31 @@ auto namesOf(const harem::Nm& nm) -> std::vector<std::string>
     return names;
 }
 
+// Underscore and case don't count. Defined here so a sight can use it; noteDeaths uses the same compare.
+auto foldedEqual(const std::string& mobName, const std::string& folded) -> bool
+{
+    if (mobName.size() != folded.size())
+    {
+        return false;
+    }
+    for (std::size_t i = 0; i < mobName.size(); ++i)
+    {
+        auto c = static_cast<unsigned char>(mobName[i]);
+        if (c == '_')
+        {
+            c = ' ';
+        }
+        if (std::tolower(c) != static_cast<unsigned char>(folded[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Live sight. A hunt reads this every tick. pickIndex uses sightCached.
+// The internal name is the script (often the template key). The packet name is what the table lists
+// when the two differ. A region spawn sits at 0,0 until it is up; a live placeholder still has a spot.
 auto sightOf(CCharEntity* PChar, const harem::Nm& nm) -> Sight
 {
     Sight sight;
@@ -228,18 +252,32 @@ auto sightOf(CCharEntity* PChar, const harem::Nm& nm) -> Sight
                          {
                              return;
                          }
-                         const auto name = fold(mob->getName());
-                         if (std::ranges::find(names, name) == names.end())
+                         const auto listed = [&](const std::string& mobName)
+                         {
+                             for (const auto& want : names)
+                             {
+                                 if (foldedEqual(mobName, want))
+                                 {
+                                     return true;
+                                 }
+                             }
+                             return false;
+                         };
+                         const auto& internal = mob->getName();
+                         const auto& shown    = mob->getPacketName();
+                         if (!listed(internal) && (shown.empty() || shown == internal || !listed(shown)))
                          {
                              return;
                          }
-                         const auto pos = spotReal(mob->m_SpawnPoint) ? mob->m_SpawnPoint : mob->loc.p;
+                         // A shared template keeps the placeholder's internal name. The packet name is the NM.
+                         const bool isNm = foldedEqual(internal, nmName) || (!shown.empty() && foldedEqual(shown, nmName));
+                         const auto pos  = spotReal(mob->m_SpawnPoint) ? mob->m_SpawnPoint : mob->loc.p;
                          if (!sight.placed && spotReal(pos))
                          {
                              sight.spot   = pos;
                              sight.placed = true;
                          }
-                         if (name == nmName && spotReal(pos))
+                         if (isNm && spotReal(pos))
                          {
                              sight.spot   = pos;
                              sight.placed = true;
@@ -248,7 +286,7 @@ auto sightOf(CCharEntity* PChar, const harem::Nm& nm) -> Sight
                          {
                              return;
                          }
-                         if (name == nmName)
+                         if (isNm)
                          {
                              sight.nm     = true;
                              sight.liveId = mob->id;
@@ -774,27 +812,6 @@ auto wantedByZone() -> const std::map<uint16, std::vector<std::string>>&
     return held;
 }
 
-auto foldedEqual(const std::string& mobName, const std::string& folded) -> bool
-{
-    if (mobName.size() != folded.size())
-    {
-        return false;
-    }
-    for (std::size_t i = 0; i < mobName.size(); ++i)
-    {
-        auto c = static_cast<unsigned char>(mobName[i]);
-        if (c == '_')
-        {
-            c = ' ';
-        }
-        if (std::tolower(c) != static_cast<unsigned char>(folded[i]))
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
 // Any death of a named mob, including one a real player landed, opens the next ask window.
 // One pass of the loaded NM zones every few seconds. A death opens the window a moment later.
 void noteDeaths()
@@ -903,11 +920,56 @@ void releaseStale()
     }
 }
 
-auto pickIndex(CCharEntity* PChar, const uint32 leader) -> std::optional<uint16>
+struct PickResult
+{
+    std::optional<uint16> index;
+    const char*           why{ "level" };
+};
+
+// The reason a leader logged. The biggest pile of level-fitting rows that were skipped wins.
+auto pickWhy(const int hoursN, const int zoneN, const int spotN, const int claimN, const int restN, const int heldN, const int wakeN, const int dueN) -> const char*
+{
+    struct Item
+    {
+        int         n;
+        const char* why;
+    };
+    const Item items[] = {
+        { spotN, "no spot" },
+        { zoneN, "zone" },
+        { claimN, "claimed" },
+        { restN, "resting" },
+        { heldN, "held" },
+        { hoursN, "hours" },
+        { wakeN, "asleep" },
+        { dueN, "not due" },
+    };
+    const char* why  = "level";
+    int         best = 0;
+    for (const auto& item : items)
+    {
+        if (item.n > best)
+        {
+            best = item.n;
+            why  = item.why;
+        }
+    }
+    return why;
+}
+
+auto pickIndex(CCharEntity* PChar, const uint32 leader) -> PickResult
 {
     const int avg = averageOf(PChar);
     std::optional<uint16> field;
     std::optional<uint16> windowed;
+    int                   hoursN = 0;
+    int                   zoneN  = 0;
+    int                   spotN  = 0;
+    int                   claimN = 0;
+    int                   restN  = 0;
+    int                   heldN  = 0;
+    int                   wakeN  = 0;
+    int                   dueN   = 0;
     for (uint16 i = 0; i < harem::kNms.size(); ++i)
     {
         const auto& nm = harem::kNms[i];
@@ -921,39 +983,61 @@ auto pickIndex(CCharEntity* PChar, const uint32 leader) -> std::optional<uint16>
             const auto floor = huntFloor(nm);
             if (PChar->GetMLevel() < floor || !endgameDutyReady(4, dutyWord(nm.name), static_cast<uint8>(std::min(floor, 99))))
             {
+                ++wakeN;
                 continue;
             }
         }
         if (!hoursOpen(nm))
         {
+            ++hoursN;
             continue;
         }
         if (const auto rest = resting.find(nm.name); rest != resting.end() && timer::now() < rest->second)
         {
+            ++restN;
             continue;
         }
         if (const auto who = held.find(nm.name); who != held.end() && who->second != leader)
         {
+            ++heldN;
+            continue;
+        }
+        // Not on this process. sightCached would walk nothing and cache a miss.
+        if (zoneutils::GetZone(static_cast<xi::ZoneId>(nm.zone)) == nullptr)
+        {
+            ++zoneN;
             continue;
         }
         const auto sight = sightCached(PChar, nm);
-        if (!sight.placed || sight.claimed)
+        if (!sight.placed)
         {
+            ++spotN;
+            continue;
+        }
+        if (sight.claimed)
+        {
+            ++claimN;
             continue;
         }
         if (nm.kind == 2)
         {
             if (kingDue(nm, sight))
             {
-                return i;
+                return PickResult{ i, nullptr };
             }
+            ++dueN;
             continue;
         }
         if (nm.kind == 1)
         {
-            if (longDue(nm, sight) && !windowed)
+            const bool due = longDue(nm, sight);
+            if (due && !windowed)
             {
                 windowed = i;
+            }
+            else if (!due)
+            {
+                ++dueN;
             }
             continue;
         }
@@ -962,7 +1046,39 @@ auto pickIndex(CCharEntity* PChar, const uint32 leader) -> std::optional<uint16>
             field = i;
         }
     }
-    return windowed ? windowed : field;
+    if (windowed)
+    {
+        return PickResult{ *windowed, nullptr };
+    }
+    if (field)
+    {
+        return PickResult{ *field, nullptr };
+    }
+    return PickResult{ std::nullopt, pickWhy(hoursN, zoneN, spotN, claimN, restN, heldN, wakeN, dueN) };
+}
+
+// Once per leader per 10 minutes. A leader who logged out ages out the next time someone misses.
+void noteNoPick(const Bot& bot, const timer::time_point tick, const char* why)
+{
+    static std::map<uint32, timer::time_point> noted;
+    auto&                                      at = noted[bot.charId];
+    if (at != timer::time_point{} && tick < at + std::chrono::minutes(10))
+    {
+        return;
+    }
+    at = tick;
+    for (auto it = noted.begin(); it != noted.end();)
+    {
+        if (it->first != bot.charId && tick >= it->second + std::chrono::minutes(10))
+        {
+            it = noted.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    ShowInfoFmt("bots: harem {} no pick ({})", bot.name, why != nullptr ? why : "level");
 }
 
 auto findAsk(const std::string& name) -> std::pair<uint32, Ask*>
@@ -1276,18 +1392,20 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         if (due)
         {
             at = tick + std::chrono::seconds(3);
-            if (const auto picked = pickIndex(PChar, bot.charId))
+            const auto picked = pickIndex(PChar, bot.charId);
+            if (picked.index)
             {
                 hunt           = Hunt{};
-                hunt.index     = *picked;
+                hunt.index     = *picked.index;
                 hunt.deadline  = timer::now() + kSoon + kHuntMargin;
-                held[harem::kNms[*picked].name] = bot.charId;
-                const auto sight = sightOf(PChar, harem::kNms[*picked]);
+                held[harem::kNms[*picked.index].name] = bot.charId;
+                const auto sight = sightOf(PChar, harem::kNms[*picked.index]);
                 hunt.spot      = sight.spot;
-                askPlayers(bot, hunt, harem::kNms[*picked], sight);
+                askPlayers(bot, hunt, harem::kNms[*picked.index], sight);
             }
             else
             {
+                noteNoPick(bot, tick, picked.why);
                 hunts.erase(bot.charId);
                 pointHome(bot.charId);
                 if (!attacked)

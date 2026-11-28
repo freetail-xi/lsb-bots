@@ -2171,6 +2171,8 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
                 jobTag(PChar->GetMJob(), PChar->GetMLevel()), jobTag(newSub, newSubLevel), reason != nullptr ? reason : "job");
 
     markJobChange(bot, PChar);
+    // The meet was chosen at the old level. Point it at the town for this job before the next walk.
+    retargetPartyMeet(bot);
     return true;
 }
 
