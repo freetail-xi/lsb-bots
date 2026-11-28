@@ -30,6 +30,7 @@
 #include "map/packets/char_status.h"
 #include "map/packets/char_sync.h"
 #include "map/packets/c2s/0x03a_item_stack.h"
+#include "map/packets/c2s/0x050_equip_set.h"
 #include "map/packets/s2c/0x01b_job_info.h"
 #include "map/packets/s2c/0x061_clistatus.h"
 #include "map/packets/s2c/0x062_clistatus2.h"
@@ -816,7 +817,12 @@ auto canChangeJob(Bot& bot) -> bool
     {
         return false;
     }
-    if (!inTownOrHome(PChar) || !jobChangeReady(PChar))
+    if (!inTownOrHome(PChar))
+    {
+        return false;
+    }
+    // A weapon fallback changes back inside the usual wait. The wait still applies to every other change.
+    if (!bot.gearRevert && !jobChangeReady(PChar))
     {
         return false;
     }
@@ -1072,12 +1078,261 @@ void markJobChange(Bot& bot, CCharEntity* PChar)
     const auto played = static_cast<int32>(timer::count_seconds(PChar->GetPlayTime(true)));
     PChar->setCharVar("bot-job-play", played);
     charutils::SavePlayTime(PChar);
-    bot.regear = true;
+    bot.regear    = true;
+    bot.wearCheck = true;
     bot.skipIds.clear();
     bot.bareRanged = false;
+    bot.weaponTryAt    = {};
+    bot.weaponFellBack = false;
+    bot.armourTried    = false;
     const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
-    bot.toStarter        = soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow && PChar->loc.zone != nullptr &&
+    const bool starter   = soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow && PChar->loc.zone != nullptr &&
                     !inStartingArea(PChar->getZone());
+    // PLAYER_ITEMS buys a weapon and cheap armour before that walk. Off, the old leave-town path is unchanged.
+    if (playerItemsOn())
+    {
+        bot.armGear   = true;
+        bot.toStarter = false;
+    }
+    else
+    {
+        bot.toStarter = starter;
+    }
+}
+
+// MNK and PUP fight with their hands. Every other job needs a weapon it can equip.
+auto fightsUnarmed(const xi::Job job) -> bool
+{
+    return job == xi::Job::MNK || job == xi::Job::PUP;
+}
+
+auto weaponWord(const SkillType skill) -> const char*
+{
+    switch (skill)
+    {
+        case SkillType::HandToHand: return "hand-to-hand";
+        case SkillType::Dagger:     return "dagger";
+        case SkillType::Sword:      return "sword";
+        case SkillType::GreatSword: return "great sword";
+        case SkillType::Axe:        return "axe";
+        case SkillType::GreatAxe:   return "great axe";
+        case SkillType::Scythe:     return "scythe";
+        case SkillType::Polearm:    return "polearm";
+        case SkillType::Katana:     return "katana";
+        case SkillType::GreatKatana: return "great katana";
+        case SkillType::Club:       return "club";
+        case SkillType::Staff:      return "staff";
+        default:                    return "weapon";
+    }
+}
+
+// A real weapon in the main slot, not the bare-hand stand-in CheckUnarmedWeapon puts on an empty slot.
+auto mainPieceOk(const CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    const auto* PWeapon = dynamic_cast<const CItemWeapon*>(PItem);
+    if (PChar == nullptr || PWeapon == nullptr || PWeapon->getID() == 0 || PWeapon->getDelay() == 0 || PWeapon->getSkillType() == SkillType::Fishing)
+    {
+        return false;
+    }
+    return usable(PWeapon, PChar->GetMJob(), PChar->GetMLevel(), PChar->look.race);
+}
+
+// Inventory, the wardrobes, and (when the server allows it) the satchel, sack, and case.
+// The same bags wearOwned equips from. Slot 0 of the inventory is the gil row.
+template <typename Fn>
+void forEachGearSlot(CCharEntity* PChar, Fn&& fn)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    std::array<xi::Container, 14> bags{};
+    uint8                         bagsN = 0;
+    const auto                    addBag = [&](const xi::Container id)
+    {
+        if (bagsN >= bags.size())
+        {
+            return;
+        }
+        if (const auto* PBag = PChar->getStorage(id); PBag != nullptr && PBag->GetSize() > 0)
+        {
+            bags[bagsN++] = id;
+        }
+    };
+    addBag(xi::Container::Inventory);
+    addBag(xi::Container::Wardrobe);
+    addBag(xi::Container::Wardrobe2);
+    addBag(xi::Container::Wardrobe3);
+    addBag(xi::Container::Wardrobe4);
+    addBag(xi::Container::Wardrobe5);
+    addBag(xi::Container::Wardrobe6);
+    addBag(xi::Container::Wardrobe7);
+    addBag(xi::Container::Wardrobe8);
+    if (settings::get<bool>("main.EQUIP_FROM_OTHER_CONTAINERS"))
+    {
+        addBag(xi::Container::MogSatchel);
+        addBag(xi::Container::MogSack);
+        addBag(xi::Container::MogCase);
+    }
+    for (uint8 bag = 0; bag < bagsN; ++bag)
+    {
+        auto* PBag = PChar->getStorage(bags[bag]);
+        if (PBag == nullptr)
+        {
+            continue;
+        }
+        const uint8 first = bags[bag] == xi::Container::Inventory ? 1 : 0;
+        for (uint8 at = first; at <= PBag->GetSize(); ++at)
+        {
+            fn(bags[bag], at, PBag->GetItem(at));
+        }
+    }
+}
+
+// Best main-hand weapon already in a bag wearOwned can equip from. Preferred skill first, then damage per delay.
+auto ownedMain(CCharEntity* PChar, const uint8 job, const uint8 level) -> uint16
+{
+    if (PChar == nullptr || job == 0 || static_cast<xi::Job>(job) == xi::Job::MON)
+    {
+        return 0;
+    }
+    const auto skills    = preferredSkills(static_cast<xi::Job>(job));
+    const auto race      = PChar->look.race;
+    uint16     bestId    = 0;
+    auto       bestRank  = skills.size();
+    int32      bestScore = -1;
+    forEachGearSlot(PChar, [&](xi::Container, uint8, CItem* PItem)
+    {
+        const auto* PWeapon = PItem != nullptr ? dynamic_cast<const CItemWeapon*>(PItem) : nullptr;
+        if (PWeapon == nullptr || PWeapon->getID() == 0 || PWeapon->getDelay() == 0 || (PWeapon->getEquipSlotId() & (1u << SLOT_MAIN)) == 0 ||
+            PWeapon->getSkillType() == SkillType::Fishing || !usable(PWeapon, static_cast<xi::Job>(job), level, race))
+        {
+            return;
+        }
+        const auto rank  = static_cast<std::size_t>(std::ranges::find(skills, PWeapon->getSkillType()) - skills.begin());
+        const auto score = static_cast<int32>(PWeapon->getDamage() * 100000 / PWeapon->getDelay());
+        if (bestId == 0 || rank < bestRank || (rank == bestRank && score > bestScore))
+        {
+            bestId    = PWeapon->getID();
+            bestRank  = rank;
+            bestScore = score;
+        }
+    });
+    return bestId;
+}
+
+// A piece the bag already holds for this slot, when the plan's piece is not there. Main prefers the job's weapon skill.
+auto ownedForSlot(CCharEntity* PChar, const uint8 slot) -> uint16
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    if (slot == SLOT_MAIN)
+    {
+        return ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel());
+    }
+    const auto job   = PChar->GetMJob();
+    const auto level = PChar->GetMLevel();
+    const auto race  = PChar->look.race;
+    uint16     bestId = 0;
+    int32      best   = -1;
+    forEachGearSlot(PChar, [&](xi::Container, uint8, CItem* PItem)
+    {
+        const auto* PEquip = PItem != nullptr ? dynamic_cast<const CItemEquipment*>(PItem) : nullptr;
+        if (PEquip == nullptr || !usable(PEquip, job, level, race) || (PEquip->getEquipSlotId() & (1u << slot)) == 0)
+        {
+            return;
+        }
+        if (slot == SLOT_SUB)
+        {
+            if (!PEquip->IsShield())
+            {
+                return;
+            }
+        }
+        else if (dynamic_cast<const CItemWeapon*>(PEquip) != nullptr)
+        {
+            return;
+        }
+        const auto score = armourScore(PEquip, job);
+        if (score > best)
+        {
+            best   = score;
+            bestId = PEquip->getID();
+        }
+    });
+    return bestId;
+}
+
+auto jobOpen(const CCharEntity* PChar, const uint8 id) -> bool
+{
+    if (PChar == nullptr || id == 0 || id >= MAX_JOBTYPE || static_cast<xi::Job>(id) == xi::Job::MON)
+    {
+        return false;
+    }
+    return (PChar->jobs.unlocked & (1u << id)) != 0;
+}
+
+// A job this bot can fight on with what it already owns: the previous job, else MNK or PUP, else any job with a weapon.
+auto suitedJob(const Bot& bot, CCharEntity* PChar, const uint8 avoid) -> uint8
+{
+    const auto current = static_cast<uint8>(PChar->GetMJob());
+    const auto suits   = [&](const uint8 id) -> bool
+    {
+        if (!jobOpen(PChar, id) || id == current || id == avoid)
+        {
+            return false;
+        }
+        if (id == static_cast<uint8>(xi::Job::MNK) || id == static_cast<uint8>(xi::Job::PUP))
+        {
+            return true;
+        }
+        const auto level = PChar->jobs.job[id] == 0 ? static_cast<uint8>(1) : PChar->jobs.job[id];
+        return ownedMain(PChar, id, level) != 0;
+    };
+    if (suits(bot.prevFightJob))
+    {
+        return bot.prevFightJob;
+    }
+    if (suits(static_cast<uint8>(xi::Job::MNK)))
+    {
+        return static_cast<uint8>(xi::Job::MNK);
+    }
+    if (suits(static_cast<uint8>(xi::Job::PUP)))
+    {
+        return static_cast<uint8>(xi::Job::PUP);
+    }
+    uint8 best      = 0;
+    uint8 bestLevel = 0;
+    for (uint8 id = 1; id < MAX_JOBTYPE; ++id)
+    {
+        if (!suits(id))
+        {
+            continue;
+        }
+        const auto level = PChar->jobs.job[id];
+        if (best == 0 || level > bestLevel)
+        {
+            best      = id;
+            bestLevel = level;
+        }
+    }
+    return best;
+}
+
+auto preferSkills(const xi::Job job, xi::SkillType* out, const uint8 cap) -> uint8
+{
+    uint8 n = 0;
+    for (const auto skill : preferredSkills(job))
+    {
+        if (n >= cap)
+        {
+            break;
+        }
+        out[n++] = skill;
+    }
+    return n;
 }
 
 } // namespace
@@ -1127,6 +1382,177 @@ void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out)
     {
         out[slot] = plan[slot];
     }
+}
+
+void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (!playerItemsOn() || PChar == nullptr || PChar->loc.zone == nullptr || PChar->status != xi::Status::Normal || PChar->isDead() ||
+        PChar->isInEvent() || PChar->requestedZoneChange || bot.fishing)
+    {
+        return;
+    }
+    if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        return;
+    }
+
+    const auto job   = PChar->GetMJob();
+    const auto level = PChar->GetMLevel();
+    const auto race  = PChar->look.race;
+    uint16     plan[16]{};
+    playerPlan(bot, PChar, plan);
+    // A piece the plan did not ask for, and one held for a trade or an auction, stays in the bag.
+    // skipIds are pieces the plan already refused. The plan's own piece is still worn.
+    const auto heldBack = [&](const CItem* PItem) -> bool
+    {
+        if (PItem == nullptr)
+        {
+            return false;
+        }
+        const auto id = PItem->getID();
+        return std::ranges::find(bot.skipIds, id) != bot.skipIds.end() || tradeKept(id) || auctionHoldsReplaced(bot, PItem);
+    };
+
+    const auto fits = [&](const CItemEquipment* PItem, const uint8 slot) -> bool
+    {
+        if (PItem == nullptr || PItem->getID() == 0 || !usable(PItem, job, level, race) || (PItem->getEquipSlotId() & (1u << slot)) == 0)
+        {
+            return false;
+        }
+        if (slot == SLOT_SUB)
+        {
+            return PItem->IsShield();
+        }
+        if (slot == SLOT_MAIN || slot == SLOT_RANGED)
+        {
+            const auto* PWeapon = dynamic_cast<const CItemWeapon*>(PItem);
+            return PWeapon != nullptr && PWeapon->getDelay() != 0 && PWeapon->getSkillType() != SkillType::Fishing;
+        }
+        return true;
+    };
+    const auto skills = preferredSkills(job);
+    const auto beats  = [&](const CItemEquipment* PCand, const CItemEquipment* PWorn, const uint8 slot) -> bool
+    {
+        if (!fits(PCand, slot))
+        {
+            return false;
+        }
+        const bool candPlan = plan[slot] != 0 && PCand->getID() == plan[slot];
+        const bool wornPlan = PWorn != nullptr && plan[slot] != 0 && PWorn->getID() == plan[slot];
+        // The plan piece wins, even when another owned piece scores higher. That other piece is what prepare used to delete.
+        if (wornPlan)
+        {
+            return false;
+        }
+        if (candPlan)
+        {
+            return true;
+        }
+        if (PWorn == nullptr || !fits(PWorn, slot))
+        {
+            return true;
+        }
+        const auto* PCandWeapon = dynamic_cast<const CItemWeapon*>(PCand);
+        const auto* PWornWeapon = dynamic_cast<const CItemWeapon*>(PWorn);
+        if (PCandWeapon != nullptr && PWornWeapon != nullptr && PCandWeapon->getDelay() != 0 && PWornWeapon->getDelay() != 0 &&
+            (slot == SLOT_MAIN || slot == SLOT_RANGED || slot == SLOT_AMMO))
+        {
+            const auto rankOf = [&](const xi::SkillType skill) -> std::size_t
+            {
+                return static_cast<std::size_t>(std::ranges::find(skills, skill) - skills.begin());
+            };
+            const auto candRank = rankOf(PCandWeapon->getSkillType());
+            const auto wornRank = rankOf(PWornWeapon->getSkillType());
+            const auto candHit  = PCandWeapon->getDamage() * 100000 / PCandWeapon->getDelay();
+            const auto wornHit  = PWornWeapon->getDamage() * 100000 / PWornWeapon->getDelay();
+            return candRank < wornRank || (candRank == wornRank && candHit > wornHit);
+        }
+        return armourScore(PCand, job) > armourScore(PWorn, job);
+    };
+
+    bool changed = false;
+    for (uint8 slot = SLOT_MAIN; slot <= SLOT_BACK; ++slot)
+    {
+        const CItemEquipment* PBest = nullptr;
+        uint8                 fromSlot = 0;
+        xi::Container         fromBag  = xi::Container::Inventory;
+        forEachGearSlot(PChar, [&](const xi::Container bag, const uint8 at, CItem* PItem)
+        {
+            const auto* PEquip = PItem != nullptr ? dynamic_cast<const CItemEquipment*>(PItem) : nullptr;
+            if (PItem != nullptr && PItem->getID() != plan[slot] && heldBack(PItem))
+            {
+                return;
+            }
+            bool wornElsewhere = false;
+            for (uint8 other = SLOT_MAIN; other <= SLOT_BACK; ++other)
+            {
+                if (other != slot && PItem != nullptr && static_cast<const CItem*>(PChar->getEquip(static_cast<SLOTTYPE>(other))) == PItem)
+                {
+                    wornElsewhere = true;
+                    break;
+                }
+            }
+            if (wornElsewhere)
+            {
+                return;
+            }
+            if (!beats(PEquip, PChar->getEquip(static_cast<SLOTTYPE>(slot)), slot))
+            {
+                return;
+            }
+            if (PBest != nullptr && !beats(PEquip, PBest, slot))
+            {
+                return;
+            }
+            PBest    = PEquip;
+            fromSlot = at;
+            fromBag  = bag;
+        });
+        if (PBest == nullptr)
+        {
+            continue;
+        }
+        const auto* PBefore = PChar->getEquip(static_cast<SLOTTYPE>(slot));
+        auto        packet  = makePacket<GP_CLI_COMMAND_EQUIP_SET>();
+        auto*       gear    = packet->as<GP_CLI_COMMAND_EQUIP_SET>();
+        gear->PropertyItemIndex = fromSlot;
+        gear->EquipKind         = slot;
+        gear->Category          = static_cast<uint8>(fromBag);
+        send(bot, packets, *packet);
+        if (PChar->getEquip(static_cast<SLOTTYPE>(slot)) != PBefore)
+        {
+            changed = true;
+            ShowInfoFmt("bots: {} equips {}", bot.name, prettyName(PBest->getName()));
+        }
+    }
+    if (changed)
+    {
+        charutils::SaveCharEquip(PChar);
+    }
+}
+
+// True when the main slot is empty or unusable, so this check does not shop an upgrade ahead of a weapon.
+auto claimMainWeapon(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
+{
+    if (!playerItemsOn() || PChar == nullptr || fightsUnarmed(PChar->GetMJob()) || mainWeaponReady(PChar))
+    {
+        return false;
+    }
+    if (ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel()) != 0)
+    {
+        wearOwned(bot, packets, PChar);
+        return true;
+    }
+    std::array<xi::SkillType, 4> prefer{};
+    const auto                   count = preferSkills(PChar->GetMJob(), prefer.data(), static_cast<uint8>(prefer.size()));
+    const auto                   offer = shopCheapWeapon(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel(), prefer.data(), count);
+    if (offer.item != 0)
+    {
+        const std::vector<ShopBuy> wants{ ShopBuy{ offer.item, 1 } };
+        uint16                     unsold = 0;
+        shopForSupplies(bot, PChar, wants, unsold, true, true);
+    }
+    return true;
 }
 
 void prepare(Bot& bot, sol::state& lua)
@@ -1253,12 +1679,30 @@ void prepare(Bot& bot, sol::state& lua)
 
         if (playerItemsOn())
         {
-            // Equip it only when the bag already holds it. Otherwise the current piece stays. Nothing is created.
-            const auto* POwned = PChar->getEquip(static_cast<SLOTTYPE>(slot));
-            const bool  keep   = POwned != nullptr && (tradeKept(POwned->getID()) || auctionHoldsReplaced(bot, POwned));
-            const auto  drop   = keep ? std::string() : fmt::format("if old ~= 0 and p:getEquipID({}) == {} then p:delItem(old, 1) end ", slot, plan[slot]);
-            script += fmt::format("do local old = p:getEquipID({0}); if old ~= {1} and p:hasItem({1}) then p:equipItem({1}, nil, {0}); {2}end end\n",
-                                  slot, plan[slot], drop);
+            // RemoveAllEquipment on a job change emptied the slot. The plan's piece is equipped only when the bag
+            // already has it. Otherwise a weapon the new job can wear stays on: a RDM keeps the sword or dagger
+            // a WAR or THF already owned. Both pieces are owned, so the one that comes off stays in the bag.
+            auto       wear      = plan[slot];
+            const bool ownedPlan = wear != 0 && charutils::getItemCount(PChar, wear) > 0;
+            const bool armour    = slot == SLOT_HEAD || slot == SLOT_BODY || slot == SLOT_HANDS || slot == SLOT_LEGS || slot == SLOT_FEET || slot == SLOT_WAIST;
+            if (!ownedPlan && (slot == SLOT_MAIN || armour || (slot == SLOT_SUB && plan[slot] != 0)))
+            {
+                wear = ownedForSlot(PChar, slot);
+            }
+            if (wear == 0)
+            {
+                if (slot == SLOT_MAIN)
+                {
+                    if (const auto* PWorn = PChar->getEquip(SLOT_MAIN); PWorn != nullptr && !mainPieceOk(PChar, PWorn))
+                    {
+                        script += fmt::format("p:unequipItem({})\n", slot);
+                    }
+                }
+                continue;
+            }
+            // PLAYER_ITEMS never creates the piece, so there is nothing the plan "put on" to delete.
+            // Deleting the worn item destroyed whatever wearOwned had chosen, including a trade or an auction.
+            script += fmt::format("do local old = p:getEquipID({0}); if old ~= {1} and p:hasItem({1}) then p:equipItem({1}, nil, {0}) end end\n", slot, wear);
             continue;
         }
 
@@ -1539,10 +1983,53 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
     const auto oldSub       = PChar->GetSJob();
     const auto oldSubLevel  = oldSub == xi::Job::NONE ? static_cast<uint8>(0) : storedLevel(PChar, static_cast<uint8>(oldSub));
 
+    // Too little gil for a weapon this job can use: stay, or move to a job the bag can already fight on.
+    // This runs before ensureLevel, so a refused job is not stored. A closed vendor is not "too little gil".
+    if (playerItemsOn() && mainDiff && !fightsUnarmed(static_cast<xi::Job>(job)))
+    {
+        auto level = storedLevel(PChar, job);
+        if (level == 0)
+        {
+            level = 1; // ensureLevel would store 1; the check uses that without writing it
+        }
+        if (ownedMain(PChar, job, level) == 0)
+        {
+            std::array<xi::SkillType, 4> prefer{};
+            const auto                   count = preferSkills(static_cast<xi::Job>(job), prefer.data(), static_cast<uint8>(prefer.size()));
+            const auto                   offer = shopCheapWeapon(PChar, job, level, prefer.data(), count);
+            const bool                   closed = offer.item == 0 && offer.reason != nullptr && std::string_view(offer.reason) == "vendor closed";
+            if (offer.item == 0 && !closed)
+            {
+                if (!mainWeaponReady(PChar))
+                {
+                    // The job that was asked for is refused. The fallback's own result is what the caller sees.
+                    const auto alt = suitedJob(bot, PChar, job);
+                    if (alt == 0)
+                    {
+                        noteBareWeapon(bot, PChar, offer.reason != nullptr ? offer.reason : "no gil", timer::now());
+                        return false;
+                    }
+                    const auto changed = takeJob(bot, alt, "weapon");
+                    if (!changed)
+                    {
+                        noteBareWeapon(bot, PChar, offer.reason != nullptr ? offer.reason : "no gil", timer::now());
+                    }
+                    return changed;
+                }
+                return false;
+            }
+        }
+    }
+
     ensureLevel(PChar, static_cast<xi::Job>(job));
     if (wantSub != 0)
     {
         ensureLevel(PChar, static_cast<xi::Job>(wantSub));
+    }
+
+    if (mainDiff)
+    {
+        bot.prevFightJob = static_cast<uint8>(oldMain);
     }
 
     // A sub-only change passes main index 0, the same as a client that left the main job alone.
@@ -1695,6 +2182,172 @@ void reviewJob(Bot& bot)
     }
 
     takeJob(bot, want, reason);
+}
+
+auto mainWeaponReady(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (fightsUnarmed(PChar->GetMJob()))
+    {
+        return true;
+    }
+    const auto* PWorn = PChar->getEquip(SLOT_MAIN);
+    return PWorn != nullptr && mainPieceOk(PChar, PWorn);
+}
+
+void noteBareWeapon(Bot& bot, CCharEntity* PChar, const char* reason, const timer::time_point tick)
+{
+    if (PChar == nullptr || fightsUnarmed(PChar->GetMJob()) || mainWeaponReady(PChar))
+    {
+        return;
+    }
+    // Already in the bag. prepare puts it on. That is not a bot with nothing to fight with.
+    if (ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel()) != 0)
+    {
+        return;
+    }
+    if (bot.weaponNotedAt != timer::time_point{} && tick < bot.weaponNotedAt + std::chrono::hours(1))
+    {
+        return;
+    }
+    bot.weaponNotedAt = tick;
+    const auto skills = preferredSkills(PChar->GetMJob());
+    const auto word   = skills.empty() ? "weapon" : weaponWord(skills.front());
+    ShowInfoFmt("bots: {} has no {} for {} ({})", bot.name, word, jobAbbr(static_cast<uint8>(PChar->GetMJob())), reason != nullptr ? reason : "no weapon");
+}
+
+// A party idle in a town buys a weapon from a vendor in that town. Crossing zones would leave the party.
+// True when a trip is waiting and the caller should run it.
+auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!playerItemsOn() || PChar == nullptr || bot.citizen || PChar->PParty == nullptr || PChar->loc.zone == nullptr ||
+        !inTownOrHome(PChar) || fightsUnarmed(PChar->GetMJob()) || mainWeaponReady(PChar))
+    {
+        return false;
+    }
+    if (bot.shop)
+    {
+        // A weapon buy already walking to a counter in this town keeps going. Any other trip cannot run in a party.
+        if (bot.shop->partyTown && bot.shop->zone == PChar->getZone())
+        {
+            return true;
+        }
+        bot.shop.reset();
+    }
+    if (ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel()) != 0)
+    {
+        bot.regear = true;
+        return false;
+    }
+    if (tick < bot.weaponTryAt)
+    {
+        return false;
+    }
+    const auto                   job = static_cast<uint8>(PChar->GetMJob());
+    std::array<xi::SkillType, 4> prefer{};
+    const auto                   count = preferSkills(PChar->GetMJob(), prefer.data(), static_cast<uint8>(prefer.size()));
+    const auto                   offer = shopCheapWeapon(PChar, job, PChar->GetMLevel(), prefer.data(), count);
+    if (offer.item != 0)
+    {
+        const std::vector<ShopBuy> wants{ ShopBuy{ offer.item, 1 } };
+        uint16                     unsold = 0;
+        if (shopForSupplies(bot, PChar, wants, unsold, true, true, true) && bot.shop && bot.shop->zone == PChar->getZone())
+        {
+            bot.shop->partyTown = true;
+            return true;
+        }
+        if (bot.shop)
+        {
+            bot.shop.reset();
+        }
+    }
+    bot.weaponTryAt = tick + std::chrono::minutes(1);
+    return false;
+}
+
+// True while a weapon buy or an equip is in progress. A failed buy returns false: the retry clock only spaces the next ask.
+auto holdForWeapon(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!playerItemsOn() || PChar == nullptr || bot.citizen || PChar->PParty != nullptr)
+    {
+        return false;
+    }
+    if (bot.shop)
+    {
+        return true;
+    }
+    if (mainWeaponReady(PChar))
+    {
+        if (!bot.armGear)
+        {
+            return false;
+        }
+        if (!bot.armourTried)
+        {
+            bot.armourTried = true;
+            const auto wants = shopCheapArmour(PChar);
+            if (!wants.empty())
+            {
+                uint16 unsold = 0;
+                if (shopForSupplies(bot, PChar, wants, unsold, true, true))
+                {
+                    return true;
+                }
+            }
+        }
+        bot.armGear = false;
+        const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+        if (soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow && PChar->loc.zone != nullptr && !inStartingArea(PChar->getZone()))
+        {
+            bot.toStarter = true;
+        }
+        return bot.toStarter;
+    }
+    // The piece is in the bag. prepare equips it on the next tick, before another hunt.
+    if (ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel()) != 0)
+    {
+        bot.regear = true;
+        return true;
+    }
+    // Already asked. The clock spaces the next try. Selling, gathering, and hunting still run.
+    if (tick < bot.weaponTryAt)
+    {
+        return false;
+    }
+    const auto                   job = static_cast<uint8>(PChar->GetMJob());
+    std::array<xi::SkillType, 4> prefer{};
+    const auto                   count = preferSkills(PChar->GetMJob(), prefer.data(), static_cast<uint8>(prefer.size()));
+    const auto                   offer = shopCheapWeapon(PChar, job, PChar->GetMLevel(), prefer.data(), count);
+    if (offer.item != 0)
+    {
+        const std::vector<ShopBuy> wants{ ShopBuy{ offer.item, 1 } };
+        uint16                     unsold = 0;
+        if (shopForSupplies(bot, PChar, wants, unsold, true, true))
+        {
+            return true;
+        }
+    }
+    bot.weaponTryAt = tick + std::chrono::minutes(1);
+    const bool closed = offer.reason != nullptr && std::string_view(offer.reason) == "vendor closed";
+    if (!closed && !bot.weaponFellBack && inTownOrHome(PChar))
+    {
+        bot.weaponFellBack = true;
+        if (const auto alt = suitedJob(bot, PChar, job); alt != 0)
+        {
+            bot.gearRevert = true;
+            const auto changed = takeJob(bot, alt, "weapon");
+            bot.gearRevert = false;
+            if (changed)
+            {
+                return true;
+            }
+        }
+    }
+    noteBareWeapon(bot, PChar, offer.reason != nullptr ? offer.reason : "no gil", tick);
+    return false;
 }
 
 } // namespace bots

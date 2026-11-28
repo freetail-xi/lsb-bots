@@ -1,0 +1,13 @@
+# Job EQ: bots must never fight unarmed: gear the player way, in time (2026-11-27)
+
+Module: this worktree. Server source, read only: `/home/cocien/src/server-grokbuild`. Read `JOB_GR_NOTES.md` (PLAYER_ITEMS: vendor → craft → gather → drop, idle want-check every 5 min), `JOB_JC_NOTES.md` (job change), `JOB_FA_NOTES.md` (FRESH_START) and `bot_gear.cpp` (`prepare`, the gear plan).
+
+The owner played on the soak (PLAYER_ITEMS, JOB_CHANGE and ACTIVITIES on): **two RDM bots (Jipha "rdm3" and Ririjiru "RDM2") just punched mobs**, with no weapon. Likely cause: they changed job to RDM at level 1–3. With PLAYER_ITEMS on, `prepare` no longer creates the new job's weapon, and GR's want-check runs only when the bot is idle (at most every 5 min), so a bot that goes straight into a party never shops.
+
+Fix (with PLAYER_ITEMS on; off stays as it is):
+1. **Weapon first:** a bot with no usable main weapon for its current job (or only a weapon its job can't use) treats it as urgent: before taking a party invite or starting an activity, and immediately after a job change, it buys the best cheap weapon its job and level can use from the nearest vendor that sells one (home city first), with its own gil. A party invite from a real player waits up to 2 minutes for the purchase, or the bot joins and shops at the next town visit while using whatever it has.
+2. **Job change buys gear:** JC's job change happens in town. Make the change itself include buying a starter weapon (and cheap armour for empty slots, if gil allows) for the new job before leaving town. A bot with too little gil changes back or picks a job its current gear suits.
+3. **Fresh start:** under `FRESH_START`, a reset character gets the same **starting equipment a new player of that race and job gets at creation on this server** (find it in the server: character creation's starting items per race/job/nation, with `file:line`), placed by the reset SQL or by the first login, since that's what players get, not a grant.
+4. **No more punching:** if after all that a bot still has no weapon for its job, log once per hour `bots: <name> has no <weapon type> for <job> (<reason>)` and prefer jobs that can fight unarmed (MNK/PUP) or the bot's previous job until it can buy one.
+5. Check whether `prepare` strips the old job's weapon on a job change; if so, keep a weapon the new job can use (RDM can use the sword or dagger a WAR or THF had).
+Rules: work only here; don't commit; don't touch `settings/bots.lua`; client packets only (vendor buys use the SH shop code); never launch the game; the manager compiles. Write `JOB_EQ_NOTES.md` (the cause found with `file:line`; the starting equipment table; each change).
