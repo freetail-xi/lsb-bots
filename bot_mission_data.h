@@ -138,8 +138,8 @@ struct Fact
     float       x;
     float       y;
     float       z;
-    uint16_t    items[4];
-    uint8_t     counts[4];
+    uint16_t    items[8];
+    uint8_t     counts[8];
     uint8_t     nItems;
     uint16_t    needKi;
     uint16_t    lackKi;

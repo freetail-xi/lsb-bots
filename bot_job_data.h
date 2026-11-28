@@ -24,6 +24,10 @@ constexpr uint16_t kRainbow   = 256; // a zone-in whose weather element is still
 constexpr uint16_t kLeech     = 512; // Korroloka Leeches: one spawn, one kill, the key item
 constexpr uint16_t kUpdate    = 1024; // 0x05B update before the event end
 constexpr uint16_t kWin       = 2048; // battlefield win option (a wyvern name)
+constexpr uint16_t kQuiz      = 4096; // one event update per tick, then update 40, then end on the row option
+constexpr uint16_t kDayWait   = 8192; // mustZone or a future VanadielUniqueDay timer. Stand. Do not talk
+constexpr uint16_t kDayDone   = 16384; // that wait is over
+constexpr uint16_t kGilHave   = 32768; // ready only when the inventory gil is at least arg
 
 struct Step
 {
@@ -303,3 +307,148 @@ inline constexpr Row kSteps[] = {
 };
 
 } // namespace bots::sq
+
+// BLU through RUN, and the three doors in front of them. Not in ju::kSteps: rowsFor stays false
+// while JOB_UNLOCKS_EX is off, so a key bot still logs "has no unlock quest yet".
+// The rows do not write the quest log. The NPC scripts do, from the packets.
+namespace bots::jx
+{
+
+// Door rows use job 16 for the boarding permit, 19 for the maw, and 21 for Adoulin entry.
+// A COR or PUP walks the job-16 door. A SCH walks the job-19 door. A RUN walks the job-21 door.
+inline constexpr ju::Step kDoors[] = {
+    // The Road to Aht Urhgan. Faursel, Lower Jeuno. Item turn-in unless the bot already has 500000 gil.
+    ju::talk(16, 3, 91, 0, "Quest[3][91]Prog", 0, 0, ju::kNoPre, 0, 245, 17780924u, 37.985f, 4.118f, -45.208f, 10062, 1, 0, "door road hear"),
+    ju::make(16, 3, 91, 0, "Quest[3][91]Prog", 1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 245, 17780924u, 37.985f, 4.118f, -45.208f, 10063, 3, 0, 0, 0, 0, 0, 0, 0,
+             ju::kGilHave, 500000u, "door road gil"),
+    ju::talk(16, 3, 91, 0, "Quest[3][91]Prog", 1, 0, ju::kNoPre, 0, 245, 17780924u, 37.985f, 4.118f, -45.208f, 10063, 2, 0, "door road items"),
+    // Beginner list, all six. The script's tradeMatches wants the whole set.
+    ju::make(16, 3, 91, 1, "Quest[3][91]Prog", 1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 245, 17780924u, 37.985f, 4.118f, -45.208f, 10069, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "door road trade"),
+    ju::make(16, 3, 91, 1, "Quest[3][91]Prog", 3, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 245, 17780924u, 37.985f, 4.118f, -45.208f, 0, 0, 0, 0, 0, 0, 0, 0, 0, ju::kDayWait, 0,
+             "door road item wait", "Quest[3][91]Timer"),
+    ju::make(16, 3, 91, 1, "Quest[3][91]Prog", 3, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 245, 17780924u, 37.985f, 4.118f, -45.208f, 10070, 0, 0, 0, 0, 0, 0, 0, 0, ju::kDayDone, 0,
+             "door road item permit", "Quest[3][91]Timer"),
+    ju::make(16, 3, 91, 1, "Quest[3][91]Prog", 2, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 245, 17780924u, 37.985f, 4.118f, -45.208f, 0, 0, 0, 0, 0, 0, 0, 0, 0, ju::kDayWait, 0,
+             "door road gil wait", "Quest[3][91]Timer"),
+    ju::make(16, 3, 91, 1, "Quest[3][91]Prog", 2, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 245, 17780924u, 37.985f, 4.118f, -45.208f, 10067, 30, 0, 0, 0, 0, 0, 0, 0,
+             ju::kDayDone | ju::kUpdate, 0, "door road gil permit", "Quest[3][91]Timer"),
+
+    // Cavernous Maws. The mission cutscene, not the later warp. One present maw is enough.
+    ju::make(19, 0, 0, ju::kAnyState, nullptr, -1, -1, -1, 0, 910, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 105, 17207856u, -45.147f, 0.056f, 436.919f, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "door maw"),
+
+    // Adoulin entry. Option 1 on Darcia. Option 2 is the million-gil skip and is never sent.
+    ju::make(21, 0, 0, ju::kAnyState, nullptr, -1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 245, 17780959u, -38.617f, -1.000f, -14.506f, 10117, 1, 0, 0, 0, 0, 0, 0, 0,
+             ju::kUpdate, 0, "door rumors"),
+    ju::make(21, 0, 0, ju::kAnyState, "SOA", 0, -1, -1, 2155, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 166, 17457384u, 166.183f, 25.221f, -191.464f, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+             "door fount"),
+    ju::make(21, 0, 0, ju::kAnyState, "SOA", 1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 245, 17780959u, -38.617f, -1.000f, -14.506f, 10118, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "door charter"),
+    ju::make(21, 0, 0, ju::kAnyState, nullptr, -1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 245, 17780960u, -34.922f, 0.000f, -30.966f, 10120, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "door onward"),
+    ju::make(21, 0, 0, ju::kAnyState, nullptr, -1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::ZoneIn, 261, 0, 169.638f, 0.491f, -27.128f, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "door ceizak"),
+    ju::make(21, 0, 0, ju::kAnyState, nullptr, -1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::ZoneIn, 256, 0, 5.685f, 0.000f, -5.640f, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "door heartwings"),
+};
+
+inline constexpr ju::Step kSteps[] = {
+    // Blue Mage. An Empty Vessel. The quiz updates are the ten correct options, then 40, then end 50.
+    ju::make(16, 6, 5, 0, nullptr, -1, -1, -1, 0, 0, 0, ju::kLevelAdv, ju::kNoPre, 0, ms::Kind::Npc, 50, 16982297u, 65.616f, -6.000f, -78.222f, 60, 50, 0, 0, 0, 0, 0, 0, 0, ju::kQuiz, 0,
+             "blu quiz"),
+    ju::make(16, 6, 5, 1, "Quest[6][5]Prog", 0, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 50, 16982297u, 65.616f, -6.000f, -78.222f, 0, 0, 0, 0, 0, 0, 0, 0, 0, ju::kDayWait, 0,
+             "blu wait", "Quest[6][5]Timer"),
+    ju::make(16, 6, 5, 1, "Quest[6][5]Prog", 0, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 50, 16982297u, 65.616f, -6.000f, -78.222f, 65, 0, 0, 0, 0, 0, 0, 0, 0, ju::kDayDone, 0,
+             "blu hint", "Quest[6][5]Timer"),
+    ju::make(16, 6, 5, 1, "Quest[6][5]Prog", 1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 50, 16982297u, 65.616f, -6.000f, -78.222f, 67, 0, 576, 1, 0, 0, 0, 0, 0, 0, 0,
+             "blu tear", "Quest[6][5]Option", 1),
+    ju::make(16, 6, 5, 1, "Quest[6][5]Prog", 1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 50, 16982297u, 65.616f, -6.000f, -78.222f, 67, 0, 503, 1, 0, 0, 0, 0, 0, 0, 0,
+             "blu sunsand", "Quest[6][5]Option", 2),
+    ju::make(16, 6, 5, 1, "Quest[6][5]Prog", 1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 50, 16982297u, 65.616f, -6.000f, -78.222f, 67, 0, 553, 1, 0, 0, 0, 0, 0, 0, 0,
+             "blu stone", "Quest[6][5]Option", 3),
+    ju::make(16, 6, 5, 1, "Quest[6][5]Prog", 2, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Area, 68, 0, 380.000f, 0.000f, 340.000f, 3, 13, 0, 0, 0, 0, 576, 0, 0, 0, 0,
+             "blu yasfel tear", "Quest[6][5]Option", 1),
+    ju::make(16, 6, 5, 1, "Quest[6][5]Prog", 2, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Area, 68, 0, 380.000f, 0.000f, 340.000f, 3, 13, 0, 0, 0, 0, 503, 0, 0, 0, 0,
+             "blu yasfel sunsand", "Quest[6][5]Option", 2),
+    ju::make(16, 6, 5, 1, "Quest[6][5]Prog", 2, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Area, 68, 0, 380.000f, 0.000f, 340.000f, 3, 13, 0, 0, 0, 0, 553, 0, 0, 0, 0,
+             "blu yasfel stone", "Quest[6][5]Option", 3),
+
+    // Corsair. Luck of the Draw. No battlefield on this script.
+    ju::talk(17, 6, 6, 0, nullptr, -1, ju::kLevelAdv, ju::kNoPre, 0, 50, 16982264u, 75.225f, -6.000f, -137.203f, 547, 0, 0, "corsair accept"),
+    ju::talk(17, 6, 6, 1, "Quest[6][6]Prog", 1, 0, ju::kNoPre, 0, 50, 16982111u, 151.237f, -2.199f, -3.152f, 548, 0, 0, "corsair mafwahb"),
+    ju::talk(17, 6, 6, 1, "Quest[6][6]Prog", 2, 0, ju::kNoPre, 0, 54, 16999019u, 468.767f, -12.292f, 111.817f, 211, 0, 0, "corsair reef"),
+    ju::talk(17, 6, 6, 1, "Quest[6][6]Prog", 3, 0, ju::kNoPre, 0, 57, 17010918u, -61.516f, -9.905f, -138.676f, 2, 0, 0, "corsair hexagun"),
+    ju::make(17, 6, 6, 1, "Quest[6][6]Prog", 4, -1, -1, 791, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 57, 17010889u, -100.000f, -9.399f, -87.000f, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "corsair unlock"),
+
+    // Puppetmaster. No Strings Attached. Shamarhaan's option is what Iruki checks.
+    ju::make(18, 6, 7, 0, "Quest[6][7]Option", 0, -1, -1, 0, 0, 0, ju::kLevelAdv, ju::kNoPre, 0, ms::Kind::Npc, 235, 17739926u, -285.382f, -12.021f, -84.743f, 434, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "puppet shamarhaan"),
+    ju::make(18, 6, 7, 0, "Quest[6][7]Option", 1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 50, 16982325u, 101.329f, -5.999f, -29.042f, 260, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "puppet accept"),
+    ju::talk(18, 6, 7, 1, "Quest[6][7]Prog", 0, 0, ju::kNoPre, 0, 50, 16982161u, 34.325f, -7.804f, 57.511f, 262, 0, 0, "puppet ghatsad"),
+    ju::talk(18, 6, 7, 1, "Quest[6][7]Prog", 1, 0, ju::kNoPre, 0, 54, 16999052u, 457.128f, -8.249f, 60.795f, 214, 0, 0, "puppet automaton"),
+    ju::make(18, 6, 7, 1, "Quest[6][7]Prog", 2, -1, -1, 798, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 50, 16982161u, 34.325f, -7.804f, 57.511f, 264, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "puppet turn in"),
+    ju::make(18, 6, 7, 1, "Quest[6][7]Prog", 3, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 50, 16982161u, 34.325f, -7.804f, 57.511f, 0, 0, 0, 0, 0, 0, 0, 0, 0, ju::kDayWait, 0,
+             "puppet wait", "Quest[6][7]Timer"),
+    ju::make(18, 6, 7, 1, "Quest[6][7]Prog", 3, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 50, 16982161u, 34.325f, -7.804f, 57.511f, 265, 0, 0, 0, 0, 0, 0, 0, 0, ju::kDayDone, 0,
+             "puppet next day", "Quest[6][7]Timer"),
+    ju::talk(18, 6, 7, 1, "Quest[6][7]Prog", 4, 0, ju::kNoPre, 0, 50, 16982325u, 101.329f, -5.999f, -29.042f, 266, 0, 0, "puppet unlock"),
+
+    // Dancer. Lakeside Minuet. Valderotaux before Rhea's later cutscenes. The pebble is the key item.
+    ju::talk(19, 3, 95, 0, nullptr, -1, ju::kLevelAdv, ju::kNoPre, 0, 244, 17776826u, -54.045f, 0.000f, 100.996f, 10111, 1, 0, "dancer accept"),
+    ju::talk(19, 3, 95, 1, "Quest[3][95]Prog", 0, 0, ju::kNoPre, 0, 244, 17776827u, -56.220f, 0.000f, 101.805f, 10113, 0, 0, "dancer rhea"),
+    ju::talk(19, 3, 95, 1, "Quest[3][95]Prog", 1, 0, ju::kNoPre, 0, 230, 17719501u, 97.586f, 0.000f, 113.680f, 888, 0, 0, "dancer valderotaux"),
+    ju::talk(19, 3, 95, 1, "Quest[3][95]Prog", 2, 0, ju::kNoPre, 0, 244, 17776827u, -56.220f, 0.000f, 101.805f, 10115, 0, 0, "dancer rhea again"),
+    ju::make(19, 3, 95, 1, "Quest[3][95]Prog", 3, -1, -1, 0, 911, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 82, 17113885u, 97.459f, 6.416f, 442.635f, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "dancer pebble"),
+    ju::make(19, 3, 95, 1, nullptr, -1, -1, -1, 911, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 244, 17776826u, -54.045f, 0.000f, 100.996f, 10118, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "dancer unlock"),
+
+    // Scholar. A Little Knowledge. Three trades of 48 rolanberries, then 12 vellum, then a one-hour ability.
+    ju::talk(20, 7, 6, 0, nullptr, -1, ju::kLevelAdv, ju::kNoPre, 0, 175, 17494732u, 376.936f, -39.999f, 17.914f, 10, 0, 0, "scholar accept"),
+    ju::make(20, 7, 6, 1, "Quest[7][6]Prog", 0, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 171, 17478340u, 216.763f, -32.441f, -20.239f, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "scholar tucker", "Quest[7][6]Option", 0),
+    ju::make(20, 7, 6, 1, "Quest[7][6]Option", 1, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 171, 17478340u, 216.763f, -32.441f, -20.239f, 8, 0, 4365, 48, 0, 0, 0, 0, 0, 0, 0,
+             "scholar berries 1"),
+    ju::make(20, 7, 6, 1, "Quest[7][6]Option", 2, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 171, 17478340u, 216.763f, -32.441f, -20.239f, 10, 0, 4365, 48, 0, 0, 0, 0, 0, 0, 0,
+             "scholar berries 2"),
+    ju::make(20, 7, 6, 1, "Quest[7][6]Option", 3, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 171, 17478340u, 216.763f, -32.441f, -20.239f, 11, 0, 4365, 48, 0, 0, 0, 0, 0, 0, 0,
+             "scholar berries 3"),
+    ju::make(20, 7, 6, 1, "Quest[7][6]Prog", 0, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 175, 17494732u, 376.936f, -39.999f, 17.914f, 12, 0, 2550, 12, 0, 0, 0, 0, 0, 0, 0,
+             "scholar vellum", "Quest[7][6]Option", 4),
+    ju::talk(20, 7, 6, 1, "Quest[7][6]Prog", 1, 0, ju::kNoPre, 0, 175, 17494732u, 376.936f, -39.999f, 17.914f, 14, 0, 0, "scholar hour"),
+
+    // Geomancer. Dances with Luopans. Homeland soil, then the log, then /heal inside the locus.
+    ju::make(21, 9, 118, 0, "Quest[9][118]Declined", 0, -1, -1, 0, 0, 0, ju::kLevelAdv, ju::kNoPre, 0, ms::Kind::Npc, 256, 17825930u, 78.094f, 31.999f, 135.725f, 31, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "geomancer accept"),
+    ju::make(21, 9, 118, 0, "Quest[9][118]Declined", 1, -1, -1, 0, 0, 0, ju::kLevelAdv, ju::kNoPre, 0, ms::Kind::Npc, 256, 17825930u, 78.094f, 31.999f, 135.725f, 32, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "geomancer accept again"),
+    ju::make(21, 9, 118, 1, "Quest[9][118]Prog", 0, -1, -1, 0, 2278, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 102, 17195725u, 420.400f, 24.390f, 28.734f, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+             "sandoria soil"),
+    ju::make(21, 9, 118, 1, "Quest[9][118]Prog", 0, -1, -1, 0, 2278, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 108, 17220212u, 220.041f, 24.451f, 309.234f, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+             "bastok soil"),
+    ju::make(21, 9, 118, 1, "Quest[9][118]Prog", 0, -1, -1, 0, 2278, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 117, 17257122u, 90.846f, 40.444f, 339.803f, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+             "windurst soil"),
+    ju::make(21, 9, 118, 1, "Quest[9][118]Prog", 0, -1, -1, 2278, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 256, 17825930u, 78.094f, 31.999f, 135.725f, 34, 0, 703, 1, 0, 0, 0, 0, 0, 0, 0,
+             "geomancer log"),
+    ju::make(21, 9, 118, 1, "Quest[9][118]Prog", 0, -1, -1, 2290, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 261, 0, 357.819f, 0.000f, -250.201f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "luopan rest"),
+    ju::talk(21, 9, 118, 1, "Quest[9][118]Prog", 1, 0, ju::kNoPre, 0, 256, 17825930u, 78.094f, 31.999f, 135.725f, 36, 0, 0, "geomancer unlock"),
+
+    // Rune Fencer. Children of the Rune. Octavien's yaml position, then the petal, then the reward.
+    ju::make(22, 9, 119, 0, "RUN_COTR", 0, -1, -1, 0, 0, 0, ju::kLevelAdv, ju::kNoPre, 0, ms::Kind::Npc, 257, 17830004u, 2.444f, -11.439f, -16.595f, 23, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "rune accept"),
+    ju::make(22, 9, 119, 0, "RUN_COTR", 1, -1, -1, 0, 0, 0, ju::kLevelAdv, ju::kNoPre, 0, ms::Kind::Npc, 257, 17830004u, 2.444f, -11.439f, -16.595f, 24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "rune accept again"),
+    ju::make(22, 9, 119, 1, nullptr, -1, -1, -1, 0, 2279, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 260, 17842700u, 370.713f, 0.680f, 153.281f, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+             "rune petal"),
+    ju::make(22, 9, 119, 1, "RUN_COTR", -1, 3, -1, 2279, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 257, 17830004u, 2.444f, -11.439f, -16.595f, 26, 1, 0, 0, 0, 0, 0, 0, 0, ju::kUpdate, 0,
+             "rune reward"),
+    ju::make(22, 9, 119, 1, "RUN_COTR", 3, -1, -1, 0, 0, 0, 0, ju::kNoPre, 0, ms::Kind::Npc, 257, 17830004u, 2.444f, -11.439f, -16.595f, 29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             "rune reward again"),
+};
+
+} // namespace bots::jx

@@ -227,11 +227,20 @@ auto jobOpen(const CCharEntity* PChar, const uint8 job) -> bool
     return job > 0 && job < MAX_JOBTYPE && (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;
 }
 
-// PLD through SMN have rows in ju::kSteps. The seven after that, and the subjob quest, and the
-// limit breaks, do not. A pool bot is not walked by onJobUnlock either.
+// PLD through SMN have rows in ju::kSteps, and only a key bot walks them.
+// BLU through RUN have rows while JOB_UNLOCKS_EX is on and that expansion flag is on.
+// The subjob quest and the limit breaks do not.
 auto unlockHasRunner(const Bot& bot, const uint8 job) -> bool
 {
-    return job >= 7 && job <= 15 && endgameBot(bot);
+    if (job >= 7 && job <= 15)
+    {
+        return endgameBot(bot);
+    }
+    if (job >= 16 && job <= 22)
+    {
+        return jobUnlocksExOn() && expansionOpen(job) && exJobGate(bot);
+    }
+    return false;
 }
 
 auto stepDone(const CCharEntity* PChar, const GoalStep& step) -> bool
@@ -623,6 +632,15 @@ auto chooseGoal(Bot& bot, CCharEntity* PChar, const timer::time_point tick, cons
             blockStep(bot, step, "no source", bot.jobNext);
             continue;
         }
+        if (step.kind == GoalKind::Unlock && jobUnlocksExOn() && step.job >= 16 && step.job <= 22 && !expansionOpen(step.job))
+        {
+            if (!step.blockNoted)
+            {
+                ShowInfoFmt("bots: {} {} blocked ({})", bot.name, jobAbbr(step.job), expansionBlockReason(step.job));
+            }
+            blockStep(bot, step, expansionBlockReason(step.job), tick + std::chrono::hours(1));
+            continue;
+        }
         if (missingRunner(bot, step))
         {
             blockStep(bot, step, fmt::format("not built yet: {}", goalLabel(step)), tick + std::chrono::hours(1));
@@ -730,9 +748,13 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
             const auto jobLevel  = step.job < MAX_JOBTYPE ? PChar->jobs.job[step.job] : static_cast<uint8>(0);
             bot.goalSeek         = soloBelow > 0 && static_cast<uint32>(jobLevel) >= soloBelow;
         }
-        if (step.kind == GoalKind::Unlock && endgameBot(bot))
+        if (step.kind == GoalKind::Unlock)
         {
-            bot.jobWant = step.job;
+            const bool expansion = step.job >= 16 && step.job <= 22;
+            if (endgameBot(bot) || (expansion && jobUnlocksExOn() && exJobGate(bot) && expansionOpen(step.job)))
+            {
+                bot.jobWant = step.job;
+            }
         }
     }
 

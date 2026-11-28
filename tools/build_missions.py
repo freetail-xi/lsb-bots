@@ -657,8 +657,9 @@ def main() -> None:
     w("    float       x;")
     w("    float       y;")
     w("    float       z;")
-    w("    uint16_t    items[4];")
-    w("    uint8_t     counts[4];")
+    # Eight slots. A job-door trade writes six items into the fact at runtime.
+    w("    uint16_t    items[8];")
+    w("    uint8_t     counts[8];")
     w("    uint8_t     nItems;")
     w("    uint16_t    needKi;")
     w("    uint16_t    lackKi;")
