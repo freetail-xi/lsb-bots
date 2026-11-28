@@ -97,13 +97,12 @@ constexpr float kCasterDistance  = 15.0f; // casters keep about this far from th
 constexpr float kArcherDistance  = 9.0f;  // close enough for full ranged damage
 constexpr float kToTankDistance  = 4.0f;  // how close to the tank a bot runs when it pulls hate
 constexpr float kRaiseRange      = 18.0f; // a little inside casting range
+constexpr float kRestHealRange   = 20.0f; // same reach healingWanted uses; a hurt member further out does not stand the healer
 constexpr float kCampSpread      = 6.0f;  // how far from the camp spot bots stand
 constexpr float kEmoteNear       = 6.0f;  // an emote at nobody in particular is answered this close
 constexpr uint32 kEmoteChance    = 60;    // percent, for those
 constexpr float kCampHold        = 10.0f; // a monster further out than this from camp is waited for
 constexpr uint8 kHelpBelowHPP    = 40;    // unless whoever it's on is below this
-constexpr uint8 kFightRestMPP    = 30;    // a WHM or BLM below this rests mid-fight
-constexpr uint8 kFightResumeMPP  = 50;    // and a BLM gets back up to nuke at this
 constexpr float kWanderRadius    = 6.0f;
 constexpr float kThreatRange     = 40.0f; // how far away a monster attacking the party gets noticed
 constexpr float kHuntRange       = 30.0f; // how far a bot on its own looks for something to fight
@@ -131,7 +130,6 @@ constexpr auto  kSettleTime      = std::chrono::seconds(2); // the leader has st
 constexpr auto  kPlayerGoneGrace = std::chrono::seconds(20);
 constexpr auto  kLeaderAway      = std::chrono::seconds(60); // party leader on another map: wait, then leave
 constexpr uint32 kAttackKey      = 0x30000;
-constexpr uint32 kOutOfMPKey     = 0xB0000; // the mid-fight rest log, once a fight
 constexpr float  kPincerNear     = 3.0f;    // a pincerstone is clicked only with the leader this close to that stone
 
 // The bot think is running. travel() and follow() read it so an event gate does not walk the alliance twice.
@@ -374,8 +372,25 @@ void setSeeking(Bot& bot, PacketSystem& packets, const bool seeking)
     bot.seeking = seeking;
 }
 
+// One line for the stand that ends a sit whose rest line was logged. Cleared with the flag in setResting.
+void noteStand(Bot& bot, const CCharEntity* PChar, const std::string_view why)
+{
+    if (bot.restNoted && PChar != nullptr && !why.empty())
+    {
+        ShowInfoFmt("bots: {} stands ({})", PChar->getName(), why);
+    }
+}
+
 void setResting(Bot& bot, PacketSystem& packets, const bool resting)
 {
+    // Standing ends this sit, including a stand from a fight or a zone that never reached rest().
+    // A stand the server does itself (damage, talk, the sit packet) is cleared wherever the bot is found not resting.
+    if (!resting)
+    {
+        bot.restNoted = false;
+        bot.fightRest = false;
+    }
+
     // /heal is refused while engaged. Standing back up is still sent.
     if (resting)
     {
@@ -1241,26 +1256,177 @@ void keepRange(CCharEntity* PChar, CBattleEntity* PTarget, const float range, co
     }
 }
 
-// /heal when low and the leader has stopped, or whenever the leader sits down to /heal; stand up when full or the leader moves on.
-// Casters take every spare moment for a tick, missing anything at all; an avatar out would cancel it.
-// Tanks and damage dealers low on HP rest if it costs no TP (Signet working here, or none to lose) or nobody can cure them;
-// otherwise they ask the healer for a cure. Low on MP, they rest once their TP is gone. And whenever told to.
+// MP for a cure this job will actually cast. BLU heals with blue magic, not Cure.
+auto canPayHeal(CCharEntity* PChar) -> bool
+{
+    const auto pays = [&](const SpellID id)
+    {
+        const auto* PSpell = spell::GetSpell(id);
+        return PSpell != nullptr && spell::CanUseSpell(PChar, id) && PChar->health.mp >= PSpell->getMPCost();
+    };
+    if (PChar->GetMJob() == xi::Job::BLU)
+    {
+        return pays(SpellID::Magic_Fruit) || pays(SpellID::Wild_Carrot);
+    }
+    return pays(SpellID::Cure);
+}
+
+// No WHM, RDM, SCH, or GEO/WHM: the highest BLU is the healer the spec names. A player or bot ahead of a trust, then level.
+auto bluHealer(CCharEntity* PChar) -> CBattleEntity*
+{
+    if (PChar->PParty == nullptr || partyHealer(PChar) != nullptr)
+    {
+        return nullptr;
+    }
+    CBattleEntity* PBest = nullptr;
+    for (auto* PMember : withTrusts(PChar))
+    {
+        if (PMember->isDead() || PMember->getZone() != PChar->getZone() || PMember->GetMJob() != xi::Job::BLU)
+        {
+            continue;
+        }
+        // A player or bot ahead of a trust, then the higher level. Same tie-break partyHealer uses.
+        const bool better = PBest == nullptr || (PMember->objtype != TYPE_TRUST && PBest->objtype == TYPE_TRUST) ||
+                            ((PMember->objtype == TYPE_TRUST) == (PBest->objtype == TYPE_TRUST) && PMember->GetMLevel() > PBest->GetMLevel());
+        if (better)
+        {
+            PBest = PMember;
+        }
+    }
+    return PBest;
+}
+
+// 2: the healer the party leans on, including that BLU. 1: another WHM, RDM, SCH, GEO/WHM, or BLU, who still stands for
+// someone near death. 0: not a healer wake.
+auto wakeTier(CCharEntity* PChar) -> int
+{
+    if (PChar->PParty == nullptr)
+    {
+        return 0;
+    }
+    if (partyHealer(PChar) == PChar || bluHealer(PChar) == PChar)
+    {
+        return 2;
+    }
+    const auto job = PChar->GetMJob();
+    if (job == xi::Job::WHM || job == xi::Job::RDM || job == xi::Job::SCH || job == xi::Job::BLU ||
+        (job == xi::Job::GEO && PChar->GetSJob() == xi::Job::WHM))
+    {
+        return 1;
+    }
+    return 0;
+}
+
+// Someone this healer stands for. The one the party leans on stands below REST_HEALER_WAKE_PCT, for a cure that was
+// asked for, and (a WHM) for an ailment it can cleanse. Any other healer stands below kEmergencyHPP, the line act()
+// uses when it is not the party's cure. Not itself: its own HP comes back by staying down. A dead member counts only
+// when Raise can be cast now and they do not already have one pending. act() retries Raise every 15s, and a prompt
+// left unanswered keeps m_hasRaise set, so standing for that body would hold the healer up. Without the MP to heal,
+// standing would leave them up and never sitting.
+auto healWake(CCharEntity* PChar) -> CBattleEntity*
+{
+    const int tier = wakeTier(PChar);
+    if (tier == 0 || !canPayHeal(PChar))
+    {
+        return nullptr;
+    }
+
+    const auto canRaise = [&]()
+    {
+        for (const auto id : { SpellID::Raise, SpellID::Raise_II })
+        {
+            const auto* PSpell = spell::GetSpell(id);
+            if (PSpell != nullptr && spell::CanUseSpell(PChar, id) && PChar->health.mp >= PSpell->getMPCost())
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool raises = canRaise();
+    const auto line   = tier == 2 ? restHealerWakePct() : kEmergencyHPP;
+
+    CBattleEntity* PWorst = nullptr;
+    for (auto* PMember : withTrusts(PChar))
+    {
+        if (PMember == nullptr || PMember == PChar || PMember->getZone() != PChar->getZone() ||
+            distance(PChar->loc.p, PMember->loc.p) > kRestHealRange)
+        {
+            continue;
+        }
+        // deadToRaise skips a raise that is already pending. Party raises go through act(), which also requires
+        // a Raise they can cast, in this zone, and not at themselves.
+        bool wake = false;
+        if (PMember->isDead())
+        {
+            auto* PDead = dynamic_cast<CCharEntity*>(PMember);
+            wake        = PDead != nullptr && raises && PDead->m_hasRaise == 0;
+        }
+        else if (PMember->GetHPP() < line)
+        {
+            wake = true;
+        }
+        else if (tier == 2 && ((PMember->GetHPP() < 100 && askedForCure(PMember->id, timer::now())) || needsCleanse(PChar, PMember)))
+        {
+            wake = true;
+        }
+        if (!wake)
+        {
+            continue;
+        }
+        if (PWorst == nullptr || (PMember->isDead() && !PWorst->isDead()) ||
+            (PMember->isDead() == PWorst->isDead() && PMember->GetHPP() < PWorst->GetHPP()))
+        {
+            PWorst = PMember;
+        }
+    }
+    return PWorst;
+}
+
+// A live engaged mob is on someone in this party. A tick with no target of our own is not "out of combat" while this is true.
+auto partyFighting(CCharEntity* PChar) -> bool
+{
+    if (PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    bool on = false;
+    PChar->loc.zone->ForEachMob(
+        [&](CMobEntity* PMob)
+        {
+            on = on || (PMob->isAlive() && PMob->PAI != nullptr && PMob->PAI->IsEngaged() && inParty(PChar, PMob->GetBattleTarget()));
+        });
+    return on;
+}
+
+// /heal when MP is at or below REST_MP_PCT, or when HP is low, once the leader has stopped. Stand when both are full.
+// Casters used to sit whenever they were missing anything, which was a rest after every cast. That is gone.
+// An avatar out is not the caster shortcut. Tanks and damage dealers low on HP rest if it costs no TP (Signet working
+// here, or none to lose) or nobody can cure them; otherwise they ask the healer for a cure. Low on MP, they rest once
+// their TP is gone, except a caster, who sits for MP without waiting the TP out. And whenever told to.
+// Once down, stay down until HP and MP are full. The party's healer stands early for healWake. The leader walking off
+// still stands them so they can follow. A pull never reaches here. A fight is restInFight, and think returns before this.
 auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick) -> bool
 {
     const bool resting = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
+    if (!resting)
+    {
+        // The server dropped Healing without a stand from here. The next sit has to be able to log.
+        bot.restNoted = false;
+        bot.fightRest = false;
+    }
+    else if (bot.fightRest && (bot.foughtAt == timer::time_point{} || tick - bot.foughtAt >= kSettleTime) && !partyFighting(PChar))
+    {
+        // Really out of combat: no mob on the party, and the last fight tick has settled. A gap between one mob
+        // dying and the next (still on the party, or newer than the settle) keeps the in-fight sit until 50% MP.
+        bot.fightRest = false;
+    }
     const bool full    = PChar->GetHPP() == 100 && (PChar->GetMaxMP() == 0 || PChar->GetMPP() == 100);
     const bool caster  = (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
     const bool lowHP   = PChar->GetHPP() < kRestHPP;
-    const bool lowMP   = PChar->GetMaxMP() > 0 && PChar->GetMPP() < kRestMPP;
     const bool keepsTP = signetWorks(PChar) || PChar->health.tp == 0;
-    const bool healer  = PChar->PParty != nullptr && std::ranges::any_of(withTrusts(PChar),
-                                                                        [&](const CBattleEntity* PMember)
-                                                                        {
-                                                                            const auto job = PMember->GetMJob();
-                                                                            return PMember != PChar && !PMember->isDead() &&
-                                                                                   (job == xi::Job::WHM || job == xi::Job::RDM || job == xi::Job::SCH);
-                                                                        });
-    const bool low     = bot.restNow || (caster ? !full : (lowHP && (keepsTP || !healer)) || (lowMP && (PChar->health.tp == 0 || !healer)));
+    const bool healer  = healerBeside(PChar);
+    const bool low     = bot.restNow || wantsRest(PChar);
     if (full)
     {
         bot.restNow = false;
@@ -1270,7 +1436,7 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         askForCure(bot, tick);
     }
 
-    // Sitting down waits for the leader to stop; once down, the bot stays down until the leader actually walks off.
+    // Sitting down waits for the leader to stop. Once down, stay until full unless the leader walks off or a heal is due.
     bool settled       = true;
     bool near          = true;
     bool leaderResting = false;
@@ -1283,12 +1449,19 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         settled         = near && (camp || leaderResting || tick - bot.leaderMovedAt >= kSettleTime);
     }
 
-    // Healing comes before resting: spells can't be cast sitting down.
-    const bool heal = healingWanted(PChar);
+    auto* PWake = healWake(PChar);
     if (resting)
     {
-        if (full || !near || heal)
+        if (PWake != nullptr)
         {
+            noteStand(bot, PChar, fmt::format("healing {}", memberName(PWake)));
+            setResting(bot, packets, false);
+            return false;
+        }
+        if (full || !near)
+        {
+            // full is the spec's stand. The leader walking off is the other way a logged sit ends here.
+            noteStand(bot, PChar, full ? "full" : "leader");
             setResting(bot, packets, false);
             return false;
         }
@@ -1296,46 +1469,151 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
     }
 
     // Losing HP stands a resting character up, so a bot draining (Sublimation charging, poison) doesn't kneel into it.
+    // A member under the wake line needs the healer up, not sitting.
     const bool draining = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::SublimationActivated) || PChar->getMod(xi::Mod::REGEN_DOWN) > 0;
-    if ((low || (caster && leaderResting && !full)) && !heal && settled && !draining && canAct(PChar))
+    if (low && PWake == nullptr && settled && !draining && canAct(PChar))
     {
         // Still engaged, or still holding a target: /heal would be refused. Skip this tick.
+        // The party pulling or fighting is the same guard think already applied before calling rest.
         if (PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr)
         {
             return false;
         }
         PChar->PAI->PathFind->Clear();
         setResting(bot, packets, true);
+        // The camp packet is applied here. Log only once it stuck: rests (mp <n>%), whatever made them kneel.
+        if (!PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+        {
+            return true;
+        }
+        if (!bot.restNoted)
+        {
+            // Spec line, including a low-HP sit and an order. The MP is where they knelt.
+            ShowInfoFmt("bots: {} rests (mp {}%)", PChar->getName(), PChar->GetMPP());
+            bot.restNoted = true;
+        }
         return true;
     }
     return false;
 }
 
-// A White or Black Mage out of MP sits down mid-fight. It gets up to heal (WHM), once there's MP to nuke again (BLM),
-// to sleep an add it has the MP for, or when something starts hitting it.
-auto restInFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick) -> bool
+// The mob this bot is fighting, or any other live mob, is on this bot.
+auto targetedInFight(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
 {
+    if (PTarget != nullptr && PTarget->GetBattleTarget() == PChar)
+    {
+        return true;
+    }
+    if (PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    bool on = false;
+    PChar->loc.zone->ForEachMob(
+        [&](CMobEntity* PMob)
+        {
+            on = on || (PMob->isAlive() && PMob->PAI != nullptr && PMob->PAI->IsEngaged() && PMob->GetBattleTarget() == PChar);
+        });
+    return on;
+}
+
+// In a fight, a magic user with no pet out sits once MP drops below REST_FIGHT_MP_PCT and stays down until it reaches
+// REST_FIGHT_STAND_PCT. A pet's perpetuation cancels the MP tick, so an avatar stays up. The party's healer stands
+// sooner for healWake. A mob on this bot stands them too, an add they can sleep, and HP that is draining. Each of
+// those logs a stand. A sit that started between fights is kept only when MP is already under that line.
+// Out of a fight, rest() is unchanged (30% or less, then until full).
+auto restInFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEntity* PTarget) -> bool
+{
+    const bool resting = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
+    if (!resting)
+    {
+        // The server dropped Healing without a stand from here. The next sit has to be able to log.
+        bot.restNoted = false;
+        bot.fightRest = false;
+    }
+
     const auto job = PChar->GetMJob();
-    if (job != xi::Job::WHM && job != xi::Job::BLM)
+    if ((!isCaster(job) && job != xi::Job::RDM) || PChar->PPet != nullptr || PChar->GetMaxMP() == 0 || PTarget == nullptr)
     {
         return false;
     }
 
-    const bool resting  = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
-    const bool attacked = PTarget->GetBattleTarget() == PChar || chasedOffTank(PChar);
-    const bool wanted   = (job == xi::Job::WHM ? healingWanted(PChar) : PChar->GetMPP() >= kFightResumeMPP) || addNeedsSleep(PChar, PTarget);
+    const bool targeted = targetedInFight(PChar, PTarget);
+    const bool sleepAdd = addNeedsSleep(PChar, PTarget);
+    const auto mp       = PChar->GetMPP();
+    const auto sitAt    = restFightMpPct();
+    const auto standAt  = restFightStandPct();
+    const bool tapped   = mp < sitAt && mp < standAt;
+    auto*      PWake    = healWake(PChar);
+    const bool draining = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::SublimationActivated) || PChar->getMod(xi::Mod::REGEN_DOWN) > 0;
 
-    if (resting)
+    // A logged rest pairs with a stand. The fight recovery is mp, not full: they are not full, and this is not a heal.
+    const auto interrupt = [&]() -> const char*
     {
-        if (attacked || wanted || PChar->GetMPP() == 100)
+        if (targeted)
         {
+            return "targeted";
+        }
+        if (sleepAdd)
+        {
+            return "sleep";
+        }
+        if (draining)
+        {
+            return "draining";
+        }
+        return nullptr;
+    };
+
+    if (resting && bot.fightRest)
+    {
+        if (PWake != nullptr)
+        {
+            noteStand(bot, PChar, fmt::format("healing {}", memberName(PWake)));
+            setResting(bot, packets, false);
+            return false;
+        }
+        if (const char* why = interrupt())
+        {
+            noteStand(bot, PChar, why);
+            setResting(bot, packets, false);
+            return false;
+        }
+        if (mp >= standAt)
+        {
+            noteStand(bot, PChar, fmt::format("mp {}%", mp));
             setResting(bot, packets, false);
             return false;
         }
         return true;
     }
 
-    if (PChar->GetMPP() < kFightRestMPP && !attacked && !wanted && canAct(PChar))
+    if (resting)
+    {
+        // Sat down between fights. Someone already hurt: stand and say so. Otherwise a fight keeps the sit
+        // only when this bot is already tapped. Anything else stands them here, with a reason.
+        if (PWake != nullptr)
+        {
+            noteStand(bot, PChar, fmt::format("healing {}", memberName(PWake)));
+            setResting(bot, packets, false);
+            return false;
+        }
+        if (tapped && !targeted && !sleepAdd && !draining)
+        {
+            if (!bot.restNoted)
+            {
+                ShowInfoFmt("bots: {} rests (mp {}%)", PChar->getName(), mp);
+                bot.restNoted = true;
+            }
+            bot.fightRest = true;
+            return true;
+        }
+        noteStand(bot, PChar, interrupt() != nullptr ? interrupt() : "fight");
+        setResting(bot, packets, false);
+        return false;
+    }
+
+    if (tapped && !targeted && !sleepAdd && PWake == nullptr && !draining && canAct(PChar))
     {
         // The server refuses /heal while engaged. Disengage first; camp once that has landed.
         if (PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr)
@@ -1350,13 +1628,18 @@ auto restInFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEnt
             }
         }
 
-        if (throttle(bot, kOutOfMPKey, PTarget->id, std::chrono::minutes(5), tick))
-        {
-            ShowInfoFmt("bots: {} ({} {}) sits down at {}% MP fighting {} ({}% HP)", PChar->getName(), job == xi::Job::WHM ? "WHM" : "BLM", PChar->GetMLevel(),
-                        PChar->GetMPP(), PTarget->getName(), PTarget->GetHPP());
-        }
         PChar->PAI->PathFind->Clear();
         setResting(bot, packets, true);
+        if (!PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+        {
+            return true;
+        }
+        if (!bot.restNoted)
+        {
+            ShowInfoFmt("bots: {} rests (mp {}%)", PChar->getName(), mp);
+            bot.restNoted = true;
+        }
+        bot.fightRest = true;
         return true;
     }
     return false;
@@ -6743,8 +7026,8 @@ auto inspect(const Bot& bot) -> std::vector<std::string>
         lines.push_back(pullStatus(PChar));
     }
     lines.push_back(hateStatus(PChar, PTarget));
-    lines.push_back(fmt::format("Heal wanted: {}; rests below {}% HP / {}% MP{}", healingWanted(PChar) ? "yes" : "no", kRestHPP, kRestMPP,
-                                isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM ? ", and at every chance (caster)" : ""));
+    lines.push_back(fmt::format("Heal wanted: {}; rests below {}% HP or at or below {}% MP; in a fight, below {}% until {}%",
+                                healingWanted(PChar) ? "yes" : "no", kRestHPP, restMpPct(), restFightMpPct(), restFightStandPct()));
     return lines;
 }
 
@@ -7378,6 +7661,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     lootPassCensus(tick);
     eventCensus(tick);
     auto* PChar = bot.entity();
+
+    // Damage, talk, or the sit packet can drop Healing without setResting. Clear the sit marks or the next kneel logs nothing.
+    if (PChar->StatusEffectContainer == nullptr || !PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+    {
+        bot.restNoted = false;
+        bot.fightRest = false;
+    }
 
     // Only chat and join requests are read; drop the rest without clearPacketList, which also resets the spawn lists.
     std::optional<std::pair<uint32, uint16>> joinRequest;
@@ -8521,6 +8811,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
             {
+                noteStand(bot, PChar, "zone");
                 setResting(bot, packets, false);
             }
             // A camp on another map is that process's recruit. Zoning at it here would repeat every tick.
@@ -8770,9 +9061,17 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         bot.foughtAt = tick;
 
-        if (restInFight(bot, packets, PChar, PTarget, tick))
+        if (restInFight(bot, packets, PChar, PTarget))
         {
             return;
+        }
+
+        // restInFight did not keep the sit. Stand before camp-hold: that branch casts, and Healing refuses the spell.
+        // A sit it already ended has cleared restNoted, so this line is only the one it left kneeling.
+        if (PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+        {
+            noteStand(bot, PChar, "fight");
+            setResting(bot, packets, false);
         }
 
         // Camped: a monster still on its way in is waited for, not met. The tank opens on it from here.
@@ -8815,11 +9114,6 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             PChar->PAI->PathFind->LookAt(PTarget->loc.p);
             act(bot, packets, PTarget, false, tick);
             return;
-        }
-
-        if (PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
-        {
-            setResting(bot, packets, false);
         }
 
         // Casters and archers hit by a link run to the tank too; melee keep swinging while the tank grabs it.
@@ -8886,12 +9180,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     const bool travelling = PGuide != nullptr && !campSpot(PChar) && (tick - bot.leaderMovedAt < kSettleTime ||
                                                   distance(PChar->loc.p, PGuide->loc.p) > kFollowDistance + 3.0f || PGuide->getZone() != PChar->getZone());
 
-    if (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)) || rest(bot, packets, PChar, PLeader, tick))
+    // A kneel refuses cures. act() used to return true on that refusal, so rest() never stood them.
+    // While Healing, rest() decides; the cast waits until the stand has landed.
+    const bool healing = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
+    const bool busy    = !healing && (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)));
+    if (busy || rest(bot, packets, PChar, PLeader, tick))
     {
         if (bot.gather && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
         {
             stopGather(bot, packets, tick, "resting");
         }
+        return;
+    }
+    if (healing)
+    {
         return;
     }
 
