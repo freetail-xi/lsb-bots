@@ -280,7 +280,7 @@ auto planGear(const xi::Job job, const uint8 level, const uint8 race, const uint
                 bestSkill          = rank;
                 bestWeapon         = score;
                 plan[SLOT_MAIN]    = id;
-                twoHanded          = PWeapon->isTwoHanded();
+                twoHanded          = PWeapon->isTwoHanded() || PWeapon->isHandToHand();
             }
             continue;
         }
@@ -358,6 +358,7 @@ auto planGear(const xi::Job job, const uint8 level, const uint8 race, const uint
         }
     }
 
+    // A shield does not stay on with a two-handed weapon, hand-to-hand, or an empty main hand.
     if (twoHanded || plan[SLOT_MAIN] == 0)
     {
         plan[SLOT_SUB] = 0;
@@ -1151,7 +1152,7 @@ void markJobChange(Bot& bot, CCharEntity* PChar)
     const auto played = static_cast<int32>(timer::count_seconds(PChar->GetPlayTime(true)));
     PChar->setCharVar("bot-job-play", played);
     charutils::SavePlayTime(PChar);
-    bot.regear    = true;
+    askRegear(bot, "job", static_cast<uint16>(PChar->GetMJob()));
     bot.wearCheck = true;
     bot.skipIds.clear();
     bot.bareRanged = false;
@@ -1530,6 +1531,86 @@ auto preferSkills(const xi::Job job, xi::SkillType* out, const uint8 cap) -> uin
     return n;
 }
 
+// A refused equip is skipped for this long, then the piece can be tried again. Not forever, and not the next tick.
+constexpr auto kWearNoteFor = std::chrono::minutes(5);
+
+auto wearNotedLive(const Bot& bot, const uint16 id, const timer::time_point now) -> bool
+{
+    if (id == 0)
+    {
+        return false;
+    }
+    for (std::size_t i = 0; i < kWearNoted; ++i)
+    {
+        if (bot.wearNoted[i] == id && bot.wearNotedAt[i] != timer::time_point{} && now < bot.wearNotedAt[i])
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void rememberWearNote(Bot& bot, const uint16 id, const timer::time_point now)
+{
+    if (id == 0)
+    {
+        return;
+    }
+    const auto until = now + kWearNoteFor;
+    int        slot  = -1;
+    for (std::size_t i = 0; i < kWearNoted; ++i)
+    {
+        const bool live = bot.wearNoted[i] != 0 && bot.wearNotedAt[i] != timer::time_point{} && now < bot.wearNotedAt[i];
+        if (live && bot.wearNoted[i] == id)
+        {
+            bot.wearNotedAt[i] = until;
+            return;
+        }
+        if (!live && slot < 0)
+        {
+            slot = static_cast<int>(i);
+        }
+    }
+    if (slot < 0)
+    {
+        slot = 0;
+        for (std::size_t i = 1; i < kWearNoted; ++i)
+        {
+            if (bot.wearNotedAt[i] < bot.wearNotedAt[static_cast<std::size_t>(slot)])
+            {
+                slot = static_cast<int>(i);
+            }
+        }
+    }
+    bot.wearNoted[static_cast<std::size_t>(slot)]   = id;
+    bot.wearNotedAt[static_cast<std::size_t>(slot)] = until;
+}
+
+void forgetWearNote(Bot& bot, const uint16 id)
+{
+    if (id == 0)
+    {
+        return;
+    }
+    for (std::size_t i = 0; i < kWearNoted; ++i)
+    {
+        if (bot.wearNoted[i] == id)
+        {
+            bot.wearNoted[i]   = 0;
+            bot.wearNotedAt[i] = {};
+        }
+    }
+}
+
+void clearWearNotes(Bot& bot)
+{
+    for (std::size_t i = 0; i < kWearNoted; ++i)
+    {
+        bot.wearNoted[i]   = 0;
+        bot.wearNotedAt[i] = {};
+    }
+}
+
 } // namespace
 
 // The piece a buy trip asks for: the first slot in the same plan prepare equips, skipping ammo.
@@ -1581,7 +1662,9 @@ void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out)
 
 void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 {
-    tickprof::Span span(tickprof::Part::Gear);
+    // Wear, not Gear. The upkeep caller already opens a Wear span; the same part is counted once.
+    // A purchase calls this on its own, and that time stays out of the vendor-scan bucket.
+    tickprof::Span span(tickprof::Part::Wear);
     if (!playerItemsOn() || PChar == nullptr || PChar->loc.zone == nullptr || PChar->status != xi::Status::Normal || PChar->isDead() ||
         PChar->isInEvent() || PChar->requestedZoneChange || bot.fishing)
     {
@@ -1601,6 +1684,18 @@ void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     const auto job   = PChar->GetMJob();
     const auto level = PChar->GetMLevel();
     const auto race  = PChar->look.race;
+    // A refusal is remembered for this job and this main hand, and only until its timer.
+    // Changing either makes every noted piece worth another try.
+    const auto* PMainNow = PChar->getEquip(SLOT_MAIN);
+    const auto  mainNow  = PMainNow != nullptr ? PMainNow->getID() : static_cast<uint16>(0);
+    const auto  jobNow   = static_cast<uint8>(job);
+    const auto  now      = timer::now();
+    if (bot.wearNotedJob != jobNow || bot.wearNotedMain != mainNow)
+    {
+        bot.wearNotedJob  = jobNow;
+        bot.wearNotedMain = mainNow;
+        clearWearNotes(bot);
+    }
     uint16     plan[16]{};
     playerPlan(bot, PChar, plan);
     // A piece the plan did not ask for, and one held for a trade or an auction, stays in the bag.
@@ -1681,6 +1776,10 @@ void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         forEachGearSlot(PChar, [&](const xi::Container bag, const uint8 at, CItem* PItem)
         {
             const auto* PEquip = PItem != nullptr ? dynamic_cast<const CItemEquipment*>(PItem) : nullptr;
+            if (PItem != nullptr && wearNotedLive(bot, PItem->getID(), now))
+            {
+                return;
+            }
             if (PItem != nullptr && PItem->getID() != plan[slot] && heldBack(PItem))
             {
                 return;
@@ -1714,17 +1813,74 @@ void wearOwned(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         {
             continue;
         }
-        const auto* PBefore = PChar->getEquip(static_cast<SLOTTYPE>(slot));
-        auto        packet  = makePacket<GP_CLI_COMMAND_EQUIP_SET>();
-        auto*       gear    = packet->as<GP_CLI_COMMAND_EQUIP_SET>();
+        const auto id = PBest->getID();
+        // Already logged, and the wait has not run out. Sending again was the shield line every half second.
+        if (wearNotedLive(bot, id, now))
+        {
+            continue;
+        }
+        const auto* PWorn = PChar->getEquip(static_cast<SLOTTYPE>(slot));
+        if (PWorn != nullptr && PWorn->getID() == id)
+        {
+            forgetWearNote(bot, id);
+            continue;
+        }
+        // EquipArmor takes the main hand off for a shield when that hand is two-handed or hand-to-hand,
+        // or refuses the shield after clearing the slot. Either way the next pass puts the weapon back.
+        if (slot == SLOT_SUB)
+        {
+            if (const auto* PMain = dynamic_cast<const CItemWeapon*>(PChar->getEquip(SLOT_MAIN));
+                PMain != nullptr && (PMain->isTwoHanded() || PMain->isHandToHand()))
+            {
+                rememberWearNote(bot, id, now);
+                ShowInfoFmt("bots: {} leaves {} off ({})", bot.name, prettyName(PBest->getName()),
+                            PMain->isTwoHanded() ? "two-handed weapon" : "hand-to-hand");
+                continue;
+            }
+        }
+        auto  packet = makePacket<GP_CLI_COMMAND_EQUIP_SET>();
+        auto* gear   = packet->as<GP_CLI_COMMAND_EQUIP_SET>();
         gear->PropertyItemIndex = fromSlot;
         gear->EquipKind         = slot;
         gear->Category          = static_cast<uint8>(fromBag);
         send(bot, packets, *packet);
-        if (PChar->getEquip(static_cast<SLOTTYPE>(slot)) != PBefore)
+        const auto* PAfter = PChar->getEquip(static_cast<SLOTTYPE>(slot));
+        if (PAfter != nullptr && PAfter->getID() == id)
         {
+            forgetWearNote(bot, id);
             changed = true;
             ShowInfoFmt("bots: {} equips {}", bot.name, prettyName(PBest->getName()));
+        }
+        else
+        {
+            rememberWearNote(bot, id, now);
+            const char* why = "refused";
+            if ((PBest->getJobs() & (1u << (static_cast<uint8>(job) - 1))) == 0)
+            {
+                why = "job";
+            }
+            else if ((PBest->getEquipSlotId() & (1u << slot)) == 0)
+            {
+                why = "slot";
+            }
+            ShowInfoFmt("bots: {} leaves {} off ({})", bot.name, prettyName(PBest->getName()), why);
+        }
+        if (slot == SLOT_MAIN)
+        {
+            const auto* PMainAfter = PChar->getEquip(SLOT_MAIN);
+            const auto  afterId    = PMainAfter != nullptr ? PMainAfter->getID() : static_cast<uint16>(0);
+            // A shield skipped for the previous weapon is tried with this one in the sub pass
+            // just below. A refusal of the weapon just sent stays noted.
+            if (afterId != bot.wearNotedMain)
+            {
+                const auto refused = afterId == id ? static_cast<uint16>(0) : id;
+                bot.wearNotedMain  = afterId;
+                clearWearNotes(bot);
+                if (refused != 0)
+                {
+                    rememberWearNote(bot, refused, now);
+                }
+            }
         }
     }
     if (changed)
@@ -1879,6 +2035,32 @@ void prepare(Bot& bot, sol::state& lua)
             script += fmt::format("if not p:hasLearnedAbility({0}) then p:addLearnedAbility({0}) end\n", roll);
         }
     }
+    // The plan can name a shield while the piece that will actually go in the main hand is two-handed:
+    // the plan's sword is not in the bag, and the bag's weapon is. Equipping the shield takes that
+    // weapon off, holdForWeapon asks again, and prepare runs every tick.
+    if (playerItemsOn())
+    {
+        auto mainId = plan[SLOT_MAIN];
+        if (mainId == 0 || charutils::getItemCount(PChar, mainId) == 0)
+        {
+            if (const auto owned = ownedForSlot(PChar, SLOT_MAIN); owned != 0)
+            {
+                mainId = owned;
+            }
+        }
+        if (mainId == 0)
+        {
+            if (const auto* PWorn = PChar->getEquip(SLOT_MAIN); PWorn != nullptr && mainPieceOk(PChar, PWorn))
+            {
+                mainId = PWorn->getID();
+            }
+        }
+        const auto* PMain = mainId != 0 ? xi::items::lookup<CItemWeapon>(mainId) : nullptr;
+        if (PMain == nullptr || PMain->getDelay() == 0 || PMain->isTwoHanded() || PMain->isHandToHand())
+        {
+            plan[SLOT_SUB] = 0;
+        }
+    }
     for (uint8 slot = 0; slot < plan.size(); ++slot)
     {
         // A fishing trip put a rod and bait in these slots. Swapping them back here would delete the rod.
@@ -1953,6 +2135,7 @@ void prepare(Bot& bot, sol::state& lua)
         const sol::error err = result;
         ShowErrorFmt("bots: preparing {} failed: {}", bot.name, err.what());
     }
+    bot.preparedLevel = PChar->GetMLevel();
 }
 
 // New loot lands in its own slot: the server does not merge it into a partial stack, a client's sort does
@@ -2551,8 +2734,13 @@ void noteBareWeapon(Bot& bot, CCharEntity* PChar, const char* reason, const time
 auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (!playerItemsOn() || PChar == nullptr || bot.citizen || PChar->PParty == nullptr || PChar->loc.zone == nullptr ||
-        !inTownOrHome(PChar) || fightsUnarmed(PChar->GetMJob()) || mainWeaponReady(PChar))
+        !inTownOrHome(PChar))
     {
+        return false;
+    }
+    if (fightsUnarmed(PChar->GetMJob()) || mainWeaponReady(PChar))
+    {
+        clearWeaponRegear(bot);
         return false;
     }
     if (bot.shop)
@@ -2564,9 +2752,10 @@ auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         }
         releaseShop(bot);
     }
-    if (ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel()) != 0)
+    // In the bag. One prepare puts it on. The same id is not asked again when that equip does not stay.
+    if (const auto owned = ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel()); owned != 0)
     {
-        bot.regear = true;
+        askRegear(bot, "weapon", owned);
         return false;
     }
     if (tick < bot.weaponTryAt)
@@ -2608,6 +2797,7 @@ auto holdForWeapon(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     }
     if (mainWeaponReady(PChar))
     {
+        clearWeaponRegear(bot);
         // The scroll comes before cheap armour, including one this purse cannot pay for yet.
         // shopSmallPurse is what buys it. The answer is cached for a minute.
         if (scrollHoldsArmour(bot, PChar, tick))
@@ -2639,10 +2829,17 @@ auto holdForWeapon(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
         }
         return bot.toStarter;
     }
-    // The piece is in the bag. prepare equips it on the next tick, before another hunt.
-    if (ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel()) != 0)
+    // The piece is in the bag but not in the hand. Hold, so Solo is not started and stopped for
+    // "no weapon" every tick, and a bot invite is not declined. The ask itself waits on weaponTryAt.
+    if (const auto owned = ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel()); owned != 0)
     {
-        bot.regear = true;
+        const bool asked = bot.regearWhy != nullptr && bot.regearKey == owned && std::string_view(bot.regearWhy) == "weapon";
+        if (asked && tick < bot.weaponTryAt)
+        {
+            return true;
+        }
+        askRegear(bot, "weapon", owned);
+        bot.weaponTryAt = tick + std::chrono::minutes(1);
         return true;
     }
     // Already asked. The clock spaces the next try. Selling, gathering, and hunting still run.
