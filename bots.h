@@ -1941,6 +1941,8 @@ auto claimBot(uint32 charId) -> bool;            // owner_port, only when nobody
 void releaseBot(uint32 charId);                  // owner_port back to 0; no-op when not split
 auto noteHandoff(uint32 charId, xi::ZoneId zone, uint16 toPort) -> bool;
 void queueHandoff(uint32 charId, xi::ZoneId zone, const position_t& pos);
+// The zone pass may still hold this character: a warp or a zone change in the last two ticks, or a deferred logout.
+auto zonePassHolds(uint32 charId) -> bool;
 auto takeHandoffs() -> std::vector<Handoff>;
 void expireHandoffs();                           // 60s with nobody picking the row up: session deleted, back to the pool
 auto listArrivals() -> std::vector<Arrival>;

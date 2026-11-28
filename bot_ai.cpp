@@ -8208,6 +8208,12 @@ void travel(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, co
         const auto toPort = zonePort(dest);
         if (toPort != 0 && toPort != mapPort())
         {
+            // The handoff waits while the zone pass may still hold them. Writing the new coordinates
+            // now would leave this zone saved at the other map's position until that wait ends.
+            if (zonePassHolds(PChar->id))
+            {
+                return;
+            }
             // An errand and an activity do not reverse each other's zone change inside a minute.
             // A refused swap is not a hop: counting it here is a false zone loop.
             if (moveSwapHeld(PChar, dest, source))

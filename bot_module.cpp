@@ -758,8 +758,17 @@ auto bots::lfmLine(const CCharEntity* PChar, const uint8 center) -> std::string
     return fmt::format("LFM {}-{}, need {}", lo, hi, listed);
 }
 
+class BotModule;
+
+namespace
+{
+BotModule* gModule = nullptr;
+} // namespace
+
 class BotModule : public CPPModule
 {
+    friend auto bots::zonePassHolds(uint32 charId) -> bool;
+
     // Why a bot is waiting to log out. The save runs in drainLogouts, not at the moment it was decided.
     enum class LogoutWhy : uint8
     {
@@ -791,6 +800,7 @@ class BotModule : public CPPModule
 
     void OnInit() override
     {
+        gModule  = this;
         enabled_ = settings::get<bool>("bots.ENABLED");
         if (!enabled_)
         {
@@ -921,6 +931,12 @@ class BotModule : public CPPModule
                                                  });
 
         if (it == online_.end() || it->entity() == nullptr)
+        {
+            return false;
+        }
+
+        // Shutdown is set and think will not accept. Leaving now would break the party for an invite that never lands.
+        if (leaving(*it))
         {
             return false;
         }
@@ -3006,7 +3022,8 @@ class BotModule : public CPPModule
     };
 
     // True when m_charsToChangeZone may still hold this character. handoff() frees in the same call,
-    // so it waits until none of these are set.
+    // so it waits until none of these are set. HomePoint can clear requestedWarp and leave the pointer
+    // until the next zone pass, so a warp last seen within two ticks still holds, the same window as a zone change.
     auto zonePassHolds(const bots::Bot& bot, const timer::time_point now) const -> bool
     {
         if (bot.leaving || releaseAfterZone_.contains(bot.charId))
@@ -3030,6 +3047,11 @@ class BotModule : public CPPModule
         {
             return true;
         }
+        const auto warp = warpAt_.find(bot.charId);
+        if (warp != warpAt_.end() && now - warp->second <= 2 * kLogicUpdateInterval)
+        {
+            return true;
+        }
         const auto seen = zoneSeen_.find(bot.charId);
         return seen != zoneSeen_.end() && seen->second.changed != timer::time_point{} &&
                now - seen->second.changed <= 2 * kLogicUpdateInterval;
@@ -3042,6 +3064,11 @@ class BotModule : public CPPModule
         {
             live.insert(bot.charId);
             auto* PChar = bot.entity();
+            // Last tick the flag was set. After HomePoint clears it, zonePassHolds keeps the two-tick window.
+            if (PChar != nullptr && PChar->requestedWarp != WarpRequest::None)
+            {
+                warpAt_[bot.charId] = now;
+            }
             if (PChar == nullptr || PChar->loc.zone == nullptr)
             {
                 continue;
@@ -3060,6 +3087,7 @@ class BotModule : public CPPModule
             }
         }
         std::erase_if(zoneSeen_, [&](const auto& item) { return !live.contains(item.first); });
+        std::erase_if(warpAt_, [&](const auto& item) { return !live.contains(item.first); });
     }
 
     // The destination map logs this bot back in. The session row stays, pointed at that map, so the
@@ -3457,7 +3485,7 @@ class BotModule : public CPPModule
     }
 
     // Party bookkeeping, session row, and the free. keepRecruit was decided before Shutdown cleared PParty.
-    // The log counts whoever still has a character.
+    // The log counts whoever still has a character and is not waiting on the zone pass.
     void finishLogout(bots::Bot& bot, const bool keepRecruit, const uint32 partyId)
     {
         auto* PChar = bot.entity();
@@ -3479,7 +3507,7 @@ class BotModule : public CPPModule
             bot.session->PChar.reset();
         }
 
-        const auto stillOn = std::ranges::count_if(online_, [](const bots::Bot& other) { return other.entity() != nullptr; });
+        const auto stillOn = std::ranges::count_if(online_, [this](const bots::Bot& other) { return other.entity() != nullptr && !leaving(other); });
         ShowInfoFmt("bots: {} logged out ({} online)", bot.name, stillOn);
     }
 
@@ -3712,7 +3740,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             const auto roster = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-            if (isFree(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
+            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
             {
                 free.push_back(&bot);
             }
@@ -3727,9 +3755,12 @@ class BotModule : public CPPModule
         std::vector<std::string> names;
         for (auto* bot : free)
         {
-            names.push_back(bot->name);
             // resting_ is set when the save runs. Until then the bot is still online, so login will not pick them.
-            enqueueLogout(*bot, LogoutWhy::Rotate, false, false);
+            // A bot already waiting is not named: enqueueLogout refuses them, and the reply would claim a logout that did not queue.
+            if (enqueueLogout(*bot, LogoutWhy::Rotate, false, false))
+            {
+                names.push_back(bot->name);
+            }
         }
 
         nextLogin_ = timer::now();
@@ -3813,6 +3844,7 @@ class BotModule : public CPPModule
     // Character is out of the think loop but not freed: the zone tick still has the pointer.
     std::map<uint32, HeldLogout>        releaseAfterZone_;
     std::map<uint32, ZoneSeen>          zoneSeen_;
+    std::map<uint32, timer::time_point> warpAt_; // last tick requestedWarp was set; the hold outlives the flag by two ticks
     std::map<uint32, timer::time_point> handoffWait_;
     std::size_t                     drainTarget_{};
     std::array<std::size_t, 5>       sideTarget_{};
@@ -3822,5 +3854,19 @@ class BotModule : public CPPModule
     timer::time_point               drainBegan_{};
     std::size_t                     drainDone_{};
 };
+
+auto bots::zonePassHolds(const uint32 charId) -> bool
+{
+    if (gModule == nullptr)
+    {
+        return false;
+    }
+    const auto bot = std::ranges::find_if(gModule->online_, [&](const bots::Bot& candidate) { return candidate.charId == charId; });
+    if (bot == gModule->online_.end())
+    {
+        return false;
+    }
+    return gModule->zonePassHolds(*bot, timer::now());
+}
 
 REGISTER_CPP_MODULE(BotModule);

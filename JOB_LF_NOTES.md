@@ -86,7 +86,7 @@ Mob action-queue timers capture the mob, not the player (`mob_controller.cpp:199
 
 ### Handoff — do not free while the zone pass may still hold the character
 
-`takeHandoffs` calls `handoff`, and `handoff` frees the character in that call (`removeCharFromZone`, then `PChar.reset()`). That free has the same shape as the soak crash when it runs while the zone pass has the pointer in `m_charsToChangeZone`. A handoff does not mark Shutdown and does not rewrite party rows. If the bot has a zone change or a warp requested, status Disappear or Shutdown, a pending zone change, a deferred logout, or changed zone within the last two ticks, the row is requeued for a few seconds. When none of those are set, `handoff` runs as it did before this job. See Review fixes (round 3).
+`takeHandoffs` calls `handoff`, and `handoff` frees the character in that call (`removeCharFromZone`, then `PChar.reset()`). That free has the same shape as the soak crash when it runs while the zone pass has the pointer in `m_charsToChangeZone`. A handoff does not mark Shutdown and does not rewrite party rows. If the bot has a zone change or a warp requested, status Disappear or Shutdown, a pending zone change, a deferred logout, changed zone within the last two ticks, or had `requestedWarp` set within the last two ticks, the row is requeued for a few seconds. When none of those are set, `handoff` runs as it did before this job. See Review fixes (round 3) and Review fixes (round 4).
 
 ## Review fixes
 
@@ -110,3 +110,11 @@ This replaces the handoff in item 6 above. Logout deferral is unchanged.
 3. Gone with that: there is no held handoff whose destination can change while the port stays on the old map.
 4. Fixed: the party snapshot and its write-back are gone, so a handoff no longer puts members back who left during a wait.
 5. Fixed: a bot waiting on a deferred logout is skipped by formParties, egMaintain's form, recruit, and refill, keyAllianceTick, the harem invite and hunt-leader check, sendDueInvites, askSeekers, the lotter pick behind setLootBots, retryCohortPearl, handleChat, chatter, and deliverChat. The endgame roster count still sees them, so that short wait does not disband the run.
+
+## Review fixes (round 4)
+
+1. Fixed: `noteZones` records the tick `requestedWarp` was last set, and `zonePassHolds` keeps holding for two logic ticks after that flag clears, the same window as a zone change. A handoff no longer frees a character HomePoint left in `m_charsToChangeZone`.
+2. Fixed: `travel` checks `zonePassHolds` before it writes `loc.p` and `loc.destination` for a cross-map destination. While the zone pass may still hold the character, the old position stays and the trip is tried again later.
+3. Fixed: `OnIncomingPacket` returns before `leaveParty` or `leaveAlliance` when the bot is waiting on a deferred logout.
+4. Fixed: `rotate` skips bots that are already leaving, and names a bot only when `enqueueLogout` accepts it.
+5. Fixed: the logged-out online count skips bots that are still waiting on a deferred logout.
