@@ -257,3 +257,49 @@ inline constexpr Rainbow kRainbows[] = {
 };
 
 } // namespace bots::ju
+
+// The Old Lady and Elder Memories. One character does one of them. The rows do not write the quest:
+// Vera's and Isacio's scripts do, from the talk and the trade. Prog -1 is the accept.
+namespace bots::sq
+{
+
+constexpr uint8_t  kLog      = 4;
+constexpr uint8_t  kOldLady  = 10; // otherAreas.THE_OLD_LADY
+constexpr uint8_t  kElder    = 24; // otherAreas.ELDER_MEMORIES
+constexpr uint8_t  kAvailable = 0;
+constexpr uint8_t  kAccepted  = 1;
+constexpr int16_t  kAccept    = -1;
+constexpr uint16_t kBuburimu  = 118;
+constexpr uint16_t kValkurm   = 103;
+
+struct Row
+{
+    uint8_t     which; // 0 The Old Lady, 1 Elder Memories
+    uint8_t     status;
+    int16_t     prog;
+    uint16_t    zone;
+    uint32_t    npc;
+    float       x;
+    float       y;
+    float       z;
+    uint16_t    csid;
+    uint32_t    option;
+    uint16_t    item; // 0 on the accept. One of these is traded, never granted
+    uint16_t    zonePrefer; // farm this zone when a drop is loaded there
+    const char* name;
+};
+
+inline constexpr Row kSteps[] = {
+    // The Old Lady. Vera, Mhaura. Option 40 accepts. Prog 0, 1, 2 are the three trades. CS 137 calls unlockJob(0).
+    { 0, kAvailable, kAccept, 249, 17797156u, -53.022f, -3.913f, 17.223f, 131, 40, 0, 0, "The Old Lady" },
+    { 0, kAccepted, 0, 249, 17797156u, -53.022f, -3.913f, 17.223f, 135, 0, 542, kBuburimu, "The Old Lady" },
+    { 0, kAccepted, 1, 249, 17797156u, -53.022f, -3.913f, 17.223f, 136, 0, 541, kBuburimu, "The Old Lady" },
+    { 0, kAccepted, 2, 249, 17797156u, -53.022f, -3.913f, 17.223f, 137, 0, 540, kBuburimu, "The Old Lady" },
+    // Elder Memories. Isacio, Selbina. Same shape. CS 117 calls unlockJob(0).
+    { 1, kAvailable, kAccept, 248, 17793058u, -58.083f, -0.894f, -46.438f, 111, 40, 0, 0, "Elder Memories" },
+    { 1, kAccepted, 0, 248, 17793058u, -58.083f, -0.894f, -46.438f, 115, 0, 538, kValkurm, "Elder Memories" },
+    { 1, kAccepted, 1, 248, 17793058u, -58.083f, -0.894f, -46.438f, 116, 0, 537, kValkurm, "Elder Memories" },
+    { 1, kAccepted, 2, 248, 17793058u, -58.083f, -0.894f, -46.438f, 117, 0, 539, kValkurm, "Elder Memories" },
+};
+
+} // namespace bots::sq
