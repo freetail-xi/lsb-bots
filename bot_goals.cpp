@@ -228,10 +228,18 @@ auto jobOpen(const CCharEntity* PChar, const uint8 job) -> bool
 }
 
 // PLD through SMN have rows in ju::kSteps. The seven after that, and the subjob quest, and the
-// limit breaks, do not. A pool bot is not walked by onJobUnlock either.
+// limit breaks, do not. A pool bot walks those rows while POOL_ERRANDS is on, except beastmaster.
 auto unlockHasRunner(const Bot& bot, const uint8 job) -> bool
 {
-    return job >= 7 && job <= 15 && endgameBot(bot);
+    if (job < 7 || job > 15)
+    {
+        return false;
+    }
+    if (endgameBot(bot))
+    {
+        return true;
+    }
+    return poolErrandBot(bot) && job != kBstJob;
 }
 
 auto stepDone(const CCharEntity* PChar, const GoalStep& step) -> bool
@@ -729,7 +737,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
             const auto jobLevel  = step.job < MAX_JOBTYPE ? PChar->jobs.job[step.job] : static_cast<uint8>(0);
             bot.goalSeek         = soloBelow > 0 && static_cast<uint32>(jobLevel) >= soloBelow;
         }
-        if (step.kind == GoalKind::Unlock && endgameBot(bot))
+        if (step.kind == GoalKind::Unlock && unlockHasRunner(bot, step.job))
         {
             bot.jobWant = step.job;
         }
@@ -740,7 +748,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         const bool want = bot.goalAppetite >= 2 || earlyMissions(PChar);
         if (want)
         {
-            if (endgameBot(bot))
+            if (endgameBot(bot) || poolErrandBot(bot))
             {
                 bot.goalMission = true;
             }
@@ -750,7 +758,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
             }
         }
     }
-    if (bot.goalSteer && !endgameBot(bot))
+    if (bot.goalSteer && !endgameBot(bot) && !poolErrandBot(bot))
     {
         const auto slots = freeSlots(PChar);
         if (slots >= 0 && slots < 5)

@@ -2437,6 +2437,7 @@ class BotModule : public CPPModule
         bot.citizen = bots::citizenIds(pool_).contains(entry->charId);
         if (const auto pooled = std::ranges::find(pool_, entry->charId, &bots::PoolEntry::charId); pooled != pool_.end())
         {
+            bot.cohort   = pooled->cohort;
             bot.keyBot   = pooled->keyBot;
             bot.jpBot    = pooled->cohort == 2;
             bot.windyBot = pooled->cohort == 3;

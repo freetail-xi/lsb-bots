@@ -1,5 +1,5 @@
 //
-// Key bots earn inventory the way a player does.
+// Key bots earn inventory the way a player does. A pool bot does the same while POOL_ERRANDS is on.
 //
 //   Bluffnix in Lower Jeuno (scripts/quests/jeuno/helpers.lua). A talk on event 43 with
 //   option 0 starts the Gobbiebag quest. A trade of the four pieces, or one Goblin Stew 880,
@@ -32,6 +32,7 @@
 #include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iterator>
 #include <string>
@@ -654,6 +655,41 @@ auto runTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     trip.playerAt = {};
 
+    // A trade already sent, or a cutscene already open, has to finish. A later arrival must not freeze it.
+    if (poolErrandBot(bot) && !trip.acted && !PChar->isInEvent())
+    {
+        const auto place = npcQueuePlace(PChar, trip.at);
+        if (place > 0)
+        {
+            if (trip.queueSince == timer::time_point{})
+            {
+                trip.queueSince = tick;
+            }
+            else if (tick - trip.queueSince >= kPlayerWait)
+            {
+                release(bot);
+                bot.bagNext = tick + kPlayerWait;
+                return false;
+            }
+            const auto shown = static_cast<uint8>(std::min(place, 255));
+            if (!trip.queueLogged || trip.queueAt != shown)
+            {
+                trip.queueLogged = true;
+                trip.queueAt     = shown;
+                const char* name = "Bluffnix";
+                if (const auto* entity = PChar->GetEntity(trip.targid, TYPE_NPC); entity != nullptr && entity->id == trip.npcId && !entity->getName().empty())
+                {
+                    name = entity->getName().c_str();
+                }
+                ShowInfoFmt("bots: {} waits for {} (queue {})", bot.name, name, place);
+            }
+            return true;
+        }
+        trip.queueLogged = false;
+        trip.queueAt     = 0;
+        trip.queueSince  = {};
+    }
+
     if (!trip.acted)
     {
         const bool trade = trip.phase == BagPhase::Trade;
@@ -768,7 +804,7 @@ auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool with
         bot.bagSeek = 0;
         return false;
     }
-    if (!endgameBot(bot) || bot.citizen)
+    if (bot.citizen || (!endgameBot(bot) && !poolErrandBot(bot)))
     {
         if (bot.bag)
         {
@@ -833,6 +869,10 @@ auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool with
     }
 
     if (withRealPlayer || busy(bot, PChar))
+    {
+        return false;
+    }
+    if (!bot.bag && poolStagger(bot, tick))
     {
         return false;
     }

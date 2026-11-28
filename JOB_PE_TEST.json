@@ -1,0 +1,28 @@
+{
+  "name": "pool errands",
+  "note": "Before the run: POOL_ERRANDS on, or FRESH_START which forces it. MISSIONS on. One pool bot (key_bot 0), not a citizen, nation San d'Oria, level 12, not in a party, appetite not none. The first errand waits up to 120 seconds from char id. A second bot on the same mission fact can log the queue line; with only one bot that step is allowed to time out. Gobbiebag is a separate watch: PLAYER_BAGS on, inventory still 30, Jeuno fame rank 1, and MISSIONS off so the mission trip is not holding the tick. With POOL_ERRANDS and FRESH_START both off there is no '(pool) starts mission' line.",
+  "vars": {},
+  "steps": [
+    {
+      "name": "a pool bot starts a nation mission",
+      "do": "server_log",
+      "expect": "bots: .+ \\(pool\\) starts mission (sandoria|bastok|windurst) [0-9]+",
+      "timeout": 900,
+      "on_fail": "stop"
+    },
+    {
+      "name": "a pool bot waits at the mission npc",
+      "do": "server_log",
+      "expect": "bots: .+ waits for .+ \\(queue [0-9]+\\)",
+      "timeout": 900,
+      "on_fail": "continue"
+    },
+    {
+      "name": "a pool bot accepts Gobbiebag or waits on the turn-in",
+      "do": "server_log",
+      "expect": "bots: .+ bag quest (accepted The Gobbiebag|complete The Gobbiebag|waits: .+)",
+      "timeout": 900,
+      "on_fail": "continue"
+    }
+  ]
+}

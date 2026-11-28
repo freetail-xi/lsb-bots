@@ -1990,8 +1990,9 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
         const bool mainOpen = (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;
         if (!mainOpen)
         {
-            // A pool bot stays on a job it already has. A key bot earns this one by its quest.
-            if (endgameBot(bot) && !bot.citizen)
+            // A pool bot stays on a job it already has, unless POOL_ERRANDS is on and the quest exists.
+            // Beastmaster is left to its own job. A key bot earns any locked job by its quest.
+            if (!bot.citizen && (endgameBot(bot) || (poolErrandBot(bot) && job != kBstJob && job >= 7 && job <= 15)))
             {
                 bot.jobWant = job;
             }
