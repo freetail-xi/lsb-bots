@@ -226,6 +226,10 @@ struct RideRun
     bool              boarded{};
     timer::time_point talked{};
     uint8             tries{}; // ticket and exit talks. kServiceTries drops the hop
+    uint32            missCycle{static_cast<uint32>(-1)}; // vanadiel cycle already logged as a miss
+    uint32            waitCycle{static_cast<uint32>(-1)}; // cycle whose hold the bot has reached
+    bool              waitedBefore{}; // at the hold before departAt in waitCycle
+    bool              wasInBerth{};   // stood inside the cuboid before the ship left
 };
 
 // The paid hop in `at`. Menu is waiting on the event hook to send the teleport option.
@@ -287,6 +291,9 @@ struct Walk
     bool                    pastOut{};      // already asked to leave a [S] zone on this walk
     timer::time_point       holdFallback{};
     xi::ZoneId              holdZone{};
+    uint16                  deckZone{}; // voyage zone this walk is waiting out; 0 when not aboard without a ride hop
+    timer::time_point       deckSince{}; // when deckZone was first set
+    bool                    deckGaveUp{}; // the voyage cap elapsed; the old fallback may run
 };
 
 // Counted per trip. dropRoute keeps it so the next zone of the same trip still counts.
@@ -2067,6 +2074,8 @@ const ExitDef kExits[] = {
     { 17, 102, 14, 1, 0.044f, -119.249f, 360.028f, 340.082f, 19.103f, -59.979f, "Radiant_Aureole", "spire exit" },
     { 21, 117, 14, 1, 0.062f, -119.249f, -359.975f, 179.92f, 35.15f, 260.137f, "Radiant_Aureole", "spire exit" },
     { 23, 9, 15, 1, -0.074f, -119.249f, -359.957f, -379.947f, 48.045f, 334.059f, "Radiant_Aureole", "spire exit" },
+    // Heaven's Tower has no zone line. Area 1 plays event 41 and setPos into Windurst Walls.
+    { 242, 239, 41, 0, 0.0f, 0.0f, -34.0f, 0.0f, -17.0f, 135.0f, "", "heavens tower" },
 };
 
 // Elshimo. No zone line reaches Quon or Mindartia. The Kazham airship is the bridge.
@@ -2163,6 +2172,129 @@ auto inBoardWindow(const RideDef& ride) -> bool
     const auto now  = earth_time::vanadiel_timestamp();
     const auto into = (now - ride.offset) % ride.every;
     return into >= ride.dockStart && into < ride.departAt;
+}
+
+// Dock cuboid from the zone script. TransportDepart boards whoever is inside it.
+// Y is the slab a player stands in. The ship model sits on the ceiling, outside the box.
+struct DockBox
+{
+    uint32 boundary{};
+    float  x0{};
+    float  y0{};
+    float  z0{};
+    float  x1{};
+    float  y1{};
+    float  z1{};
+    float  rot{};
+};
+
+auto dockBox(const RideDef& ride) -> std::optional<DockBox>
+{
+    const auto box = [](const uint32 id, const float x0, const float y0, const float z0, const float x1, const float y1, const float z1, const float rot = 0.f) -> DockBox
+    {
+        return DockBox{ id, x0, y0, z0, x1, y1, z1, rot };
+    };
+    switch (ride.from)
+    {
+        case 248:
+            return box(485, -2.9f, -6.6f, -77.7f, 19.6f, 0.1f, -59.5f);
+        case 249:
+            return box(493, -12.7f, -6.6f, -16.4f, 9.8f, 0.1f, 1.8f);
+        case 50:
+            return ride.to == 249 ? box(569, -32.9f, -3.2f, -162.2f, -10.4f, 3.5f, -144.0f)
+                                  : box(570, 10.4f, -3.2f, 144.0f, 32.9f, 3.5f, 162.2f);
+        case 53:
+            return box(571, -8.9f, -3.2f, -122.2f, 13.6f, 3.5f, -104.0f);
+        case 232:
+            return box(369, 3.9f, -5.3f, 40.1f, 36.1f, 0.5f, 68.2f);
+        case 236:
+            return box(315, -40.3f, 3.1f, -93.4f, -12.3f, 8.9f, -61.2f);
+        case 240:
+            return box(416, 235.43f, -6.8f, 53.05f, 263.51f, -1.0f, 85.3f, -2.3562f);
+        case 250:
+            return box(512, -7.9f, -6.8f, 16.0f, 20.2f, -1.0f, 48.3f);
+        case 246:
+            if (ride.to == 232)
+            {
+                return box(474, -84.1f, 7.1f, 113.1f, -51.9f, 12.9f, 141.2f);
+            }
+            if (ride.to == 236)
+            {
+                return box(475, -86.1f, 7.1f, -141.2f, -53.9f, 12.9f, -113.1f);
+            }
+            if (ride.to == 240)
+            {
+                return box(476, -22.1f, 7.1f, -141.2f, 10.1f, 12.9f, -113.1f);
+            }
+            return box(477, -20.1f, 7.1f, 113.1f, 12.1f, 12.9f, 141.2f);
+        default:
+            return std::nullopt;
+    }
+}
+
+// Same test as CCuboidTriggerArea::isPointInside, including the Windurst berth rotation.
+auto pointInDock(const DockBox& box, float x, float y, float z) -> bool
+{
+    if (box.rot != 0.f)
+    {
+        const float xc = (box.x0 + box.x1) * 0.5f;
+        const float zc = (box.z0 + box.z1) * 0.5f;
+        const float dx = x - xc;
+        const float dz = z - zc;
+        const float c  = std::cos(box.rot);
+        const float s  = std::sin(box.rot);
+        x              = xc + dx * c + dz * s;
+        z              = zc + dz * c - dx * s;
+    }
+    return box.x0 <= x && box.y0 <= y && box.z0 <= z && box.x1 >= x && box.y1 >= y && box.z1 >= z;
+}
+
+// True when the walked point is inside the berth. Y is not written: the stand is the dock
+// floor just under the cuboid lid, and a forced height sinks the bot into the pier.
+// The flag is not set here. onTriggerAreaEnter alone skips Lua, and CheckTriggerAreas then
+// runs the leave. Clearing ZoningIn lets that tick enter and fire Lua.
+auto claimDock(CCharEntity* PChar, const DockBox& box) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (PChar->GetLocalVar("ZoningIn") > 0)
+    {
+        PChar->SetLocalVar("ZoningIn", 0);
+    }
+    return pointInDock(box, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
+}
+
+auto onAnyVoyage(const uint16 zone) -> bool
+{
+    for (const auto& ride : kRides)
+    {
+        if (zone == ride.voyage || (ride.voyageAlt != 0 && zone == ride.voyageAlt))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// How long a bot with no ride hop may stand on a deck before the old fallback runs.
+// Three crossings of whichever ship uses this zone.
+auto deckWaitLimit(const uint16 zone) -> std::chrono::seconds
+{
+    uint32 sec = 0;
+    for (const auto& ride : kRides)
+    {
+        if (zone == ride.voyage || (ride.voyageAlt != 0 && zone == ride.voyageAlt))
+        {
+            sec = std::max(sec, ride.voyageSec);
+        }
+    }
+    if (sec == 0)
+    {
+        sec = 960;
+    }
+    return std::chrono::seconds(static_cast<std::chrono::seconds::rep>(sec * 3));
 }
 
 auto chainHasService(const Search& search, const uint16 node) -> bool
@@ -3834,15 +3966,68 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
             walk.progressOn = false;
             return RouteMove::Moving;
         }
-        // The Middle Delkfutt porter is a cuboid about a yalm tall. Stop on the point, not four yalms short.
-        const auto near = 1.0f;
-        if (distance(PChar->loc.p, exitStand, true) > near)
+        // The Middle Delkfutt porter is a cuboid one yalm tall. Heaven's Tower exit is two yalms across.
+        // guardWalk stops on its mesh point. A flat 0.4 against (0, -34) never saw that point, so the
+        // tower stayed an instant hop. 0.9 covers the cuboid. The porter stays a flat 1 yalm check.
+        const auto near = ex->from == 242 ? 0.9f : 1.0f;
+        bool       atExit = distance(PChar->loc.p, exitStand, true) <= near;
+        if (!atExit && ex->from == 242)
+        {
+            if (progressStalled(walk, PChar, exitStand, tick))
+            {
+                return doFallback(walk, PChar, "no progress");
+            }
+            const auto goal = guardWalk(PChar, exitStand, near, tick, ex->name);
+            if (goal.take == WalkTake::Stop)
+            {
+                return missHop();
+            }
+            // Arrived when standing on the point the walk actually aimed at.
+            if (goal.take == WalkTake::Goal && distance(PChar->loc.p, goal.point) <= near)
+            {
+                atExit = true;
+            }
+            else
+            {
+                const auto toward = goal.take == WalkTake::Goal ? goal.point : exitStand;
+                moveToward(PChar, toward, near, tick);
+                return RouteMove::Moving;
+            }
+        }
+        if (!atExit)
         {
             if (const auto stepped = stepToward(exitStand, near, ex->name))
             {
                 return *stepped;
             }
             return missHop();
+        }
+        if (ex->from == 157 || ex->from == 242)
+        {
+            const float yLo = ex->from == 157 ? -50.f : -1.f;
+            const float yHi = ex->from == 157 ? -49.f : 1.f;
+            if (PChar->loc.p.y < yLo || PChar->loc.p.y > yHi)
+            {
+                const float gap = PChar->loc.p.y < yLo ? yLo - PChar->loc.p.y : PChar->loc.p.y - yHi;
+                // Same x/z on another floor. Pulling Y would skip the tower.
+                if (gap > 2.f)
+                {
+                    return missHop();
+                }
+                PChar->loc.p.y = (yLo + yHi) * 0.5f;
+                PChar->updatemask |= UPDATE_POS;
+            }
+            // The mesh point can sit just outside the 2x2 cuboid. x/z only; Y was walked.
+            if (ex->from == 242 && (std::fabs(PChar->loc.p.x) > 1.f || PChar->loc.p.z < -35.f || PChar->loc.p.z > -33.f))
+            {
+                PChar->loc.p.x = exitStand.x;
+                PChar->loc.p.z = exitStand.z;
+                PChar->updatemask |= UPDATE_POS;
+            }
+            if (PChar->GetLocalVar("ZoningIn") > 0)
+            {
+                PChar->SetLocalVar("ZoningIn", 0);
+            }
         }
         // Already inside the cuboid: onTriggerAreaEnter does not fire again. Leave after two waits.
         if (walk.ride.talked == timer::time_point{})
@@ -3948,6 +4133,49 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     const bool waitOutside = ride->from == 249 && !inBoardWindow(*ride);
     const auto dock        = placed(ride->dx, ride->dy, ride->dz);
     const auto hold        = waitOutside ? placed(ride->sx, ride->sy, ride->sz) : dock;
+    uint32     into        = 0;
+    uint32     cycle       = 0;
+    if (ride->every != 0)
+    {
+        const auto now = earth_time::vanadiel_timestamp();
+        into           = (now - ride->offset) % ride->every;
+        cycle          = now - into;
+        if (walk.ride.waitCycle != cycle)
+        {
+            walk.ride.waitCycle    = cycle;
+            walk.ride.waitedBefore = false;
+            walk.ride.wasInBerth   = false;
+        }
+    }
+    // Mhaura's waitOutside is true for the whole miss window, and the bot then walks off the berth.
+    // The log still has to run, once, and only for a bot that was already waiting before departAt.
+    const auto logMiss = [&]()
+    {
+        if (ride->every == 0 || !walk.ride.waitedBefore || PChar->requestedZoneChange)
+        {
+            return;
+        }
+        if (into < ride->departAt + 5 || into >= ride->departAt + 25 || walk.ride.missCycle == cycle)
+        {
+            return;
+        }
+        const bool boarding = PChar->isInEvent() && PChar->currentEvent != nullptr && PChar->currentEvent->eventId == ride->boardEvent;
+        if (boarding)
+        {
+            return;
+        }
+        walk.ride.missCycle = cycle;
+        const char* why     = "boarding did not start";
+        if (PChar->isInEvent())
+        {
+            why = "in an event";
+        }
+        else if (!walk.ride.wasInBerth)
+        {
+            why = "not in the boarding area";
+        }
+        ShowInfoFmt("bots: {} missed the {} ({})", PChar->getName(), ride->name, why);
+    };
     if (walk.ride.phase != RidePhase::Waiting)
     {
         if (!walk.announced || walk.ride.phase == RidePhase::ToTicket)
@@ -3964,6 +4192,7 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     if (distance(PChar->loc.p, hold, true) > kLineStand)
     {
         walk.ride.phase = RidePhase::ToDock;
+        logMiss();
         if (const auto stepped = stepToward(hold, kLineStand, ride->name))
         {
             return *stepped;
@@ -3978,6 +4207,29 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     walk.ride.phase = RidePhase::Waiting;
     walk.progressOn = false;
     stand(PChar);
+    if (ride->every != 0 && into < ride->departAt)
+    {
+        walk.ride.waitedBefore = true;
+    }
+    // Mhaura stands off the shared berth until this boat's window. The other boat must not take them.
+    bool inBerth = false;
+    if (!waitOutside)
+    {
+        // CheckTriggerAreas ignores the berth for the whole wait if zone-in never cleared.
+        if (PChar->GetLocalVar("ZoningIn") > 0)
+        {
+            PChar->SetLocalVar("ZoningIn", 0);
+        }
+        if (const auto box = dockBox(*ride))
+        {
+            inBerth = claimDock(PChar, *box);
+        }
+    }
+    if (inBerth && ride->every != 0 && into < ride->departAt + 5)
+    {
+        walk.ride.wasInBerth = true;
+    }
+    logMiss();
     return RouteMove::Moving;
 }
 
@@ -4223,6 +4475,44 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     {
         walk.tripWhat = std::string(what);
     }
+    // A ferry, airship, or pirate deck has no zone line. Wait for the landing instead of an instant hop.
+    // A ride hop that is already current still boards through runService.
+    {
+        const auto here   = static_cast<uint16>(PChar->getZone());
+        const bool riding = walk.at < walk.hops.size() && walk.hops[walk.at].kind == HopKind::Ride;
+        if (!onAnyVoyage(here))
+        {
+            if (walk.deckZone != 0 && !walk.deckGaveUp)
+            {
+                ShowInfoFmt("bots: {} lands in {}", PChar->getName(), zoneLabel(PChar->getZone()));
+            }
+            walk.deckZone   = 0;
+            walk.deckSince  = {};
+            walk.deckGaveUp = false;
+        }
+        else if (!riding)
+        {
+            if (walk.deckZone != here || walk.deckSince == timer::time_point{})
+            {
+                walk.deckZone   = here;
+                walk.deckSince  = tick;
+                walk.deckGaveUp = false;
+            }
+            // A few voyage lengths, then the hop cap and the rest-of-trip fallback run again.
+            if (!walk.deckGaveUp && tick - walk.deckSince < deckWaitLimit(here))
+            {
+                walk.search.reset();
+                walk.hops.clear();
+                walk.at         = 0;
+                walk.announced  = false;
+                walk.started    = {};
+                walk.progressOn = false;
+                stand(PChar);
+                return RouteMove::Moving;
+            }
+            walk.deckGaveUp = true;
+        }
+    }
     if (walk.holdFallback != timer::time_point{} && tick < walk.holdFallback && PChar->getZone() == walk.holdZone)
     {
         return RouteMove::Moving;
@@ -4310,6 +4600,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         {
             if (PChar->getZone() == planned.warp.to)
             {
+                if (planned.kind == HopKind::Ride && walk.ride.boarded)
+                {
+                    ShowInfoFmt("bots: {} lands in {}", PChar->getName(), zoneLabel(PChar->getZone()));
+                }
                 ++walk.at;
                 walk.announced = false;
                 walk.refusals  = 0;
