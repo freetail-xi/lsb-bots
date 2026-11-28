@@ -620,6 +620,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         return PlanResult::Pending;
     }
 
+    tickprof::Span routeSpan(tickprof::Part::Route);
     const bool rental = rentalChocobo(PChar);
     const auto cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
     const auto tie    = walk.search->warps ? static_cast<float>(moveTieSeconds()) : 0.0f;
@@ -924,12 +925,30 @@ auto tryCross(CCharEntity* PChar, const Edge& hop) -> Cross
     }
 
     // The same fields GP_CLI_COMMAND_MAPRECT writes on a normal line. A bot has no client to send that packet.
+    // nextSpawnPosition is the zone line's landing. A bad y there is what SendToZone writes into chars.
+    position_t landed    = line->nextSpawnPosition();
+    auto       dest      = line->destinationZoneId;
+    const auto asked     = dest;
+    const bool landingOk = charsPosOk(landed);
+    const bool kept      = keepPosition(PChar, landed, dest, "zone line");
+    // A bad landing can be replaced with a home point, and dest with that home zone. The walk
+    // would then believe the bot arrived on hop.to. Refuse the line instead.
+    if (!landingOk || !kept || dest != asked)
+    {
+        // Once per character per line. The walk steps back and replans onto the same line.
+        static std::set<std::pair<uint32, std::string>> seen;
+        if (seen.emplace(PChar->id, hop.tag).second)
+        {
+            ShowInfoFmt("bots: {} zone line {} refused (bad position)", PChar->getName(), hop.tag);
+        }
+        return Cross::No;
+    }
     stand(PChar);
     PChar->ClearTrusts();
     PChar->status              = xi::Status::Disappear;
     PChar->loc.boundary        = 0;
-    PChar->loc.destination     = line->destinationZoneId;
-    PChar->loc.p               = line->nextSpawnPosition();
+    PChar->loc.destination     = dest;
+    PChar->loc.p               = landed;
     PChar->requestedZoneChange = true;
     charutils::SavePrevZoneLineID(PChar, line->zoneLineId);
     if (PChar->shouldPetPersistThroughZoning())

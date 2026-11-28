@@ -316,7 +316,7 @@ auto findAdd(CCharEntity* PChar, CBattleEntity* PTarget, std::size_t* groupSize 
     auto*                       PTank    = mainTank(PChar);
     const auto*                 PTanking = PTank != nullptr ? PTank->GetBattleTarget() : nullptr;
     std::vector<CBattleEntity*> adds;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (!PMob->isAlive() || !PMob->PAI->IsEngaged() || PMob == PTarget || PMob == PTanking || PMob->GetBattleTarget() == nullptr ||
@@ -1336,7 +1336,7 @@ auto desperate(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
     }
 
     int awake = 0;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone, 
         [&](CMobEntity* POther)
         {
             auto* PVictim = POther->GetBattleTarget();
@@ -1748,7 +1748,7 @@ auto pets(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::
 auto strayMonster(CCharEntity* PChar) -> CBattleEntity*
 {
     CBattleEntity* PNearest = nullptr;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone, 
         [&](CMobEntity* PMob)
         {
             auto* PVictim = PMob->GetBattleTarget();
@@ -2100,7 +2100,7 @@ auto chasedOffTank(CCharEntity* PChar) -> bool
     }
 
     bool chased = false;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone, 
         [&](CMobEntity* PMob)
         {
             chased = chased || (PMob->isAlive() && PMob->PAI->IsEngaged() && PMob->GetBattleTarget() == PChar && !beingPulled(PChar, PMob) && !asleep(PMob));

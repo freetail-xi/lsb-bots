@@ -9,6 +9,7 @@
 #pragma once
 
 #include "common/cbasetypes.h"
+#include "common/database.h"
 #include "common/mmo.h"
 #include "common/settings.h"
 #include "common/timer.h"
@@ -20,6 +21,7 @@
 #include "map/lua/luautils.h"
 #include "map/packets/basic.h"
 
+#include <algorithm>
 #include <cctype>
 #include <deque>
 #include <map>
@@ -28,6 +30,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 class CBaseEntity;
@@ -56,6 +59,276 @@ auto settingOr(const std::string_view key, const T def) -> T
         return def;
     }
     return settings::get<T>(key);
+}
+
+// TICK_PROFILE (default false). One bool checked per span, and a steady-clock read only while the
+// switch is on, so a profiled tick stays under 1% and an unprofiled tick does not take the clock.
+namespace tickprof
+{
+
+enum class Part : uint8_t
+{
+    Idle,
+    Mob,
+    Path,
+    Route,
+    Settle,
+    Party,
+    Db,
+};
+
+struct Ms
+{
+    double idle{};
+    double mob{};
+    double path{};
+    double route{};
+    double settle{};
+    double party{};
+    double db{};
+};
+
+struct Totals
+{
+    int64 idle{};
+    int64 mob{};
+    int64 path{};
+    int64 route{};
+    int64 settle{};
+    int64 party{};
+    int64 db{};
+};
+
+inline bool    on = false;
+inline Totals& totals()
+{
+    static Totals held;
+    return held;
+}
+
+inline void setOn(const bool enabled)
+{
+    on = enabled;
+}
+
+inline void add(const Part part, const int64 ns)
+{
+    auto& held = totals();
+    switch (part)
+    {
+        case Part::Idle:
+            held.idle += ns;
+            break;
+        case Part::Mob:
+            held.mob += ns;
+            break;
+        case Part::Path:
+            held.path += ns;
+            break;
+        case Part::Route:
+            held.route += ns;
+            break;
+        case Part::Settle:
+            held.settle += ns;
+            break;
+        case Part::Party:
+            held.party += ns;
+            break;
+        case Part::Db:
+            held.db += ns;
+            break;
+    }
+}
+
+inline void reset()
+{
+    totals() = {};
+}
+
+// Milliseconds per tick over the minute that was just logged. Clears the counters.
+inline auto takeMs(const int64 ticks) -> Ms
+{
+    const auto scale = 1.0e6 * static_cast<double>(std::max<int64>(1, ticks));
+    const auto ms    = [&](const int64 ns) { return static_cast<double>(ns) / scale; };
+    const auto held  = totals();
+    reset();
+    return Ms{ ms(held.idle), ms(held.mob), ms(held.path), ms(held.route), ms(held.settle), ms(held.party), ms(held.db) };
+}
+
+inline auto clock() -> std::chrono::steady_clock::time_point
+{
+    if (!on)
+    {
+        return {};
+    }
+    return std::chrono::steady_clock::now();
+}
+
+inline void addSince(const Part part, const std::chrono::steady_clock::time_point start)
+{
+    if (!on || start == std::chrono::steady_clock::time_point{})
+    {
+        return;
+    }
+    add(part, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+// Wall time already inside some other section. An idle think subtracts this so a party span
+// that itself contains a path span is not counted again as idle. No clock read while off.
+struct Cover
+{
+    int                                   depth = 0;
+    std::chrono::steady_clock::time_point start{};
+    int64                                 ns = 0;
+};
+
+inline auto cover() -> Cover&
+{
+    static Cover held;
+    return held;
+}
+
+inline void coverEnter()
+{
+    if (!on)
+    {
+        return;
+    }
+    auto& held = cover();
+    if (held.depth++ == 0)
+    {
+        held.start = std::chrono::steady_clock::now();
+    }
+}
+
+inline void coverLeave()
+{
+    auto& held = cover();
+    if (held.depth == 0)
+    {
+        return;
+    }
+    if (--held.depth == 0 && held.start != std::chrono::steady_clock::time_point{})
+    {
+        held.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - held.start).count();
+    }
+}
+
+inline auto coverNs() -> int64
+{
+    return cover().ns;
+}
+
+// Idle think time that is not already in another section. `coveredAt` is coverNs() at the start.
+inline void addIdleSince(const std::chrono::steady_clock::time_point start, const int64 coveredAt)
+{
+    if (!on || start == std::chrono::steady_clock::time_point{})
+    {
+        return;
+    }
+    const auto wall   = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+    const auto nested = cover().ns - coveredAt;
+    add(Part::Idle, wall > nested ? wall - nested : 0);
+}
+
+// No clock read while profiling is off. A span inside another of the same part does not add again:
+// the outer one already covers that time (a mob walk that itself walks the zone).
+struct Span
+{
+    Part                                  part{};
+    std::chrono::steady_clock::time_point start{};
+    bool                                  live{};
+    bool                                  entered{};
+
+    explicit Span(const Part which)
+    : part(which)
+    {
+        if (!on)
+        {
+            return;
+        }
+        entered = true;
+        if (part != Part::Idle)
+        {
+            coverEnter();
+        }
+        if (depth(part)++ == 0)
+        {
+            live  = true;
+            start = std::chrono::steady_clock::now();
+        }
+    }
+
+    void drop()
+    {
+        live = false;
+    }
+
+    ~Span()
+    {
+        if (live)
+        {
+            addSince(part, start);
+        }
+        if (entered)
+        {
+            --depth(part);
+            if (part != Part::Idle)
+            {
+                coverLeave();
+            }
+        }
+    }
+
+    Span(const Span&)            = delete;
+    auto operator=(const Span&) = delete;
+
+    static auto depth(const Part which) -> int&
+    {
+        static int held[8]{};
+        return held[static_cast<uint8_t>(which)];
+    }
+};
+
+} // namespace tickprof
+
+// Times the block it is declared in. preparedStmt checks the query text at the call, so this is a
+// local there, not a wrapper: BotDbTimer t; auto rset = db::preparedStmt("...", ...);
+struct BotDbTimer
+{
+    tickprof::Span span{ tickprof::Part::Db };
+};
+
+// Ids of characters a living mob in the zone currently has as its battle target.
+// One walk per zone per module tick, shared. clearMobTargets() runs at the start of the tick.
+void clearMobTargets();
+void noteMobTarget(const void* zone, CMobEntity* PMob);
+void finishMobTargets(const void* zone);
+auto mobTargetsReady(const void* zone) -> bool;
+
+// Every mob in the zone. Timed as one walk, not once per mob. The first walk of the tick
+// also records who those mobs are targeting, so a later bot does not walk again to find out.
+template <typename Zone, typename Fn>
+void profiledMobs(Zone* zone, Fn&& fn)
+{
+    if (zone == nullptr)
+    {
+        return;
+    }
+    tickprof::Span span(tickprof::Part::Mob);
+    const bool fill = !mobTargetsReady(zone);
+    zone->ForEachMob([&](CMobEntity* PMob)
+                     {
+                         if (fill)
+                         {
+                             noteMobTarget(zone, PMob);
+                         }
+                         fn(PMob);
+                     });
+    if (fill)
+    {
+        finishMobTargets(zone);
+    }
 }
 
 // A real player dealing with a bot. false leaves trades, emotes, claims, and spots as they were.
@@ -1359,13 +1632,20 @@ auto followOrder(Bot& bot, PacketSystem& packets, timer::time_point tick) -> boo
 
 void travel(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos, const char* source = "travel");
 
-// Finite, and each axis inside ±100000. chars.pos_y is float(7,3); a NaN or a huge y fails that UPDATE.
+// Finite, and each axis inside ±100000. Wider than the chars row: a path may still step through it.
 auto positionOk(const position_t& pos) -> bool;
+// chars pos and home columns are float(7,3). Finite, and |v| <= 9999.999 on x, y, and z.
+auto charsPosOk(const position_t& pos) -> bool;
 // Once per bot per source: `bots: <name> bad position <x,y,z> from <source>`.
 void noteBadPosition(CCharEntity* PChar, const position_t& pos, const char* source);
 // Bad pos: log once and replace pos (and zone, when the home point names one) with the home point.
 // False when the home point is unusable too, so the caller must not write the position.
+// A value outside the chars column is bad. A home point that had to be repaired is not used.
 auto keepPosition(CCharEntity* PChar, position_t& pos, xi::ZoneId& zone, const char* source) -> bool;
+// loc.p or the home point is not a position the chars row can store. Log once. When x and z fit
+// the column, snap to the navmesh, then the last settled spot; the home point is the last resort.
+// A home point that had to be repaired is not copied. Sets UPDATE_POS when loc.p changes.
+void repairPosition(CCharEntity* PChar, const char* source);
 
 // Disappear, a zone request, or no zone yet. A character in that state is not invited.
 auto charZoning(const CCharEntity* PChar) -> bool;

@@ -515,7 +515,11 @@ auto subJobScript(const Bot& bot, CCharEntity* PChar) -> std::string
     }
 
     auto sub = defaultSubJob(PChar->GetMJob());
-    if (const auto rset = db::preparedStmt("SELECT subjob FROM bot_pool WHERE charid = ?", bot.charId); rset && rset->next() && !rset->isNull("subjob"))
+    if (const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT subjob FROM bot_pool WHERE charid = ?", bot.charId);
+    }()); rset && rset->next() && !rset->isNull("subjob"))
     {
         sub = static_cast<xi::Job>(rset->get<uint8>("subjob"));
     }
@@ -729,7 +733,11 @@ void ensurePlan(Bot& bot, CCharEntity* PChar)
     auto hash = nameHash(bot, PChar->look.race, home);
     uint8 support = 0;
     // A pool row that names a subjob keeps it. Otherwise the table above.
-    if (const auto rset = db::preparedStmt("SELECT subjob FROM bot_pool WHERE charid = ?", bot.charId); rset && rset->next() && !rset->isNull("subjob"))
+    if (const auto rset = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT subjob FROM bot_pool WHERE charid = ?", bot.charId);
+    }()); rset && rset->next() && !rset->isNull("subjob"))
     {
         const auto column = rset->get<uint8>("subjob");
         if (column != 0 && column != home && column < MAX_JOBTYPE && static_cast<xi::Job>(column) != xi::Job::MON)
@@ -961,7 +969,11 @@ void mirrorJobChange(CCharEntity* PChar, const uint8 mainIndex, const uint8 subI
         const bool canUseMeritMode = PChar->jobs.job[static_cast<uint8>(PChar->GetMJob())] >= 75 && charutils::hasKeyItem(PChar, xi::KeyItem::LimitBreaker);
         if (!canUseMeritMode && PChar->MeritMode)
         {
-            if (db::preparedStmt("UPDATE char_exp SET mode = ? WHERE charid = ? LIMIT 1", 0, PChar->id))
+            if (([&]
+            {
+                bots::BotDbTimer t;
+                return db::preparedStmt("UPDATE char_exp SET mode = ? WHERE charid = ? LIMIT 1", 0, PChar->id);
+            }()))
             {
                 PChar->MeritMode = false;
             }

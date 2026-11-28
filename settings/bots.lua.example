@@ -29,6 +29,7 @@ xi.settings.bots =
     -- card_level, card_subjob, and card_sublevel, copied once from the pool row and capped at 75.
     FRESH_START    = false,
     ACTIVE_EVERYWHERE = false, -- Test: bots in zones with no real player hunt and fight too, instead of standing idle. Costs tick time
+    TICK_PROFILE      = false, -- Once a minute, next to the tick line: ms in idle think, mob walks, pathing, route search, settle, party walks, and bot SQL
 
     BOTS_PER_PLAYER_ZONE = 10, -- Bots outside a party kept in every zone a real player is in. 0 turns it off
     CAMP_CHANCE          = 70, -- Percent of logins that start at a camp for the bot's level instead of the pool home

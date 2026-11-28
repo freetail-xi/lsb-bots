@@ -321,8 +321,20 @@ auto makePathFind(CCharEntity* PChar) -> std::unique_ptr<CPathFind>
 // Puts the bot on the ground after it moves; other clients draw it at exactly the height it's given.
 void settle(Bot& bot)
 {
-    auto* PChar = bot.entity();
-    if (PChar->loc.zone == nullptr || (PChar->loc.p.x == bot.settledAt.x && PChar->loc.p.z == bot.settledAt.z))
+    tickprof::Span span(tickprof::Part::Settle);
+    auto*          PChar = bot.entity();
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    // x and z can match the last settle while y is already NaN, or past the chars column. That used to skip the check.
+    if (!charsPosOk(PChar->loc.p))
+    {
+        repairPosition(PChar, "ground");
+        bot.settledAt = PChar->loc.p;
+        return;
+    }
+    if (PChar->loc.p.x == bot.settledAt.x && PChar->loc.p.z == bot.settledAt.z)
     {
         return;
     }
@@ -330,14 +342,14 @@ void settle(Bot& bot)
     const float y = pathGuard() ? groundNearest(PChar->loc.zone, PChar->loc.p) : groundBelow(PChar->loc.zone, PChar->loc.p);
     position_t  next = PChar->loc.p;
     next.y           = y;
-    if (!positionOk(next))
+    if (!charsPosOk(next))
     {
         noteBadPosition(PChar, next, "ground");
-        if (positionOk(bot.home))
+        if (charsPosOk(bot.home))
         {
             PChar->loc.p.y = bot.home.y;
         }
-        else if (positionOk(PChar->profile.home_point.p))
+        else if (charsPosOk(PChar->profile.home_point.p))
         {
             PChar->loc.p.y = PChar->profile.home_point.p.y;
         }

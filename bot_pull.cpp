@@ -182,7 +182,7 @@ auto inPartyOf(const CCharEntity* PChar, const CBattleEntity* PEntity) -> bool
 auto partyMobs(CCharEntity* PChar) -> std::vector<CMobEntity*>
 {
     std::vector<CMobEntity*> mobs;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (PMob->isAlive() && PMob->PAI->IsEngaged() && inPartyOf(PChar, PMob->GetBattleTarget()) && !beingPulled(PChar, PMob))
@@ -663,7 +663,7 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
         {
             CMobEntity* PBest       = nullptr;
             bool        bestCrowded = true;
-            PChar->loc.zone->ForEachMob(
+            profiledMobs(PChar->loc.zone, 
                 [&](CMobEntity* PMob)
                 {
                     if ((preferred && !campPreferredMob(PChar, PMob)) || !egAllowsPull(PChar, PMob) || !pullable(PChar, PMob, camp, level, weakest) ||
@@ -673,7 +673,7 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                     }
 
                     bool crowded = false;
-                    PChar->loc.zone->ForEachMob(
+                    profiledMobs(PChar->loc.zone, 
                         [&](CMobEntity* POther)
                         {
                             crowded = crowded || (POther != PMob && POther->isAlive() && POther->PAI->IsSpawned() && distance(POther->loc.p, PMob->loc.p) < kLinkRadius);
@@ -714,7 +714,7 @@ auto loosePullable(const CCharEntity* PChar, CMobEntity* PMob) -> bool
 auto nearestAny(CCharEntity* PChar, const Pull& pull) -> CMobEntity*
 {
     CMobEntity* PBest = nullptr;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (loosePullable(PChar, PMob) && (PBest == nullptr || distance(pull.camp, PMob->loc.p) < distance(pull.camp, PBest->loc.p)))
@@ -1010,7 +1010,7 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
     }
 
     std::map<std::string, std::string> kinds; // each kind of monster in the zone, lower case to as shown
-    PSpeaker->loc.zone->ForEachMob(
+    profiledMobs(PSpeaker->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (PMob->m_Type == xi::MobType::Normal && PMob->PMaster == nullptr)
@@ -1059,7 +1059,7 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
     // Pulled at any level, since they were asked for; say so if they're well above the party.
     int lowest = 255;
     int highest = 0;
-    PSpeaker->loc.zone->ForEachMob(
+    profiledMobs(PSpeaker->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (std::ranges::contains(named, prettyName(PMob->getName())))
@@ -1157,7 +1157,7 @@ auto pullBlocker(CCharEntity* PPuller) -> std::string
     int                        total = 0;
     bool                       any   = false;
     std::map<std::string, int> reasons;
-    PPuller->loc.zone->ForEachMob(
+    profiledMobs(PPuller->loc.zone, 
         [&](CMobEntity* PMob)
         {
             const int gap = PMob->GetMLevel() - level;
@@ -1395,7 +1395,7 @@ auto noTargetReason(CCharEntity* PChar, const position_t& camp) -> std::string
     int strong  = 0;
     int claimed = 0;
     int ready   = 0;
-    PChar->loc.zone->ForEachMob(
+    profiledMobs(PChar->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || distance(camp, PMob->loc.p) > kPullLimit || !PMob->isAlive() ||
@@ -1684,7 +1684,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         {
             // A link gets put to sleep if the puller has a sleep; either way it keeps running and the tank takes them at camp.
             std::vector<CMobEntity*> links;
-            PChar->loc.zone->ForEachMob(
+            profiledMobs(PChar->loc.zone, 
                 [&](CMobEntity* POther)
                 {
                     if (POther != PMob && POther->isAlive() && POther->GetBattleTarget() == PChar && !asleep(POther))
