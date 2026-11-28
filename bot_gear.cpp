@@ -1923,7 +1923,8 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         {
             if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isBusy() && PItem->getCharPrice() == 0 &&
                                                          !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) &&
-                                                         !tradeKept(PItem->getID()) && !bazaarProtects(bot, PChar, PItem) && !auctionProtects(bot, PChar, PItem))
+                                                         !tradeKept(PItem->getID()) && !keptScroll(PChar, PItem) && !bazaarProtects(bot, PChar, PItem) &&
+                                                         !auctionProtects(bot, PChar, PItem))
             {
                 bool worn = false;
                 for (uint8 eq = 0; eq < EquipSlotCount; ++eq)
@@ -2321,6 +2322,34 @@ void reviewJob(Bot& bot)
     takeJob(bot, want, reason);
 }
 
+static auto purseWeapon(CCharEntity* PChar, const uint32 budget, const bool hereOnly) -> WeaponOffer
+{
+    if (PChar == nullptr || budget == 0 || fightsUnarmed(PChar->GetMJob()))
+    {
+        return { 0, "no vendor" };
+    }
+    std::array<xi::SkillType, 4> prefer{};
+    const auto                   count = preferSkills(PChar->GetMJob(), prefer.data(), static_cast<uint8>(prefer.size()));
+    return shopCheapWeapon(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel(), prefer.data(), count, budget, hereOnly);
+}
+
+auto smallPurseWeapon(CCharEntity* PChar, const uint32 budget, const bool hereOnly) -> uint16
+{
+    return purseWeapon(PChar, budget, hereOnly).item;
+}
+
+auto smallPurseWeaponAny(CCharEntity* PChar, const bool hereOnly) -> bool
+{
+    const auto offer = purseWeapon(PChar, 0xFFFFFFFFu, hereOnly);
+    if (offer.item != 0)
+    {
+        return true;
+    }
+    // Closed, or none of them fit an ordinary purse. "no vendor" means this zone (or any zone) has none.
+    const auto why = std::string_view(offer.reason != nullptr ? offer.reason : "");
+    return why == "vendor closed" || why == "no gil";
+}
+
 auto mainWeaponReady(const CCharEntity* PChar) -> bool
 {
     if (PChar == nullptr)
@@ -2372,7 +2401,7 @@ auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         {
             return true;
         }
-        bot.shop.reset();
+        releaseShop(bot);
     }
     if (ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel()) != 0)
     {
@@ -2398,7 +2427,7 @@ auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         }
         if (bot.shop)
         {
-            bot.shop.reset();
+            releaseShop(bot);
         }
     }
     bot.weaponTryAt = tick + std::chrono::minutes(1);
@@ -2418,6 +2447,12 @@ auto holdForWeapon(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     }
     if (mainWeaponReady(PChar))
     {
+        // The scroll comes before cheap armour, including one this purse cannot pay for yet.
+        // shopSmallPurse is what buys it. The answer is cached for a minute.
+        if (scrollHoldsArmour(bot, PChar, tick))
+        {
+            return false;
+        }
         if (!bot.armGear)
         {
             return false;

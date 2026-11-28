@@ -1360,7 +1360,7 @@ void dropSide(Bot& bot, PacketSystem& packets, const timer::time_point tick)
         stopCrafting(bot, tick, "mission");
     }
     bot.gather.reset();
-    bot.shop.reset();
+    releaseShop(bot);
     bot.activity = Activity::None;
 }
 

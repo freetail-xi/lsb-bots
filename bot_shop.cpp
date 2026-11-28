@@ -28,6 +28,7 @@
 #include "map/items.h"
 #include "map/items/item.h"
 #include "map/items/item_weapon.h"
+#include "map/spell.h"
 #include "map/packet_system.h"
 #include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x05b_eventend.h"
@@ -65,6 +66,8 @@ constexpr auto   kSellWait   = std::chrono::minutes(30); // otherwise, don't loo
 constexpr auto   kShopCap    = std::chrono::minutes(20);
 constexpr uint16 kWillowRod  = 17391;
 constexpr uint16 kLugworm    = 17395;
+constexpr uint32 kOldReserve = 1000; // SHOP_GIL_RESERVE before SMALL_PURSE. A purse under this may be spent whole
+constexpr uint16 kScrollBase = 4608; // spell id + this is the scroll. Cure is 1, so the scroll is 4609
 
 struct Shelf
 {
@@ -90,13 +93,44 @@ auto budgetOf(CCharEntity* PChar) -> uint32
 {
     const auto gil     = gilOf(PChar);
     const auto share   = settingOr<uint32>("bots.SHOP_GIL_SHARE", 30);
-    const auto reserve = settingOr<uint32>("bots.SHOP_GIL_RESERVE", 1000);
+    // SMALL_PURSE forces the reserve to 0. The floor is not this reserve: the early buy leaves it.
+    // It is not added back here. shopForFishing raises a bait buy up to the floor. A craft restock keeps the share.
+    const auto reserve = smallPurseOn() ? 0u : settingOr<uint32>("bots.SHOP_GIL_RESERVE", 1000);
     if (gil <= reserve)
     {
         return 0;
     }
     const auto slice = static_cast<uint32>((static_cast<uint64>(gil) * std::min<uint32>(share, 100)) / 100);
     return std::min(slice, gil - reserve);
+}
+
+// What the early buy may spend. Under the old reserve, the share does not apply: the purse above the floor.
+// At or above that reserve, the usual share (and a reserve of 0) is the cap.
+auto earlySpend(CCharEntity* PChar) -> uint32
+{
+    const auto gil   = gilOf(PChar);
+    const auto floor = shopGilFloor();
+    if (gil <= floor)
+    {
+        return 0;
+    }
+    if (gil < kOldReserve)
+    {
+        return gil - floor;
+    }
+    return budgetOf(PChar);
+}
+
+// Vendor prices are compared with this. Off, or a purse at the old reserve or above: the gil they are holding.
+// Under that reserve with the small purse on: gil above the floor, so the early buy cannot take the bait money.
+auto spendCap(CCharEntity* PChar) -> uint32
+{
+    const auto gil = gilOf(PChar);
+    if (smallPurseOn() && gil < kOldReserve)
+    {
+        return earlySpend(PChar);
+    }
+    return gil;
 }
 
 auto itemLabel(const uint16 id) -> std::string
@@ -306,6 +340,7 @@ auto findNpc(CCharEntity* PChar, const std::string& name) -> CNpcEntity*
 
 // Medicines, ninja tools, and automaton oil. The restock puts these back by id; selling them would just buy the same trip again.
 // Rods, bait, and fish are tradeKept. A beastmaster's extra fish is the exception. Rare, Ex, and NoSale never go to a vendor.
+// An unlearned spell scroll stays until it is used, so a full bag does not sell the early buy.
 auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
 {
     // An auction or bazaar claim always wins. NPC sell, including a beastmaster's extra fish, gets what that left behind.
@@ -317,6 +352,10 @@ auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
     if (bstFishToVendor(bot, PChar, PItem))
     {
         return false;
+    }
+    if (keptScroll(PChar, PItem))
+    {
+        return true;
     }
     const auto id = PItem->getID();
     if (id == kEchoDrops || id == kSilentOil || id == kPrismPowder || id == 18731 || id == static_cast<uint16>(ITEMID::SHIHEI))
@@ -554,13 +593,23 @@ auto chargeOf(Bot& bot, CCharEntity* PChar, const uint16 item, const uint16 qty,
     return out;
 }
 
+// Never shortens a wait that is already longer. The early buy's failure paths share this.
+void waitEarly(Bot& bot, const timer::time_point tick, const std::chrono::minutes wait)
+{
+    const auto until = tick + wait;
+    if (bot.earlyBuyAt < until)
+    {
+        bot.earlyBuyAt = until;
+    }
+}
+
 auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 {
     auto& trip = *bot.shop;
     if (trip.guild && !openNow(shops::kVendors[trip.vendor]))
     {
         ShowInfoFmt("bots: {} skips shopping: {} is closed", bot.name, prettyName(trip.npcName));
-        bot.shop.reset();
+        releaseShop(bot);
         return false;
     }
     if (trip.next >= trip.count)
@@ -569,7 +618,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         {
             ShowInfoFmt("bots: {} skips shopping: {} is not stocking it", bot.name, prettyName(trip.npcName));
         }
-        bot.shop.reset();
+        releaseShop(bot);
         return false;
     }
 
@@ -601,7 +650,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         if (PChar->guildShopNpc_.UniqueNo == 0)
         {
             ShowInfoFmt("bots: {} skips shopping: {} did not open", bot.name, prettyName(trip.npcName));
-            bot.shop.reset();
+            releaseShop(bot);
             return false;
         }
         auto  packet = makePacket<GP_CLI_COMMAND_GUILD_BUY>();
@@ -616,7 +665,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         if (PChar->Container == nullptr || PChar->Container->getExSize() == 0)
         {
             ShowInfoFmt("bots: {} skips shopping: {} did not open", bot.name, prettyName(trip.npcName));
-            bot.shop.reset();
+            releaseShop(bot);
             return false;
         }
         int slot = -1;
@@ -670,8 +719,13 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         trip.spent += cost;
         ShowInfoFmt("bots: {} buys {} {} from {} at {} for {}g", bot.name, qty, itemLabel(line.item), prettyName(trip.npcName),
                     zoneLabel(PChar->getZone()), cost);
+        if (trip.smallPurse)
+        {
+            ShowInfoFmt("bots: {} spends {} of {} on {} (small purse)", bot.name, cost, before, itemLabel(line.item));
+        }
         // Equip now. The next tick may already be a zone, and a zone loads whatever char_equip had.
-        if (playerItemsOn())
+        // A small-purse weapon or armour piece is worn the same way. A scroll is not equipment.
+        if (playerItemsOn() || trip.smallPurse)
         {
             if (const auto* PBought = xi::items::lookup(line.item); PBought != nullptr && (PBought->isType(ITEM_EQUIPMENT) || PBought->isType(ITEM_WEAPON)))
             {
@@ -683,7 +737,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     ++trip.next;
     if (trip.next >= trip.count)
     {
-        bot.shop.reset();
+        releaseShop(bot);
         return false;
     }
     return true;
@@ -698,14 +752,14 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         {
             ShowInfoFmt("bots: {} sells {} items to {} for {}g", bot.name, trip.sold, prettyName(trip.npcName), trip.earned);
         }
-        bot.shop.reset();
+        releaseShop(bot);
         return false;
     }
     if (PChar->Container == nullptr || PChar->Container->getExSize() == 0)
     {
         ShowInfoFmt("bots: {} skips shopping: {} did not open", bot.name, prettyName(trip.npcName));
         bot.shopNoSell = true;
-        bot.shop.reset();
+        releaseShop(bot);
         return false;
     }
 
@@ -713,7 +767,7 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     if (PBag == nullptr)
     {
         bot.shopNoSell = true;
-        bot.shop.reset();
+        releaseShop(bot);
         return false;
     }
     uint8       slot = 0;
@@ -743,7 +797,7 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         {
             bot.shopNoSell = true;
         }
-        bot.shop.reset();
+        releaseShop(bot);
         return false;
     }
 
@@ -775,6 +829,48 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 }
 
 } // namespace
+
+// A spell scroll this character has not learned. Spell id + 4608 is the scroll (Cure is 4609).
+// Job NM reads it after the merge. This job does not call addSpell. Off, nothing is kept for that.
+auto keptScroll(CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (!smallPurseOn() || PChar == nullptr || PItem == nullptr)
+    {
+        return false;
+    }
+    const auto id = PItem->getID();
+    if (id <= kScrollBase)
+    {
+        return false;
+    }
+    const auto name = lowerCase(PItem->getName());
+    if (name.rfind("scroll_", 0) != 0)
+    {
+        return false;
+    }
+    const auto spellId = static_cast<uint16>(id - kScrollBase);
+    if (spellId == 0 || spellId >= MAX_SPELL_ID)
+    {
+        return false;
+    }
+    const auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
+    if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST || PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+    {
+        return false;
+    }
+    return charutils::hasSpell(PChar, spellId) == 0;
+}
+
+// A trip that bought nothing would otherwise start again on the next tick (shelf price, a missing
+// item, a stuck walk, the shop cap). Five minutes, then another ask.
+void releaseShop(Bot& bot)
+{
+    if (bot.shop && bot.shop->earlyBuy && bot.shop->spent == 0)
+    {
+        waitEarly(bot, timer::now(), std::chrono::minutes(5));
+    }
+    bot.shop = std::nullopt;
+}
 
 // LoadChar rebuilds gil from the row. A buy whose row matched memory can still come back at the old amount
 // if that write was not visible to the reload. The piece would be free. It is removed instead.
@@ -827,17 +923,32 @@ void loadShopData()
     ShowInfoFmt("bots: shops: {} vendors, {} offers", std::size(shops::kVendors), std::size(shops::kOffers));
 }
 
-auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, const bool playerWant, const bool ownGil, const bool hereOnly) -> bool
+auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, const bool playerWant, const bool ownGil, const bool hereOnly, const bool early, const uint32 spendAtLeast) -> bool
 {
     unsold = 0;
     // playerWant is the PLAYER_ITEMS list. SHOPPING stays the gate for every other caller.
     // ownGil spends the bot's gil. The shop reserve stays in place for every other buy.
-    if ((!shoppingOn() && !playerWant) || PChar == nullptr || wants.empty() || bot.shop)
+    // early is the small-purse buy: under 1000 gil the share does not cap it.
+    // spendAtLeast is the bait floor: only a fishing trip passes it.
+    if ((!shoppingOn() && !playerWant && !early) || PChar == nullptr || wants.empty() || bot.shop)
     {
         return false;
     }
 
-    const auto budget = ownGil ? gilOf(PChar) : budgetOf(PChar);
+    const bool poorPurse = smallPurseOn() && gilOf(PChar) < kOldReserve;
+    uint32     budget    = budgetOf(PChar);
+    if (early || (ownGil && poorPurse))
+    {
+        budget = earlySpend(PChar);
+    }
+    else if (ownGil)
+    {
+        budget = gilOf(PChar);
+    }
+    else if (spendAtLeast > budget)
+    {
+        budget = std::min(gilOf(PChar), spendAtLeast);
+    }
     if (budget == 0)
     {
         noteNoGil(bot);
@@ -876,7 +987,7 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
                 continue;
             }
             // An urgent buy spends the bot's own gil. A dearer copy at a nearer counter does not count when it cannot be paid for.
-            if (ownGil && offer->price > budget)
+            if ((ownGil || early) && offer->price > budget)
             {
                 continue;
             }
@@ -982,9 +1093,18 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
 
     beginTrip(bot, PChar, static_cast<uint16>(best), false, timer::now());
     auto&       trip = *bot.shop;
-    if (ownGil)
+    if (ownGil || early)
     {
-        trip.budget = gilOf(PChar);
+        trip.budget = budget;
+    }
+    // The log line is only a purse under the old reserve. A 2400 gil early buy is not a small purse.
+    if ((early || ownGil) && poorPurse)
+    {
+        trip.smallPurse = true;
+    }
+    if (early)
+    {
+        trip.earlyBuy = true;
     }
     const auto& row  = shops::kVendors[best];
     uint32      left = budget;
@@ -1016,7 +1136,7 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     }
     if (trip.count == 0)
     {
-        bot.shop.reset();
+        releaseShop(bot);
         noteNoGil(bot);
         return false;
     }
@@ -1054,13 +1174,14 @@ auto skillRank(const xi::SkillType* prefer, const uint8 count, const xi::SkillTy
 
 // Best cheap weapon: preferred skill, then this zone, then the home nation, then damage per delay.
 // A lower price, then the nearer counter, breaks a tie. A slightly stronger weapon in another nation does not win.
-auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, const xi::SkillType* prefer, const uint8 preferCount) -> WeaponOffer
+auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, const xi::SkillType* prefer, const uint8 preferCount, const uint32 cap, const bool hereOnly) -> WeaponOffer
 {
     if (PChar == nullptr || job == 0)
     {
         return { 0, "no vendor" };
     }
-    const auto gil        = gilOf(PChar);
+    // cap 0 is what they may spend. A larger cap asks whether a weapon exists at that price, above the purse.
+    const auto gil        = cap != 0 ? cap : spendCap(PChar);
     const auto race       = PChar->look.race;
     uint16     bestItem   = 0;
     int        bestRank   = 100;
@@ -1084,6 +1205,10 @@ auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, con
         {
             const auto& vendor = shops::kVendors[shelf.vendor];
             const auto& offer  = shops::kOffers[shelf.offer];
+            if (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone)
+            {
+                continue;
+            }
             if (!rankOk(PChar, offer) || offer.price == 0)
             {
                 continue;
@@ -1137,7 +1262,7 @@ auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
     {
         return wants;
     }
-    const auto gil   = gilOf(PChar);
+    const auto gil   = spendCap(PChar);
     const auto job   = static_cast<uint8>(PChar->GetMJob());
     const auto level = PChar->GetMLevel();
     const auto race  = PChar->look.race;
@@ -1280,6 +1405,281 @@ auto supplyShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint16&
     return true;
 }
 
+// Cheapest open offer. hereOnly keeps a party in the town it is already standing in.
+auto openPrice(CCharEntity* PChar, const uint16 itemId, const bool hereOnly) -> uint32
+{
+    const auto it = gByItem.find(itemId);
+    if (it == gByItem.end() || PChar == nullptr)
+    {
+        return 0;
+    }
+    uint32 best = 0;
+    for (const auto& shelf : it->second)
+    {
+        const auto& vendor = shops::kVendors[shelf.vendor];
+        const auto& offer  = shops::kOffers[shelf.offer];
+        if (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone)
+        {
+            continue;
+        }
+        if (!openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0)
+        {
+            continue;
+        }
+        if (best == 0 || offer.price < best)
+        {
+            best = offer.price;
+        }
+    }
+    return best;
+}
+
+// Main hand, or a weapon already in the bag that this job can wear. MNK and PUP count as ready.
+auto holdsMainWeapon(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || mainWeaponReady(PChar))
+    {
+        return PChar != nullptr && mainWeaponReady(PChar);
+    }
+    const auto job   = static_cast<uint8>(PChar->GetMJob());
+    const auto level = PChar->GetMLevel();
+    const auto race  = PChar->look.race;
+    auto*      PBag  = PChar->getStorage(xi::Container::Inventory);
+    if (PBag == nullptr)
+    {
+        return false;
+    }
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* PItem   = PBag->GetItem(slot);
+        const auto* PWeapon = PItem != nullptr ? dynamic_cast<const CItemWeapon*>(PItem) : nullptr;
+        if (PWeapon != nullptr && PWeapon->getDelay() != 0 && (PWeapon->getEquipSlotId() & (1u << SLOT_MAIN)) != 0 &&
+            PWeapon->getSkillType() != xi::SkillType::Fishing && wearHere(PWeapon, job, level, race))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto scrollNeeded(CCharEntity* PChar, const uint16 spellId, const uint32 budget, const bool hereOnly) -> uint16
+{
+    if (PChar == nullptr || spellId == 0 || charutils::hasSpell(PChar, spellId) != 0)
+    {
+        return 0;
+    }
+    const auto scroll = static_cast<uint16>(spellId + kScrollBase);
+    if (charutils::getItemCount(PChar, scroll) > 0 || !shopSells(scroll))
+    {
+        return 0;
+    }
+    const auto price = openPrice(PChar, scroll, hereOnly);
+    if (price == 0 || price > budget)
+    {
+        return 0;
+    }
+    return scroll;
+}
+
+// Cure when this job can cast it now. Otherwise the one spell with the lowest level requirement, then the lowest id.
+// A second spell is not this buy. A spell the job cannot cast yet waits.
+auto earlyScroll(CCharEntity* PChar, const uint32 budget, const bool hereOnly) -> uint16
+{
+    if (PChar == nullptr || budget == 0)
+    {
+        return 0;
+    }
+    const auto job   = PChar->GetMJob();
+    const auto level = PChar->GetMLevel();
+    if (job == xi::Job::NONE)
+    {
+        return 0;
+    }
+    uint16 firstId  = 0;
+    uint8  firstReq = 255;
+    for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
+    {
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
+        if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST || PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+        {
+            continue;
+        }
+        const auto req = PSpell->getJob(job);
+        if (req == 0 || req > level || !shopSells(static_cast<uint16>(id + kScrollBase)))
+        {
+            continue;
+        }
+        if (firstId == 0 || req < firstReq || (req == firstReq && id < firstId))
+        {
+            firstReq = req;
+            firstId  = id;
+        }
+    }
+    auto*       PCure   = spell::GetSpell(SpellID::Cure);
+    const auto  cureReq = PCure != nullptr ? PCure->getJob(job) : static_cast<uint8>(0);
+    if (cureReq > 0 && cureReq <= level)
+    {
+        if (const auto cure = scrollNeeded(PChar, static_cast<uint16>(SpellID::Cure), budget, hereOnly); cure != 0)
+        {
+            return cure;
+        }
+    }
+    return scrollNeeded(PChar, firstId, budget, hereOnly);
+}
+
+auto scrollHoldsArmour(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!smallPurseOn() || PChar == nullptr)
+    {
+        return false;
+    }
+    const auto job   = static_cast<uint8>(PChar->GetMJob());
+    const auto level = PChar->GetMLevel();
+    if (tick < bot.scrollHoldUntil && bot.scrollHoldJob == job && bot.scrollHoldLevel == level)
+    {
+        return bot.scrollHold;
+    }
+    // A poor purse waits for a scroll at any price. At the old reserve or above, only one the share can pay.
+    // Not a party: holdForWeapon already returned for one. hereOnly stays false.
+    const bool poor   = gilOf(PChar) < kOldReserve;
+    const auto budget = poor ? 0xFFFFFFFFu : earlySpend(PChar);
+    const bool hold   = budget != 0 && earlyScroll(PChar, budget, false) != 0;
+    bot.scrollHold      = hold;
+    bot.scrollHoldJob   = job;
+    bot.scrollHoldLevel = level;
+    bot.scrollHoldUntil = tick + std::chrono::minutes(1);
+    return hold;
+}
+
+// One cheapest piece for an empty armour slot. The early buy stops after that piece.
+auto oneArmour(CCharEntity* PChar, const bool hereOnly) -> uint16
+{
+    uint16 best  = 0;
+    uint32 price = 0xFFFFFFFFu;
+    for (const auto& want : shopCheapArmour(PChar))
+    {
+        const auto p = openPrice(PChar, want.item, hereOnly);
+        if (p != 0 && p < price)
+        {
+            best  = want.item;
+            price = p;
+        }
+    }
+    return best;
+}
+
+auto inCity(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    return (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0 || PChar->inMogHouse();
+}
+
+auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!smallPurseOn() || PChar == nullptr || bot.shop || bot.citizen)
+    {
+        return false;
+    }
+    if (PChar->isDead() || PChar->status != xi::Status::Normal || PChar->isInEvent())
+    {
+        return false;
+    }
+    if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        return false;
+    }
+    if (bot.fishing || bot.crafting || bot.gather || bot.bazaar || bot.auction || bot.mission || bot.hourglass || bot.order)
+    {
+        return false;
+    }
+    if (tick < bot.earlyBuyAt)
+    {
+        return false;
+    }
+    // A party stays in the town it is idle in. Walking it to another zone would leave the party.
+    const bool here = PChar->PParty != nullptr;
+    if (here && !inCity(PChar))
+    {
+        return false;
+    }
+
+    const auto budget = earlySpend(PChar);
+    if (budget == 0)
+    {
+        if (gilOf(PChar) == 0)
+        {
+            noteNoGil(bot);
+        }
+        waitEarly(bot, tick, std::chrono::minutes(1));
+        return false;
+    }
+
+    const bool poor = gilOf(PChar) < kOldReserve;
+    uint16     item = 0;
+    if (!holdsMainWeapon(PChar))
+    {
+        // A purse at or above the old reserve, with PLAYER_ITEMS on, spends its own gil on the weapon.
+        // Do not buy a scroll ahead of that.
+        if (!poor && playerItemsOn())
+        {
+            return false;
+        }
+        // In a party, only a weapon sold in this town. The best piece in another nation must not hide one here.
+        const auto offer = smallPurseWeapon(PChar, budget, here);
+        const auto price = offer != 0 ? openPrice(PChar, offer, here) : 0u;
+        if (price != 0 && price <= budget)
+        {
+            item = offer;
+        }
+        else if (smallPurseWeaponAny(PChar, here))
+        {
+            // A weapon exists, and this purse cannot pay yet. A scroll or armour would spend that gil.
+            waitEarly(bot, tick, std::chrono::minutes(1));
+            return false;
+        }
+    }
+    if (item == 0)
+    {
+        item = earlyScroll(PChar, budget, here);
+    }
+    // The scroll is the buy, and this purse cannot pay for it yet. Armour waits so it does not spend that gil.
+    if (item == 0 && poor && earlyScroll(PChar, 0xFFFFFFFFu, here) != 0)
+    {
+        waitEarly(bot, tick, std::chrono::minutes(1));
+        return false;
+    }
+    if (item == 0 && poor)
+    {
+        item = oneArmour(PChar, here);
+    }
+    if (item == 0)
+    {
+        waitEarly(bot, tick, std::chrono::minutes(1));
+        return false;
+    }
+
+    const std::vector<ShopBuy> wants{ ShopBuy{ item, 1 } };
+    uint16                     unsold = 0;
+    if (!shopForSupplies(bot, PChar, wants, unsold, true, false, here, true) || !bot.shop)
+    {
+        waitEarly(bot, tick, std::chrono::minutes(1));
+        return false;
+    }
+    if (here && bot.shop->zone == PChar->getZone())
+    {
+        bot.shop->partyTown = true;
+    }
+    else if (here)
+    {
+        releaseShop(bot);
+        return false;
+    }
+    return true;
+}
+
 auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const uint16 preferBait) -> bool
 {
     if (!shoppingOn() || PChar == nullptr || bot.shop)
@@ -1347,8 +1747,18 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
     {
         return false;
     }
+    // The share of the gil left after the early buy can be less than one lugworm. This trip may spend the floor.
+    uint32 atLeast = 0;
+    if (smallPurseOn() && gilOf(PChar) < kOldReserve)
+    {
+        const auto floor = shopGilFloor();
+        if (budgetOf(PChar) < floor)
+        {
+            atLeast = floor;
+        }
+    }
     uint16 unsold = 0;
-    return shopForSupplies(bot, PChar, wants, unsold);
+    return shopForSupplies(bot, PChar, wants, unsold, false, false, false, false, atLeast);
 }
 
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
@@ -1372,13 +1782,13 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             why = "died";
         }
         ShowInfoFmt("bots: {} stops shopping: {}", bot.name, why);
-        bot.shop.reset();
+        releaseShop(bot);
         return false;
     }
     if (tick >= bot.shop->until)
     {
         ShowInfoFmt("bots: {} stops shopping: too long", bot.name);
-        bot.shop.reset();
+        releaseShop(bot);
         return false;
     }
     if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
@@ -1427,7 +1837,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         ShowInfoFmt("bots: {} skips shopping: no vendor", bot.name);
         bot.shopNoSell = true;
-        bot.shop.reset();
+        releaseShop(bot);
         return false;
     }
     PChar->PAI->PathFind->Clear();
@@ -1478,7 +1888,7 @@ void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const cha
         PChar->guildShopNpc_.clean();
     }
     ShowInfoFmt("bots: {} stops shopping: {}", bot.name, reason != nullptr ? reason : "stopped");
-    bot.shop.reset();
+    releaseShop(bot);
 }
 
 auto bazaarCanReach(const Bot& bot, CCharEntity* PChar) -> bool;
@@ -1591,7 +2001,7 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     }
     if (holdCrossSell && bot.shop->zone != PChar->getZone())
     {
-        bot.shop.reset();
+        releaseShop(bot);
         bot.shopCrossAfter = tick + std::chrono::minutes(3);
         return false;
     }
@@ -1784,6 +2194,10 @@ auto listsItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
         return false;
     }
     if (PItem->isType(ITEM_EQUIPMENT) || PItem->isType(ITEM_WEAPON) || PItem->isType(ITEM_LINKSHELL))
+    {
+        return false;
+    }
+    if (keptScroll(PChar, PItem))
     {
         return false;
     }
