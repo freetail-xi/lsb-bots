@@ -2574,6 +2574,11 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
     const auto elapsed = stallSeconds(walk);
     if (fb.rest || fb.count >= 3)
     {
+        // A citizen trip never finishes by teleport. The warp attempt below is a real menu or spell.
+        if (walk.tripWhat == "citizen")
+        {
+            return failRoute(PChar->id, PChar->getName(), "no path");
+        }
         fb.rest = true;
         if (!spotSet(walk.goalAt))
         {
@@ -2607,6 +2612,12 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
         walk.fallbackWarp = true;
         walk.progressOn   = false;
         return RouteMove::Moving;
+    }
+
+    // Zone lines and a paid warp are the player way. A citizen does not skip the rest of the trip.
+    if (walk.tripWhat == "citizen")
+    {
+        return failRoute(PChar->id, PChar->getName(), reason);
     }
 
     const auto [to, at] = instantTarget(walk, PChar);
@@ -3125,6 +3136,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     }
     if (const auto it = gFallback.find(PChar->id); it != gFallback.end() && it->second.rest)
     {
+        // A citizen trip does not take the instant hop. The walk fails and they try again later.
+        if (walk.tripWhat == "citizen")
+        {
+            return failRoute(PChar->id, PChar->getName(), "no path");
+        }
         if (!spotSet(walk.goalAt))
         {
             if (!it->second.restLogged)

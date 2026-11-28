@@ -1116,7 +1116,25 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
     };
 
     // Rebuilt for every reply, so the model always sees the party and the fight as they are right now.
-    std::string doing = bot.citizen ? "at home in the city" : (PChar->PParty ? "in a party" : "looking for a party");
+    std::string doing = PChar->PParty ? "in a party" : "looking for a party";
+    if (bot.citizen)
+    {
+        switch (citizenTripPhase(bot.charId))
+        {
+            case CitizenTrip::Stay:
+                doing = "visiting, then going home";
+                break;
+            case CitizenTrip::Back:
+                doing = "on the way home";
+                break;
+            case CitizenTrip::Go:
+                doing = "on the way to another city";
+                break;
+            default:
+                doing = "at home in the city";
+                break;
+        }
+    }
     std::string situation;
     CBattleEntity* PFight = PChar->PAI->IsEngaged() ? PChar->GetBattleTarget() : nullptr;
     if (PChar->PParty)
@@ -1221,7 +1239,19 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
                        nation < nations.size() ? nations[nation] : "San d'Oria", nearbyMonsters(PChar), sub, inviteLine);
     if (bot.citizen)
     {
-        prompt += "\nYou are a resident of this city. You do not adventure.";
+        // "This city" is wherever they are standing. A visit is not their home, so that sentence stays home.
+        if (PChar->loc.zone != nullptr && PChar->getZone() == citizenHomeZone(bot.charId))
+        {
+            prompt += "\nYou are a resident of this city. You do not adventure.";
+        }
+        else
+        {
+            prompt += "\nYou do not adventure.";
+        }
+        if (const auto note = citizenVisitNote(bot); !note.empty())
+        {
+            prompt += "\n" + note;
+        }
         if (PChar->loc.zone != nullptr)
         {
             if (const auto group = cityGroupLine(PChar->getZone()); !group.empty())

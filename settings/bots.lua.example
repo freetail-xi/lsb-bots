@@ -160,11 +160,15 @@ xi.settings.bots =
     INVITE_SEEKERS       = true, -- A bot party at a camp, or in a fight, tells one seeking player it has room for, then invites. A tell of "no invites" stops that until restart
 
     -- Townsfolk. The CITIZENS pool rows with the lowest char ids stay in one city: they walk, sit, and talk,
-    -- and they never party, hunt, or leave. 0 turns the feature off, and then nothing else changes.
-    CITIZENS            = 0,   -- How many pool bots are citizens. They log in first and count toward MAX_ONLINE
-    CITIZEN_ZONE        = 230, -- The city they live in (Southern San d'Oria)
-    CITIZEN_JEUNO       = 0,   -- How many of those citizens live in Lower Jeuno instead. 0 leaves every citizen in CITIZEN_ZONE
-    CITIZEN_SAY_MINUTES = 4,   -- About how often each citizen speaks in /say, and only with a real player within 30 yalms. 0 turns it off
+    -- and they never party or hunt. 0 turns the feature off, and then nothing else changes.
+    -- CITIZEN_TRAVEL lets a few of them visit another city or town, then come home. false leaves them at home.
+    CITIZENS             = 0,   -- How many pool bots are citizens. They log in first and count toward MAX_ONLINE
+    CITIZEN_ZONE         = 230, -- The city they live in (Southern San d'Oria)
+    CITIZEN_JEUNO        = 0,   -- How many of those citizens live in Lower Jeuno instead. 0 leaves every citizen in CITIZEN_ZONE
+    CITIZEN_SAY_MINUTES  = 4,   -- About how often each citizen speaks in /say, and only with a real player within 30 yalms. 0 turns it off
+    CITIZEN_TRAVEL       = false, -- A citizen sometimes visits another city or town, then comes home. false leaves every citizen at home
+    CITIZEN_TRAVEL_HOURS = 4,     -- Real hours between one citizen's trips
+    CITIZEN_TRAVEL_MAX   = 3,     -- How many citizens of one home city may be away at once
 
     -- Walking. false leaves every path, stand, and floor snap as it is today.
     PATH_GUARD           = false, -- Stuck walks, off-mesh points, crowding, city courtesy, and multi-floor height

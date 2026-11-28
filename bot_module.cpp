@@ -2772,6 +2772,11 @@ class BotModule : public CPPModule
 
         bots::breakCamp(PChar);
         bots::dropOuting(bot.charId);
+        // The trip is process-local. A handed-off citizen must not keep a travel slot here.
+        if (bot.citizen)
+        {
+            bots::noteCitizenLogout(bot.charId);
+        }
         bool keepRecruit = false;
         if (PChar->PParty != nullptr && bots::recruitByLeader(bot.charId) != nullptr)
         {
@@ -3140,6 +3145,10 @@ class BotModule : public CPPModule
             bots::breakCamp(PChar);
         }
         bots::dropOuting(bot.charId);
+        if (bot.citizen)
+        {
+            bots::noteCitizenLogout(bot.charId);
+        }
         // Another bot is still in this party: keep the row so the next formParties moves it onto whoever leads.
         bool keepRecruit = false;
         if (PChar != nullptr && PChar->PParty != nullptr && bots::recruitByLeader(bot.charId) != nullptr)

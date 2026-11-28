@@ -639,6 +639,18 @@ auto roster(CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::string
                            also.empty() ? std::string{} : ", " + also, PMember == PSpeaker->PParty->GetLeader() ? ", the leader" : "");
         out += PMember->isDead() ? " Dead." : fmt::format(" HP {}%{}.", PMember->GetHPP(), PMember->GetMaxMP() > 0 ? fmt::format(", MP {}%", PMember->GetMPP()) : "");
 
+        if (isBot)
+        {
+            if (const auto found = std::ranges::find_if(bots, [&](const Bot* one) { return one != nullptr && one->charId == PMember->id; });
+                found != bots.end() && (*found)->citizen)
+            {
+                if (const auto note = citizenVisitNote(**found); !note.empty())
+                {
+                    out += " " + note;
+                }
+            }
+        }
+
         if (auto* PChar = dynamic_cast<CCharEntity*>(PMember); isBot && PChar != nullptr)
         {
             std::vector<std::string> can{ "can pull" };
