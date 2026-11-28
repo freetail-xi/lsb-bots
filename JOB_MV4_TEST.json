@@ -1,0 +1,30 @@
+{
+  "name": "party follows a zone line on foot",
+  "note": "Before the run: MOVE_PARTY on, MOVE_MISSIONS off, FRESH_START off. One bot party is in a city, not in a fight, and its leader is about to take a zone line (a full party heading to camp is enough). Ddd stays logged in, is not in that party, and does not stand on the line. A member walking a zone line is the pass. Each member plans its own route, so there is no party-route line. The zone-loop step is a negative check: it should time out. A match is a failure. JOB_MV4_NOTES.md describes the other callers and the key-off case.",
+  "vars": {
+    "me": "Ddd"
+  },
+  "steps": [
+    {
+      "name": "a member walks a zone line",
+      "do": "server_log",
+      "expect": "bots: .+ walks to zone line .+ toward .+",
+      "timeout": 300,
+      "on_fail": "stop"
+    },
+    {
+      "name": "another member walks a zone line",
+      "do": "server_log",
+      "expect": "bots: .+ walks to zone line .+ toward .+",
+      "timeout": 300,
+      "on_fail": "stop"
+    },
+    {
+      "name": "a normal head-out does not log a zone loop",
+      "do": "server_log",
+      "expect": "bots: .+ zone loop",
+      "timeout": 90,
+      "on_fail": "continue"
+    }
+  ]
+}

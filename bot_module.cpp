@@ -6,6 +6,7 @@
 //
 
 #include "bots.h"
+#include "bot_route.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -1798,30 +1799,219 @@ class BotModule : public CPPModule
                         bots::clearWeaponRegear(bot);
                     }
                 }
+                // Home nation sent a San d'Orian shopping in Windurst to East Ronfaure. Use the
+                // starter area of the city the bot is in, or the home nation when that city has none.
+                // Qualifying is cheap, so a flag that no longer applies drops this tick. soloPlace
+                // walks camps and the navmesh, so the spot itself stays on the 2 second clock.
+                // An errand does not pick the spot. It only asks whether a camp exists, and drops
+                // the flag on the tick the answer is no, which is what the old every-tick call did.
+                // MOVE_PARTY keeps the spot, walks the zone lines, then the last yards to that spot.
+                struct StarterGoal
+                {
+                    xi::ZoneId zone{};
+                    position_t pos{};
+                };
+                // Inside the goal zone, walkTo has no route stall. No gain for the fallback window gives the spot up.
+                struct StarterNear
+                {
+                    timer::time_point since{};
+                    timer::time_point check{};
+                    float             dist{};
+                };
+                static std::map<uint32, StarterGoal> starterGoals;
+                static std::map<uint32, StarterNear> starterNear;
+                // The job the failed walk belonged to. A later job change drops the hold instead of the new flag.
+                struct StarterRetry
+                {
+                    timer::time_point until{};
+                    uint8             job{};
+                };
+                static std::map<uint32, StarterRetry> starterRetry;
+                // The hold is read with the flag down. A town roll sets it while leveling the support job, and
+                // a finished weapon buy sets it too. Neither runs again for a failed walk on this same job, so
+                // the end of the hold is what puts the flag back. A job change drops the hold and leaves the
+                // flag as gear set it.
+                bool starterRetryNow = false;
+                if (const auto hold = starterRetry.find(bot.charId); hold != starterRetry.end())
+                {
+                    if (now < hold->second.until)
+                    {
+                        if (static_cast<uint8>(PChar->GetMJob()) != hold->second.job)
+                        {
+                            starterRetry.erase(hold);
+                        }
+                        else
+                        {
+                            // Keep the flag down so skipHome and the shop cross-sell are not stuck for this hold.
+                            bot.toStarter = false;
+                        }
+                    }
+                    else
+                    {
+                        starterRetry.erase(hold);
+                        bot.toStarter   = true;
+                        starterRetryNow = true;
+                    }
+                }
+                // A job change clears toStarter on its own. Drop the old spot so the next trip looks the place up again.
+                // The same clear drops a route the hold just turned off. think() still treats that route as not idle.
+                if (!bot.toStarter)
+                {
+                    starterGoals.erase(bot.charId);
+                    starterNear.erase(bot.charId);
+                    if (bots::routeNamed(bot.charId, "starter"))
+                    {
+                        bots::endRoute(bot.charId);
+                    }
+                }
                 if (bot.toStarter)
                 {
-                    // Home nation sent a San d'Orian shopping in Windurst to East Ronfaure. Use the
-                    // starter area of the city the bot is in, or the home nation when that city has none.
-                    // Qualifying is cheap, so a flag that no longer applies drops this tick. soloPlace
-                    // walks camps and the navmesh, so the spot itself stays on the 2 second clock.
-                    // An errand does not pick the spot. It only asks whether a camp exists, and drops
-                    // the flag on the tick the answer is no, which is what the old every-tick call did.
+                    // A held goal is the trip. The goal zone is itself a starting area, and the path may cross another
+                    // one. Being in either is not a reason to drop the flag before the spot is reached.
+                    // The tick the hold ends has no goal yet. In a starting area that would cancel the retry.
+                    const bool started = bots::inStartingArea(PChar->getZone()) && !starterGoals.contains(bot.charId) && !starterRetryNow;
                     const bool qualify = !bot.mission && soloBelow > 0 && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal &&
-                                         static_cast<uint32>(PChar->GetMLevel()) < soloBelow && !bots::inStartingArea(PChar->getZone());
-                    if (!qualify)
+                                         static_cast<uint32>(PChar->GetMLevel()) < soloBelow && !started;
+                    if (bot.toStarter && !qualify)
                     {
                         bot.toStarter = false;
+                        starterGoals.erase(bot.charId);
+                        starterNear.erase(bot.charId);
+                        starterRetry.erase(bot.charId);
+                        if (bots::routeNamed(bot.charId, "starter"))
+                        {
+                            bots::endRoute(bot.charId);
+                        }
                     }
-                    else if (bots::errandBusy(bot))
+                    else if (bot.toStarter && bots::errandBusy(bot))
                     {
                         const auto home   = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
                         const auto nation = bots::starterNation(PChar->getZone(), home);
                         if (!bots::starterSpotExists(PChar->GetMLevel(), nation))
                         {
                             bot.toStarter = false;
+                            starterGoals.erase(bot.charId);
+                            starterNear.erase(bot.charId);
+                            starterRetry.erase(bot.charId);
+                            if (bots::routeNamed(bot.charId, "starter"))
+                            {
+                                bots::endRoute(bot.charId);
+                            }
                         }
                     }
-                    else if (due)
+                    else if (bot.toStarter && bots::movePartyOn())
+                    {
+                        // think() runs after this. A party follow, a solo hunt it already owns, or a fight
+                        // would swap the path with this walk on the same tick. Between hunts the walk still goes.
+                        // A solo activity owns that hunt only once the bot is in a starting area. Outside it, this
+                        // walk is still the trip to that area.
+                        const bool partyOwns = PChar->PParty != nullptr;
+                        const bool soloHere  = PChar->loc.zone != nullptr && bots::inStartingArea(PChar->getZone());
+                        const bool soloOwns  = bot.focusTarget != 0 || bot.preySpot.has_value() || (bot.activity == bots::Activity::Solo && soloHere);
+                        if (!partyOwns && !soloOwns && !bots::underAttack(PChar) && !PChar->isDead() && !PChar->isInEvent() &&
+                            PChar->status == xi::Status::Normal && !bots::charZoning(PChar))
+                        {
+                            if (!starterGoals.contains(bot.charId) && due)
+                            {
+                                bots::tickprof::Span starter(bots::tickprof::Part::Starter);
+                                const auto home   = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+                                const auto nation = bots::starterNation(PChar->getZone(), home);
+                                const auto place  = bots::soloPlace(PChar->GetMLevel(), nation);
+                                if (!place)
+                                {
+                                    bot.toStarter = false;
+                                }
+                                else
+                                {
+                                    starterGoals[bot.charId] = StarterGoal{ place->zone, place->pos };
+                                    ShowInfoFmt("bots: {} walks toward {} to level (level {})", bot.name, zoneText(place->zone), static_cast<int>(PChar->GetMLevel()));
+                                }
+                            }
+                            if (const auto goal = starterGoals.find(bot.charId); goal != starterGoals.end() && bot.toStarter)
+                            {
+                                if (PChar->getZone() == goal->second.zone)
+                                {
+                                    constexpr float kStarterNear = 5.0f;
+                                    if (bots::routeNamed(bot.charId, "starter"))
+                                    {
+                                        bots::endRoute(bot.charId);
+                                    }
+                                    const auto dist = distance(PChar->loc.p, goal->second.pos);
+                                    if (dist > kStarterNear)
+                                    {
+                                        bool stalled = false;
+                                        {
+                                            auto&      approach = starterNear[bot.charId];
+                                            const auto stallFor = std::chrono::seconds(bots::moveFallbackSeconds() > 0 ? bots::moveFallbackSeconds() : 60);
+                                            // A gap means this walk was not running (dead, a cutscene, still on the zone line).
+                                            const bool away = approach.check == timer::time_point{} || now - approach.check > std::chrono::seconds(2);
+                                            if (away)
+                                            {
+                                                approach.since = now;
+                                                approach.check = now;
+                                                approach.dist  = dist;
+                                            }
+                                            else if (now - approach.check >= std::chrono::seconds(1))
+                                            {
+                                                approach.check = now;
+                                                if (approach.dist - dist >= 5.0f)
+                                                {
+                                                    approach.since = now;
+                                                    approach.dist  = dist;
+                                                }
+                                                else if (now - approach.since >= stallFor)
+                                                {
+                                                    stalled = true;
+                                                }
+                                            }
+                                        }
+                                        if (stalled)
+                                        {
+                                            ShowInfoFmt("bots: {} route failed: no path", bot.name);
+                                            bot.toStarter = false;
+                                            starterGoals.erase(goal);
+                                            starterNear.erase(bot.charId);
+                                            starterRetry[bot.charId] = StarterRetry{
+                                                now + std::chrono::minutes(static_cast<std::chrono::minutes::rep>(bots::moveHopMinutes())),
+                                                static_cast<uint8>(PChar->GetMJob()),
+                                            };
+                                        }
+                                        else if (packets_ != nullptr)
+                                        {
+                                            bots::walkTo(PChar, goal->second.pos, kStarterNear, now, "starter", &bot, packets_.get());
+                                        }
+                                    }
+                                    else
+                                    {
+                                        bot.toStarter = false;
+                                        starterGoals.erase(goal);
+                                        starterNear.erase(bot.charId);
+                                        starterRetry.erase(bot.charId);
+                                    }
+                                }
+                                else
+                                {
+                                    // Back on a zone line. The in-zone clock starts again after the next arrival.
+                                    starterNear.erase(bot.charId);
+                                    if (!bots::moveSwapHeld(PChar, goal->second.zone, "starter") && packets_ != nullptr)
+                                    {
+                                        const auto step = bots::routeToZone(PChar, goal->second.zone, now, "starter", &bot, packets_.get(), goal->second.pos);
+                                        if (step == bots::RouteMove::Failed)
+                                        {
+                                            bot.toStarter = false;
+                                            starterGoals.erase(goal);
+                                            bots::endRoute(bot.charId);
+                                            starterRetry[bot.charId] = StarterRetry{
+                                                now + std::chrono::minutes(static_cast<std::chrono::minutes::rep>(bots::moveHopMinutes())),
+                                                static_cast<uint8>(PChar->GetMJob()),
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else if (bot.toStarter && due)
                     {
                         bots::tickprof::Span starter(bots::tickprof::Part::Starter);
                         const auto home   = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));

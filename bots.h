@@ -1305,6 +1305,14 @@ inline auto moveFreeLabel(const std::string_view what) -> bool
            what == "idle";
 }
 
+// Party follow, the recruit yank, a camp head-out, the wipe return, and the starter yank walk zone lines.
+// Sky and Sea still travel while those switches are on. Dynamis and the 50-yalm regroup stay as they are.
+// FRESH_START forces this on. It does not need MISSIONS.
+inline auto movePartyOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.MOVE_PARTY", false);
+}
+
 // Two routes this close, in seconds, are the same trip: take the one that spends less gil.
 inline auto moveTieSeconds() -> uint32
 {
@@ -3082,8 +3090,11 @@ struct MoveTry
     bool queried{ false };
 };
 auto moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick) -> MoveTry;
-auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS / FREE)
+auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS / FREE / PARTY)
+auto routeWalking(uint32 charId) -> bool; // hops or a search, not the 60s stand after a failed party route
+auto routeClosedHeld(uint32 charId, timer::time_point tick) -> bool; // the 60s stand after a failed closed trip is still running
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
+auto routeNamed(uint32 charId, std::string_view what) -> bool; // that walk's caller name, when one is in progress
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();
@@ -3332,6 +3343,8 @@ void repairPosition(CCharEntity* PChar, const char* source);
 
 // Disappear, a zone request, or no zone yet. A character in that state is not invited.
 auto charZoning(const CCharEntity* PChar) -> bool;
+// Engaged, a battle target, hate already recorded, or a mob that already has this character targeted.
+auto underAttack(CCharEntity* PChar) -> bool;
 // The mob this bot reserved in a starter zone. Dropped when it stops going after that mob.
 void releaseCrowdHold(uint32 charId);
 

@@ -15,6 +15,10 @@
 //   A paid warp sends the stock teleport option. The script deletes the gil and setPos.
 //   MOVE_FALLBACK_SECONDS warps or takes one instant hop when a walk stops gaining ground.
 //   A MOVE_FREE errand (prey, roam, fish, craft, shop, bazaar, auction, dynamis) does not take that hop.
+//   MOVE_PARTY walks follow, recruit, camp, the starter yank, and party gathering. Those trips do not take the instant hop.
+//   A party gather is one of them only while MOVE_PARTY is on. MOVE_MISSIONS alone still falls back to travel().
+//   Each member plans its own route. A new pfollow or camp search waits until the goal zone changes,
+//   and at least 10 seconds since that member last searched. The plan budget caps the rest of the tick.
 //
 
 #include "bots.h"
@@ -519,10 +523,75 @@ auto takePlanSlot(const timer::time_point tick) -> bool
     return true;
 }
 
+// True when this tick can still start a search. Does not take the slot; resume() does.
+auto planRoom(const timer::time_point tick) -> bool
+{
+    const auto now = timer::now();
+    if (gSlotTick != tick)
+    {
+        return pathbudget::allow();
+    }
+    if (gPlans >= movePlansPerTick() || now >= gPlanUntil)
+    {
+        return false;
+    }
+    return pathbudget::allow();
+}
+
+// A party trip that failed stands and tries again after the zone-loop hold. It does not travel.
+constexpr auto kPartyRetry = std::chrono::seconds(60);
+// A member does not search again for a pfollow or camp goal inside this gap.
+constexpr auto kMemberSearchGap = std::chrono::seconds(10);
+
+std::map<uint32, timer::time_point> gClosedHold;
+std::map<uint32, timer::time_point> gMemberSearch; // when this member last started a pfollow or camp search
+
+// One list. Party labels and the free-time labels both refuse the instant hop.
+// "party" is on the list only while MOVE_PARTY is on. MOVE_MISSIONS alone still takes the fallback hop.
+// A citizen trip is closed too. It does not take the 60s party hold.
+auto closedTrip(const std::string_view what) -> bool
+{
+    if (what == "party")
+    {
+        return movePartyOn();
+    }
+    return what == "citizen" || what == "pfollow" || what == "camp" || what == "recruit" || what == "starter" || moveFreeLabel(what);
+}
+
+auto partyClosed(const std::string_view what) -> bool
+{
+    if (what == "citizen")
+    {
+        return false;
+    }
+    return closedTrip(what);
+}
+
+// Follow and camp each search on their own. The 10s gap is per member, not per party.
+auto memberPlan(const std::string_view what) -> bool
+{
+    return what == "pfollow" || what == "camp";
+}
+
 auto failRoute(const uint32 id, const std::string_view name, const std::string_view why) -> RouteMove
 {
+    // The fallback count is per trip. dropRoute keeps it for the next zone of that trip.
+    // A failed closed trip drops it, or the next pfollow stalls once and gives up.
+    bool dropFallback = false;
+    if (const auto it = gWalks.find(id); it != gWalks.end())
+    {
+        if (partyClosed(it->second.tripWhat))
+        {
+            gClosedHold[id] = timer::now() + kPartyRetry;
+        }
+        dropFallback = closedTrip(it->second.tripWhat);
+    }
     ShowInfoFmt("bots: {} route failed: {}", name, why);
     gWalks.erase(id);
+    if (dropFallback)
+    {
+        gFallback.erase(id);
+    }
     return RouteMove::Failed;
 }
 
@@ -1258,17 +1327,25 @@ auto tripLiteral(const std::string& what) -> const char*
     {
         return "bag";
     }
-    if (what == "follow")
+    if (what == "follow" || what == "pfollow")
     {
         return "follow";
-    }
-    if (what == "mission")
-    {
-        return "mission";
     }
     if (what == "camp")
     {
         return "camp";
+    }
+    if (what == "recruit")
+    {
+        return "recruit";
+    }
+    if (what == "starter")
+    {
+        return "starter";
+    }
+    if (what == "mission")
+    {
+        return "mission";
     }
     if (what == "party")
     {
@@ -1277,6 +1354,58 @@ auto tripLiteral(const std::string& what) -> const char*
     if (what == "citizen")
     {
         return "citizen";
+    }
+    if (what == "prey")
+    {
+        return "prey";
+    }
+    if (what == "roam")
+    {
+        return "roam";
+    }
+    if (what == "solo")
+    {
+        return "solo";
+    }
+    if (what == "seeking")
+    {
+        return "seeking";
+    }
+    if (what == "farm")
+    {
+        return "farm";
+    }
+    if (what == "gather")
+    {
+        return "gather";
+    }
+    if (what == "fish")
+    {
+        return "fish";
+    }
+    if (what == "craft")
+    {
+        return "craft";
+    }
+    if (what == "shop")
+    {
+        return "shop";
+    }
+    if (what == "bazaar")
+    {
+        return "bazaar";
+    }
+    if (what == "auction")
+    {
+        return "auction";
+    }
+    if (what == "dynamis")
+    {
+        return "dynamis";
+    }
+    if (what == "idle")
+    {
+        return "idle";
     }
     return "walk";
 }
@@ -1367,7 +1496,7 @@ auto tryCross(CCharEntity* PChar, const Edge& hop) -> Cross
     // travel() notes the swap. A walked line has to as well, or the one-minute hold never starts.
     if (const auto it = gWalks.find(PChar->id); it != gWalks.end() && moveFreeLabel(it->second.tripWhat))
     {
-        noteMoveSwap(PChar, dest, it->second.tripWhat.c_str());
+        noteMoveSwap(PChar, dest, tripLiteral(it->second.tripWhat));
     }
     return Cross::Went;
 }
@@ -3457,12 +3586,6 @@ void gapCensus(const timer::time_point tick)
     gGapCount.clear();
 }
 
-// Citizen and free-time errands walk or take a real warp. They do not finish the trip with travel().
-auto skipsInstantHop(const std::string& what) -> bool
-{
-    return what == "citizen" || moveFreeLabel(what);
-}
-
 auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> RouteMove
 {
     if (PChar == nullptr)
@@ -3474,8 +3597,8 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
     const auto elapsed = stallSeconds(walk);
     if (fb.rest || fb.count >= 3)
     {
-        // A citizen or free-time trip never finishes by teleport. The warp attempt below is a real menu or spell.
-        if (skipsInstantHop(walk.tripWhat))
+        // A citizen, party, or free-time trip never finishes by teleport. The warp attempt below is a real menu or spell.
+        if (closedTrip(walk.tripWhat))
         {
             return failRoute(PChar->id, PChar->getName(), "no path");
         }
@@ -3514,8 +3637,8 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
         return RouteMove::Moving;
     }
 
-    // Zone lines and a paid warp are the player way. A citizen or a free-time errand does not skip the rest.
-    if (skipsInstantHop(walk.tripWhat))
+    // Zone lines and a paid warp are the player way. A citizen, a party trip, or a free-time errand does not skip the rest.
+    if (closedTrip(walk.tripWhat))
     {
         return failRoute(PChar->id, PChar->getName(), reason);
     }
@@ -3775,7 +3898,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
             }
             if (moveFreeLabel(walk.tripWhat))
             {
-                noteMoveSwap(PChar, link.to, walk.tripWhat.c_str());
+                noteMoveSwap(PChar, link.to, tripLiteral(walk.tripWhat));
             }
             walk.warp.counted = true;
         }
@@ -3901,7 +4024,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
         }
         if (moveFreeLabel(walk.tripWhat))
         {
-            noteMoveSwap(PChar, link.to, walk.tripWhat.c_str());
+            noteMoveSwap(PChar, link.to, tripLiteral(walk.tripWhat));
         }
         walk.warp.counted = true;
     }
@@ -5656,6 +5779,27 @@ void endRoute(const uint32 charId)
 {
     dropRoute(charId);
     gFallback.erase(charId);
+    gClosedHold.erase(charId);
+    // The stamp only changes a search inside the gap. Older rows are one per character that ever
+    // searched, and nothing else drops them. A stamp still inside the gap stays, so the next
+    // search keeps waiting. Sweeping on every call would walk the map once per route.
+    const auto now = timer::now();
+    static timer::time_point swept;
+    if (swept == timer::time_point{} || now >= swept + kMemberSearchGap)
+    {
+        swept = now;
+        for (auto it = gMemberSearch.begin(); it != gMemberSearch.end();)
+        {
+            if (now >= it->second + kMemberSearchGap)
+            {
+                it = gMemberSearch.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
 }
 
 void endFreeRoute(const uint32 charId, const std::string_view what)
@@ -5677,6 +5821,22 @@ auto routeActive(const uint32 charId) -> bool
     return gWalks.find(charId) != gWalks.end();
 }
 
+auto routeWalking(const uint32 charId) -> bool
+{
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used)
+    {
+        return false;
+    }
+    return it->second.search != nullptr || !it->second.hops.empty();
+}
+
+auto routeClosedHeld(const uint32 charId, const timer::time_point tick) -> bool
+{
+    const auto it = gClosedHold.find(charId);
+    return it != gClosedHold.end() && tick < it->second;
+}
+
 auto routeGoal(const uint32 charId) -> std::optional<xi::ZoneId>
 {
     const auto it = gWalks.find(charId);
@@ -5685,6 +5845,12 @@ auto routeGoal(const uint32 charId) -> std::optional<xi::ZoneId>
         return std::nullopt;
     }
     return it->second.goal;
+}
+
+auto routeNamed(const uint32 charId, const std::string_view what) -> bool
+{
+    const auto it = gWalks.find(charId);
+    return it != gWalks.end() && it->second.tripWhat == what;
 }
 
 auto routeTouchMenu(const CCharEntity* PChar) -> bool
@@ -6010,8 +6176,22 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         return RouteMove::Moving;
     }
 
-    auto& walk = gWalks[PChar->id];
-    if (!walk.used || walk.goal != zone)
+    auto& walk     = gWalks[PChar->id];
+    auto  goal     = zone;
+    bool  keptGoal = false;
+    // The leader's next zone does not start another search inside the gap. Keep walking the one already in hand.
+    if (memberPlan(what) && walk.used && walk.tripWhat == what && walk.goal != goal)
+    {
+        const auto stamped = gMemberSearch.find(PChar->id);
+        const bool recent  = stamped != gMemberSearch.end() && tick < stamped->second + kMemberSearchGap;
+        // Already in that goal: the walk is finished. Keeping it would run the hop list out and fail.
+        if (recent && PChar->getZone() != walk.goal && (walk.search || !walk.hops.empty()))
+        {
+            goal     = walk.goal;
+            keptGoal = true;
+        }
+    }
+    if (!walk.used || walk.goal != goal)
     {
         // A discarded free-time walk must not leave its warp count for the next trip.
         if (walk.used && moveFreeLabel(walk.tripWhat))
@@ -6020,9 +6200,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         }
         walk      = Walk{};
         walk.used = true;
-        walk.goal = zone;
+        walk.goal = goal;
     }
-    if (spotSet(goalAt))
+    // The caller's spot is in the new zone. Keeping the old goal must not store those coordinates.
+    if (spotSet(goalAt) && !keptGoal)
     {
         walk.goalAt = goalAt;
     }
@@ -6032,6 +6213,18 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     if (!what.empty())
     {
         walk.tripWhat = std::string(what);
+    }
+    if (partyClosed(walk.tripWhat))
+    {
+        if (const auto held = gClosedHold.find(PChar->id); held != gClosedHold.end())
+        {
+            if (tick < held->second)
+            {
+                stand(PChar);
+                return RouteMove::Moving;
+            }
+            gClosedHold.erase(held);
+        }
     }
     // A ferry, airship, or pirate deck has no zone line. Wait for the landing instead of an instant hop.
     // A ride hop that is already current still boards through runService.
@@ -6077,8 +6270,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     }
     if (const auto it = gFallback.find(PChar->id); it != gFallback.end() && it->second.rest)
     {
-        // A citizen or free-time trip does not take the instant hop. The walk fails and they try again later.
-        if (skipsInstantHop(walk.tripWhat))
+        // A citizen, party, or free-time trip does not take the instant hop. The walk fails and they try again later.
+        if (closedTrip(walk.tripWhat))
         {
             return failRoute(PChar->id, PChar->getName(), "no path");
         }
@@ -6119,6 +6312,22 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
 
     if (!walk.search && walk.hops.empty())
     {
+        // Each member searches for itself. A goal that just changed still waits out the gap, and a full tick budget waits one tick.
+        if (memberPlan(walk.tripWhat))
+        {
+            const auto stamped = gMemberSearch.find(PChar->id);
+            if (stamped != gMemberSearch.end() && tick < stamped->second + kMemberSearchGap)
+            {
+                stand(PChar);
+                return RouteMove::Moving;
+            }
+            if (!planRoom(tick))
+            {
+                stand(PChar);
+                return RouteMove::Moving;
+            }
+            gMemberSearch[PChar->id] = tick;
+        }
         beginSearch(walk, PChar);
     }
     if (walk.search)

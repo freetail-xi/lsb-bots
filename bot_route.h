@@ -37,6 +37,7 @@ struct ZoneReach
 auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
 
 // Walk zone lines from the bot's zone to `zone`. The caller walks the last yards inside that zone.
+// Party callers (pfollow, camp, recruit, starter, party) and free-time labels never finish the rest of the trip with travel.
 // A switch that is off does not call this. There is no instant move on failure.
 // bot and packets are set by the mission and hourglass callers so MOVE_TOUCH can talk. Null skips the detour.
 auto routeToZone(CCharEntity* PChar, xi::ZoneId zone, timer::time_point tick, std::string_view what, Bot* bot = nullptr, PacketSystem* packets = nullptr, const position_t& goalAt = {}) -> RouteMove;
