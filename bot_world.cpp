@@ -203,6 +203,57 @@ auto inStartingArea(const xi::ZoneId zone) -> bool
     return false;
 }
 
+// The nation whose starter zones this city or its neighboring fields belong to.
+// Jeuno and everywhere else are unset: a bot there is not sent to its home nation.
+auto regionNation(const xi::ZoneId zone) -> std::optional<uint8>
+{
+    for (uint8 nation = 0; nation < kStartingAreas.size(); ++nation)
+    {
+        if (zone == kStartingAreas[nation][0] || zone == kStartingAreas[nation][1])
+        {
+            return nation;
+        }
+    }
+    const auto id = static_cast<uint16>(zone);
+    if (id >= 230 && id <= 233)
+    {
+        return 0;
+    }
+    if (id >= 234 && id <= 237)
+    {
+        return 1;
+    }
+    if (id >= 238 && id <= 242)
+    {
+        return 2;
+    }
+    // The same field zones neighborZones lists for those cities, and not Jeuno's.
+    static constexpr std::array<std::pair<uint16, uint8>, 14> fields{ {
+        { 102, 0 }, { 140, 0 },
+        { 108, 1 }, { 109, 1 }, { 172, 1 },
+        { 117, 2 }, { 118, 2 }, { 145, 2 }, { 192, 2 },
+        { 100, 0 }, { 101, 0 }, { 106, 1 }, { 107, 1 }, { 115, 2 },
+    } };
+    for (const auto& [field, nation] : fields)
+    {
+        if (field == id)
+        {
+            return nation;
+        }
+    }
+    return std::nullopt;
+}
+
+// Jeuno, Selbina, and the rest have no region. The home nation is where that bot solos.
+auto starterNation(const xi::ZoneId zone, const uint8 home) -> uint8
+{
+    if (const auto region = regionNation(zone))
+    {
+        return *region;
+    }
+    return home;
+}
+
 // Nation under 3 is chars.nation / profile.nation. Anything else: the other zone of the pair `here` belongs to.
 auto otherStartingZone(const uint8 nation, const xi::ZoneId here) -> std::optional<xi::ZoneId>
 {

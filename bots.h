@@ -821,6 +821,12 @@ struct MissionTrip
     timer::time_point actedAt{};
     timer::time_point playerAt{};
     xi::ZoneId        lookedZone{};
+    timer::time_point walkAt{};    // in the goal zone: when the walk toward the NPC last gained ground
+    timer::time_point walkCheck{}; // last once-a-second look at that distance
+    float             walkDist{};
+    xi::ZoneId        walkZone{};
+    position_t        walkGoal{}; // the stand walkAt is measuring; a new NPC in this zone starts the clock over
+    bool              walkHop{}; // already took the in-zone hop to the NPC this arrival
 };
 
 // A loaded field mob that drops a mission item. The solo level window is not applied: a level-75 key bot
@@ -968,7 +974,7 @@ struct Bot
     uint8                       missionFailNation{ 0xFF };
     uint8                       missionFailStep{ 0xFF };
     uint16                      missionFailFact{ 0xFFFF };
-    bool                        zoneLoopDrop{};   // the zone-loop guard fired; think drops party, recruiter, and camp
+    bool                        zoneLoopDrop{};   // second loop in 30 minutes, no real player; think drops party, recruiter, and camp
     timer::time_point           zoneAvoidUntil{}; // do not pick zoneAvoidId or zoneAvoidCamp again until this
     uint32                      zoneAvoidId{};    // party leader or recruiter the loop was chasing
     xi::ZoneId                  zoneAvoidCamp{};  // camp zone the loop was heading to
@@ -1022,6 +1028,7 @@ struct Bot
     bool                        shopGilNoted{};  // "no gil" has already been logged for this bot
     bool                        shopNoSell{};    // the last sell could not free the bag; the purge may run
     timer::time_point           shopSellAfter{}; // a trip that would free too little waits until this
+    timer::time_point           shopCrossAfter{}; // a cross-zone sell cancelled while a field spot or starter trip is set
     std::optional<BazaarTrip>   bazaar;          // a Jeuno sit; empty when not on one
     bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list
     bool                        bazaarRicher{};  // that output prices above what an NPC pays
@@ -1729,6 +1736,14 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, bool travellin
 auto followOrder(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
 
 void travel(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos, const char* source = "travel");
+// Shop, fish, craft, bazaar, and auction own the bot until the trip ends. For a minute after one of
+// those changes zone, a starter, solo, farm, gather, prey, roam, or recruit trip does not zone the
+// other way, and the reverse is true too. Same-zone moves are not held.
+auto errandBusy(const Bot& bot) -> bool;
+auto moveSwapHeld(CCharEntity* PChar, xi::ZoneId dest, const char* source) -> bool;
+// Walked zone lines and warps. The 30-minute drop, the follow-only hold (source "follow" still
+// crosses), and the same five-destinations counter travel() uses, including its caller census.
+auto walkZoneHeld(CCharEntity* PChar, xi::ZoneId dest, const char* source) -> bool;
 
 // Finite, and each axis inside ±100000. chars.pos_y is float(7,3); a NaN or a huge y fails that UPDATE.
 auto positionOk(const position_t& pos) -> bool;
@@ -1805,18 +1820,22 @@ auto ringAround(CCharEntity* PChar, const position_t& around) -> position_t;
 // The fitted goal for this walk, or empty when the point was dropped or the walk was given up.
 auto guardWalk(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what) -> std::optional<position_t>;
 auto takeStuck(uint32 charId) -> bool; // true once, the tick after a give-up
+auto walkBlocked(uint32 charId, const position_t& pos) -> bool; // guardWalk already gave up on this stand
 void clearStuck(uint32 charId);        // the errand was dropped; a later walk to a new place may try
 // True while the pool zone-loop drop is in effect for this leader or this camp zone.
 auto zoneLoopAvoids(const Bot& bot, uint32 otherId, xi::ZoneId camp, timer::time_point now) -> bool;
 // A step to the side while a real player has been facing this bot, or empty when there is nothing to do.
 auto asideStep(CCharEntity* PChar, timer::time_point tick) -> std::optional<position_t>;
 void notePathCensus(timer::time_point tick);
+void noteGapCensus(timer::time_point tick); // top 10 zone pairs whose route could not be planned, once an hour
 
 // bot_world.cpp
 auto afterEra(uint16 zoneId) -> bool; // Abyssea, and zones numbered 256 and up
 auto findCamps(uint8 level) -> std::vector<Place>;
 auto campZoneNames(uint8 level, std::size_t count) -> std::vector<std::string>;
 auto inStartingArea(xi::ZoneId zone) -> bool; // West/East Ronfaure, North/South Gustaberg, West/East Sarutabaruta
+auto regionNation(xi::ZoneId zone) -> std::optional<uint8>; // 0 San d'Oria, 1 Bastok, 2 Windurst, when this zone is that nation's city or its neighboring fields
+auto starterNation(xi::ZoneId zone, uint8 home) -> uint8; // regionNation, or home when this zone is Jeuno or anywhere else
 auto otherStartingZone(uint8 nation, xi::ZoneId here) -> std::optional<xi::ZoneId>; // the nation's other starting zone; nation >= 3 uses the pair `here` is in
 auto soloPlace(uint8 level, uint8 nation) -> std::optional<Place>; // a spot in that nation's starting zones; nation >= 3 uses all six
 auto spotNear(xi::ZoneId zone, const position_t& around, float minRadius, float maxRadius) -> position_t;

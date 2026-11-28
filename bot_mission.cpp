@@ -1327,9 +1327,51 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
     trip.hops   = 0;
     if (distance(PChar->loc.p, pos) > within)
     {
+        // routeToZone reports arrival at the zone line. The walk to the NPC then dies on one blocked
+        // stand: abandonStuck consumes takeStuck, and guardWalk refuses that same point forever.
+        const auto fallback = moveFallbackSeconds();
+        if (moveMissionsOn() && fallback > 0)
+        {
+            const bool newTarget = trip.walkZone != zone || trip.walkAt == timer::time_point{} || std::fabs(trip.walkGoal.x - pos.x) > 1.0f ||
+                                   std::fabs(trip.walkGoal.z - pos.z) > 1.0f;
+            if (newTarget)
+            {
+                trip.walkAt    = tick;
+                trip.walkCheck = tick;
+                trip.walkDist  = distance(PChar->loc.p, pos);
+                trip.walkZone  = zone;
+                trip.walkGoal  = pos;
+                trip.walkHop   = false;
+            }
+            else if (tick - trip.walkCheck >= std::chrono::seconds(1))
+            {
+                trip.walkCheck = tick;
+                const auto now = distance(PChar->loc.p, pos);
+                if (trip.walkDist - now >= 5.0f)
+                {
+                    trip.walkAt   = tick;
+                    trip.walkDist = now;
+                }
+            }
+            const auto stalled = trip.walkAt != timer::time_point{} && tick - trip.walkAt >= std::chrono::seconds(fallback);
+            if (!trip.walkHop && (walkBlocked(PChar->id, pos) || stalled))
+            {
+                travel(PChar, zone, pos, "mission");
+                // A refused travel used to return here, so the bot never walked and the clock never moved.
+                trip.walkHop = true;
+                if (PChar->requestedZoneChange || PChar->status == xi::Status::Disappear)
+                {
+                    return Step::Moving;
+                }
+            }
+        }
         walkTo(PChar, pos, within, tick, "mission");
         return Step::Moving;
     }
+    trip.walkHop  = false;
+    trip.walkAt   = {};
+    trip.walkZone = {};
+    trip.walkGoal = {};
     if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
     {
         PChar->PAI->PathFind->Clear();

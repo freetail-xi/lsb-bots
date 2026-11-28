@@ -1037,6 +1037,17 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     }
     bot.shopSellAfter = {};
 
+    // The field spot, or a starter trip that has not left, is what bounces a sell back into the zone
+    // loop. An idle bot under SOLO_BELOW, or one whose activity already stopped, can still leave to sell.
+    const bool fieldSpot = bot.activitySpot.has_value() &&
+                           (bot.activity == Activity::Solo || bot.activity == Activity::Seeking || bot.activity == Activity::Farm ||
+                            bot.activity == Activity::Gather);
+    const bool holdCrossSell = fieldSpot || bot.toStarter;
+    if (holdCrossSell && tick < bot.shopCrossAfter)
+    {
+        return false;
+    }
+
     int  best  = -1;
     int  score = 0;
     for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
@@ -1064,13 +1075,10 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
-    // A solo, seeking, farm, or gather spot is already set. The first home-nation vendor is the
-    // city next to that field (Windurst Waters, Southern San d'Oria). Leaving for it and coming
-    // straight back is the pool zone loop. A vendor in this zone can still buy the stack.
-    const bool field = bot.activity == Activity::Solo || bot.activity == Activity::Seeking || bot.activity == Activity::Farm || bot.activity == Activity::Gather;
-    if (field && bot.shop->zone != PChar->getZone())
+    if (holdCrossSell && bot.shop->zone != PChar->getZone())
     {
         bot.shop.reset();
+        bot.shopCrossAfter = tick + std::chrono::minutes(3);
         return false;
     }
     ShowInfoFmt("bots: {} goes shopping at {} in {}", bot.name, prettyName(bot.shop->npcName), zoneLabel(bot.shop->zone));

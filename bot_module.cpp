@@ -1048,16 +1048,23 @@ class BotModule : public CPPModule
                 }
                 if (bot.toStarter)
                 {
-                    bot.toStarter = false;
-                    if (!bot.mission && soloBelow > 0 && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal &&
-                        static_cast<uint32>(PChar->GetMLevel()) < soloBelow && !bots::inStartingArea(PChar->getZone()))
+                    // Home nation sent a San d'Orian shopping in Windurst to East Ronfaure. Use the
+                    // starter area of the city the bot is in, or the home nation when that city has none.
+                    // An errand trip keeps the move until it ends.
+                    const bool qualify = !bot.mission && soloBelow > 0 && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal &&
+                                         static_cast<uint32>(PChar->GetMLevel()) < soloBelow && !bots::inStartingArea(PChar->getZone());
+                    const auto home   = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+                    const auto nation = qualify ? bots::starterNation(PChar->getZone(), home) : uint8{};
+                    const auto place  = qualify ? bots::soloPlace(PChar->GetMLevel(), nation) : std::nullopt;
+                    if (!qualify || !place)
                     {
-                        const auto nation = static_cast<uint8>(PChar->profile.nation);
-                        if (const auto place = bots::soloPlace(PChar->GetMLevel(), nation))
-                        {
-                            ShowInfoFmt("bots: {} goes to {} to level (level {})", bot.name, zoneText(place->zone), static_cast<int>(PChar->GetMLevel()));
-                            bots::travel(PChar, place->zone, place->pos, "starter");
-                        }
+                        bot.toStarter = false;
+                    }
+                    else if (!bots::errandBusy(bot) && !bots::moveSwapHeld(PChar, place->zone, "starter"))
+                    {
+                        bot.toStarter = false;
+                        ShowInfoFmt("bots: {} goes to {} to level (level {})", bot.name, zoneText(place->zone), static_cast<int>(PChar->GetMLevel()));
+                        bots::travel(PChar, place->zone, place->pos, "starter");
                     }
                 }
                 timed("sort", [&] { bots::sortBags(bot, *packets_, now); });

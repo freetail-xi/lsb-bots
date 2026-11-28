@@ -48,6 +48,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <string>
 #include <tuple>
@@ -64,6 +65,8 @@ namespace
 constexpr float kLineRange = 40.0f;
 // Walk up to the line. The cross happens at kLineRange, so this is only the path target.
 constexpr float kLineStand = 4.0f;
+// A zone-in lands a few yalms off the return origin. The 40-yalm cross matches almost every door.
+constexpr float kReturnLanding = 8.0f;
 // MV design: a zone change counts as 10 seconds. Not measured.
 constexpr float kZoneSeconds = 10.0f;
 // pathfind.cpp kYalmsPerSecondPerSpeed. BotPathOwner then doubles it, except city courtesy under PATH_GUARD.
@@ -227,6 +230,8 @@ struct Walk
     bool                    meshSet{};
     bool                    meshOk{};
     uint32                  meshLine{};
+    uint32                  doorLine{}; // previous zone line; a paired return is not crossed until the bot has walked clear of it
+    bool                    clearedDoor{};
     position_t              meshAt{};
     position_t              goalAt{};
     std::string             tripWhat{"mission"};
@@ -252,26 +257,12 @@ struct Fallback
     bool  restLogged{};
 };
 
-struct ZoneHop
-{
-    xi::ZoneId        zone{};
-    timer::time_point when{};
-};
-
-struct ZoneGuard
-{
-    std::vector<ZoneHop> hops;
-    timer::time_point    holdUntil{};
-    bool                 logged{};
-};
-
 std::vector<Edge>                 gEdges;
 std::vector<std::vector<uint32>>  gExits;
 std::vector<uint8>                gLoaded;
 std::map<uint32, Walk>            gWalks;
 std::map<uint32, Fallback>        gFallback;
 std::set<uint16>                  gGuideMiss; // a survival guide in this zone could not be walked to
-std::map<uint32, ZoneGuard>       gZoneGuards;
 timer::time_point                 gSlotTick{};
 uint32                            gPlans{};
 timer::time_point                 gPlanUntil{};
@@ -609,6 +600,43 @@ auto chainOf(const Search& search, uint16 node) -> std::vector<Planned>
     return rev;
 }
 
+auto edgeByLine(const uint32 lineId) -> const Edge*
+{
+    if (lineId == 0)
+    {
+        return nullptr;
+    }
+    for (const auto& edge : gEdges)
+    {
+        if (edge.lineId == lineId)
+        {
+            return &edge;
+        }
+    }
+    return nullptr;
+}
+
+// The landing of one line sits inside the other's 40-yalm cross, and taking it puts the bot back
+// on the first. Pso'Xja zi9g lands on The Shrouded Maw z0a0, about 5 yalms from that line's origin.
+auto pairedDoor(const Edge& arrived, const Edge& out) -> bool
+{
+    if (out.to != arrived.from || arrived.to != out.from)
+    {
+        return false;
+    }
+    return distance(out.origin, arrived.destination, true) <= kLineRange && distance(out.destination, arrived.origin, true) <= kLineRange;
+}
+
+auto pairedArrival(const CCharEntity* PChar, const Edge& out) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    const auto* arrived = edgeByLine(PChar->m_PrevZonelineID);
+    return arrived != nullptr && pairedDoor(*arrived, out);
+}
+
 auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> PlanResult
 {
     if (!walk.search)
@@ -707,6 +735,41 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         {
             exits = gExits[zone];
         }
+        const auto exitOpen = [&](const uint32 ei) -> bool
+        {
+            if (ei >= gEdges.size() || lineBlocked(walk, ei))
+            {
+                return false;
+            }
+            const auto& out = gEdges[ei];
+            if (pastZone(out.to) && !pastZone(walk.goal))
+            {
+                return false;
+            }
+            const auto dest = zoneIndex(out.to);
+            if (dest < 0)
+            {
+                return false;
+            }
+            const auto v = static_cast<uint16>(layer1 ? dest + MAX_ZONEID : dest);
+            if (v >= search.width || search.settled[v] != 0)
+            {
+                return false;
+            }
+            if (rental && !zoneutils::CanZoneUseMisc(out.to, xi::ZoneMisc::Mount))
+            {
+                return false;
+            }
+            return true;
+        };
+        int openExits = 0;
+        for (const auto ei : exits)
+        {
+            if (exitOpen(ei))
+            {
+                ++openExits;
+            }
+        }
         for (const auto ei : exits)
         {
             if (ei >= gEdges.size() || lineBlocked(walk, ei))
@@ -730,6 +793,15 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
                 continue;
             }
             if (rental && !zoneutils::CanZoneUseMisc(edge.to, xi::ZoneMisc::Mount))
+            {
+                continue;
+            }
+            // Entering through a door and leaving through the door you are standing on does not move you.
+            // The way back stays when it is the goal or the only exit. 40 yalms is the cross, not the landing.
+            const auto via = u < search.via.size() ? search.via[u] : -1;
+            const bool reverse = via >= 0 && static_cast<std::size_t>(via) < gEdges.size() && pairedDoor(gEdges[static_cast<std::size_t>(via)], edge);
+            const bool onLanding = u < search.entry.size() && distance(search.entry[u], edge.origin, true) <= kReturnLanding && pairedArrival(PChar, edge);
+            if ((reverse || onLanding) && edge.to != walk.goal && openExits > 1)
             {
                 continue;
             }
@@ -837,53 +909,36 @@ void stepBack(CCharEntity* PChar, const position_t& origin, const timer::time_po
     }
 }
 
-// Fifth different destination in 30 seconds holds the bot for 60. The line matches the travel guard.
-auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest) -> bool
+// The trip name is a string literal in the caller. ZoneHop keeps that pointer.
+auto walkCaller(const CCharEntity* PChar) -> const char*
 {
-    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->getZone() == dest)
+    if (PChar == nullptr)
     {
-        return false;
+        return "walk";
     }
-    const auto now   = timer::now();
-    auto&      guard = gZoneGuards[PChar->id];
-    if (guard.holdUntil != timer::time_point{})
+    const auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end())
     {
-        if (now < guard.holdUntil)
-        {
-            return true;
-        }
-        guard.hops.clear();
-        guard.holdUntil = {};
-        guard.logged    = false;
+        return "walk";
     }
-    const auto window = std::chrono::seconds(30);
-    std::erase_if(guard.hops, [&](const ZoneHop& hop) { return now - hop.when > window; });
-    guard.hops.push_back(ZoneHop{ dest, now });
-    if (guard.hops.size() <= 4)
+    const auto& what = it->second.tripWhat;
+    if (what == "hourglass")
     {
-        return false;
+        return "hourglass";
     }
-    if (!guard.logged)
+    if (what == "bag")
     {
-        std::string zones;
-        for (const auto& hop : guard.hops)
-        {
-            const auto name = zoneLabel(hop.zone);
-            if (zones == name || zones.ends_with(", " + name) || zones.find(", " + name + ",") != std::string::npos)
-            {
-                continue;
-            }
-            if (!zones.empty())
-            {
-                zones += ", ";
-            }
-            zones += name;
-        }
-        ShowInfoFmt("bots: {} zone loop ({})", PChar->getName(), zones);
-        guard.logged = true;
+        return "bag";
     }
-    guard.holdUntil = now + std::chrono::seconds(60);
-    return true;
+    if (what == "follow")
+    {
+        return "follow";
+    }
+    if (what == "mission")
+    {
+        return "mission";
+    }
+    return "walk";
 }
 
 auto tryCross(CCharEntity* PChar, const Edge& hop) -> Cross
@@ -918,7 +973,7 @@ auto tryCross(CCharEntity* PChar, const Edge& hop) -> Cross
         ShowInfoFmt("bots: {} zone line {} refused (mounted)", PChar->getName(), hop.tag);
         return Cross::No;
     }
-    if (zoneLoopBlocked(PChar, hop.to))
+    if (walkZoneHeld(PChar, hop.to, walkCaller(PChar)))
     {
         return Cross::Held;
     }
@@ -2406,6 +2461,89 @@ auto travelHop(Walk& walk, CCharEntity* PChar, const xi::ZoneId to, const positi
     return RouteMove::Moving;
 }
 
+struct GapKey
+{
+    uint16 from{};
+    uint16 to{};
+
+    auto operator<(const GapKey& other) const -> bool
+    {
+        return from < other.from || (from == other.from && to < other.to);
+    }
+};
+
+std::map<GapKey, int>               gGapCount;
+std::map<GapKey, timer::time_point> gGapLogged;
+
+void noteWalkGap(const xi::ZoneId from, const xi::ZoneId to, const std::string_view reason)
+{
+    if (from == to || from == xi::ZoneId::Unknown || to == xi::ZoneId::Unknown)
+    {
+        return;
+    }
+    if (reason != "no path" && reason != "no zone line")
+    {
+        return;
+    }
+    const GapKey key{ static_cast<uint16>(from), static_cast<uint16>(to) };
+    ++gGapCount[key];
+    const auto now    = timer::now();
+    auto&      logged = gGapLogged[key];
+    if (logged != timer::time_point{} && now - logged < std::chrono::hours(1))
+    {
+        return;
+    }
+    logged = now;
+    ShowInfoFmt("bots: walk data gap {} -> {} ({})", zoneLabel(from), zoneLabel(to), reason);
+}
+
+void gapCensus(const timer::time_point tick)
+{
+    static timer::time_point next{};
+    if (next == timer::time_point{})
+    {
+        next = tick + std::chrono::hours(1);
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next = tick + std::chrono::hours(1);
+    std::vector<std::pair<int, GapKey>> ranked;
+    ranked.reserve(gGapCount.size());
+    for (const auto& [key, count] : gGapCount)
+    {
+        ranked.emplace_back(count, key);
+    }
+    std::ranges::sort(ranked, [](const auto& a, const auto& b) {
+        if (a.first != b.first)
+        {
+            return a.first > b.first;
+        }
+        return a.second < b.second;
+    });
+    if (ranked.empty())
+    {
+        ShowInfoFmt("bots: walk data gaps: none");
+        return;
+    }
+    std::string line;
+    const auto  n = std::min<std::size_t>(ranked.size(), 10);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        if (!line.empty())
+        {
+            line += ", ";
+        }
+        const auto from = static_cast<xi::ZoneId>(ranked[i].second.from);
+        const auto to   = static_cast<xi::ZoneId>(ranked[i].second.to);
+        line += fmt::format("{} -> {} {}", zoneLabel(from), zoneLabel(to), ranked[i].first);
+    }
+    ShowInfoFmt("bots: walk data gaps: {}", line);
+    gGapCount.clear();
+}
+
 auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> RouteMove
 {
     if (PChar == nullptr)
@@ -2420,11 +2558,17 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
         fb.rest = true;
         if (!spotSet(walk.goalAt))
         {
+            if (!fb.restLogged)
+            {
+                fb.restLogged = true;
+                noteWalkGap(from, walk.goal, reason);
+            }
             return failRoute(PChar->id, PChar->getName(), "no path");
         }
         if (!fb.restLogged)
         {
             fb.restLogged = true;
+            noteWalkGap(from, walk.goal, reason);
             ShowInfoFmt("bots: {} walk fallback instant {} -> {} (rest of trip, {}s)", PChar->getName(), zoneLabel(from), zoneLabel(walk.goal), elapsed);
         }
         walk.fallbackWarp = false;
@@ -2452,6 +2596,7 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
         return failRoute(PChar->id, PChar->getName(), "no path");
     }
     ++fb.count;
+    noteWalkGap(from, to, reason);
     ShowInfoFmt("bots: {} walk fallback instant {} -> {} ({}, {}s)", PChar->getName(), zoneLabel(from), zoneLabel(to), reason, elapsed);
     walk.fallbackWarp = false;
     dropPaidPlan(walk);
@@ -2538,7 +2683,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
         }
         if (!walk.warp.counted)
         {
-            if (zoneLoopBlocked(PChar, link.to))
+            if (walkZoneHeld(PChar, link.to, walkCaller(PChar)))
             {
                 stand(PChar);
                 return RouteMove::Holding;
@@ -2622,7 +2767,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
     }
     if (!walk.warp.counted)
     {
-        if (zoneLoopBlocked(PChar, link.to))
+        if (walkZoneHeld(PChar, link.to, walkCaller(PChar)))
         {
             stand(PChar);
             return RouteMove::Holding;
@@ -2723,7 +2868,9 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
         return std::nullopt;
     }
     std::optional<uint32> best;
-    float                 bestSec = std::numeric_limits<float>::infinity();
+    std::optional<uint32> paired;
+    float                 bestSec   = std::numeric_limits<float>::infinity();
+    float                 pairedSec = std::numeric_limits<float>::infinity();
     for (const auto ei : gExits[static_cast<std::size_t>(zone)])
     {
         if (ei >= gEdges.size() || lineBlocked(walk, ei))
@@ -2740,13 +2887,23 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
             continue;
         }
         const float sec = walkSeconds(PChar, PChar->loc.p, edge.origin);
+        // The door the bot just came through is the last choice. Another exit actually goes somewhere.
+        if (distance(PChar->loc.p, edge.origin, true) <= kLineRange && pairedArrival(PChar, edge))
+        {
+            if (sec < pairedSec)
+            {
+                pairedSec = sec;
+                paired    = ei;
+            }
+            continue;
+        }
         if (sec < bestSec)
         {
             bestSec = sec;
             best    = ei;
         }
     }
-    return best;
+    return best ? best : paired;
 }
 
 // Once per bot per kind per key. The snap, next-best, and route-out lines are one each, not one per tick.
@@ -2825,6 +2982,11 @@ auto installEscape(Walk& walk, CCharEntity* PChar) -> bool
 void dropRoute(const uint32 charId)
 {
     gWalks.erase(charId);
+}
+
+void noteGapCensus(const timer::time_point tick)
+{
+    gapCensus(tick);
 }
 
 void endRoute(const uint32 charId)
@@ -2946,11 +3108,17 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     {
         if (!spotSet(walk.goalAt))
         {
+            if (!it->second.restLogged)
+            {
+                it->second.restLogged = true;
+                noteWalkGap(PChar->getZone(), walk.goal, "no path");
+            }
             return failRoute(PChar->id, PChar->getName(), "no path");
         }
         if (!it->second.restLogged)
         {
             it->second.restLogged = true;
+            noteWalkGap(PChar->getZone(), walk.goal, "no path");
             ShowInfoFmt("bots: {} walk fallback instant {} -> {} (rest of trip, {}s)", PChar->getName(), zoneLabel(PChar->getZone()), zoneLabel(walk.goal), stallSeconds(walk));
         }
         walk.fallbackWarp = false;
@@ -3094,6 +3262,45 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             walk.backing = false;
         }
 
+        // A zone-in that lands inside the return line used to cross it on the next tick.
+        if (PChar->m_PrevZonelineID != walk.doorLine)
+        {
+            walk.doorLine    = PChar->m_PrevZonelineID;
+            walk.clearedDoor = false;
+        }
+        if (!walk.clearedDoor && pairedArrival(PChar, hop))
+        {
+            if (distance(PChar->loc.p, hop.origin, true) > kLineRange)
+            {
+                walk.clearedDoor = true;
+            }
+            else
+            {
+                // progressStalled treats "within 5 yalms" as arrived, and this landing is about 5.
+                if (!walk.progressOn || walk.progressHop != walk.at)
+                {
+                    walk.progressOn   = true;
+                    walk.progressHop  = walk.at;
+                    walk.progressAt   = tick;
+                    walk.progressDist = distance(PChar->loc.p, hop.origin, true);
+                }
+                const auto wait = moveFallbackSeconds() > 0 ? moveFallbackSeconds() : 15;
+                if (tick - walk.progressAt >= std::chrono::seconds(wait))
+                {
+                    if (takeNextLine(walk, PChar, hop, lineIndex))
+                    {
+                        continue;
+                    }
+                    walk.clearedDoor = true;
+                }
+                else
+                {
+                    stepBack(PChar, hop.origin, tick, what);
+                    return RouteMove::Moving;
+                }
+            }
+        }
+
         if (distance(PChar->loc.p, hop.origin, true) <= kLineRange)
         {
             walk.progressAt   = tick;
@@ -3151,6 +3358,18 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         }
         if (!walk.meshOk)
         {
+            // The stand is judged from the bot's floor. Failing it from across the zone is not
+            // "no path": walk to the line and judge it again once the cross is in range.
+            // MOVE_FALLBACK 0 has no stall clock, so that walk would never give up. Replan instead.
+            if (moveFallbackSeconds() > 0 && distance(PChar->loc.p, hop.origin, true) > kLineRange)
+            {
+                if (progressStalled(walk, PChar, hop.origin, tick))
+                {
+                    return doFallback(walk, PChar, "no progress");
+                }
+                moveToward(PChar, hop.origin, kLineRange, tick);
+                return RouteMove::Moving;
+            }
             if (takeNextLine(walk, PChar, hop, lineIndex))
             {
                 continue;

@@ -410,6 +410,12 @@ auto takeStuck(const uint32 charId) -> bool
     return true;
 }
 
+auto walkBlocked(const uint32 charId, const position_t& pos) -> bool
+{
+    const auto& track = trackOf(charId);
+    return track.blocked && sameFlat(track.blockedAt, pos, 2.0f);
+}
+
 void clearStuck(const uint32 charId)
 {
     auto& track    = trackOf(charId);
