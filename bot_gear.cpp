@@ -29,9 +29,11 @@
 #include "map/lua/luautils.h"
 #include "map/packets/char_status.h"
 #include "map/packets/char_sync.h"
-#include "map/packets/c2s/0x03a_item_stack.h"
 #include "map/packets/c2s/0x050_equip_set.h"
 #include "map/packets/s2c/0x01b_job_info.h"
+#include "map/packets/s2c/0x01d_item_same.h"
+#include "map/packets/s2c/0x01e_item_num.h"
+#include "map/packets/s2c/0x020_item_attr.h"
 #include "map/packets/s2c/0x061_clistatus.h"
 #include "map/packets/s2c/0x062_clistatus2.h"
 #include "map/packets/s2c/0x063_miscdata_merits.h"
@@ -52,6 +54,7 @@
 #include <array>
 #include <cctype>
 #include <set>
+#include <tuple>
 #include <vector>
 
 namespace bots
@@ -68,6 +71,10 @@ constexpr uint16 kAnimator     = 17859;
 constexpr uint16 kAutomatonOil = 18731; // Repair takes it from the ammo slot
 constexpr uint8  kBagSize      = 80;    // the most a player's inventory holds
 constexpr uint8  kBagSpare     = 5;     // loot goes once fewer slots than this are free
+constexpr uint8       kSortMoves    = 8;   // merges one upkeep pass writes. The rest wait for the next pass
+constexpr uint8       kSortPerTick  = 4;   // sort commits one logic tick may run. The rest of the bots wait for the next pass
+constexpr uint8       kSortFailStop = 4;   // failed commits in a row, then the stamp is kept until the bag changes
+constexpr std::size_t kSortSlots    = 121; // inventory slots, plus the unused 0. A bag never grows past this
 
 // Blue magic worth setting, most wanted first, with the level it comes at.
 constexpr std::array<std::pair<SpellID, uint8>, 19> kBlueSpells = { {
@@ -1346,6 +1353,38 @@ auto gearStamp(CCharEntity* PChar) -> uint32
     return stamp;
 }
 
+// Inventory only, and the quantity is part of it. gearStamp leaves a quantity change out on purpose:
+// a crystal taken off a second stack does not change which ids are in the bag, and that is when two
+// partial stacks need to be merged. Slot 0 is gil.
+auto inventoryStamp(const CCharEntity* PChar) -> uint32
+{
+    uint32 stamp = 2166136261u;
+    const auto mix = [&](const uint32 value)
+    {
+        stamp ^= value;
+        stamp *= 16777619u;
+    };
+    const auto* PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
+    if (PBag == nullptr)
+    {
+        return stamp;
+    }
+    mix(PBag->GetSize());
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* PItem = PBag->GetItem(slot);
+        if (PItem == nullptr || PItem->getID() == 0)
+        {
+            mix(0);
+            continue;
+        }
+        mix(PItem->getID());
+        mix(PItem->getQuantity());
+        mix(PItem->isBusy() ? 1u : 0u);
+    }
+    return stamp;
+}
+
 // One answer per character, job, level, and slot. A bag-count or item-id change drops it at once.
 // The same stamp is trusted for a few seconds, which is as long as a player can see a piece the
 // stamp did not notice (a stack whose quantity changed and whose ids did not).
@@ -1644,6 +1683,26 @@ void clearWearNotes(Bot& bot)
         bot.wearNoted[i]   = 0;
         bot.wearNotedAt[i] = {};
     }
+}
+
+// At most kSortPerTick inventory sorts commit on one logic tick. The counter resets when the tick
+// changes. A bag with nothing to write returns before this, so it does not spend the budget, and the
+// next dirty bot in this pass or the next routine pass is the one that writes.
+auto sortWriteAllowed(const timer::time_point tick) -> bool
+{
+    static timer::time_point budgetTick{};
+    static uint8             budgetUsed = 0;
+    if (budgetTick != tick)
+    {
+        budgetTick = tick;
+        budgetUsed = 0;
+    }
+    if (budgetUsed >= kSortPerTick)
+    {
+        return false;
+    }
+    ++budgetUsed;
+    return true;
 }
 
 } // namespace
@@ -2322,20 +2381,17 @@ void prepare(Bot& bot, sol::state& lua)
     bot.preparedLevel = PChar->GetMLevel();
 }
 
-// New loot lands in its own slot: the server does not merge it into a partial stack, a client's sort does
-// (GP_CLI_COMMAND_ITEM_STACK, 0x03A). Without it a bag fills with single crystals and seals about ten times too fast.
-// Every few minutes, when two partial stacks of one item are in the inventory, send the same sort a player would.
-void sortBags(Bot& bot, PacketSystem& packets, const timer::time_point tick)
+// New loot lands in its own slot. The client's sort (GP_CLI_COMMAND_ITEM_STACK, 0x03A) merges partial
+// stacks, and without that a bag fills with single crystals and seals about ten times too fast.
+// The handler does that merge as one database write per slot (0x03a_item_stack.cpp, applyItemUpdate).
+// This does the same merges, then one bulk write, and only when the inventory stamp changed.
+void sortBags(Bot& bot, PacketSystem& /*packets*/, const timer::time_point tick)
 {
     auto* PChar = bot.entity();
-    // A sort is a database transaction per merged pair (M1RV: ~210 ms for a bag of single crystals),
-    // so at most one bot sorts every few seconds across the whole server.
-    static timer::time_point nextAnySort{};
-    if (PChar == nullptr || PChar->status != xi::Status::Normal || tick < bot.nextSort || tick < nextAnySort)
+    if (PChar == nullptr || PChar->status != xi::Status::Normal || tick < bot.nextSort)
     {
         return;
     }
-    bot.nextSort = tick + std::chrono::minutes(3);
 
     auto* PBag = PChar->getStorage(xi::Container::Inventory);
     if (PBag == nullptr)
@@ -2343,27 +2399,220 @@ void sortBags(Bot& bot, PacketSystem& packets, const timer::time_point tick)
         return;
     }
 
-    std::set<uint16> partial;
-    bool             mergeable = false;
-    for (uint8 slot = 1; slot <= PBag->GetSize() && !mergeable; ++slot)
-    {
-        const auto* PItem = PBag->GetItem(slot);
-        if (PItem == nullptr || PItem->isBusy() || PItem->getStackSize() <= 1 || PItem->getQuantity() >= PItem->getStackSize())
-        {
-            continue;
-        }
-        mergeable = !partial.insert(PItem->getID()).second;
-    }
-    if (!mergeable)
+    const auto stamp = inventoryStamp(PChar);
+    if (bot.sortStampSet && bot.sortStamp == stamp)
     {
         return;
     }
 
-    nextAnySort = tick + std::chrono::seconds(3);
+    const auto size = PBag->GetSize();
+    if (size == 0 || size >= kSortSlots)
+    {
+        bot.sortStamp    = stamp;
+        bot.sortStampSet = true;
+        bot.sortFails    = 0;
+        return;
+    }
 
-    auto packet                                  = makePacket<GP_CLI_COMMAND_ITEM_STACK>();
-    packet->as<GP_CLI_COMMAND_ITEM_STACK>()->Category = static_cast<uint32>(xi::Container::Inventory);
-    send(bot, packets, *packet);
+    // Same rules as GP_CLI_COMMAND_ITEM_STACK::process: earlier partial stack absorbs a later one of
+    // the same id, busy slots stay put, and a full stack is not a source or a destination. Quantities
+    // move in this table first. The bag and the database change together after the write commits.
+    struct Cell
+    {
+        CItem* item{};
+        uint32 qty{};
+    };
+    std::array<Cell, kSortSlots> cells{};
+    for (uint8 slot = 1; slot <= size; ++slot)
+    {
+        auto* PItem = PBag->GetItem(slot);
+        cells[slot] = Cell{ PItem, PItem != nullptr ? PItem->getQuantity() : 0 };
+    }
+
+    uint8 moves = 0;
+    bool  more  = false;
+    for (uint8 slot = 1; slot <= size && !more; ++slot)
+    {
+        auto& dest = cells[slot];
+        if (dest.item == nullptr || dest.item->isBusy() || dest.qty == 0 || dest.qty >= dest.item->getStackSize())
+        {
+            continue;
+        }
+        for (uint8 from = slot + 1; from <= size; ++from)
+        {
+            auto& src = cells[from];
+            if (src.item == nullptr || src.item->isBusy() || src.qty == 0 || src.item->getID() != dest.item->getID() ||
+                src.qty >= src.item->getStackSize())
+            {
+                continue;
+            }
+            const auto stack   = dest.item->getStackSize();
+            const auto total   = dest.qty + src.qty;
+            const auto moveQty = total >= stack ? stack - dest.qty : src.qty;
+            if (moveQty == 0)
+            {
+                continue;
+            }
+            if (moves >= kSortMoves)
+            {
+                more = true;
+                break;
+            }
+            dest.qty += moveQty;
+            src.qty -= moveQty;
+            ++moves;
+        }
+    }
+
+    if (moves == 0)
+    {
+        bot.sortStamp    = stamp;
+        bot.sortStampSet = true;
+        bot.sortFails    = 0;
+        return;
+    }
+
+    struct QtyWrite
+    {
+        uint32 quantity;
+        uint32 charId;
+        uint8  location;
+        uint8  slot;
+    };
+    struct SlotClear
+    {
+        uint32 charId;
+        uint8  location;
+        uint8  slot;
+    };
+
+    const auto             charId = static_cast<uint32>(PChar->id);
+    const auto             loc    = static_cast<uint8>(xi::Container::Inventory);
+    std::vector<QtyWrite>  writes;
+    std::vector<SlotClear> clears;
+    writes.reserve(moves * 2);
+    clears.reserve(moves);
+    for (uint8 slot = 1; slot <= size; ++slot)
+    {
+        auto* PItem = cells[slot].item;
+        if (PItem == nullptr || cells[slot].qty == PItem->getQuantity())
+        {
+            continue;
+        }
+        // A stack consumed to nothing is a delete. Currency stays in the slot at quantity 0, as UpdateItem does.
+        if (cells[slot].qty == 0 && !PItem->isType(ITEM_CURRENCY))
+        {
+            clears.push_back(SlotClear{ charId, loc, slot });
+            continue;
+        }
+        writes.push_back(QtyWrite{ cells[slot].qty, charId, loc, slot });
+    }
+    if (writes.empty() && clears.empty())
+    {
+        if (!more)
+        {
+            bot.sortStamp    = stamp;
+            bot.sortStampSet = true;
+            bot.sortFails    = 0;
+        }
+        return;
+    }
+
+    // Thirty commits on one tick was the spike: each one is a begin, a bulk update, a bulk delete,
+    // and a commit. Past the budget the bag is left as it is. The stamp stays stale, so a later pass
+    // tries again.
+    if (!sortWriteAllowed(tick))
+    {
+        return;
+    }
+
+    const auto wrote = db::transaction(
+        [&]()
+        {
+            if (!writes.empty())
+            {
+                db::executeBulk(
+                    "UPDATE char_inventory SET quantity = ? WHERE charid = ? AND location = ? AND slot = ?",
+                    writes,
+                    [](const QtyWrite& row)
+                    {
+                        return std::make_tuple(row.quantity, row.charId, row.location, row.slot);
+                    });
+            }
+            if (!clears.empty())
+            {
+                db::executeBulk(
+                    "DELETE FROM char_inventory WHERE charid = ? AND location = ? AND slot = ?",
+                    clears,
+                    [](const SlotClear& row)
+                    {
+                        return std::make_tuple(row.charId, row.location, row.slot);
+                    });
+            }
+        });
+    if (!wrote)
+    {
+        ShowErrorFmt("bots: sorting {} failed", bot.name);
+        ++bot.sortFails;
+        if (bot.sortFails >= kSortFailStop)
+        {
+            // The same missing row would be tried every few seconds. Keep this stamp so the next
+            // pass returns until the bag itself changes, then start the count over.
+            bot.sortStamp    = stamp;
+            bot.sortStampSet = true;
+            bot.sortFails    = 0;
+            bot.nextSort     = {};
+            return;
+        }
+        // 10s, then 20s, then 40s. A lock timeout waits longer instead of a fixed ten seconds.
+        auto wait = std::chrono::seconds(10);
+        if (bot.sortFails == 2)
+        {
+            wait = std::chrono::seconds(20);
+        }
+        else if (bot.sortFails >= 3)
+        {
+            wait = std::chrono::seconds(40);
+        }
+        bot.nextSort = tick + wait;
+        return;
+    }
+
+    for (const auto& row : writes)
+    {
+        if (auto* PItem = PBag->GetItem(row.slot); PItem != nullptr)
+        {
+            PItem->setQuantity(row.quantity);
+            PChar->pushPacket<GP_SERV_COMMAND_ITEM_NUM>(xi::Container::Inventory, row.slot, row.quantity);
+        }
+    }
+    for (const auto& row : clears)
+    {
+        auto removed = PBag->RemoveItem(row.slot);
+        PChar->pushPacket<GP_SERV_COMMAND_ITEM_ATTR>(nullptr, xi::Container::Inventory, row.slot);
+        if (removed == nullptr)
+        {
+            continue;
+        }
+        luautils::OnItemDrop(PChar, removed.get());
+        if (PChar->inventorySyncState().hasEquipChange(removed.get()))
+        {
+            PChar->inventorySyncState().clearEquipChanges();
+            PChar->resyncEquipment();
+        }
+    }
+    PChar->pushPacket<GP_SERV_COMMAND_ITEM_SAME>(PChar);
+
+    bot.nextSort  = {};
+    bot.sortFails = 0;
+    if (more)
+    {
+        // The next routine pass finishes the bag. The stamp stays stale so that pass does not return early.
+        bot.sortStampSet = false;
+        return;
+    }
+    bot.sortStamp    = inventoryStamp(PChar);
+    bot.sortStampSet = true;
 }
 
 // A trip asked for a tool. Same addItem as the stacks in restock. The module calls this on the tick
