@@ -1,0 +1,28 @@
+{
+  "name": "goal planner",
+  "note": "Before the run: GOALS on, FRESH_START on, and GOALS_LOG_BOT set to one bot whose card is 75 DRK / 37 SAM, start_job WAR or MNK, character level 1 on that starting job. JOB_CHANGE can stay at its example value. The first think prints the whole ladder. Step 1 is the starting job to 18. There is no exp grant and no job unlock on login. A bot who is already past 18 may log the blocked subjob line in the same watch; a level 1 bot will not, so that step is allowed to time out.",
+  "vars": {},
+  "steps": [
+    {
+      "name": "the named bot logs its first goal",
+      "do": "server_log",
+      "expect": "bots: .+ goal 1/[0-9]+: (WAR|MNK|WHM|BLM|RDM|THF) to 18",
+      "timeout": 600,
+      "on_fail": "stop"
+    },
+    {
+      "name": "the ladder includes the subjob quest",
+      "do": "server_log",
+      "expect": "bots: .+ goal [0-9]+/[0-9]+: subjob quest",
+      "timeout": 120,
+      "on_fail": "stop"
+    },
+    {
+      "name": "a step with no runner is blocked, not faked",
+      "do": "server_log",
+      "expect": "bots: .+ goal blocked: .+ \\(not built yet: .+\\)",
+      "timeout": 180,
+      "on_fail": "continue"
+    }
+  ]
+}

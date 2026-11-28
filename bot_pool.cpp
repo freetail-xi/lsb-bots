@@ -30,6 +30,44 @@
 namespace bots
 {
 
+// Starting job for a fresh character. The same CASE is in fresh-start-reset.sql.
+// Jobs 1-6 are legal creation jobs. Anything else uses the role default: WAR, RDM, THF, or BLM.
+// A Galka (race 8) starts MNK for the melee cards (DRK, SAM, DRG, BST, PUP, BLU).
+auto freshStartJob(const uint8 cardJob, const uint8 race) -> uint8
+{
+    if (cardJob >= 1 && cardJob <= 6)
+    {
+        return cardJob;
+    }
+    const bool galka = race == 8;
+    switch (cardJob)
+    {
+        case 7:  // PLD
+        case 13: // NIN
+        case 22: // RUN
+            return 1; // WAR
+        case 8:  // DRK
+        case 9:  // BST
+        case 12: // SAM
+        case 14: // DRG
+        case 16: // BLU
+        case 18: // PUP
+            return galka ? static_cast<uint8>(2) : static_cast<uint8>(1);
+        case 10: // BRD
+        case 17: // COR
+        case 20: // SCH
+        case 21: // GEO
+            return 5; // RDM
+        case 11: // RNG
+        case 19: // DNC
+            return 6; // THF
+        case 15: // SMN
+            return 4; // BLM
+        default:
+            return 1;
+    }
+}
+
 namespace
 {
 
@@ -81,44 +119,6 @@ auto nameTaken(const std::string& name) -> bool
 {
     const auto rset = db::preparedStmt("SELECT charid FROM chars WHERE charname = ? LIMIT 1", name);
     return !rset || rset->rowsCount() > 0;
-}
-
-// Starting job for a fresh character. The same CASE is in fresh-start-reset.sql.
-// Jobs 1-6 are legal creation jobs. Anything else uses the role default: WAR, RDM, THF, or BLM.
-// A Galka (race 8) starts MNK for the melee cards (DRK, SAM, DRG, BST, PUP, BLU).
-auto freshStartJob(const uint8 cardJob, const uint8 race) -> uint8
-{
-    if (cardJob >= 1 && cardJob <= 6)
-    {
-        return cardJob;
-    }
-    const bool galka = race == 8;
-    switch (cardJob)
-    {
-        case 7:  // PLD
-        case 13: // NIN
-        case 22: // RUN
-            return 1; // WAR
-        case 8:  // DRK
-        case 9:  // BST
-        case 12: // SAM
-        case 14: // DRG
-        case 16: // BLU
-        case 18: // PUP
-            return galka ? static_cast<uint8>(2) : static_cast<uint8>(1);
-        case 10: // BRD
-        case 17: // COR
-        case 20: // SCH
-        case 21: // GEO
-            return 5; // RDM
-        case 11: // RNG
-        case 19: // DNC
-            return 6; // THF
-        case 15: // SMN
-            return 4; // BLM
-        default:
-            return 1;
-    }
 }
 
 // Nation 0 Southern San d'Oria (230), 1 Bastok Markets (235), 2 Windurst Woods (241).
