@@ -561,7 +561,8 @@ inline auto missionsOn() -> bool
 // Bots begin as new players. false leaves every path below as the individual keys set it.
 // On, it forces the player way: no creation at the pool level, no catch-up, no skill cap,
 // no granted spells or Corsair rolls, and the player-items, player-jobs, player-bags, subjob-quest,
-// and move switches below. The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
+// and move switches below. It also forces NATURAL_MAGIC on. The card is bot_pool.card_*,
+// copied once by fresh-start-reset.sql.
 inline auto freshStartOn() -> bool
 {
     return settingOr<bool>("bots.FRESH_START", false);
@@ -572,6 +573,14 @@ inline auto freshStartOn() -> bool
 inline auto goalsOn() -> bool
 {
     return settingOr<bool>("bots.GOALS", false);
+}
+
+// Skills rise only from use, and a spell the job can cast is learned from its scroll.
+// false leaves prepare's skill cap, spell grant, blue magic, and Corsair rolls as they are.
+// FRESH_START forces this on.
+inline auto naturalMagicOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.NATURAL_MAGIC", false);
 }
 
 // Offline exp on the next login. FRESH_START forces this off, whatever bots.CATCH_UP says.
@@ -1290,6 +1299,9 @@ struct BagTrip
 // How many "no player source" lines one bot remembers. A newer line does not replace one from the last hour.
 inline constexpr std::size_t kWantNoted = 32;
 
+// How many refused scrolls one bot remembers. A newer refusal does not replace one that is still in its wait.
+inline constexpr std::size_t kScrollSkip = 8;
+
 struct Bot
 {
     uint32                      charId{};
@@ -1444,6 +1456,14 @@ struct Bot
     bool                        wasEngaged{};    // last tick this bot was fighting; a free bot re-checks gear
     PaidCharge                  paid[kPaidCharges]{}; // recent shop buys a zone reload may still undo
     uint8                       paidN{};
+    uint16                      learnSpell{};    // NATURAL_MAGIC: the spell the scroll just used should teach
+    uint16                      learnItem{};     // that scroll. Read when the spell lands (drop a farm of it) and when the use is refused
+    timer::time_point           learnSent{};     // when the use was sent, or the next time a read may be tried after the bot could not act
+    uint16                      scrollSkip[kScrollSkip]{}; // a scroll the server refused to read, ignored until scrollSkipAt
+    timer::time_point           scrollSkipAt[kScrollSkip]{};
+    uint16                      scrollNoted{};   // spell already logged as a scroll want
+    timer::time_point           scrollNotedAt{};
+    bool                        blueMagicNoted{}; // the blue-magic wait line has been logged for this job
     uint8                       emoteBack{};     // an emote to answer a player's with, once emoteAt comes
     uint32                      emoteTo{};
     timer::time_point           emoteAt{};
@@ -2114,6 +2134,11 @@ auto shopSells(uint16 itemId) -> bool; // an NPC in the shop table stocks it
 auto shopCheapWeapon(CCharEntity* PChar, uint8 job, uint8 level, const xi::SkillType* prefer, uint8 preferCount) -> WeaponOffer;
 auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>; // cheapest piece for each empty armour slot, if gil allows
 void settleCharge(Bot& bot, CCharEntity* PChar);                  // a zone reload that undid a shop charge does not keep the item
+auto shopGilBudget(CCharEntity* PChar) -> uint32; // gil one buy may spend, after SHOP_GIL_RESERVE and SHOP_GIL_SHARE
+// Cheapest vendor that stocks itemId at this bot's rank. False when none do. open is false when every one is shut.
+auto cheapestShelf(CCharEntity* PChar, uint16 itemId, uint32& price, uint16& zone, bool& open) -> bool;
+// The open vendor shopForSupplies would walk to for this one item: nearest, then cheaper. False when none are open.
+auto supplyShelf(CCharEntity* PChar, uint16 itemId, uint32& price, uint16& zone) -> bool;
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the menu and drop the walk
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;

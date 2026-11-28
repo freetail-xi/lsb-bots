@@ -24,9 +24,10 @@ xi.settings.bots =
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
     -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, MOVE_MISSIONS, MOVE_TOUCH, and MOVE_WARPS treated as on.
     -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
-    -- The character wipe is fresh-start-reset.sql, run by hand with the map stopped. Citizens
-    -- (the CITIZENS lowest char ids) are not in that wipe. The card is bot_pool.card_job,
-    -- card_level, card_subjob, and card_sublevel, copied once from the pool row and capped at 75.
+    -- NATURAL_MAGIC is forced on. The character wipe is fresh-start-reset.sql, run by hand
+    -- with the map stopped. Citizens (the CITIZENS lowest char ids) are not in that wipe.
+    -- The card is bot_pool.card_job, card_level, card_subjob, and card_sublevel, copied once
+    -- from the pool row and capped at 75.
     FRESH_START    = false,
     -- The card's ladder (starting job, subjob quest, unlocks, limit breaks, Maat, the card's jobs).
     -- false: nothing in the planner runs, and reviewJob is unchanged.
@@ -34,6 +35,11 @@ xi.settings.bots =
     -- On without FRESH_START, only GOALS_LOG_BOT prints. The planner never teleports and never grants items or exp.
     GOALS          = false,
     GOALS_LOG_BOT  = "", -- That bot's name. Login prints "bots: <name> goal <n>/<total>: <goal>".
+    -- Skills and spells the way a player earns them. false: prepare still caps skills, grants
+    -- every spell, sets blue magic, and grants Corsair rolls. true: those stop. A spell the
+    -- job can cast and does not know is a scroll from the vendor that sells it, or a drop
+    -- when no vendor does. FRESH_START forces this on. Blue magic is not a scroll.
+    NATURAL_MAGIC  = false,
     ACTIVE_EVERYWHERE = false, -- Test: bots in zones with no real player hunt and fight too, instead of standing idle. Costs tick time
     TICK_PROFILE      = false, -- Once a minute, next to the tick line: ms in idle think, mob walks, pathing, route search, settle, party walks, and bot SQL
 

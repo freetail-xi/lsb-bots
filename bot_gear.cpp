@@ -1,5 +1,5 @@
 //
-// Bot preparation: capped skills, every spell the job knows at its level, and gear.
+// Bot preparation: gear, and unless NATURAL_MAGIC is on, capped skills and every spell the job knows.
 //
 //   Run at login and whenever the bot's level changes. Gear is the highest-level
 //   item each slot can take for the job and race, biased toward that job's stats;
@@ -1657,11 +1657,24 @@ void prepare(Bot& bot, sol::state& lua)
         }
     }
 
-    // FRESH_START does not hand out spells or blue magic. Scrolls are a later job.
-    if (!freshStartOn())
+    // NATURAL_MAGIC (forced on by FRESH_START) does not hand out spells or blue magic.
+    // A Blue Mage learns those from mobs, the way a player does. That hunt is not built here.
+    if (!naturalMagicOn())
     {
         learnSpells(PChar);
         setBlueMagic(PChar);
+    }
+    else if (PChar->GetMJob() == xi::Job::BLU)
+    {
+        if (!bot.blueMagicNoted)
+        {
+            bot.blueMagicNoted = true;
+            ShowInfoFmt("bots: {} blue magic waits on a mob", bot.name);
+        }
+    }
+    else
+    {
+        bot.blueMagicNoted = false;
     }
 
     // A Puppetmaster's maneuvers need an Animator, and Repair takes oil from the ammo slot.
@@ -1695,11 +1708,17 @@ void prepare(Bot& bot, sol::state& lua)
     }
 
     // Items go through the Lua API, the same path GM commands use.
-    // FRESH_START leaves skills for TrySkillUP and leaves the new-player flag charCreate set.
+    // NATURAL_MAGIC leaves skills for TrySkillUP. That function already pushes
+    // GP_SERV_COMMAND_CLISTATUS2 when the shown skill rises, so the client is not left at 0.
+    // FRESH_START also leaves the new-player flag charCreate set.
     std::string script = fmt::format("local p = GetPlayerByID({})\nif p == nil then return end\n", PChar->id);
+    if (!naturalMagicOn())
+    {
+        script += "p:capAllSkills()\n";
+    }
     if (!freshStartOn())
     {
-        script += "p:capAllSkills()\np:setNewPlayer(false)\n";
+        script += "p:setNewPlayer(false)\n";
     }
 
     // A full bag fails every addItem below without a word: a samurai never got its bow.
@@ -1713,8 +1732,8 @@ void prepare(Bot& bot, sol::state& lua)
     }
 
     // The dice for each roll; the game hands out a roll only once its level comes.
-    // FRESH_START does not grant them. A Corsair learns rolls the way a player does.
-    if (!freshStartOn() && (PChar->GetMJob() == xi::Job::COR || PChar->GetSJob() == xi::Job::COR))
+    // NATURAL_MAGIC does not grant them. A Corsair learns rolls the way a player does.
+    if (!naturalMagicOn() && (PChar->GetMJob() == xi::Job::COR || PChar->GetSJob() == xi::Job::COR))
     {
         for (const auto roll : kRolls)
         {
