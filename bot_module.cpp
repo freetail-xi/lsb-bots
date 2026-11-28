@@ -984,6 +984,17 @@ class BotModule : public CPPModule
         }
     }
 
+    // Split: stamp this port on the time-server tick, which runs with no player here.
+    // The bot tick does not, so a quiet map would otherwise look dead.
+    void OnTimeServerTick() override
+    {
+        if (!enabled_)
+        {
+            return;
+        }
+        bots::noteMapBeat();
+    }
+
     // The engine's scheduler is only reachable through a real player's session.
     void OnCharZoneIn(CCharEntity* PChar) override
     {
@@ -1181,7 +1192,7 @@ class BotModule : public CPPModule
         // KEEP_ONLINE (test servers): the pool stays logged in with no real player on, so overnight watches keep running.
         static const bool keepOnline = bots::settingOr<bool>("bots.KEEP_ONLINE", false);
         const bool        wanted     = keepOnline || (lastRealPlayer_ != timer::time_point{} && now - lastRealPlayer_ <= kPresenceInterval + grace);
-        // Each cohort sits beside the normal cap. None of them is part of MAX_ONLINE, and none takes its slots.
+        // Each cohort sits beside the normal cap. None of them is part of MAX_ONLINE or MAP_CAP, and none takes its slots.
         // Cohort 2 and 3 stay out of the pool even while their switch is off.
         // Cohort 4 does not: HAREM false leaves those rows in the pool.
         const bool keys = bots::keyBotsOn();
@@ -1203,10 +1214,49 @@ class BotModule : public CPPModule
                 ++plain;
             }
         }
+        // Split: a cohort this process does not host keeps whoever already arrived, and does not recruit.
+        // The host's target is the ONLINE share minus sessions on other maps that are still running.
+        // Those sessions are counted directly. Subtracting local online_ would miss bots still loading.
+        std::array<std::size_t, 5> here{};
+        if (bots::splitMode())
+        {
+            for (const auto& bot : online_)
+            {
+                const auto side = bots::botCohort(bot);
+                if (side < here.size())
+                {
+                    ++here[side];
+                }
+            }
+        }
+        const auto cohortGoal = [&](const uint8 id, const std::size_t roster) -> std::size_t
+        {
+            if (!wanted || !bots::cohortOn(id))
+            {
+                return 0;
+            }
+            const auto cap = std::min<std::size_t>(bots::cohortOnlineCap(id), roster);
+            if (!bots::splitMode())
+            {
+                return cap;
+            }
+            if (!bots::cohortServedHere(id))
+            {
+                return here[id];
+            }
+            const auto count = bots::cohortSessionCount(id);
+            // No successful count yet: keep the previous target. 0 until the first one, not the full cap.
+            if (!count)
+            {
+                return sideTarget_[id];
+            }
+            const auto elsewhere = static_cast<std::size_t>(*count);
+            return elsewhere >= cap ? 0 : cap - elsewhere;
+        };
         sideTarget_[0] = wanted ? std::min<std::size_t>(bots::localOnlineCap(), plain) : 0;
         for (uint8 id = 1; id < rows.size(); ++id)
         {
-            sideTarget_[id] = wanted && bots::cohortOn(id) ? std::min<std::size_t>(bots::cohortOnlineCap(id), rows[id]) : 0;
+            sideTarget_[id] = cohortGoal(id, rows[id]);
         }
         drainTarget_ = sideTarget_[0] + sideTarget_[1] + sideTarget_[2] + sideTarget_[3] + sideTarget_[4];
         sideRows_    = rows;
@@ -1314,6 +1364,8 @@ class BotModule : public CPPModule
             }
             ShowInfoFmt("bots: {}: {}/{} online, {} {} wearing", row.census, on[row.id], sideRows_[row.id], row.word, wearing);
         }
+
+        noteMapCensus(now);
 
         bots::noteCrowdCensus(now);
 
@@ -1876,7 +1928,8 @@ class BotModule : public CPPModule
             ++levelN;
         }
 
-        const auto cap = bots::cohortOnlineCap(cohort);
+        // This process's share. The full ONLINE count would size the mix for bots that are on another map.
+        const auto cap = static_cast<uint32>(sideTarget_[cohort]);
         int        bestRole = 3;
         int        bestDef  = 0;
         for (int role = 0; role < 3; ++role)
@@ -3058,6 +3111,43 @@ class BotModule : public CPPModule
 
         const auto rested = resting_.find(entry.charId);
         return rested == resting_.end() || timer::now() >= rested->second || !hasUnrested(entry.keyBot);
+    }
+
+    // Hourly. The first line is the first tick this is on; the next is an hour later.
+    // One map with MAP_CAP at 0 never enters. Cap is the pool ceiling (citizens count, cohorts do not).
+    void noteMapCensus(const timer::time_point now)
+    {
+        if (!bots::mapCensusOn())
+        {
+            return;
+        }
+        if (nextMapCensus_ != timer::time_point{} && now < nextMapCensus_)
+        {
+            return;
+        }
+        nextMapCensus_ = now + std::chrono::hours(1);
+
+        std::size_t pool     = 0;
+        std::size_t cohort   = 0;
+        std::size_t citizens = 0;
+        for (const auto& bot : online_)
+        {
+            if (bots::botCohort(bot) != 0)
+            {
+                ++cohort;
+            }
+            else if (bot.citizen)
+            {
+                ++citizens;
+            }
+            else
+            {
+                ++pool;
+            }
+        }
+        const auto port = bots::mapPort() != 0 ? bots::mapPort() : settings::get<uint16>("network.MAP_PORT");
+        ShowInfoFmt("bots: map {} cap {}: {} online ({} pool, {} cohort, {} citizens)", port, bots::localOnlineCap(), pool + cohort + citizens, pool,
+                    cohort, citizens);
     }
 
     // Keeps a few free bots in every zone a real player is in: log one in there, or bring one over from an empty zone.
@@ -4280,6 +4370,7 @@ class BotModule : public CPPModule
     std::array<std::size_t, 5>       sideTarget_{};
     std::array<std::size_t, 5>       sideRows_{};
     std::array<timer::time_point, 5> nextCensus_{};
+    timer::time_point               nextMapCensus_{};
     std::map<uint32, timer::time_point> crowdWait_{}; // level 1 over the nation cap may log in after this
     std::array<timer::time_point, 3>    crowdNoted_{}; // last "level 1s wait" line per nation
     bool                            drainOpen_{ false };

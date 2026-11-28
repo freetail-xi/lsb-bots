@@ -2029,7 +2029,14 @@ auto splitMode() -> bool;
 auto mapPort() -> uint16;
 auto zoneLocal(xi::ZoneId zone) -> bool;         // true for every zone when this process is not split
 auto zonePort(xi::ZoneId zone) -> uint16;        // zone_settings.zoneport, 0 when the zone is unknown
-auto localOnlineCap() -> uint32;                 // MAX_ONLINE, or this process's share of it when split
+auto localOnlineCap() -> uint32;                 // pool cap: a non-zero MAP_CAP, else MAX_ONLINE or the zone share
+auto writtenMapCap() -> uint32;                  // split: MAP_CAP_<zoneport> if set, else MAP_CAP. One map: MAP_CAP only. 0 keeps today's rule
+auto mapCensusOn() -> bool;                      // hourly map-cap line: split, or a non-zero written cap
+void noteMapBeat();                              // split: stamp this port. A port that stops is treated as down
+void warnUnknownHome(uint8 id, const std::string& name); // once: HOME is not a city name; the default is used
+void warnNoCohortCity(uint8 id);                 // once: no city for this cohort
+auto cohortFallbackHost(uint8 id) -> bool;       // meeting zone is on no live map; true on the lowest live port that serves the city
+auto cohortSessionCount(uint8 cohort) -> std::optional<uint32>; // sessions for that key_bot on other live maps; empty if no count has succeeded
 auto homeZone(uint32 charId) -> xi::ZoneId;      // bot_pool.zone
 auto charZone(uint32 charId) -> xi::ZoneId;      // chars.pos_zone
 auto claimBot(uint32 charId) -> bool;            // owner_port, only when nobody (or we) hold it and no handoff is open
@@ -2169,6 +2176,11 @@ inline auto cohortHomeName(const uint8 id) -> std::string
     }
     if (cityByName(name) == nullptr)
     {
+        // Empty means "use the default". A typo still falls back, and the log says so once.
+        if (!name.empty())
+        {
+            warnUnknownHome(id, name);
+        }
         name = fallback;
     }
     return name;
@@ -2177,6 +2189,28 @@ inline auto cohortHomeName(const uint8 id) -> std::string
 inline auto cohortCity(const uint8 id) -> const CityAreas*
 {
     return cityByName(cohortHomeName(id));
+}
+
+// One map: every cohort logs in here. Split: the process that has that cohort's meeting zone
+// (CityAreas::gather). If no running process has it, the lowest live port that serves any zone
+// of the city recruits, so the cohort is not stuck at 0. Other processes do not recruit a second copy.
+inline auto cohortServedHere(const uint8 id) -> bool
+{
+    if (!splitMode())
+    {
+        return true;
+    }
+    const auto* city = cohortCity(id);
+    if (city == nullptr)
+    {
+        warnNoCohortCity(id);
+        return false;
+    }
+    if (zoneLocal(static_cast<xi::ZoneId>(city->gather)))
+    {
+        return true;
+    }
+    return cohortFallbackHost(id);
 }
 
 inline auto inCohortCity(const uint8 id, const xi::ZoneId zone) -> bool
