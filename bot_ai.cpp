@@ -13863,6 +13863,7 @@ void walkTowardReal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
         {
             endRoute(PChar->id);
         }
+        followMisses.erase(PChar->id); // the follow is going again: a later wait logs once more
         follow(PChar, lead.who, tick, &packets);
         return;
     }
@@ -13951,8 +13952,13 @@ void walkTowardReal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
         }
         return;
     }
-    // A hop-deny window used to return here forever. The stall clock below still runs.
+    // The hop hold is its own 60 s stall (leaderReachAt). While it holds, stand: the instant hop
+    // below must not cross a zone line during a hop-cap deny.
     const bool held = partyWalk && holdLeader(bot, &packets, PChar, dest, tick);
+    if (held)
+    {
+        return;
+    }
     if (!held && (partyWalk || moveMissionsOn()))
     {
         const auto step = routeToZone(PChar, dest, tick, partyWalk ? "pfollow" : "follow", &bot, &packets, usableSpot(at) ? at : position_t{});
@@ -16865,6 +16871,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Catching a real leader, or a real member a follow order named: no cast or rest that would
     // stand still while they are in another zone.
     auto*      POrdered       = realFollowSubject(bot, PChar);
+    // No follow of either kind: the stall clock, the one-time miss flag, and the catch-up clock start fresh
+    // for the next one (a stale clock would hop at once, or end a new order on its first tick).
+    if (POrdered == nullptr && bot.playerFollowParty == 0)
+    {
+        bot.followStallAt  = {};
+        bot.followFellBack = false;
+        bot.followCaughtAt = {};
+    }
     // A follow order is for getting somewhere: once the bot has caught up and the member has stood
     // still for 30 s, the order ends and the party goes back to camping and pulling as usual.
     if (POrdered != nullptr)
@@ -16915,9 +16929,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A kneel with the stand packet still in flight used to return here, so the follow never started.
         // Stand only when the real leader is out of reach: another zone, or far off with no camp to rest at.
         // A leader a few yalms away (out pulling) leaves the kneel alone, so the bot still rests at camp.
-        const bool leaderGone = PGuide == nullptr || PGuide->loc.zone == nullptr || PGuide->getZone() != PChar->getZone() ||
-                                (!campSpot(PChar) && distance(PChar->loc.p, PGuide->loc.p) > 40.0f);
-        if (!catchingLeader || !leaderGone)
+        // A follow order skips camp, so its member counts as gone once in another zone or far off.
+        const bool leaderGone = catchingOrder ? true
+                                              : (PGuide == nullptr || PGuide->loc.zone == nullptr || PGuide->getZone() != PChar->getZone() ||
+                                                 (!campSpot(PChar) && distance(PChar->loc.p, PGuide->loc.p) > 40.0f));
+        if (!catching || !leaderGone)
         {
             return;
         }
