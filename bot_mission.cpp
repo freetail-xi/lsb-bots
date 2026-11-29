@@ -2599,6 +2599,9 @@ auto holdsEntry(CCharEntity* PChar) -> bool
 // Defined with the licence walker. A wounds step is Chocobo's Wounds, not every job trip.
 auto woundsTrip(const Bot& bot) -> bool;
 
+// The quest bit was restored and came clear again. Leave the licence trip down for one hop window.
+void holdWoundsTrip(Bot& bot, CCharEntity* PChar, timer::time_point tick, bool licenceOnly);
+
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (PChar == nullptr || PChar->currentEvent == nullptr)
@@ -5779,28 +5782,59 @@ auto rewardRoom(const ju::Step& step) -> int
     return 0;
 }
 
-// Chocobo's Wounds writes Quest[3][4]Prog in the same finish as addQuest. A later save can keep
-// Prog and drop the current bit. getQuestStatus then says available, the accept row matches,
-// and the feed rows (status 1) never do. Put the bit back. Same write as addQuest.
-void keepWoundsStatus(CCharEntity* PChar)
+// Chocobo's Wounds writes Quest[3][4]Prog in the same finish as addQuest. Prog is a char var.
+// The accepted bit is chars.quests, which is what getQuestStatus reads. A reload can keep Prog
+// and a clear bit, so the accept row matches and the feed rows (status 1) never do. Put the bit
+// back at most once an hour, the same write as addQuest, and log that restore once. A bit that is
+// clear again inside that hour is not written again: log the drop once, remember it, and tell
+// the caller to leave the licence trip down for the hop window.
+// True when the licence trip should wait out the hop window.
+auto keepWoundsStatus(CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (PChar == nullptr || charutils::getQuestStatus(PChar, 3, 4) != 0)
     {
-        return;
+        return false;
     }
     const auto prog = PChar->getCharVar("Quest[3][4]Prog");
     if (prog < 1)
     {
-        return;
+        return false;
     }
+
+    struct Row
+    {
+        timer::time_point restored{};
+        bool              stop{};
+        bool              dropLogged{};
+        bool              restoreLogged{};
+    };
+    static std::map<uint32, Row> rows;
+    auto& row = rows[PChar->id];
+    if (row.stop)
+    {
+        return true;
+    }
+    // Restored this hour, and the bit is already clear. Another save would run on every pass.
+    if (row.restored != timer::time_point{} && tick < row.restored + std::chrono::hours(1))
+    {
+        row.stop = true;
+        if (!row.dropLogged)
+        {
+            ShowInfoFmt("bots: {} chocobo's wounds bit keeps dropping (Prog {})", PChar->getName(), prog);
+            row.dropLogged = true;
+        }
+        return true;
+    }
+
     PChar->m_questLog[3].current[4 / 8] |= static_cast<uint8>(1u << (4 % 8));
     charutils::SaveQuestsList(PChar);
-    // Once per character. A bit that keeps dropping would write the quest list on every pass.
-    static std::map<uint32, uint8> noted;
-    if (noted.emplace(PChar->id, 1).second)
+    row.restored = tick;
+    if (!row.restoreLogged)
     {
         ShowInfoFmt("bots: {} restores chocobo's wounds quest bit (Quest[3][4]Prog {})", PChar->getName(), prog);
+        row.restoreLogged = true;
     }
+    return false;
 }
 
 auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool licenceOnly = false) -> bool
@@ -5981,9 +6015,10 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
-    if (job == kBstJob)
+    if (job == kBstJob && keepWoundsStatus(PChar, tick))
     {
-        keepWoundsStatus(PChar);
+        holdWoundsTrip(bot, PChar, tick, licenceOnly);
+        return false;
     }
 
     const ju::Step* step  = nullptr;
@@ -8147,6 +8182,23 @@ void licenceGiveUp(Bot& bot, const uint32 id, const timer::time_point tick)
     if (woundsTrip(bot))
     {
         dropTrip(bot);
+    }
+}
+
+void holdWoundsTrip(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const bool licenceOnly)
+{
+    const auto window = std::chrono::minutes(static_cast<std::chrono::minutes::rep>(moveHopMinutes()));
+    auto& pace        = licencePace(PChar->id);
+    pace.hold         = tick + window;
+    pace.progressOn   = false;
+    if (woundsTrip(bot))
+    {
+        dropTrip(bot);
+    }
+    // The licence walk reads pace.hold. A beastmaster unlock does not, so it uses the same window.
+    if (!licenceOnly && bot.jobNext < tick + window)
+    {
+        bot.jobNext = tick + window;
     }
 }
 
