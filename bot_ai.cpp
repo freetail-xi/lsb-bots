@@ -13034,6 +13034,8 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
             endRoute(bot.charId);
             bot.playerFollowParty = 0;
             bot.playerFollowDrop  = 0;
+            bot.followStallAt     = {};
+            bot.followFellBack    = false;
         }
         return;
     }
@@ -13045,6 +13047,10 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     const bool greeted = bot.withPlayer;
     bot.withPlayer     = true;
     bot.playerGoneAt   = {};
+    if (!greeted && bot.playerWithAt == timer::time_point{})
+    {
+        bot.playerWithAt = timer::now();
+    }
     if (bot.playerFollowParty == partyId)
     {
         return;
@@ -13055,6 +13061,7 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     releaseShop(bot);
     bot.auction.reset();
     bazaarShut(bot, packets, PChar);
+    clearPartyMeet(bot);
     dropRecruit(PChar->id);
     endHeadOut(bot, PChar);
     bot.returnCamp.reset();
@@ -13088,6 +13095,8 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     endRoute(bot.charId);
     bot.playerFollowParty = partyId;
     bot.playerFollowDrop  = 0;
+    bot.followStallAt     = {};
+    bot.followFellBack    = false;
     if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
     {
         if (auto* POld = PChar->GetBattleTarget(); POld != nullptr)
@@ -13103,8 +13112,8 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     ShowInfoFmt("bots: {} joins {} and heads to them ({})", bot.name, lead->name, campZoneText(PChar, lead->zone));
 }
 
-// Same zone: the ordinary follow. Another zone: the zone-line walk when MOVE_MISSIONS is on
-// (the 60 s stall lives in the walker). No path falls back to travel(). Holding does not.
+// Same zone: the ordinary follow. Another zone: the zone-line walk. A search that never gets hops
+// (path budget, a pause, a closed hold) logs once and takes the 60s walk fallback. A real player's party stays.
 void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
     const auto lead = playerLeadOf(PChar);
@@ -13153,6 +13162,8 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     if (loadedHere)
     {
         clearLeaderReach(bot);
+        bot.followStallAt  = {};
+        bot.followFellBack = false;
         if (lead->who->inMogHouse() || lead->who->status != xi::Status::Normal || lead->who->isDead())
         {
             return;
@@ -13173,6 +13184,8 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     if (dest == PChar->getZone())
     {
         clearLeaderReach(bot);
+        bot.followStallAt  = {};
+        bot.followFellBack = false;
         if (lead->who != nullptr && lead->who->inMogHouse())
         {
             return;
@@ -13197,57 +13210,146 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     // The 60 second loop block inside travel() still applies.
     releaseZoneTravel(PChar->id);
     const bool partyWalk = movePartyOn() && partyRoutes(PChar->getZone(), dest);
-    // Past, Sky, Sea, Dynamis, and a pair with no zone line stay instant, even when MOVE_MISSIONS is on.
-    // A real player's party is never dropped from here. travel() may refuse on purpose
-    // (Sky, Sea, a zone-loop hold) and the follower waits.
-    if (movePartyOn() && !partyWalk)
+    const bool fighting  = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
+
+    auto noteFollowMiss = [&]()
     {
-        dropPartyRoute(PChar->id);
-        if (usableSpot(at))
-        {
-            travel(PChar, dest, at, "follow");
-        }
-        return;
-    }
-    // The hop hold is a closed party walk. Follow, and MOVE_MISSIONS with the party switch off, still travel().
-    if (partyWalk && holdLeader(bot, &packets, PChar, dest, tick))
-    {
-        return;
-    }
-    if (partyWalk || moveMissionsOn())
-    {
-        const auto step = routeToZone(PChar, dest, tick, partyWalk ? "pfollow" : "follow", &bot, &packets, usableSpot(at) ? at : position_t{});
-        if (step == RouteMove::Failed && partyWalk && routeHopHeld(PChar->id, PChar->getZone(), dest, tick))
+        if (bot.followFellBack)
         {
             return;
         }
-        if (step == RouteMove::Arrived)
+        bot.followFellBack = true;
+        ShowInfoFmt("bots: {} follow to {} did not start", bot.name, campZoneText(PChar, dest));
+    };
+    // One log, then the existing instant hop. A later retry stays quiet.
+    auto followFallback = [&]()
+    {
+        endRoute(PChar->id);
+        bot.followStallAt = tick;
+        if (!usableSpot(at))
         {
-            if (lead->who != nullptr && lead->who->loc.zone != nullptr && lead->who->getZone() == PChar->getZone() && lead->who->status == xi::Status::Normal &&
-                !lead->who->inMogHouse() && !lead->who->isDead())
-            {
-                follow(PChar, lead->who, tick, &packets);
-            }
-            else if (usableSpot(at))
-            {
-                if (!followerKeepsPath(PChar, at, tick))
-                {
-                    if (const auto step = moveToward(PChar, at, kFollowDistance, tick); step.queried)
-                    {
-                        noteFollowerPath(PChar->id, at, tick);
-                    }
-                }
-            }
+            noteFollowMiss();
+            return;
         }
-        else if (step == RouteMove::Failed && !partyWalk && usableSpot(at))
+        const auto moved = travel(PChar, dest, at, "follow");
+        if (bot.followFellBack)
         {
-            travel(PChar, dest, at, "follow");
+            return;
+        }
+        bot.followFellBack = true;
+        if (moved == TravelResult::Moved)
+        {
+            const auto waited = moveFallbackSeconds() > 0 ? moveFallbackSeconds() : 60;
+            ShowInfoFmt("bots: {} walk fallback instant {} -> {} (follow, {}s)", bot.name, campZoneText(PChar, PChar->getZone()), campZoneText(PChar, dest), waited);
+            return;
+        }
+        ShowInfoFmt("bots: {} follow to {} did not start", bot.name, campZoneText(PChar, dest));
+    };
+
+    // Past, Sky, Sea, Dynamis, and a pair with no zone line stay instant, even when MOVE_MISSIONS is on.
+    // A real player's party is never dropped from here. A refused hop logs once.
+    if (movePartyOn() && !partyWalk)
+    {
+        dropPartyRoute(PChar->id);
+        if (!usableSpot(at))
+        {
+            noteFollowMiss();
+            return;
+        }
+        if (travel(PChar, dest, at, "follow") != TravelResult::Moved)
+        {
+            noteFollowMiss();
         }
         return;
     }
-    if (usableSpot(at))
+    // A hop-deny window used to return here forever. The stall clock below still runs.
+    const bool held = partyWalk && holdLeader(bot, &packets, PChar, dest, tick);
+    if (!held && (partyWalk || moveMissionsOn()))
     {
-        travel(PChar, dest, at, "follow");
+        const auto step = routeToZone(PChar, dest, tick, partyWalk ? "pfollow" : "follow", &bot, &packets, usableSpot(at) ? at : position_t{});
+        if (step == RouteMove::Arrived || step == RouteMove::Zoning)
+        {
+            bot.followStallAt  = {};
+            bot.followFellBack = false;
+            if (step == RouteMove::Arrived)
+            {
+                if (lead->who != nullptr && lead->who->loc.zone != nullptr && lead->who->getZone() == PChar->getZone() && lead->who->status == xi::Status::Normal &&
+                    !lead->who->inMogHouse() && !lead->who->isDead())
+                {
+                    follow(PChar, lead->who, tick, &packets);
+                }
+                else if (usableSpot(at))
+                {
+                    if (!followerKeepsPath(PChar, at, tick))
+                    {
+                        if (const auto near = moveToward(PChar, at, kFollowDistance, tick); near.queried)
+                        {
+                            noteFollowerPath(PChar->id, at, tick);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (step == RouteMove::Failed && !partyWalk)
+        {
+            if (!usableSpot(at) || travel(PChar, dest, at, "follow") != TravelResult::Moved)
+            {
+                noteFollowMiss();
+            }
+            return;
+        }
+        if (step == RouteMove::Failed && partyWalk && !routeHopHeld(PChar->id, PChar->getZone(), dest, tick))
+        {
+            // failRoute already logged. The first failure starts the stall clock; the hop waits out the
+            // 60s walk fallback (MOVE_FALLBACK_SECONDS), then repeats no more often than that.
+            const auto wait = std::chrono::seconds(moveFallbackSeconds() > 0 ? moveFallbackSeconds() : 60);
+            if (bot.followStallAt == timer::time_point{})
+            {
+                bot.followStallAt = tick;
+                return;
+            }
+            if (tick - bot.followStallAt >= wait)
+            {
+                followFallback();
+            }
+            return;
+        }
+        if (routeStepping(PChar->id) || routeDeckWait(PChar->id))
+        {
+            bot.followStallAt  = {};
+            bot.followFellBack = false;
+            return;
+        }
+    }
+    else if (!held)
+    {
+        if (!usableSpot(at) || travel(PChar, dest, at, "follow") != TravelResult::Moved)
+        {
+            noteFollowMiss();
+        }
+        return;
+    }
+    if (fighting || routeStepping(PChar->id) || routeDeckWait(PChar->id))
+    {
+        // Walking, on a deck, or in a fight: not a stall. A fight restarts the clock so the walk
+        // gets its full chance afterwards instead of hopping the moment the mob dies.
+        bot.followStallAt = {};
+        if (!fighting)
+        {
+            bot.followFellBack = false;
+        }
+        return;
+    }
+    if (bot.followStallAt == timer::time_point{})
+    {
+        bot.followStallAt = tick;
+        return;
+    }
+    const auto wait = std::chrono::seconds(moveFallbackSeconds() > 0 ? moveFallbackSeconds() : 60);
+    if (tick - bot.followStallAt >= wait)
+    {
+        followFallback();
     }
 }
 
@@ -13938,17 +14040,21 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A zoning player drops out of the party's member list for a moment, so only a real absence counts.
     // ALLIANCE: one walk. A real player in any party of the alliance counts, the same as one in this party.
     tickprof::Span leadSpan(tickprof::Part::Lead);
+    // The hello waits until notePlayerFollow has set the walk, so a cross-zone join says "on my way".
+    bool       oweGreet  = false;
     const auto company   = lookAlliance(PChar);
     const bool keyGather = keyAllianceGather(bot, PChar);
     if (PChar->PParty == nullptr)
     {
         bot.withPlayer   = false;
         bot.playerGoneAt = {};
+        bot.playerWithAt = {};
     }
     else if (hasRealPlayer(PChar->PParty, botIds) || company.player)
     {
         if (!bot.withPlayer)
         {
+            bot.playerWithAt = tick;
             std::string with;
             for (auto* PMember : PChar->PParty->members)
             {
@@ -13966,7 +14072,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 noteEvent(bot, fmt::format("joined a party with {}", with));
             }
-            greet(bot);
+            oweGreet = true;
         }
         bot.withPlayer   = true;
         bot.playerGoneAt = {};
@@ -13993,6 +14099,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             bot.withPlayer   = false;
             bot.playerGoneAt = {};
+            bot.playerWithAt = {};
             // The alliance keeps its parties. A party that is not in one still breaks up, as before.
             const bool allied = allianceOn() && PChar->PParty != nullptr && PChar->PParty->m_PAlliance != nullptr;
             if (allied)
@@ -14181,6 +14288,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     // A real party leader, including one on another map. Drop trips once, then walk to them later this tick.
     notePlayerFollow(bot, packets, PChar);
+    if (oweGreet)
+    {
+        greet(bot);
+    }
     leadSpan.finish();
 
     // Each bot releases its own trusts. Only the master can, and the server drops the trust a couple of seconds later.
@@ -15882,7 +15993,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     if (healing)
     {
-        return;
+        // A kneel with the stand packet still in flight used to return here, so the follow never started.
+        // Stand only when the real leader is out of reach: another zone, or far off with no camp to rest at.
+        // A leader a few yalms away (out pulling) leaves the kneel alone, so the bot still rests at camp.
+        const bool leaderGone = PGuide == nullptr || PGuide->loc.zone == nullptr || PGuide->getZone() != PChar->getZone() ||
+                                (!campSpot(PChar) && distance(PChar->loc.p, PGuide->loc.p) > 40.0f);
+        if (!catchingLeader || !leaderGone)
+        {
+            return;
+        }
+        setResting(bot, packets, false);
     }
 
     if (bot.playerFollowParty != 0)
