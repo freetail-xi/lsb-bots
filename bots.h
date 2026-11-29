@@ -2724,7 +2724,7 @@ inline auto followLineNegated(const std::string& text) -> bool
     return saysPhrase(text, { "don't", "dont", "do not", "stop", "not" });
 }
 
-// "where are you from" asks where someone is from. "where are you" asks the party to come.
+// "where are you from" asks where someone is from. "where are you" is a place question (bot_chat answerPlace), not a follow.
 inline auto whereAreYouFrom(const std::string& text) -> bool
 {
     constexpr std::string_view phrase = "where are you";

@@ -1971,7 +1971,10 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         const bool anyOrder = std::ranges::any_of(plans, [](const OrderPlan& plan) { return plan.order.has_value(); });
         if (auto keyword = planOrder(phrase, PSpeaker, hearing); !keyword.empty())
         {
-            const bool keywordStop = std::ranges::all_of(keyword, [](const OrderPlan& plan)
+            // A real Stop among the keyword plans, and nothing else that is an order. Plans with no order
+            // (nobody could do what parse() matched) are not a Stop.
+            const bool keywordStop = std::ranges::any_of(keyword, [](const OrderPlan& plan) { return plan.order.has_value() && plan.order->kind == OrderKind::Stop; }) &&
+                                     std::ranges::all_of(keyword, [](const OrderPlan& plan)
                                                          { return !plan.order.has_value() || plan.order->kind == OrderKind::Stop; });
             const bool brainAttack = std::ranges::any_of(plans, [](const OrderPlan& plan)
                                                          { return plan.order.has_value() && plan.order->kind == OrderKind::Attack; });
@@ -2215,7 +2218,13 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         const bool helpWith    = saysPhrase(saidLow, { "help with" });
         // Only an order (or a line naming a bot) from say or shout goes this way; ordinary /say chat stays chat,
         // so it costs no brain call and free bots nearby can still answer or invite.
-        const bool namesBot    = std::ranges::any_of(listeners, [&](const Listener& listener) { return mentions(said, listener.bot->name); });
+        // Naming a bot in the speaker's own party. A free bot named on /say keeps the normal reply and invite path.
+        const bool namesBot    = PSender != nullptr && PSender->PParty != nullptr &&
+                              std::ranges::any_of(listeners, [&](const Listener& listener)
+                                                  {
+                                                      auto* PChar = listener.bot->entity();
+                                                      return PChar != nullptr && PChar->PParty == PSender->PParty && mentions(said, listener.bot->name);
+                                                  });
         const bool partyVoice  = !helpWith && (isSay(kind) || isShout(kind)) && PSender != nullptr && PSender->PParty != nullptr &&
                                 !isPoolChar(PSender->id) && (parsesOrder(said) || namesBot) &&
                                 std::ranges::any_of(listeners, [&](const Listener& listener)

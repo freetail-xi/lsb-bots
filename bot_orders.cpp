@@ -59,6 +59,19 @@ auto negatedPhrase(const std::string& text, const std::string_view action) -> bo
     return says(text, fmt::format("don't {}", action)) || says(text, fmt::format("dont {}", action)) || says(text, fmt::format("do not {}", action));
 }
 
+// A follow the speaker took back: "don't follow", "don't come". Narrower than bots.h followLineNegated,
+// which also refuses any line with "not" or "stop" in it ("don't stop, come here" is still a follow).
+auto orderFollowNegated(const std::string& text) -> bool
+{
+    return negatedPhrase(text, "follow") || negatedPhrase(text, "come");
+}
+
+// "where are you from" and its short forms: small talk, not a follow and not a place question.
+auto orderWhereFrom(const std::string& text) -> bool
+{
+    return says(text, "where are you from") || says(text, "where're you from") || says(text, "where you from") || whereAreYouFrom(text);
+}
+
 auto stayLineNegated(const std::string& text) -> bool
 {
     return negatedPhrase(text, "stay") || negatedPhrase(text, "wait");
@@ -175,16 +188,16 @@ auto parse(const std::string& text) -> std::optional<Request>
     {
         return Request{ OrderKind::Assist, {}, false, "assist" };
     }
+    // Before Attack and Charm: "don't attack", "don't engage" and "don't charm" contain those words. "stop" alone still stops.
+    // "don't stop" does not: the bare word "stop" sits inside it.
+    if (!stopLineNegated(t) && saysAny(t, { "stop", "back off", "disengage", "hold off", "dont attack", "don't attack", "do not attack", "dont engage",
+                                            "don't engage", "do not engage", "dont charm", "don't charm", "do not charm" }))
+    {
+        return Request{ OrderKind::Stop, {}, false, "stop attacking" };
+    }
     if (says(t, "charm"))
     {
         return Request{ OrderKind::Charm, {}, true, "charm the monster" };
-    }
-    // Before Attack: "don't attack" and "don't engage" contain those words. "stop" alone still stops.
-    // "don't stop" does not: the bare word "stop" sits inside it.
-    if (!stopLineNegated(t) && saysAny(t, { "stop", "back off", "disengage", "hold off", "dont attack", "don't attack", "do not attack", "dont engage",
-                                            "don't engage", "do not engage" }))
-    {
-        return Request{ OrderKind::Stop, {}, false, "stop attacking" };
     }
     // "help me" is an attack. "help with ..." is not: that request belongs to the help-call path.
     if (saysAny(t, { "attack", "engage", "kill it", "get it" }) || (says(t, "help me") && !says(t, "help with")))
@@ -206,7 +219,7 @@ auto parse(const std::string& text) -> std::optional<Request>
     }
     // "don't follow me" and "where are you from" are not a follow. "where are you" is a question, not a follow
     // (PX1, PA-14). "come here" and "follow me" still are.
-    if (!followLineNegated(t) && !whereAreYouFrom(t) &&
+    if (!orderFollowNegated(t) && !orderWhereFrom(t) &&
         saysAny(t, { "follow", "follow me", "come here", "come to me", "coming here", "lets go", "let's go", "come on" }))
     {
         return Request{ OrderKind::Follow, {}, false, "follow" };
@@ -556,7 +569,7 @@ auto parsesOrder(const std::string& text) -> bool
 auto suppressOrderFallback(const std::string& text) -> bool
 {
     const auto t = lowered(text);
-    return followLineNegated(t) || whereAreYouFrom(t);
+    return orderFollowNegated(t) || orderWhereFrom(t);
 }
 
 } // namespace bots
