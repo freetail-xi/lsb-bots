@@ -32,12 +32,15 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 class CBaseEntity;
 class CBattleEntity;
 class CCharEntity;
+class CParty;
 class CItem;
 class CMobEntity;
 class CPathFind;
@@ -54,11 +57,68 @@ enum class Job : uint8_t;
 namespace bots
 {
 
+// 0: each read goes to settings. beginSettingTick() publishes a generation for this module tick, on this thread.
+// The counter only increases. endSettingTick() clears the published number, and the next begin copies the next count,
+// so a reload between ticks is read again on the next tick. Within the tick the value is the one from the first read of a key that is present.
+inline thread_local uint32 gSettingTick = 0;
+
+inline void beginSettingTick()
+{
+    static thread_local uint32 next = 0;
+    if (++next == 0)
+    {
+        next = 1;
+    }
+    gSettingTick = next;
+}
+
+inline void endSettingTick()
+{
+    gSettingTick = 0;
+}
+
+template <typename T>
+struct SettingSlot
+{
+    uint32 tick{};
+    T      value{};
+};
+
+template <typename T>
+auto settingTickMap() -> HashMap<std::string, SettingSlot<T>>&
+{
+    static thread_local HashMap<std::string, SettingSlot<T>> held;
+    return held;
+}
+
 // A bots.* setting, or def when the key is missing from settings/bots.lua. settings::get returns 0 for a
 // missing key, which for a wait or a range silently means "no wait". Use this for the newer keys.
+// During the module tick a present key is kept, so a thousand bots do not hash the same key again.
+// A missing key is not stored: the caller that asked gets its own def, and a later caller with another def does too.
 template <typename T>
 auto settingOr(const std::string_view key, const T def) -> T
 {
+    if (gSettingTick != 0)
+    {
+        auto& memo = settingTickMap<T>();
+        if (const auto it = memo.find(key); it != memo.end() && it->second.tick == gSettingTick)
+        {
+            return it->second.value;
+        }
+        if (settings::settingsMap.find(key) == settings::settingsMap.end())
+        {
+            return def;
+        }
+        T value = settings::get<T>(key);
+        if (const auto it = memo.find(key); it != memo.end())
+        {
+            it->second.tick  = gSettingTick;
+            it->second.value = std::move(value);
+            return it->second.value;
+        }
+        const auto placed = memo.emplace(std::string(key), SettingSlot<T>{ gSettingTick, value });
+        return placed.first->second.value;
+    }
     if (settings::settingsMap.find(key) == settings::settingsMap.end())
     {
         return def;
@@ -66,10 +126,43 @@ auto settingOr(const std::string_view key, const T def) -> T
     return settings::get<T>(key);
 }
 
+// One value per tag per thread. A hit compares the tick generation. The first read of the tick still calls compute.
+template <typename Tag, typename T, typename F>
+auto tickMemo(F&& compute) -> T
+{
+    static thread_local uint32 seen = 0;
+    static thread_local T      value{};
+    if (gSettingTick != 0 && seen == gSettingTick)
+    {
+        return value;
+    }
+    value = compute();
+    if (gSettingTick != 0)
+    {
+        seen = gSettingTick;
+    }
+    return value;
+}
+
 // QUIET_ZONES (default false). A zone with no real player does not keep position packets between bots.
 inline auto quietZonesOn() -> bool
 {
-    return settingOr<bool>("bots.QUIET_ZONES", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.QUIET_ZONES", false); });
+}
+
+// How close a real player has to stand before a bot leaves a mob or a spot. Read once a tick.
+inline auto playerLeeway() -> uint32
+{
+    struct Tag;
+    return tickMemo<Tag, uint32>([] { return settings::get<uint32>("bots.PLAYER_LEEWAY"); });
+}
+
+// Bots under this level hunt and travel as solos. 0 leaves that rule off. Read once a tick.
+inline auto soloBelowLevel() -> uint32
+{
+    struct Tag;
+    return tickMemo<Tag, uint32>([] { return settings::get<uint32>("bots.SOLO_BELOW"); });
 }
 
 // Milliseconds of navmesh query shared by every bot on one think. 0 is off: queries run as before.
@@ -131,6 +224,12 @@ enum class Part : uint8_t
     // First-login work only. Later prepares, sorts, and wears stay in their own buckets.
     // The minute line prints the milliseconds, then how many of these steps ran per tick.
     Login,
+    // Pieces of Checks. The minute line lists them in parentheses after checks. Checks still
+    // includes that time. They do not take the cover, so body still includes them when the gap is kept.
+    ChkGate,   // recruit, activity, trip, and route predicates
+    ChkStruck, // underAttack, including the zone's one mob walk when this bot is first
+    ChkStand,  // the idle stand, and the endgame switches that can refuse it
+    ChkLate,   // the second idle stand, after the walks
 };
 
 struct Ms
@@ -170,6 +269,10 @@ struct Ms
     double errand{};
     double login{};
     double loginN{}; // first-login steps per tick
+    double chkGate{};
+    double chkStruck{};
+    double chkStand{};
+    double chkLate{};
 };
 
 struct Totals
@@ -209,6 +312,10 @@ struct Totals
     int64 errand{};
     int64 login{};
     int64 loginN{};
+    int64 chkGate{};
+    int64 chkStruck{};
+    int64 chkStand{};
+    int64 chkLate{};
 };
 
 inline bool    on = false;
@@ -327,6 +434,18 @@ inline void add(const Part part, const int64 ns)
         case Part::Login:
             held.login += ns;
             break;
+        case Part::ChkGate:
+            held.chkGate += ns;
+            break;
+        case Part::ChkStruck:
+            held.chkStruck += ns;
+            break;
+        case Part::ChkStand:
+            held.chkStand += ns;
+            break;
+        case Part::ChkLate:
+            held.chkLate += ns;
+            break;
     }
 }
 
@@ -358,7 +477,8 @@ inline auto takeMs(const int64 ticks) -> Ms
                ms(held.prepare),  ms(held.wear),   ms(held.starter), ms(held.sort), ms(held.restock), ms(held.lsupkeep), ms(held.navq),
                static_cast<double>(held.navqN) / ticksD, ms(held.pkt), ms(held.lead), ms(held.activity), ms(held.combat),
                ms(held.checks), ms(held.chat), ms(held.cohort), ms(held.roll), ms(held.camp), ms(held.spot),
-               ms(held.errand), ms(held.login), static_cast<double>(held.loginN) / ticksD };
+               ms(held.errand), ms(held.login), static_cast<double>(held.loginN) / ticksD, ms(held.chkGate),
+               ms(held.chkStruck), ms(held.chkStand), ms(held.chkLate) };
 }
 
 inline auto clock() -> std::chrono::steady_clock::time_point
@@ -486,6 +606,10 @@ inline auto covers(const Part which) -> bool
         case Part::Activity:
         case Part::Combat:
         case Part::Checks:
+        case Part::ChkGate:
+        case Part::ChkStruck:
+        case Part::ChkStand:
+        case Part::ChkLate:
         case Part::Chat:
         case Part::Cohort:
         case Part::Roll:
@@ -568,8 +692,8 @@ struct Span
     static auto depth(const Part which) -> int&
     {
         // Larger than the last Part. A new bucket has to fit here or the depth read walks off the array.
-        static int held[40]{};
-        static_assert(static_cast<uint8_t>(Part::Login) < 40);
+        static int held[48]{};
+        static_assert(static_cast<uint8_t>(Part::ChkLate) < 48);
         return held[static_cast<uint8_t>(which)];
     }
 };
@@ -801,13 +925,26 @@ struct BotDbTimer
 // One walk per zone per module tick, shared. clearMobTargets() runs at the start of the tick.
 // That walk also keeps the mob pointers. Later bots read the list instead of ForEachMob.
 void clearMobTargets();
-void noteMobTarget(const void* zone, CMobEntity* PMob);
-void noteZoneMob(const void* zone, CMobEntity* PMob);
 void finishMobTargets(const void* zone);
 auto mobTargetsReady(const void* zone) -> bool;
 auto zoneMobList(const void* zone) -> const std::vector<CMobEntity*>&;
 auto zoneHotList(const void* zone) -> const std::vector<CMobEntity*>&;
+auto zoneLiveList(const void* zone) -> const std::vector<CMobEntity*>&;
 auto mobListEpoch() -> uint64;
+
+// Pointers into this tick's maps. openZoneFill creates the slots; absorbZoneMob fills them.
+// The vectors stay put across ticks so a zone does not allocate its mob list again.
+struct ZoneFill
+{
+    std::unordered_map<uint32, position_t>* ids{};
+    std::unordered_set<uint32>*             engaged{};
+    std::vector<CMobEntity*>*               listed{};
+    std::vector<CMobEntity*>*               hot{};
+    std::vector<CMobEntity*>*               live{};
+};
+
+auto openZoneFill(const void* zone) -> ZoneFill;
+void absorbZoneMob(ZoneFill& fill, CMobEntity* PMob);
 
 // Every mob in the zone. Timed as one walk, not once per mob. The first walk of the tick
 // also records who those mobs are targeting and stores the pointers, so a later bot does not walk again.
@@ -819,20 +956,19 @@ void profiledMobs(Zone* zone, Fn&& fn)
         return;
     }
     tickprof::Span span(tickprof::Part::Mob);
-    const bool fill = !mobTargetsReady(zone);
-    zone->ForEachMob([&](CMobEntity* PMob)
-                     {
-                         if (fill)
-                         {
-                             noteMobTarget(zone, PMob);
-                             noteZoneMob(zone, PMob);
-                         }
-                         fn(PMob);
-                     });
+    const bool     fill = !mobTargetsReady(zone);
     if (fill)
     {
+        auto slot = openZoneFill(zone);
+        zone->ForEachMob([&](CMobEntity* PMob)
+                         {
+                             absorbZoneMob(slot, PMob);
+                             fn(PMob);
+                         });
         finishMobTargets(zone);
+        return;
     }
+    zone->ForEachMob(std::forward<Fn>(fn));
 }
 
 // The stored list from this tick's one walk. Fills it first. A reference is enough:
@@ -876,46 +1012,74 @@ void snapshotHot(Zone* zone, Fn&& fn)
     }
 }
 
+// Mobs that had HP and were not disappeared when the zone was walked. A hunt or a camp
+// pick that rejects the dead reads this instead of every definition. A mob that spawns
+// after the walk is on the list next tick, the same delay the hot list already has.
+template <typename Zone, typename Fn>
+void snapshotLive(Zone* zone, Fn&& fn)
+{
+    if (zone == nullptr)
+    {
+        return;
+    }
+    if (!mobTargetsReady(zone))
+    {
+        profiledMobs(zone, [](CMobEntity*) {});
+    }
+    const auto& mobs = zoneLiveList(zone);
+    for (auto* PMob : mobs)
+    {
+        fn(PMob);
+    }
+}
+
 // A real player dealing with a bot. false leaves trades, emotes, claims, and spots as they were.
 inline auto interactionsOn() -> bool
 {
-    return settingOr<bool>("bots.INTERACTIONS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.INTERACTIONS", false); });
 }
 
 // A bot party may join a real player's alliance. false rewrites that invite into a party invite.
 inline auto allianceOn() -> bool
 {
-    return settingOr<bool>("bots.ALLIANCE", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.ALLIANCE", false); });
 }
 
 // Follow a real player's alliance into Sky. Does nothing unless ALLIANCE is also on.
 inline auto skyOn() -> bool
 {
-    return allianceOn() && settingOr<bool>("bots.SKY", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return allianceOn() && settingOr<bool>("bots.SKY", false); });
 }
 
 // Follow a real player's alliance into Sea. Independent of SKY. Does nothing unless ALLIANCE is also on.
 inline auto seaOn() -> bool
 {
-    return allianceOn() && settingOr<bool>("bots.SEA", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return allianceOn() && settingOr<bool>("bots.SEA", false); });
 }
 
 // Enter classic Dynamis with that alliance. Independent of SKY and SEA. Does nothing unless ALLIANCE is also on.
 inline auto dynamisOn() -> bool
 {
-    return allianceOn() && settingOr<bool>("bots.DYNAMIS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return allianceOn() && settingOr<bool>("bots.DYNAMIS", false); });
 }
 
 // Keystone group. false leaves alliance, follow, parties, and the online cap as they are.
 inline auto keyBotsOn() -> bool
 {
-    return settingOr<bool>("bots.KEY_BOTS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.KEY_BOTS", false); });
 }
 
 // Key bots earn a Prismatic Hourglass in game. Does nothing unless KEY_BOTS and DYNAMIS are also on.
 inline auto hourglassOn() -> bool
 {
-    return keyBotsOn() && dynamisOn() && settingOr<bool>("bots.DYNA_HOURGLASS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return keyBotsOn() && dynamisOn() && settingOr<bool>("bots.DYNA_HOURGLASS", false); });
 }
 
 inline auto hourglassAtOnce() -> uint32
@@ -961,7 +1125,8 @@ inline auto keyHome() -> std::string
 // Japanese endgame group. false leaves Keystone and the pool as they are.
 inline auto jpBotsOn() -> bool
 {
-    return settingOr<bool>("bots.JP_BOTS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.JP_BOTS", false); });
 }
 
 inline auto jpBotsOnline() -> uint32
@@ -995,7 +1160,8 @@ inline auto jpLlmModel() -> std::string
 // Windurst group, Famiglia. false leaves Keystone, Yamato, and the pool as they are.
 inline auto windyBotsOn() -> bool
 {
-    return settingOr<bool>("bots.WINDY_BOTS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.WINDY_BOTS", false); });
 }
 
 inline auto windyBotsOnline() -> uint32
@@ -1017,7 +1183,8 @@ inline auto windyHome() -> std::string
 // Jeuno hunt group, Vanadiel's Harem. false leaves the other cohorts and the pool as they are.
 inline auto haremOn() -> bool
 {
-    return settingOr<bool>("bots.HAREM", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.HAREM", false); });
 }
 
 inline auto haremOnline() -> uint32
@@ -1045,7 +1212,15 @@ inline auto haremHome() -> std::string
 // Field NMs, long-respawn NMs, and era kings. false keeps ordinary camps.
 inline auto haremNmOn() -> bool
 {
-    return haremOn() && settingOr<bool>("bots.HAREM_NM", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return haremOn() && settingOr<bool>("bots.HAREM_NM", false); });
+}
+
+// A real player's say, shout, yell, or tell asking for help on a notorious monster.
+// false leaves that line as chat. The NM drop index does not read this.
+inline auto huntHelpOn() -> bool
+{
+    return settingOr<bool>("bots.HUNT_HELP", false);
 }
 
 // How many of the CITIZENS live in Lower Jeuno instead of CITIZEN_ZONE. 0 leaves every citizen where they are.
@@ -1075,7 +1250,8 @@ inline auto citizenTravelMax() -> uint32
 
 inline auto anyCohortOn() -> bool
 {
-    return keyBotsOn() || jpBotsOn() || windyBotsOn() || haremOn();
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return keyBotsOn() || jpBotsOn() || windyBotsOn() || haremOn(); });
 }
 
 inline auto cohortOn(const uint8 id) -> bool
@@ -1117,7 +1293,8 @@ inline auto keyAllianceIdleMinutes() -> uint32
 // Key bots do nation missions 1-1 through 1-3 by talking, trading, and fighting. false does nothing.
 inline auto missionsOn() -> bool
 {
-    return settingOr<bool>("bots.MISSIONS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.MISSIONS", false); });
 }
 
 // Seconds. A pool bot's first errand waits charId % this, so the pool does not start together.
@@ -1137,7 +1314,8 @@ inline constexpr uint8 kBstJob = 9;
 // ENDGAME_WAKE and CROWD on. The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
 inline auto freshStartOn() -> bool
 {
-    return settingOr<bool>("bots.FRESH_START", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FRESH_START", false); });
 }
 
 // Spread level-1 logins across the three nations and both starter zones of each.
@@ -1145,7 +1323,8 @@ inline auto freshStartOn() -> bool
 // FRESH_START forces this on. It does not change party bands.
 inline auto crowdOn() -> bool
 {
-    return freshStartOn() || settingOr<bool>("bots.CROWD", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return freshStartOn() || settingOr<bool>("bots.CROWD", false); });
 }
 
 // Pool bots (key_bot 0) walk nation missions, the card's job unlocks, and Gobbiebag.
@@ -1209,14 +1388,16 @@ inline auto shopGilFloor() -> uint32
 // on one early buy, so SHOP_GIL_SHARE does not make that buy impossible. FRESH_START forces this on.
 inline auto smallPurseOn() -> bool
 {
-    return freshStartOn() || settingOr<bool>("bots.SMALL_PURSE", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return freshStartOn() || settingOr<bool>("bots.SMALL_PURSE", false); });
 }
 
 // The card's goal list. false: think does not plan, and the job plan is unchanged.
 // On without FRESH_START it can still print GOALS_LOG_BOT. The card steers play only when both are on.
 inline auto goalsOn() -> bool
 {
-    return settingOr<bool>("bots.GOALS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.GOALS", false); });
 }
 
 // Skills rise only from use, and a spell the job can cast is learned from its scroll.
@@ -1360,7 +1541,8 @@ inline auto moveFreeLabel(const std::string_view what) -> bool
 // FRESH_START forces this on. It does not need MISSIONS.
 inline auto movePartyOn() -> bool
 {
-    return freshStartOn() || settingOr<bool>("bots.MOVE_PARTY", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return freshStartOn() || settingOr<bool>("bots.MOVE_PARTY", false); });
 }
 
 // Two routes this close, in seconds, are the same trip: take the one that spends less gil.
@@ -1434,14 +1616,16 @@ inline auto missionCheckSeconds() -> uint32
 // FRESH_START forces this on: prepare and restock do not create items.
 inline auto playerItemsOn() -> bool
 {
-    return freshStartOn() || settingOr<bool>("bots.PLAYER_ITEMS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return freshStartOn() || settingOr<bool>("bots.PLAYER_ITEMS", false); });
 }
 
 // A job the bot does not have is unlocked by that job's quest, not by the job change. false keeps the level-1 unlock.
 // FRESH_START forces this on, so a locked job is not granted.
 inline auto playerJobsOn() -> bool
 {
-    return freshStartOn() || settingOr<bool>("bots.PLAYER_JOBS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return freshStartOn() || settingOr<bool>("bots.PLAYER_JOBS", false); });
 }
 
 // Beastmasters who solo. false leaves parties, camps, and Call Beast as they are.
@@ -1497,7 +1681,8 @@ inline auto expansionBlockReason(const uint8 job) -> const char*
 // FRESH_START forces this on. Size stays 30 until Gobbiebag.
 inline auto playerBagsOn() -> bool
 {
-    return freshStartOn() || settingOr<bool>("bots.PLAYER_BAGS", false);
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return freshStartOn() || settingOr<bool>("bots.PLAYER_BAGS", false); });
 }
 
 // Support jobs come from The Old Lady or Elder Memories. false leaves the old unlockJob(0) grant.
@@ -2132,8 +2317,12 @@ struct Bot
     timer::time_point           nextHeadOut{};   // don't look for a camp to leave town again before this
     std::optional<Place>        partyMeet{};     // walking to this town to form a party; empty when it is not
     bool                        withPlayer{};    // its party has had a real player in it
+    bool                        playTold{};      // the no-hunt, no-camp line was said once for this stay with a player
+    timer::time_point           followCaughtAt{}; // a follow order to a real member: when the bot caught up and stopped; 30 s of that ends the order
     uint32                      playerFollowParty{}; // that real player's party; own trips dropped, walking to them until it leaves
     uint32                      playerFollowDrop{};  // mob it was already fighting at that join; dropped once, then fights again
+    timer::time_point           followStallAt{};     // cross-zone follow with no zone-line hop yet; the 60s walk fallback
+    bool                        followFellBack{};    // that fallback already logged once for this join
     uint8                       preparedLevel{}; // level its spells and gear were set for
     bool                        levelSeenSet{};  // the main job's level has been read on a tick; that first read is not a level-up
     uint8                       levelSeen{};     // last jobs.job level for levelJob, read on a tick
@@ -2206,6 +2395,7 @@ struct Bot
     uint32                      assistId{};      // told to fight this party member's target instead of the leader's
     timer::time_point           foughtAt{};      // last tick it was in a fight
     timer::time_point           playerGoneAt{};  // when its party last had no real player in it
+    timer::time_point           playerWithAt{};  // when it joined a party that has a real player; no AFK lines for 10 minutes
     timer::time_point           allianceTrustsAt{}; // alliance invite: first tick trusts were asked to leave; unset when none are out
     bool                        eventHold{};        // homepointed in Sky, Sea, or Dynamis; do not travel back into an event zone whose switch is on until the follow target shares this zone
     uint16                      eventFollowZone{};  // event zone already logged for this entry
@@ -2388,6 +2578,7 @@ struct Bot
     Supply                      supply{};        // CRAFT_SUPPLY. Not read or written while that switch is off
     uint16                      farmItem{};      // the item this farm is collecting
     uint8                       farmGoal{};      // stop the farm once the bot holds this many (6-12)
+    bool                        woundsFarm{};    // this session's Chocobo's Wounds grass hunt. A craft farm of 534 does not set it.
     bool                        egFarm{};        // claimed by an endgame farm party. EG_FARM off never sets this
     bool                        egSit{};         // walking to or sitting the Lower Jeuno row for that party
     xi::ZoneId                  joinedFrom{};    // zone it accepted a party invite in, for the join log
@@ -2437,10 +2628,14 @@ inline void clearWeaponRegear(Bot& bot)
     bot.regear        = bot.regearWhy != nullptr;
 }
 
+// Crane Fly in Meriphataud Mountains. very_common (24%). The wounds feeds trade one clump each.
+constexpr uint16 kGausebitWildgrass = 534;
+
 // Hourglass, a gobbiebag, a job or nation trip. A cohort party waits these out; they used to block the invite.
+// The wounds grass farm clears its trip so it can zone. The marker is that same errand. A craft farm of 534 is not.
 inline auto cohortErrand(const Bot& bot) -> bool
 {
-    return bot.mission || bot.hourglass || bot.bag || bot.bagSeek != 0;
+    return bot.mission || bot.hourglass || bot.bag || bot.bagSeek != 0 || bot.woundsFarm;
 }
 
 // Keystone, Yamato, or Famiglia, and only while that group's switch is on.
@@ -2570,7 +2765,7 @@ inline auto followLineNegated(const std::string& text) -> bool
     return saysPhrase(text, { "don't", "dont", "do not", "stop", "not" });
 }
 
-// "where are you from" asks where someone is from. "where are you" asks the party to come.
+// "where are you from" asks where someone is from. "where are you" is a place question (bot_chat answerPlace), not a follow.
 inline auto whereAreYouFrom(const std::string& text) -> bool
 {
     constexpr std::string_view phrase = "where are you";
@@ -3026,6 +3221,7 @@ auto haremRoomWaitOver(uint32 charId) -> bool;           // that wait has reache
 void haremClearRoom(uint32 charId);
 auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, bool attacked) -> bool;
 auto haremLeading(uint32 charId) -> bool; // this leader still has a field, HNM, or king hunt
+auto haremFocus(uint32 charId) -> uint32;  // the NM this leader's hunt is aimed at, or 0. Does not change the hunt.
 
 // An active Harem HNM or king walk into `zone` that this character is on: their party or alliance
 // leader owns it, the trip is that hunt (`source` "harem"), or the trip follows that leader.
@@ -3160,16 +3356,40 @@ auto recruitLeadersIn(xi::ZoneId zone) -> const std::vector<uint32>&; // leaders
 // Real players standing in the zone, built once per tick. Ids only: look the character up in that zone.
 auto realPlayerIds(xi::ZoneId zone) -> const std::vector<uint32>&;
 void clearRealPlayers();
-auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob in this bot's farm window drops it
+auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob, NM, or lottery NM this bot can camp drops it
+// Ends the free-bot activity. A wounds grass farm goes through endWoundsFarm first.
+void stopActivity(Bot& bot, timer::time_point tick, const char* reason);
+// The one end of a wounds grass farm. Clears the 534 want, the session marker, and a job trip the farm was holding.
+// No clump, and not a party stop: an hour on jobNext and on the licence clock. Logout and a map handoff do not arm that hour.
+void endWoundsFarm(Bot& bot, timer::time_point tick, const char* reason);
+// That grass hour. The unlock runner reads jobNext. The licence walk reads its own clock, so both are set.
+void noteGrassHour(Bot& bot, timer::time_point tick);
+// The party-ask clock is per session. Logout and a map handoff drop it.
+void clearGrassAsk(uint32 charId);
+// Fewer than 5 free inventory slots, the same line a farm uses to stop. False when the bag is not there yet.
+auto bagNearlyFull(CCharEntity* PChar) -> bool;
+// 1: a loaded fly is at or under this bot's solo high side. 0: the flies are loaded and above it. -1: none loaded.
+auto gausebitFlies(CCharEntity* PChar) -> int;
+// The farm runner, stood on those flies, stopping once the inventory holds goal. False when none fit or the bag is full.
+auto startGausebitFarm(Bot& bot, CCharEntity* PChar, uint8 goal, timer::time_point tick) -> bool;
 auto farmSupplyZone(CCharEntity* PChar, uint16 itemId) -> std::optional<xi::ZoneId>; // where that farm would stand
 auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot>;   // a loaded, safe HELM point that yields it
 void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
 void leaveParty(Bot& bot, PacketSystem& packets);
+void inviteChar(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // party invite by char id (hunt help)
+// Drops a free-time trip so a hunt-help walk can start. A real player's party is left in place.
+void pauseForHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
 // True when this bot is in a party with another member of the same cohort. Solo errands do not pull them out.
 // A pool errand bot is held the same way by another pool errand bot in the party.
 auto holdsCohortParty(const Bot& bot, const CCharEntity* PChar) -> bool;
 void leaveAlliance(Bot& bot, PacketSystem& packets); // party leader only: 0x06F Kind Alliance, the party stays
 void disbandParty(Bot& bot, PacketSystem& packets); // leader breaks the party up; anyone else just leaves
+// A real player is in this party or its alliance. A bot does not leave that party on its own.
+auto partyHasRealPlayer(const CParty* PParty) -> bool;
+// Once per party: "bots: <leader>'s party keeps <player> (<why>)".
+void notePartyKeeps(CParty* PParty, const char* why);
+// A new login. An invite clock or a deferred lead handoff from the previous session does not carry over.
+void forgetPartyHolds(uint32 charId);
 void sendAllianceInvite(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // 0x06E Kind Alliance, the same solicit as a party invite
 auto inspect(const Bot& bot) -> std::vector<std::string>;
 void castSpell(Bot& bot, PacketSystem& packets, SpellID spellId, const CBaseEntity* PTarget);
@@ -3180,7 +3400,12 @@ auto useItem(Bot& bot, PacketSystem& packets, uint16 itemId, const CBaseEntity* 
 void engage(Bot& bot, PacketSystem& packets, const CBaseEntity* PTarget);
 void disengage(Bot& bot, PacketSystem& packets);
 void emote(Bot& bot, PacketSystem& packets, xi::Emote emote, const CBaseEntity* PTarget = nullptr);
+auto lootHeldForPlayer(CCharEntity* PChar, uint8 slot) -> bool; // a real player in the pool has not answered this young slot
 void declineTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // client's cancel. Never agrees to a player trade
+auto poolPlayer(CCharEntity* PChar) -> const CCharEntity*;               // a real player in this treasure pool, or null
+auto passDrop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint8 slot) -> bool; // one pass, logged the way passLoot logs
+void markLootAnswered(uint32 charId);                                  // this bot sent a lot or a pass this think
+auto answeredLoot(uint32 charId) -> bool;                                // this bot already sent a lot or a pass this think
 void noteInteraction(std::string_view which);                          // trade, invite, emote, claim, spot, pass. The census counts these
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
 // route and packets are set for a guild, shop, bazaar, or auction walk. DOORS false ignores them.
@@ -3194,6 +3419,8 @@ struct MoveTry
 auto moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick) -> MoveTry;
 auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS / FREE / PARTY)
 auto routeWalking(uint32 charId) -> bool; // hops or a search, not the 60s stand after a failed party route
+auto routeStepping(uint32 charId) -> bool; // a hop list is in hand, not only a search waiting on the path budget
+auto routeDeckWait(uint32 charId) -> bool; // on a ferry, airship, or pirate deck, waiting out the voyage
 auto routeClosedHeld(uint32 charId, timer::time_point tick) -> bool; // the 60s stand after a failed closed trip is still running
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
 auto routeNamed(uint32 charId, std::string_view what) -> bool; // that walk's caller name, when one is in progress
@@ -3360,6 +3587,9 @@ void askForCure(Bot& bot, timer::time_point tick);      // the party's healer an
 auto askedForCure(uint32 charId, timer::time_point tick) -> bool;
 auto hateStatus(CCharEntity* PChar, CBattleEntity* PTarget) -> std::string;
 auto deadToRaise(CCharEntity* PChar) -> CCharEntity*;
+// Dead real player in this party, same zone: walk to cast range, Raise, Tractor if the body is outside camp
+// and Raise is not the spell this bot has. True while that owns the tick. follow() leaves a dead leader to this.
+auto raiseErrand(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
 auto raiserNearby(CCharEntity* PChar) -> bool;
 auto pullRange(CCharEntity* PChar) -> float;
 auto openPull(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, timer::time_point tick) -> bool;
@@ -3521,6 +3751,24 @@ struct PartyMeet
 // The gathering spot for this level. A Windurst bot at 12-17 uses Mhaura; anyone already in a spot stays there.
 auto partyMeetFor(uint8 level, uint8 nation, xi::ZoneId here) -> PartyMeet;
 auto partyMeetZone(xi::ZoneId zone, const PartyMeet& meet) -> bool;
+// The six starter fields and the three nations' cities. No stranger is asked here.
+auto partyQuietZone(xi::ZoneId zone) -> bool;
+// Centre of the recruit band: the recruit row, else the party's average, else this bot's level.
+auto partyBandCenter(const CCharEntity* PChar) -> int;
+auto partyBandRange(int center) -> std::pair<int, int>; // centre ± PARTY_LEVEL_SPREAD, clamped to 1..75
+// A stranger may be asked in this zone. The band is 10 or higher, the zone is not quiet,
+// and it is that band's gathering zone or one of its camps.
+auto partyStrangerZone(const CCharEntity* PLeader, xi::ZoneId zone) -> bool;
+// A /seek player, or an invite already queued for one. The player's zone is this party's
+// meet town, a door, or its camp once a camp is picked. A quiet zone and a band under 10 never qualify.
+auto partySeekerZone(const CCharEntity* PLeader, xi::ZoneId zone) -> bool;
+// This party is standing in the camp it already picked. A findCamps spot has no kCamps row, so
+// partyStrangerZone is false, but the party is not walked back to town from there.
+auto partyAtOwnCamp(const CCharEntity* PChar) -> bool;
+// True when a real player is in this party.
+auto partyHoldsPlayer(const CCharEntity* PChar) -> bool;
+// A bot party at band 10+ standing anywhere else is pointed at its gathering town. A real player's party is left there.
+void holdPartyToBand(Bot& bot, CCharEntity* PChar);
 void setPartyMeet(Bot& bot, const Place& spot); // one log line; a walk aimed at another zone is dropped
 void retargetPartyMeet(Bot& bot);              // after a job or level change: the town for the level they are now
 void clearPartyMeet(Bot& bot);
@@ -3622,6 +3870,8 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
 auto isHeadOutLine(const std::string& text) -> bool; // "head out", "ready", and the other leave-for-camp phrases
 auto isMoveOnLine(const std::string& text) -> bool;  // "let's go" or "move": accept a camp the party was offered
 auto takeMoveOffer(const std::string& text, CCharEntity* PSpeaker) -> bool; // true when that offer was accepted
+auto parsesOrder(const std::string& text) -> bool;
+auto suppressOrderFallback(const std::string& text) -> bool; // negated follow, or "where are you from"
 auto orderSubject(const std::string& text, OrderKind kind, CCharEntity* PSpeaker) -> CBattleEntity*;
 auto pullerRank(xi::Job job, uint8 level) -> int;
 
@@ -3644,6 +3894,15 @@ void callout(const Bot& bot, const std::string& text, bool macro);
 void partySay(const Bot& bot, const std::string& text); // a fixed party line, bot party or not; other bots don't answer it
 auto lfmLine(const CCharEntity* PChar, uint8 center) -> std::string; // "LFM 18-24, need WHM + 2 DD"
 void tell(const Bot& bot, const std::string& to, const std::string& text);
+// One model question: the monster name in the line, or NONE. 0 when chat is off or the queue is full.
+auto askHuntParse(const Bot& bot, const std::string& line) -> uint32;
+auto takeHuntParses() -> std::vector<std::pair<uint32, std::string>>;
+// HUNT_HELP. Reads say, shout, yell, and tells. A matched line is taken off bot.heard.
+void noteHuntChat(std::vector<Bot>& online);
+auto huntHelpActive(uint32 charId) -> bool;
+void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
+// One pass while helping, even when LOOT_PASS is off. Never lots.
+void passHuntLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar);
 void replyJpOnly(const Bot& bot, uint8 kind, const std::string& to); // fixed "jp only", same channel
 auto noteJpOnly(uint32 charId) -> bool;                              // true the first time inside JP_ONLY_MINUTES
 void markJpOk(uint32 charId);                                        // this real player may group with JP bots for 30 minutes
@@ -3735,13 +3994,17 @@ auto eventNextLine(uint8 cohort) -> std::string;                  // "Dynamis Sa
 auto eventAsk(const std::string& text) -> bool;
 void eventReply(const Bot& bot, uint8 kind, const std::string& to, const std::string& text);
 
-// bot_keyalliance.cpp — key-bot alliances. KEY_ALLIANCE false leaves every one of these dormant.
+// bot_keyalliance.cpp — key-bot alliances. KEY_ALLIANCE false leaves every one of these dormant,
+// except keyAllianceTakeLead, which still hands a bot's party to a real member.
 auto hasPrismaticHourglass(const Bot& bot) -> bool;
 void keyAllianceTick(std::vector<Bot>& online, PacketSystem& packets, timer::time_point tick);
 void keyEventEntrance(Bot& bot, CCharEntity* PChar); // scheduled sky or sea: the leader travels to the entrance
 auto keyAllianceGather(const Bot& bot, CCharEntity* PChar) -> bool; // follow the bot alliance leader; no camp or pull
 auto keyAllianceAccepts(const Bot& bot, uint32 fromId) -> bool;     // same cohort, and the switch is on
 auto keyAllianceTakeLead(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& from, const std::string& text) -> bool;
+// 0x077 is dropped while a cutscene is open. The leader sends it on the first tick that is not one.
+void deliverLeadHandoff(Bot& bot, PacketSystem& packets, CCharEntity* PChar);
+void dropLeadHandoff(uint32 charId);
 
 template <typename T>
 auto makePacket() -> std::unique_ptr<CBasicPacket>

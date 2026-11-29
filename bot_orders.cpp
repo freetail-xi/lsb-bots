@@ -53,6 +53,36 @@ auto saysAny(const std::string& text, const std::initializer_list<std::string_vi
     return std::ranges::any_of(phrases, [&](const std::string_view phrase) { return says(text, phrase); });
 }
 
+// "don't follow", "dont come", "do not stay": the word after the negation is not the order.
+auto negatedPhrase(const std::string& text, const std::string_view action) -> bool
+{
+    return says(text, fmt::format("don't {}", action)) || says(text, fmt::format("dont {}", action)) || says(text, fmt::format("do not {}", action));
+}
+
+// A follow the speaker took back: "don't follow", "don't come". Narrower than bots.h followLineNegated,
+// which also refuses any line with "not" or "stop" in it ("don't stop, come here" is still a follow).
+auto orderFollowNegated(const std::string& text) -> bool
+{
+    return negatedPhrase(text, "follow") || negatedPhrase(text, "come");
+}
+
+// "where are you from" and its short forms: small talk, not a follow and not a place question.
+auto orderWhereFrom(const std::string& text) -> bool
+{
+    return says(text, "where are you from") || says(text, "where're you from") || says(text, "where you from") || whereAreYouFrom(text);
+}
+
+auto stayLineNegated(const std::string& text) -> bool
+{
+    return negatedPhrase(text, "stay") || negatedPhrase(text, "wait");
+}
+
+// "don't stop" is not a stop. "stop" alone, and "don't attack", still are.
+auto stopLineNegated(const std::string& text) -> bool
+{
+    return negatedPhrase(text, "stop");
+}
+
 struct Request
 {
     OrderKind            kind{};
@@ -158,23 +188,27 @@ auto parse(const std::string& text) -> std::optional<Request>
     {
         return Request{ OrderKind::Assist, {}, false, "assist" };
     }
+    // Before Attack and Charm: "don't attack", "don't engage" and "don't charm" contain those words. "stop" alone still stops.
+    // "don't stop" does not: the bare word "stop" sits inside it.
+    if (!stopLineNegated(t) && saysAny(t, { "stop", "back off", "disengage", "hold off", "dont attack", "don't attack", "do not attack", "dont engage",
+                                            "don't engage", "do not engage", "dont charm", "don't charm", "do not charm" }))
+    {
+        return Request{ OrderKind::Stop, {}, false, "stop attacking" };
+    }
     if (says(t, "charm"))
     {
         return Request{ OrderKind::Charm, {}, true, "charm the monster" };
     }
-    if (saysAny(t, { "attack", "engage", "kill it", "get it", "help me" }))
+    // "help me" is an attack. "help with ..." is not: that request belongs to the help-call path.
+    if (saysAny(t, { "attack", "engage", "kill it", "get it" }) || (says(t, "help me") && !says(t, "help with")))
     {
         return Request{ OrderKind::Attack, {}, true, "attack the monster" };
-    }
-    if (saysAny(t, { "stop", "back off", "disengage", "hold off", "dont attack", "don't attack" }))
-    {
-        return Request{ OrderKind::Stop, {}, false, "stop attacking" };
     }
     if (saysAny(t, { "rest", "heal up", "/heal", "take a break" }))
     {
         return Request{ OrderKind::Rest, {}, false, "rest" };
     }
-    if (saysAny(t, { "stay", "wait here", "hold position", "stay here" }))
+    if (!stayLineNegated(t) && saysAny(t, { "stay", "wait here", "hold position", "stay here" }))
     {
         return Request{ OrderKind::Stay, {}, false, "stay where you are" };
     }
@@ -183,9 +217,10 @@ auto parse(const std::string& text) -> std::optional<Request>
     {
         return Request{ OrderKind::HeadOut, {}, false, "head out to a camp" };
     }
-    // "don't follow me" and "where are you from" are not a follow. Bare "follow" and "come on" stay here for a direct order.
-    if (!followLineNegated(t) && !whereAreYouFrom(t) &&
-        (saysAny(t, { "follow", "follow me", "come here", "come to me", "coming here", "lets go", "let's go", "come on" }) || says(t, "where are you")))
+    // "don't follow me" and "where are you from" are not a follow. "where are you" is a question, not a follow
+    // (PX1, PA-14). "come here" and "follow me" still are.
+    if (!orderFollowNegated(t) && !orderWhereFrom(t) &&
+        saysAny(t, { "follow", "follow me", "come here", "come to me", "coming here", "lets go", "let's go", "come on" }))
     {
         return Request{ OrderKind::Follow, {}, false, "follow" };
     }
@@ -464,6 +499,16 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
         {
             if (PSubject == nullptr || bot->charId != PSubject->id)
             {
+                // A bot still on its way from another zone can't be camping, resting or staying "here".
+                // It takes the order (the camp is set for the party) but says what is true.
+                const auto* PBot      = bot->entity();
+                const bool  elsewhere = PBot != nullptr && PBot->loc.zone != nullptr && PSpeaker != nullptr && PSpeaker->loc.zone != nullptr &&
+                                       PBot->getZone() != PSpeaker->getZone();
+                if (elsewhere && (request->kind == OrderKind::Camp || request->kind == OrderKind::Rest || request->kind == OrderKind::Stay))
+                {
+                    plans.push_back(OrderPlan{ bot, order(bot), fmt::format("You were just asked to {}, but you are still in another zone on your way to the party. Say you're on your way.", what) });
+                    continue;
+                }
                 plans.push_back(OrderPlan{ bot, order(bot), fmt::format("You were just asked to {} and you're doing it.", what) });
             }
         }
@@ -513,6 +558,18 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
         plans.push_back(OrderPlan{ PAnswer, std::nullopt, cantNote(PAnswer->entity(), *request) });
     }
     return plans;
+}
+
+auto parsesOrder(const std::string& text) -> bool
+{
+    return parse(text).has_value();
+}
+
+// A brain reply with no orders must not be re-read as one of these.
+auto suppressOrderFallback(const std::string& text) -> bool
+{
+    const auto t = lowered(text);
+    return orderFollowNegated(t) || orderWhereFrom(t);
 }
 
 } // namespace bots

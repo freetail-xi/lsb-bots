@@ -15,6 +15,7 @@
 #include "common/xirand.h"
 
 #include "map/ai/ai_container.h"
+#include "map/items/transactions/player_trade.h"
 #include "map/ai/helpers/pathfind.h"
 #include "map/alliance.h"
 #include "map/enmity_container.h"
@@ -834,9 +835,7 @@ auto bots::lfmLine(const CCharEntity* PChar, const uint8 center) -> std::string
         return {};
     }
 
-    const int spread = bots::partySpread();
-    const int lo     = std::max(1, static_cast<int>(center) - spread);
-    const int hi     = std::min(75, static_cast<int>(center) + spread);
+    const auto [lo, hi] = bots::partyBandRange(static_cast<int>(center));
     const bool wantHealer = highest >= kHealerLevel && !healerTaken;
 
     std::vector<std::string> need;
@@ -1225,6 +1224,13 @@ class BotModule : public CPPModule
                 return false;
             }
 
+            // ALLIANCE off: the player asked for an alliance. Do not rewrite it into a party
+            // invite and do not pull this bot out of the party it already leads. think() declines.
+            if (!bots::allianceOn())
+            {
+                return false;
+            }
+
             ShowInfoFmt("bots: {}'s alliance invite to {} is taken as a party invite", PChar->getName(), it->name);
             invite->Kind = PartyKind::Party;
         }
@@ -1246,6 +1252,15 @@ class BotModule : public CPPModule
     void tick()
     {
         bots::tickprof::setOn(bots::settingOr<bool>("bots.TICK_PROFILE", false));
+        bots::beginSettingTick();
+        struct SettingTickEnd
+        {
+            ~SettingTickEnd()
+            {
+                bots::endSettingTick();
+            }
+        };
+        [[maybe_unused]] SettingTickEnd settingTickEnd;
         bots::pathbudget::begin();
         bots::clearMobTargets();
         const auto now = timer::now();
@@ -1270,8 +1285,8 @@ class BotModule : public CPPModule
                     if (bots::tickprof::on)
                     {
                         const auto p = bots::tickprof::takeMs(ticks);
-                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} (roll {:.1f} camp {:.1f} spot {:.1f} errand {:.1f}) combat {:.1f} checks {:.1f} chat {:.1f} cohort {:.1f} login {:.1f} ms ({:.1f} steps)",
-                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.roll, p.camp, p.spot, p.errand, p.combat, p.checks, p.chat, p.cohort, p.login, p.loginN);
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} (roll {:.1f} camp {:.1f} spot {:.1f} errand {:.1f}) combat {:.1f} checks {:.1f} (gate {:.1f} struck {:.1f} stand {:.1f} late {:.1f}) chat {:.1f} cohort {:.1f} login {:.1f} ms ({:.1f} steps)",
+                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.roll, p.camp, p.spot, p.errand, p.combat, p.checks, p.chkGate, p.chkStruck, p.chkStand, p.chkLate, p.chat, p.cohort, p.login, p.loginN);
                     }
                     else
                     {
@@ -3025,15 +3040,23 @@ class BotModule : public CPPModule
             const bool heading = bot->headingOut || bot->returnUntil != timer::time_point{};
             if (!rec->atCamp && rec->campAvg == 0 && !heading && minutes > 0 && now - rec->since >= std::chrono::minutes(minutes))
             {
-                ShowInfoFmt("bots: {}'s party disbands: short for {} minutes", bot->name, minutes);
-                bot->invites.clear();
-                bots::noteInvitesChanged();
-                if (PChar->PParty != nullptr)
+                // A real player in this party, or its alliance, stays. Recruiting continues.
+                if (PChar->PParty != nullptr && (bot->withPlayer || bots::partyHasRealPlayer(PChar->PParty)))
                 {
-                    bots::disbandParty(*bot, *packets_);
+                    bots::notePartyKeeps(PChar->PParty, "short");
                 }
-                bots::endRecruit(PChar->id, now);
-                continue;
+                else
+                {
+                    ShowInfoFmt("bots: {}'s party disbands: short for {} minutes", bot->name, minutes);
+                    bot->invites.clear();
+                    bots::noteInvitesChanged();
+                    if (PChar->PParty != nullptr)
+                    {
+                        bots::disbandParty(*bot, *packets_);
+                    }
+                    bots::endRecruit(PChar->id, now);
+                    continue;
+                }
             }
 
             if (now < rec->nextInvite || !bot->invites.empty() || PChar->loc.zone == nullptr || PChar->isDead() || PChar->status != xi::Status::Normal || inCutscene(*bot))
@@ -3074,13 +3097,13 @@ class BotModule : public CPPModule
                 {
                     return PCand->getZone() == rec->zone;
                 }
-                // Keystone, Yamato, and Famiglia still invite an idle bot from another zone.
-                if (bots::botCohort(*bot) != 0)
+                // Below 10 a cohort party only fills with group mates already here. No yank from another zone.
+                if (bots::partyBandCenter(PChar) < 10)
                 {
-                    return PCand->getZone() != rec->zone && idle(candidate) && !held(candidate, PChar->id);
+                    return false;
                 }
                 // The other gathering spot for this band, or a bot already walking to one of them.
-                // Not an idle bot standing in a starting zone.
+                // City groups use the same spots as the pool. Not an idle bot standing in a starting zone.
                 const auto zone   = PCand->getZone();
                 const auto listed = [&](const xi::ZoneId meet)
                 {
@@ -3103,9 +3126,9 @@ class BotModule : public CPPModule
                     far.push_back(&candidate);
                 }
             };
-            // Keystone, Yamato, and Famiglia invite an idle bot from any zone, so they still walk the list.
-            // A pool party only needs bots in the camp zone or in (or walking to) its meet zones.
-            if (bots::botCohort(*bot) != 0)
+            // Below 10 a cohort party only looks at bots already in its zone.
+            // From 10 every party, city groups included, only needs the camp zone or its meet zones.
+            if (bots::botCohort(*bot) != 0 && bots::partyBandCenter(PChar) < 10)
             {
                 for (auto& candidate : online_)
                 {
@@ -3149,6 +3172,18 @@ class BotModule : public CPPModule
                 {
                     consider(online_[i]);
                 }
+            }
+
+            // A band of 10 or higher that is not at its gathering spot or camp does not invite from where it is standing.
+            // A party with a real player still fills. A farm or an errand is left on its spot, and still invites.
+            // Walking out or back, or a Harem hunt leading: holdPartyToBand leaves those alone, so they keep inviting too.
+            const bool ownSpot = bot->withPlayer || bots::partyHoldsPlayer(PChar) || bot->egFarm || bot->egSit || bot->mission ||
+                                 bot->hourglass || bot->bag || rec->farm || bot->headingOut || bot->returnUntil != timer::time_point{} ||
+                                 bots::haremLeading(PChar->id);
+            if (!ownSpot && !bots::partyAtOwnCamp(PChar) && bots::partyBandCenter(PChar) >= 10 && !bots::partyStrangerZone(PChar, PChar->getZone()))
+            {
+                bots::holdPartyToBand(*bot, PChar);
+                continue;
             }
 
             // Same zone first. Roles come from everyone in the party, players included.
@@ -3243,10 +3278,9 @@ class BotModule : public CPPModule
             {
                 continue;
             }
-            // Pool bots form at the gathering spot for their camp band, not wherever they finished soloing.
-            // Keystone, Yamato, and Famiglia still meet in their own city.
-            // A login job change has to land first. formParties runs before reviewJob, and the meet
-            // would otherwise be the level they logged in on.
+            // Every party at 10 or higher forms at the band's gathering spot, city groups included.
+            // Below 10 a cohort still meets in its own city. A login job change has to land first
+            // for the pool: formParties runs before reviewJob, and the meet would otherwise be the level they logged in on.
             if (side == 0)
             {
                 bots::reviewJob(bot);
@@ -3268,6 +3302,9 @@ class BotModule : public CPPModule
                     }
                     continue;
                 }
+            }
+            if (side == 0 || static_cast<int>(PChar->GetMLevel()) >= 10)
+            {
                 const auto level  = static_cast<uint8>(std::min(75, static_cast<int>(PChar->GetMLevel())));
                 const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
                 const auto meet   = bots::partyMeetFor(level, nation, PChar->getZone());
@@ -3275,10 +3312,16 @@ class BotModule : public CPPModule
                 {
                     const bool busy = bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.activity == bots::Activity::Farm ||
                                       bot.activity == bots::Activity::Gather || bot.activity == bots::Activity::Fish || bot.activity == bots::Activity::Craft ||
-                                      bot.activity == bots::Activity::Bazaar || bot.activity == bots::Activity::Auction;
+                                      bot.activity == bots::Activity::Bazaar || bot.activity == bots::Activity::Auction || bot.mission || bot.hourglass ||
+                                      bot.bag;
                     // This process does not run that town. travel() there would repeat every tick.
+                    // An errand owns its route. Drop a meet a previous pass set, without endRoute.
                     const bool remote = bots::splitMode() && !bots::zoneLocal(meet.spot.zone);
-                    if (!busy && remote)
+                    if (bot.mission || bot.hourglass || bot.bag)
+                    {
+                        bot.partyMeet.reset();
+                    }
+                    else if (!busy && remote)
                     {
                         bots::clearPartyMeet(bot);
                     }
@@ -3328,10 +3371,25 @@ class BotModule : public CPPModule
                     continue;
                 }
             }
-            // Idle cohort members meet in their home city, and that is where a new party starts.
+            // Below 10, idle cohort members meet in their home city, and that is where a new party starts.
+            // From 10 the gathering spot already filtered this cluster, so a home city that is not the band's town does not block it.
             if (cluster.second != 0 && !bots::cohortGathered(cluster.second, zone))
             {
-                continue;
+                const bool band = std::ranges::any_of(bots, [](const bots::Bot* candidate)
+                                                      {
+                                                          const auto* PCand = candidate->entity();
+                                                          return PCand != nullptr && static_cast<int>(PCand->GetMLevel()) >= 10;
+                                                      });
+                if (!band)
+                {
+                    continue;
+                }
+                // The level-10 bots are why this cluster was kept. A lower bot must not become the leader.
+                std::erase_if(bots, [](const bots::Bot* candidate)
+                              {
+                                  const auto* PCand = candidate->entity();
+                                  return PCand == nullptr || static_cast<int>(PCand->GetMLevel()) < 10;
+                              });
             }
             std::erase_if(bots, [&](const bots::Bot* candidate) { return held(*candidate, 0) || bots::leaderCooling(candidate->charId, now); });
             if (bots.empty())
@@ -3387,10 +3445,8 @@ class BotModule : public CPPModule
                 continue;
             }
             bots::beginRecruit(leader->entity(), now);
-            const int center = static_cast<int>(leader->entity()->GetMLevel());
-            const int spread = bots::partySpread();
-            ShowInfoFmt("bots: {} recruiting (band {}-{}) in zone {}", leader->name, std::max(1, center - spread), std::min(75, center + spread),
-                        zoneText(leader->entity()->getZone()));
+            const auto [bandLo, bandHi] = bots::partyBandRange(static_cast<int>(leader->entity()->GetMLevel()));
+            ShowInfoFmt("bots: {} recruiting (band {}-{}) in zone {}", leader->name, bandLo, bandHi, zoneText(leader->entity()->getZone()));
         }
     }
 
@@ -3491,8 +3547,8 @@ class BotModule : public CPPModule
                 }
             }
 
-            const auto* rec    = bots::recruitFor(PChar);
-            const auto  center = static_cast<uint8>(rec != nullptr ? rec->center : PChar->GetMLevel());
+            // The stored centre can still be the level they formed at. The tell and this filter use the band the gate uses.
+            const auto center = static_cast<uint8>(std::min(75, bots::partyBandCenter(PChar)));
             const bool  wantHealer = std::max(lo, hi) >= kHealerLevel && !healerTaken;
             offers.push_back(Offer{ &bot, lo, hi, center, !hasTank, wantHealer, !hasSupport, true, recruiting });
         }
@@ -3551,22 +3607,11 @@ class BotModule : public CPPModule
                 {
                     continue;
                 }
-                // Pool recruit rows: the gathering zone, or the camp once the party has one.
-                // A player who asks in chat is invited apart from this. Cohort parties, and a pool
-                // party with no recruit row, keep the old check (no zone gate).
-                const auto* rec  = bots::recruitFor(PLeader);
-                const auto  zone = PPlayer->getZone();
-                bool        here = true;
-                if (rec != nullptr && bots::botCohort(*offer.leader) == 0)
-                {
-                    const auto listed = [&](const xi::ZoneId meet)
-                    {
-                        return static_cast<uint16>(meet) != 0 && zone == meet;
-                    };
-                    const bool camp = (rec->atCamp || rec->campAvg > 0) && zone == rec->zone;
-                    here            = listed(rec->meetTown) || listed(rec->meetDoor) || listed(rec->meetDoor2) || camp;
-                }
-                if (!here)
+                // The player's zone is this party's meet town, a door, or its camp. Another camp row
+                // for the same band is not enough. A quiet zone and a band under 10 never qualify.
+                // A player who asks in chat is invited apart from this.
+                const auto zone = PPlayer->getZone();
+                if (!bots::partySeekerZone(PLeader, zone))
                 {
                     continue;
                 }
@@ -3603,7 +3648,14 @@ class BotModule : public CPPModule
                 continue;
             }
 
-            const auto band = offer.lo == offer.hi ? fmt::format("{}", offer.lo) : fmt::format("{}-{}", offer.lo, offer.hi);
+            // Same band the gate used. The stored centre can still be the level the party formed at.
+            // Zone 100 is West Ronfaure and 101 is East. The name comes from the leader's zone, not the seeker's.
+            if (PLeader->loc.zone == nullptr)
+            {
+                continue;
+            }
+            const auto [bandLo, bandHi] = bots::partyBandRange(bots::partyBandCenter(PLeader));
+            const auto band = bandLo == bandHi ? fmt::format("{}", bandLo) : fmt::format("{}-{}", bandLo, bandHi);
             const auto line = fmt::format("hi, need a {} for {} in {}, want to join?", jobAbbr(picked->GetMJob()), band,
                                           bots::lowerCase(bots::prettyName(PLeader->loc.zone->getName())));
             bots::tell(*offer.leader, picked->getName(), line);
@@ -3636,13 +3688,9 @@ class BotModule : public CPPModule
                               auto*       PLeader = bot->entity();
                               const auto* PPlayer = zoneutils::GetCharByName(due.name);
                               const bool  canLead = PLeader->PParty == nullptr || (PLeader->PParty->GetLeader() == PLeader && !PLeader->PParty->IsFull());
-                              int         lo      = static_cast<int>(PLeader->GetMLevel());
-                              int         hi      = lo;
-                              int         center  = lo;
-                              if (const auto* rec = bots::recruitFor(PLeader))
-                              {
-                                  center = static_cast<int>(rec->center);
-                              }
+                              int       lo     = static_cast<int>(PLeader->GetMLevel());
+                              int       hi     = lo;
+                              const int center = std::min(75, bots::partyBandCenter(PLeader));
                               if (PLeader->PParty != nullptr)
                               {
                                   lo = 255;
@@ -3654,7 +3702,8 @@ class BotModule : public CPPModule
                                   }
                               }
                               const bool inBand = PPlayer != nullptr && bots::fitsBand(center, lo, hi, static_cast<int>(PPlayer->GetMLevel()));
-                              if (PPlayer != nullptr && PPlayer->PParty == nullptr && !bots::invitesRefused(PPlayer->id) && canLead && inBand &&
+                              const bool placed = PPlayer != nullptr && bots::partySeekerZone(PLeader, PPlayer->getZone());
+                              if (PPlayer != nullptr && PPlayer->PParty == nullptr && !bots::invitesRefused(PPlayer->id) && canLead && inBand && placed &&
                                   !std::ranges::contains(bot->invites, due.name))
                               {
                                   bot->invites.push_back(due.name);
@@ -3887,6 +3936,8 @@ class BotModule : public CPPModule
         }
 
         // Off this tick. The upkeep budget runs the first prepare, then the first sort on the tick after that.
+        // A previous session's invite clock must not decline this login's invite on the first tick.
+        bots::forgetPartyHolds(bot.charId);
         bot.loginPrepare = true;
         bot.loginSort    = true;
         bot.loginWear    = bots::playerItemsOn();
@@ -3947,6 +3998,14 @@ class BotModule : public CPPModule
         auto* PZone = zoneutils::GetZone(PChar->loc.destination);
         if (PZone == nullptr)
         {
+            if (bots::splitMode())
+            {
+                // Split: that zone is another map's. Give the bot back to the pool so the map that serves
+                // its zone can log it in, instead of holding it here offline.
+                ShowInfoFmt("bots: {} is in zone {}, served by another map; released to the pool", bot.name, PChar->loc.destination);
+                bots::releaseBot(bot.charId);
+                return false;
+            }
             ShowErrorFmt("bots: {} is in zone {}, which this map server doesn't run", bot.name, PChar->loc.destination);
             return false;
         }
@@ -4225,6 +4284,13 @@ class BotModule : public CPPModule
         {
             petutils::DespawnPet(PChar);
         }
+
+        // Before the character leaves the zone. The marker does not follow a handoff.
+        if (bot.woundsFarm)
+        {
+            bots::endWoundsFarm(bot, timer::now(), "handoff");
+        }
+        bots::clearGrassAsk(bot.charId);
 
         const auto prev = PChar->loc.zone != nullptr ? PChar->getZone() : dest;
         // Not Shutdown: a logout would delete the party row. Zoning keeps it for the other map.
@@ -4596,6 +4662,12 @@ class BotModule : public CPPModule
         }
         applyRecruit(bot, keepRecruit, partyId);
 
+        // Logout may have deferred. The character is still up here, so a farm that outlived that call still ends.
+        if (bot.woundsFarm)
+        {
+            bots::endWoundsFarm(bot, timer::now(), "logout");
+        }
+        bots::clearGrassAsk(bot.charId);
         bots::noteLastSeen(bot);
         bots::releaseBot(bot.charId);
         {
@@ -4691,6 +4763,12 @@ class BotModule : public CPPModule
         {
             return;
         }
+        // The farm's marker and ask clock are this session. End it while the character is still here.
+        if (bot.woundsFarm)
+        {
+            bots::endWoundsFarm(bot, timer::now(), "logout");
+        }
+        bots::clearGrassAsk(bot.charId);
         bots::releaseCrowdHold(bot.charId);
 
         // Before Shutdown. removeCharFromZone's shutdown branch clears PParty, so a later read cannot see the party.
@@ -4704,10 +4782,19 @@ class BotModule : public CPPModule
                 entry->level = PChar->GetMLevel();
             }
 
-            // A trade window or a bazaar a player still has open is closed with the client's packets before the character goes.
-            if (bots::interactionsOn())
+            // A trade window a player still has open is closed before the character goes. INTERACTIONS does not gate that.
+            // The bazaar close stays on the switch.
+            // In a cutscene the client cancel is refused, and there is no next tick to retry, so close it on the server side.
+            if (PChar->isInEvent())
+            {
+                PlayerTradeTransaction::cancel(PChar);
+            }
+            else
             {
                 bots::declineTrade(bot, *packets_, PChar);
+            }
+            if (bots::interactionsOn())
+            {
                 bots::bazaarShut(bot, *packets_, PChar);
             }
 

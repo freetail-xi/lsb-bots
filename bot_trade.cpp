@@ -1004,7 +1004,7 @@ void releaseLine(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
 // Leave the water for a vendor when the stack is low or the rod is gone. The trip stays; shopping runs first.
 auto restockTackle(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 {
-    if (!settingOr<bool>("bots.SHOPPING", true) || PChar == nullptr)
+    if (!settingOr<bool>("bots.SHOPPING", false) || PChar == nullptr)
     {
         return false;
     }
@@ -1524,7 +1524,7 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
                         madeRank  = rank;
                     }
                 }
-                else if (made == nullptr && settingOr<bool>("bots.SHOPPING", true))
+                else if (made == nullptr && settingOr<bool>("bots.SHOPPING", false))
                 {
                     const auto gap = onlyShort(PChar, *recipe);
                     if (gap == 0 || !shopSells(gap))
@@ -2793,7 +2793,7 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     if (tackleHeld(PChar, best->baitId) < kBaitStock || !rodHeld(PChar))
     {
-        if (settingOr<bool>("bots.SHOPPING", true) && shopForFishing(bot, PChar, best->rodId, best->baitId))
+        if (settingOr<bool>("bots.SHOPPING", false) && shopForFishing(bot, PChar, best->rodId, best->baitId))
         {
             return 2;
         }
@@ -2890,7 +2890,7 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     }
     if (!rodHeld(PChar) || baitHeld(PChar) < kBaitStock)
     {
-        if (settingOr<bool>("bots.SHOPPING", true) && shopForFishing(bot, PChar))
+        if (settingOr<bool>("bots.SHOPPING", false) && shopForFishing(bot, PChar))
         {
             return false;
         }
@@ -3455,7 +3455,7 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
                 wants.push_back(ShopBuy{ picked.missing, static_cast<uint16>(std::min<uint32>(4 - have, 99)) });
             }
             uint16 unsold = 0;
-            if (!wants.empty() && settingOr<bool>("bots.SHOPPING", true) && shopForSupplies(bot, PChar, wants, unsold))
+            if (!wants.empty() && settingOr<bool>("bots.SHOPPING", false) && shopForSupplies(bot, PChar, wants, unsold))
             {
                 if (unsold != 0)
                 {
@@ -3467,7 +3467,7 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
             bot.nextCraft = tick + kTradeRest;
             return false;
         }
-        if (settingOr<bool>("bots.SHOPPING", true))
+        if (settingOr<bool>("bots.SHOPPING", false))
         {
             std::vector<ShopBuy> wants;
             uint16               unsold = 0;

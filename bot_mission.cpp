@@ -347,6 +347,12 @@ auto usable(const CCharEntity* PChar) -> bool
 
 void dropFocus(Bot& bot)
 {
+    // A wounds farm that ends here still clears the want and the marker. dropFocus alone used to zero
+    // farmItem and leave both, so the next stop of a craft farm of 534 looked like the quest.
+    if (bot.woundsFarm)
+    {
+        endWoundsFarm(bot, timer::now(), "dropped");
+    }
     bot.focusTarget = 0;
     bot.farmItem    = 0;
     bot.farmGoal    = 0;
@@ -1127,6 +1133,24 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     {
         return;
     }
+    // A real player in the pool is a pass, including an item this bot still needs. passLoot already
+    // sent one answer this think. Do not lot a second slot, and do not leave this one unanswered.
+    const bool yield = poolPlayer(PChar) != nullptr;
+    if (yield && answeredLoot(PChar->id))
+    {
+        return;
+    }
+    // Only a slot the player hasn't answered yet is yielded. Once they pass (or it is about to expire),
+    // the bot lots what it needs as usual.
+    const auto yieldPass = [&](const uint8 slot)
+    {
+        if (!yield || !lootHeldForPlayer(PChar, slot))
+        {
+            return false;
+        }
+        passDrop(bot, packets, PChar, slot);
+        return true;
+    };
     const bool party = PChar->PParty != nullptr && PChar->PParty->members.size() > 1;
     const auto& items = pool->getItems();
     for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
@@ -1145,18 +1169,35 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
             {
                 if (party && missionNeed(PChar, id) <= 1)
                 {
+                    if (yieldPass(slot))
+                    {
+                        return;
+                    }
                     auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
                     packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
                     send(bot, packets, *packet);
+                    return;
+                }
+                if (yieldPass(slot))
+                {
                     return;
                 }
                 continue;
             }
             // Two members who each need one should not both spend that lot on the same slot
             // and pass every other copy. Leave a taken slot while another copy is still open.
+            // A real player in the pool is not left unanswered: that is the random-award set.
             if (party && realLot(items[slot], nullptr) && openCopy(pool, id))
             {
+                if (yieldPass(slot))
+                {
+                    return;
+                }
                 continue;
+            }
+            if (yieldPass(slot))
+            {
+                return;
             }
             auto* bag = PChar->getStorage(xi::Container::Inventory);
             if (bag == nullptr || bag->GetFreeSlotsCount() == 0)
@@ -1168,6 +1209,10 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
             lot->TrophyItemIndex   = slot;
             lot->PropertyItemIndex = 0;
             send(bot, packets, *packet);
+            return;
+        }
+        if (yieldPass(slot))
+        {
             return;
         }
         if (party)
@@ -1454,6 +1499,11 @@ void dropSide(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     }
     bot.gather.reset();
     releaseShop(bot);
+    if (bot.woundsFarm)
+    {
+        endWoundsFarm(bot, tick, "mission");
+        return;
+    }
     bot.activity = Activity::None;
 }
 
@@ -2781,6 +2831,31 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         if (eventId == 2 && zone == 256 && missionLog(PChar, 12).current == 5)
         {
             return finishKnown(bot, packets, PChar, 0);
+        }
+        // Brutus plays Chocobo on the Loose (Chocobo_on_the_Loose.lua progressEvent 10093) at the
+        // same priority as Chocobo's Wounds accept (cs 71, option 1). The finish begins that quest
+        // and does not read the option, so a cancel started it and then stopped this trip. The accept
+        // stays up and talks again for 71. 601 is Gabwaleid's greeting, Rugiette in Port San d'Oria,
+        // or Meuneille's rental menu. Option 0 confirms that rental (rental_chocobo.lua). A step
+        // that expects 601 uses its own option below. A chocobo hop already priced option 0, and
+        // talkAt can reach here before routeServiceOption, so that hop is finished with its option.
+        // Any other 601 is cancelled so it does not rent, and the trip stays. The feed rows still
+        // expect 57, 58, 99, 59, 60, 64.
+        // 10093 is Brutus in Upper Jeuno. 601 is Gabwaleid in Selbina, Rugiette in Port San d'Oria,
+        // or Meuneille in Southern San d'Oria. The same ids in another zone are not these steps.
+        if (eventId == 10093 && PChar->getZone() == xi::ZoneId::UpperJeuno)
+        {
+            return finishKnown(bot, packets, PChar, 0);
+        }
+        if (eventId == 601 && trip.expectCsid != 601 &&
+            (PChar->getZone() == xi::ZoneId::Selbina || PChar->getZone() == xi::ZoneId::PortSanDoria ||
+             PChar->getZone() == xi::ZoneId::SouthernSanDoria))
+        {
+            if (const auto service = routeServiceOption(PChar))
+            {
+                return finishKnown(bot, packets, PChar, *service);
+            }
+            return finishKnown(bot, packets, PChar, kCancelOption);
         }
         if (trip.jobQuiz && trip.expectCsid != 0 && eventId == trip.expectCsid)
         {
@@ -5837,10 +5912,105 @@ auto keepWoundsStatus(CCharEntity* PChar, const timer::time_point tick) -> bool
     return false;
 }
 
+// Prog 1 through 6 each trade one clump. The row's varEq is the prog this feed is on.
+auto gausebitGoal(const ju::Step& step) -> uint8
+{
+    if (step.item0 != kGausebitWildgrass || step.varEq < 1 || step.varEq > 6)
+    {
+        return 1;
+    }
+    return static_cast<uint8>(7 - step.varEq);
+}
+
+// The hour from part 1. A party whose flies are above this bot is asked instead of walked in.
+// flies 0: loaded, too high. flies < 0: no Crane Fly is loaded.
+void holdGrass(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const int flies)
+{
+    const bool party = PChar->PParty != nullptr && PChar->PParty->members.size() > 1;
+    if (flies == 0 && party)
+    {
+        partySay(bot, "need gausebit wildgrass, the flies in Meriphataud are too high for me");
+        ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+    }
+    else if (flies == 0)
+    {
+        ShowInfoFmt("bots: {} job quest stopped: gausebit wildgrass is above this level", bot.name);
+    }
+    else
+    {
+        ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, kGausebitWildgrass);
+    }
+    noteGrassHour(bot, tick);
+}
+
+// The licence ask while a real player is in the party. jobNext is every other unlock, so this hour is not that clock.
+auto grassAsks() -> std::map<uint32, timer::time_point>&
+{
+    static std::map<uint32, timer::time_point> at;
+    return at;
+}
+
+auto grassAskAt(const uint32 id) -> timer::time_point&
+{
+    return grassAsks()[id];
+}
+
+void eraseGrassAsk(const uint32 id)
+{
+    grassAsks().erase(id);
+}
+
+// Holds the nation runner for one check gap while the farm is up. A job trip left in the slot is cleared
+// without dropFocus, which would zero the farm item. A nation walk or a limit break is not this trip.
+void releaseGrassTrip(Bot& bot, const timer::time_point tick)
+{
+    if (bot.mission && bot.mission->job)
+    {
+        endRoute(bot.charId);
+        bot.mission.reset();
+    }
+    if (bot.missionNext < tick + checkGap())
+    {
+        bot.missionNext = tick + checkGap();
+    }
+}
+
+// The one end. The marker is what makes this the wounds farm, even if farmItem was already cleared.
+void stopGrassFarm(Bot& bot, const timer::time_point tick, const char* reason)
+{
+    if (!bot.woundsFarm)
+    {
+        return;
+    }
+    endWoundsFarm(bot, tick, reason);
+}
+
+// Chocobo's Wounds, prog 1 through 6, still short one clump. The feed rows are the only step that farms it.
+auto woundsNeedsGrass(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || charutils::getQuestStatus(PChar, 3, 4) != 1)
+    {
+        return false;
+    }
+    const auto prog = PChar->getCharVar("Quest[3][4]Prog");
+    return prog >= 1 && prog <= 6 && inventoryCount(PChar, kGausebitWildgrass) < 1;
+}
+
+// The wounds farm, not a craft hunt that happens to roll the same item. The marker is the session flag.
+auto woundsGrassFarm(const Bot& bot, CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && bot.woundsFarm && bot.activity == Activity::Farm;
+}
+
 auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool licenceOnly = false) -> bool
 {
     if (bot.mission && bot.mission->subjob)
     {
+        // The subjob trip is already in the slot, so the farm cannot zone. End the farm and let that quest run.
+        if (bot.woundsFarm)
+        {
+            stopGrassFarm(bot, tick, "subjob");
+        }
         return false;
     }
     if (PChar == nullptr || PChar->loc.zone == nullptr)
@@ -5887,6 +6057,42 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         {
             PChar->PAI->PathFind->Clear();
         }
+        // The walk stays with the player. A grass farm would leave them. jobNext is every unlock,
+        // so a licence ask uses its own hour and is skipped when this bot is not after the licence.
+        if (woundsGrassFarm(bot, PChar))
+        {
+            stopGrassFarm(bot, tick, "party");
+        }
+        if (!chocoboWanted(PChar->id) || !woundsNeedsGrass(PChar))
+        {
+            return false;
+        }
+        auto& asked = grassAskAt(PChar->id);
+        if (tick < asked)
+        {
+            return false;
+        }
+        asked = tick + std::chrono::hours(1);
+        const bool party = PChar->PParty != nullptr && PChar->PParty->members.size() > 1;
+        const auto flies = gausebitFlies(PChar);
+        if (party && flies == 0)
+        {
+            partySay(bot, "need gausebit wildgrass, the flies in Meriphataud are too high for me");
+            ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+        }
+        else if (party && flies > 0)
+        {
+            partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
+            ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+        }
+        else if (flies == 0)
+        {
+            ShowInfoFmt("bots: {} job quest stopped: gausebit wildgrass is above this level", bot.name);
+        }
+        else if (flies < 0)
+        {
+            ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, kGausebitWildgrass);
+        }
         return false;
     }
     if (PChar->isInEvent())
@@ -5919,7 +6125,54 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
     // A nation trip started after a stop must not clear this wait. Only an open job trip continues.
     // The old test was !bot.mission, so a mission the stop had just handed back was paused again
-    // on the next tick. Expansion unlocks and the beastmaster card use this same wait.
+    // on the next tick. Expansion unlocks and the beastmaster card use this wait. The licence walk
+    // does not: that hour is its own clock, so a missing quest does not stall the feeds.
+    // Solo, the farm is the step. A job trip would make travel() refuse the walk to the flies.
+    // A real player's party already returned. A cohort party is not left, so the farm stops.
+    const bool grassFarm = woundsGrassFarm(bot, PChar);
+    if (grassFarm && holdsCohortParty(bot, PChar))
+    {
+        stopGrassFarm(bot, tick, "party");
+        if (PChar->PParty != nullptr && PChar->PParty->members.size() > 1)
+        {
+            const auto flies = gausebitFlies(PChar);
+            if (flies == 0)
+            {
+                partySay(bot, "need gausebit wildgrass, the flies in Meriphataud are too high for me");
+            }
+            else
+            {
+                partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
+            }
+            ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+        }
+        // A party stop does not arm the hour on its own. This wait is the ask.
+        noteGrassHour(bot, tick);
+        if (bot.mission && bot.mission->job)
+        {
+            dropTrip(bot);
+        }
+        return false;
+    }
+    // A nation walk or a limit break in the slot blocks travel(). Stop the farm so that trip can run,
+    // and so dropTrip cannot zero the farm item out from under a hunt that is still marked.
+    if (grassFarm && bot.mission && !bot.mission->job)
+    {
+        stopGrassFarm(bot, tick, "mission");
+        return false;
+    }
+    if (grassFarm)
+    {
+        if (tick >= bot.activityUntil)
+        {
+            stopGrassFarm(bot, tick, "time");
+        }
+        else
+        {
+            releaseGrassTrip(bot, tick);
+            return false;
+        }
+    }
     if (!licenceOnly && !(bot.mission && bot.mission->job) && tick < bot.jobNext)
     {
         return false;
@@ -6144,21 +6397,88 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
 
     // No vendor, craft, gather, fish, or loaded drop. Pausing the nation walk first dropped it, the
     // mission runner started another, and the hour on jobNext was skipped because a trip was set.
-    if (needItem != 0 && !(bot.shop || bot.gather || bot.crafting || bot.fishing || bot.wantItem == needItem || bot.wantedItem == needItem))
+    // There is no job trip yet, so this return does not drop one. The hour is what the next pass reads,
+    // including the licence walk.
+    // Gausebit is a Crane Fly drop. The farm is the fetch, and its stop clears the want so the
+    // activity roll does not hunt 534 again. A bot under the flies waits the same hour, or asks the party.
+    // A full bag, a real player's party, or the gap after a farm starts nothing, so a nation walk stays.
+    const bool grass    = needItem == kGausebitWildgrass;
+    const bool grassOn  = grass && bot.woundsFarm;
+    const bool busyItem = bot.shop || bot.gather || bot.crafting || bot.fishing;
+    const bool otherWant = !grass && (bot.wantItem == needItem || bot.wantedItem == needItem);
+    if (needItem != 0 && !busyItem && !grassOn && !otherWant)
     {
         // A zone change in progress keeps the trip: dropTrip would cut the route on the way through.
         if ((PChar->status == xi::Status::Disappear || PChar->requestedZoneChange) && bot.mission && bot.mission->job)
         {
             return true;
         }
-        // An open job trip reaches seekPlayerItem below, which scans the same tables. Doing it
+        // An open job trip reaches the fetch below, which scans the same tables. Doing it
         // here as well walks them twice on every tick the vendor is closed.
-        if (!(bot.mission && bot.mission->job) && !itemHasPlayerSource(PChar, needItem))
+        if (!(bot.mission && bot.mission->job))
         {
-            ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, needItem);
-            bot.jobNext = tick + std::chrono::hours(1);
-            return false;
+            if (grass)
+            {
+                if (const auto flies = gausebitFlies(PChar); flies <= 0)
+                {
+                    holdGrass(bot, PChar, tick, flies);
+                    return false;
+                }
+                // These start nothing. Checked after the nation-walk pause, they dropped that walk and then waited.
+                // The ask is the licence only, on its own hour. jobNext would block every other unlock.
+                if (bot.withPlayer && PChar->PParty != nullptr)
+                {
+                    if (chocoboWanted(PChar->id) && PChar->PParty->members.size() > 1)
+                    {
+                        auto& asked = grassAskAt(PChar->id);
+                        if (tick >= asked)
+                        {
+                            partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
+                            ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+                            asked = tick + std::chrono::hours(1);
+                        }
+                    }
+                    return false;
+                }
+                // Before the nation-walk pause. A cohort party is not left, and that walk stays.
+                if (holdsCohortParty(bot, PChar))
+                {
+                    if (PChar->PParty != nullptr && PChar->PParty->members.size() > 1)
+                    {
+                        partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
+                        ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+                    }
+                    noteGrassHour(bot, tick);
+                    return false;
+                }
+                if (bagNearlyFull(PChar))
+                {
+                    noteGrassHour(bot, tick);
+                    return false;
+                }
+                if (tick < bot.nextActivity)
+                {
+                    if (bot.jobNext < bot.nextActivity)
+                    {
+                        bot.jobNext = bot.nextActivity;
+                    }
+                    return false;
+                }
+            }
+            else if (!itemHasPlayerSource(PChar, needItem))
+            {
+                ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, needItem);
+                bot.jobNext = tick + std::chrono::hours(1);
+                return false;
+            }
         }
+    }
+
+    // The early block already asked. This is the case it did not run (a shop, a gather) so the pause
+    // below cannot drop the nation walk and then only wait.
+    if (grass && !grassOn && holdsCohortParty(bot, PChar) && !(bot.mission && bot.mission->job))
+    {
+        return false;
     }
 
     if (bot.mission && !bot.mission->job)
@@ -6181,6 +6501,31 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         if (zoning && bot.mission && bot.mission->job)
         {
             return true;
+        }
+        // The grass farm only runs alone. A cohort party stays together. The flies, if this bot
+        // can take them, are asked for. A bot under them uses the same hour as no source.
+        if (grass && !grassOn && !busyItem)
+        {
+            const auto flies = gausebitFlies(PChar);
+            if (flies <= 0)
+            {
+                holdGrass(bot, PChar, tick, flies);
+            }
+            else if (PChar->PParty != nullptr && PChar->PParty->members.size() > 1)
+            {
+                partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
+                ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+                noteGrassHour(bot, tick);
+            }
+            else
+            {
+                noteGrassHour(bot, tick);
+            }
+            if (bot.mission && bot.mission->job)
+            {
+                dropTrip(bot);
+            }
+            return false;
         }
         if (bot.mission && bot.mission->job)
         {
@@ -6205,8 +6550,69 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
 
     if (needItem != 0)
     {
-        if (bot.shop || bot.gather || bot.crafting || bot.fishing || bot.wantItem == needItem || bot.wantedItem == needItem)
+        if (busyItem || grassOn || otherWant)
         {
+            return false;
+        }
+        if (grass)
+        {
+            const auto flies = gausebitFlies(PChar);
+            if (flies <= 0)
+            {
+                holdGrass(bot, PChar, tick, flies);
+                dropTrip(bot);
+                return false;
+            }
+            // A real player's party is not left. The farm runner only hunts while this bot is alone.
+            // The ask is the licence only. jobNext would block every other unlock after the player leaves.
+            if (bot.withPlayer && PChar->PParty != nullptr)
+            {
+                if (chocoboWanted(PChar->id) && PChar->PParty->members.size() > 1)
+                {
+                    auto& asked = grassAskAt(PChar->id);
+                    if (tick >= asked)
+                    {
+                        partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
+                        ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+                        asked = tick + std::chrono::hours(1);
+                    }
+                }
+                dropTrip(bot);
+                return false;
+            }
+            // The farm that just stopped waits out its gap. Starting it again on this tick reprints the line.
+            if (tick < bot.nextActivity)
+            {
+                if (bot.jobNext < bot.nextActivity)
+                {
+                    bot.jobNext = bot.nextActivity;
+                }
+                dropTrip(bot);
+                return false;
+            }
+            // A full bag stops the farm on the same tick. Wait the hour instead of leaving the party to reprint it.
+            if (bagNearlyFull(PChar))
+            {
+                noteGrassHour(bot, tick);
+                dropTrip(bot);
+                return false;
+            }
+            // A formed cohort party already waited above. Any other party, including one still recruiting, leaves first.
+            if (PChar->PParty != nullptr && !holdsCohortParty(bot, PChar))
+            {
+                leaveParty(bot, packets);
+            }
+            if (!startGausebitFarm(bot, PChar, gausebitGoal(*step), tick))
+            {
+                noteGrassHour(bot, tick);
+                dropTrip(bot);
+            }
+            else
+            {
+                // startGausebitFarm already cleared the job trip so the farm can zone. missionNext
+                // holds a new nation walk until the farm stops. The marker keeps a limit break from starting.
+                releaseGrassTrip(bot, tick);
+            }
             return false;
         }
         // A formed cohort party already waited above. Any other party, including one still recruiting, leaves first.
@@ -6552,6 +6958,12 @@ auto supportUnlocked(const CCharEntity* PChar) -> bool
 
 void releaseSubjobFarm(Bot& bot, const uint16 item)
 {
+    if (bot.woundsFarm && item == kGausebitWildgrass)
+    {
+        endWoundsFarm(bot, timer::now(), "subjob");
+        bot.focusTarget = 0;
+        return;
+    }
     if (bot.wantedItem == item)
     {
         bot.wantedItem = 0;
@@ -6583,6 +6995,23 @@ void lotSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ui
     {
         return;
     }
+    // Same yield as lotMission: a real player in the pool is a pass, not a lot, and not a silent slot.
+    const bool yield = poolPlayer(PChar) != nullptr;
+    if (yield && answeredLoot(PChar->id))
+    {
+        return;
+    }
+    // Only a slot the player hasn't answered yet is yielded. Once they pass (or it is about to expire),
+    // the bot lots what it needs as usual.
+    const auto yieldPass = [&](const uint8 slot)
+    {
+        if (!yield || !lootHeldForPlayer(PChar, slot))
+        {
+            return false;
+        }
+        passDrop(bot, packets, PChar, slot);
+        return true;
+    };
     const bool  party = PChar->PParty != nullptr && PChar->PParty->members.size() > 1;
     const auto& items = pool->getItems();
     for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
@@ -6595,16 +7024,32 @@ void lotSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ui
         {
             if (party)
             {
+                if (yieldPass(slot))
+                {
+                    return;
+                }
                 auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
                 packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
                 send(bot, packets, *packet);
+                return;
+            }
+            if (yieldPass(slot))
+            {
                 return;
             }
             continue;
         }
         if (party && realLot(items[slot], nullptr) && openCopy(pool, item))
         {
+            if (yieldPass(slot))
+            {
+                return;
+            }
             continue;
+        }
+        if (yieldPass(slot))
+        {
+            return;
         }
         auto* bag = PChar->getStorage(xi::Container::Inventory);
         if (bag == nullptr || bag->GetFreeSlotsCount() == 0)
@@ -6746,6 +7191,11 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
 
 auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
+    // The grass farm owns the bot until it ends. Starting a subjob trip here would make travel() refuse the flies.
+    if (bot.woundsFarm)
+    {
+        return false;
+    }
     if (!subjobQuestOn())
     {
         if (bot.mission && bot.mission->subjob)
@@ -7508,6 +7958,12 @@ auto followLimitParty(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
 
 auto limitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
+    // The grass farm owns the bot until it ends. A break started now cannot zone the farm, and its dropTrip
+    // would clear the farm item while the hunt is still running.
+    if (bot.woundsFarm)
+    {
+        return false;
+    }
     if (PChar == nullptr || PChar->loc.zone == nullptr)
     {
         return false;
@@ -8147,6 +8603,28 @@ auto licencePace(const uint32 id) -> LicencePace&
     return rows[id];
 }
 
+// jobNext is the unlock runner. The licence walk ignores that clock, so a grass hold sets this one too.
+void noteGrassHour(Bot& bot, const timer::time_point tick)
+{
+    const auto until = tick + std::chrono::hours(1);
+    if (bot.jobNext < until)
+    {
+        bot.jobNext = until;
+    }
+    auto& pace = licencePace(bot.charId);
+    if (pace.hold < until)
+    {
+        pace.hold = until;
+    }
+}
+
+void clearGrassAsk(const uint32 id)
+{
+    eraseGrassAsk(id);
+    // The hour a failed farm set on the licence walk is per session too: a relog starts it fresh.
+    licencePace(id).hold = {};
+}
+
 auto licenceStalled(const uint32 id, CCharEntity* PChar, const position_t& standAt, const timer::time_point tick) -> bool
 {
     auto& row  = licencePace(id);
@@ -8368,6 +8846,11 @@ void noteBeadeaux(Bot& bot, CCharEntity* PChar, const std::vector<Peer>& peers, 
 
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
+    // The grass farm owns the bot until it ends. A nation step would call dropSide and leave the 534 want set.
+    if (bot.woundsFarm)
+    {
+        return false;
+    }
     if (bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb))
     {
         return false;

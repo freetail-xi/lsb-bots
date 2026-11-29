@@ -1,0 +1,68 @@
+{
+  "name": "loot-pass",
+  "note": "PA-7. LOOT_PASS is off for this run. Ddd is in a party with {bot}. They share a kill that drops something. The bot must pass before Ddd has to lot. Ddd then lots. A bot must not win the drop because it never answered.",
+  "vars": {
+    "me": "Ddd",
+    "bot": "Celie",
+    "mob": "Wild Rabbit"
+  },
+  "steps": [
+    {
+      "name": "in West Ronfaure",
+      "do": "state",
+      "match": {
+        "zone": "West Ronfaure",
+        "name": "Ddd"
+      },
+      "on_fail": "stop"
+    },
+    {
+      "name": "invite the bot",
+      "do": "run",
+      "line": "/pcmd add {bot}",
+      "on_fail": "stop"
+    },
+    {
+      "name": "the bot joins",
+      "do": "server_log",
+      "expect": "bots: {bot} joins {me}",
+      "timeout": 90,
+      "on_fail": "stop"
+    },
+    {
+      "name": "engage",
+      "do": "engage",
+      "mob": "{mob}",
+      "within": 25,
+      "on_fail": "stop"
+    },
+    {
+      "name": "the rabbit dies",
+      "do": "wait_dead",
+      "timeout": 120,
+      "on_fail": "stop"
+    },
+    {
+      "name": "the bot passes",
+      "do": "server_log",
+      "expect": "bots: {bot} passes ",
+      "timeout": 30,
+      "on_fail": "stop"
+    },
+    {
+      "name": "Ddd lots",
+      "do": "loot",
+      "timeout": 45,
+      "on_fail": "stop"
+    },
+    {
+      "name": "leave the party",
+      "do": "leave_party",
+      "on_fail": "continue"
+    },
+    {
+      "name": "loot-pass",
+      "do": "screenshot"
+    }
+  ]
+}

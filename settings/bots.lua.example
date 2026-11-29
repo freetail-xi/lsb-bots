@@ -252,6 +252,7 @@ xi.settings.bots =
     HAREM_LINKSHELL      = 'VanadielsHarem', -- Pearl every Harem bot wears. Letters only; '' turns that shell off
     HAREM_HOME           = 'jeuno', -- Harem's home city. Idle members gather in Lower Jeuno. jeuno, bastok, sandoria, or windurst
     HAREM_NM             = false, -- Hunt the NM table, and ask a real player of that level in first. false keeps ordinary camps
+    HUNT_HELP            = false, -- A hunt member answers a real player's say, shout, yell, or tell asking for help killing an NM. They party up, walk to the placeholders, and pass the NM drops. false leaves those lines as chat
     KEY_ALLIANCE         = false, -- Keystone, Yamato, or Famiglia parties ally on their own, led by the bot holding the entry item. false leaves alliances as they are
     KEY_ALLIANCE_MINUTES = 5, -- How often that leader looks for other full parties of the same cohort
     KEY_ALLIANCE_IDLE_MINUTES = 30, -- Break that alliance if no event zone was entered. 0 does not break on the clock

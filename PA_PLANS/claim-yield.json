@@ -1,0 +1,43 @@
+{
+  "name": "claim-yield",
+  "note": "PA-6. INTERACTIONS is off for this run. Ddd is in West Ronfaure. A bot in the zone is walking to a Wild Rabbit that Ddd can reach first. Ddd claims it. The bot must stop and log the yield. Call for help is a different plan and must still work after this change.",
+  "vars": {
+    "me": "Ddd",
+    "mob": "Wild Rabbit"
+  },
+  "steps": [
+    {
+      "name": "in West Ronfaure",
+      "do": "state",
+      "match": {
+        "zone": "West Ronfaure",
+        "name": "Ddd"
+      },
+      "on_fail": "stop"
+    },
+    {
+      "name": "claim the rabbit first",
+      "do": "engage",
+      "mob": "{mob}",
+      "within": 25,
+      "on_fail": "stop"
+    },
+    {
+      "name": "a bot yields",
+      "do": "server_log",
+      "expect": "bots: .+ yields claim with {me}",
+      "timeout": 60,
+      "on_fail": "stop"
+    },
+    {
+      "name": "the rabbit dies to Ddd",
+      "do": "wait_dead",
+      "timeout": 90,
+      "on_fail": "stop"
+    },
+    {
+      "name": "claim-yield",
+      "do": "screenshot"
+    }
+  ]
+}

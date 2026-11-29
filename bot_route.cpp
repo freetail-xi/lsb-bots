@@ -561,7 +561,9 @@ auto rideLeft(const CCharEntity* PChar) -> float
     return left.count() > 0 ? static_cast<float>(left.count()) : 0.0f;
 }
 
-auto takePlanSlot(const timer::time_point tick) -> bool
+// required: a real player's follow. The shared path budget must not keep that search from ever starting.
+// The 8-plan / 2 ms cap still applies.
+auto takePlanSlot(const timer::time_point tick, const bool required = false) -> bool
 {
     const auto now = timer::now();
     if (gSlotTick != tick)
@@ -576,27 +578,36 @@ auto takePlanSlot(const timer::time_point tick) -> bool
     }
     // The 8-plan / 2 ms cap above is unchanged. A spent shared budget refuses the search as well,
     // and that refusal is a deferred query. PATH_BUDGET_MS 0 leaves allow() true.
+    // A follow to a real player still takes the slot: otherwise the budget stays spent by earlier bots
+    // and the zone-line walk never starts, with no log.
     if (!pathbudget::allow())
     {
-        return false;
+        // One real-player follow search per tick may go past a spent budget, so it can't be starved
+        // for good. More than one would let several followers blow the budget every tick.
+        static timer::time_point requiredTick{};
+        if (!required || requiredTick == tick)
+        {
+            return false;
+        }
+        requiredTick = tick;
     }
     ++gPlans;
     return true;
 }
 
 // True when this tick can still start a search. Does not take the slot; resume() does.
-auto planRoom(const timer::time_point tick) -> bool
+auto planRoom(const timer::time_point tick, const bool required = false) -> bool
 {
     const auto now = timer::now();
     if (gSlotTick != tick)
     {
-        return pathbudget::allow();
+        return required || pathbudget::allow();
     }
     if (gPlans >= movePlansPerTick() || now >= gPlanUntil)
     {
         return false;
     }
-    return pathbudget::allow();
+    return required || pathbudget::allow();
 }
 
 // A party trip that failed stands and tries again after the zone-loop hold. It does not travel.
@@ -639,6 +650,12 @@ auto partyClosed(const std::string_view what) -> bool
         return false;
     }
     return closedTrip(what);
+}
+
+// A walk to a real player. Pool pfollow stays a closed trip. This one may take the 60s instant hop.
+auto realFollow(const Walk& walk) -> bool
+{
+    return (walk.tripWhat == "pfollow" || walk.tripWhat == "follow") && walk.routeBot != nullptr && walk.routeBot->playerFollowParty != 0;
 }
 
 // Follow and camp each search on their own. The 10s gap is per member, not per party.
@@ -1063,7 +1080,8 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     {
         return PlanResult::None;
     }
-    if (!takePlanSlot(tick))
+    const bool required = realFollow(walk);
+    if (!takePlanSlot(tick, required))
     {
         return PlanResult::Pending;
     }
@@ -1086,7 +1104,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
 
     while (steps < kExpandPerPlan && walk.search)
     {
-        if (timer::now() >= gPlanUntil || pathbudget::over())
+        if (timer::now() >= gPlanUntil || (!required && pathbudget::over()))
         {
             return PlanResult::Pending;
         }
@@ -1162,7 +1180,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
 
         if (zone >= MAX_ZONEID || gLoaded.size() != MAX_ZONEID || gLoaded[zone] == 0)
         {
-            if (loads >= kFilesPerPlan || timer::now() >= gPlanUntil || pathbudget::over())
+            if (loads >= kFilesPerPlan || timer::now() >= gPlanUntil || (!required && pathbudget::over()))
             {
                 return PlanResult::Pending;
             }
@@ -1602,17 +1620,21 @@ auto tryCross(CCharEntity* PChar, const Edge& hop) -> Cross
     return Cross::Went;
 }
 
-auto paused(const CCharEntity* PChar) -> bool
+// realFollow: a walk to a real player. A leftover selected target with auto-attack off is not a fight
+// there; treating it as one froze the follow after a pool party (routeToZone stood every tick and
+// never logged a zone line). Every other trip keeps the old rule: a battle target pauses the walk,
+// so a bot that is casting on or pulling a mob does not walk onto a zone line mid-fight.
+auto paused(const CCharEntity* PChar, const bool realFollowWalk) -> bool
 {
-    if (PChar->isDead())
+    if (PChar->PAI == nullptr || PChar->isDead())
     {
         return true;
     }
-    if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    if (PChar->PAI->IsEngaged())
     {
         return true;
     }
-    return PChar->GetBattleTarget() != nullptr;
+    return !realFollowWalk && PChar->GetBattleTarget() != nullptr;
 }
 
 struct CrystalRow
@@ -3702,7 +3724,8 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
     if (fb.rest || fb.count >= 3)
     {
         // A citizen, party, or free-time trip never finishes by teleport. The warp attempt below is a real menu or spell.
-        if (closedTrip(walk.tripWhat))
+        // A follow to a real player does: the zone-line walk already failed, and standing is the bug.
+        if (closedTrip(walk.tripWhat) && !realFollow(walk))
         {
             return failRoute(PChar->id, PChar->getName(), "no path");
         }
@@ -3742,7 +3765,8 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
     }
 
     // Zone lines and a paid warp are the player way. A citizen, a party trip, or a free-time errand does not skip the rest.
-    if (closedTrip(walk.tripWhat))
+    // Following a real player does, after the stall clock that called this. The log is the instant line below.
+    if (closedTrip(walk.tripWhat) && !realFollow(walk))
     {
         return failRoute(PChar->id, PChar->getName(), reason);
     }
@@ -6256,6 +6280,20 @@ auto routeWalking(const uint32 charId) -> bool
     return it->second.search != nullptr || !it->second.hops.empty();
 }
 
+auto routeStepping(const uint32 charId) -> bool
+{
+    const auto it = gWalks.find(charId);
+    return it != gWalks.end() && it->second.used && !it->second.hops.empty();
+}
+
+auto routeDeckWait(const uint32 charId) -> bool
+{
+    const auto it = gWalks.find(charId);
+    // The deck wait clears the hop list on purpose. That is the voyage, not a stalled search.
+    return it != gWalks.end() && it->second.used && it->second.deckZone != 0 && !it->second.deckGaveUp &&
+           it->second.deckSince != timer::time_point{};
+}
+
 auto routeClosedHeld(const uint32 charId, const timer::time_point tick) -> bool
 {
     const auto it = gClosedHold.find(charId);
@@ -6596,7 +6634,9 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     {
         dismountOnce(PChar, bot, packets, "expired", tick);
     }
-    if (paused(PChar))
+    // Decided from the caller, not the stored walk: the first tick has no walk yet, and the old rule
+    // would stand there before one was ever made.
+    if (paused(PChar, (what == "pfollow" || what == "follow") && bot != nullptr && bot->playerFollowParty != 0))
     {
         return RouteMove::Moving;
     }
@@ -6716,7 +6756,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     if (const auto it = gFallback.find(PChar->id); it != gFallback.end() && it->second.rest)
     {
         // A citizen, party, or free-time trip does not take the instant hop. The walk fails and they try again later.
-        if (closedTrip(walk.tripWhat))
+        // A follow to a real player does take it. Standing on the closed hold is how the walk never started.
+        if (closedTrip(walk.tripWhat) && !realFollow(walk))
         {
             return failRoute(PChar->id, PChar->getName(), "no path");
         }
@@ -6796,7 +6837,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 stand(PChar);
                 return RouteMove::Moving;
             }
-            if (!planRoom(tick))
+            if (!planRoom(tick, realFollow(walk)))
             {
                 stand(PChar);
                 return RouteMove::Moving;
