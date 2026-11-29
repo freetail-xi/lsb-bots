@@ -2282,6 +2282,8 @@ struct Bot
     bool                        withPlayer{};    // its party has had a real player in it
     uint32                      playerFollowParty{}; // that real player's party; own trips dropped, walking to them until it leaves
     uint32                      playerFollowDrop{};  // mob it was already fighting at that join; dropped once, then fights again
+    timer::time_point           followStallAt{};     // cross-zone follow with no zone-line hop yet; the 60s walk fallback
+    bool                        followFellBack{};    // that fallback already logged once for this join
     uint8                       preparedLevel{}; // level its spells and gear were set for
     bool                        levelSeenSet{};  // the main job's level has been read on a tick; that first read is not a level-up
     uint8                       levelSeen{};     // last jobs.job level for levelJob, read on a tick
@@ -2354,6 +2356,7 @@ struct Bot
     uint32                      assistId{};      // told to fight this party member's target instead of the leader's
     timer::time_point           foughtAt{};      // last tick it was in a fight
     timer::time_point           playerGoneAt{};  // when its party last had no real player in it
+    timer::time_point           playerWithAt{};  // when it joined a party that has a real player; no AFK lines for 10 minutes
     timer::time_point           allianceTrustsAt{}; // alliance invite: first tick trusts were asked to leave; unset when none are out
     bool                        eventHold{};        // homepointed in Sky, Sea, or Dynamis; do not travel back into an event zone whose switch is on until the follow target shares this zone
     uint16                      eventFollowZone{};  // event zone already logged for this entry
@@ -3342,6 +3345,8 @@ struct MoveTry
 auto moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick) -> MoveTry;
 auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS / FREE / PARTY)
 auto routeWalking(uint32 charId) -> bool; // hops or a search, not the 60s stand after a failed party route
+auto routeStepping(uint32 charId) -> bool; // a hop list is in hand, not only a search waiting on the path budget
+auto routeDeckWait(uint32 charId) -> bool; // on a ferry, airship, or pirate deck, waiting out the voyage
 auto routeClosedHeld(uint32 charId, timer::time_point tick) -> bool; // the 60s stand after a failed closed trip is still running
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
 auto routeNamed(uint32 charId, std::string_view what) -> bool; // that walk's caller name, when one is in progress

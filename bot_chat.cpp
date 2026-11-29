@@ -16,6 +16,7 @@
 //
 
 #include "bots.h"
+#include "bot_route.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -1111,6 +1112,83 @@ auto asksAboutPlaces(const std::string& text) -> bool
                                [&](const char* phrase) { return t.find(phrase) != std::string::npos; });
 }
 
+// A real player in this party, looked up now. The party leader may be a pool bot.
+auto realPartyPlayer(const CCharEntity* PChar) -> const CCharEntity*
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return nullptr;
+    }
+    // The real leader the follow walks to, when the leader is a real player. Else the first real member.
+    if (const auto* PLeader = PChar->PParty->GetLeader(); PLeader != nullptr && PLeader->objtype == TYPE_PC && !isPoolChar(PLeader->id))
+    {
+        return static_cast<const CCharEntity*>(PLeader);
+    }
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        if (PMember != nullptr && PMember->objtype == TYPE_PC && !isPoolChar(PMember->id))
+        {
+            return static_cast<const CCharEntity*>(PMember);
+        }
+    }
+    return nullptr;
+}
+
+// Walking to a real player who is not beside this bot. A pool leader is not this.
+auto catchingLeader(const Bot& bot) -> bool
+{
+    if (bot.playerFollowParty == 0)
+    {
+        return false;
+    }
+    const auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return true;
+    }
+    const auto* PLead = realPartyPlayer(PChar);
+    if (PLead == nullptr || PLead->loc.zone == nullptr || PLead->getZone() != PChar->getZone())
+    {
+        return true;
+    }
+    return distance(PChar->loc.p, PLead->loc.p) > 40.0f;
+}
+
+// A plain ETA for a player who asked. Empty when the bot is already beside the leader.
+auto followEta(const Bot& bot) -> std::string
+{
+    const auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return "about 2 min";
+    }
+    const auto* PLead = realPartyPlayer(PChar);
+    if (PLead == nullptr || PLead->loc.zone == nullptr)
+    {
+        return "about 2 min";
+    }
+    if (PLead->getZone() == PChar->getZone())
+    {
+        const auto yards = distance(PChar->loc.p, PLead->loc.p);
+        if (yards <= 40.0f)
+        {
+            return {};
+        }
+        const auto seconds = yards / 4.0f;
+        if (seconds < 90.0f)
+        {
+            return "about a minute";
+        }
+        const auto mins = static_cast<int>(seconds / 60.0f + 0.5f);
+        return fmt::format("about {} min", mins < 2 ? 2 : mins);
+    }
+    if (const auto reach = zoneReach(PChar->getZone(), PLead->getZone()))
+    {
+        return reach->hops <= 1 ? std::string("about a minute") : fmt::format("about {} min", reach->hops);
+    }
+    return "about 2 min";
+}
+
 auto describe(const Bot& bot, const bool places = false, const bool sentInvite = true) -> std::string
 {
     static constexpr std::array<const char*, 9> races = { "", "Hume", "Hume", "Elvaan", "Elvaan", "Tarutaru", "Tarutaru", "Mithra", "Galka" };
@@ -1154,6 +1232,12 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
                 doing = "at home in the city";
                 break;
         }
+    }
+    if (catchingLeader(bot))
+    {
+        const auto* PMate = realPartyPlayer(PChar);
+        const bool otherZone = PMate == nullptr || PChar->loc.zone == nullptr || PMate->loc.zone == nullptr || PMate->getZone() != PChar->getZone();
+        doing = otherZone ? "on your way to the party leader. You are not at camp" : "on your way to the party leader";
     }
     std::string situation;
     CBattleEntity* PFight = PChar->PAI->IsEngaged() ? PChar->GetBattleTarget() : nullptr;
@@ -1284,6 +1368,11 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
     {
         prompt += "\n";
         prompt += voice;
+    }
+    prompt += "\n";
+    if (bot.playerWithAt != timer::time_point{} && timer::now() - bot.playerWithAt < std::chrono::minutes(10))
+    {
+        prompt += "\nYou just joined. You are not AFK. Do not say you are stepping away, brb, or afk.";
     }
     return prompt;
 }
@@ -1886,6 +1975,22 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                 {
                     carryOut(choicePlans(*note, listeners.front().heard.text, PSender, hearing), listeners.front().heard);
                     continue;
+                }
+                // "eta" while a bot is still walking over. "how long until you pull" stays an order.
+                const auto asked = lowerCase(text);
+                // Only a question about arriving: "eta", or "how long/how far/when will you" with a word about coming.
+                const bool aboutComing = saysPhrase(asked, { "here", "coming", "arrive", "get here", "be here", "there", "you at", "away" });
+                const bool arrival     = (saysPhrase(asked, { "eta" }) || (saysPhrase(asked, { "how long", "how far", "when will you" }) && aboutComing)) &&
+                                     !saysPhrase(asked, { "pull", "camp", "attack", "heal", "cure", "provoke", "voke" });
+                if (PSender != nullptr && !isPoolChar(PSender->id) && arrival)
+                {
+                    const auto walking = std::ranges::find_if(hearing, [](const Bot* hearingBot) { return hearingBot != nullptr && catchingLeader(*hearingBot); });
+                    if (walking != hearing.end())
+                    {
+                        const auto eta = followEta(**walking);
+                        partySay(**walking, eta.empty() ? std::string("on my way") : fmt::format("on my way, {}", eta));
+                        continue;
+                    }
                 }
                 if (const auto id = askBrain(listeners.front().heard.text, PSender, hearing); id != 0)
                 {
@@ -2788,6 +2893,15 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
         }
         else if (PChar->PParty != nullptr && bot.withPlayer && partyMinutes > 0)
         {
+            // Still in another zone. A model line here said "camping here". Same-zone small talk stays.
+            if (bot.playerFollowParty != 0)
+            {
+                const auto* PMate = realPartyPlayer(PChar);
+                if (PMate == nullptr || PMate->loc.zone == nullptr || PMate->getZone() != PChar->getZone())
+                {
+                    continue;
+                }
+            }
             auto& quiet         = partyQuietUntil[PChar->PParty->GetPartyID()];
             const bool afterFight = bot.foughtAt != timer::time_point{} && tick - bot.foughtAt < std::chrono::seconds(10) && !PChar->PAI->IsEngaged();
             if (tick < quiet || (tick < bot.nextChatter && !(afterFight && xirand::GetRandomNumber<uint32>(100) < 2)))
@@ -2807,9 +2921,15 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                 "the pulls or the party's pace",
                 "something about the party members or how the group is doing",
             };
+            auto which = xirand::GetRandomNumber<std::size_t>(topics.size());
+            // The first 10 minutes with a real player: the aside is the "stepping away" line.
+            if (bot.playerWithAt != timer::time_point{} && tick - bot.playerWithAt < std::chrono::minutes(10) && which == 4)
+            {
+                which = 0;
+            }
             speakUp(bot, MESSAGE_PARTY,
                     afterFight ? std::string("You just finished a fight with your party. React to it the way a player would in party chat.")
-                               : fmt::format("Start a conversation in party chat about {}.", topics[xirand::GetRandomNumber<std::size_t>(topics.size())]));
+                               : fmt::format("Start a conversation in party chat about {}.", topics[which]));
         }
         else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter)
         {
@@ -2896,6 +3016,12 @@ void greet(const Bot& bot)
 {
     if (const auto quiet = quietUntil.find(bot.charId); quiet != quietUntil.end() && timer::now() < quiet->second)
     {
+        return;
+    }
+    // The model hello ran before the follow existed, and it invented a pet. A bot still walking says so.
+    if (catchingLeader(bot))
+    {
+        partySay(bot, "on my way");
         return;
     }
     request(bot, MESSAGE_PARTY, {}, false,

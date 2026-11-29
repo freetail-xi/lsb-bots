@@ -464,6 +464,16 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
         {
             if (PSubject == nullptr || bot->charId != PSubject->id)
             {
+                // A bot still on its way from another zone can't be camping, resting or staying "here".
+                // It takes the order (the camp is set for the party) but says what is true.
+                const auto* PBot      = bot->entity();
+                const bool  elsewhere = PBot != nullptr && PBot->loc.zone != nullptr && PSpeaker != nullptr && PSpeaker->loc.zone != nullptr &&
+                                       PBot->getZone() != PSpeaker->getZone();
+                if (elsewhere && (request->kind == OrderKind::Camp || request->kind == OrderKind::Rest || request->kind == OrderKind::Stay))
+                {
+                    plans.push_back(OrderPlan{ bot, order(bot), fmt::format("You were just asked to {}, but you are still in another zone on your way to the party. Say you're on your way.", what) });
+                    continue;
+                }
                 plans.push_back(OrderPlan{ bot, order(bot), fmt::format("You were just asked to {} and you're doing it.", what) });
             }
         }
