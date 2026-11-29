@@ -53,6 +53,34 @@ auto saysAny(const std::string& text, const std::initializer_list<std::string_vi
     return std::ranges::any_of(phrases, [&](const std::string_view phrase) { return says(text, phrase); });
 }
 
+// "don't follow", "dont come", "do not stay": the word after the negation is not the order.
+auto negatedPhrase(const std::string& text, const std::string_view action) -> bool
+{
+    return says(text, fmt::format("don't {}", action)) || says(text, fmt::format("dont {}", action)) || says(text, fmt::format("do not {}", action));
+}
+
+// A follow the speaker took back. "where are you from" is not one of these; it is not a follow either.
+auto followLineNegated(const std::string& text) -> bool
+{
+    return negatedPhrase(text, "follow") || negatedPhrase(text, "come");
+}
+
+auto stayLineNegated(const std::string& text) -> bool
+{
+    return negatedPhrase(text, "stay") || negatedPhrase(text, "wait");
+}
+
+// "don't stop" is not a stop. "stop" alone, and "don't attack", still are.
+auto stopLineNegated(const std::string& text) -> bool
+{
+    return negatedPhrase(text, "stop");
+}
+
+auto whereAreYouFrom(const std::string& text) -> bool
+{
+    return says(text, "where are you from") || says(text, "where're you from") || says(text, "where you from");
+}
+
 struct Request
 {
     OrderKind            kind{};
@@ -158,23 +186,28 @@ auto parse(const std::string& text) -> std::optional<Request>
     {
         return Request{ OrderKind::Assist, {}, false, "assist" };
     }
-    if (saysAny(t, { "attack", "engage", "kill it", "get it", "help me" }))
-    {
-        return Request{ OrderKind::Attack, {}, true, "attack the monster" };
-    }
-    if (saysAny(t, { "stop", "back off", "disengage", "hold off", "dont attack", "don't attack" }))
+    // Before Attack: "don't attack" and "don't engage" contain those words. "stop" alone still stops.
+    // "don't stop" does not: the bare word "stop" sits inside it.
+    if (!stopLineNegated(t) && saysAny(t, { "stop", "back off", "disengage", "hold off", "dont attack", "don't attack", "do not attack", "dont engage",
+                                            "don't engage", "do not engage" }))
     {
         return Request{ OrderKind::Stop, {}, false, "stop attacking" };
+    }
+    // "help me" is an attack. "help with ..." is not: that request belongs to the help-call path.
+    if (saysAny(t, { "attack", "engage", "kill it", "get it" }) || (says(t, "help me") && !says(t, "help with")))
+    {
+        return Request{ OrderKind::Attack, {}, true, "attack the monster" };
     }
     if (saysAny(t, { "rest", "heal up", "/heal", "take a break" }))
     {
         return Request{ OrderKind::Rest, {}, false, "rest" };
     }
-    if (saysAny(t, { "stay", "wait here", "hold position", "stay here" }))
+    if (!stayLineNegated(t) && saysAny(t, { "stay", "wait here", "hold position", "stay here" }))
     {
         return Request{ OrderKind::Stay, {}, false, "stay where you are" };
     }
-    if (saysAny(t, { "follow", "follow me", "come here", "lets go", "let's go", "come on" }))
+    // "where are you" is a question, not a follow. "come here" and "follow me" still are.
+    if (!followLineNegated(t) && !whereAreYouFrom(t) && saysAny(t, { "follow", "follow me", "come here", "lets go", "let's go", "come on" }))
     {
         return Request{ OrderKind::Follow, {}, false, "follow" };
     }
@@ -433,6 +466,18 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
         plans.push_back(OrderPlan{ PAnswer, std::nullopt, cantNote(PAnswer->entity(), *request) });
     }
     return plans;
+}
+
+auto parsesOrder(const std::string& text) -> bool
+{
+    return parse(text).has_value();
+}
+
+// A brain reply with no orders must not be re-read as one of these.
+auto suppressOrderFallback(const std::string& text) -> bool
+{
+    const auto t = lowered(text);
+    return followLineNegated(t) || whereAreYouFrom(t);
 }
 
 } // namespace bots

@@ -1,0 +1,37 @@
+{
+  "name": "raise-close",
+  "note": "PA-2. The runner cannot kill the player. Before this plan, Ddd is dead in West Ronfaure, in a party with a WHM or RDM bot who is about 20 yalms away and not in a cutscene. The plan only watches the log. A bot with Tractor should also log a tractor line. Nobody homepoints Ddd.",
+  "vars": {
+    "me": "Ddd",
+    "bot": "Celie"
+  },
+  "steps": [
+    {
+      "name": "dead in West Ronfaure",
+      "do": "state",
+      "match": {
+        "zone": "West Ronfaure",
+        "name": "Ddd"
+      },
+      "on_fail": "stop"
+    },
+    {
+      "name": "a bot walks over to raise",
+      "do": "server_log",
+      "expect": "bots: .+ goes to raise {me}",
+      "timeout": 45,
+      "on_fail": "stop"
+    },
+    {
+      "name": "raise lands",
+      "do": "server_log",
+      "expect": "bots: .+ (Raise >> {me}|got raised)",
+      "timeout": 60,
+      "on_fail": "stop"
+    },
+    {
+      "name": "raise-close",
+      "do": "screenshot"
+    }
+  ]
+}

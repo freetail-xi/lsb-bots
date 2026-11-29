@@ -353,6 +353,9 @@ void askForCure(Bot& bot, timer::time_point tick);      // the party's healer an
 auto askedForCure(uint32 charId, timer::time_point tick) -> bool;
 auto hateStatus(CCharEntity* PChar, CBattleEntity* PTarget) -> std::string;
 auto deadToRaise(CCharEntity* PChar) -> CCharEntity*;
+// Dead real player in this party, same zone: walk to cast range, Raise, Tractor if the body is outside camp
+// and Raise is not the spell this bot has. True while that owns the tick. follow() leaves a dead leader to this.
+auto raiseErrand(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
 auto raiserNearby(CCharEntity* PChar) -> bool;
 auto pullRange(CCharEntity* PChar) -> float;
 auto openPull(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, timer::time_point tick) -> bool;
@@ -436,6 +439,8 @@ struct OrderPlan
     bool                 quiet{}; // one of several bots given the same job: only the first answers
 };
 auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::vector<OrderPlan>;
+auto parsesOrder(const std::string& text) -> bool;
+auto suppressOrderFallback(const std::string& text) -> bool; // negated follow, or "where are you from"
 auto orderSubject(const std::string& text, OrderKind kind, CCharEntity* PSpeaker) -> CBattleEntity*;
 auto pullerRank(xi::Job job, uint8 level) -> int;
 

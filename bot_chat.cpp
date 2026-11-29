@@ -1113,6 +1113,139 @@ auto partyChat(const uint32 partyId) -> std::vector<std::string>
     return it != partyLines.end() ? std::vector<std::string>(it->second.begin(), it->second.end()) : std::vector<std::string>{};
 }
 
+// A fixed line in the channel it was asked on. say() logs it. No model call.
+void queueFixed(const Bot& bot, const uint8 kind, const std::string& to, const std::string& text)
+{
+    if (text.empty())
+    {
+        return;
+    }
+    std::lock_guard lock(shared.mutex);
+    shared.replies.push_back({ bot.charId, kind, to, text, timer::now(), false, true });
+}
+
+// Zone the character is actually in. No distance: a stale or other-map row would only be a guess.
+auto placeLine(CCharEntity* PWho, CCharEntity* PSpeaker) -> std::string
+{
+    if (PWho == nullptr || PWho->loc.zone == nullptr)
+    {
+        return "not sure where";
+    }
+    const auto zone = prettyName(PWho->loc.zone->getName());
+    const bool same = PSpeaker != nullptr && PSpeaker->loc.zone != nullptr && PWho->getZone() == PSpeaker->getZone();
+    // Follow stops around 3 yalms; 6 is still "with you", not a made-up distance.
+    if (same && distance(PWho->loc.p, PSpeaker->loc.p) <= 6.0f)
+    {
+        return fmt::format("{}, with you", zone);
+    }
+    return zone;
+}
+
+// "where are you" / "where is <bot>" from a party member. One canned reply, from one bot. Not a follow.
+auto answerPlace(const std::vector<Listener>& listeners, CCharEntity* PSpeaker) -> bool
+{
+    if (PSpeaker == nullptr || PSpeaker->PParty == nullptr || isPoolChar(PSpeaker->id) || listeners.empty())
+    {
+        return false;
+    }
+    const auto& heard = listeners.front().heard;
+    if (!isParty(heard.kind) && !isSay(heard.kind) && !isShout(heard.kind) && !isTell(heard.kind))
+    {
+        return false;
+    }
+
+    const auto t = lowerCase(heard.text);
+    if (saysPhrase(t, { "where are you from", "where're you from", "where you from" }))
+    {
+        return false;
+    }
+
+    const auto inParty = [&](const Listener& listener)
+    {
+        auto* PChar = listener.bot->entity();
+        return PChar != nullptr && !listener.bot->citizen && PChar->PParty == PSpeaker->PParty;
+    };
+
+    const Listener* speaker = nullptr;
+    CCharEntity*    PWho    = nullptr;
+    if (saysPhrase(t, { "where are you", "where're you", "where you at", "where ya at" }))
+    {
+        for (const auto& listener : listeners)
+        {
+            if (inParty(listener) && mentions(heard.text, listener.bot->name))
+            {
+                speaker = &listener;
+                PWho    = listener.bot->entity();
+                break;
+            }
+        }
+        // "Ysolde, where are you?" names one member. If she didn't hear it, another bot must not answer
+        // with its own place; leave the line to the normal reply.
+        const bool namesMember = std::ranges::any_of(PSpeaker->PParty->members, [&](const CBattleEntity* PMember)
+                                                     {
+                                                         return PMember != nullptr && PMember != PSpeaker && mentions(heard.text, PMember->getName());
+                                                     });
+        if (speaker == nullptr && namesMember)
+        {
+            return false;
+        }
+        if (speaker == nullptr)
+        {
+            for (const auto& listener : listeners)
+            {
+                if (inParty(listener))
+                {
+                    speaker = &listener;
+                    PWho    = listener.bot->entity();
+                    break;
+                }
+            }
+        }
+    }
+    else if (saysPhrase(t, { "where is", "where's", "wheres" }))
+    {
+        for (const auto& listener : listeners)
+        {
+            if (inParty(listener) && mentions(heard.text, listener.bot->name))
+            {
+                speaker = &listener;
+                PWho    = listener.bot->entity();
+                break;
+            }
+        }
+        // The named bot didn't hear it. One party bot who did answers for them, from the zone that bot is in.
+        if (speaker == nullptr)
+        {
+            for (auto* PMember : PSpeaker->PParty->members)
+            {
+                if (PMember->objtype != TYPE_PC || !isPoolChar(PMember->id) || !mentions(heard.text, PMember->getName()))
+                {
+                    continue;
+                }
+                for (const auto& listener : listeners)
+                {
+                    if (!inParty(listener))
+                    {
+                        continue;
+                    }
+                    speaker = &listener;
+                    PWho    = static_cast<CCharEntity*>(PMember);
+                    break;
+                }
+                break;
+            }
+        }
+    }
+    if (speaker == nullptr || PWho == nullptr)
+    {
+        return false;
+    }
+
+    const auto to = isTell(heard.kind) ? heard.from : std::string{};
+    queueFixed(*speaker->bot, heard.kind, to, placeLine(PWho, PSpeaker));
+    return true;
+}
+
 // Picks who answers what, across all bots, from what each heard this tick.
 void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 {
@@ -1157,11 +1290,46 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         {
             hearing.push_back(listener.bot);
         }
-        auto* PSpeaker = zoneutils::GetCharByName(listeners.front().heard.from);
-        auto  plans    = outcome.plans;
-        if (!outcome.answered)
+        auto*       PSpeaker = zoneutils::GetCharByName(listeners.front().heard.from);
+        auto        plans    = outcome.plans;
+        const auto& phrase   = listeners.front().heard.text;
         {
-            plans = planOrder(listeners.front().heard.text, PSpeaker, hearing);
+            // A negated follow or stay, and "where are you from", are not those orders even if the brain said so.
+            const auto t        = lowerCase(phrase);
+            const bool noFollow = suppressOrderFallback(phrase);
+            const bool noStay   = saysPhrase(t, { "don't stay", "dont stay", "do not stay", "don't wait", "dont wait", "do not wait" });
+            if (noFollow || noStay)
+            {
+                std::erase_if(plans, [&](const OrderPlan& plan)
+                              {
+                                  return plan.order.has_value() && ((noFollow && plan.order->kind == OrderKind::Follow) ||
+                                                                    (noStay && plan.order->kind == OrderKind::Stay));
+                              });
+            }
+        }
+        // The brain returned no orders (no_action, or it never answered). The keyword parser still runs.
+        // parse() already refuses a negated follow and does not treat "where are you from" as one, so a line
+        // that also asks for a cure still gets that cure. "help" does not become a hunt: it doesn't parse.
+        // A Stop from that parser wins over a brain Attack ("don't attack"), and it is not logged.
+        const bool anyOrder = std::ranges::any_of(plans, [](const OrderPlan& plan) { return plan.order.has_value(); });
+        if (auto keyword = planOrder(phrase, PSpeaker, hearing); !keyword.empty())
+        {
+            const bool keywordStop = std::ranges::all_of(keyword, [](const OrderPlan& plan)
+                                                         { return !plan.order.has_value() || plan.order->kind == OrderKind::Stop; });
+            const bool brainAttack = std::ranges::any_of(plans, [](const OrderPlan& plan)
+                                                         { return plan.order.has_value() && plan.order->kind == OrderKind::Attack; });
+            if (keywordStop && (!anyOrder || brainAttack))
+            {
+                plans = std::move(keyword);
+            }
+            else if (!anyOrder)
+            {
+                if (outcome.answered)
+                {
+                    ShowInfoFmt("bots: order fallback {}", phrase);
+                }
+                plans = std::move(keyword);
+            }
         }
         if (plans.empty())
         {
@@ -1277,27 +1445,81 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
             continue;
         }
 
+        // "where are you" is a place, not a follow. One bot answers. No model call, and it does not break camp.
+        // "where are you from" is chat. A stranger's "where are you" is not a location and not an order.
+        const auto& said      = listeners.front().heard.text;
+        const auto  saidLow   = lowerCase(said);
+        const bool  whereFrom = saysPhrase(saidLow, { "where are you from", "where're you from", "where you from" });
+        const bool  whereYou  = !whereFrom && saysPhrase(saidLow, { "where are you", "where're you", "where you at", "where ya at" });
+        // A line that is also an order ("where are you? come here", "where are you, cure me") keeps the order.
+        // "where are you going?" to a puller is the recall order (bot_pull.cpp), not a place question.
+        const bool  recall    = saysPhrase(saidLow, { "where are you going", "where you going", "where're you going" });
+        const bool  ordered   = parsesOrder(said) || recall;
+        if (whereFrom && !ordered)
+        {
+            respond(listeners);
+            continue;
+        }
+        if (!ordered && answerPlace(listeners, PSender))
+        {
+            continue;
+        }
+        if (whereYou && !ordered)
+        {
+            respond(listeners);
+            continue;
+        }
+
         // A request from a party member ("protect please", "provoke that") is carried out, and only the bot doing it answers.
         // Party lines go to the brain and are answered once it decides; tells, and party lines when it's off, use the keyword parser.
-        // A tell to a citizen is only conversation: they don't take orders to pull, camp, or join in.
+        // Say and shout from a real player in this party are the same. Yell and linkshell stay chat.
+        // "help with ..." on say or shout is not an order. A tell to a citizen is only conversation.
         const bool citizenTell = isTell(kind) && std::ranges::all_of(listeners, [](const Listener& listener) { return listener.bot->citizen; });
-        if ((isParty(kind) || isTell(kind)) && !citizenTell)
+        const bool helpWith    = saysPhrase(saidLow, { "help with" });
+        // Only an order (or a line naming a bot) from say or shout goes this way; ordinary /say chat stays chat,
+        // so it costs no brain call and free bots nearby can still answer or invite.
+        const bool namesBot    = std::ranges::any_of(listeners, [&](const Listener& listener) { return mentions(said, listener.bot->name); });
+        const bool partyVoice  = !helpWith && (isSay(kind) || isShout(kind)) && PSender != nullptr && PSender->PParty != nullptr &&
+                                !isPoolChar(PSender->id) && (parsesOrder(said) || namesBot) &&
+                                std::ranges::any_of(listeners, [&](const Listener& listener)
+                                                    {
+                                                        auto* PChar = listener.bot->entity();
+                                                        return PChar != nullptr && PChar->PParty == PSender->PParty;
+                                                    });
+        if ((isParty(kind) || isTell(kind) || partyVoice) && !citizenTell)
         {
             std::vector<Bot*> hearing;
+            std::vector<Listener> partyListeners;
             for (const auto& listener : listeners)
             {
+                auto* PChar = listener.bot->entity();
+                if (partyVoice && (PChar == nullptr || PChar->PParty != PSender->PParty))
+                {
+                    continue;
+                }
                 hearing.push_back(listener.bot);
+                partyListeners.push_back(listener);
+            }
+            if (hearing.empty())
+            {
+                respond(listeners);
+                continue;
             }
 
             // A tell from someone in the bot's own party is an order for that bot, read the same way.
+            // Say and shout from that same player are too. An unnamed say from outside the party never gets here.
             const bool partyTell = isTell(kind) && PSender != nullptr && PSender->PParty != nullptr &&
-                                   listeners.front().bot->entity()->PParty == PSender->PParty;
-            if (isParty(kind) || partyTell)
+                                   listeners.front().bot->entity() != nullptr && listeners.front().bot->entity()->PParty == PSender->PParty;
+            if (isParty(kind) || partyTell || partyVoice)
             {
                 // "come back" and "wrong way" are for the puller, unless the line names another bot.
-                const auto& text       = listeners.front().heard.text;
+                const auto& text       = said;
                 const auto  puller     = PSender != nullptr ? pullerOf(PSender) : 0;
                 const bool  otherNamed = std::ranges::any_of(hearing, [&](const Bot* bot) { return bot->charId != puller && mentions(text, bot->name); });
+                if (partyVoice && parsesOrder(text))
+                {
+                    ShowInfoFmt("bots: order {} {}", channelName(kind), text);
+                }
                 if (const auto note = otherNamed ? std::nullopt : recallPuller(text, PSender))
                 {
                     carryOut(choicePlans(*note, text, PSender, hearing), listeners.front().heard);
@@ -1308,15 +1530,15 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                     carryOut(choicePlans(*note, text, PSender, hearing), listeners.front().heard);
                     continue;
                 }
-                if (const auto note = pullChoice(listeners.front().heard.text, PSender))
+                if (const auto note = pullChoice(text, PSender))
                 {
-                    carryOut(choicePlans(*note, listeners.front().heard.text, PSender, hearing), listeners.front().heard);
+                    carryOut(choicePlans(*note, text, PSender, hearing), listeners.front().heard);
                     continue;
                 }
-                if (const auto id = askBrain(listeners.front().heard.text, PSender, hearing); id != 0)
+                if (const auto id = askBrain(text, PSender, hearing); id != 0)
                 {
                     auto& line = waiting[id];
-                    for (const auto& listener : listeners)
+                    for (const auto& listener : partyListeners)
                     {
                         line.emplace_back(listener.bot->charId, listener.heard);
                     }
