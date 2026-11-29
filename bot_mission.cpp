@@ -6103,6 +6103,23 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
+    // A pool bot in a pool party plays with the party. A job trip used to start from inside one and stand in
+    // Upper Jeuno for Chocobo's Wounds, and the leader held the whole party at the meet for hours waiting on it.
+    // The quest's own progress is on the character, so the trip picks up again once the party is over.
+    if (pool && !cohort && !bot.woundsFarm && PChar->PParty != nullptr && PChar->PParty->members.size() > 1 && PChar->status != xi::Status::Disappear &&
+        !PChar->requestedZoneChange)
+    {
+        if (bot.mission && bot.mission->job)
+        {
+            ShowInfoFmt("bots: {} sets the job quest aside for the party", bot.name);
+            dropTrip(bot);
+        }
+        if (bot.jobNext < tick + checkGap())
+        {
+            bot.jobNext = tick + checkGap();
+        }
+        return false;
+    }
 
     if (!licenceOnly && bot.jobWant != 0 && jobOpen(PChar, bot.jobWant))
     {
@@ -8728,6 +8745,18 @@ auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     }
     if (bot.mission && !woundsTrip(bot))
     {
+        return false;
+    }
+    // The feed days are a wait in Upper Jeuno. A pool bot in a pool party does not stand there while the party
+    // waits for it at the meet; the quest status and timer are on the character, so it carries on after the party.
+    if (poolErrandBot(bot) && !endgameBot(bot) && PChar->PParty != nullptr && PChar->PParty->members.size() > 1 &&
+        PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange && !PChar->isInEvent())
+    {
+        if (woundsTrip(bot))
+        {
+            ShowInfoFmt("bots: {} sets the chocobo licence aside for the party", bot.name);
+            dropTrip(bot);
+        }
         return false;
     }
     if (const auto& pace = licencePace(PChar->id); pace.hold != timer::time_point{} && tick < pace.hold)

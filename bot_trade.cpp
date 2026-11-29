@@ -618,6 +618,18 @@ auto firstWhole(const xi::ZoneId zone) -> int
     return id;
 }
 
+// A whole-zone row marks no water, so the cast goes from wherever the bot stands. In a city that is the
+// auction house or a shop floor, so cities fish only from a bounded area.
+auto wholeZoneInCity(const Area& area) -> bool
+{
+    if (area.kind != 0)
+    {
+        return false;
+    }
+    auto* PZone = zoneutils::GetZone(area.zone);
+    return PZone != nullptr && (static_cast<uint16>(PZone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
+}
+
 // A later sub-area never wins once GetFishingArea has already returned a whole-zone row.
 auto serverWouldUse(const Area& area) -> bool
 {
@@ -744,7 +756,7 @@ auto pickWater(CCharEntity* PChar) -> std::optional<Stand>
 
     auto addWhole = [&](const Area& area, std::vector<Stand>& into, const bool travel)
     {
-        if (area.kind != 0 || !serverWouldUse(area))
+        if (area.kind != 0 || !serverWouldUse(area) || wholeZoneInCity(area))
         {
             return;
         }
@@ -2755,7 +2767,7 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         const auto zone = static_cast<xi::ZoneId>(step.zone);
         for (const auto& area : gAreas)
         {
-            if (area.zone != zone || !serverWouldUse(area))
+            if (area.zone != zone || !serverWouldUse(area) || wholeZoneInCity(area))
             {
                 continue;
             }

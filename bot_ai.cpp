@@ -489,6 +489,7 @@ constexpr auto  kHeadOutWait     = std::chrono::minutes(5); // one look for a ca
 constexpr auto  kSettleTime      = std::chrono::seconds(2); // the leader has stopped for this long
 constexpr auto  kPlayerGoneGrace = std::chrono::seconds(20);
 constexpr auto  kLeaderAway      = std::chrono::seconds(60); // party leader on another map: wait, then leave
+constexpr auto  kApartKick       = std::chrono::minutes(15); // a member who never reaches the gathering party is dropped
 constexpr uint32 kAttackKey      = 0x30000;
 constexpr float  kPincerNear     = 3.0f;    // a pincerstone is clicked only with the leader this close to that stone
 
@@ -4043,8 +4044,10 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
     markDepart(PChar);
 }
 
+void kickFromParty(Bot& bot, PacketSystem& packets, const CCharEntity* PVictim);
+
 // Full (6), or a real player said to go, or the camp is outgrown. Not merely because the party is standing in town.
-void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds*/, const timer::time_point tick)
+void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& /*botIds*/, const timer::time_point tick)
 {
     if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || bot.returnUntil != timer::time_point{})
     {
@@ -4082,6 +4085,39 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
                                            });
     if (apart)
     {
+        // A member who has not reached the party for kApartKick is dropped, the way a player leader gives up
+        // on someone who never shows. Without this a full party waited in town for hours on one member.
+        static std::map<std::pair<uint32, uint32>, timer::time_point> apartSince;
+        std::erase_if(apartSince, [&](const auto& row) { return row.first.first == PChar->id && tick - row.second > std::chrono::hours(2); });
+        if (partyHasRealPlayer(PChar->PParty))
+        {
+            return;
+        }
+        for (auto* PMember : PChar->PParty->members)
+        {
+            if (PMember == PChar || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+            {
+                continue;
+            }
+            const bool away = PMember->loc.zone == nullptr || PMember->status == xi::Status::Disappear ||
+                              (PChar->loc.zone != nullptr && PMember->getZone() != PChar->getZone());
+            const auto key  = std::make_pair(PChar->id, PMember->id);
+            if (!away)
+            {
+                apartSince.erase(key);
+                continue;
+            }
+            const auto [it, added] = apartSince.try_emplace(key, tick);
+            if (!added && tick - it->second >= kApartKick)
+            {
+                ShowInfoFmt("bots: {} drops {} from the party: never reached {} ({} min)", PChar->getName(), PMember->getName(),
+                            campZoneText(PChar, PChar->getZone()), std::chrono::duration_cast<std::chrono::minutes>(tick - it->second).count());
+                partySay(bot, fmt::format("{} never showed, let's find someone else.", PMember->getName()));
+                kickFromParty(bot, packets, static_cast<CCharEntity*>(PMember));
+                apartSince.erase(it);
+                return;
+            }
+        }
         return;
     }
     // A table move waits until the fight is over and nobody is under half. The old head-out does not.
@@ -16621,7 +16657,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             watchCampLevel(bot, PChar, botIds, tick);
         }
-        startHeadOut(bot, PChar, botIds, tick);
+        startHeadOut(bot, packets, PChar, botIds, tick);
     }
 
     // A dead real party member, same zone, before follow, camp, or a trip home. PF uses this same helper.

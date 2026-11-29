@@ -601,6 +601,30 @@ auto chargeOf(Bot& bot, CCharEntity* PChar, const uint16 item, const uint16 qty,
 }
 
 // Never shortens a wait that is already longer. The early buy's failure paths share this.
+// A vendor whose menu did not open stops every shop errand of that bot for a while. Without it the next tick
+// picked the same vendor again: one bot logged "did not open" every 0.8 s for eight hours.
+std::map<uint32, timer::time_point> gShutOut;
+
+void noteShutOut(const Bot& bot)
+{
+    gShutOut[bot.charId] = timer::now() + std::chrono::minutes(15);
+}
+
+auto shutOut(const Bot& bot) -> bool
+{
+    const auto it = gShutOut.find(bot.charId);
+    if (it == gShutOut.end())
+    {
+        return false;
+    }
+    if (timer::now() >= it->second)
+    {
+        gShutOut.erase(it);
+        return false;
+    }
+    return true;
+}
+
 void waitEarly(Bot& bot, const timer::time_point tick, const std::chrono::minutes wait)
 {
     const auto until = tick + wait;
@@ -657,6 +681,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         if (PChar->guildShopNpc_.UniqueNo == 0)
         {
             ShowInfoFmt("bots: {} skips shopping: {} did not open", bot.name, prettyName(trip.npcName));
+            noteShutOut(bot);
             releaseShop(bot);
             return false;
         }
@@ -672,6 +697,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         if (PChar->Container == nullptr || PChar->Container->getExSize() == 0)
         {
             ShowInfoFmt("bots: {} skips shopping: {} did not open", bot.name, prettyName(trip.npcName));
+            noteShutOut(bot);
             releaseShop(bot);
             return false;
         }
@@ -766,6 +792,7 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     {
         ShowInfoFmt("bots: {} skips shopping: {} did not open", bot.name, prettyName(trip.npcName));
         bot.shopNoSell = true;
+        noteShutOut(bot);
         releaseShop(bot);
         return false;
     }
@@ -934,6 +961,10 @@ void loadShopData()
 auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, const bool playerWant, const bool ownGil, const bool hereOnly, const bool early, const uint32 spendAtLeast) -> bool
 {
     unsold = 0;
+    if (shutOut(bot))
+    {
+        return false;
+    }
     // playerWant is the PLAYER_ITEMS list. SHOPPING stays the gate for every other caller.
     // ownGil spends the bot's gil. The shop reserve stays in place for every other buy.
     // early is the small-purse buy: under 1000 gil the share does not cap it.
@@ -1986,6 +2017,10 @@ auto replacementRod(CCharEntity* PChar, const uint16 broken) -> uint16
 
 auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const uint16 preferBait) -> bool
 {
+    if (shutOut(bot))
+    {
+        return false;
+    }
     if (!shoppingOn() || PChar == nullptr || bot.shop)
     {
         return false;
@@ -2282,6 +2317,10 @@ auto sellableSlots(const Bot& bot, CCharEntity* PChar) -> int
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     tickprof::Span errand(tickprof::Part::Errand);
+    if (shutOut(bot))
+    {
+        return false;
+    }
     if (!shoppingOn() || PChar == nullptr || bot.shop || bot.citizen || PChar->PParty != nullptr || bot.fishing || bot.crafting || bot.gather ||
         auctionBusy(bot))
     {
