@@ -12555,6 +12555,20 @@ void noteNoSource(Bot& bot, const uint16 id, const char* reason, const timer::ti
     }
     bot.wantNoted[slot]   = id;
     bot.wantNotedAt[slot] = tick;
+    // The per-bot slots above reset on every login, level-up and job change, so the same reward/quest
+    // piece was logged again and again (about 3,000 lines an hour at 150 bots). The bot already skips it
+    // (rememberSkip). Log each bot and item once a day for the life of the process.
+    static std::unordered_map<uint64, timer::time_point> loggedDay;
+    const auto key = (static_cast<uint64>(bot.charId) << 16) | id;
+    if (const auto it = loggedDay.find(key); it != loggedDay.end() && tick < it->second + std::chrono::hours(24))
+    {
+        return;
+    }
+    if (loggedDay.size() > 200000)
+    {
+        loggedDay.clear();
+    }
+    loggedDay[key] = tick;
     ShowInfoFmt("bots: {} wants {}, no player source yet ({})", bot.name, wantLabel(id), reason);
 }
 
