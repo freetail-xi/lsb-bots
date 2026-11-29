@@ -1246,6 +1246,15 @@ class BotModule : public CPPModule
     void tick()
     {
         bots::tickprof::setOn(bots::settingOr<bool>("bots.TICK_PROFILE", false));
+        bots::beginSettingTick();
+        struct SettingTickEnd
+        {
+            ~SettingTickEnd()
+            {
+                bots::endSettingTick();
+            }
+        };
+        [[maybe_unused]] SettingTickEnd settingTickEnd;
         bots::pathbudget::begin();
         bots::clearMobTargets();
         const auto now = timer::now();
@@ -1270,8 +1279,8 @@ class BotModule : public CPPModule
                     if (bots::tickprof::on)
                     {
                         const auto p = bots::tickprof::takeMs(ticks);
-                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} (roll {:.1f} camp {:.1f} spot {:.1f} errand {:.1f}) combat {:.1f} checks {:.1f} chat {:.1f} cohort {:.1f} login {:.1f} ms ({:.1f} steps)",
-                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.roll, p.camp, p.spot, p.errand, p.combat, p.checks, p.chat, p.cohort, p.login, p.loginN);
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} (roll {:.1f} camp {:.1f} spot {:.1f} errand {:.1f}) combat {:.1f} checks {:.1f} (gate {:.1f} struck {:.1f} stand {:.1f} late {:.1f}) chat {:.1f} cohort {:.1f} login {:.1f} ms ({:.1f} steps)",
+                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.roll, p.camp, p.spot, p.errand, p.combat, p.checks, p.chkGate, p.chkStruck, p.chkStand, p.chkLate, p.chat, p.cohort, p.login, p.loginN);
                     }
                     else
                     {

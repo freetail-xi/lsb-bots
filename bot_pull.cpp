@@ -723,11 +723,15 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
         {
             CMobEntity* PBest       = nullptr;
             bool        bestCrowded = true;
-            snapshotMobs(PChar->loc.zone, 
+            const float radius2     = radius * radius;
+            const float link2       = kLinkRadius * kLinkRadius;
+            snapshotLive(PChar->loc.zone,
                 [&](CMobEntity* PMob)
                 {
-                    if ((preferred && !campPreferredMob(PChar, PMob)) || !egAllowsPull(PChar, PMob) || !pullable(PChar, PMob, camp, level, weakest) ||
-                        distance(camp, PMob->loc.p) > radius || (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) || takenByPuller(PChar, PMob))
+                    const float away2 = distanceSquared(camp, PMob->loc.p);
+                    if (away2 > radius2 || (preferred && !campPreferredMob(PChar, PMob)) || !egAllowsPull(PChar, PMob) ||
+                        !pullable(PChar, PMob, camp, level, weakest) || (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) ||
+                        takenByPuller(PChar, PMob))
                     {
                         return;
                     }
@@ -737,17 +741,17 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                     {
                         snapshotMobs(PChar->loc.zone, [](CMobEntity*) {});
                     }
-                    for (auto* POther : zoneMobList(PChar->loc.zone))
+                    for (auto* POther : zoneLiveList(PChar->loc.zone))
                     {
-                        if (POther != PMob && POther != nullptr && POther->isAlive() && POther->PAI != nullptr && POther->PAI->IsSpawned() &&
-                            distance(POther->loc.p, PMob->loc.p) < kLinkRadius)
+                        if (POther != PMob && POther != nullptr && POther->PAI != nullptr && POther->isAlive() && POther->PAI->IsSpawned() &&
+                            distanceSquared(POther->loc.p, PMob->loc.p) < link2)
                         {
                             crowded = true;
                             break;
                         }
                     }
 
-                    if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && distance(camp, PMob->loc.p) < distance(camp, PBest->loc.p)))
+                    if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && away2 < distanceSquared(camp, PBest->loc.p)))
                     {
                         PBest       = PMob;
                         bestCrowded = crowded;
@@ -782,12 +786,19 @@ auto loosePullable(const CCharEntity* PChar, CMobEntity* PMob) -> bool
 auto nearestAny(CCharEntity* PChar, const Pull& pull) -> CMobEntity*
 {
     CMobEntity* PBest = nullptr;
-    snapshotMobs(PChar->loc.zone, 
+    float       best2 = 0.0f;
+    snapshotLive(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
-            if (loosePullable(PChar, PMob) && (PBest == nullptr || distance(pull.camp, PMob->loc.p) < distance(pull.camp, PBest->loc.p)))
+            const float away2 = distanceSquared(pull.camp, PMob->loc.p);
+            if (PBest != nullptr && away2 >= best2)
+            {
+                return;
+            }
+            if (loosePullable(PChar, PMob))
             {
                 PBest = PMob;
+                best2 = away2;
             }
         });
     return PBest;
@@ -1481,11 +1492,12 @@ auto noTargetReason(CCharEntity* PChar, const position_t& camp) -> std::string
     int strong  = 0;
     int claimed = 0;
     int ready   = 0;
-    snapshotMobs(PChar->loc.zone, 
+    const float limit2 = kPullLimit * kPullLimit;
+    snapshotLive(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
-            if (PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || distance(camp, PMob->loc.p) > kPullLimit || !PMob->isAlive() ||
-                !PMob->PAI->IsSpawned())
+            if (PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || distanceSquared(camp, PMob->loc.p) > limit2 ||
+                PMob->PAI == nullptr || !PMob->isAlive() || !PMob->PAI->IsSpawned())
             {
                 return;
             }

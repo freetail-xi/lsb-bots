@@ -760,8 +760,14 @@ auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
         return false;
     }
 
-    const float leeway = static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY"));
-    for (const auto id : realPlayerIds(PChar->getZone()))
+    const auto& ids = realPlayerIds(PChar->getZone());
+    if (ids.empty())
+    {
+        return false;
+    }
+
+    const float leeway = static_cast<float>(playerLeeway());
+    for (const auto id : ids)
     {
         auto* POther = PZone->GetCharByID(id);
         if (POther == nullptr || POther == PChar || POther->inMogHouse())
