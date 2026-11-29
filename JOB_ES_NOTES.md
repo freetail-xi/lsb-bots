@@ -84,3 +84,41 @@ Logs: `bots: <group> event <kind> starts|ends`, `skipped (not enough people)`, `
 - The gather line once a minute is what this job asked for. It is not a per-tick log.
 - The 72-hour lock and the "already logged" bit are memory only.
 - Bot-led Sky and Sea travel exists only while the schedule is on. Switch off, they still do not walk in by themselves.
+
+## Review fixes (2026-11-29, Claude, after REVIEW_FINDINGS.md)
+
+- **Sky/Sea alliances never broke up.** `closeOutside` (bot_keyalliance.cpp) now only spares an alliance that is past the entrance (`AllianceView::inside`: Ru'Aun, the Shrine, Hu'Xzoi, Ru'Hmet or Dynamis), and that only for one hour after the slot. One at Hall of the Gods or Al'Taieu, or in town, breaks up when the slot ends. A real player still keeps it.
+- **Hourglass errands only ran in the Dynamis window.** They now run off-night: `onHourglass` returns during `eventBusy(cohort)` (the meet or run of any kind) and is free otherwise.
+- **Attendance per member.** `eventSitsOut(bot)` (bot_schedule.cpp). During the meet or run, a member sitting out is not seeded or invited by `formParties`, and one already in a bot-only cohort party (no alliance, not in an event zone) leaves it (`bots: <name> sits tonight's <kind> out`). A leader sitting out leaves too, so the party is not kept home. The per-bot refusals in `refuseEvent` and `approachDynamis` now agree with the party.
+- **Midnight re-roll.** `Live` carries the occurrence's own year/yday; `eventAttends` hashes those, not `gToday`.
+- **72-hour lock bypass.** `consider()` checks `withinLock` again when a Dynamis night comes round, moved-in nights included, and flips the cached call to Hours. `withinLock` ignores the run that set `gLastDynamis` itself (`last < when`).
+- **Schedule questions swallowed requests.** `eventAsk` answers only a clear question (a `?`, or a line starting "when"/"what time"), and never a line with join, invite, follow, come, reserve, notify or a king's name. Those go on to their own handlers.
+- **Leaders bounced between the meet and camp.** During the meet, a party leader already in the home zone returns from think (holds) instead of falling through to the head-out branches.
+- **New Year prune.** `dayNumber(year, yday)` is days since 1970.
+- **Wrong kind for a group.** `loadBook` rejects a slot whose kind the group can't run (`kindFits`): sky/sea/dynamis for Keystone, Yamato, Famiglia; nm for the Harem. It logs once and uses the default.
+
+## Pop notices and reservations (2026-11-29, Claude)
+
+New file `bot_hnm.cpp`, all behind `HNM_CAMP`.
+
+- **Kings.** The kind-2 rows of `harem::kNms`, grouped by server var: Fafnir/Nidhogg, Adamantoise/Aspidochelone, Behemoth/King Behemoth. A row's `mob` is the NQ name.
+- **Table.** `bot_hnm_requests (charid, kind 0 notice / 1 reserve, mob, item, queued_at, misses)`, primary key `(charid, kind, mob)`, which is also "one reservation per player per king". Created with `CREATE TABLE IF NOT EXISTS` and read on the first `hnmTick`. Each change is a `REPLACE` or `DELETE` of one row. No per-tick SQL.
+- **Tick (every 15 s).** Per king: window open (`GetServerVar(var)` is past, not up) → one tell per window to each online subscriber. Up edge → pop tell. While up, reservers in the zone and grouped with a Harem bot are marked present. Down edge → everyone else in that king's lines gets a miss; 3 misses drops the row. 14 days drops it too.
+- **Drop list.** `m_DropID` of the king's mob in its zone → `itemutils::GetDropList`, both plain items and groups. The player's line is matched against the item names (longest match).
+- **Chat** (`hnmChat`, from `handleChat` before the JP and join handlers). A tell to a Harem bot, or a party or linkshell line a Harem bot hears. Intents: stop notices, cancel reservation, place in line, reserve, notify, "when is <king> up". A non-king NM gets "We're not camping that one." Anything else falls through.
+- **Loot.** `passLoot` asks `hnmReservedPass` first: a reserved item is passed by every bot. The first one in line who is in the pool gets the reservation fulfilled (row removed; the item stays "held" for 5 minutes so every bot keeps passing). `bot_eg.cpp` never sell-lots a reserved item. A bot-only pool (no real player) never lots anything anyway; the server's random award can still give it to a bot, and the player keeps their place.
+
+### Test (JOB_ES_TEST.json)
+
+1. `HNM_CAMP` true. As a player, tell a Harem bot "tell me when Fafnir's up". The reply confirms. `bots: hnm notices for <you>: Fafnir`.
+2. Tell it "reserve Ridill". "You're #1 in line for Ridill from Fafnir..." and `bots: hnm reserve Ridill for <id> (place 1)`.
+3. Set `[HNM]Fafnir` to a past time (GM `!setservervar`) and wait 15 s: the window tell. Spawn Fafnir (`!spawnmob`): the pop tell.
+4. Join the crew's party, kill it with Ridill in the pool (or `!additem` is not the same — use a drop-rate override). Every bot passes Ridill; `bots: hnm reservation Ridill goes to <id>`.
+5. "where am I in line?" → nothing reserved. "when is Behemoth up?" → a window line. "tell me when Leaping Lizzy pops" → "We're not camping that one."
+
+### Self-review
+
+- An empty item name would have matched every line through `saysPhrase("")`; names are checked non-empty first (cancel and reserve).
+- Window tells use the server var's pop time as the window id, so a restart may send one repeat tell for a window that is already open. Acceptable.
+- Presence only counts a reserver in the king's zone and grouped with a Harem bot while the king was up.
+- Tells come from any online Harem bot. With none online, nothing is sent (the player is not told otherwise).

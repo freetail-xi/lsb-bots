@@ -10468,6 +10468,12 @@ void passLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         {
             continue;
         }
+        // A king drop a player reserved: every bot passes, so the one in line (or another player) can lot it.
+        if (hnmReservedPass(PChar, id))
+        {
+            passDrop(bot, packets, PChar, slot);
+            return;
+        }
         const auto  answer = realAnswer(PPool, slot);
         const auto& stamp  = items[slot].TimeStamp;
         // No stamp, or younger than 4 minutes (the drop lives 5): the player is still deciding.

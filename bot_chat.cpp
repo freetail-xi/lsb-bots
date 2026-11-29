@@ -2147,6 +2147,24 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
             }
         }
 
+        // Pop notices and drop reservations for the kings: a tell to a Harem bot, or a line on its pearl or party.
+        if (hnmCampOn() && PSender != nullptr && !isPoolChar(PSender->id) && (isTell(kind) || isGroup(kind)))
+        {
+            const Listener* crew = nullptr;
+            for (const auto& listener : listeners)
+            {
+                if (botCohort(*listener.bot) == 4)
+                {
+                    crew = &listener;
+                    break;
+                }
+            }
+            if (crew != nullptr && hnmChat(*crew->bot, kind, from, PSender, listeners.front().heard.text))
+            {
+                continue;
+            }
+        }
+
         // A real player who asked a JP bot to join, in Japanese, is JP-ok for 30 minutes.
         // Their own party invites when it has room. A full party asks any other JP leader, then makes room.
         if (jpBotsOn() && PSender != nullptr && !isPoolChar(PSender->id) &&

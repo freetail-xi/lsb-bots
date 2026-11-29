@@ -1,0 +1,13 @@
+{
+  "job": "ES",
+  "switches": { "EVENT_SCHEDULE": true, "HNM_CAMP": true, "HAREM": true, "HAREM_NM": true },
+  "steps": [
+    { "do": "tell a Harem bot: tell me when Fafnir's up", "expect_log": "bots: hnm notices for", "expect_reply": "window opens and when it pops" },
+    { "do": "tell a Harem bot: reserve Ridill", "expect_log": "bots: hnm reserve Ridill", "expect_reply": "#1 in line for Ridill" },
+    { "do": "set [HNM]Fafnir to a past time", "expect_log": "bots: hnm Fafnir window opens", "expect_tell": "Fafnir window's open" },
+    { "do": "spawn Fafnir", "expect_log": "bots: hnm Fafnir pops", "expect_tell": "Fafnir up!" },
+    { "do": "kill Fafnir with the crew, Ridill in the pool", "expect_log": "bots: hnm reservation Ridill goes to", "expect": "every bot passes Ridill" },
+    { "do": "tell: tell me when Leaping Lizzy pops", "expect_reply": "We're not camping that one." },
+    { "do": "tell a Keystone bot: can I join your next dynamis?", "expect": "no schedule line; the join handler answers" }
+  ]
+}

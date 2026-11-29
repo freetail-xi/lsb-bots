@@ -1582,6 +1582,7 @@ class BotModule : public CPPModule
         bots::eventScheduleTick(now);
         bots::keyAllianceTick(online_, *packets_, now);
         bots::haremTick(lua, now);
+        bots::hnmTick(online_, now);
         // One playtime UPDATE per logic tick. The day tick no longer writes every bot character
         // in one pass; this is what keeps the column current between logouts.
         if (!online_.empty())
