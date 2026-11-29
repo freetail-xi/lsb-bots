@@ -692,6 +692,10 @@ auto pickChanged(std::vector<Bot*>& pool, std::vector<Bot*>& chosen, const int r
 
 auto formOne(std::vector<Bot>& online, const timer::time_point now) -> bool
 {
+    if (!eventFarmOpen())
+    {
+        return false;
+    }
     std::vector<Bot*> pool;
     for (auto& bot : online)
     {

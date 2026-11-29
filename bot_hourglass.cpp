@@ -838,6 +838,16 @@ auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool
     }
     bot.hourglassNext = tick + kCheckGap;
 
+    // A new errand waits for that cohort's Dynamis slot. One already walking finishes.
+    if (eventScheduleOn())
+    {
+        const auto cohort = botCohort(bot);
+        if (!eventWindow(cohort, "dynamis") || !eventAttends(bot.charId, cohort))
+        {
+            return false;
+        }
+    }
+
     if (!isEndgameBot(bot) || bot.citizen || PChar->GetMLevel() < kLevel || withRealPlayer || eventArea(PChar->getZone()) || fighting(PChar) ||
         PChar->isDead() || PChar->status != xi::Status::Normal || PChar->inMogHouse() || bot.bazaar || bot.auction)
     {

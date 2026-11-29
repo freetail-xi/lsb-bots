@@ -229,6 +229,8 @@ With both `FRESH_START` and `GOALS` on, a bot who wants no missions skips them, 
 
 Cohort endgame is Sky, Sea, Dynamis, the hourglass, a cohort's own alliance, and the Harem notorious-monster hunts. Each of those has its own switch, default off. `ENDGAME_WAKE` does not turn a duty on. It holds a duty back until six members of that cohort are at the duty's level (75). A member below that level is not pulled into the zone. Fresh start forces the wake on, so a fresh cohort does not walk into Sky.
 
+`EVENT_SCHEDULE` is off by default, and off it changes nothing: a duty still starts whenever its own switch and the wake allow. On, each group runs only in its slots, on the map host's clock. Members meet in the home city about 30 minutes before, the alliance forms, then they travel. A night has about a 10% chance of being skipped or moved one day. Some members sit a night out. Dynamis is not run again inside 72 hours. A player in that linkshell, or who asks a bot when the next event is, hears one line such as "Dynamis Saturday 2pm, meet in Bastok". Following a real player into Sky, Sea, or Dynamis stays open on any night. `HNM_CAMP` is the kings exception: a small Harem party may wait on Fafnir, Adamantoise, or Behemoth when that window is open, and leaves if a real player is camping or has claim. A bad schedule string is logged once and that group's built-in week is used. While the switch is on, a new `EG_FARM` party forms only Tuesday, Thursday, and Saturday at 20:00.
+
 `EG_FARM` is separate. It is not the cohort wake.
 
 | Switch | Default | Fresh start | What it does | What a player notices | What it needs |
@@ -241,12 +243,20 @@ Cohort endgame is Sky, Sea, Dynamis, the hourglass, a cohort's own alliance, and
 | `KEY_ALLIANCE` | false | | Keystone, Yamato, or Famiglia parties ally on their own, led by the bot holding the entry item. False leaves alliances as they are. | Three full parties of the same linkshell, allied, without you forming it. | `ALLIANCE` and that cohort's switch. The wake, when it is on. |
 | `KEY_ALLIANCE_MINUTES` | 5 | | How often that leader looks for other full parties of the same cohort. | They do not form the alliance the same minute the party fills. | `KEY_ALLIANCE`. |
 | `KEY_ALLIANCE_IDLE_MINUTES` | 30 | | Break that alliance if no event zone was entered. 0 does not break on the clock. | An alliance that never went in comes apart. | `KEY_ALLIANCE`. |
-| `DYNA_HOURGLASS` | false | | Key bots earn a prismatic hourglass in game: the vial cutscene, then the goblin trade. | A Keystone bot on that errand, spending its own gil. | `KEY_BOTS` and `DYNAMIS` (and `ALLIANCE`, because Dynamis needs it). The wake, when it is on. |
+| `EVENT_SCHEDULE` | false | | Events run only in the group's slots, on this machine's clock. False: each duty starts whenever its own switch allows. | Evenings and a weekend afternoon, different nights per linkshell. | The duty switches. Off, nothing here applies. |
+| `EVENT_SKIP_CHANCE` | 10 | | Percent. A scheduled night is skipped or moved one day. | Some nights they say there were not enough people. | `EVENT_SCHEDULE`. |
+| `EVENT_GATHER_MINUTES` | 30 | | Minutes before the start that the group meets in its home city. | They are in town before the alliance walks. | `EVENT_SCHEDULE`. |
+| `HNM_CAMP` | false | | Harem may camp Fafnir, Adamantoise, or Behemoth when that window is open, any hour, one small party. A real player camping or claiming it is left alone. | A few of them waiting on a king, and gone if you are there. | `HAREM` and `HAREM_NM`. |
+| `KEY_SCHEDULE` | sat 14:00 dynamis; tue 20:00 sky; thu 20:00 sky | | Keystone's week. Day, 24-hour time, and sky, sea, or dynamis, separated by semicolons. | Their Dynamis is Saturday afternoon. | `EVENT_SCHEDULE`. A bad string logs once and this week is used. |
+| `JP_SCHEDULE` | sun 08:00 dynamis; wed 08:00 sea; fri 08:00 sky | | Yamato's week. 08:00 server local is a JP evening when the host is US Eastern. | Their nights fall on a JP-friendly hour. | `EVENT_SCHEDULE`. |
+| `WINDY_SCHEDULE` | mon 20:00 sky; wed 20:00 dynamis; sat 19:00 sea | | Famiglia's week. | Their nights do not sit on Keystone's. | `EVENT_SCHEDULE`. |
+| `HAREM_SCHEDULE` | wed 14:00 nm; fri 20:00 nm; sun 19:00 nm | | Harem hunt nights. `nm` and `hunt` are the same. | Three hunt nights of their own. | `EVENT_SCHEDULE` and `HAREM_NM`. |
+| `DYNA_HOURGLASS` | false | | Key bots earn a prismatic hourglass in game: the vial cutscene, then the goblin trade. | A Keystone bot on that errand, spending its own gil. | `KEY_BOTS` and `DYNAMIS` (and `ALLIANCE`, because Dynamis needs it). The wake, when it is on. With `EVENT_SCHEDULE`, a new errand starts only in that cohort's Dynamis window. |
 | `DYNA_HOURGLASS_AT_ONCE` | 2 | | How many of those errands may run at once, so a Keystone party is not emptied. | At most this many gone from the parties. | `DYNA_HOURGLASS`. |
 | `DYNA_HOURGLASS_COST` | 50000 | | Gil for the hourglass when the server's own price is not loaded. The bot spends its own gil. | They need the gil. They do not get it granted. | `DYNA_HOURGLASS`. |
 | `EG_FARM` | false | | One party of six level-75 bots farms Halvung, then Mount Zhayolm, then Aydeewa, and sits a bazaar in Lower Jeuno. Off, none of that runs. | A geared party in those camps, then a bazaar in Jeuno. | Six bots already at 75. Fresh start has none until they level there. |
 | `EG_PARTIES` | 1 | | How many such farm parties to form. 0 forms none. More than 3 is treated as 3. | More than one party only if you raise this. | `EG_FARM`. |
-| `EG_FARM_MINUTES` | 90 | | Minutes at a camp before Jeuno. 0 means 90. A bag with fewer than 3 free slots also sends them. | They leave camp on a timer, or when the bag is full. | `EG_FARM`. |
+| `EG_FARM_MINUTES` | 90 | | Minutes at a camp before Jeuno. 0 means 90. A bag with fewer than 3 free slots also sends them. | They leave camp on a timer, or when the bag is full. | `EG_FARM`. With `EVENT_SCHEDULE` on, a new party forms only Tuesday, Thursday, and Saturday at 20:00, for about three hours. One already out finishes. |
 
 ## Fresh start
 

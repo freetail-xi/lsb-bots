@@ -1,0 +1,86 @@
+# Job ES notes
+
+Weekly event nights for Keystone, Yamato, Famiglia, and the Harem hunt crew. `EVENT_SCHEDULE` defaults to false. With it off, every gate below is a no-op and the duties start exactly as they do today.
+
+The clock is the map host's local time, worked out once a minute per group in `eventScheduleTick` (`bot_module.cpp:1567`, immediately before `keyAllianceTick`). A settings reload is seen on the next pass (`settings::detail::generation`).
+
+## Start paths
+
+| Start | Where | Gate when `EVENT_SCHEDULE` is on |
+|---|---|---|
+| Alliance forming | `cohortPass` `bot_keyalliance.cpp:623`, `entryHolder` `:121`, `formAlliance` `:446` | Outside a sky, sea, or dynamis slot, `closeOutside` (`:577`, called at `:641`) dissolves a bot-only alliance that is not in the zone and has no real player. During the meet and the run, the holder must carry that night's item and `eventAttends` (`:144`, `:512`). The idle break (`:412`) does not dissolve while the slot is open, so a 30-minute meet is not thrown out at the start. |
+| Trail Markings | `approachDynamis` `bot_ai.cpp:8450`, the think branch `:15981` | A bot-led run opens the markings only while `eventRunning(cohort, "dynamis")` and that bot attends (`:8505`, `:15984`). A real player already inside is not blocked. During the meet they walk to the home city instead. |
+| Sky and Sea entry | `refuseEvent` `bot_ai.cpp:8112` (schedule check `:8188`), `keyEventEntrance` `bot_keyalliance.cpp:692` | Bot-only zoning into Sky, Sea, or Dynamis is refused unless that duty is in its run and the bot attends. Following a real player stays open any night. On a sky or sea run, the alliance leader who holds the item travels to Hall of the Gods or the Al'Taieu home point (`think` `:15989`). This travel is not called when the switch is off, which is today's behavior: those alliances do not walk in by themselves. |
+| Harem NM hunt | `haremSteer` `bot_harem.cpp:1484` | A new hunt starts only on an NM run, for members who attend (`:1532`). Off that window the current hunt is released (`:1535`) unless it is an `HNM_CAMP` king camp. Alliance invites skip members who sat the night out (`:1730`). |
+| Hourglass errand | `onHourglass` `bot_hourglass.cpp:758` | A trip already walking (`bot.hourglass`) is left alone. A new `begin` waits until that cohort's Dynamis meet or run, and until that bot attends (`:842`). |
+| `EG_FARM` | `formOne` `bot_eg.cpp:693` | `eventFarmOpen` (`:695`) is true whenever the switch is off. On, a new party forms only during the built-in farm slot (see below). A party already out finishes on `EG_FARM_MINUTES`. |
+
+The meet itself is in `think` (`bot_ai.cpp:15927`): a leader with no real player in the alliance, who attends and is not already on an errand, travels to that cohort's home city. Members follow.
+
+## Default week
+
+Evenings at 20:00, about three nights, weekends earlier, and the shells on different nights. That is the shape of a 75-era endgame linkshell (Sky on a couple of weeknights, Dynamis on a weekend day), not one canonical calendar. Dynamis is 60 minutes plus extensions on BG-Wiki, and reentry was historically about 72 hours: https://www.bg-wiki.com/ffxi/Dynamis
+
+| Group | Setting | Default |
+|---|---|---|
+| Keystone | `KEY_SCHEDULE` | `sat 14:00 dynamis; tue 20:00 sky; thu 20:00 sky` |
+| Yamato | `JP_SCHEDULE` | `sun 08:00 dynamis; wed 08:00 sea; fri 08:00 sky` |
+| Famiglia | `WINDY_SCHEDULE` | `mon 20:00 sky; wed 20:00 dynamis; sat 19:00 sea` |
+| Harem | `HAREM_SCHEDULE` | `wed 14:00 nm; fri 20:00 nm; sun 19:00 nm` |
+| EG farm | none | `tue 20:00 farm; thu 20:00 farm; sat 20:00 farm` |
+
+Yamato's 08:00 is 22:00 in Japan when the host is US Eastern. `JP_SCHEDULE` moves it. Famiglia's Saturday sea is 19:00 so it does not sit on Keystone's afternoon Dynamis. Harem's three nights sit in the gaps. The farm is the pool party, not a cohort, so it has no setting string.
+
+Sky and Sea run 120 minutes, Dynamis 120 (the hour plus one extension), hunts and the farm 180. The meet is `EVENT_GATHER_MINUTES` (30) before the start, clipped at midnight. A run that passes midnight is yesterday's slot, not a second start the next morning.
+
+A bad string is logged once (`bots: <group> schedule '...' is not valid; using the default`) and that group's built-in week is used. An empty string is the default, with no warning.
+
+About `EVENT_SKIP_CHANCE` percent of nights (default 10) are skipped or moved one day, from a hash of the date and the slot, so a restart does not re-roll. Half of those move one day, half are skipped ("not enough people"). A Dynamis move that would still fall inside 72 hours becomes a skip. The moved night does not roll again. About 15% of members sit a night out, again from a stable hash. The 72-hour lock is the unix time of the last Dynamis this process actually started. It is memory only: a restart forgets it, and the skip or move line can log once more.
+
+## HNM camp
+
+`HNM_CAMP` defaults to false. On, outside an NM window, one Harem party may camp Fafnir, Adamantoise, or Behemoth when that window is open. The window is the server's own, read by `kingDue` (`bot_harem.cpp:440`): `75600 + math.randomInt(0, 6) * 1800` is 21 to 24 hours (`era_hnm_system.lua:125` Fafnir, `:258` Adamantoise, `:391` Behemoth). The server vars are `[HNM]Fafnir`, `[HNM]Adamantoise`, and `[HNM]Behemoth`, and the HQ form (Nidhogg, Aspidochelone, King Behemoth) comes from the kill streak, not a guess. Era off means kings are not hunted.
+
+A real player within 40 yalms of the pop, or who has claim, is left alone. Someone already in the crew's party or alliance does not count. The camp does not form the two-party alliance. The log is `bots: harem <name> camps <nm> (window open)` and, if a player walks up, `bots: harem <name> leaves <nm> (a player is camping)`.
+
+## Sky and Sea spots
+
+Hall of the Gods arrival is the zone script's repaired position, `(-0.011, -1.848, -176.133, rotation 192)` (`scripts/zones/Hall_of_the_Gods/Zone.lua:18`). Al'Taieu is home point 1, `!pos 7 0 709 33` (`scripts/zones/AlTaieu/npcs/HomePoint#1.lua:4`). The leader uses the existing `travel()`. Dynamis still uses the Trail Markings.
+
+## What a player hears
+
+A player in that linkshell (the pearl), or who tells a bot or names one, and asks about the next event, gets one canned line: `Dynamis Saturday 2pm, meet in Bastok`. Times are 12-hour, and `:00` drops the minutes. If nothing is ahead: `Nothing on the schedule.` Yamato may say that English line. A shout that names nobody is not answered, so the cohort is not picked at random.
+
+## Settings
+
+Documented in `settings/bots.lua.example` and `BOTS_GUIDE.md`.
+
+- `EVENT_SCHEDULE` (false)
+- `EVENT_SKIP_CHANCE` (10)
+- `EVENT_GATHER_MINUTES` (30)
+- `HNM_CAMP` (false)
+- `KEY_SCHEDULE`, `JP_SCHEDULE`, `WINDY_SCHEDULE`, `HAREM_SCHEDULE`
+
+Logs: `bots: <group> event <kind> starts|ends`, `skipped (not enough people)`, `moved to <Weekday> <8pm>`, `dynamis waits (72 hours)`, and once a minute `bots: <group> gathering for <kind> in <City> (starts <time>)`. The farm meet is `bots: eg gathering for the farm (starts ...)`.
+
+## Test plan
+
+1. Leave `EVENT_SCHEDULE` false. Sky, Sea, Dynamis, the hourglass, Harem hunts, and `EG_FARM` start under the same switches as today. No schedule log lines.
+2. Set `EVENT_SCHEDULE` true and set one group's string so a slot starts about five minutes ahead (`EVENT_GATHER_MINUTES` 5 is enough to see the meet). That group gathers in its home city, the alliance forms, and on the hour the leader enters (markings for Dynamis, Hall of the Gods or Al'Taieu for Sky and Sea).
+3. Outside a slot, the same group does not form that alliance, does not open the markings, and does not walk into Sky or Sea on its own. A real player already leading them in is still followed.
+4. Ask in the linkshell, or tell a bot, "when is the next dynamis". The reply names the day, the time, and the city.
+5. Set `HNM_CAMP` true with the era HNM window open and stand on the pop. The crew does not take it. Step off and they may camp with one party.
+6. A bad `KEY_SCHEDULE` logs once and Keystone keeps the built-in week.
+
+## Self-review
+
+- `withinLock(0)` would have treated a failed `mktime` as locked forever after the first Dynamis. A zero stamp is not a lock.
+- A moved night was recorded only when the line was logged, so "when is the next event" could miss the moved day. The extra day is recorded whenever the call is Move. The decided-row pointer is copied out before that insert, so a reallocation cannot dangle it.
+- `phaseAt` treated a slot that crosses midnight as already running in the early morning of the same day (Friday 23:00 Sky looked open on Friday at 00:30). The spill is only yesterday's slot.
+- With `HNM_CAMP` on, a field hunt picked during the NM night was kept after the slot, because "kings allowed" skipped the release. A hunt is released off the night unless it is a king camp.
+- `playerNearSpot` counted a real player the crew had invited. Party and alliance members are not "a player camping".
+- A shout heard by several cohorts, with no pearl and no name, took the first listener after a shuffle and could announce the wrong shell. The reply now requires the pearl, a tell, or the named bot.
+- Bugbot reported that same chat bug. Its validator dropped the finding; the fallback is gone anyway.
+- The gather line once a minute is what this job asked for. It is not a per-tick log.
+- The 72-hour lock and the "already logged" bit are memory only.
+- Bot-led Sky and Sea travel exists only while the schedule is on. Switch off, they still do not walk in by themselves.

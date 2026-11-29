@@ -1169,6 +1169,35 @@ inline auto endgameWakeOn() -> bool
     return freshStartOn() || settingOr<bool>("bots.ENDGAME_WAKE", false);
 }
 
+// Weekly event nights. false: alliances, entries, hunts, hourglass errands, and farm parties
+// start exactly as those switches set them. The clock is the map host's local time.
+inline auto eventScheduleOn() -> bool
+{
+    return settingOr<bool>("bots.EVENT_SCHEDULE", false);
+}
+
+inline auto eventSkipChance() -> uint32
+{
+    auto chance = settingOr<uint32>("bots.EVENT_SKIP_CHANCE", 10);
+    if (chance > 100)
+    {
+        chance = 100;
+    }
+    return chance;
+}
+
+// Minutes the group meets in its home city before the slot. 0 meets at the start.
+inline auto eventGatherMinutes() -> uint32
+{
+    return settingOr<uint32>("bots.EVENT_GATHER_MINUTES", 30);
+}
+
+// A king window may be camped at any hour by one small party. false leaves kings on the Harem nights only.
+inline auto hnmCampOn() -> bool
+{
+    return settingOr<bool>("bots.HNM_CAMP", false);
+}
+
 // Gil the small-purse early buy leaves behind: bait, or a few gil toward a home point warp when MOVE_WARPS is on.
 // Ignored while SMALL_PURSE is off. A lugworm is 9, so 10 still lets an 80 gil purse buy a 67 gil scroll.
 inline auto shopGilFloor() -> uint32
@@ -3690,9 +3719,24 @@ auto partyJob(Bot& bot, uint8 role, int center, int lo, int hi) -> uint8;
 auto takeJob(Bot& bot, uint8 job, const char* reason) -> bool;
 auto otherLevelledJobs(const CCharEntity* PChar) -> std::string; // "also WHM 34, NIN 18", or empty
 
+// bot_schedule.cpp. EVENT_SCHEDULE false: every gate that calls these leaves the start path as it was.
+// The slot is worked out once a minute for the group, not once per bot.
+void eventScheduleTick(timer::time_point tick);
+auto eventGathering(uint8 cohort) -> bool;                         // the meet before the start. false when the switch is off
+auto eventRunning(uint8 cohort, const char* kind) -> bool;        // the slot itself. false when the switch is off
+auto eventWindow(uint8 cohort, const char* kind) -> bool;         // meet or slot. true when the switch is off
+auto eventSlotOpen(uint8 cohort) -> bool;                         // sky, sea, or dynamis, meet or slot
+auto eventKindWord(uint8 cohort) -> const char*;                  // "sky", "sea", "dynamis", "nm", "farm", or null
+auto eventAttends(uint32 charId, uint8 cohort) -> bool;           // some members sit a night out. true when the switch is off
+auto eventFarmOpen() -> bool;                                     // a new EG_FARM party may form. true when the switch is off
+auto eventNextLine(uint8 cohort) -> std::string;                  // "Dynamis Saturday 8pm, meet in Bastok"
+auto eventAsk(const std::string& text) -> bool;
+void eventReply(const Bot& bot, uint8 kind, const std::string& to, const std::string& text);
+
 // bot_keyalliance.cpp — key-bot alliances. KEY_ALLIANCE false leaves every one of these dormant.
 auto hasPrismaticHourglass(const Bot& bot) -> bool;
 void keyAllianceTick(std::vector<Bot>& online, PacketSystem& packets, timer::time_point tick);
+void keyEventEntrance(Bot& bot, CCharEntity* PChar); // scheduled sky or sea: the leader travels to the entrance
 auto keyAllianceGather(const Bot& bot, CCharEntity* PChar) -> bool; // follow the bot alliance leader; no camp or pull
 auto keyAllianceAccepts(const Bot& bot, uint32 fromId) -> bool;     // same cohort, and the switch is on
 auto keyAllianceTakeLead(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& from, const std::string& text) -> bool;

@@ -1564,6 +1564,7 @@ class BotModule : public CPPModule
         // One pass per cohort per KEY_ALLIANCE_MINUTES. Invites are pending before think() accepts them.
         // The wake tick logs a duty that is still asleep before that pass tries to enter.
         bots::endgameWakeTick(now);
+        bots::eventScheduleTick(now);
         bots::keyAllianceTick(online_, *packets_, now);
         bots::haremTick(lua, now);
         // One playtime UPDATE per logic tick. The day tick no longer writes every bot character

@@ -8183,6 +8183,29 @@ auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
             return true;
         }
     }
+    // A bot-only run enters Sky, Sea, or Dynamis only during that group's slot.
+    // A real player in the alliance is still followed on any night.
+    if (eventScheduleOn() && !look.player && eventZoneOn(dest))
+    {
+        const char* duty = "dynamis";
+        if (skyZone(dest))
+        {
+            duty = "sky";
+        }
+        else if (seaZone(dest))
+        {
+            duty = "sea";
+        }
+        const auto cohort = botCohort(bot);
+        if (cohort != 0 && (!eventRunning(cohort, duty) || !eventAttends(bot.charId, cohort)))
+        {
+            if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+            {
+                PChar->PAI->PathFind->Clear();
+            }
+            return true;
+        }
+    }
     if (!look.player || eventZoneOn(dest))
     {
         bot.eventWaitZone = 0;
@@ -8477,6 +8500,16 @@ void approachDynamis(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharE
     {
         clear();
         return;
+    }
+    // The markings walk is the group's own Dynamis. Following a real player who is already inside stays open.
+    if (eventScheduleOn() && keyRun && !realInside)
+    {
+        const auto cohort = botCohort(bot);
+        if (!eventRunning(cohort, "dynamis") || !eventAttends(bot.charId, cohort))
+        {
+            clear();
+            return;
+        }
     }
     if (!charutils::hasKeyItem(PChar, xi::KeyItem::PrismaticHourglass))
     {
@@ -15891,6 +15924,22 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
+    // The half hour before a slot: the leader walks home. Members follow. A real player's party stays put.
+    if (eventScheduleOn() && !company.player && eventGathering(botCohort(bot)) && eventAttends(bot.charId, botCohort(bot)) && !bot.hourglass && !bot.mission && !bot.bag)
+    {
+        const auto cohort = botCohort(bot);
+        const bool leads  = PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar;
+        if (leads && PChar->status == xi::Status::Normal && PChar->PAI != nullptr && !PChar->isDead() && !PChar->PAI->IsEngaged() && !PChar->isInEvent() && !charZoning(PChar) &&
+            !eventZone(PChar->getZone()) && !cohortGathered(cohort, PChar->getZone()))
+        {
+            if (const auto place = cohortLoginPlace(cohort))
+            {
+                travel(PChar, place->zone, place->pos, "home");
+                return;
+            }
+        }
+    }
+
     if (!company.player && !keyGather && holdGather && gathering != nullptr && PChar->getZone() == gathering->zone)
     {
         // The leader holds the spot they started at. Everyone else follows them there. Resting already returned above.
@@ -15931,10 +15980,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (keyGather && !company.player && dynamisOn() && hasPrismaticHourglass(bot) && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
              PChar->PParty->m_PAlliance != nullptr && PChar->PParty->m_PAlliance->getMainParty() == PChar->PParty &&
-             (PChar->loc.zone == nullptr || !dynamisZone(PChar->getZone())))
+             (PChar->loc.zone == nullptr || !dynamisZone(PChar->getZone())) &&
+             (!eventScheduleOn() || eventRunning(botCohort(bot), "dynamis")))
     {
         // No real player inside yet. The hourglass holder opens the markings; the others follow once that leader is in.
         approachDynamis(bot, packets, PChar, PChar, tick);
+    }
+    else if (keyGather && !company.player && eventScheduleOn() && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
+             PChar->PParty->m_PAlliance != nullptr && PChar->PParty->m_PAlliance->getMainParty() == PChar->PParty)
+    {
+        keyEventEntrance(bot, PChar);
     }
     else if (!company.player && !keyGather && !haremHunt && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && (campSpot(PChar) || partyReady(PChar)) && autoCamp(PChar, bot.withPlayer))
     {

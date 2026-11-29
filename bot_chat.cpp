@@ -1470,7 +1470,9 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
     std::string wire = reply.text;
     if (jpBotsOn() && bot.jpBot)
     {
-        if (reply.text != "jp only" && !containsJapanese(reply.text))
+        // The event line is the one other ASCII sentence, so a player can read the night.
+        const bool eventLine = reply.canned && (reply.text.find("meet in") != std::string::npos || reply.text.find("Nothing on the schedule") != std::string::npos);
+        if (reply.text != "jp only" && !eventLine && !containsJapanese(reply.text))
         {
             return false;
         }
@@ -1716,6 +1718,58 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         if (isBroadcast(kind) && (botNames.contains(from) || (PSender != nullptr && isPoolChar(PSender->id))))
         {
             continue;
+        }
+
+        // The next event, in plain words. Linkshell members and anyone who asks a bot in that group.
+        if (eventScheduleOn() && PSender != nullptr && !isPoolChar(PSender->id) && eventAsk(listeners.front().heard.text))
+        {
+            uint8 cohort = 0;
+            if (isGroup(kind))
+            {
+                if (wearsKeystone(PSender))
+                {
+                    cohort = 1;
+                }
+                else if (wearsYamato(PSender))
+                {
+                    cohort = 2;
+                }
+                else if (wearsFamiglia(PSender))
+                {
+                    cohort = 3;
+                }
+                else if (wearsHarem(PSender))
+                {
+                    cohort = 4;
+                }
+            }
+            const Listener* who = nullptr;
+            for (const auto& listener : listeners)
+            {
+                const auto theirs = botCohort(*listener.bot);
+                if (theirs == 0)
+                {
+                    continue;
+                }
+                const bool asked = isTell(kind) || mentions(listeners.front().heard.text, listener.bot->name);
+                if (cohort == 0 && asked)
+                {
+                    cohort = theirs;
+                }
+                if (cohort != 0 && theirs == cohort && (who == nullptr || asked))
+                {
+                    who = &listener;
+                }
+            }
+            // A shout with no name is not one group's question. The pearl, a tell, or the named bot decides.
+            if (who != nullptr && cohort != 0)
+            {
+                if (const auto line = eventNextLine(cohort); !line.empty())
+                {
+                    eventReply(*who->bot, kind, from, line);
+                    continue;
+                }
+            }
         }
 
         // A real player who asked a JP bot to join, in Japanese, is JP-ok for 30 minutes.
@@ -3104,6 +3158,16 @@ auto jpOk(const uint32 charId) -> bool
         return false;
     }
     return true;
+}
+
+void eventReply(const Bot& bot, const uint8 kind, const std::string& to, const std::string& text)
+{
+    if (text.empty())
+    {
+        return;
+    }
+    std::lock_guard lock(shared.mutex);
+    shared.replies.push_back(Reply{ bot.charId, kind, isTell(kind) ? to : std::string{}, text, timer::now(), false, true });
 }
 
 void replyJpOnly(const Bot& bot, const uint8 kind, const std::string& to)

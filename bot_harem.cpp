@@ -12,6 +12,7 @@
 #include "common/earth_time.h"
 #include "common/logging.h"
 #include "common/timer.h"
+#include "common/utils.h"
 #include "common/vana_time.h"
 
 #include "map/ai/ai_container.h"
@@ -63,6 +64,7 @@ struct Hunt
     bool              going{};
     bool              logged{}; // the hunt line was printed; the walk itself repeats every tick
     bool              allied{};
+    bool              camp{}; // HNM_CAMP: one party, no alliance, and they leave if a player is waiting
     bool              sawNm{};
     uint32            focusId{};
     timer::time_point goAt{};
@@ -1034,7 +1036,58 @@ auto pickWhy(const int hoursN, const int zoneN, const int spotN, const int claim
     return why;
 }
 
-auto pickIndex(CCharEntity* PChar, const uint32 leader) -> PickResult
+// A real player standing on the pop. Claim is separate; this is someone waiting for it.
+auto withTheLeader(CCharEntity* leader, CCharEntity* other) -> bool
+{
+    if (leader == nullptr || other == nullptr)
+    {
+        return false;
+    }
+    if (other == leader)
+    {
+        return true;
+    }
+    if (leader->PParty == nullptr || other->PParty == nullptr)
+    {
+        return false;
+    }
+    if (other->PParty == leader->PParty)
+    {
+        return true;
+    }
+    auto* leadAlliance  = leader->PParty->m_PAlliance;
+    auto* otherAlliance = other->PParty->m_PAlliance;
+    return leadAlliance != nullptr && leadAlliance == otherAlliance;
+}
+
+// A real player standing on the pop, and not one the crew already brought. Claim is separate.
+auto playerNearSpot(const harem::Nm& nm, const position_t& spot, CCharEntity* leader) -> bool
+{
+    if (!spotReal(spot))
+    {
+        return false;
+    }
+    auto* zone = zoneutils::GetZone(static_cast<xi::ZoneId>(nm.zone));
+    if (zone == nullptr)
+    {
+        return false;
+    }
+    bool near = false;
+    zone->ForEachChar([&](CCharEntity* other)
+                      {
+                          if (near || other == nullptr || other->PAI == nullptr || isPoolChar(other->id) || withTheLeader(leader, other) || other->isDead() || other->status != xi::Status::Normal)
+                          {
+                              return;
+                          }
+                          if (distance(other->loc.p, spot) <= 40.0f)
+                          {
+                              near = true;
+                          }
+                      });
+    return near;
+}
+
+auto pickIndex(CCharEntity* PChar, const uint32 leader, const bool kingsOnly) -> PickResult
 {
     const int avg = averageOf(PChar);
     std::optional<uint16> field;
@@ -1063,6 +1116,11 @@ auto pickIndex(CCharEntity* PChar, const uint32 leader) -> PickResult
                 ++wakeN;
                 continue;
             }
+        }
+        // Off a hunt night the only start is a king whose window is open.
+        if (kingsOnly && nm.kind != 2)
+        {
+            continue;
         }
         if (!hoursOpen(nm))
         {
@@ -1098,6 +1156,12 @@ auto pickIndex(CCharEntity* PChar, const uint32 leader) -> PickResult
         }
         if (nm.kind == 2)
         {
+            // HNM_CAMP leaves a window a real player is already standing on.
+            if ((kingsOnly || hnmCampOn()) && playerNearSpot(nm, sight.spot, PChar))
+            {
+                ++claimN;
+                continue;
+            }
             if (kingDue(nm, sight))
             {
                 return PickResult{ i, nullptr };
@@ -1463,6 +1527,28 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         }
     }
 
+    // Off the hunt night there is no new NM. HNM_CAMP is the one exception, and it is kings only.
+    const bool schedule = eventScheduleOn();
+    const bool night    = schedule && eventRunning(4, "nm") && eventAttends(bot.charId, 4);
+    // The half hour before a hunt is a meet in Jeuno, not a king camp.
+    const bool kings    = schedule && hnmCampOn() && !eventWindow(4, "nm");
+    if (schedule && !night)
+    {
+        // HNM_CAMP stays up after the hunt night. A field NM picked during the slot does not.
+        if (const auto it = hunts.find(bot.charId); it != hunts.end() && it->second.index < harem::kNms.size())
+        {
+            const bool keepCamp = kings && it->second.camp && harem::kNms[it->second.index].kind == 2;
+            if (!keepCamp)
+            {
+                release(bot.charId, false);
+            }
+        }
+        if (!kings)
+        {
+            return false;
+        }
+    }
+
     auto& hunt = hunts[bot.charId];
     if (hunt.index >= harem::kNms.size())
     {
@@ -1491,12 +1577,13 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         if (due)
         {
             at = tick + std::chrono::seconds(3);
-            const auto picked = pickIndex(PChar, bot.charId);
+            const auto picked = pickIndex(PChar, bot.charId, kings);
             if (picked.index)
             {
                 hunt           = Hunt{};
                 noteAsks();
                 hunt.index     = *picked.index;
+                hunt.camp      = kings;
                 hunt.deadline  = timer::now() + kSoon + kHuntMargin;
                 held[harem::kNms[*picked.index].name] = bot.charId;
                 const auto sight = sightOf(PChar, harem::kNms[*picked.index]);
@@ -1538,6 +1625,12 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
 
     const auto& nm = harem::kNms[hunt.index];
     const auto sight = sightOf(PChar, nm);
+    if (hunt.camp && (sight.claimed || playerNearSpot(nm, sight.placed ? sight.spot : hunt.spot, PChar)))
+    {
+        ShowInfoFmt("bots: harem {} leaves {} (a player is camping)", bot.name, nm.name);
+        release(bot.charId, false);
+        return false;
+    }
     if (sight.claimed || !hoursOpen(nm))
     {
         release(bot.charId, false);
@@ -1579,7 +1672,7 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         rec->atCamp  = PChar->getZone() == rec->zone;
     }
 
-    if (nm.kind != 0 && !hunt.allied && allianceOn())
+    if (nm.kind != 0 && !hunt.allied && !hunt.camp && allianceOn())
     {
         hunt.allied = true;
         int sent    = 0;
@@ -1634,6 +1727,10 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                                                           {
                                                               return;
                                                           }
+                                                          if (eventScheduleOn() && !eventAttends(other->id, 4))
+                                                          {
+                                                              return;
+                                                          }
                                                           sendAllianceInvite(bot, packets, other->id, other->targid);
                                                           ShowInfoFmt("bots: harem alliance {} invites {}", bot.name, other->getName());
                                                           ++sent;
@@ -1644,7 +1741,14 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     if (hunt.going && !hunt.logged)
     {
         hunt.logged = true;
-        ShowInfoFmt("bots: harem {} hunts {} in {}", bot.name, nm.name, nm.zoneName);
+        if (hunt.camp)
+        {
+            ShowInfoFmt("bots: harem {} camps {} (window open)", bot.name, nm.name);
+        }
+        else
+        {
+            ShowInfoFmt("bots: harem {} hunts {} in {}", bot.name, nm.name, nm.zoneName);
+        }
     }
 
     if (PChar->getZone() != static_cast<xi::ZoneId>(nm.zone))

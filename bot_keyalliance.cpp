@@ -118,7 +118,7 @@ auto prefer(Bot* const current, Bot& candidate) -> Bot*
 auto partyAtEndgame(const CParty* PParty) -> bool;
 
 // Prismatic Hourglass while DYNAMIS is on, otherwise a Sky or Sea pop item while that switch is on.
-auto entryHolder(const uint8 cohort, std::vector<Bot>& online) -> Bot*
+auto entryHolder(const uint8 cohort, std::vector<Bot>& online, const char* want) -> Bot*
 {
     Bot* glass = nullptr;
     Bot* sky   = nullptr;
@@ -140,15 +140,21 @@ auto entryHolder(const uint8 cohort, std::vector<Bot>& online) -> Bot*
         {
             continue;
         }
-        if (dynamisOn() && hasPrismaticHourglass(bot))
+        // A scheduled night keeps the members who sat it out, and only the item that night uses.
+        if (eventScheduleOn() && !eventAttends(bot.charId, cohort))
+        {
+            continue;
+        }
+        const bool any = want == nullptr;
+        if (dynamisOn() && hasPrismaticHourglass(bot) && (any || std::strcmp(want, "dynamis") == 0))
         {
             glass = prefer(glass, bot);
         }
-        if (skyOn() && holdsAny(PChar, kSkyItems))
+        if (skyOn() && holdsAny(PChar, kSkyItems) && (any || std::strcmp(want, "sky") == 0))
         {
             sky = prefer(sky, bot);
         }
-        if (seaOn() && holdsAny(PChar, kSeaItems))
+        if (seaOn() && holdsAny(PChar, kSeaItems) && (any || std::strcmp(want, "sea") == 0))
         {
             sea = prefer(sea, bot);
         }
@@ -402,7 +408,9 @@ auto endRuns(const uint8 cohort, std::vector<Bot>& online, PacketSystem& packets
         }
         const bool runOver = run.sawDynamis && !seen.inDynamis && !seen.status;
         const bool idle    = !run.sawEvent && idleMin > 0 && tick - run.since >= std::chrono::minutes(idleMin);
-        if (runOver || idle)
+        // A scheduled slot is longer than the idle break. The clock starts again once the slot is over.
+        const bool scheduled = eventScheduleOn() && eventSlotOpen(cohort);
+        if (runOver || (idle && !scheduled))
         {
             dissolve(cohort, snap.leaders, packets, id);
             runs.erase(id);
@@ -501,6 +509,10 @@ void formAlliance(const uint8 cohort, Bot& holder, std::vector<Bot>& online, Pac
         {
             continue;
         }
+        if (eventScheduleOn() && !eventAttends(bot.charId, cohort))
+        {
+            continue;
+        }
         auto* POther = bot.entity();
         if (POther == nullptr || charZoning(POther) || POther->PParty == nullptr || POther->PParty->GetLeader() != POther || POther->PParty->m_PAlliance != nullptr || bot.mission)
         {
@@ -561,6 +573,53 @@ void formAlliance(const uint8 cohort, Bot& holder, std::vector<Bot>& online, Pac
     }
 }
 
+// The slot is over and nobody is in the zone. Parties stay; the alliance does not.
+void closeOutside(const uint8 cohort, std::vector<Bot>& online, PacketSystem& packets)
+{
+    if (cohort >= std::size(gRuns))
+    {
+        return;
+    }
+    struct Snap
+    {
+        CAlliance*        alliance{};
+        std::vector<Bot*> leaders;
+    };
+    std::map<uint32, Snap> snaps;
+    for (auto& bot : online)
+    {
+        if (botCohort(bot) != cohort || bot.leaving)
+        {
+            continue;
+        }
+        auto* PChar = bot.entity();
+        if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || PChar->PParty->m_PAlliance == nullptr)
+        {
+            continue;
+        }
+        auto* PAlliance = PChar->PParty->m_PAlliance;
+        auto* PMain     = PAlliance->getMainParty();
+        auto* PLead     = PMain != nullptr ? dynamic_cast<CCharEntity*>(PMain->GetLeader()) : nullptr;
+        if (PLead == nullptr || !isPoolChar(PLead->id) || poolCohort(PLead->id) != cohort)
+        {
+            continue;
+        }
+        auto& snap    = snaps[PAlliance->m_AllianceID];
+        snap.alliance = PAlliance;
+        snap.leaders.push_back(&bot);
+    }
+    for (auto& [id, snap] : snaps)
+    {
+        const auto seen = viewAlliance(snap.alliance);
+        if (seen.real || seen.inEvent)
+        {
+            continue;
+        }
+        dissolve(cohort, snap.leaders, packets, id);
+        gRuns[cohort].erase(id);
+    }
+}
+
 void cohortPass(const uint8 cohort, std::vector<Bot>& online, PacketSystem& packets, const timer::time_point tick)
 {
     // gClock is Keystone, Yamato, and Famiglia. Cohort 4 hunts NMs and must not walk Sky, Sea, or Dynamis.
@@ -577,12 +636,28 @@ void cohortPass(const uint8 cohort, std::vector<Bot>& online, PacketSystem& pack
     clock.next         = tick + std::chrono::minutes(minutes);
 
     const bool ended = endRuns(cohort, online, packets, tick);
+    // Off the slot, a bot alliance that never reached the zone comes apart. One a real player
+    // is in, or one still inside the zone, is left to finish.
+    if (eventScheduleOn() && !eventSlotOpen(cohort))
+    {
+        closeOutside(cohort, online, packets);
+        return;
+    }
     // Entering Sky, Sea, or Dynamis waits until six of this cohort are at 75. Parties, missions, and camps still run.
     if (endgameWakeOn() && !endgameDutyReady(cohort, "alliance", kEndgameLevel))
     {
         return;
     }
-    auto*      holder = entryHolder(cohort, online);
+    const char* want = nullptr;
+    if (eventScheduleOn())
+    {
+        want = eventKindWord(cohort);
+        if (want == nullptr || (std::strcmp(want, "sky") != 0 && std::strcmp(want, "sea") != 0 && std::strcmp(want, "dynamis") != 0))
+        {
+            return;
+        }
+    }
+    auto* holder = entryHolder(cohort, online, want);
     if (holder == nullptr)
     {
         if (clock.waited == timer::time_point{} || tick - clock.waited >= std::chrono::hours(1))
@@ -601,6 +676,59 @@ void cohortPass(const uint8 cohort, std::vector<Bot>& online, PacketSystem& pack
 }
 
 } // namespace
+
+auto skyZoneHere(const xi::ZoneId zone) -> bool
+{
+    return zone == xi::ZoneId::HallOfTheGods || zone == xi::ZoneId::RuaunGardens || zone == xi::ZoneId::TheShrineOfRuavitau;
+}
+
+auto seaZoneHere(const xi::ZoneId zone) -> bool
+{
+    return zone == xi::ZoneId::Altaieu || zone == xi::ZoneId::GrandPalaceOfHuxzoi || zone == xi::ZoneId::TheGardenOfRuhmet;
+}
+
+// Scheduled sky and sea. Dynamis still walks to the Trail Markings. The spots are where a player
+// arrives: Hall of the Gods onZoneIn, and Al'Taieu home point 1. Off the slot this is not called.
+void keyEventEntrance(Bot& bot, CCharEntity* PChar)
+{
+    if (!eventScheduleOn() || PChar == nullptr || PChar->PAI == nullptr || PChar->isDead() || PChar->isInEvent() || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
+    {
+        return;
+    }
+    const auto cohort = botCohort(bot);
+    xi::ZoneId dest{};
+    position_t at{};
+    const char* kind = nullptr;
+    const char* where = nullptr;
+    if (eventRunning(cohort, "sky") && skyOn() && holdsAny(PChar, kSkyItems) && !skyZoneHere(PChar->getZone()))
+    {
+        // scripts/zones/Hall_of_the_Gods/Zone.lua onZoneIn, the repaired arrival.
+        dest  = xi::ZoneId::HallOfTheGods;
+        at    = { -0.011f, -1.848f, -176.133f, 0, 192 };
+        kind  = "sky";
+        where = "Hall of the Gods";
+    }
+    else if (eventRunning(cohort, "sea") && seaOn() && holdsAny(PChar, kSeaItems) && !seaZoneHere(PChar->getZone()))
+    {
+        // scripts/zones/AlTaieu/npcs/HomePoint#1.lua !pos 7 0 709 33
+        dest  = xi::ZoneId::Altaieu;
+        at    = { 7.0f, 0.0f, 709.0f, 0, 0 };
+        kind  = "sea";
+        where = "Al'Taieu";
+    }
+    else
+    {
+        return;
+    }
+    static std::map<uint32, uint16> headed;
+    const auto id = static_cast<uint16>(dest);
+    if (headed[bot.charId] != id)
+    {
+        headed[bot.charId] = id;
+        ShowInfoFmt("bots: {} heads to {} for {}", bot.name, where, kind);
+    }
+    travel(PChar, dest, at, kind);
+}
 
 auto hasPrismaticHourglass(const Bot& bot) -> bool
 {
