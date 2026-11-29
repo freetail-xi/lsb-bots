@@ -351,6 +351,59 @@ auto mobTargetsChar(CCharEntity* PChar, const float within) -> bool
     return distance(PChar->loc.p, it->second) < within;
 }
 
+// A real player in this party, loaded on this process. Same zone wins over one elsewhere.
+// A member with no AI is skipped: isDead() reads it.
+// Outside the anonymous namespace so party chat can describe the same choice think() makes.
+auto realMemberLoaded(const CCharEntity* PChar) -> CCharEntity*
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return nullptr;
+    }
+    CCharEntity* POtherZone = nullptr;
+    for (auto* PMember : PChar->PParty->members)
+    {
+        if (PMember == nullptr || PMember == PChar || PMember->objtype != TYPE_PC || isPoolChar(PMember->id) || PMember->PAI == nullptr || PMember->isDead())
+        {
+            continue;
+        }
+        auto* PPlayer = dynamic_cast<CCharEntity*>(PMember);
+        if (PPlayer == nullptr || PPlayer->loc.zone == nullptr || PPlayer->status != xi::Status::Normal)
+        {
+            continue;
+        }
+        if (PChar->loc.zone != nullptr && PPlayer->getZone() == PChar->getZone())
+        {
+            return PPlayer;
+        }
+        if (POtherZone == nullptr)
+        {
+            POtherZone = PPlayer;
+        }
+    }
+    return POtherZone;
+}
+
+// A real player still standing in this zone, including one who is dead or in a cutscene.
+// Those are not a follow target, and the party does not walk off and leave them.
+auto realMemberInZone(const CCharEntity* PChar) -> CCharEntity*
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->loc.zone == nullptr)
+    {
+        return nullptr;
+    }
+    for (auto* PMember : PChar->PParty->members)
+    {
+        if (PMember == nullptr || PMember == PChar || PMember->objtype != TYPE_PC || isPoolChar(PMember->id) || PMember->loc.zone == nullptr ||
+            PMember->getZone() != PChar->getZone())
+        {
+            continue;
+        }
+        return dynamic_cast<CCharEntity*>(PMember);
+    }
+    return nullptr;
+}
+
 namespace
 {
 
@@ -796,6 +849,44 @@ auto inParty(const CCharEntity* PChar, const CBattleEntity* PEntity) -> bool
     return PEntity->objtype == TYPE_TRUST && PEntity->PMaster != nullptr && PEntity->PMaster->PParty == PChar->PParty;
 }
 
+// The mob a real party member is already engaged on, in this zone. The first one in the member list.
+auto realMemberTarget(const CCharEntity* PChar) -> CBattleEntity*
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->loc.zone == nullptr)
+    {
+        return nullptr;
+    }
+    for (auto* PMember : PChar->PParty->members)
+    {
+        if (PMember == nullptr || PMember == PChar || PMember->objtype != TYPE_PC || isPoolChar(PMember->id) || PMember->PAI == nullptr ||
+            PMember->isDead() || PMember->getZone() != PChar->getZone() || !PMember->PAI->IsEngaged())
+        {
+            continue;
+        }
+        auto* PMob = PMember->GetBattleTarget();
+        if (PMob != nullptr && PMob->objtype == TYPE_MOB && PMob->PAI != nullptr && !PMob->isDead() && PMob->getZone() == PChar->getZone())
+        {
+            return PMob;
+        }
+    }
+    return nullptr;
+}
+
+// This mob is the party's fight: it is already swinging at someone in the party, or a real member is engaged on it.
+auto partyFight(const CCharEntity* PChar, const CBattleEntity* PTarget) -> bool
+{
+    if (PTarget == nullptr)
+    {
+        return false;
+    }
+    if (inParty(PChar, PTarget->GetBattleTarget()))
+    {
+        return true;
+    }
+    const auto* PReal = realMemberTarget(PChar);
+    return PReal != nullptr && PReal == PTarget;
+}
+
 // The leader's target, or else the nearest mob attacking anyone in the party.
 // A solo who is idle and not under attack has already returned. Everyone else still scans:
 // a mob on a party member is not this bot's own hate list.
@@ -817,6 +908,16 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
     if (eventFight)
     {
         bot.focusTarget = 0;
+    }
+    // A real member's engage is the fight, whoever is leading. A hunt focus must not beat it.
+    if (!eventFight)
+    {
+        // An attack order on another mob (focusTarget) stays: the player asked for it. A Harem hunt's
+        // focus is cleared before this when a player is in the party.
+        if (auto* PReal = realMemberTarget(PChar); PReal != nullptr && valid(PReal) && (bot.focusTarget == 0 || bot.focusTarget == PReal->id))
+        {
+            return PReal;
+        }
     }
     if (bot.focusTarget != 0)
     {
@@ -13944,6 +14045,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         bot.withPlayer   = false;
         bot.playerGoneAt = {};
+        bot.playTold     = false;
     }
     else if (hasRealPlayer(PChar->PParty, botIds) || company.player)
     {
@@ -13993,6 +14095,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             bot.withPlayer   = false;
             bot.playerGoneAt = {};
+            bot.playTold     = false;
             // The alliance keeps its parties. A party that is not in one still breaks up, as before.
             const bool allied = allianceOn() && PChar->PParty != nullptr && PChar->PParty->m_PAlliance != nullptr;
             if (allied)
@@ -14870,6 +14973,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     checks.finish();
 
     tickprof::Span combat(tickprof::Part::Combat);
+    // A Harem hunt's focus would walk the leader onto the NM instead of the player's target.
+    // Drop that id only. An attack order on a different mob stays.
+    if (bot.haremBot && bot.withPlayer)
+    {
+        if (const auto focus = haremFocus(bot.charId); focus != 0 && bot.focusTarget == focus)
+        {
+            bot.focusTarget = 0;
+        }
+    }
     auto* PTarget = combatTarget(bot, PChar, partner(PChar, bot.assistId, PLeader));
     // Inside an allowed event zone the alliance walk picked the mob a real member is already fighting. Without one,
     // PTarget is only combatTarget's self-defence pick (a mob already attacking this party); nothing new is started.
@@ -14940,7 +15052,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         const bool capped  = tick >= bot.returnUntil;
         // A wipe-return stops when a real player is in the party. A head-out they asked for, or a full party, keeps going.
         // An alliance with a real player does not keep walking to a camp: that leader is followed instead.
-        if (capped || arrived || (bot.withPlayer && !bot.headingOut) || company.player || keyGather || !bot.returnCamp)
+        // A Harem party with a real player drops a hunt head-out too. That leader follows the player,
+        // the same way an alliance leader follows the player instead of walking to a camp.
+        if (capped || arrived || (bot.withPlayer && !bot.headingOut) || company.player || keyGather || (bot.haremBot && bot.withPlayer && !bot.headingOut) || !bot.returnCamp)
         {
             if (capped && !arrived && !bot.withPlayer && bot.returnCamp)
             {
@@ -15068,19 +15182,23 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     tickprof::Span cohortSteer(tickprof::Part::Cohort);
-    const bool haremHunt = haremNmOn() && bot.haremBot && PChar->PParty != nullptr;
+    // The NM hunt is for an all-bot Harem party. A real player in the party (or the alliance, which
+    // sets withPlayer) plays with that player: assist, camp if one is set, otherwise follow.
+    const bool haremHunt = haremNmOn() && bot.haremBot && PChar->PParty != nullptr && !bot.withPlayer;
     // The camp walks also skip the tick PParty is dropped. haremHunt is false then, and a
     // leftover headingOut would walk the old camp. A hunt, or a party row in the zone-in
     // window, is enough. A stale row outside that window is not.
-    const bool haremCamp = haremHunt || (haremNmOn() && bot.haremBot && (haremLeading(bot.charId) || (partyGapOpen(bot.charId) && partyRowRecent(bot.charId))));
-    // Same test the idle stand uses: a mob already attacking someone in the party is fought, not walked away from.
-    const bool haremAttacked = PTarget != nullptr && inParty(PChar, PTarget->GetBattleTarget());
+    // A player in the party does not keep those walks. The leader follows instead.
+    const bool haremCamp = !bot.withPlayer && (haremHunt || (haremNmOn() && bot.haremBot && (haremLeading(bot.charId) || (partyGapOpen(bot.charId) && partyRowRecent(bot.charId)))));
+    // A mob already on the party, or the mob a real member just engaged. Fought, not walked away from.
+    const bool haremAttacked = partyFight(PChar, PTarget);
     if (ownMove && haremHunt && PChar->PParty->GetLeader() == PChar && haremSteer(bot, packets, PChar, tick, haremAttacked))
     {
         return;
     }
     cohortSteer.finish();
 
+    // A Harem party with a real player runs ordinary camps like a pool party (the NM hunt is off above).
     if (ownMove && !bot.citizen && !company.player && !keyGather && !missionHolds && !haremHunt)
     {
         joinOuting(bot, PChar, botIds, tick);
@@ -15105,10 +15223,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Still in the wrong zone for the party being built, or for the camp it is recruiting at. Zone, then walk.
     // Never while walking out or back (returnUntil set): startHeadOut has already set rec->zone to the camp's,
     // and the walk is the point. Only a walk that hit its cap, or a recruit from elsewhere, is zoned.
-    if (const auto* rec = recruitFor(PChar); ownMove && !missionHolds && !company.player && !keyGather && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
+    // A Harem party with a real player is not yanked to the NM recruit zone. That zone is the hunt's,
+    // and zoning away skips the player's fight. partyFight is a mob the player engaged that has not swung yet.
+    if (const auto* rec = recruitFor(PChar); ownMove && !missionHolds && !company.player && !keyGather && !(bot.haremBot && bot.withPlayer) && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
                                              !(bot.gather && bot.gather->waiting) && PChar->status == xi::Status::Normal)
     {
-        const bool attacked = PTarget != nullptr && PTarget->GetBattleTarget() == PChar;
+        const bool attacked = partyFight(PChar, PTarget);
         if (!attacked && (PChar->PAI == nullptr || !PChar->PAI->IsEngaged()))
         {
             if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
@@ -15172,8 +15292,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     // A mob on this bot or its party, or a fight already going. The walked trips below skip this tick
     // so the fight further down can run. The recruit yank uses the same idea.
-    const bool walkYield = (PTarget != nullptr && inParty(PChar, PTarget->GetBattleTarget())) ||
-                           (PChar->PAI != nullptr && PChar->PAI->IsEngaged());
+    const bool walkYield = partyFight(PChar, PTarget) || (PChar->PAI != nullptr && PChar->PAI->IsEngaged());
     // Set when a walk above the idle stand was skipped for that fight. The stand would otherwise
     // clear the path and return before the fight, which is what the walk used to do.
     bool walkFight = false;
@@ -15359,7 +15478,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A starter walk is exempt for the same reason. Inside the goal zone the route is already finished, so toStarter counts.
     if (ownMove && !virtueBack && !active && !keyGather && !holdGather && !bot.partyMeet && !haremHunt && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
         bot.bagSeek == 0 && !citizenTripActive(bot.charId) && !bot.toStarter && !routeNamed(bot.charId, "starter") &&
-        !walkFight && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
+        !walkFight && !partyFight(PChar, PTarget) && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
     {
         standIdle();
         return;
@@ -15891,7 +16010,78 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    if (!company.player && !keyGather && holdGather && gathering != nullptr && PChar->getZone() == gathering->zone)
+    // Harem NM hunt does not run with a real player in the party. autoCamp refuses withPlayer, so
+    // there is no new camp. A camp already set is the normal party camp. Otherwise the party
+    // follows that player. An alliance already follows its main leader further down.
+    // A help call still owns the tick. A short drop off the member list is a zone: stand, and
+    // drop the hunt path so it does not keep walking. A player who is here but dead or in a
+    // cutscene is stayed with. The band camp is only when that player is not in this zone.
+    if (bot.haremBot && bot.withPlayer && !company.player && bot.helpMob == 0 && PChar->PParty != nullptr)
+    {
+        const bool leader = PChar->PParty->GetLeader() == PChar;
+        const auto standHere = [&]()
+        {
+            if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+            {
+                PChar->PAI->PathFind->Clear();
+            }
+        };
+        // Told to stay: stand. The generic leader branch below would otherwise roam or start a trip.
+        if (bot.stay)
+        {
+            standHere();
+            return;
+        }
+        if (const auto camp = campSpot(PChar))
+        {
+            if (leader && distance(PChar->loc.p, *camp) > kCampSpread)
+            {
+                stepNearCamp(PChar, *camp, tick);
+            }
+            else if (leader)
+            {
+                standHere();
+            }
+            if (leader)
+            {
+                return;
+            }
+        }
+        else if (auto* PPlayer = realMemberLoaded(PChar); PPlayer != nullptr)
+        {
+            if (leader && !bot.playTold)
+            {
+                bot.playTold = true;
+                ShowInfoFmt("bots: {} follows {} (no hunt, no camp)", bot.name, PPlayer->getName());
+            }
+            follow(PChar, PPlayer, tick, &packets);
+            return;
+        }
+        else if (leader && realMemberInZone(PChar) != nullptr)
+        {
+            if (!bot.playTold)
+            {
+                bot.playTold = true;
+                ShowInfoFmt("bots: {} stays with the player (no hunt, no camp)", bot.name);
+            }
+            standHere();
+            return;
+        }
+        else if (leader && bot.playerGoneAt != timer::time_point{} && tick - bot.playerGoneAt < kPlayerGoneGrace)
+        {
+            standHere();
+            return;
+        }
+        else if (leader)
+        {
+            // The player is in the party but not loaded here (zoning, another map, a cutscene elsewhere).
+            // Wait for them. Walking the party to town would be wrong the moment they zone back in.
+            standHere();
+            return;
+        }
+    }
+
+    if (!company.player && !keyGather && holdGather && !(bot.haremBot && bot.withPlayer) && gathering != nullptr && PChar->getZone() == gathering->zone)
     {
         // The leader holds the spot they started at. Everyone else follows them there. Resting already returned above.
         if (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar)

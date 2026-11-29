@@ -1218,6 +1218,16 @@ auto haremLeading(const uint32 charId) -> bool
     return it != hunts.end() && it->second.index < harem::kNms.size();
 }
 
+auto haremFocus(const uint32 charId) -> uint32
+{
+    const auto it = hunts.find(charId);
+    if (it == hunts.end() || it->second.index >= harem::kNms.size())
+    {
+        return 0;
+    }
+    return it->second.focusId;
+}
+
 void haremTick(sol::state& lua, const timer::time_point tick)
 {
     if (!haremNmOn())
