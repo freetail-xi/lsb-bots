@@ -1949,7 +1949,17 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
 {
     // Party members and an alliance following its main leader both come through here.
     tickprof::Span party(tickprof::Part::Party);
-    if (PLeader == nullptr || PLeader->loc.zone == nullptr || PLeader->status != xi::Status::Normal || PLeader->inMogHouse())
+    if (PLeader == nullptr || PLeader->loc.zone == nullptr || PLeader->inMogHouse())
+    {
+        return;
+    }
+    // A dead real player, same zone: raiseErrand walks to cast range. A dead pool bot is still closed on,
+    // so the in-range raise in act() can land. Another zone keeps the travel below; that walk is PF's.
+    if (PLeader->PAI != nullptr && PLeader->isDead() && !isPoolChar(PLeader->id) && PLeader->getZone() == PChar->getZone())
+    {
+        return;
+    }
+    if (PLeader->status != xi::Status::Normal)
     {
         return;
     }
@@ -16079,6 +16089,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             watchCampLevel(bot, PChar, botIds, tick);
         }
         startHeadOut(bot, PChar, botIds, tick);
+    }
+
+    // A dead real party member, same zone, before follow, camp, or a trip home. PF uses this same helper.
+    if (!bot.citizen && raiseErrand(bot, packets, tick))
+    {
+        return;
     }
 
     // A band of 10 or higher that is standing in a starter zone, a nation's city, or anywhere else

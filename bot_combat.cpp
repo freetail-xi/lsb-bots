@@ -3339,6 +3339,227 @@ auto deadToRaise(CCharEntity* PChar) -> CCharEntity*
     return nullptr;
 }
 
+namespace
+{
+
+constexpr float kRaiseClose = 17.0f; // still inside the 20-yalm cast; about 20 yalms away still walks
+constexpr float kRaiseStop  = 15.0f; // where the walk stops, so the cast is not on the edge
+constexpr float kCampEdge   = 8.0f;  // farther than this from the camp spot is outside camp
+constexpr uint32 kGoRaiseKey = 0xA1000;
+constexpr uint32 kRaiseTryKey = 0xA2000; // one Raise per corpse per 2 minutes: a declined raise is not re-cast every recast
+
+auto knowsTractor(CBattleEntity* PCaster) -> bool
+{
+    return PCaster->PAI != nullptr && !PCaster->isDead() && spell::CanUseSpell(PCaster, SpellID::Tractor);
+}
+
+// MP for the spell, and not silenced. canRaise is only "this job can learn it".
+auto affordSpell(CBattleEntity* PCaster, const SpellID id) -> bool
+{
+    const auto* PSpell = spell::GetSpell(id);
+    return PSpell != nullptr && !PCaster->StatusEffectContainer->HasStatusEffect(StatusEffect::Silence) &&
+           spell::CanUseSpell(PCaster, id) && PCaster->health.mp >= PSpell->getMPCost();
+}
+
+auto affordRaise(CBattleEntity* PCaster) -> bool
+{
+    return PCaster->PAI != nullptr && !PCaster->isDead() && (affordSpell(PCaster, SpellID::Raise) || affordSpell(PCaster, SpellID::Raise_II));
+}
+
+// A dead real player in this party, same zone, with no raise or tractor menu up.
+auto partyCorpse(CCharEntity* PChar) -> CCharEntity*
+{
+    if (PChar->PParty == nullptr)
+    {
+        return nullptr;
+    }
+    for (auto* PMember : PChar->PParty->members)
+    {
+        if (PMember == PChar || PMember->objtype != TYPE_PC || PMember->PAI == nullptr)
+        {
+            continue;
+        }
+        auto* POther = static_cast<CCharEntity*>(PMember);
+        if (isPoolChar(POther->id) || POther->getZone() != PChar->getZone() || POther->m_hasRaise != 0 || POther->m_hasTractor != 0)
+        {
+            continue;
+        }
+        // A body on the ground. isDead() is also true for status Disappear, which is a living player zoning out.
+        if (POther->health.hp <= 0 && POther->status != xi::Status::Disappear)
+        {
+            return POther;
+        }
+    }
+    return nullptr;
+}
+
+// Someone in this zone can Raise, or (outside camp) Tractor. A healer on another map does not count.
+auto partyCanRecover(CCharEntity* PChar, const bool outside) -> bool
+{
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    return std::ranges::any_of(PChar->PParty->members, [&](CBattleEntity* PMember)
+                               {
+                                   if (PMember->loc.zone == nullptr || PMember->getZone() != PChar->getZone() || PMember->PAI == nullptr)
+                                   {
+                                       return false;
+                                   }
+                                   return canRaise(PMember) || (outside && knowsTractor(PMember));
+                               });
+}
+
+auto bodyOutsideCamp(CCharEntity* PChar, CCharEntity* PDead) -> bool
+{
+    const auto camp = campSpot(PChar);
+    return camp.has_value() && distance(PDead->loc.p, *camp) > kCampEdge;
+}
+
+// Once per corpse, from one bot, when nobody here can raise or tractor.
+void sayCantRaise(Bot& bot, const uint32 deadId, const timer::time_point tick)
+{
+    static std::map<uint32, timer::time_point> said;
+    std::erase_if(said, [&](const auto& entry) { return tick - entry.second > std::chrono::minutes(10); });
+    if (said.contains(deadId))
+    {
+        return;
+    }
+    said.emplace(deadId, tick);
+    callout(bot, "can't raise", false);
+}
+
+} // namespace
+
+// Walk to a dead real party member, then Raise. Tractor when the body is outside camp and this bot
+// cannot raise (the two menus block each other, and a pending raise is the one the player needs).
+// Strangers stay on deadToRaise. The party is not disbanded and the player is not homepointed.
+auto raiseErrand(Bot& bot, PacketSystem& packets, const timer::time_point tick) -> bool
+{
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->PAI == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    auto* PDead = partyCorpse(PChar);
+    if (PDead == nullptr)
+    {
+        return false;
+    }
+
+    const bool outside = bodyOutsideCamp(PChar, PDead);
+    const bool raises  = canRaise(PChar);
+    // Raise and Tractor each set a menu the other spell refuses. A pending raise is what the player needs,
+    // so a Tractor bot waits when someone here can pay for Raise. A healer who only knows the spell, and
+    // cannot cast it (no MP, silenced), does not count: Tractor may run, and this tick is left for rest.
+    const bool raiserHere = PChar->PParty != nullptr && std::ranges::any_of(PChar->PParty->members, [&](CBattleEntity* PMember)
+                                                                           {
+                                                                               return PMember->loc.zone != nullptr && PMember->getZone() == PChar->getZone() &&
+                                                                                      affordRaise(PMember);
+                                                                           });
+    // Tractor is parked: cast from beside the body it lands nowhere useful, and an accepted tractor
+    // re-fired. Raise only for now.
+    (void)raiserHere;
+    const bool tractors    = false;
+    const bool paysRaise   = raises && affordRaise(PChar);
+    const bool paysTractor = tractors && affordSpell(PChar, SpellID::Tractor);
+    if (!raises && !tractors)
+    {
+        if (!partyCanRecover(PChar, outside))
+        {
+            sayCantRaise(bot, PDead->id, tick);
+        }
+        return false;
+    }
+
+    // Cannot put the spell out. rest() and the echo drop in act() run this tick. Do not stand them up.
+    if (!paysRaise && !paysTractor)
+    {
+        return false;
+    }
+
+    // A cast already going out (the raise, or whatever was started): hold still, don't walk over it.
+    if (!canAct(PChar))
+    {
+        if (PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        return true;
+    }
+
+    // The party is still fighting: heal and fight first, raise after. Walking off to a body mid-fight
+    // left the tank uncured.
+    if (PChar->PParty != nullptr && std::ranges::any_of(PChar->PParty->members, [&](CBattleEntity* PMember)
+                                                         {
+                                                             return PMember != nullptr && PMember != PDead && PMember->PAI != nullptr && !PMember->isDead() &&
+                                                                    PMember->loc.zone != nullptr && PMember->getZone() == PChar->getZone() && PMember->PAI->IsEngaged();
+                                                         }))
+    {
+        return false;
+    }
+    // A body this bot can't get to, or keeps failing to raise, is given up after 2 minutes; the
+    // 'can't raise' line is the honest answer then.
+    {
+        static std::map<uint64, timer::time_point> started;
+        const auto key = (static_cast<uint64>(PChar->id) << 32) | PDead->id;
+        auto&      at  = started[key];
+        if (at == timer::time_point{} || tick - at > std::chrono::minutes(10))
+        {
+            at = tick;
+        }
+        else if (tick - at > std::chrono::minutes(2))
+        {
+            return false;
+        }
+    }
+
+    if (PChar->PAI->IsEngaged())
+    {
+        disengage(bot, packets);
+    }
+    if (bot.sitting)
+    {
+        setSitting(bot, packets, false);
+    }
+
+    if (distance(PChar->loc.p, PDead->loc.p) > kRaiseClose)
+    {
+        if (throttle(bot, kGoRaiseKey, PDead->id, std::chrono::minutes(5), tick))
+        {
+            ShowInfoFmt("bots: {} goes to raise {}", PChar->getName(), PDead->getName());
+        }
+        walkTo(PChar, PDead->loc.p, kRaiseStop, tick);
+        return true;
+    }
+
+    if (PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+
+    // One Raise per corpse per 2 minutes: a player who declines (to homepoint) is not asked again every recast.
+    if (paysRaise && throttle(bot, kRaiseTryKey, PDead->id, std::chrono::minutes(2), tick) &&
+        castBest(bot, packets, { SpellID::Raise_II, SpellID::Raise }, PDead, std::chrono::seconds(8), tick))
+    {
+        ShowInfoFmt("bots: {} Raise >> {}", PChar->getName(), PDead->getName());
+        callout(bot, fmt::format("Raise >> {}", PDead->getName()), false);
+        return true;
+    }
+
+    // Outside camp, and Raise is not the spell this bot can land: pull the body to the caster.
+    // The raise menu and the tractor menu block each other, so a bot who can raise does that.
+    if (paysTractor && PDead->m_hasRaise == 0 && PDead->m_hasTractor == 0 &&
+        tryCast(bot, packets, SpellID::Tractor, PDead, std::chrono::seconds(8), tick))
+    {
+        ShowInfoFmt("bots: {} tractors {}", PChar->getName(), PDead->getName());
+        return true;
+    }
+
+    // In range and able to pay, but the spell is on recast or the 8s retry. Stay, so follow doesn't leave the body.
+    return true;
+}
+
 // How far the puller can open from: a ranged attack or Dia from casting range, Provoke a little closer; 0 for melee only.
 auto pullRange(CCharEntity* PChar) -> float
 {
@@ -3652,9 +3873,22 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
     {
         for (auto* PMember : PChar->PParty->members)
         {
-            if (PMember != PChar && PMember->isDead() && PMember->getZone() == PChar->getZone() &&
-                castBest(bot, packets, { SpellID::Raise_II, SpellID::Raise }, PMember, std::chrono::seconds(15), tick))
+            if (PMember == PChar || PMember->PAI == nullptr || !PMember->isDead() || PMember->getZone() != PChar->getZone())
             {
+                continue;
+            }
+            // A real player's corpse is raiseErrand's walk. A menu already up is not cast on again.
+            if (PMember->objtype == TYPE_PC)
+            {
+                const auto* PDown = static_cast<CCharEntity*>(PMember);
+                if (!isPoolChar(PDown->id) || PDown->m_hasRaise != 0 || PDown->m_hasTractor != 0)
+                {
+                    continue;
+                }
+            }
+            if (castBest(bot, packets, { SpellID::Raise_II, SpellID::Raise }, PMember, std::chrono::seconds(15), tick))
+            {
+                ShowInfoFmt("bots: {} Raise >> {}", PChar->getName(), PMember->getName());
                 callout(bot, fmt::format("Raise >> {}", PMember->getName()), false);
                 return true;
             }
