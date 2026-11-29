@@ -2773,11 +2773,12 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                 {
                     heard = heard || !botNames.contains(POther->getName());
                 });
-            if (heard)
+            // Starter fields, the nations' cities, and anywhere that is not this band's gathering spot or camp stay quiet.
+            if (heard && (partyStrangerZone(PChar, PChar->getZone()) || partyAtOwnCamp(PChar)))
             {
                 if (const auto quiet = quietUntil.find(bot.charId); quiet == quietUntil.end() || timer::now() >= quiet->second)
                 {
-                    auto line = lfmLine(PChar, rec->center);
+                    auto line = lfmLine(PChar, static_cast<uint8>(std::min(75, partyBandCenter(PChar))));
                     if (!line.empty())
                     {
                         std::lock_guard lock(shared.mutex);
