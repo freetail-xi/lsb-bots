@@ -2280,6 +2280,7 @@ struct Bot
     timer::time_point           nextHeadOut{};   // don't look for a camp to leave town again before this
     std::optional<Place>        partyMeet{};     // walking to this town to form a party; empty when it is not
     bool                        withPlayer{};    // its party has had a real player in it
+    bool                        playTold{};      // the no-hunt, no-camp line was said once for this stay with a player
     uint32                      playerFollowParty{}; // that real player's party; own trips dropped, walking to them until it leaves
     uint32                      playerFollowDrop{};  // mob it was already fighting at that join; dropped once, then fights again
     timer::time_point           followStallAt{};     // cross-zone follow with no zone-line hop yet; the 60s walk fallback
@@ -3177,6 +3178,7 @@ auto haremRoomWaitOver(uint32 charId) -> bool;           // that wait has reache
 void haremClearRoom(uint32 charId);
 auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, bool attacked) -> bool;
 auto haremLeading(uint32 charId) -> bool; // this leader still has a field, HNM, or king hunt
+auto haremFocus(uint32 charId) -> uint32;  // the NM this leader's hunt is aimed at, or 0. Does not change the hunt.
 
 // An active Harem HNM or king walk into `zone` that this character is on: their party or alliance
 // leader owns it, the trip is that hunt (`source` "harem"), or the trip follows that leader.
