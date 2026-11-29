@@ -15,6 +15,7 @@
 #include "common/xirand.h"
 
 #include "map/ai/ai_container.h"
+#include "map/items/transactions/player_trade.h"
 #include "map/ai/helpers/pathfind.h"
 #include "map/alliance.h"
 #include "map/enmity_container.h"
@@ -4744,10 +4745,19 @@ class BotModule : public CPPModule
                 entry->level = PChar->GetMLevel();
             }
 
-            // A trade window or a bazaar a player still has open is closed with the client's packets before the character goes.
-            if (bots::interactionsOn())
+            // A trade window a player still has open is closed before the character goes. INTERACTIONS does not gate that.
+            // The bazaar close stays on the switch.
+            // In a cutscene the client cancel is refused, and there is no next tick to retry, so close it on the server side.
+            if (PChar->isInEvent())
+            {
+                PlayerTradeTransaction::cancel(PChar);
+            }
+            else
             {
                 bots::declineTrade(bot, *packets_, PChar);
+            }
+            if (bots::interactionsOn())
+            {
                 bots::bazaarShut(bot, *packets_, PChar);
             }
 
