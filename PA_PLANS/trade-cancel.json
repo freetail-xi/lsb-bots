@@ -1,0 +1,45 @@
+{
+  "name": "trade-cancel",
+  "note": "PA-8. The runner cannot open the trade window. INTERACTIONS is off. Before the log step, the operator trades {bot} gil or any item from the client menu. The bot must cancel within a couple of seconds. Nothing moves. A second trade must not be blocked by the first. The say step checks the 'sell me' reply on its own.",
+  "vars": {
+    "me": "Ddd",
+    "bot": "Celie"
+  },
+  "steps": [
+    {
+      "name": "in a city, near the bot",
+      "do": "state",
+      "match": {
+        "zone": "Southern San d'Oria",
+        "name": "Ddd"
+      },
+      "on_fail": "stop"
+    },
+    {
+      "name": "the trade is declined",
+      "do": "server_log",
+      "expect": "bots: {bot} declines trade with {me}",
+      "timeout": 90,
+      "on_fail": "stop"
+    },
+    {
+      "name": "ask to buy",
+      "do": "run",
+      "line": "/tell {bot} sell me",
+      "on_fail": "stop"
+    },
+    {
+      "name": "one reply",
+      "do": "wait_chat",
+      "from": "{bot}",
+      "channel": "tell",
+      "timeout": 30,
+      "judge": "a tell that either names where the bazaar is or says the bot has nothing for sale",
+      "on_fail": "stop"
+    },
+    {
+      "name": "trade-cancel",
+      "do": "screenshot"
+    }
+  ]
+}

@@ -111,6 +111,7 @@ std::map<std::string, int>                                   botRuns;
 std::map<uint32, timer::time_point>                          quietUntil;
 std::set<uint32>                                             inviteRefused; // told a bot "no invites"; kept until the process ends
 std::map<uint32, timer::time_point>                          jpOnlyAt;      // real player char id -> when "jp only" was last said
+std::map<uint32, timer::time_point>                          saleTold;      // real player char id -> "sell me" / "trade" quiet until
 std::map<uint32, timer::time_point>                          jpOkUntil;     // real player char id -> Japanese ask expires
 std::map<uint32, std::set<std::string>>                      jpOutgoing;    // leader char id -> real players waiting on a JP invite
 std::map<uint32, std::string>                                jpRoomFor;     // leader char id -> player to kick a bot for
@@ -1597,6 +1598,88 @@ auto partyChat(const uint32 partyId) -> std::vector<std::string>
     return it != partyLines.end() ? std::vector<std::string>(it->second.begin(), it->second.end()) : std::vector<std::string>{};
 }
 
+// "sell me" or "trade", whole words. A published bazaar is the shop. Anything else has nothing for sale.
+auto asksSale(const std::string& text) -> bool
+{
+    // A request to buy, not any line with "trade" in it ("trade quest", "I'll trade you after", "WTS ... trade").
+    const auto t = lowerCase(text);
+    if (saysPhrase(t, { "wts", "selling", "trade quest", "trade you", "trade it", "trade them", "i'll trade", "ill trade" }))
+    {
+        return false;
+    }
+    return saysPhrase(t, { "sell me", "can i buy", "what are you selling", "anything for sale", "do you have any", "trade me" });
+}
+
+auto saleListener(const std::vector<Listener>& listeners, const uint8 kind, const std::string& text) -> const Listener*
+{
+    if (listeners.empty())
+    {
+        return nullptr;
+    }
+    if (isTell(kind))
+    {
+        return &listeners.front();
+    }
+    for (const auto& listener : listeners)
+    {
+        if (mentions(text, listener.bot->name))
+        {
+            return &listener;
+        }
+    }
+    for (const auto& listener : listeners)
+    {
+        const auto* PChar = listener.bot->entity();
+        if (PChar != nullptr && PChar->hasBazaar())
+        {
+            return &listener;
+        }
+    }
+    for (const auto& listener : listeners)
+    {
+        if (!listener.bot->citizen)
+        {
+            return &listener;
+        }
+    }
+    return &listeners.front();
+}
+
+// One tell per player per 10 minutes. True when the line was a sale ask, whether or not a tell went out.
+auto answerSale(const std::vector<Listener>& listeners, const uint8 kind, CCharEntity* PSpeaker) -> bool
+{
+    if (PSpeaker == nullptr || isPoolChar(PSpeaker->id) || listeners.empty())
+    {
+        return false;
+    }
+    const auto& text = listeners.front().heard.text;
+    if (!(isSay(kind) || isShout(kind) || isTell(kind) || isParty(kind)) || !asksSale(text))
+    {
+        return false;
+    }
+    const auto now = timer::now();
+    // Only consume the line when a tell actually goes out: otherwise the order, invite and brain handlers still see it.
+    if (const auto it = saleTold.find(PSpeaker->id); it != saleTold.end() && now < it->second)
+    {
+        return false;
+    }
+    const auto* listener = saleListener(listeners, kind, text);
+    if (listener == nullptr || listener->bot == nullptr)
+    {
+        return false;
+    }
+    saleTold[PSpeaker->id] = now + std::chrono::minutes(10);
+    const auto* PChar = listener->bot->entity();
+    std::string line  = "I have nothing for sale.";
+    if (PChar != nullptr && PChar->hasBazaar())
+    {
+        const auto where = PChar->loc.zone != nullptr ? prettyName(PChar->loc.zone->getName()) : std::string("this zone");
+        line             = fmt::format("My bazaar is open in {}.", where);
+    }
+    tell(*listener->bot, PSpeaker->getName(), line);
+    return true;
+}
+
 // Picks who answers what, across all bots, from what each heard this tick.
 void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 {
@@ -1832,6 +1915,12 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 
         // A congratulation right after a level-up is for that bot, not an order for the brain.
         if ((isParty(kind) || isTell(kind)) && PSender != nullptr && !isPoolChar(PSender->id) && congratulate(listeners, PSender))
+        {
+            continue;
+        }
+
+        // "sell me" or "trade". One tell, not a model line, and not a new shop.
+        if (PSender != nullptr && !isPoolChar(PSender->id) && answerSale(listeners, kind, PSender))
         {
             continue;
         }
@@ -2129,22 +2218,34 @@ auto closeSay(const std::vector<Listener>& listeners, CCharEntity* PSpeaker) -> 
     return nearer ? nullptr : groups.front().listener;
 }
 
-// Inside the party band. A player who isn't online to check is not blocked. No party yet: within PARTY_LEVEL_SPREAD of this bot.
-auto levelNear(const CCharEntity* PChar, const std::string& name) -> bool
+// The band fitsBand uses, and the levels a player has to be inside. Unknown when the player is not online.
+struct BandSpan
 {
+    bool known{ false };
+    bool inside{ true };
+    int  level{};
+    int  lo{ 1 };
+    int  hi{ 1 };
+};
+
+auto bandSpan(const CCharEntity* PChar, const std::string& name) -> BandSpan
+{
+    BandSpan span;
     if (PChar == nullptr)
     {
-        return false;
+        span.inside = false;
+        return span;
     }
     const auto* PPlayer = zoneutils::GetCharByName(name);
     if (PPlayer == nullptr)
     {
-        return true;
+        return span;
     }
-    const int level = static_cast<int>(PPlayer->GetMLevel());
-    int       lo    = static_cast<int>(PChar->GetMLevel());
-    int       hi    = lo;
-    int       center = lo;
+    span.known = true;
+    span.level = static_cast<int>(PPlayer->GetMLevel());
+    int lo     = static_cast<int>(PChar->GetMLevel());
+    int hi     = lo;
+    int center = lo;
     if (const auto* rec = recruitFor(PChar))
     {
         center = static_cast<int>(rec->center);
@@ -2155,11 +2256,51 @@ auto levelNear(const CCharEntity* PChar, const std::string& name) -> bool
         hi = 0;
         for (const auto* PMember : PChar->PParty->members)
         {
+            if (PMember == nullptr)
+            {
+                continue;
+            }
             lo = std::min(lo, static_cast<int>(PMember->GetMLevel()));
             hi = std::max(hi, static_cast<int>(PMember->GetMLevel()));
         }
     }
-    return fitsBand(center, lo, hi, level);
+    span.inside      = fitsBand(center, lo, hi, span.level);
+    const int spread = partySpread();
+    if (lo > hi)
+    {
+        span.lo = center - spread;
+        span.hi = center + spread;
+    }
+    else
+    {
+        span.lo = std::max(center - spread, hi - spread * 2);
+        span.hi = std::min(center + spread, lo + spread * 2);
+    }
+    if (span.lo < 1)
+    {
+        span.lo = 1;
+    }
+    if (span.hi < span.lo)
+    {
+        span.hi = span.lo;
+    }
+    return span;
+}
+
+// Inside the party band. A player who isn't online to check is not blocked. No party yet: within PARTY_LEVEL_SPREAD of this bot.
+auto levelNear(const CCharEntity* PChar, const std::string& name) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    return bandSpan(PChar, name).inside;
+}
+
+void declineOutside(const Bot& bot, const std::string& player, const BandSpan& span)
+{
+    ShowInfoFmt("bots: {} declines {}: level {} outside {}-{}", bot.name, player, span.level, span.lo, span.hi);
+    tell(bot, player, fmt::format("You're outside our level range, {}-{}.", span.lo, span.hi));
 }
 
 // AL's spare: some pool character in the party who is not the leader. A real player is never that.
@@ -2402,9 +2543,19 @@ void respond(std::vector<Listener>& listeners)
                 continue;
             }
             // A JP bot's invite was already queued above, onto a leader with room. Don't also invite from this listener.
-            const bool party  = !(jpBotsOn() && listener.bot->jpBot) && wantsParty(listener.heard.text) && !saysNoInvites(listener.heard.text);
-            const bool invite = party && levelNear(listener.bot->entity(), listener.heard.from);
-            answer(listener, false, party && !invite ? "You have not sent them an invite." : "", !party || invite, party);
+            // A Harem yes and a key-alliance spot never reach this check. Someone already in the party is not declined.
+            const bool party   = !(jpBotsOn() && listener.bot->jpBot) && wantsParty(listener.heard.text) && !saysNoInvites(listener.heard.text);
+            auto*      PBot    = listener.bot->entity();
+            const bool already = PSpeaker != nullptr && PBot != nullptr && PBot->PParty != nullptr && PSpeaker->PParty == PBot->PParty;
+            const auto span    = bandSpan(PBot, listener.heard.from);
+            const bool realAsk = PSpeaker != nullptr && !isPoolChar(PSpeaker->id);
+            if (party && realAsk && !already && span.known && !span.inside)
+            {
+                declineOutside(*listener.bot, listener.heard.from, span);
+                continue;
+            }
+            const bool invite = party && !already && span.inside;
+            answer(listener, false, already ? "They are already in your party." : (party && !invite ? "You have not sent them an invite." : ""), !party || invite, party);
             if (invite)
             {
                 listener.bot->invites.push_back(listener.heard.from);
@@ -2462,6 +2613,37 @@ void respond(std::vector<Listener>& listeners)
         }
         const bool invite  = free != listeners.end();
         const bool skipped = anyFree && !invite;
+        // Out of band, and they asked. One tell with the range. No invite, and no model line that says nothing.
+        // A free bot answers first; otherwise a bot party's leader with room does, so a player shouting
+        // "lfp" next to only partied bots still hears why nobody invites.
+        if (party && !invite && PSpeaker != nullptr && !isPoolChar(PSpeaker->id))
+        {
+            for (int pass = 0; pass < 2; ++pass)
+            for (const auto& listener : listeners)
+            {
+                auto* PChar = listener.bot->entity();
+                if (listener.bot->citizen || PChar == nullptr)
+                {
+                    continue;
+                }
+                const bool free = PChar->PParty == nullptr;
+                const bool leadsRoom = PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->members.size() < 6;
+                if ((pass == 0 && !free) || (pass == 1 && !leadsRoom))
+                {
+                    continue;
+                }
+                if (PSpeaker->PParty != nullptr && PSpeaker->PParty == PChar->PParty)
+                {
+                    continue;
+                }
+                const auto span = bandSpan(PChar, listener.heard.from);
+                if (span.known && !span.inside)
+                {
+                    declineOutside(*listener.bot, listener.heard.from, span);
+                    return;
+                }
+            }
+        }
         // Within 6 yalms of one party, or one free bot: the nearest answers. The invite above still goes out.
         if (isSay(kind))
         {

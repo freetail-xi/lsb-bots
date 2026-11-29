@@ -14,6 +14,7 @@
 #include "common/utils.h"
 #include "common/xirand.h"
 
+#include "map/alliance.h"
 #include "map/ai/ai_container.h"
 #include "map/entities/char_entity.h"
 #include "map/entities/mob_entity.h"
@@ -769,6 +770,13 @@ auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
             continue;
         }
 
+        // The bot's own party, or its alliance, is not "someone else's pull": their fight is the bot's fight.
+        if (PChar->PParty != nullptr && POther->PParty != nullptr &&
+            (POther->PParty == PChar->PParty || (PChar->PParty->m_PAlliance != nullptr && POther->PParty->m_PAlliance == PChar->PParty->m_PAlliance)))
+        {
+            continue;
+        }
+
         const bool claimed  = PMob->m_OwnerID.isSet() && PMob->m_OwnerID.UniqueNo == POther->id;
         const bool fighting = POther->PAI != nullptr &&
                               ((POther->PAI->IsEngaged() && POther->GetBattleTarget() == PMob) ||
@@ -776,12 +784,6 @@ auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
         if (claimed || fighting)
         {
             return true;
-        }
-
-        // The bot's own party is not "someone else's pull".
-        if (PChar->PParty != nullptr && POther->PParty == PChar->PParty)
-        {
-            continue;
         }
         if (distance(PMob->loc.p, POther->loc.p) < leeway)
         {

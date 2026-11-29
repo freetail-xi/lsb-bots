@@ -1127,6 +1127,24 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     {
         return;
     }
+    // A real player in the pool is a pass, including an item this bot still needs. passLoot already
+    // sent one answer this think. Do not lot a second slot, and do not leave this one unanswered.
+    const bool yield = poolPlayer(PChar) != nullptr;
+    if (yield && answeredLoot(PChar->id))
+    {
+        return;
+    }
+    // Only a slot the player hasn't answered yet is yielded. Once they pass (or it is about to expire),
+    // the bot lots what it needs as usual.
+    const auto yieldPass = [&](const uint8 slot)
+    {
+        if (!yield || !lootHeldForPlayer(PChar, slot))
+        {
+            return false;
+        }
+        passDrop(bot, packets, PChar, slot);
+        return true;
+    };
     const bool party = PChar->PParty != nullptr && PChar->PParty->members.size() > 1;
     const auto& items = pool->getItems();
     for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
@@ -1145,18 +1163,35 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
             {
                 if (party && missionNeed(PChar, id) <= 1)
                 {
+                    if (yieldPass(slot))
+                    {
+                        return;
+                    }
                     auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
                     packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
                     send(bot, packets, *packet);
+                    return;
+                }
+                if (yieldPass(slot))
+                {
                     return;
                 }
                 continue;
             }
             // Two members who each need one should not both spend that lot on the same slot
             // and pass every other copy. Leave a taken slot while another copy is still open.
+            // A real player in the pool is not left unanswered: that is the random-award set.
             if (party && realLot(items[slot], nullptr) && openCopy(pool, id))
             {
+                if (yieldPass(slot))
+                {
+                    return;
+                }
                 continue;
+            }
+            if (yieldPass(slot))
+            {
+                return;
             }
             auto* bag = PChar->getStorage(xi::Container::Inventory);
             if (bag == nullptr || bag->GetFreeSlotsCount() == 0)
@@ -1168,6 +1203,10 @@ void lotMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
             lot->TrophyItemIndex   = slot;
             lot->PropertyItemIndex = 0;
             send(bot, packets, *packet);
+            return;
+        }
+        if (yieldPass(slot))
+        {
             return;
         }
         if (party)
@@ -6583,6 +6622,23 @@ void lotSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ui
     {
         return;
     }
+    // Same yield as lotMission: a real player in the pool is a pass, not a lot, and not a silent slot.
+    const bool yield = poolPlayer(PChar) != nullptr;
+    if (yield && answeredLoot(PChar->id))
+    {
+        return;
+    }
+    // Only a slot the player hasn't answered yet is yielded. Once they pass (or it is about to expire),
+    // the bot lots what it needs as usual.
+    const auto yieldPass = [&](const uint8 slot)
+    {
+        if (!yield || !lootHeldForPlayer(PChar, slot))
+        {
+            return false;
+        }
+        passDrop(bot, packets, PChar, slot);
+        return true;
+    };
     const bool  party = PChar->PParty != nullptr && PChar->PParty->members.size() > 1;
     const auto& items = pool->getItems();
     for (uint8 slot = 0; slot < TREASUREPOOL_SIZE; ++slot)
@@ -6595,16 +6651,32 @@ void lotSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ui
         {
             if (party)
             {
+                if (yieldPass(slot))
+                {
+                    return;
+                }
                 auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
                 packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
                 send(bot, packets, *packet);
+                return;
+            }
+            if (yieldPass(slot))
+            {
                 return;
             }
             continue;
         }
         if (party && realLot(items[slot], nullptr) && openCopy(pool, item))
         {
+            if (yieldPass(slot))
+            {
+                return;
+            }
             continue;
+        }
+        if (yieldPass(slot))
+        {
+            return;
         }
         auto* bag = PChar->getStorage(xi::Container::Inventory);
         if (bag == nullptr || bag->GetFreeSlotsCount() == 0)

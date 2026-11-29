@@ -3151,7 +3151,11 @@ auto useItem(Bot& bot, PacketSystem& packets, uint16 itemId, const CBaseEntity* 
 void engage(Bot& bot, PacketSystem& packets, const CBaseEntity* PTarget);
 void disengage(Bot& bot, PacketSystem& packets);
 void emote(Bot& bot, PacketSystem& packets, xi::Emote emote, const CBaseEntity* PTarget = nullptr);
+auto lootHeldForPlayer(CCharEntity* PChar, uint8 slot) -> bool; // a real player in the pool has not answered this young slot
 void declineTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // client's cancel. Never agrees to a player trade
+auto poolPlayer(CCharEntity* PChar) -> const CCharEntity*;               // a real player in this treasure pool, or null
+auto passDrop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint8 slot) -> bool; // one pass, logged the way passLoot logs
+auto answeredLoot(uint32 charId) -> bool;                                // this bot already sent a lot or a pass this think
 void noteInteraction(std::string_view which);                          // trade, invite, emote, claim, spot, pass. The census counts these
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
 // route and packets are set for a guild, shop, bazaar, or auction walk. DOORS false ignores them.
