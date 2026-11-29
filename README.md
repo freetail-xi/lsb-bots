@@ -1,3 +1,5 @@
+Bastardization of Lennok's work. 
+
 # lsb-bots
 
 Bot players for a [LandSandBoat](https://github.com/LandSandBoat/server) FFXI server. Bots log in as ordinary
