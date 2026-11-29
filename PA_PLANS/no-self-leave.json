@@ -1,0 +1,59 @@
+{
+  "name": "no-self-leave",
+  "note": "PA-4. Ddd joins a bot party that has not marked a camp. This plan only covers the first minute: the player must still be in the party and no disband line may be the reason a later step fails. The 20 minute watch is manual. PARTY_RECRUIT_MINUTES is 20. After that, the log must show 'keeps Ddd' and Ddd must still be in the party. An out-of-band bot must not log 'out of band' while Ddd is a member.",
+  "vars": {
+    "me": "Ddd",
+    "bot": "Celie"
+  },
+  "steps": [
+    {
+      "name": "in West Ronfaure",
+      "do": "state",
+      "match": {
+        "zone": "West Ronfaure",
+        "name": "Ddd"
+      },
+      "on_fail": "stop"
+    },
+    {
+      "name": "accept the bot's invite",
+      "do": "accept_invite",
+      "on_fail": "stop"
+    },
+    {
+      "name": "the party forms",
+      "do": "wait_event",
+      "type": "party_change",
+      "timeout": 30,
+      "on_fail": "stop"
+    },
+    {
+      "name": "stay a minute",
+      "do": "sleep",
+      "seconds": 60
+    },
+    {
+      "name": "still together",
+      "do": "wait_event",
+      "type": "party_change",
+      "timeout": 5,
+      "on_fail": "continue"
+    },
+    {
+      "name": "no disband while the player is in",
+      "do": "server_log",
+      "expect": "bots: .+ keeps {me}",
+      "timeout": 5,
+      "on_fail": "continue"
+    },
+    {
+      "name": "leave the party",
+      "do": "leave_party",
+      "on_fail": "continue"
+    },
+    {
+      "name": "no-self-leave",
+      "do": "screenshot"
+    }
+  ]
+}

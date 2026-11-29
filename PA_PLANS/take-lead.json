@@ -1,0 +1,53 @@
+{
+  "name": "take-lead",
+  "note": "PA-10. {bot} leads a pool party. Ddd is a member, not the leader. KEY_ALLIANCE may be off. Party chat 'make me leader' must hand the lead once. A second bot must not send another 0x077.",
+  "vars": {
+    "me": "Ddd",
+    "bot": "Celie"
+  },
+  "steps": [
+    {
+      "name": "in West Ronfaure",
+      "do": "state",
+      "match": {
+        "zone": "West Ronfaure",
+        "name": "Ddd"
+      },
+      "on_fail": "stop"
+    },
+    {
+      "name": "accept the bot's invite",
+      "do": "accept_invite",
+      "on_fail": "stop"
+    },
+    {
+      "name": "in the party",
+      "do": "wait_event",
+      "type": "party_change",
+      "timeout": 30,
+      "on_fail": "stop"
+    },
+    {
+      "name": "ask for the lead",
+      "do": "run",
+      "line": "/p make me leader",
+      "on_fail": "stop"
+    },
+    {
+      "name": "the leader hands it over",
+      "do": "server_log",
+      "expect": "bots: .+ hands the lead to {me}",
+      "timeout": 20,
+      "on_fail": "stop"
+    },
+    {
+      "name": "leave the party",
+      "do": "leave_party",
+      "on_fail": "continue"
+    },
+    {
+      "name": "take-lead",
+      "do": "screenshot"
+    }
+  ]
+}

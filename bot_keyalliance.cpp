@@ -676,14 +676,56 @@ auto keyAllianceAccepts(const Bot& bot, const uint32 fromId) -> bool
     return cohort != 0 && poolCohort(fromId) == cohort;
 }
 
-auto keyAllianceTakeLead(Bot& bot, PacketSystem& packets, const uint8 kind, const std::string& from, const std::string& text) -> bool
+// One bot speaks the refusal. The leader, or the lowest id when a real player already leads.
+auto speaksForParty(CCharEntity* PChar) -> bool
 {
-    if (!keyAllianceOn() || (kind != MESSAGE_PARTY && kind != MESSAGE_NS_PARTY))
+    if (PChar == nullptr || PChar->PParty == nullptr)
     {
         return false;
     }
+    auto* PLead = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
+    if (PLead != nullptr && isPoolChar(PLead->id))
+    {
+        return PLead == PChar;
+    }
+    uint32 lowest = 0;
+    bool   found  = false;
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        if (PMember == nullptr || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+        {
+            continue;
+        }
+        if (!found || PMember->id < lowest)
+        {
+            lowest = PMember->id;
+            found  = true;
+        }
+    }
+    return found && PChar->id == lowest;
+}
+
+// The leader was in a cutscene when the member asked. One pending player. A later tick sends 0x077.
+std::map<uint32, uint32> leadHandoff;
+
+// Party chat from a real member: "lead", "leader", or "make me leader".
+// KEY_ALLIANCE off still hands a pool party or a cohort party over. One bot sends 0x077.
+// A member swallows the line, so it does not answer "jp only" and does not send a second packet.
+auto keyAllianceTakeLead(Bot& bot, PacketSystem& packets, const uint8 kind, const std::string& from, const std::string& text) -> bool
+{
+    if (kind != MESSAGE_PARTY && kind != MESSAGE_NS_PARTY)
+    {
+        return false;
+    }
+    // Only a clear request: "make me leader", "can i lead", "give me lead", or "lead"/"leader" as the whole line.
+    // "you lead, I'll follow" or "follow the leader" must not hand the lead over.
     const auto lower = lowerCase(text);
-    if (!saysPhrase(lower, { "lead", "leader" }))
+    std::string bare = lower;
+    std::erase_if(bare, [](const char c) { return c == '?' || c == '!' || c == '.' || c == ' ' || c == ','; });
+    const bool request = saysPhrase(lower, { "make me leader", "make me lead", "make me the leader", "can i lead", "let me lead", "give me lead",
+                                             "give me leader", "pass me lead", "pass lead", "i'll lead", "ill lead", "i will lead" }) ||
+                         bare == "lead" || bare == "leader" || bare == "lead?" || bare == "leadpls" || bare == "leaderpls";
+    if (followLineNegated(lower) || !request)
     {
         return false;
     }
@@ -692,25 +734,102 @@ auto keyAllianceTakeLead(Bot& bot, PacketSystem& packets, const uint8 kind, cons
     {
         return false;
     }
-    auto* PFrom = zoneutils::GetCharByName(from);
-    if (PFrom == nullptr || isPoolChar(PFrom->id) || PFrom->PParty != PChar->PParty)
+
+    CCharEntity* PFrom = nullptr;
+    for (auto* PMember : PChar->PParty->members)
+    {
+        auto* PCandidate = dynamic_cast<CCharEntity*>(PMember);
+        if (PCandidate != nullptr && PCandidate->getName() == from)
+        {
+            PFrom = PCandidate;
+            break;
+        }
+    }
+    if (PFrom == nullptr)
+    {
+        PFrom = zoneutils::GetCharByName(from);
+    }
+    // Another bot's "lead" is not this request. The rest of chat still sees it.
+    if (PFrom != nullptr && isPoolChar(PFrom->id))
     {
         return false;
     }
-    // Soak turns the switch on for everyone. An ordinary bot does not hand a party over.
-    // In a party a Keystone or JP bot leads, it still swallows the line so only that leader sends 0x077.
-    if (botCohort(bot) == 0)
+    // Not loaded here (another map, or mid-zone): don't refuse a real member we can't see. Party chat
+    // only reaches party members, so stay quiet and let the line go on to the other handlers.
+    if (PFrom == nullptr)
     {
-        auto* PLead = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
-        return PLead != nullptr && isPoolChar(PLead->id) && poolCohort(PLead->id) != 0;
+        return false;
     }
-    // The whole party swallows the line. Only the leader sends 0x077. A JP member does not answer "jp only".
-    if (PChar->PParty->GetLeader() == PChar)
+    if (PFrom->PParty != PChar->PParty)
     {
-        handPartyLead(bot, packets, PFrom->getName());
-        ShowInfoFmt("bots: {} hands the lead to {}", bot.name, PFrom->getName());
+        if (speaksForParty(PChar))
+        {
+            partySay(bot, "only a member of this party can take the lead");
+        }
+        return true;
     }
+
+    // A real player already has the lead. Do not take it away, and do not send a second packet.
+    if (auto* PLead = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader()); PLead != nullptr && !isPoolChar(PLead->id))
+    {
+        return true;
+    }
+    if (PChar->PParty->GetLeader() != PChar)
+    {
+        return true;
+    }
+    // 0x077 validate is blockedBy(InEvent). Sending now logs a handoff the server drops.
+    if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->isInEvent())
+    {
+        leadHandoff[PChar->id] = PFrom->id;
+        return true;
+    }
+    leadHandoff.erase(PChar->id);
+    handPartyLead(bot, packets, PFrom->getName());
+    ShowInfoFmt("bots: {} hands the lead to {}", bot.name, PFrom->getName());
     return true;
+}
+
+void dropLeadHandoff(const uint32 charId)
+{
+    leadHandoff.erase(charId);
+}
+
+void deliverLeadHandoff(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    const auto it = leadHandoff.find(PChar->id);
+    if (it == leadHandoff.end())
+    {
+        return;
+    }
+    if (PChar->loc.zone == nullptr || PChar->status != xi::Status::Normal || PChar->isInEvent() || PChar->PParty == nullptr)
+    {
+        return;
+    }
+    auto* PFrom = zoneutils::GetChar(it->second);
+    if (PFrom == nullptr || isPoolChar(PFrom->id) || PFrom->PParty != PChar->PParty)
+    {
+        leadHandoff.erase(it);
+        return;
+    }
+    if (auto* PLead = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader()); PLead != nullptr && !isPoolChar(PLead->id))
+    {
+        leadHandoff.erase(it);
+        return;
+    }
+    if (PChar->PParty->GetLeader() != PChar)
+    {
+        leadHandoff.erase(it);
+        return;
+    }
+    const auto name = PFrom->getName();
+    leadHandoff.erase(it);
+    handPartyLead(bot, packets, name);
+    ShowInfoFmt("bots: {} hands the lead to {}", bot.name, name);
 }
 
 } // namespace bots
