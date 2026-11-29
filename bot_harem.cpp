@@ -540,6 +540,12 @@ auto fitsLevel(int avg, const harem::Nm& nm) -> bool;
 
 auto askPlayers(Bot& bot, Hunt& hunt, const harem::Nm& nm, const Sight& sight)
 {
+    // Below 10, or standing anywhere but the band's gathering zone or camp, the party does not tell strangers.
+    auto* PLead = bot.entity();
+    if (PLead == nullptr || PLead->loc.zone == nullptr || (!partyStrangerZone(PLead, PLead->getZone()) && !partyAtOwnCamp(PLead)))
+    {
+        return;
+    }
     const auto  now  = earth_time::timestamp();
     std::string when = "about now";
     if (nm.kind == 2 && nm.serverVar != nullptr)
@@ -570,6 +576,11 @@ auto askPlayers(Bot& bot, Hunt& hunt, const harem::Nm& nm, const Sight& sight)
                                                           return;
                                                       }
                                                       if (!fitsLevel(static_cast<int>(PChar->GetMLevel()), nm))
+                                                      {
+                                                          return;
+                                                      }
+                                                      // Only a player standing in this band's gathering zone or camp.
+                                                      if (!partyStrangerZone(PLead, PChar->getZone()))
                                                       {
                                                           return;
                                                       }
@@ -613,7 +624,7 @@ auto pointHome(const uint32 leader)
     }
 }
 
-auto release(const uint32 leader, const bool killed)
+auto release(const uint32 leader, const bool killed, const bool home = true)
 {
     const auto it = hunts.find(leader);
     if (it == hunts.end() || it->second.index >= harem::kNms.size())
@@ -631,7 +642,12 @@ auto release(const uint32 leader, const bool killed)
     {
         resting[nm.name] = timer::now() + std::chrono::minutes(nm.outMin);
     }
-    pointHome(leader);
+    // An off-band drop at 10+ leaves the recruit zone alone. pointHome would send the party to Jeuno,
+    // and the recruit yank would walk them there even when a real player is in the party.
+    if (home)
+    {
+        pointHome(leader);
+    }
     hunts.erase(it);
     noteAsks();
 }
@@ -1036,7 +1052,8 @@ auto pickWhy(const int hoursN, const int zoneN, const int spotN, const int claim
 
 auto pickIndex(CCharEntity* PChar, const uint32 leader) -> PickResult
 {
-    const int avg = averageOf(PChar);
+    const int  avg    = averageOf(PChar);
+    const bool banded = partyBandCenter(PChar) >= 10;
     std::optional<uint16> field;
     std::optional<uint16> windowed;
     int                   hoursN = 0;
@@ -1051,6 +1068,12 @@ auto pickIndex(CCharEntity* PChar, const uint32 leader) -> PickResult
     {
         const auto& nm = harem::kNms[i];
         if (!fitsLevel(avg, nm))
+        {
+            continue;
+        }
+        // From band 10 the party camps on its table. A starter-zone NM, or one outside that band, is not this hunt.
+        // partyBandCenter rounds the way the recruit gate does. averageOf would still call this party 9.
+        if (banded && !partyStrangerZone(PChar, static_cast<xi::ZoneId>(nm.zone)))
         {
             continue;
         }
@@ -1519,6 +1542,11 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                 noteNoPick(bot, tick, picked.why);
                 hunts.erase(bot.charId);
                 noteAsks();
+                // From band 10 the gathering spot owns the walk. Home would put a dunes party back in Jeuno.
+                if (partyBandCenter(PChar) >= 10)
+                {
+                    return false;
+                }
                 pointHome(bot.charId);
                 if (!attacked)
                 {
@@ -1533,6 +1561,10 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         }
         else if (!attacked)
         {
+            if (partyBandCenter(PChar) >= 10)
+            {
+                return false;
+            }
             if (const auto place = cohortLoginPlace(4); place && PChar->getZone() != place->zone)
             {
                 travel(PChar, place->zone, place->pos, "harem");
@@ -1547,6 +1579,13 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
 
     const auto& nm = harem::kNms[hunt.index];
+    // A hunt already chosen in a starter zone, or off this band, is dropped. The recruit row stays
+    // where it is; holdPartyToBand points a bot-only party at the gathering town.
+    if (partyBandCenter(PChar) >= 10 && !partyStrangerZone(PChar, static_cast<xi::ZoneId>(nm.zone)))
+    {
+        release(bot.charId, false, false);
+        return false;
+    }
     const auto sight = sightOf(PChar, nm);
     if (sight.claimed || !hoursOpen(nm))
     {

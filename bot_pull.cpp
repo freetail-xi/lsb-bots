@@ -1312,6 +1312,28 @@ auto autoCamp(CCharEntity* PLeader, const bool withPlayer) -> bool
     {
         return false;
     }
+    // A bot-only band of 10 or higher camps on its table row or at its gathering spot, not in a starter field or a nation's city.
+    // A real player's party is left where that player put it. A farm or an errand keeps the spot it was given.
+    bool ownSpot = withPlayer;
+    if (!ownSpot)
+    {
+        if (const auto* rec = recruitFor(PLeader); rec != nullptr && rec->farm)
+        {
+            ownSpot = true;
+        }
+        else if (const auto* who = missionBot(PLeader->id); who != nullptr && (who->egFarm || who->egSit || who->mission || who->hourglass || who->bag))
+        {
+            ownSpot = true;
+        }
+    }
+    if (!ownSpot && !partyAtOwnCamp(PLeader) && partyBandCenter(PLeader) >= 10 && !partyStrangerZone(PLeader, PLeader->getZone()))
+    {
+        if (pullFor(PLeader) != nullptr)
+        {
+            breakCamp(PLeader);
+        }
+        return false;
+    }
     if (pullFor(PLeader) != nullptr)
     {
         return campSpot(PLeader).has_value();

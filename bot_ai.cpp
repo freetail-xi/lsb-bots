@@ -102,6 +102,7 @@ namespace bots
 
 auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*;
 void applyMeetZones(PartyRecruit& rec, const CCharEntity* PChar);
+auto partyCampMatches(int level, xi::ZoneId zone) -> bool;
 
 // An errand trip (shop, fish, craft, gather, bazaar, auction) owns movement until it ends.
 // Not timed. Callers include movement and upkeep, and the clock costs more than the field checks.
@@ -4117,6 +4118,22 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
         bot.nextHeadOut = bot.zoneAvoidUntil;
         return;
     }
+    // A table camp has to be a row for this level. A findCamps spot (the table is off, or no
+    // row covered the level) is any camp zone that is not a starter field or a nation's city.
+    // Rejecting those kept a full party in town. A farm or an errand keeps the spot it was given.
+    // Drop the table stay too: while it is still "go", the five-minute wait above is skipped.
+    if (!farmParty && !bot.egSit && !bot.mission && !bot.hourglass && !bot.bag && !bot.withPlayer && !partyHoldsPlayer(PChar) && average >= 10)
+    {
+        const bool fromTable = table.has_value();
+        const auto campId    = static_cast<uint16>(camp->zone);
+        const bool allowed   = fromTable ? partyCampMatches(average, camp->zone)
+                                         : (campId != 0 && partyCampZone(campId) && !partyQuietZone(camp->zone));
+        if (!allowed)
+        {
+            tableStays.erase(PChar->id);
+            return;
+        }
+    }
 
     bot.returnCamp     = *camp;
     bot.returnUntil    = tick + kReturnCap;
@@ -6513,7 +6530,12 @@ auto soloOutsideGather(const Bot& bot, const CCharEntity* PChar, const xi::ZoneI
     {
         return false;
     }
-    if (!settings::get<bool>("bots.BOT_PARTIES") || botCohort(bot) != 0 || PChar == nullptr)
+    if (!settings::get<bool>("bots.BOT_PARTIES") || PChar == nullptr)
+    {
+        return false;
+    }
+    // Below 10 a cohort still solos in the starting area. From 10 they use the same gathering zones as the pool.
+    if (botCohort(bot) != 0 && static_cast<int>(PChar->GetMLevel()) < 10)
     {
         return false;
     }
@@ -10114,6 +10136,247 @@ auto partyMeetZone(const xi::ZoneId zone, const PartyMeet& meet) -> bool
     return zone == meet.town || zone == meet.door || (static_cast<uint16>(meet.door2) != 0 && zone == meet.door2);
 }
 
+// Starter fields, plus San d'Oria, Bastok, and Windurst (230-242). Jeuno, Selbina, Mhaura, and Whitegate are not these.
+auto partyQuietZone(const xi::ZoneId zone) -> bool
+{
+    if (inStartingArea(zone))
+    {
+        return true;
+    }
+    const auto id = static_cast<uint16>(zone);
+    return id >= 230 && id <= 242;
+}
+
+auto partyBandCenter(const CCharEntity* PChar) -> int
+{
+    if (PChar == nullptr)
+    {
+        return 1;
+    }
+    int live = std::max(1, static_cast<int>(PChar->GetMLevel()));
+    if (PChar->PParty != nullptr)
+    {
+        int sum = 0;
+        int n   = 0;
+        for (const auto* member : PChar->PParty->members)
+        {
+            if (member == nullptr || member->objtype != TYPE_PC)
+            {
+                continue;
+            }
+            sum += static_cast<int>(member->GetMLevel());
+            ++n;
+        }
+        if (n > 0)
+        {
+            // Same rounding as averageLevel. Truncating 59/6 to 9 kept a party of five level 10s under the city rules.
+            live = std::max(1, (sum + n / 2) / n);
+        }
+    }
+    // The stored centre is the band the party is filling. A party that formed under 10 and is still
+    // under 10 keeps it. Once the members have reached a band, the level they are now is the centre.
+    if (const auto* rec = recruitFor(PChar); rec != nullptr && rec->center > 0)
+    {
+        const int stored = static_cast<int>(rec->center);
+        if (stored >= 10 || live < 10)
+        {
+            return stored;
+        }
+    }
+    return live;
+}
+
+auto partyBandRange(const int center) -> std::pair<int, int>
+{
+    const int spread = partySpread();
+    return { std::max(1, center - spread), std::min(75, center + spread) };
+}
+
+// A camp-table row for this level, skipping starter fields and the three solo plateaus.
+auto partyCampMatches(const int level, const xi::ZoneId zone) -> bool
+{
+    const auto id = static_cast<uint16>(zone);
+    if (id == 0 || inStartingArea(zone) || id == 102 || id == 108 || id == 117)
+    {
+        return false;
+    }
+    for (const auto& row : camps::kCamps)
+    {
+        if (row.zone == id && level >= static_cast<int>(row.lo) && level <= static_cast<int>(row.hi))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto partyStrangerZone(const CCharEntity* PLeader, const xi::ZoneId zone) -> bool
+{
+    if (PLeader == nullptr || partyQuietZone(zone))
+    {
+        return false;
+    }
+    const int center = partyBandCenter(PLeader);
+    if (center < 10)
+    {
+        return false;
+    }
+    const auto nation = static_cast<uint8>(static_cast<std::size_t>(PLeader->profile.nation));
+    const auto lv     = static_cast<uint8>(std::min(75, center));
+    // The nation's own town and doors. Passing the zone under test would let a Sandoria
+    // party treat Mhaura as its gathering spot, because that band's low end is higher.
+    const auto meet = partyMeetFor(lv, nation, xi::ZoneId{});
+    if (partyMeetZone(zone, meet))
+    {
+        return true;
+    }
+    // Stay only in the leader's own zone, and only when that zone's band is the one partyMeetFor keeps.
+    if (PLeader->loc.zone != nullptr && zone == PLeader->getZone() && partyMeetZone(zone, partyMeetFor(lv, nation, zone)))
+    {
+        return true;
+    }
+    return partyCampMatches(center, zone);
+}
+
+// The player's zone, not every camp row for the band. A party in Selbina does not tell someone
+// standing in another zone that merely has a level-10 row. The leader still has to be somewhere
+// this band may ask from, so a party in a starter field stays quiet.
+auto partySeekerZone(const CCharEntity* PLeader, const xi::ZoneId zone) -> bool
+{
+    if (PLeader == nullptr || PLeader->loc.zone == nullptr || partyQuietZone(zone) || partyBandCenter(PLeader) < 10)
+    {
+        return false;
+    }
+    // The leader has to be at the band's gathering spot or camp, or at the camp this party picked
+    // (a findCamps spot has no kCamps row, so partyStrangerZone alone refuses it).
+    if (!partyStrangerZone(PLeader, PLeader->getZone()) && !partyAtOwnCamp(PLeader))
+    {
+        return false;
+    }
+    if (const auto* rec = recruitFor(PLeader); rec != nullptr)
+    {
+        const auto listed = [&](const xi::ZoneId meet)
+        {
+            return static_cast<uint16>(meet) != 0 && zone == meet;
+        };
+        const bool camp = (rec->atCamp || rec->campAvg > 0) && zone == rec->zone;
+        // The stored meet zones follow the centre the row was opened at. A party that has since reached
+        // a higher band (and kept its row: a player, an errand) also gathers where that live band does.
+        const auto live = partyMeetFor(static_cast<uint8>(std::min(75, partyBandCenter(PLeader))),
+                                       static_cast<uint8>(static_cast<std::size_t>(PLeader->profile.nation)), xi::ZoneId{});
+        return listed(rec->meetTown) || listed(rec->meetDoor) || listed(rec->meetDoor2) || listed(live.town) || camp;
+    }
+    return zone == PLeader->getZone();
+}
+
+// Standing in the camp startHeadOut already stored. partyStrangerZone only accepts a kCamps row,
+// so a findCamps spot would be pointed back at the town on the tick the walk ends.
+auto partyAtOwnCamp(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    const auto* rec = recruitFor(PChar);
+    // A row marked at camp with no average (an alliance kept after its player left) is at its camp too.
+    if (rec == nullptr || rec->farm || (rec->campAvg == 0 && !rec->atCamp) || PChar->getZone() != rec->zone)
+    {
+        return false;
+    }
+    const auto id = static_cast<uint16>(rec->zone);
+    // Same zones partyCampZone refuses: starter fields and the three solo plateaus. Cities are quiet.
+    return id != 0 && id != 102 && id != 108 && id != 117 && !partyQuietZone(rec->zone);
+}
+
+// True when a real player is in this party. The band walk does not take them out of the player's zone.
+auto partyHoldsPlayer(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member != nullptr && member->objtype == TYPE_PC && !isPoolChar(member->id))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void holdPartyToBand(Bot& bot, CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
+    {
+        return;
+    }
+    if (bot.headingOut || bot.returnUntil != timer::time_point{} || bot.withPlayer || bot.egFarm || bot.egSit || bot.mission || bot.hourglass || bot.bag)
+    {
+        return;
+    }
+    if (partyHoldsPlayer(PChar))
+    {
+        return;
+    }
+    // A hunt already wrote the NM zone onto the row. The town walk would replace it while the party waits to leave.
+    if (haremLeading(PChar->id))
+    {
+        return;
+    }
+    const int band = partyBandCenter(PChar);
+    if (band < 10)
+    {
+        return;
+    }
+    // Formed under 10 and since reached the band: shouts and invites read the stored centre.
+    if (auto* rec = recruitFor(PChar); rec != nullptr && !rec->farm && rec->center > 0 && rec->center < 10)
+    {
+        rec->center = static_cast<uint8>(std::min(75, band));
+        applyMeetZones(*rec, PChar);
+        noteRecruitChanged();
+    }
+    // Already in a gathering zone, or in the camp this party picked (including a findCamps spot with no table row).
+    if (partyStrangerZone(PChar, PChar->getZone()) || partyAtOwnCamp(PChar))
+    {
+        // A dropped hunt can leave the row pointing at its old NM zone (a starter field). Standing in a
+        // gathering zone, keep the party here: otherwise the recruit yank walks it back out to that zone.
+        if (auto* rec = recruitFor(PChar); rec != nullptr && !rec->farm && rec->zone != PChar->getZone() && !rec->atCamp && rec->campAvg == 0 &&
+                                           !partyStrangerZone(PChar, rec->zone))
+        {
+            rec->zone  = PChar->getZone();
+            rec->spot  = PChar->loc.p;
+            rec->since = timer::now();
+            applyMeetZones(*rec, PChar);
+            noteRecruitChanged();
+        }
+        return;
+    }
+    const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+    const auto center = static_cast<uint8>(std::min(75, band));
+    // Empty `here` so a lower band that also contains the level (an 18 still in Selbina) does not win.
+    const auto meet = partyMeetFor(center, nation, xi::ZoneId{});
+    if (static_cast<uint16>(meet.town) == 0)
+    {
+        return;
+    }
+    // No row: this party was not opened by formParties. Creating one here starts the short-party
+    // disband and ignores the leader's cooldown. A farm row is that farm's camp, not the town.
+    auto* rec = recruitFor(PChar);
+    if (rec == nullptr || rec->farm || rec->zone == meet.town)
+    {
+        return;
+    }
+    rec->zone    = meet.town;
+    rec->spot    = meet.spot.pos;
+    rec->atCamp  = false;
+    rec->depart  = false;
+    rec->campAvg = 0;
+    rec->since   = timer::now();
+    applyMeetZones(*rec, PChar);
+    noteRecruitChanged();
+}
+
 // Three failed walks, then the gather waits out the hop cap. formParties would set the meet again in a few seconds.
 namespace
 {
@@ -13284,7 +13547,10 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     }
     if (!greeted)
     {
-        noteEvent(bot, fmt::format("joined a party with {}", lead->name));
+        const auto [bandLo, bandHi] = partyBandRange(partyBandCenter(PChar));
+        const auto band              = bandLo == bandHi ? fmt::format("{}", bandLo) : fmt::format("{}-{}", bandLo, bandHi);
+        const auto where             = PChar->loc.zone != nullptr ? prettyName(PChar->loc.zone->getName()) : std::string("?");
+        noteEvent(bot, fmt::format("joined a party with {} ({}, {})", lead->name, band, where));
         greet(bot);
     }
     ShowInfoFmt("bots: {} joins {} and heads to them ({})", bot.name, lead->name, campZoneText(PChar, lead->zone));
@@ -14249,7 +14515,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             if (!with.empty())
             {
-                noteEvent(bot, fmt::format("joined a party with {}", with));
+                const auto [bandLo, bandHi] = partyBandRange(partyBandCenter(PChar));
+                const auto band              = bandLo == bandHi ? fmt::format("{}", bandLo) : fmt::format("{}-{}", bandLo, bandHi);
+                const auto where             = PChar->loc.zone != nullptr ? prettyName(PChar->loc.zone->getName()) : std::string("?");
+                noteEvent(bot, fmt::format("joined a party with {} ({}, {})", with, band, where));
             }
             oweGreet = true;
         }
@@ -15384,17 +15653,29 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     tickprof::Span cohortSteer(tickprof::Part::Cohort);
     // The NM hunt is for an all-bot Harem party. A real player in the party (or the alliance, which
     // sets withPlayer) plays with that player: assist, camp if one is set, otherwise follow.
-    const bool haremHunt = haremNmOn() && bot.haremBot && PChar->PParty != nullptr && !bot.withPlayer;
+    bool haremHunt = haremNmOn() && bot.haremBot && PChar->PParty != nullptr && !bot.withPlayer;
     // The camp walks also skip the tick PParty is dropped. haremHunt is false then, and a
     // leftover headingOut would walk the old camp. A hunt, or a party row in the zone-in
     // window, is enough. A stale row outside that window is not.
     // A player in the party does not keep those walks. The leader follows instead.
-    const bool haremCamp = !bot.withPlayer && (haremHunt || (haremNmOn() && bot.haremBot && (haremLeading(bot.charId) || (partyGapOpen(bot.charId) && partyRowRecent(bot.charId)))));
+    bool haremCamp = !bot.withPlayer && (haremHunt || (haremNmOn() && bot.haremBot && (haremLeading(bot.charId) || (partyGapOpen(bot.charId) && partyRowRecent(bot.charId)))));
     // A mob already on the party, or the mob a real member just engaged. Fought, not walked away from.
     const bool haremAttacked = partyFight(PChar, PTarget);
     if (ownMove && haremHunt && PChar->PParty->GetLeader() == PChar && haremSteer(bot, packets, PChar, tick, haremAttacked))
     {
         return;
+    }
+    // No hunt this tick, and the party is still up: form and camp on the same band as every other party.
+    // Hunts are keyed by the leader. A follower's own id is never in that map, so testing it cleared
+    // the guards and the member walked off to pull. The tick the party drops keeps haremCamp.
+    if (PChar->PParty != nullptr)
+    {
+        const auto* PLead = PChar->PParty->GetLeader();
+        if (PLead == nullptr || !haremLeading(PLead->id))
+        {
+            haremHunt = false;
+            haremCamp = false;
+        }
     }
     cohortSteer.finish();
 
@@ -15418,6 +15699,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             watchCampLevel(bot, PChar, botIds, tick);
         }
         startHeadOut(bot, PChar, botIds, tick);
+    }
+
+    // A band of 10 or higher that is standing in a starter zone, a nation's city, or anywhere else
+    // that is not its gathering spot or camp, is pointed at that town. The yank below walks them.
+    if (ownMove && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
+    {
+        holdPartyToBand(bot, PChar);
     }
 
     // Still in the wrong zone for the party being built, or for the camp it is recruiting at. Zone, then walk.

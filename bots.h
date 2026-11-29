@@ -3676,6 +3676,24 @@ struct PartyMeet
 // The gathering spot for this level. A Windurst bot at 12-17 uses Mhaura; anyone already in a spot stays there.
 auto partyMeetFor(uint8 level, uint8 nation, xi::ZoneId here) -> PartyMeet;
 auto partyMeetZone(xi::ZoneId zone, const PartyMeet& meet) -> bool;
+// The six starter fields and the three nations' cities. No stranger is asked here.
+auto partyQuietZone(xi::ZoneId zone) -> bool;
+// Centre of the recruit band: the recruit row, else the party's average, else this bot's level.
+auto partyBandCenter(const CCharEntity* PChar) -> int;
+auto partyBandRange(int center) -> std::pair<int, int>; // centre ± PARTY_LEVEL_SPREAD, clamped to 1..75
+// A stranger may be asked in this zone. The band is 10 or higher, the zone is not quiet,
+// and it is that band's gathering zone or one of its camps.
+auto partyStrangerZone(const CCharEntity* PLeader, xi::ZoneId zone) -> bool;
+// A /seek player, or an invite already queued for one. The player's zone is this party's
+// meet town, a door, or its camp once a camp is picked. A quiet zone and a band under 10 never qualify.
+auto partySeekerZone(const CCharEntity* PLeader, xi::ZoneId zone) -> bool;
+// This party is standing in the camp it already picked. A findCamps spot has no kCamps row, so
+// partyStrangerZone is false, but the party is not walked back to town from there.
+auto partyAtOwnCamp(const CCharEntity* PChar) -> bool;
+// True when a real player is in this party.
+auto partyHoldsPlayer(const CCharEntity* PChar) -> bool;
+// A bot party at band 10+ standing anywhere else is pointed at its gathering town. A real player's party is left there.
+void holdPartyToBand(Bot& bot, CCharEntity* PChar);
 void setPartyMeet(Bot& bot, const Place& spot); // one log line; a walk aimed at another zone is dropped
 void retargetPartyMeet(Bot& bot);              // after a job or level change: the town for the level they are now
 void clearPartyMeet(Bot& bot);
