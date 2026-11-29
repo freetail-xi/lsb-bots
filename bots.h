@@ -3375,6 +3375,7 @@ auto lootHeldForPlayer(CCharEntity* PChar, uint8 slot) -> bool; // a real player
 void declineTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // client's cancel. Never agrees to a player trade
 auto poolPlayer(CCharEntity* PChar) -> const CCharEntity*;               // a real player in this treasure pool, or null
 auto passDrop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint8 slot) -> bool; // one pass, logged the way passLoot logs
+void markLootAnswered(uint32 charId);                                  // this bot sent a lot or a pass this think
 auto answeredLoot(uint32 charId) -> bool;                                // this bot already sent a lot or a pass this think
 void noteInteraction(std::string_view which);                          // trade, invite, emote, claim, spot, pass. The census counts these
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);

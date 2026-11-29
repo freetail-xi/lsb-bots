@@ -5960,7 +5960,8 @@ auto spawnFits(const FarmSpawn& spot, const int lo, const int hi) -> bool
 // The low side of the solo window is for picking a craft camp, not for refusing this drop.
 auto grassKillable(const FarmSpawn& spot, const int hi) -> bool
 {
-    if (spot.zone != xi::ZoneId::MeriphataudMountains || !fieldZone(spot.zone))
+    // NM and placeholder rows (HH's drop index) are not the Crane Flies: runFarm refuses them for the grass farm.
+    if (spot.nm || spot.zone != xi::ZoneId::MeriphataudMountains || !fieldZone(spot.zone))
     {
         return false;
     }
@@ -7803,7 +7804,15 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 blocked = true;
                 return;
             }
-            if (skipMob(PChar, PMob))
+            // skipMob only allows plain Normal mobs. The NM itself (nmNamed) gets the basic checks instead.
+            if (nmNamed)
+            {
+                if (PMob->PAI == nullptr || PMob->isDead() || !PMob->PAI->IsSpawned() || PMob->PAI->IsEngaged() || PMob->m_OwnerID.isSet())
+                {
+                    return;
+                }
+            }
+            else if (skipMob(PChar, PMob))
             {
                 return;
             }
@@ -13953,6 +13962,11 @@ void considerHelp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
 auto passHelpLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     const bool open = bot.helpMob != 0 || (bot.helpLootUntil != timer::time_point{} && tick < bot.helpLootUntil);
+    // One loot answer a tick: the hunt-help pass may already have sent one.
+    if (PChar != nullptr && answeredLoot(PChar->id))
+    {
+        return false;
+    }
     if (!open || !settingOr<bool>("bots.LOOT_PASS", false) || bot.helpCaller == 0 || isPoolChar(bot.helpCaller) || PChar == nullptr ||
         PChar->PTreasurePool == nullptr || PChar->isInEvent())
     {

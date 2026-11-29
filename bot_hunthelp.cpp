@@ -1421,9 +1421,15 @@ void passHuntLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         {
             continue;
         }
+        // One loot answer a tick (PX3): stop if something already answered this think, and record this one.
+        if (answeredLoot(PChar->id))
+        {
+            return;
+        }
         auto packet = makePacket<GP_CLI_COMMAND_TROPHY_ABSENCE>();
         packet->as<GP_CLI_COMMAND_TROPHY_ABSENCE>()->TrophyItemIndex = slot;
         send(bot, packets, *packet);
+        markLootAnswered(PChar->id);
         if (!pool->hasPassedItem(PChar, slot) && items[slot].ID == id)
         {
             return;
