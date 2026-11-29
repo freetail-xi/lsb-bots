@@ -2596,13 +2596,19 @@ auto holdsEntry(CCharEntity* PChar) -> bool
 
 } // namespace
 
+// Defined with the licence walker. A wounds step is Chocobo's Wounds, not every job trip.
+auto woundsTrip(const Bot& bot) -> bool;
+
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (PChar == nullptr || PChar->currentEvent == nullptr)
     {
         return false;
     }
-    if (!missionsOn() && !(bot.mission && bot.mission->subjob))
+    // Chocobo's Wounds finishes its own cutscene. It runs from MOVE_SERVICES while MISSIONS is off.
+    // Cancelling that scene sends an option other than 1, and the script records a decline.
+    // Any other job trip still cancels while MISSIONS is off, before a battlefield entry can register.
+    if (!missionsOn() && !woundsTrip(bot) && !(bot.mission && bot.mission->subjob))
     {
         // A limit break finishes its own cutscenes. MISSIONS does not have to be on for that.
         if (!(bot.mission && bot.mission->lb && limitBreaksOn()))
@@ -5773,6 +5779,30 @@ auto rewardRoom(const ju::Step& step) -> int
     return 0;
 }
 
+// Chocobo's Wounds writes Quest[3][4]Prog in the same finish as addQuest. A later save can keep
+// Prog and drop the current bit. getQuestStatus then says available, the accept row matches,
+// and the feed rows (status 1) never do. Put the bit back. Same write as addQuest.
+void keepWoundsStatus(CCharEntity* PChar)
+{
+    if (PChar == nullptr || charutils::getQuestStatus(PChar, 3, 4) != 0)
+    {
+        return;
+    }
+    const auto prog = PChar->getCharVar("Quest[3][4]Prog");
+    if (prog < 1)
+    {
+        return;
+    }
+    PChar->m_questLog[3].current[4 / 8] |= static_cast<uint8>(1u << (4 % 8));
+    charutils::SaveQuestsList(PChar);
+    // Once per character. A bit that keeps dropping would write the quest list on every pass.
+    static std::map<uint32, uint8> noted;
+    if (noted.emplace(PChar->id, 1).second)
+    {
+        ShowInfoFmt("bots: {} restores chocobo's wounds quest bit (Quest[3][4]Prog {})", PChar->getName(), prog);
+    }
+}
+
 auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool licenceOnly = false) -> bool
 {
     if (bot.mission && bot.mission->subjob)
@@ -5949,6 +5979,11 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
             dropTrip(bot);
         }
         return false;
+    }
+
+    if (job == kBstJob)
+    {
+        keepWoundsStatus(PChar);
     }
 
     const ju::Step* step  = nullptr;

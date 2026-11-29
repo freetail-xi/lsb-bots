@@ -456,6 +456,49 @@ void loadZone(const uint16 id, const bool quiet = false)
     }
 }
 
+// Lower Jeuno, Upper Jeuno, Port Jeuno, and Ru'Lude Gardens are one city. A citizen
+// home is Lower Jeuno. Leaving it walks across at least one of the other three.
+auto jeunoHome(const xi::ZoneId zone) -> bool
+{
+    switch (zone)
+    {
+        case xi::ZoneId::LowerJeuno:
+        case xi::ZoneId::UpperJeuno:
+        case xi::ZoneId::PortJeuno:
+        case xi::ZoneId::RuludeGardens:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// A dungeon zone. The zone-line coordinates sit close together, so a straight line
+// prices King Ranperre's Tomb and Oldton Movalpolos as a shortcut. The walk does not finish them.
+// The mask is the zone the server already loaded. A yaml read here would push into gEdges
+// while a caller still holds an element, and it would skip the plan's file budget.
+auto dungeonZone(const xi::ZoneId zone) -> bool
+{
+    const auto* area = zoneutils::GetZone(zone);
+    if (area == nullptr)
+    {
+        return false;
+    }
+    return (area->GetTypeMask() & xi::ZoneType::Dungeon) != xi::ZoneType::Unknown;
+}
+
+// Straight line out of Jeuno is 18 to 23 minutes for every nation except San d'Oria.
+// The walk across the four city zones and then the fields runs past the 30 minute hop cap.
+// 1.25 only withholds the last fifth. 1.7 withholds a straight line past about 17.6 minutes.
+constexpr float kJeunoSlack = 1.7f;
+
+// The 1.7 cap is a citizen whose home is Jeuno, on both legs and every replan.
+// The home is citizenHomeZone. The zone this plan started in is a different fact:
+// the way home from San d'Oria starts in San d'Oria, and a Bastok citizen walks back from Lower Jeuno.
+auto jeunoCitizen(const std::string_view what, const uint32 charId) -> bool
+{
+    return what == "citizen" && jeunoHome(citizenHomeZone(charId));
+}
+
 auto yalmsPerSecond(const CCharEntity* PChar) -> float
 {
     const float raw = PChar != nullptr ? static_cast<float>(PChar->GetSpeed()) : 0.0f;
@@ -1031,6 +1074,10 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     const bool rental = rentalChocobo(PChar);
     const auto cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
     const auto tie    = walk.search->warps ? static_cast<float>(moveTieSeconds()) : 0.0f;
+    // A citizen trip never prices a dungeon as a road, on either leg and on every replan.
+    // The 1.7 cap stays with a Jeuno home. A Bastok citizen leaving Lower Jeuno keeps the ordinary cap.
+    const bool citizen  = walk.tripWhat == "citizen";
+    const bool jeunoCap = citizen && PChar != nullptr && jeunoCitizen(walk.tripWhat, PChar->id);
     int  loads = 0;
     int  steps = 0;
     bool over  = false;
@@ -1073,7 +1120,10 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         const bool isGoal = zone == search.goal;
         if (isGoal)
         {
-            if (search.dist[u] > cap && (search.bestGoal < 0 || search.bestGoalTime > cap))
+            // A Jeuno-home citizen uses the same cap as footReach. A straight line that still
+            // fits the raw hop cap does not fit the walk across the city and the fields.
+            const float allow = jeunoCap ? cap / kJeunoSlack : cap;
+            if (search.dist[u] > allow && (search.bestGoal < 0 || search.bestGoalTime > allow))
             {
                 search.overAt = u;
                 const bool service = moveShipsOn() && chainHasService(search, u);
@@ -1095,7 +1145,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             const bool better = search.bestGoal < 0 || search.dist[u] + tie < search.bestGoalTime ||
                                 (search.dist[u] < search.bestGoalTime && search.gil[u] <= search.bestGoalGil) ||
                                 (search.gil[u] < search.bestGoalGil && search.dist[u] <= search.bestGoalTime + tie);
-            if (search.dist[u] <= cap && better)
+            if (search.dist[u] <= allow && better)
             {
                 search.bestGoal     = static_cast<int>(u);
                 search.bestGoalTime = search.dist[u];
@@ -1143,8 +1193,14 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             {
                 return false;
             }
-            const auto& out = gEdges[ei];
+            // Copy. dungeonZone and anything it calls must not see a reference into gEdges.
+            const Edge out = gEdges[ei];
             if (blocksPast(out.to, walk.goal, walk.tripWhat))
+            {
+                return false;
+            }
+            // Same rule as footReach: a dungeon is not a road on a citizen trip. The goal itself stays open.
+            if (citizen && dungeonZone(out.to) && out.to != walk.goal)
             {
                 return false;
             }
@@ -1180,9 +1236,15 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             {
                 continue;
             }
-            const auto& edge = gEdges[ei];
+            // Copy before dungeonZone and relaxLine. relaxLine calls zoneReach, which loadZone's
+            // and can reallocate gEdges. An index stays valid; a reference does not.
+            const Edge edge = gEdges[ei];
             // A present-day mission has no business walking into a [S] zone to get somewhere else.
             if (blocksPast(edge.to, walk.goal, walk.tripWhat))
+            {
+                continue;
+            }
+            if (citizen && dungeonZone(edge.to) && edge.to != walk.goal)
             {
                 continue;
             }
@@ -5231,8 +5293,10 @@ void offerMount(Search& search, const uint16 fromNode, WarpLink link, const floa
     }
 }
 
-void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 v, const Edge& edge, const uint32 ei, const bool rental, const float cap, const float tie)
+void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 v, const Edge& held, const uint32 ei, const bool rental, const float cap, const float tie)
 {
+    // zoneReach loads zones and push_backs into gEdges. held may be an element of that vector.
+    const Edge edge = held;
     const bool fromMount = nodeMounted(search, u) || (rental && u == search.start);
     const bool mountDest = zoneutils::CanZoneUseMisc(edge.to, xi::ZoneMisc::Mount);
     const auto here      = u < search.entry.size() ? search.entry[u] : position_t{};
@@ -5900,8 +5964,10 @@ auto routeHopHeld(const uint32 charId, const xi::ZoneId from, const xi::ZoneId z
 // The zone-line half of resume(): past zones stay out, a paired return is not a shortcut,
 // and the price is secondsAt plus the zone-change allowance. The home city also pays the
 // walk from the middle of its gates to the line, which the old search left out.
-// Straight-line minutes still run short of the wall clock, so the last fifth of the cap
-// is not offered. One search per home city. warmFootReach runs it at startup.
+// A dungeon is not a citizen road from any home. Jeuno's four zones are one city.
+// The first hop from a Jeuno home is the walk from the far gate to the exit, the same edges
+// resume() will walk, and a straight line past about 17.6 minutes is not offered.
+// Other homes keep the last fifth. One search per home city. warmFootReach runs it at startup.
 namespace
 {
 // A plan in the last fifth of the cap still turns back on the wall clock.
@@ -5932,8 +5998,10 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
         return it->second;
     }
 
-    const float             cap = static_cast<float>(minutes) * 60.0f;
-    const float             inf = cap + 1.0f;
+    const float             cap    = static_cast<float>(minutes) * 60.0f;
+    const bool              jeuno = jeunoHome(from);
+    const float             slack = jeuno ? kJeunoSlack : kFootSlack;
+    const float             inf   = cap + 1.0f;
     std::vector<float>      dist(MAX_ZONEID, inf);
     std::vector<position_t> entry(MAX_ZONEID);
     std::vector<int32>      via(MAX_ZONEID, -1);
@@ -5987,7 +6055,7 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
                 bestCost = dist[i];
             }
         }
-        if (best < 0 || bestCost * kFootSlack > cap)
+        if (best < 0 || bestCost * slack > cap)
         {
             break;
         }
@@ -6005,8 +6073,13 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
             {
                 continue;
             }
-            const auto& edge = gEdges[ei];
+            const Edge edge = gEdges[ei];
             if (pastZone(edge.to))
+            {
+                continue;
+            }
+            // resume() skips a dungeon door on every citizen trip. footReach is that offer.
+            if (dungeonZone(edge.to))
             {
                 continue;
             }
@@ -6024,9 +6097,13 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
             {
                 continue;
             }
-            const auto& edge = gEdges[ei];
+            const Edge edge = gEdges[ei];
             // A present-day town is not reached by walking into a [S] zone. resume() skips the same edges.
             if (pastZone(edge.to))
+            {
+                continue;
+            }
+            if (dungeonZone(edge.to))
             {
                 continue;
             }
@@ -6041,7 +6118,30 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
                 continue;
             }
             float step = kZoneSeconds;
-            if (zoneId == start)
+            if (zoneId == start && jeuno)
+            {
+                // The citizen can be at the opposite gate. The midpoint of the three Lower Jeuno
+                // lines is not that walk, and it is not the walk resume() prices from the character.
+                position_t standAt = edge.origin;
+                float      far    = 0.0f;
+                bool       have   = false;
+                for (const auto oi : gExits[start])
+                {
+                    if (oi >= gEdges.size() || oi == ei)
+                    {
+                        continue;
+                    }
+                    const auto sec = secondsAt(nullptr, gEdges[oi].origin, edge.origin, false);
+                    if (!have || sec > far)
+                    {
+                        have    = true;
+                        far     = sec;
+                        standAt = gEdges[oi].origin;
+                    }
+                }
+                step = (have ? secondsAt(nullptr, standAt, edge.origin, false) : cross) + kZoneSeconds;
+            }
+            else if (zoneId == start)
             {
                 step = cross + kZoneSeconds;
             }
@@ -6050,7 +6150,7 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
                 step = secondsAt(nullptr, entry[zoneId], edge.origin, false) + kZoneSeconds;
             }
             const float nextCost = dist[zoneId] + step;
-            if (nextCost < dist[next] && nextCost * kFootSlack <= cap)
+            if (nextCost < dist[next] && nextCost * slack <= cap)
             {
                 dist[next]  = nextCost;
                 entry[next] = edge.destination;

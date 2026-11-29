@@ -126,7 +126,8 @@ inline constexpr Step kSteps[] = {
          "dark knight unlock"),
 
     // Beastmaster. Chocobo's Wounds, Save My Son, then one cutscene.
-    talk(9, 3, 4, 0, nullptr, -1, 20, kNoPre, 0, 244, 17776652u, -57.023f, 8.199f, 97.519f, 71, 1, 0, "wounds accept"),
+    // Prog is set in the same finish as addQuest. Status 0 with Prog already past 0 is not "available".
+    talk(9, 3, 4, 0, "Quest[3][4]Prog", 0, 20, kNoPre, 0, 244, 17776652u, -57.023f, 8.199f, 97.519f, 71, 1, 0, "wounds accept"),
     make(9, 3, 4, 1, "Quest[3][4]Prog", 1, -1, -1, 0, 0, 0, 0, kNoPre, 0, ms::Kind::Npc, 244, 17776650u, -61.257f, 8.199f, 92.925f, 57, 0, 534, 1, 0, 0, 0, 0, 0,
          kTimerWait, 0, "wounds feed 1", "Quest[3][4]Timer"),
     make(9, 3, 4, 1, "Quest[3][4]Prog", 2, -1, -1, 0, 0, 0, 0, kNoPre, 0, ms::Kind::Npc, 244, 17776650u, -61.257f, 8.199f, 92.925f, 58, 0, 534, 1, 0, 0, 0, 0, 0,
