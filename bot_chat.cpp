@@ -76,6 +76,13 @@ struct Request
     uint32      stamp{}; // 0 for lines that aren't an answer; a newer answer cancels an older one
     bool        japanese{}; // JP bot: keep UTF-8, and don't send a reply that isn't Japanese
     uint8       jpSituation{}; // 0 chat, 1 an invite is coming, 2 every party is full. Picks the fallback line.
+    bool        huntParse{};   // the reply is a monster name for hunt help, not a line to say
+};
+
+struct HuntNote
+{
+    uint32      stamp{};
+    std::string text;
 };
 
 struct Reply
@@ -96,6 +103,7 @@ struct Shared
     std::condition_variable wake;
     std::deque<Request>     requests;
     std::vector<Reply>      replies;
+    std::vector<HuntNote>   huntNotes;
     std::map<uint32, timer::time_point> dropped; // answer stamps superseded while the worker still has them
 };
 
@@ -801,6 +809,28 @@ void worker()
             {
                 continue;
             }
+        }
+
+        if (request.huntParse)
+        {
+            std::string answer = "NONE";
+            try
+            {
+                const auto result  = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), request.body,
+                                              std::max(5, settings::get<int32>("bots.LLM_TIMEOUT")));
+                const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), false) : std::nullopt;
+                if (content && !content->empty())
+                {
+                    answer = *content;
+                }
+            }
+            catch (const std::exception&)
+            {
+                answer = "NONE";
+            }
+            std::lock_guard lock(shared.mutex);
+            shared.huntNotes.push_back(HuntNote{ request.stamp, std::move(answer) });
+            continue;
         }
 
         try
@@ -1906,6 +1936,8 @@ auto answerPlace(const std::vector<Listener>& listeners, CCharEntity* PSpeaker) 
 void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 {
     tickprof::Span chat(tickprof::Part::Chat);
+    // Before the chat switch. A help shout is a request even when bots are not chatting.
+    noteHuntChat(online);
     if (!settings::get<bool>("bots.CHAT_ENABLED"))
     {
         for (auto& bot : online)
@@ -3650,6 +3682,51 @@ void replyJpOnly(const Bot& bot, const uint8 kind, const std::string& to)
 {
     std::lock_guard lock(shared.mutex);
     shared.replies.push_back(Reply{ bot.charId, kind, isTell(kind) ? to : std::string{}, "jp only", timer::now(), false, true });
+}
+
+auto askHuntParse(const Bot& bot, const std::string& line) -> uint32
+{
+    if (!settings::get<bool>("bots.CHAT_ENABLED") || settings::get<std::string>("bots.LLM_URL").empty() || line.empty())
+    {
+        return 0;
+    }
+    // Hunt parses use their own stamp range, so the chat answer stamps (askStamp, from 1) can't collide
+    // with them in shared.dropped or the cancel step.
+    static uint32 stamp = 0x80000000u;
+    const auto    mine  = stamp++;
+    if (stamp == 0)
+    {
+        stamp = 0x80000000u;
+    }
+    const auto system = "The player said a line. If they are asking for help killing a monster, reply with only that monster's name. Otherwise reply NONE. No other words.";
+    std::string model;
+    if (const auto modelName = settings::get<std::string>("bots.LLM_MODEL"); !modelName.empty())
+    {
+        model = fmt::format(R"("model":"{}",)", jsonEscape(modelName));
+    }
+    const auto messages = fmt::format(R"({{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}})", jsonEscape(system), jsonEscape(line));
+    const auto body     = fmt::format(R"({{{}"messages":[{}],"max_tokens":24,"temperature":0}})", model, messages);
+    std::lock_guard lock(shared.mutex);
+    if (shared.requests.size() >= kMaxPending)
+    {
+        return 0;
+    }
+    shared.requests.push_back(Request{ bot.charId, MESSAGE_TELL, {}, true, body, bot.name, mine, false, 0, true });
+    shared.wake.notify_one();
+    return mine;
+}
+
+auto takeHuntParses() -> std::vector<std::pair<uint32, std::string>>
+{
+    std::lock_guard lock(shared.mutex);
+    std::vector<std::pair<uint32, std::string>> out;
+    out.reserve(shared.huntNotes.size());
+    for (auto& note : shared.huntNotes)
+    {
+        out.emplace_back(note.stamp, std::move(note.text));
+    }
+    shared.huntNotes.clear();
+    return out;
 }
 
 // A fixed line by tell, for things that shouldn't wait on the model.
