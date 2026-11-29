@@ -4608,19 +4608,23 @@ auto nearestHelm(CCharEntity* PChar) -> HelmPick
 
 // Where seekPrey would run, once per hunt look that found nothing: sometimes walk to a point instead.
 // The roll is that look, not every follow tick. No point within 80 yalms, or the roll misses: seekPrey runs as before.
-auto startGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+auto startGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const bool asked = false) -> bool
 {
+    if (PChar->PAI == nullptr || PChar->StatusEffectContainer == nullptr)
+    {
+        return false;
+    }
     if (bot.citizen || bot.withPlayer || PChar->PParty != nullptr || PChar->PAI->IsEngaged() ||
         PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
     {
         return false;
     }
-    if (tick < bot.nextGather)
+    // A pilot ask skips the cooldown and the chance. The point and a free bag still have to be there.
+    if (!asked && tick < bot.nextGather)
     {
         return false;
     }
 
-    const auto chance = settings::get<uint32>("bots.GATHER_CHANCE");
     if (freeSlots(PChar) < kGatherFree)
     {
         return false;
@@ -4631,7 +4635,7 @@ auto startGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> 
     {
         return false;
     }
-    if (xirand::GetRandomNumber<uint32>(100) >= chance)
+    if (!asked && xirand::GetRandomNumber<uint32>(100) >= settings::get<uint32>("bots.GATHER_CHANCE"))
     {
         return false;
     }
@@ -13453,6 +13457,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A path step last tick can leave a NaN or a huge y. Fix it before a homepoint or a zone-out saves chars.
     repairPosition(PChar, "stood");
     syncCrowdHold(bot, PChar);
+    // Applies a finished decision and may queue the next ask. HTTP stays off this thread.
+    pilotThink(bot, packets, tick);
     // Idle starts here, after the once-per-tick upkeep, so that work is not booked as idle.
     // A bot who keeps going still counts it in the gap, which starts at the top of think.
     const auto idleBegan   = tickprof::clock();
@@ -13522,6 +13528,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
 
             bot.heard.push_back(Heard{ kind, fromName, std::move(message) });
+            pilotOnChat(bot, bot.heard.back());
         }
         else if (packet->getType() == static_cast<uint16>(PacketS2C::GP_SERV_COMMAND_MOTIONMES))
         {
@@ -14277,7 +14284,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
 
-    if (bot.citizen)
+    // A pilot hold blocks only the accept and the decline. Outgoing invites and join requests still run.
+    const bool pilotHolds = pilotTakeInvite(bot, packets, tick);
+    if (!pilotHolds && bot.citizen)
     {
         if (!bot.invites.empty())
         {
@@ -14289,7 +14298,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             declineInvite(bot, packets);
         }
     }
-    else if (keyBotsOn() && !endgameBot(bot) && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance)
+    else if (!pilotHolds && keyBotsOn() && !endgameBot(bot) && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance)
     {
         // Once per login. A later invite is still declined, without another line.
         if (!bot.keyDeclineNoted)
@@ -14299,7 +14308,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         declineInvite(bot, packets);
     }
-    else if (anyCohortOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Party && PChar->PParty == nullptr &&
+    else if (!pilotHolds && anyCohortOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Party && PChar->PParty == nullptr &&
              [&]()
              {
                  auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
@@ -14309,7 +14318,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // Keystone, JP, and the pool do not join each other. A real player still does.
         declineInvite(bot, packets);
     }
-    else if (jpBotsOn() && bot.jpBot && PChar->InvitePending.entity.UniqueNo != 0 &&
+    else if (!pilotHolds && jpBotsOn() && bot.jpBot && PChar->InvitePending.entity.UniqueNo != 0 &&
              [&]()
              {
                  auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
@@ -14329,7 +14338,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (const bool allianceInvite = allianceOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance &&
                                          PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->m_PAlliance == nullptr;
-             (PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr) || allianceInvite)
+             !pilotHolds && ((PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr) || allianceInvite))
     {
         // A bot's alliance invite is accepted only from the same cohort, and only while KEY_ALLIANCE is on.
         // A real player's invite is unchanged. Trusts still have to clear before the accept below.
@@ -16111,6 +16120,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
         // GATHERING false: the flag is read and both branches are skipped, and hunt, seek, and wander are unchanged.
         const bool gatheringOn = settings::get<bool>("bots.GATHERING");
+        // A player's "stay" on a bot that is not piloted must not freeze the solo hunt. That bot
+        // still fishes, seeks, and wanders once it is alone. Only a pilot's stay holds it here.
+        const bool holdStay = pilotHoldsStay(bot);
         if (bot.fishing && onFishingTrip(bot, packets, PChar, botIds, tick))
         {
             return;
@@ -16139,7 +16151,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             // Nothing to hunt (this is where seekPrey runs). One roll per hunt look, and only if a point is close.
             // Fishing and crafting are the same look, and only for a bot with no party. A party leader stays at camp.
-            if (looked && PChar->PParty == nullptr && !bot.fishing && !bot.crafting)
+            if (looked && PChar->PParty == nullptr && !bot.fishing && !bot.crafting && !holdStay)
             {
                 if (gatheringOn && !bot.gather && startGather(bot, PChar, tick) && onGatherTrip(bot, packets, PChar, tick))
                 {
@@ -16167,13 +16179,439 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
             }
             // Nothing within 30 yalms: after a minute, walk to another camp. A player's party never gets here.
-            if (seekPrey(bot, packets, PChar, tick))
+            // A piloted bot's stay is "fight, but do not walk off". Any other bot is unchanged.
+            if (!holdStay && seekPrey(bot, packets, PChar, tick))
             {
                 return;
             }
         }
-        wander(bot, packets, PChar, tick);
+        if (!holdStay)
+        {
+            wander(bot, packets, PChar, tick);
+        }
     }
+}
+
+// The row runSolo hunts. 0xFFFF is the starter roam, which walks to a spot and does not pull.
+auto campIndexFor(const xi::ZoneId zone, const int level) -> uint16
+{
+    uint16 fallback = 0xFFFF;
+    for (uint16 index = 0; index < camps::kCamps.size(); ++index)
+    {
+        const auto& row = camps::kCamps[index];
+        if (static_cast<xi::ZoneId>(row.zone) != zone)
+        {
+            continue;
+        }
+        if (fallback == 0xFFFF)
+        {
+            fallback = index;
+        }
+        if (level >= static_cast<int>(row.lo) && level <= static_cast<int>(row.hi))
+        {
+            return index;
+        }
+    }
+    return fallback;
+}
+
+// The pilot's camp and travel. The walk is the head-out the party already uses.
+// A solo hunt, with ACTIVITIES on, is the camp activity runSolo already pulls.
+// Travel does not start that activity. A real player's party is refused by the caller.
+void pilotAim(Bot& bot, CCharEntity* PChar, const Place& place, const timer::time_point tick, const bool hunt)
+{
+    bot.stay     = false;
+    bot.followId = 0;
+    // A new camp or walk replaces the activity the previous lease left running.
+    if (bot.activity != Activity::None)
+    {
+        stopActivity(bot, tick, "pilot");
+    }
+    if (PChar->PParty != nullptr)
+    {
+        bot.returnCamp     = place;
+        bot.returnUntil    = tick + kReturnCap;
+        bot.headingOut     = true;
+        outings[PChar->id] = Outing{ place, bot.returnUntil };
+        noteOutingZones();
+        return;
+    }
+    if (PChar->getZone() == place.zone)
+    {
+        bot.returnCamp.reset();
+        bot.returnUntil = {};
+        bot.headingOut  = false;
+        // ACTIVITIES off: think's own hunt pulls. A Solo activity would sit unused and block that.
+        if (hunt && activitiesOn())
+        {
+            bot.activityCamp = campIndexFor(place.zone, static_cast<int>(PChar->GetMLevel()));
+            bot.activitySpot = place;
+            beginActivity(bot, PChar, Activity::Solo, "pilot", tick + kActivityFor);
+        }
+        return;
+    }
+    bot.returnCamp  = place;
+    bot.returnUntil = tick + kReturnCap;
+    bot.headingOut  = true;
+}
+
+// In the camp zone the head-out flag would stop the solo activity from running.
+void pilotDropHead(Bot& bot, CCharEntity* PChar)
+{
+    if (PChar != nullptr && bot.headingOut)
+    {
+        endHeadOut(bot, PChar);
+    }
+    bot.returnCamp.reset();
+    bot.returnUntil = {};
+}
+
+// A hunt or travel lease owns the walk and the solo activity until the lease ends.
+// A re-aim would otherwise start a fresh 30 minute activity that outlives the lease.
+void pilotStretch(Bot& bot, CCharEntity* PChar, const timer::time_point until)
+{
+    if (PChar == nullptr || until == timer::time_point{})
+    {
+        return;
+    }
+    if (bot.returnUntil != timer::time_point{})
+    {
+        bot.returnUntil = until;
+        if (const auto it = outings.find(PChar->id); it != outings.end())
+        {
+            it->second.until = until;
+        }
+    }
+    if (bot.activity != Activity::None)
+    {
+        bot.activityUntil = until;
+    }
+}
+
+auto pilotMoveBlock(const Bot& bot, const CCharEntity* PChar) -> const char*
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr || charZoning(PChar))
+    {
+        return "can't move";
+    }
+    if (PChar->PAI == nullptr)
+    {
+        return "can't move";
+    }
+    if (PChar->isDead())
+    {
+        return "dead";
+    }
+    if (bot.citizen)
+    {
+        return "stays in town";
+    }
+    if (bot.withPlayer)
+    {
+        return "in a real player's party";
+    }
+    if (PChar->PParty != nullptr)
+    {
+        for (const auto* member : PChar->PParty->members)
+        {
+            if (member != nullptr && member->objtype == TYPE_PC && !isPoolChar(member->id))
+            {
+                return "a real player is in the party";
+            }
+        }
+        if (PChar->PParty->GetLeader() != PChar)
+        {
+            return "not the party leader";
+        }
+        if (PChar->PParty->m_PAlliance != nullptr)
+        {
+            for (auto* party : PChar->PParty->m_PAlliance->partyList)
+            {
+                if (party == nullptr)
+                {
+                    continue;
+                }
+                for (const auto* member : party->members)
+                {
+                    if (member != nullptr && member->objtype == TYPE_PC && !isPoolChar(member->id))
+                    {
+                        return "a real player is in the party";
+                    }
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+auto pilotCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const uint8 asked) -> const char*
+{
+    if (const char* why = pilotMoveBlock(bot, PChar))
+    {
+        return why;
+    }
+    const int mine = PChar->PParty != nullptr ? averageLevel(PChar) : static_cast<int>(PChar->GetMLevel());
+    if (asked != 0 && std::abs(static_cast<int>(asked) - mine) > partySpread())
+    {
+        return "level range";
+    }
+    const auto level = static_cast<uint8>(std::clamp(asked != 0 ? static_cast<int>(asked) : mine, 1, 75));
+    const auto camp  = pickPartyCamp(PChar, level);
+    if (!camp)
+    {
+        return "no camp";
+    }
+    if (zoneLoopAvoids(bot, 0, camp->zone, tick))
+    {
+        return "that camp is on hold";
+    }
+    pilotAim(bot, PChar, *camp, tick, true);
+    return nullptr;
+}
+
+auto pilotTravel(Bot& bot, CCharEntity* PChar, const Place& place, const timer::time_point tick) -> const char*
+{
+    if (const char* why = pilotMoveBlock(bot, PChar))
+    {
+        return why;
+    }
+    if (zoneLoopAvoids(bot, 0, place.zone, tick))
+    {
+        return "that zone is on hold";
+    }
+    pilotAim(bot, PChar, place, tick, false);
+    return nullptr;
+}
+
+auto pilotGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> const char*
+{
+    if (const char* why = pilotMoveBlock(bot, PChar))
+    {
+        return why;
+    }
+    if (PChar->PParty != nullptr)
+    {
+        return "in a party";
+    }
+    // ACTIVITIES runs gather as an activity. Off, the hunt-look trip is the one think already walks.
+    if (activitiesOn())
+    {
+        if (!startGathering(bot, PChar, tick))
+        {
+            return "no gathering point";
+        }
+        return nullptr;
+    }
+    if (!settings::get<bool>("bots.GATHERING"))
+    {
+        return "gathering is off";
+    }
+    if (!startGather(bot, PChar, tick, true))
+    {
+        return "no gathering point";
+    }
+    return nullptr;
+}
+
+void pilotArmFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!activitiesOn() || PChar == nullptr || !bot.fishing)
+    {
+        return;
+    }
+    bot.tripReason.clear();
+    bot.activitySpot = Place{ bot.fishing->zone, bot.fishing->spot };
+    beginActivity(bot, PChar, Activity::Fish, "fishing", tick + kActivityFor);
+}
+
+void pilotArmCraft(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!activitiesOn() || PChar == nullptr || !bot.crafting)
+    {
+        return;
+    }
+    bot.tripReason.clear();
+    bot.activitySpot = Place{ bot.crafting->zone, bot.crafting->placed ? bot.crafting->spot : bot.crafting->anchor };
+    beginActivity(bot, PChar, Activity::Craft, "crafting", tick + kActivityFor);
+}
+
+void pilotRelease(Bot& bot, PacketSystem& packets, const timer::time_point tick)
+{
+    auto* PChar = bot.entity();
+    if (bot.fishing)
+    {
+        stopFishing(bot, packets, tick, "pilot");
+    }
+    if (bot.crafting)
+    {
+        stopCrafting(bot, tick, "pilot");
+    }
+    if (bot.gather && PChar != nullptr)
+    {
+        stopGather(bot, packets, tick, "pilot");
+    }
+    if (bot.activity != Activity::None)
+    {
+        stopActivity(bot, tick, "pilot");
+    }
+    if (PChar != nullptr && (bot.headingOut || bot.returnUntil != timer::time_point{}))
+    {
+        endHeadOut(bot, PChar);
+        bot.returnCamp.reset();
+        bot.returnUntil = {};
+    }
+}
+
+auto pilotInviteBlock(const Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> const char*
+{
+    if (PChar == nullptr || PChar->InvitePending.entity.UniqueNo == 0)
+    {
+        return "no invite";
+    }
+    if (charZoning(PChar))
+    {
+        return "zoning";
+    }
+    const auto fromId   = PChar->InvitePending.entity.UniqueNo;
+    const bool alliance = PChar->InvitePending.kind == PartyKind::Alliance;
+    if (keyBotsOn() && !endgameBot(bot) && alliance)
+    {
+        return "not a key bot";
+    }
+    if (anyCohortOn() && !alliance && PChar->PParty == nullptr && isPoolChar(fromId) && poolCohort(fromId) != botCohort(bot))
+    {
+        return "different cohort";
+    }
+    if (jpBotsOn() && bot.jpBot)
+    {
+        if (const auto* PFrom = zoneutils::GetChar(fromId); PFrom != nullptr && !isPoolChar(PFrom->id) && !jpOk(PFrom->id))
+        {
+            return "has not asked in Japanese";
+        }
+    }
+    if (cohortErrand(bot) && isPoolChar(fromId) && (botCohort(bot) == 0 || poolCohort(fromId) != botCohort(bot)))
+    {
+        return "on an errand";
+    }
+    if (bstSoloer(PChar) && isPoolChar(fromId))
+    {
+        return "solo beastmaster";
+    }
+    if (alliance && isPoolChar(fromId) && !keyAllianceAccepts(bot, fromId))
+    {
+        return "alliance rules";
+    }
+    if (const auto* PFrom = zoneutils::GetChar(fromId); PFrom != nullptr && zoneLoopAvoids(bot, PFrom->id, xi::ZoneId{}, tick))
+    {
+        return "that invite is on hold";
+    }
+    // Accepting while a party row is still open inserts a second one. Same check think uses.
+    if (!alliance && PChar->PParty == nullptr && partyRow(PChar->id) && !releaseStaleParty(PChar))
+    {
+        return "party row still open";
+    }
+    return nullptr;
+}
+
+// The steps think runs before acceptInvite: wait out a cast, close a bazaar, stop a trip,
+// release trusts, and buy a weapon. False means this tick is waiting and the claim stays.
+// A party accept while already in a party, or an alliance accept while already allied, does not send.
+auto takeInvite(Bot& bot, PacketSystem& packets, const timer::time_point tick) -> bool
+{
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->InvitePending.entity.UniqueNo == 0)
+    {
+        return true;
+    }
+    const bool alliance = PChar->InvitePending.kind == PartyKind::Alliance;
+    if (!alliance && PChar->PParty != nullptr)
+    {
+        return true;
+    }
+    if (alliance && (PChar->PParty == nullptr || PChar->PParty->m_PAlliance != nullptr))
+    {
+        return true;
+    }
+
+    const bool casting = PChar->PAI != nullptr && !PChar->PAI->CanChangeState();
+    if (casting && (activitiesOn() || interactionsOn()))
+    {
+        return false;
+    }
+    if (interactionsOn())
+    {
+        if (PChar->isFishing())
+        {
+            releaseRod(bot, packets, PChar);
+            return false;
+        }
+        if (PChar->hasBazaar() || PChar->isSettingBazaarPrices)
+        {
+            bazaarShut(bot, packets, PChar);
+            if (PChar->hasBazaar() || PChar->isSettingBazaarPrices)
+            {
+                return false;
+            }
+        }
+    }
+    else if (PChar->isSettingBazaarPrices)
+    {
+        bazaarCloseMenu(bot, packets, PChar);
+        return false;
+    }
+    if (bot.activity != Activity::None)
+    {
+        stopActivity(bot, tick, "party invite");
+    }
+    if (bot.crafting)
+    {
+        stopCrafting(bot, tick, "party invite");
+    }
+    if (alliance && !allianceTrustsClear(bot, packets, PChar, tick))
+    {
+        // Declined inside, or the trusts are still releasing. A gone invite is finished.
+        return PChar->InvitePending.entity.UniqueNo == 0;
+    }
+    // No weapon: the same wait the chain uses. An alliance invite is already a party, so it is not held.
+    if (playerItemsOn() && !mainWeaponReady(PChar) && !alliance)
+    {
+        auto*      PFrom  = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
+        const bool real   = PFrom != nullptr && !isPoolChar(PFrom->id);
+        const auto fromId = PChar->InvitePending.entity.UniqueNo;
+        if (!real)
+        {
+            if (!holdForWeapon(bot, PChar, tick) && !mainWeaponReady(PChar))
+            {
+                bot.weaponJoinBy   = {};
+                bot.weaponJoinFrom = 0;
+                declineInvite(bot, packets);
+                return true;
+            }
+            return false;
+        }
+        if (bot.weaponJoinBy == timer::time_point{} || bot.weaponJoinFrom != fromId)
+        {
+            bot.weaponJoinBy   = tick + std::chrono::minutes(2);
+            bot.weaponJoinFrom = fromId;
+            holdForWeapon(bot, PChar, tick);
+            return false;
+        }
+        if (tick < bot.weaponJoinBy)
+        {
+            holdForWeapon(bot, PChar, tick);
+            return false;
+        }
+        bot.weaponJoinBy   = {};
+        bot.weaponJoinFrom = 0;
+        noteBareWeapon(bot, PChar, "party invite", tick);
+    }
+    else
+    {
+        bot.weaponJoinBy   = {};
+        bot.weaponJoinFrom = 0;
+    }
+    acceptInvite(bot, packets);
+    return true;
 }
 
 } // namespace bots

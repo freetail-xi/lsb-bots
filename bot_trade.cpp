@@ -2847,9 +2847,9 @@ void releaseRod(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     }
 }
 
-auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const bool asked) -> bool
 {
-    if (busy(bot, PChar) || bot.gather || bot.fishing || bot.crafting || tick < bot.nextFish)
+    if (busy(bot, PChar) || bot.gather || bot.fishing || bot.crafting || (!asked && tick < bot.nextFish))
     {
         return false;
     }
@@ -2858,9 +2858,10 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
         return false;
     }
     // The guide can send the bot to a zone that is not a neighbor. The chance still rolls once.
+    // A pilot ask skips that roll. The rod, the bait, and a free bot still have to be there.
     if (settingOr<bool>("bots.FISH_GUIDE", false))
     {
-        if (!settings::get<bool>("bots.ACTIVITIES"))
+        if (!asked && !settings::get<bool>("bots.ACTIVITIES"))
         {
             const auto chance = settings::get<uint32>("bots.FISH_CHANCE");
             if (xirand::GetRandomNumber<uint32>(100) >= chance)
@@ -2880,7 +2881,7 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     }
     // The hunt-look roll. ACTIVITIES picks the trip itself, so this chance is not a second gate.
     // FISH_GUIDE already rolled it, above, so a declined guide spot is not a second roll.
-    if (!settingOr<bool>("bots.FISH_GUIDE", false) && !settings::get<bool>("bots.ACTIVITIES"))
+    if (!asked && !settingOr<bool>("bots.FISH_GUIDE", false) && !settings::get<bool>("bots.ACTIVITIES"))
     {
         const auto chance = settings::get<uint32>("bots.FISH_CHANCE");
         if (xirand::GetRandomNumber<uint32>(100) >= chance)
@@ -3413,14 +3414,15 @@ auto craftToBuy(const Bot& bot, CCharEntity* PChar, std::vector<ShopBuy>& wants)
     return !wants.empty();
 }
 
-auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const bool asked) -> bool
 {
-    if (busy(bot, PChar) || bot.gather || bot.fishing || bot.crafting || tick < bot.nextCraft)
+    if (busy(bot, PChar) || bot.gather || bot.fishing || bot.crafting || (!asked && tick < bot.nextCraft))
     {
         return false;
     }
     // Same as fishing: the picker is the only caller while ACTIVITIES is on.
-    if (!settings::get<bool>("bots.ACTIVITIES"))
+    // A pilot ask skips the roll. The synth it can attempt is still required.
+    if (!asked && !settings::get<bool>("bots.ACTIVITIES"))
     {
         const auto chance = settings::get<uint32>("bots.CRAFT_CHANCE");
         if (xirand::GetRandomNumber<uint32>(100) >= chance)
@@ -3740,6 +3742,13 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     }
     trip.phase = kCraftWork;
     return true;
+}
+
+auto pilotCraftName(const Bot& bot) -> const char*
+{
+    const auto [main, second] = craftsFor(bot);
+    (void)second;
+    return craftName(static_cast<uint8>(main));
 }
 
 } // namespace bots

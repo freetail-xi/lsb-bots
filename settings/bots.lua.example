@@ -289,6 +289,13 @@ xi.settings.bots =
     LLM_THINK_TOKENS = 0, -- added to each reply's token limit for a reasoning model, whose thinking counts against it; 0 for others
     LLM_ORDERS   = true, -- the model reads party chat for requests and picks which bot does what; false uses keyword matching
 
+    -- One named bot asks the chat model what to do next. Off, every bot is unchanged. Test server only.
+    ORB_PILOT              = false, -- Master switch. false leaves every bot as it is
+    ORB_PILOTS             = '', -- Comma-separated bot names, for example Kagkor. Anyone not listed is unchanged
+    ORB_PILOT_SECONDS      = 60, -- How often an idle piloted bot asks, in seconds. 0 means 60. A running lease is not polled. An event asks sooner
+    ORB_PILOT_MODEL        = '', -- Model name on the chat router. '' uses LLM_MODEL
+    ORB_PILOT_MAX_PER_HOUR = 90, -- Pilot requests per bot in an hour. 0 means 90
+
     CHAT_PARTY_MINUTES = 4,  -- About this often a bot in your party starts some small talk (and sometimes after a fight). 0 turns it off
     CHAT_SHOUT_MINUTES = 10, -- About this often a bot without a party shouts for one, when real players are in its zone. 0 turns it off
 

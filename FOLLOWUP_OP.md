@@ -1,0 +1,5 @@
+# Follow-up for OP: keep the model at decision points
+
+A comparable project (one model driving one character) found the model is wrong for the real-time layer. Fixed code (a "supervisor") owns targeting, pulls, fights, weapon skills, recovery, travel and stop conditions. The model is asked only at **material events**: a goal reached, a full bag, a time limit, a death, a party or invite change, or a player talking to it. It reads a short filtered event summary, not the full state every few seconds.
+
+Check that `bot_pilot.cpp` works this way. The normal bot code (`think`) plays every tick, and the pilot asks the model only on those events, plus at most once every `ORB_PILOT_SECONDS` while idle. Each decision becomes a bounded "lease": a goal with a time limit and stop conditions (for example "level at Valkurm until 20 or 90 minutes"), which `think` carries out without asking again. Log decisions per hour and tokens per hour in the minute line. If the code polls the model while a lease is running, change it.
