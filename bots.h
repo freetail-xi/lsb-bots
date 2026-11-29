@@ -2542,6 +2542,7 @@ struct Bot
     Supply                      supply{};        // CRAFT_SUPPLY. Not read or written while that switch is off
     uint16                      farmItem{};      // the item this farm is collecting
     uint8                       farmGoal{};      // stop the farm once the bot holds this many (6-12)
+    bool                        woundsFarm{};    // this session's Chocobo's Wounds grass hunt. A craft farm of 534 does not set it.
     bool                        egFarm{};        // claimed by an endgame farm party. EG_FARM off never sets this
     bool                        egSit{};         // walking to or sitting the Lower Jeuno row for that party
     xi::ZoneId                  joinedFrom{};    // zone it accepted a party invite in, for the join log
@@ -2591,10 +2592,14 @@ inline void clearWeaponRegear(Bot& bot)
     bot.regear        = bot.regearWhy != nullptr;
 }
 
+// Crane Fly in Meriphataud Mountains. very_common (24%). The wounds feeds trade one clump each.
+constexpr uint16 kGausebitWildgrass = 534;
+
 // Hourglass, a gobbiebag, a job or nation trip. A cohort party waits these out; they used to block the invite.
+// The wounds grass farm clears its trip so it can zone. The marker is that same errand. A craft farm of 534 is not.
 inline auto cohortErrand(const Bot& bot) -> bool
 {
-    return bot.mission || bot.hourglass || bot.bag || bot.bagSeek != 0;
+    return bot.mission || bot.hourglass || bot.bag || bot.bagSeek != 0 || bot.woundsFarm;
 }
 
 // Keystone, Yamato, or Famiglia, and only while that group's switch is on.
@@ -3316,6 +3321,21 @@ auto recruitLeadersIn(xi::ZoneId zone) -> const std::vector<uint32>&; // leaders
 auto realPlayerIds(xi::ZoneId zone) -> const std::vector<uint32>&;
 void clearRealPlayers();
 auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob in this bot's farm window drops it
+// Ends the free-bot activity. A wounds grass farm goes through endWoundsFarm first.
+void stopActivity(Bot& bot, timer::time_point tick, const char* reason);
+// The one end of a wounds grass farm. Clears the 534 want, the session marker, and a job trip the farm was holding.
+// No clump, and not a party stop: an hour on jobNext and on the licence clock. Logout and a map handoff do not arm that hour.
+void endWoundsFarm(Bot& bot, timer::time_point tick, const char* reason);
+// That grass hour. The unlock runner reads jobNext. The licence walk reads its own clock, so both are set.
+void noteGrassHour(Bot& bot, timer::time_point tick);
+// The party-ask clock is per session. Logout and a map handoff drop it.
+void clearGrassAsk(uint32 charId);
+// Fewer than 5 free inventory slots, the same line a farm uses to stop. False when the bag is not there yet.
+auto bagNearlyFull(CCharEntity* PChar) -> bool;
+// 1: a loaded fly is at or under this bot's solo high side. 0: the flies are loaded and above it. -1: none loaded.
+auto gausebitFlies(CCharEntity* PChar) -> int;
+// The farm runner, stood on those flies, stopping once the inventory holds goal. False when none fit or the bag is full.
+auto startGausebitFarm(Bot& bot, CCharEntity* PChar, uint8 goal, timer::time_point tick) -> bool;
 auto farmSupplyZone(CCharEntity* PChar, uint16 itemId) -> std::optional<xi::ZoneId>; // where that farm would stand
 auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot>;   // a loaded, safe HELM point that yields it
 void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
