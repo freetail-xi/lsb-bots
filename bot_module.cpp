@@ -3955,6 +3955,14 @@ class BotModule : public CPPModule
         auto* PZone = zoneutils::GetZone(PChar->loc.destination);
         if (PZone == nullptr)
         {
+            if (bots::splitMode())
+            {
+                // Split: that zone is another map's. Give the bot back to the pool so the map that serves
+                // its zone can log it in, instead of holding it here offline.
+                ShowInfoFmt("bots: {} is in zone {}, served by another map; released to the pool", bot.name, PChar->loc.destination);
+                bots::releaseBot(bot.charId);
+                return false;
+            }
             ShowErrorFmt("bots: {} is in zone {}, which this map server doesn't run", bot.name, PChar->loc.destination);
             return false;
         }
