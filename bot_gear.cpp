@@ -2899,7 +2899,9 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
     const auto oldMain      = PChar->GetMJob();
     const auto oldMainLevel = PChar->GetMLevel();
     const auto oldSub       = PChar->GetSJob();
-    const auto oldSubLevel  = oldSub == xi::Job::NONE ? static_cast<uint8>(0) : storedLevel(PChar, static_cast<uint8>(oldSub));
+    // GetSLevel is the level /check and the party list send. jobs.job[] is that job's own level
+    // (WHM 50 stays 50). SetSLevel caps the equipped sub at map.SUBJOB_RATIO, half by default.
+    const auto oldSubLevel  = oldSub == xi::Job::NONE ? static_cast<uint8>(0) : PChar->GetSLevel();
 
     // Too little gil for a weapon this job can use: stay, or move to a job the bag can already fight on.
     // This runs before ensureLevel, so a refused job is not stored. A closed vendor is not "too little gil".
@@ -2954,7 +2956,7 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
     mirrorJobChange(PChar, mainDiff ? job : static_cast<uint8>(0), wantSub);
 
     const auto newSub      = PChar->GetSJob();
-    const auto newSubLevel = newSub == xi::Job::NONE ? static_cast<uint8>(0) : storedLevel(PChar, static_cast<uint8>(newSub));
+    const auto newSubLevel = newSub == xi::Job::NONE ? static_cast<uint8>(0) : PChar->GetSLevel();
     ShowInfoFmt("bots: {} changes job {}/{} -> {}/{} ({})", bot.name, jobTag(oldMain, oldMainLevel), jobTag(oldSub, oldSubLevel),
                 jobTag(PChar->GetMJob(), PChar->GetMLevel()), jobTag(newSub, newSubLevel), reason != nullptr ? reason : "job");
 
@@ -3131,6 +3133,19 @@ void reviewJob(Bot& bot)
     {
         want   = bot.plan.home;
         reason = "sub";
+    }
+
+    // A group member (Keystone, Yamato, Famiglia, the Harem) lives in its home city and its events.
+    // A brand-new job there would stand in Jeuno at level 1 (owner, 2026-11-28). Until the starter-area
+    // levelling walk is ready, group members keep their home job instead of taking a job under the solo band.
+    if (botCohort(bot) != 0 && want != bot.plan.home)
+    {
+        const auto band = std::max<uint32>(soloBelow, 10);
+        if (static_cast<uint32>(storedLevel(PChar, want)) < band)
+        {
+            want   = bot.plan.home;
+            reason = "home";
+        }
     }
 
     takeJob(bot, want, reason);
