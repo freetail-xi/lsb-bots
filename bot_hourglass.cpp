@@ -836,6 +836,12 @@ auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool
     {
         return false;
     }
+    // A Chocobo's Wounds grass farm owns the bot until it ends (endWoundsFarm). An hourglass trip
+    // started on top of it would walk the bot to Jeuno and cost the feed an hour.
+    if (bot.woundsFarm)
+    {
+        return false;
+    }
     bot.hourglassNext = tick + kCheckGap;
 
     if (!isEndgameBot(bot) || bot.citizen || PChar->GetMLevel() < kLevel || withRealPlayer || eventArea(PChar->getZone()) || fighting(PChar) ||

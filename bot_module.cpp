@@ -4225,6 +4225,13 @@ class BotModule : public CPPModule
             petutils::DespawnPet(PChar);
         }
 
+        // Before the character leaves the zone. The marker does not follow a handoff.
+        if (bot.woundsFarm)
+        {
+            bots::endWoundsFarm(bot, timer::now(), "handoff");
+        }
+        bots::clearGrassAsk(bot.charId);
+
         const auto prev = PChar->loc.zone != nullptr ? PChar->getZone() : dest;
         // Not Shutdown: a logout would delete the party row. Zoning keeps it for the other map.
         if (PChar->loc.zone != nullptr)
@@ -4595,6 +4602,12 @@ class BotModule : public CPPModule
         }
         applyRecruit(bot, keepRecruit, partyId);
 
+        // Logout may have deferred. The character is still up here, so a farm that outlived that call still ends.
+        if (bot.woundsFarm)
+        {
+            bots::endWoundsFarm(bot, timer::now(), "logout");
+        }
+        bots::clearGrassAsk(bot.charId);
         bots::noteLastSeen(bot);
         bots::releaseBot(bot.charId);
         {
@@ -4690,6 +4703,12 @@ class BotModule : public CPPModule
         {
             return;
         }
+        // The farm's marker and ask clock are this session. End it while the character is still here.
+        if (bot.woundsFarm)
+        {
+            bots::endWoundsFarm(bot, timer::now(), "logout");
+        }
+        bots::clearGrassAsk(bot.charId);
         bots::releaseCrowdHold(bot.charId);
 
         // Before Shutdown. removeCharFromZone's shutdown branch clears PParty, so a later read cannot see the party.

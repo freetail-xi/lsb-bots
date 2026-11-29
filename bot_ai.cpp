@@ -73,7 +73,9 @@
 
 #include <fstream>
 #include "map/map_engine.h"
+#include "map/item_container.h"
 #include "map/items.h"
+#include "map/items/item.h"
 #include "map/items/item_weapon.h"
 #include "map/utils/charutils.h"
 #include "map/utils/itemutils.h"
@@ -4345,6 +4347,29 @@ auto freeSlots(CCharEntity* PChar) -> int
     return PBag != nullptr ? static_cast<int>(PBag->GetFreeSlotsCount()) : -1;
 }
 
+// Inventory only. getItemCount sums the satchel and the safe, and a feed cannot trade those.
+auto inventoryQty(CCharEntity* PChar, const uint16 itemId) -> int
+{
+    auto* bag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
+    if (bag == nullptr || itemId == 0)
+    {
+        return 0;
+    }
+    int total = 0;
+    for (const auto slot : bag->SearchItems(itemId))
+    {
+        if (slot == 0)
+        {
+            continue;
+        }
+        if (const auto* item = bag->GetItem(slot); item != nullptr)
+        {
+            total += static_cast<int>(item->getQuantity());
+        }
+    }
+    return total;
+}
+
 auto activityName(const Activity activity) -> const char*
 {
     switch (activity)
@@ -4360,87 +4385,6 @@ auto activityName(const Activity activity) -> const char*
         case Activity::None:    return "idle";
     }
     return "idle";
-}
-
-// Ends the free-bot activity. A gather trip that belongs to it is dropped here too, so the two cannot diverge.
-void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
-{
-    if (bot.activity == Activity::None)
-    {
-        return;
-    }
-    if (auto* PChar = bot.entity())
-    {
-        settleSupply(bot, PChar, tick);
-    }
-    const auto which = bot.activity;
-    if (which == Activity::Bazaar)
-    {
-        ShowInfoFmt("bots: {} closes the bazaar: {}", bot.name, reason);
-        bazaarRelease(bot.charId);
-        if (std::string_view(reason) == "sold out" || std::string_view(reason) == "nothing to sell")
-        {
-            bot.bazaarOffer  = false;
-            bot.bazaarRicher = false;
-            bot.bazaarQuote.clear();
-        }
-        if (std::string_view(reason) == "time")
-        {
-            bot.bazaarSat  = true;
-            bot.bazaarRest = tick + kActivityGap;
-        }
-    }
-    ShowInfoFmt("bots: {} stops {}: {}", bot.name, activityName(which), reason);
-    endFreeRoute(bot.charId, activityName(which));
-    if (which == Activity::Solo)
-    {
-        endFreeRoute(bot.charId, "roam");
-        endFreeRoute(bot.charId, "prey");
-    }
-    if (which == Activity::Auction)
-    {
-        const auto minutes = settingOr<uint32>("bots.AH_TRIP_MINUTES", 30);
-        bot.ahRest         = tick + std::chrono::minutes(minutes == 0 ? 30 : minutes);
-    }
-    bot.activity = Activity::None;
-    bot.activityUntil = {};
-    bot.activityMove  = {};
-    bot.activitySpot.reset();
-    bot.activityCamp = 0xFFFF;
-    bot.farmItem     = 0;
-    bot.farmGoal     = 0;
-    // Learned is the stop that may pick the next spell at once. Any other stop waits, so a hunt
-    // that cannot begin does not start again on this same tick.
-    if (bot.blueSpell != 0 && std::string_view(reason) != "learned")
-    {
-        bot.blueRest = tick + std::chrono::minutes(15);
-    }
-    bot.blueSpell    = 0;
-    bot.blueSkill    = 0;
-    bot.blueFamily   = 0;
-    bot.bazaar.reset();
-    bot.auction.reset();
-    if (which == Activity::Fish || which == Activity::Craft || which == Activity::Gather)
-    {
-        noteBazaarStock(bot, which, reason);
-    }
-    // The next pick waits, so a trip that ends on this tick is not replaced before the think is over.
-    // A casual bot on a level goal waits that same gap again. Hardcore and regular keep the one gap.
-    auto gap = kActivityGap;
-    if (bot.goalSteer && bot.goalLeveling && bot.goalStyle == 0)
-    {
-        gap += kActivityGap;
-    }
-    if (bot.nextActivity < tick + gap)
-    {
-        bot.nextActivity = tick + gap;
-    }
-    if (bot.gather)
-    {
-        bot.gather.reset();
-        bot.nextGather = tick + kGatherRest;
-    }
-    bot.wearCheck = true;
 }
 
 // A client ends a cutscene with 0x05B, and that handler drops a HELM offer the script never took.
@@ -5634,6 +5578,18 @@ auto craftItems(const int index) -> const std::vector<uint16>&
 auto spawnFits(const FarmSpawn& spot, const int lo, const int hi) -> bool
 {
     return spot.maxLevel >= lo && spot.minLevel <= hi && spot.maxLevel <= hi + 3;
+}
+
+// Crane Flies are 20-21. The high side is the kill limit the farm already uses (hi, plus 3).
+// A fly under that side is a fight this bot can take, including one it has outleveled.
+// The low side of the solo window is for picking a craft camp, not for refusing this drop.
+auto grassKillable(const FarmSpawn& spot, const int hi) -> bool
+{
+    if (spot.zone != xi::ZoneId::MeriphataudMountains || !fieldZone(spot.zone))
+    {
+        return false;
+    }
+    return static_cast<int>(spot.minLevel) <= hi && static_cast<int>(spot.maxLevel) <= hi + 3;
 }
 
 auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, const int loGap, const int hiGap) -> std::optional<Place>
@@ -7335,7 +7291,9 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
 
 void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
-    const auto have = static_cast<int>(charutils::getItemCount(PChar, bot.farmItem));
+    // The wounds feed trades from the inventory. A craft farm of the same item still counts every container.
+    const bool grass = bot.woundsFarm;
+    const auto have  = grass ? inventoryQty(PChar, bot.farmItem) : static_cast<int>(charutils::getItemCount(PChar, bot.farmItem));
     if (bot.farmGoal > 0 && have >= static_cast<int>(bot.farmGoal))
     {
         const auto reason = fmt::format("have {}", have);
@@ -7376,10 +7334,13 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     const auto gaps  = soloGaps(PChar);
     const int  lo    = level + gaps.first;
     const int  hi    = level + gaps.second;
+    // Gausebit is the Crane Fly drop. A bot above those flies still kills them. One below the
+    // high side does not: grassKillable kept that bot from being stood here.
     std::vector<std::string_view> names;
     for (const auto& spawn : farmSpawns(bot.farmItem))
     {
-        if (spawn.zone == PChar->getZone() && spawnFits(spawn, lo, hi))
+        const bool fit = grass ? grassKillable(spawn, hi) : spawnFits(spawn, lo, hi);
+        if (spawn.zone == PChar->getZone() && fit)
         {
             names.push_back(spawn.name);
         }
@@ -7393,7 +7354,7 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 return;
             }
             const int lv = static_cast<int>(PMob->GetMLevel());
-            if (lv < lo || lv > hi)
+            if (lv > hi || (!grass && lv < lo))
             {
                 return;
             }
@@ -7422,7 +7383,8 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     float             dist = 0.0f;
     for (const auto& spawn : farmSpawns(bot.farmItem))
     {
-        if (spawn.zone != PChar->getZone() || !spawnFits(spawn, lo, hi))
+        const bool fit = grass ? grassKillable(spawn, hi) : spawnFits(spawn, lo, hi);
+        if (spawn.zone != PChar->getZone() || !fit)
         {
             continue;
         }
@@ -8753,6 +8715,256 @@ void syncCrowdHold(const Bot& bot, const CCharEntity* PChar)
 }
 
 } // namespace
+
+// A party stop does not wait the hour. Logout and a map handoff end the session, so they do not arm it either.
+static auto grassStopSkipsHour(const char* reason) -> bool
+{
+    const auto why = std::string_view(reason != nullptr ? reason : "");
+    // A party, a call for help, a logout or a handoff only interrupts the hunt; it didn't fail.
+    return why == "party" || why == "joined a party" || why == "party invite" || why == "logout" || why == "handoff" || why == "call for help";
+}
+
+// The one end of the wounds grass farm. The marker is cleared first, so the activity teardown cannot re-enter.
+void endWoundsFarm(Bot& bot, const timer::time_point tick, const char* reason)
+{
+    if (!bot.woundsFarm)
+    {
+        return;
+    }
+    bot.woundsFarm = false;
+    int grassNow   = 0;
+    if (auto* who = bot.entity())
+    {
+        grassNow = inventoryQty(who, kGausebitWildgrass);
+    }
+    if (bot.wantedItem == kGausebitWildgrass)
+    {
+        bot.wantedItem = 0;
+    }
+    if (bot.wantItem == kGausebitWildgrass)
+    {
+        bot.wantItem = 0;
+    }
+    if (bot.farmItem == kGausebitWildgrass)
+    {
+        bot.farmItem = 0;
+        bot.farmGoal = 0;
+    }
+    // A job trip the farm was holding. A nation walk or a limit break that is taking the bot stays.
+    if (bot.mission && bot.mission->job && !bot.mission->lb && !bot.mission->subjob)
+    {
+        endRoute(bot.charId);
+        bot.mission.reset();
+    }
+    // Nothing to feed. The hunt failed, so both runners wait the hour instead of starting it again.
+    // A clump already in the inventory is the feed. A party stop does not wait.
+    if (!grassStopSkipsHour(reason) && grassNow < 1)
+    {
+        noteGrassHour(bot, tick);
+    }
+    if (bot.activity != Activity::None)
+    {
+        stopActivity(bot, tick, reason);
+    }
+}
+
+// Ends the free-bot activity. A gather trip that belongs to it is dropped here too, so the two cannot diverge.
+// A wounds grass farm ends through endWoundsFarm, which drops the 534 want and arms the hour when nothing was gained.
+void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
+{
+    if (bot.activity == Activity::None)
+    {
+        return;
+    }
+    if (bot.woundsFarm)
+    {
+        endWoundsFarm(bot, tick, reason);
+        return;
+    }
+    if (auto* PChar = bot.entity())
+    {
+        settleSupply(bot, PChar, tick);
+    }
+    const auto which = bot.activity;
+    if (which == Activity::Bazaar)
+    {
+        ShowInfoFmt("bots: {} closes the bazaar: {}", bot.name, reason);
+        bazaarRelease(bot.charId);
+        if (std::string_view(reason) == "sold out" || std::string_view(reason) == "nothing to sell")
+        {
+            bot.bazaarOffer  = false;
+            bot.bazaarRicher = false;
+            bot.bazaarQuote.clear();
+        }
+        if (std::string_view(reason) == "time")
+        {
+            bot.bazaarSat  = true;
+            bot.bazaarRest = tick + kActivityGap;
+        }
+    }
+    ShowInfoFmt("bots: {} stops {}: {}", bot.name, activityName(which), reason);
+    endFreeRoute(bot.charId, activityName(which));
+    if (which == Activity::Solo)
+    {
+        endFreeRoute(bot.charId, "roam");
+        endFreeRoute(bot.charId, "prey");
+    }
+    if (which == Activity::Auction)
+    {
+        const auto minutes = settingOr<uint32>("bots.AH_TRIP_MINUTES", 30);
+        bot.ahRest         = tick + std::chrono::minutes(minutes == 0 ? 30 : minutes);
+    }
+    bot.activity      = Activity::None;
+    bot.activityUntil = {};
+    bot.activityMove  = {};
+    bot.activitySpot.reset();
+    bot.activityCamp = 0xFFFF;
+    bot.farmItem     = 0;
+    bot.farmGoal     = 0;
+    // Learned is the stop that may pick the next spell at once. Any other stop waits, so a hunt
+    // that cannot begin does not start again on this same tick.
+    if (bot.blueSpell != 0 && std::string_view(reason) != "learned")
+    {
+        bot.blueRest = tick + std::chrono::minutes(15);
+    }
+    bot.blueSpell  = 0;
+    bot.blueSkill  = 0;
+    bot.blueFamily = 0;
+    bot.bazaar.reset();
+    bot.auction.reset();
+    if (which == Activity::Fish || which == Activity::Craft || which == Activity::Gather)
+    {
+        noteBazaarStock(bot, which, reason);
+    }
+    // The next pick waits, so a trip that ends on this tick is not replaced before the think is over.
+    // A casual bot on a level goal waits that same gap again. Hardcore and regular keep the one gap.
+    auto gap = kActivityGap;
+    if (bot.goalSteer && bot.goalLeveling && bot.goalStyle == 0)
+    {
+        gap += kActivityGap;
+    }
+    if (bot.nextActivity < tick + gap)
+    {
+        bot.nextActivity = tick + gap;
+    }
+    if (bot.gather)
+    {
+        bot.gather.reset();
+        bot.nextGather = tick + kGatherRest;
+    }
+    bot.wearCheck = true;
+}
+
+auto bagNearlyFull(CCharEntity* PChar) -> bool
+{
+    const auto slots = freeSlots(PChar);
+    return slots >= 0 && slots < kBagNearlyFull;
+}
+
+auto gausebitFlies(CCharEntity* PChar) -> int
+{
+    if (PChar == nullptr)
+    {
+        return -1;
+    }
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(PChar);
+    const int  hi    = level + gaps.second;
+    bool       any   = false;
+    for (const auto& spawn : farmSpawns(kGausebitWildgrass))
+    {
+        if (spawn.zone != xi::ZoneId::MeriphataudMountains || !fieldZone(spawn.zone))
+        {
+            continue;
+        }
+        any = true;
+        if (grassKillable(spawn, hi))
+        {
+            return 1;
+        }
+    }
+    return any ? 0 : -1;
+}
+
+auto startGausebitFarm(Bot& bot, CCharEntity* PChar, const uint8 goal, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || goal == 0)
+    {
+        return false;
+    }
+    if (bot.woundsFarm && bot.activity == Activity::Farm)
+    {
+        return true;
+    }
+    // A limit break or a subjob quest already owns the trip. Taking it over would retarget that walk.
+    // A nation walk or a job trip is stopped below, once this start is going to succeed, so travel() can zone.
+    if (bot.mission && (bot.mission->lb || bot.mission->subjob))
+    {
+        return false;
+    }
+    // The feed trades from the inventory. A clump in the satchel or the safe does not finish the step.
+    if (inventoryQty(PChar, kGausebitWildgrass) >= static_cast<int>(goal))
+    {
+        return false;
+    }
+    // runFarm would stop this on the same tick. Starting it only reprints the two lines.
+    if (bagNearlyFull(PChar))
+    {
+        return false;
+    }
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto gaps  = soloGaps(PChar);
+    const int  hi    = level + gaps.second;
+    std::vector<position_t> positions;
+    for (const auto& spawn : farmSpawns(kGausebitWildgrass))
+    {
+        if (grassKillable(spawn, hi))
+        {
+            positions.push_back(spawn.pos);
+        }
+    }
+    if (positions.empty())
+    {
+        return false;
+    }
+    position_t at = positions.front();
+    if (PChar->getZone() == xi::ZoneId::MeriphataudMountains)
+    {
+        float dist = distance(PChar->loc.p, at);
+        for (const auto& pos : positions)
+        {
+            if (const auto away = distance(PChar->loc.p, pos); away < dist)
+            {
+                at   = pos;
+                dist = away;
+            }
+        }
+    }
+    else
+    {
+        at = positions[xirand::GetRandomNumber<std::size_t>(positions.size())];
+    }
+    // A bazaar, a solo, or another farm must close its own state. beginActivity only overwrites the enum.
+    if (bot.activity != Activity::None)
+    {
+        stopActivity(bot, tick, "gausebit");
+    }
+    // dropFocus would zero the farm item this start is about to set. End the route and drop the trip only.
+    if (bot.mission)
+    {
+        endRoute(bot.charId);
+        bot.mission.reset();
+    }
+    bot.woundsFarm   = true;
+    bot.wantedItem   = kGausebitWildgrass;
+    bot.wantItem     = kGausebitWildgrass;
+    bot.farmItem     = kGausebitWildgrass;
+    bot.farmGoal     = goal;
+    bot.activitySpot = Place{ xi::ZoneId::MeriphataudMountains, spotNear(xi::ZoneId::MeriphataudMountains, at, 5.0f, 25.0f, true).point };
+    const auto reason = fmt::format("item {}", kGausebitWildgrass);
+    beginActivity(bot, PChar, Activity::Farm, reason.c_str(), tick + farmLength());
+    return true;
+}
 
 // A fight already started, hate already recorded, or a mob that has this character as its battle
 // target. Aggro engages before anyone is on the hate list, which is the gap hasEnmity misses.
