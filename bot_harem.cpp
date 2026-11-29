@@ -1052,6 +1052,39 @@ auto pickWhy(const int hoursN, const int zoneN, const int spotN, const int claim
     return why;
 }
 
+// The leader or anyone in their party or alliance is fighting. A king the crew is on is not walked away from.
+auto crewEngaged(CCharEntity* leader) -> bool
+{
+    if (leader == nullptr)
+    {
+        return false;
+    }
+    const auto engaged = [](CBattleEntity* member)
+    {
+        return member != nullptr && member->PAI != nullptr && member->PAI->IsEngaged();
+    };
+    if (engaged(leader))
+    {
+        return true;
+    }
+    if (leader->PParty == nullptr)
+    {
+        return false;
+    }
+    if (auto* PAlliance = leader->PParty->m_PAlliance; PAlliance != nullptr)
+    {
+        for (auto* PParty : PAlliance->partyList)
+        {
+            if (PParty != nullptr && std::ranges::any_of(PParty->members, engaged))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    return std::ranges::any_of(leader->PParty->members, engaged);
+}
+
 // A real player standing on the pop. Claim is separate; this is someone waiting for it.
 auto withTheLeader(CCharEntity* leader, CCharEntity* other) -> bool
 {
@@ -1565,18 +1598,23 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     const bool night    = schedule && eventRunning(4, "nm") && eventAttends(bot.charId, 4);
     // The half hour before a hunt is a meet in Jeuno, not a king camp.
     const bool kings    = schedule && hnmCampOn() && !eventWindow(4, "nm");
+    // The HNM_CAMP rules (one party, leave a player's camp), with or without the schedule.
+    const bool campRules = hnmCampOn() && (!schedule || !eventWindow(4, "nm"));
     if (schedule && !night)
     {
-        // HNM_CAMP stays up after the hunt night. A field NM picked during the slot does not.
+        // HNM_CAMP stays up after the hunt night. A field NM picked during the slot does not,
+        // unless the crew is already fighting it: the slot's end does not walk out of a fight.
+        bool kept = false;
         if (const auto it = hunts.find(bot.charId); it != hunts.end() && it->second.index < harem::kNms.size())
         {
             const bool keepCamp = kings && it->second.camp && harem::kNms[it->second.index].kind == 2;
-            if (!keepCamp)
+            kept                = keepCamp || (it->second.going && crewEngaged(PChar));
+            if (!kept)
             {
                 release(bot.charId, false);
             }
         }
-        if (!kings)
+        if (!kings && !kept)
         {
             return false;
         }
@@ -1616,7 +1654,7 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                 hunt           = Hunt{};
                 noteAsks();
                 hunt.index     = *picked.index;
-                hunt.camp      = kings;
+                hunt.camp      = campRules && harem::kNms[*picked.index].kind == 2;
                 hunt.deadline  = timer::now() + kSoon + kHuntMargin;
                 held[harem::kNms[*picked.index].name] = bot.charId;
                 const auto sight = sightOf(PChar, harem::kNms[*picked.index]);
@@ -1674,7 +1712,8 @@ auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         return false;
     }
     const auto sight = sightOf(PChar, nm);
-    if (hunt.camp && (sight.claimed || playerNearSpot(nm, sight.placed ? sight.spot : hunt.spot, PChar)))
+    // Only before the crew is on it: a passer-by near a fight the crew already has is not a camp.
+    if (hunt.camp && !crewEngaged(PChar) && (sight.claimed || playerNearSpot(nm, sight.placed ? sight.spot : hunt.spot, PChar)))
     {
         ShowInfoFmt("bots: harem {} leaves {} (a player is camping)", bot.name, nm.name);
         release(bot.charId, false);

@@ -8622,7 +8622,10 @@ auto refuseEvent(Bot& bot, CCharEntity* PChar, const xi::ZoneId dest) -> bool
             duty = "sea";
         }
         const auto cohort = botCohort(bot);
-        if (cohort != 0 && (!eventRunning(cohort, duty) || !eventAttends(bot.charId, cohort)))
+        // Already inside that event (Ru'Aun to the Shrine, a death and back): the alliance finishes.
+        const auto here   = PChar->loc.zone != nullptr ? PChar->getZone() : xi::ZoneId{};
+        const bool inside = PChar->loc.zone != nullptr && ((skyZone(dest) && skyZone(here)) || (seaZone(dest) && seaZone(here)) || (dynamisZone(dest) && dynamisZone(here)));
+        if (cohort != 0 && !inside && (!eventRunning(cohort, duty) || !eventAttends(bot.charId, cohort)))
         {
             if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
             {
@@ -17504,8 +17507,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     // Attendance is per member, decided as the night's parties form: a member sitting the night out
     // leaves a bot-only cohort party at the meet (or at the run, if they logged in late) and is not
-    // invited back until it is over. Inside the event zone they stay with the alliance.
-    if (eventScheduleOn() && !company.player && eventSitsOut(bot) && holdsCohortParty(bot, PChar) && PChar->PParty->m_PAlliance == nullptr &&
+    // invited back until it is over. A bot-only alliance outside the zone does not keep them. Inside the
+    // event zone they stay with the alliance.
+    if (eventScheduleOn() && !company.player && eventSitsOut(bot) && holdsCohortParty(bot, PChar) &&
         PChar->loc.zone != nullptr && !eventZone(PChar->getZone()) && !PChar->isInEvent() && !charZoning(PChar))
     {
         ShowInfoFmt("bots: {} sits tonight's {} out", bot.name, eventKindWord(botCohort(bot)) != nullptr ? eventKindWord(botCohort(bot)) : "event");

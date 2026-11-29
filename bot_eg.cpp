@@ -1056,7 +1056,7 @@ void lotPool(EgRun& run, Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         {
             continue;
         }
-        const bool sell = !passAll && canSellId(id) && !hnmReserved(id);
+        const bool sell = !passAll && canSellId(id);
         if (sell)
         {
             auto  packet = makePacket<GP_CLI_COMMAND_TROPHY_ENTRY>();

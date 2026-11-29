@@ -3997,7 +3997,6 @@ void eventReply(const Bot& bot, uint8 kind, const std::string& to, const std::st
 // bot_hnm.cpp. HNM_CAMP false: no tick, no answers, and nothing is reserved.
 void hnmTick(std::vector<Bot>& online, timer::time_point tick);                                                 // window and pop tells, missed pops
 auto hnmChat(const Bot& bot, uint8 kind, const std::string& from, CCharEntity* PSender, const std::string& text) -> bool; // notify, reserve, line, cancel
-auto hnmReserved(uint16 itemId) -> bool;                       // a player has this king drop reserved: bots never lot it
 auto hnmReservedPass(CCharEntity* PChar, uint16 itemId) -> bool; // same, and hands it to the first one in line who is in this pool
 
 // bot_keyalliance.cpp — key-bot alliances. KEY_ALLIANCE false leaves every one of these dormant,

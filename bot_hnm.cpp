@@ -82,7 +82,7 @@ std::vector<Row>                         gRows;
 std::vector<King>                        gKings;
 bool                                     gLoaded{};
 timer::time_point                        gNext{};
-std::map<uint16, timer::time_point>      gHeld; // item -> until, after the one in line got the pass
+std::map<std::pair<uint16, uint16>, timer::time_point> gHeld; // (king zone, item) -> until, after the one in line got the pass
 
 auto zoneTitle(const uint16 zone) -> const char*
 {
@@ -624,28 +624,40 @@ void hnmTick(std::vector<Bot>& online, const timer::time_point tick)
     }
 }
 
-auto hnmReserved(const uint16 itemId) -> bool
-{
-    if (!hnmCampOn() || itemId == 0)
-    {
-        return false;
-    }
-    if (gHeld.contains(itemId))
-    {
-        return true;
-    }
-    return std::ranges::any_of(gRows, [&](const Row& row) { return row.kind == kReserve && row.item == itemId; });
-}
-
 auto hnmReservedPass(CCharEntity* PChar, const uint16 itemId) -> bool
 {
-    if (!hnmReserved(itemId) || PChar == nullptr || PChar->PTreasurePool == nullptr)
+    if (!hnmCampOn() || itemId == 0 || PChar == nullptr || PChar->PTreasurePool == nullptr || PChar->loc.zone == nullptr)
     {
         return false;
     }
-    if (gHeld.contains(itemId))
+    // Only a crew kill of that king: its own zone, and a Harem bot in this pool. Other pools are left alone.
+    buildKings();
+    const auto zone = static_cast<uint16>(PChar->getZone());
+    King*      king = nullptr;
+    for (auto& one : gKings)
+    {
+        if (one.zone == zone)
+        {
+            king = &one;
+        }
+    }
+    if (king == nullptr)
+    {
+        return false;
+    }
+    const bool crew = std::ranges::any_of(PChar->PTreasurePool->getMembers(), [](const CCharEntity* PMember) { return PMember != nullptr && isPoolChar(PMember->id) && poolCohort(PMember->id) == 4; });
+    if (!crew)
+    {
+        return false;
+    }
+    if (gHeld.contains({ zone, itemId }))
     {
         return true;
+    }
+    const bool reserved = std::ranges::any_of(gRows, [&](const Row& row) { return row.kind == kReserve && row.item == itemId && row.king == king->name; });
+    if (!reserved)
+    {
+        return false;
     }
     // The first one in line who is in this pool gets it. The rest keep their places.
     std::set<uint32> inPool;
@@ -658,11 +670,11 @@ auto hnmReservedPass(CCharEntity* PChar, const uint16 itemId) -> bool
     }
     for (auto* row : lineFor(itemId))
     {
-        if (!inPool.contains(row->charId))
+        if (row->king != king->name || !inPool.contains(row->charId))
         {
             continue;
         }
-        gHeld[itemId] = timer::now() + kHeldFor;
+        gHeld[{ zone, itemId }] = timer::now() + kHeldFor;
         ShowInfoFmt("bots: hnm reservation {} goes to {}", itemTitle(itemId), row->charId);
         eraseRow(*row);
         break;
@@ -709,12 +721,18 @@ auto hnmChat(const Bot& bot, const uint8 kind, const std::string& from, CCharEnt
     if (saysPhrase(lower, { "cancel", "drop", "remove" }) && saysPhrase(lower, { "reservation", "reserve", "reserved", "spot", "place" }))
     {
         int dropped = 0;
+        // An item named: only that one. Else a king named: that king's. Else all of them.
+        const auto saysItem = [&](const Row& row)
+        {
+            const auto words = row.item != 0 ? itemWords(row.item) : std::string{};
+            return !words.empty() && saysPhrase(lower, { words });
+        };
+        const bool anyItem = std::ranges::any_of(gRows, [&](const Row& row) { return row.charId == charId && row.kind == kReserve && saysItem(row); });
         for (auto it = gRows.begin(); it != gRows.end();)
         {
-            const bool named = kings.empty() || std::ranges::any_of(kings, [&](const King* king) { return king->name == it->king; });
-            const auto words = it->item != 0 ? itemWords(it->item) : std::string{};
-            const bool item  = !words.empty() && saysPhrase(lower, { words });
-            if (it->charId == charId && it->kind == kReserve && (named || item))
+            const bool king  = std::ranges::any_of(kings, [&](const King* one) { return one->name == it->king; });
+            const bool match = anyItem ? saysItem(*it) : (kings.empty() || king);
+            if (it->charId == charId && it->kind == kReserve && match)
             {
                 dropRow(*it);
                 it = gRows.erase(it);

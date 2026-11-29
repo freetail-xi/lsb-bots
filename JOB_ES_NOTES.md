@@ -122,3 +122,15 @@ New file `bot_hnm.cpp`, all behind `HNM_CAMP`.
 - Window tells use the server var's pop time as the window id, so a restart may send one repeat tell for a window that is already open. Acceptable.
 - Presence only counts a reserver in the king's zone and grouped with a Harem bot while the king was up.
 - Tells come from any online Harem bot. With none online, nothing is sent (the player is not told otherwise).
+
+## Review round 2 (2026-11-29, code review of the Claude round)
+
+- **Reservations applied to every pool.** `hnmReservedPass` now counts only a pool in that king's zone with a Harem bot in it, and only that king's lines. The 5-minute hold is per (zone, item). `bot_eg.cpp` no longer checks reservations at all (EG farm pools are not crew kills); `hnmReserved` is gone.
+- **"cancel my Ridill reservation" cancelled all of them.** An item named cancels only that item; else a king named cancels that king's; else all.
+- **The crew left a king it was fighting.** `crewEngaged(leader)` (leader, party or alliance engaged). The player-camping release only runs before the crew is fighting; the end of the hunt night keeps a hunt that is going and engaged.
+- **HNM_CAMP without EVENT_SCHEDULE.** `campRules` sets `hunt.camp` for a king whenever HNM_CAMP is on outside the hunt-night window, so one party, no alliance, and leaving a player's camp apply without the schedule too.
+- **The post-slot hour could not move inside.** `refuseEvent` no longer refuses a move from one zone of the same event to another (Ru'Aun to the Shrine, Hu'Xzoi to Ru'Hmet, within Dynamis).
+- **Sit-outs stuck in the alliance.** A sit-out leaves its bot party even when that party is already in a bot-only alliance, as long as it is outside the event zone.
+- **72-hour lock lost on restart.** Stored in server var `[BOTS]LastDynamis<cohort>` when a Dynamis starts, read on the first refresh.
+- **Gather line every minute.** Printed once, on the edge into the meet.
+- **A meet just after midnight was cut short.** `considerTomorrow` opens the meet the evening before (00:15 with a 30-minute meet starts at 23:45).

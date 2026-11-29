@@ -16,6 +16,8 @@
 #include "common/logging.h"
 #include "common/settings.h"
 
+#include "map/utils/serverutils.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -151,6 +153,30 @@ Book                    gBook[6]{};
 std::vector<Decided>    gDecided;
 std::vector<Extra>      gMoved;
 timer::time_point       gNext{};
+bool                    gLockLoaded{};
+
+// The 72-hour lock survives a restart in a server var per group.
+auto lockVar(const uint8 cohort) -> std::string
+{
+    return fmt::format("[BOTS]LastDynamis{}", cohort);
+}
+
+void loadLocks()
+{
+    if (gLockLoaded)
+    {
+        return;
+    }
+    gLockLoaded = true;
+    for (uint8 cohort = 1; cohort <= 5; ++cohort)
+    {
+        const auto stored = serverutils::GetServerVar(lockVar(cohort));
+        if (stored > 0)
+        {
+            gLastDynamis[cohort] = stored;
+        }
+    }
+}
 
 auto hostDate() -> Date
 {
@@ -822,9 +848,10 @@ void noteEdges(const uint8 cohort, const Live& now)
         if (now.kind == Kind::Dynamis)
         {
             gLastDynamis[cohort] = static_cast<int64>(earth_time::timestamp());
+            serverutils::SetServerVar(lockVar(cohort), static_cast<int32>(gLastDynamis[cohort]));
         }
     }
-    else if (now.phase == Phase::Gather)
+    else if (now.phase == Phase::Gather && (was.phase != Phase::Gather || now.kind != was.kind || now.start != was.start))
     {
         if (cohort == 5)
         {
@@ -837,11 +864,33 @@ void noteEdges(const uint8 cohort, const Live& now)
     }
 }
 
+// Tomorrow's slot early enough that its meet starts before midnight tonight (00:15 with a 30-minute meet).
+void considerTomorrow(const uint8 cohort, const Occur& occur, const int minute, Live& best)
+{
+    const auto gather = static_cast<int>(eventGatherMinutes());
+    if (occur.start >= gather || minute < 24 * 60 + occur.start - gather)
+    {
+        return;
+    }
+    if (decide(cohort, occur, false) != Call::Go || static_cast<uint8>(Phase::Gather) <= static_cast<uint8>(best.phase))
+    {
+        return;
+    }
+    best.phase    = Phase::Gather;
+    best.kind     = occur.kind;
+    best.start    = occur.start;
+    best.duration = occur.duration;
+    best.year     = occur.year;
+    best.yday     = occur.yday;
+}
+
 void refresh()
 {
+    loadLocks();
     gToday = hostDate();
     prune(gToday);
     const auto yesterday = shiftDate(gToday, -1);
+    const auto tomorrow  = shiftDate(gToday, 1);
     for (uint8 cohort = 1; cohort <= 5; ++cohort)
     {
         Live best;
@@ -852,6 +901,10 @@ void refresh()
         for (const auto& occur : weekly(cohort, yesterday))
         {
             consider(cohort, occur, gToday.minute, false, best);
+        }
+        for (const auto& occur : weekly(cohort, tomorrow))
+        {
+            considerTomorrow(cohort, occur, gToday.minute, best);
         }
         noteEdges(cohort, best);
         gWas[cohort]  = best;
