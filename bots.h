@@ -40,6 +40,7 @@
 class CBaseEntity;
 class CBattleEntity;
 class CCharEntity;
+class CParty;
 class CItem;
 class CMobEntity;
 class CPathFind;
@@ -2281,6 +2282,7 @@ struct Bot
     std::optional<Place>        partyMeet{};     // walking to this town to form a party; empty when it is not
     bool                        withPlayer{};    // its party has had a real player in it
     bool                        playTold{};      // the no-hunt, no-camp line was said once for this stay with a player
+    timer::time_point           followCaughtAt{}; // a follow order to a real member: when the bot caught up and stopped; 30 s of that ends the order
     uint32                      playerFollowParty{}; // that real player's party; own trips dropped, walking to them until it leaves
     uint32                      playerFollowDrop{};  // mob it was already fighting at that join; dropped once, then fights again
     timer::time_point           followStallAt{};     // cross-zone follow with no zone-line hop yet; the 60s walk fallback
@@ -3323,6 +3325,12 @@ void leaveParty(Bot& bot, PacketSystem& packets);
 auto holdsCohortParty(const Bot& bot, const CCharEntity* PChar) -> bool;
 void leaveAlliance(Bot& bot, PacketSystem& packets); // party leader only: 0x06F Kind Alliance, the party stays
 void disbandParty(Bot& bot, PacketSystem& packets); // leader breaks the party up; anyone else just leaves
+// A real player is in this party or its alliance. A bot does not leave that party on its own.
+auto partyHasRealPlayer(const CParty* PParty) -> bool;
+// Once per party: "bots: <leader>'s party keeps <player> (<why>)".
+void notePartyKeeps(CParty* PParty, const char* why);
+// A new login. An invite clock or a deferred lead handoff from the previous session does not carry over.
+void forgetPartyHolds(uint32 charId);
 void sendAllianceInvite(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // 0x06E Kind Alliance, the same solicit as a party invite
 auto inspect(const Bot& bot) -> std::vector<std::string>;
 void castSpell(Bot& bot, PacketSystem& packets, SpellID spellId, const CBaseEntity* PTarget);
@@ -3896,12 +3904,16 @@ auto partyJob(Bot& bot, uint8 role, int center, int lo, int hi) -> uint8;
 auto takeJob(Bot& bot, uint8 job, const char* reason) -> bool;
 auto otherLevelledJobs(const CCharEntity* PChar) -> std::string; // "also WHM 34, NIN 18", or empty
 
-// bot_keyalliance.cpp — key-bot alliances. KEY_ALLIANCE false leaves every one of these dormant.
+// bot_keyalliance.cpp — key-bot alliances. KEY_ALLIANCE false leaves every one of these dormant,
+// except keyAllianceTakeLead, which still hands a bot's party to a real member.
 auto hasPrismaticHourglass(const Bot& bot) -> bool;
 void keyAllianceTick(std::vector<Bot>& online, PacketSystem& packets, timer::time_point tick);
 auto keyAllianceGather(const Bot& bot, CCharEntity* PChar) -> bool; // follow the bot alliance leader; no camp or pull
 auto keyAllianceAccepts(const Bot& bot, uint32 fromId) -> bool;     // same cohort, and the switch is on
 auto keyAllianceTakeLead(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& from, const std::string& text) -> bool;
+// 0x077 is dropped while a cutscene is open. The leader sends it on the first tick that is not one.
+void deliverLeadHandoff(Bot& bot, PacketSystem& packets, CCharEntity* PChar);
+void dropLeadHandoff(uint32 charId);
 
 template <typename T>
 auto makePacket() -> std::unique_ptr<CBasicPacket>

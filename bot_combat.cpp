@@ -3930,7 +3930,8 @@ auto followOrder(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
             bot.restNow = true;
             break;
         case OrderKind::Stay:
-            bot.stay = true;
+            bot.stay     = true;
+            bot.followId = 0;
             break;
         case OrderKind::Follow:
             bot.stay       = false;

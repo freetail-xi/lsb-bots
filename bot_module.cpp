@@ -1224,6 +1224,13 @@ class BotModule : public CPPModule
                 return false;
             }
 
+            // ALLIANCE off: the player asked for an alliance. Do not rewrite it into a party
+            // invite and do not pull this bot out of the party it already leads. think() declines.
+            if (!bots::allianceOn())
+            {
+                return false;
+            }
+
             ShowInfoFmt("bots: {}'s alliance invite to {} is taken as a party invite", PChar->getName(), it->name);
             invite->Kind = PartyKind::Party;
         }
@@ -3032,15 +3039,23 @@ class BotModule : public CPPModule
             const bool heading = bot->headingOut || bot->returnUntil != timer::time_point{};
             if (!rec->atCamp && rec->campAvg == 0 && !heading && minutes > 0 && now - rec->since >= std::chrono::minutes(minutes))
             {
-                ShowInfoFmt("bots: {}'s party disbands: short for {} minutes", bot->name, minutes);
-                bot->invites.clear();
-                bots::noteInvitesChanged();
-                if (PChar->PParty != nullptr)
+                // A real player in this party, or its alliance, stays. Recruiting continues.
+                if (PChar->PParty != nullptr && (bot->withPlayer || bots::partyHasRealPlayer(PChar->PParty)))
                 {
-                    bots::disbandParty(*bot, *packets_);
+                    bots::notePartyKeeps(PChar->PParty, "short");
                 }
-                bots::endRecruit(PChar->id, now);
-                continue;
+                else
+                {
+                    ShowInfoFmt("bots: {}'s party disbands: short for {} minutes", bot->name, minutes);
+                    bot->invites.clear();
+                    bots::noteInvitesChanged();
+                    if (PChar->PParty != nullptr)
+                    {
+                        bots::disbandParty(*bot, *packets_);
+                    }
+                    bots::endRecruit(PChar->id, now);
+                    continue;
+                }
             }
 
             if (now < rec->nextInvite || !bot->invites.empty() || PChar->loc.zone == nullptr || PChar->isDead() || PChar->status != xi::Status::Normal || inCutscene(*bot))
@@ -3920,6 +3935,8 @@ class BotModule : public CPPModule
         }
 
         // Off this tick. The upkeep budget runs the first prepare, then the first sort on the tick after that.
+        // A previous session's invite clock must not decline this login's invite on the first tick.
+        bots::forgetPartyHolds(bot.charId);
         bot.loginPrepare = true;
         bot.loginSort    = true;
         bot.loginWear    = bots::playerItemsOn();

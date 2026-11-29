@@ -830,6 +830,9 @@ auto hasRealPlayer(const CParty* PParty, const std::set<uint32>& botIds) -> bool
                                });
 }
 
+// The loaded leader, or the name stored for the party when that character is on another map.
+auto partyLeaderName(CParty* PParty) -> std::string;
+
 auto leaderOf(CCharEntity* PChar) -> CCharEntity*
 {
     if (PChar->PParty == nullptr)
@@ -8967,6 +8970,84 @@ void syncCrowdHold(const Bot& bot, const CCharEntity* PChar)
 
 } // namespace
 
+auto realMemberName(const CParty* PParty) -> std::string
+{
+    if (PParty == nullptr)
+    {
+        return {};
+    }
+    for (const auto* PMember : PParty->members)
+    {
+        if (PMember != nullptr && PMember->objtype == TYPE_PC && !isPoolChar(PMember->id) && !PMember->getName().empty())
+        {
+            return PMember->getName();
+        }
+    }
+    return {};
+}
+
+auto partyHasRealPlayer(const CParty* PParty) -> bool
+{
+    if (PParty == nullptr)
+    {
+        return false;
+    }
+    if (!realMemberName(PParty).empty())
+    {
+        return true;
+    }
+    if (PParty->m_PAlliance == nullptr)
+    {
+        return false;
+    }
+    for (const auto* POther : PParty->m_PAlliance->partyList)
+    {
+        if (!realMemberName(POther).empty())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Once per party id and reason. A later tick of the same party does not log again.
+std::map<uint32, std::set<std::string>> partyKeepsLogged;
+
+void notePartyKeeps(CParty* PParty, const char* why)
+{
+    if (PParty == nullptr || why == nullptr || PParty->GetPartyID() == 0)
+    {
+        return;
+    }
+    auto& seen = partyKeepsLogged[PParty->GetPartyID()];
+    if (!seen.emplace(why).second)
+    {
+        return;
+    }
+    auto leader = partyLeaderName(PParty);
+    if (leader.empty())
+    {
+        leader = "a bot";
+    }
+    auto player = realMemberName(PParty);
+    if (player.empty() && PParty->m_PAlliance != nullptr)
+    {
+        for (const auto* POther : PParty->m_PAlliance->partyList)
+        {
+            player = realMemberName(POther);
+            if (!player.empty())
+            {
+                break;
+            }
+        }
+    }
+    if (player.empty())
+    {
+        player = "a player";
+    }
+    ShowInfoFmt("bots: {}'s party keeps {} ({})", leader, player, why);
+}
+
 // A fight already started, hate already recorded, or a mob that has this character as its battle
 // target. Aggro engages before anyone is on the hate list, which is the gap hasEnmity misses.
 auto underAttack(CCharEntity* PChar) -> bool
@@ -13655,15 +13736,65 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     ShowInfoFmt("bots: {} joins {} and heads to them ({})", bot.name, lead->name, campZoneText(PChar, lead->zone));
 }
 
-// Same zone: the ordinary follow. Another zone: the zone-line walk. A search that never gets hops
-// (path budget, a pause, a closed hold) logs once and takes the 60s walk fallback. A real player's party stays.
-void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+// Once per bot per reason, for the life of the process. A later tick of the same block does not log again.
+std::map<uint32, std::set<std::string>> followMisses;
+
+void noteFollowMiss(const uint32 id, const char* reason, const std::string& line)
 {
-    const auto lead = playerLeadOf(PChar);
-    if (!lead || PChar->loc.zone == nullptr || PChar->isDead() || charZoning(PChar) || PChar->status != xi::Status::Normal || PChar->isInEvent())
+    if (reason == nullptr || !followMisses[id].emplace(reason).second)
     {
         return;
     }
+    ShowInfoFmt("{}", line);
+}
+
+// A follow order whose subject is a real party member. Empty when the player already leads
+// (that walk is walkToRealLeader) or stay cleared the order.
+auto realFollowSubject(const Bot& bot, CCharEntity* PChar) -> CCharEntity*
+{
+    if (bot.stay || bot.followId == 0 || bot.playerFollowParty != 0 || PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return nullptr;
+    }
+    for (auto* PMember : PChar->PParty->members)
+    {
+        if (PMember == nullptr || PMember->id != bot.followId)
+        {
+            continue;
+        }
+        auto* PWho = dynamic_cast<CCharEntity*>(PMember);
+        if (PWho != nullptr && !isPoolChar(PWho->id))
+        {
+            return PWho;
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+auto leadFromMember(CCharEntity* PWho) -> RealLead
+{
+    RealLead lead;
+    lead.who  = PWho;
+    lead.id   = PWho->id;
+    lead.name = PWho->getName();
+    if (lead.name.empty())
+    {
+        lead.name = "a player";
+    }
+    if (PWho->loc.zone != nullptr)
+    {
+        lead.zone = PWho->getZone();
+        lead.pos  = PWho->loc.p;
+    }
+    return lead;
+}
+
+// Same zone: the ordinary follow. Another zone: the zone-line walk when MOVE_PARTY can route
+// (the 60 s stall lives in holdLeader). A zone line is walked. travel() runs only when that
+// pair has no zone line. campYields false is a follow order: a camp spot does not override it.
+void walkTowardReal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const RealLead& lead, const bool campYields)
+{
     // Stay, a named partner, the camp spot, and Dynamis markings are the same branches follow used.
     auto*       PPartyLead = leaderOf(PChar);
     auto*       PGuide     = partner(PChar, bot.followId, PPartyLead);
@@ -13675,7 +13806,9 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
         PGuide = company.mainLeader;
     }
     const bool allianceLead = (company.player || keyGather) && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar;
-    if (!allianceLead)
+    // A marked camp holds the party: the player leader runs out to pull and comes back. A follow order
+    // ("follow me") is the one thing that skips the camp, and it ends on its own (see realFollowSubject).
+    if (campYields && !allianceLead)
     {
         if (const auto camp = campSpot(PChar))
         {
@@ -13690,38 +13823,55 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     {
         return;
     }
-    if (bot.followId != 0 && PGuide != nullptr)
+    // A follow order walks to its subject below, including across a zone line. This shortcut
+    // is the player-leader path's named partner, and it does not cross with the 60 s stall.
+    if (campYields && bot.followId != 0 && PGuide != nullptr)
     {
         followOrDynamis(bot, packets, PChar, PGuide, tick);
         return;
     }
-    CCharEntity* toward = lead->who != nullptr && lead->who->loc.zone != nullptr ? lead->who : PGuide;
+    CCharEntity* toward = lead.who != nullptr && lead.who->loc.zone != nullptr ? lead.who : PGuide;
     if (toward != nullptr && toward->loc.zone != nullptr && dynamisOn() && dynamisZone(toward->getZone()) && toward->getZone() != PChar->getZone())
     {
         followOrDynamis(bot, packets, PChar, toward, tick);
         return;
     }
-    const bool loadedHere = lead->who != nullptr && lead->who->loc.zone != nullptr && lead->who->getZone() == PChar->getZone();
+    const bool loadedHere = lead.who != nullptr && lead.who->loc.zone != nullptr && lead.who->getZone() == PChar->getZone();
     if (loadedHere)
     {
         clearLeaderReach(bot);
         bot.followStallAt  = {};
         bot.followFellBack = false;
-        if (lead->who->inMogHouse() || lead->who->status != xi::Status::Normal || lead->who->isDead())
+        // isDead reads PAI. A player with no AI is not a corpse to walk to.
+        const bool dead = lead.who->PAI != nullptr && lead.who->isDead();
+        if (lead.who->PAI == nullptr || lead.who->inMogHouse() || lead.who->status != xi::Status::Normal || dead)
         {
+            // Dead is the raise walk. Mog house and any other status wait. Neither is a finished follow.
+            const char* why = "not ready";
+            if (dead)
+            {
+                why = "dead";
+            }
+            else if (lead.who->inMogHouse())
+            {
+                why = "in a mog house";
+            }
+            noteFollowMiss(PChar->id, why, fmt::format("bots: {} follow waits: {} is {}", bot.name, lead.name, why));
             return;
         }
         if (routeActive(PChar->id))
         {
             endRoute(PChar->id);
         }
-        follow(PChar, lead->who, tick, &packets);
+        follow(PChar, lead.who, tick, &packets);
         return;
     }
-    const auto  dest = lead->who != nullptr && lead->who->loc.zone != nullptr ? lead->who->getZone() : lead->zone;
-    const auto& at   = lead->who != nullptr && lead->who->loc.zone != nullptr ? lead->who->loc.p : lead->pos;
+    const auto  dest = lead.who != nullptr && lead.who->loc.zone != nullptr ? lead.who->getZone() : lead.zone;
+    const auto& at   = lead.who != nullptr && lead.who->loc.zone != nullptr ? lead.who->loc.p : lead.pos;
     if (static_cast<uint16>(dest) == 0)
     {
+        // No zone to walk to. Keep the follow and retry; do not treat the return as arrival.
+        noteFollowMiss(PChar->id, "zone", fmt::format("bots: {} follow has no zone for {}", bot.name, lead.name));
         return;
     }
     if (dest == PChar->getZone())
@@ -13729,8 +13879,9 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
         clearLeaderReach(bot);
         bot.followStallAt  = {};
         bot.followFellBack = false;
-        if (lead->who != nullptr && lead->who->inMogHouse())
+        if (lead.who != nullptr && lead.who->inMogHouse())
         {
+            noteFollowMiss(PChar->id, "mog", fmt::format("bots: {} follow waits: {} is in a mog house", bot.name, lead.name));
             return;
         }
         if (routeActive(PChar->id))
@@ -13755,7 +13906,8 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     const bool partyWalk = movePartyOn() && partyRoutes(PChar->getZone(), dest);
     const bool fighting  = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
 
-    auto noteFollowMiss = [&]()
+    // One log per stall, then the existing instant hop. A later retry stays quiet.
+    const auto followMiss = [&]()
     {
         if (bot.followFellBack)
         {
@@ -13764,14 +13916,13 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
         bot.followFellBack = true;
         ShowInfoFmt("bots: {} follow to {} did not start", bot.name, campZoneText(PChar, dest));
     };
-    // One log, then the existing instant hop. A later retry stays quiet.
-    auto followFallback = [&]()
+    const auto followFallback = [&]()
     {
         endRoute(PChar->id);
         bot.followStallAt = tick;
         if (!usableSpot(at))
         {
-            noteFollowMiss();
+            followMiss();
             return;
         }
         const auto moved = travel(PChar, dest, at, "follow");
@@ -13789,19 +13940,14 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
         ShowInfoFmt("bots: {} follow to {} did not start", bot.name, campZoneText(PChar, dest));
     };
 
-    // Past, Sky, Sea, Dynamis, and a pair with no zone line stay instant, even when MOVE_MISSIONS is on.
+    // Past, Sky, Sea, Dynamis, and a pair with no zone line stay instant, even when MOVE_PARTY is on.
     // A real player's party is never dropped from here. A refused hop logs once.
     if (movePartyOn() && !partyWalk)
     {
         dropPartyRoute(PChar->id);
-        if (!usableSpot(at))
+        if (!usableSpot(at) || travel(PChar, dest, at, "follow") != TravelResult::Moved)
         {
-            noteFollowMiss();
-            return;
-        }
-        if (travel(PChar, dest, at, "follow") != TravelResult::Moved)
-        {
-            noteFollowMiss();
+            followMiss();
         }
         return;
     }
@@ -13816,10 +13962,10 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
             bot.followFellBack = false;
             if (step == RouteMove::Arrived)
             {
-                if (lead->who != nullptr && lead->who->loc.zone != nullptr && lead->who->getZone() == PChar->getZone() && lead->who->status == xi::Status::Normal &&
-                    !lead->who->inMogHouse() && !lead->who->isDead())
+                if (lead.who != nullptr && lead.who->PAI != nullptr && lead.who->loc.zone != nullptr && lead.who->getZone() == PChar->getZone() &&
+                    lead.who->status == xi::Status::Normal && !lead.who->inMogHouse() && !lead.who->isDead())
                 {
-                    follow(PChar, lead->who, tick, &packets);
+                    follow(PChar, lead.who, tick, &packets);
                 }
                 else if (usableSpot(at))
                 {
@@ -13838,7 +13984,7 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
         {
             if (!usableSpot(at) || travel(PChar, dest, at, "follow") != TravelResult::Moved)
             {
-                noteFollowMiss();
+                followMiss();
             }
             return;
         }
@@ -13869,7 +14015,7 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     {
         if (!usableSpot(at) || travel(PChar, dest, at, "follow") != TravelResult::Moved)
         {
-            noteFollowMiss();
+            followMiss();
         }
         return;
     }
@@ -13894,6 +14040,33 @@ void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     {
         followFallback();
     }
+}
+
+void walkToRealLeader(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    const auto lead = playerLeadOf(PChar);
+    if (!lead || PChar->loc.zone == nullptr || PChar->PAI == nullptr || PChar->isDead() || charZoning(PChar) || PChar->status != xi::Status::Normal ||
+        PChar->isInEvent())
+    {
+        return;
+    }
+    walkTowardReal(bot, packets, PChar, tick, *lead, true);
+}
+
+// A follow order to a real party member. Same walker as a player leader, including the 60 s stall.
+// Stay, or clearing followId, stops it. A camp marker does not.
+void walkToOrderedMember(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar->loc.zone == nullptr || PChar->PAI == nullptr || PChar->isDead() || charZoning(PChar) || PChar->status != xi::Status::Normal || PChar->isInEvent())
+    {
+        return;
+    }
+    auto* PWho = realFollowSubject(bot, PChar);
+    if (PWho == nullptr)
+    {
+        return;
+    }
+    walkTowardReal(bot, packets, PChar, tick, leadFromMember(PWho), false);
 }
 
 // True while this bot is still on the way to the town where its band forms. Arriving clears the trip.
@@ -14081,6 +14254,71 @@ auto cohortHomeHeld(const Bot& bot, const CCharEntity* PChar) -> bool
         return false;
     }
     return partyRowRecent(PChar->id);
+}
+
+// A real player's invite that this tick still cannot accept. Bot-to-bot invites are left as they are.
+// Logged once, then declineInvite every tick until the pending invite clears, so the client's window goes.
+struct InviteHold
+{
+    uint32            from{};
+    timer::time_point since{};
+    bool              told{};
+};
+
+std::map<uint32, InviteHold> inviteHolds;
+std::map<uint32, uint32>     allianceDeclineTold;
+
+void noteStaleInvite(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const char* why)
+{
+    if (PChar == nullptr || why == nullptr)
+    {
+        return;
+    }
+    const auto fromId = PChar->InvitePending.entity.UniqueNo;
+    if (fromId == 0)
+    {
+        inviteHolds.erase(PChar->id);
+        return;
+    }
+    if (isPoolChar(fromId))
+    {
+        return;
+    }
+    auto& hold = inviteHolds[PChar->id];
+    if (hold.from != fromId || hold.since == timer::time_point{})
+    {
+        hold.from  = fromId;
+        hold.since = tick;
+        hold.told  = false;
+    }
+    if (tick - hold.since < std::chrono::seconds(30))
+    {
+        return;
+    }
+    // 0x074 is blockedBy(InEvent), and a character with no zone cannot answer. Leave InvitePending
+    // alone and do not log: the decline goes out on the first tick the server will process it.
+    if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->isInEvent())
+    {
+        return;
+    }
+    if (!hold.told)
+    {
+        hold.told = true;
+        std::string who = "a player";
+        if (auto* PFrom = zoneutils::GetChar(fromId); PFrom != nullptr && !PFrom->getName().empty())
+        {
+            who = PFrom->getName();
+        }
+        ShowInfoFmt("bots: {} declines {}'s invite: {}", bot.name, who, why);
+    }
+    declineInvite(bot, packets);
+}
+
+void forgetPartyHolds(const uint32 charId)
+{
+    inviteHolds.erase(charId);
+    allianceDeclineTold.erase(charId);
+    dropLeadHandoff(charId);
 }
 
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
@@ -14319,6 +14557,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             stopGather(bot, packets, tick, "zoning");
         }
+        noteStaleInvite(bot, packets, PChar, tick, "zoning");
         return;
     }
 
@@ -14327,6 +14566,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // bot its own pathfinder back, or every move after the charm reads a null PathFind.
     if (PChar->isCharmed || PChar->PAI == nullptr)
     {
+        noteStaleInvite(bot, packets, PChar, tick, "charmed");
         return;
     }
     if (PChar->PAI->PathFind == nullptr)
@@ -14346,6 +14586,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 finishGather(bot, packets, PChar, tick);
             }
+            noteStaleInvite(bot, packets, PChar, tick, "cutscene");
             return;
         }
         const auto place    = *held;
@@ -14439,6 +14680,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::HomepointMenu, PChar);
         }
+        noteStaleInvite(bot, packets, PChar, tick, "dead");
         return;
     }
     if (bot.deathNoted && !bot.homeNoted)
@@ -14472,6 +14714,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     if (PChar->isInEvent())
     {
+        noteStaleInvite(bot, packets, PChar, tick, "cutscene");
         if (PChar->currentEvent == nullptr)
         {
             return;
@@ -14522,12 +14765,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
     bot.entryAnswered = false;
+    // A "make me leader" heard during the cutscene. 0x077 is dropped until the event is closed.
+    deliverLeadHandoff(bot, packets, PChar);
 
     // The first prepare and the login job review have not both run. No activity, party, or fight yet.
     // A mob already targeting this bot is still fought. An arrival that is only engaged on someone
     // else's pull stands down, so the prepare can run once the tick is calm.
     if (!loginSettled(bot))
     {
+        noteStaleInvite(bot, packets, PChar, tick, "logging in");
         CBattleEntity* attacker = nullptr;
         float          nearest  = kThreatRange;
         if (PChar->loc.zone != nullptr)
@@ -14785,19 +15031,27 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
                 if (found && PChar->id == kickId)
                 {
-                    bandLeft.insert(PChar->id);
-                    const auto leader = partyLeaderName(PChar->PParty);
-                    partySay(bot, "out of the level range");
-                    if (leader.empty())
+                    // A real player is in this party or its alliance. The outlier stays.
+                    if (bot.withPlayer || partyHasRealPlayer(PChar->PParty))
                     {
-                        ShowInfoFmt("bots: {} leaves party {}: out of band", bot.name, PChar->PParty->GetPartyID());
+                        notePartyKeeps(PChar->PParty, "out of band");
                     }
                     else
                     {
-                        ShowInfoFmt("bots: {} leaves {}'s party: out of band", bot.name, leader);
+                        bandLeft.insert(PChar->id);
+                        const auto leader = partyLeaderName(PChar->PParty);
+                        partySay(bot, "out of the level range");
+                        if (leader.empty())
+                        {
+                            ShowInfoFmt("bots: {} leaves party {}: out of band", bot.name, PChar->PParty->GetPartyID());
+                        }
+                        else
+                        {
+                            ShowInfoFmt("bots: {} leaves {}'s party: out of band", bot.name, leader);
+                        }
+                        leaveParty(bot, packets);
+                        return;
                     }
-                    leaveParty(bot, packets);
-                    return;
                 }
             }
         }
@@ -14857,6 +15111,32 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         bot.weaponJoinBy   = {};
         bot.weaponJoinFrom = 0;
+    }
+    if (PChar->InvitePending.entity.UniqueNo == 0)
+    {
+        inviteHolds.erase(PChar->id);
+    }
+    if (PChar->InvitePending.entity.UniqueNo == 0 || PChar->InvitePending.kind != PartyKind::Alliance)
+    {
+        allianceDeclineTold.erase(PChar->id);
+    }
+    // ALLIANCE off: decline here, before a town shop can return, so the invite does not sit.
+    // A key bot keeps the later "isn't a key bot" decline. The party is not left.
+    if (!allianceOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance &&
+        !(keyBotsOn() && !endgameBot(bot)))
+    {
+        const auto fromId = PChar->InvitePending.entity.UniqueNo;
+        if (allianceDeclineTold[PChar->id] != fromId)
+        {
+            allianceDeclineTold[PChar->id] = fromId;
+            std::string who = "a player";
+            if (auto* PFrom = zoneutils::GetChar(fromId); PFrom != nullptr && !PFrom->getName().empty())
+            {
+                who = PFrom->getName();
+            }
+            ShowInfoFmt("bots: {} declines {}'s alliance invite", bot.name, who);
+        }
+        declineInvite(bot, packets);
     }
 
     // A party idle in a town. SMALL_PURSE buys one early piece from a vendor already in that town, armed or not.
@@ -14988,7 +15268,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (const bool allianceInvite = allianceOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Alliance &&
                                          PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->m_PAlliance == nullptr;
-             (PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr) || allianceInvite)
+             (PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind != PartyKind::Alliance && PChar->PParty == nullptr) || allianceInvite)
     {
         // A bot's alliance invite is accepted only from the same cohort, and only while KEY_ALLIANCE is on.
         // A real player's invite is unchanged. Trusts still have to clear before the accept below.
@@ -15130,6 +15410,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 {
                     bot.weaponJoinBy   = tick + std::chrono::minutes(2);
                     bot.weaponJoinFrom = fromId;
+                    ShowInfoFmt("bots: {} waiting on a weapon", bot.name);
                     holdForWeapon(bot, PChar, tick);
                 }
                 else if (tick < bot.weaponJoinBy)
@@ -15892,9 +16173,26 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                                  listedCamp(static_cast<uint16>(PChar->getZone()));
         if (!leaderHere)
         {
+            // A real member waits, the same way the party waits for a player leader. It does not leave.
+            if (bot.withPlayer || partyHasRealPlayer(PChar->PParty))
+            {
+                notePartyKeeps(PChar->PParty, "leader on another map");
+                bot.leaderAwayAt = {};
+                leaderAwayFails.erase(PChar->id);
+                // Never leave, but still walk after the leader across the map boundary when the party walks:
+                // standing here for good would split the party.
+                if (movePartyOn() && PLead != nullptr && !walkYield)
+                {
+                    const auto dest = remoteLeaderZone(PLead->id, PChar->getZone(), tick);
+                    if (static_cast<uint16>(dest) != 0 && dest != PChar->getZone() && partyRoutes(PChar->getZone(), dest))
+                    {
+                        routeToZone(PChar, dest, tick, "pfollow", &bot, &packets);
+                    }
+                }
+            }
             // Fighting skips the walk, and the idle stand, only while the party walks. The switch
             // off still starts the away timer and leaves once the fight is over.
-            if (movePartyOn() && walkYield)
+            else if (movePartyOn() && walkYield)
             {
                 walkFight = true;
             }
@@ -16564,18 +16862,47 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     const bool travelling = PGuide != nullptr && !campSpot(PChar) && (tick - bot.leaderMovedAt < kSettleTime ||
                                                   distance(PChar->loc.p, PGuide->loc.p) > kFollowDistance + 3.0f || PGuide->getZone() != PChar->getZone());
 
-    // Catching a real leader: no cast or rest that would stand still while they are in another zone.
+    // Catching a real leader, or a real member a follow order named: no cast or rest that would
+    // stand still while they are in another zone.
+    auto*      POrdered       = realFollowSubject(bot, PChar);
+    // A follow order is for getting somewhere: once the bot has caught up and the member has stood
+    // still for 30 s, the order ends and the party goes back to camping and pulling as usual.
+    if (POrdered != nullptr)
+    {
+        const bool caughtUp = POrdered->loc.zone != nullptr && POrdered->getZone() == PChar->getZone() &&
+                              distance(PChar->loc.p, POrdered->loc.p) <= kFollowDistance + 3.0f && tick - bot.leaderMovedAt >= kSettleTime;
+        if (!caughtUp)
+        {
+            bot.followCaughtAt = {};
+        }
+        else if (bot.followCaughtAt == timer::time_point{})
+        {
+            bot.followCaughtAt = tick;
+        }
+        else if (tick - bot.followCaughtAt >= std::chrono::seconds(30))
+        {
+            ShowInfoFmt("bots: {} caught up with {}; follow order done", bot.name, POrdered->getName());
+            bot.followId       = 0;
+            bot.followCaughtAt = {};
+            POrdered           = nullptr;
+        }
+    }
     const bool catchingLeader = bot.playerFollowParty != 0 && (PGuide == nullptr || PGuide->loc.zone == nullptr || PGuide->getZone() != PChar->getZone() ||
                                                                distance(PChar->loc.p, PGuide->loc.p) > kFollowDistance + 3.0f);
+    // Same zone: the bot still heals, buffs and rests while it trails the member. Only another zone
+    // (or far out of sight) holds those, so the walk across a zone line isn't stopped by a cast.
+    const bool catchingOrder  = POrdered != nullptr && (POrdered->loc.zone == nullptr || POrdered->getZone() != PChar->getZone() ||
+                                                        distance(PChar->loc.p, POrdered->loc.p) > 40.0f);
+    const bool catching       = catchingLeader || catchingOrder;
     // A kneel refuses cures. act() used to return true on that refusal, so rest() never stood them.
     // While Healing, rest() decides; the cast waits until the stand has landed.
     const bool healing = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
-    if (!catchingLeader && bstUpkeep(bot, packets, PChar, tick))
+    if (!catching && bstUpkeep(bot, packets, PChar, tick))
     {
         return;
     }
-    const bool busy = !catchingLeader && !healing && (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)));
-    if (busy || (!catchingLeader && rest(bot, packets, PChar, PLeader, tick)))
+    const bool busy = !catching && !healing && (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)));
+    if (busy || (!catching && rest(bot, packets, PChar, PLeader, tick)))
     {
         if (bot.gather && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
         {
@@ -16600,6 +16927,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     if (bot.playerFollowParty != 0)
     {
         walkToRealLeader(bot, packets, PChar, tick);
+        return;
+    }
+    if (POrdered != nullptr)
+    {
+        walkToOrderedMember(bot, packets, PChar, tick);
         return;
     }
 
