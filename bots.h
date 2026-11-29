@@ -1048,6 +1048,13 @@ inline auto haremNmOn() -> bool
     return haremOn() && settingOr<bool>("bots.HAREM_NM", false);
 }
 
+// A real player's say, shout, yell, or tell asking for help on a notorious monster.
+// false leaves that line as chat. The NM drop index does not read this.
+inline auto huntHelpOn() -> bool
+{
+    return settingOr<bool>("bots.HUNT_HELP", false);
+}
+
 // How many of the CITIZENS live in Lower Jeuno instead of CITIZEN_ZONE. 0 leaves every citizen where they are.
 inline auto citizenJeuno() -> uint32
 {
@@ -3131,11 +3138,14 @@ auto recruitLeadersIn(xi::ZoneId zone) -> const std::vector<uint32>&; // leaders
 // Real players standing in the zone, built once per tick. Ids only: look the character up in that zone.
 auto realPlayerIds(xi::ZoneId zone) -> const std::vector<uint32>&;
 void clearRealPlayers();
-auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob in this bot's farm window drops it
+auto canFarmItem(CCharEntity* PChar, uint16 itemId) -> bool; // a loaded mob, NM, or lottery NM this bot can camp drops it
 auto farmSupplyZone(CCharEntity* PChar, uint16 itemId) -> std::optional<xi::ZoneId>; // where that farm would stand
 auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot>;   // a loaded, safe HELM point that yields it
 void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
 void leaveParty(Bot& bot, PacketSystem& packets);
+void inviteChar(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // party invite by char id (hunt help)
+// Drops a free-time trip so a hunt-help walk can start. A real player's party is left in place.
+void pauseForHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
 // True when this bot is in a party with another member of the same cohort. Solo errands do not pull them out.
 // A pool errand bot is held the same way by another pool errand bot in the party.
 auto holdsCohortParty(const Bot& bot, const CCharEntity* PChar) -> bool;
@@ -3615,6 +3625,15 @@ void callout(const Bot& bot, const std::string& text, bool macro);
 void partySay(const Bot& bot, const std::string& text); // a fixed party line, bot party or not; other bots don't answer it
 auto lfmLine(const CCharEntity* PChar, uint8 center) -> std::string; // "LFM 18-24, need WHM + 2 DD"
 void tell(const Bot& bot, const std::string& to, const std::string& text);
+// One model question: the monster name in the line, or NONE. 0 when chat is off or the queue is full.
+auto askHuntParse(const Bot& bot, const std::string& line) -> uint32;
+auto takeHuntParses() -> std::vector<std::pair<uint32, std::string>>;
+// HUNT_HELP. Reads say, shout, yell, and tells. A matched line is taken off bot.heard.
+void noteHuntChat(std::vector<Bot>& online);
+auto huntHelpActive(uint32 charId) -> bool;
+void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
+// One pass while helping, even when LOOT_PASS is off. Never lots.
+void passHuntLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar);
 void replyJpOnly(const Bot& bot, uint8 kind, const std::string& to); // fixed "jp only", same channel
 auto noteJpOnly(uint32 charId) -> bool;                              // true the first time inside JP_ONLY_MINUTES
 void markJpOk(uint32 charId);                                        // this real player may group with JP bots for 30 minutes

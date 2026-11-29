@@ -5,7 +5,9 @@
 #include "bots.h"
 #include "bot_camps_data.h"
 #include "bot_helm_data.h"
+#include "bot_harem_data.h"
 #include "bot_route.h"
+#include "map/spawn_slot.h"
 
 #include "common/database.h"
 #include "common/earth_time.h"
@@ -5375,9 +5377,13 @@ struct FarmSpawn
     xi::ZoneId  zone{};
     uint8       minLevel{};
     uint8       maxLevel{};
+    uint8       bandLo{};
+    uint8       bandHi{};
     position_t  pos{};
     uint32      id{};
     std::string name;
+    bool        nm{};
+    bool        lottery{};
 };
 
 // item id -> the loaded normal mobs that drop it. Open-world loot is on the mob, not in mob_droplist.
@@ -5393,6 +5399,95 @@ struct FarmIndex
 auto farmDrop(const DropItem_t& item) -> bool
 {
     return item.ItemID != 0 && item.DropRate != 0 && (item.DropType == DROP_NORMAL || item.DropType == DROP_GROUPED);
+}
+
+auto foldFarm(const std::string_view text) -> std::string
+{
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text)
+    {
+        if (c == '_' || std::isspace(c))
+        {
+            if (!out.empty() && out.back() != ' ')
+            {
+                out.push_back(' ');
+            }
+            continue;
+        }
+        if (std::ispunct(c) && c != '\'')
+        {
+            continue;
+        }
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    while (!out.empty() && out.back() == ' ')
+    {
+        out.pop_back();
+    }
+    return out;
+}
+
+struct NmBand
+{
+    uint8 lo{};
+    uint8 hi{};
+    bool  lottery{};
+};
+
+auto nmBand(const std::string& folded) -> NmBand
+{
+    static std::unordered_map<std::string, NmBand> table;
+    if (table.empty())
+    {
+        for (const auto& nm : harem::kNms)
+        {
+            table.emplace(foldFarm(nm.name), NmBand{ nm.lo, nm.hi, nm.kind == 0 });
+        }
+    }
+    if (const auto it = table.find(folded); it != table.end())
+    {
+        return it->second;
+    }
+    return {};
+}
+
+auto farmPos(const CMobEntity* mob) -> position_t
+{
+    if (mob == nullptr)
+    {
+        return {};
+    }
+    if (mob->m_SpawnPoint.x != 0.0f || mob->m_SpawnPoint.z != 0.0f)
+    {
+        return mob->m_SpawnPoint;
+    }
+    if (mob->loc.p.x != 0.0f || mob->loc.p.z != 0.0f)
+    {
+        return mob->loc.p;
+    }
+    return {};
+}
+
+auto farmPosOk(const position_t& pos) -> bool
+{
+    return pos.x != 0.0f || pos.z != 0.0f;
+}
+
+// A notorious or lottery NM is campable at the bot's level or above, or inside its lottery band.
+// A real player already standing there does not remove the drop; the camp itself is refused later.
+auto nmLevelOk(const int level, const FarmSpawn& spot) -> bool
+{
+    if (!spot.nm || spot.minLevel == 0)
+    {
+        return false;
+    }
+    if (level >= static_cast<int>(spot.minLevel))
+    {
+        return true;
+    }
+    const int hi = std::max(static_cast<int>(spot.bandHi), static_cast<int>(spot.minLevel));
+    return spot.lottery && spot.bandLo > 0 && level >= static_cast<int>(spot.bandLo) && level <= hi;
 }
 
 // Built on the first farm lookup. A later tick reuses it until MISSION_CHECK_SECONDS, even when a zone
@@ -5425,18 +5520,23 @@ auto farmIndex() -> const FarmIndex&
         snapshotMobs(PZone,
             [&](CMobEntity* PMob)
             {
-                // campMob's NM and fished filters: Normal, and not somebody's pet. Dead mobs stay, at m_SpawnPoint.
-                if (PMob == nullptr || PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr)
+                // Pets, event, fished, and battlefield mobs are not a farm. Notorious and lottery NMs are.
+                if (PMob == nullptr || PMob->PMaster != nullptr)
+                {
+                    return;
+                }
+                const auto kind = PMob->m_Type;
+                if ((kind & (xi::MobType::Event | xi::MobType::Fished | xi::MobType::Battlefield)) != xi::MobType::Normal)
+                {
+                    return;
+                }
+                const bool notable = (kind & xi::MobType::Notorious) != xi::MobType::Normal;
+                if (!notable && kind != xi::MobType::Normal)
                 {
                     return;
                 }
                 const auto* drops = PMob->dropList();
                 if (drops == nullptr)
-                {
-                    return;
-                }
-                // A region mob's point stays 0,0 until Spawn() picks one. That is not a place to stand.
-                if (PMob->m_maxLevel == 0 || (PMob->m_SpawnPoint.x == 0.0f && PMob->m_SpawnPoint.z == 0.0f))
                 {
                     return;
                 }
@@ -5475,16 +5575,95 @@ auto farmIndex() -> const FarmIndex&
                     return;
                 }
 
-                FarmSpawn spot;
-                spot.zone     = zoneId;
-                spot.minLevel = PMob->m_minLevel;
-                spot.maxLevel = PMob->m_maxLevel;
-                spot.pos      = PMob->m_SpawnPoint;
-                spot.id       = PMob->id;
-                spot.name     = std::move(name);
-                for (const auto itemId : items)
+                if (!notable)
                 {
-                    index.byItem[itemId].push_back(spot);
+                    // A region mob's point stays 0,0 until Spawn() picks one. That is not a place to stand.
+                    if (PMob->m_maxLevel == 0 || !farmPosOk(PMob->m_SpawnPoint))
+                    {
+                        return;
+                    }
+                    FarmSpawn spot;
+                    spot.zone     = zoneId;
+                    spot.minLevel = PMob->m_minLevel;
+                    spot.maxLevel = PMob->m_maxLevel;
+                    spot.pos      = PMob->m_SpawnPoint;
+                    spot.id       = PMob->id;
+                    spot.name     = std::move(name);
+                    for (const auto itemId : items)
+                    {
+                        index.byItem[itemId].push_back(spot);
+                    }
+                    return;
+                }
+
+                const auto band = nmBand(foldFarm(name));
+                bool       lottery = band.lottery;
+                struct Where
+                {
+                    position_t  pos{};
+                    std::string name;
+                    uint32      id{};
+                };
+                std::vector<Where> places;
+                const auto         put = [&](CMobEntity* mob, std::string label)
+                {
+                    const auto pos = farmPos(mob);
+                    if (!farmPosOk(pos) || label.empty())
+                    {
+                        return;
+                    }
+                    places.push_back(Where{ pos, std::move(label), mob->id });
+                };
+                put(PMob, name);
+                if (const auto* slot = PMob->GetSpawnSlot())
+                {
+                    for (const auto& entry : slot->GetEntries())
+                    {
+                        if (entry.spawnChance > 0)
+                        {
+                            lottery = true;
+                        }
+                        if (entry.mob == nullptr || entry.mob == PMob)
+                        {
+                            continue;
+                        }
+                        std::string ph = entry.mob->packetName.empty() ? entry.mob->getName() : entry.mob->packetName;
+                        const auto  pos = farmPos(entry.mob);
+                        if (!farmPosOk(pos))
+                        {
+                            continue;
+                        }
+                        put(entry.mob, ph);
+                        put(entry.mob, name);
+                    }
+                }
+                if (places.empty() || PMob->m_minLevel == 0)
+                {
+                    return;
+                }
+                // Only an NM that spawns on its own: a placeholder lottery, or a respawn timer. A quest or ???
+                // force-pop never comes up by itself, and a farm there would wait out the whole window for nothing.
+                if (!lottery && !(PMob->m_AllowRespawn && PMob->m_RespawnTime > timer::duration::zero()))
+                {
+                    return;
+                }
+                for (auto& place : places)
+                {
+                    FarmSpawn spot;
+                    spot.zone     = zoneId;
+                    spot.minLevel = PMob->m_minLevel;
+                    spot.maxLevel = PMob->m_maxLevel;
+                    spot.bandLo   = band.lo;
+                    spot.bandHi   = band.hi;
+                    spot.pos      = place.pos;
+                    spot.id       = place.id;
+                    spot.name     = std::move(place.name);
+                    spot.nm       = true;
+                    spot.lottery  = lottery;
+                    for (const auto itemId : items)
+                    {
+                        index.byItem[itemId].push_back(spot);
+                    }
                 }
             });
     }
@@ -5641,13 +5820,22 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
     tickprof::Span spot(tickprof::Part::Spot);
     const int lo = level + loGap;
     const int hi = level + hiGap;
+    const float leeway = std::max(15.0f, static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY")));
     std::map<xi::ZoneId, std::vector<position_t>> byZone;
     for (const auto& spawn : farmSpawns(itemId))
     {
-        if (spawnFits(spawn, lo, hi) && fieldZone(spawn.zone))
+        const bool normal  = !spawn.nm && spawnFits(spawn, lo, hi) && fieldZone(spawn.zone);
+        const bool notable = spawn.nm && nmLevelOk(level, spawn) && fieldZone(spawn.zone);
+        if (!normal && !notable)
         {
-            byZone[spawn.zone].push_back(spawn.pos);
+            continue;
         }
+        // A real player already at an NM camp: this bot does not take it. The drop still counts.
+        if (notable && realPlayerAt(spawn.zone, spawn.pos, leeway) != nullptr)
+        {
+            continue;
+        }
+        byZone[spawn.zone].push_back(spawn.pos);
     }
     if (byZone.empty())
     {
@@ -7377,28 +7565,58 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     const int  lo    = level + gaps.first;
     const int  hi    = level + gaps.second;
     std::vector<std::string_view> names;
+    std::vector<std::string_view> nmNames;
+    bool                          nmCamp = false;
     for (const auto& spawn : farmSpawns(bot.farmItem))
     {
-        if (spawn.zone == PChar->getZone() && spawnFits(spawn, lo, hi))
+        if (spawn.zone != PChar->getZone())
+        {
+            continue;
+        }
+        if (spawn.nm && nmLevelOk(level, spawn))
+        {
+            nmCamp = true;
+            nmNames.push_back(spawn.name);
+            names.push_back(spawn.name);
+        }
+        else if (!spawn.nm && spawnFits(spawn, lo, hi))
         {
             names.push_back(spawn.name);
         }
     }
-    CMobEntity* PBest = nullptr;
+    CMobEntity* PBest   = nullptr;
+    bool        blocked = false;
     snapshotMobs(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
-            if (skipMob(PChar, PMob) || distance(PChar->loc.p, PMob->loc.p) > kHuntRange)
+            if (PMob == nullptr || PMob->PMaster != nullptr || PMob->PAI == nullptr || PMob->isDead() || !PMob->PAI->IsSpawned())
             {
                 return;
             }
-            const int lv = static_cast<int>(PMob->GetMLevel());
-            if (lv < lo || lv > hi)
+            if (distance(PChar->loc.p, PMob->loc.p) > kHuntRange)
             {
                 return;
             }
-            const bool named = std::ranges::any_of(names, [&](const std::string_view name) { return matchesToken(PMob, name); });
+            const bool nmNamed = std::ranges::any_of(nmNames, [&](const std::string_view name) { return matchesToken(PMob, name); });
+            const bool named   = nmNamed || std::ranges::any_of(names, [&](const std::string_view name) { return matchesToken(PMob, name); });
             if (!named)
+            {
+                return;
+            }
+            if (!nmNamed)
+            {
+                const int lv = static_cast<int>(PMob->GetMLevel());
+                if (lv < lo || lv > hi || PMob->m_Type != xi::MobType::Normal)
+                {
+                    return;
+                }
+            }
+            if (leaveForPlayers(PChar, PMob))
+            {
+                blocked = true;
+                return;
+            }
+            if (PMob->PAI->IsEngaged() || PMob->m_OwnerID.isSet())
             {
                 return;
             }
@@ -7422,7 +7640,8 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     float             dist = 0.0f;
     for (const auto& spawn : farmSpawns(bot.farmItem))
     {
-        if (spawn.zone != PChar->getZone() || !spawnFits(spawn, lo, hi))
+        const bool nmHere = spawn.nm && nmLevelOk(level, spawn);
+        if (spawn.zone != PChar->getZone() || (!nmHere && (spawn.nm || !spawnFits(spawn, lo, hi))))
         {
             continue;
         }
@@ -7439,6 +7658,16 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     if (next == nullptr)
     {
+        if (nmCamp && blocked)
+        {
+            stopActivity(bot, tick, "player camping");
+            return;
+        }
+        if (nmCamp)
+        {
+            wander(bot, packets, PChar, tick);
+            return;
+        }
         stopActivity(bot, tick, "no mob");
         return;
     }
@@ -8754,6 +8983,12 @@ void syncCrowdHold(const Bot& bot, const CCharEntity* PChar)
 
 } // namespace
 
+// The anonymous invite() for callers outside this file.
+void inviteChar(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId)
+{
+    invite(bot, packets, charId, targId);
+}
+
 // A fight already started, hate already recorded, or a mob that has this character as its battle
 // target. Aggro engages before anyone is on the hate list, which is the gap hasEnmity misses.
 auto underAttack(CCharEntity* PChar) -> bool
@@ -8981,6 +9216,11 @@ auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId) -> std::optional<M
     const FarmSpawn* best = nullptr;
     for (const auto& spawn : spawns)
     {
+        // NM and placeholder rows belong to the NM camp code (nmLevelOk, a real player camping). A mission errand skips them.
+        if (spawn.nm)
+        {
+            continue;
+        }
         if (!fieldZone(spawn.zone) || !zoneLocal(spawn.zone))
         {
             continue;
@@ -9021,6 +9261,10 @@ auto farmSpotPrefer(CCharEntity* PChar, const uint16 itemId, const uint16 prefer
     int              rank = 99;
     for (const auto& spawn : spawns)
     {
+        if (spawn.nm)
+        {
+            continue;
+        }
         if (!fieldZone(spawn.zone) || !zoneLocal(spawn.zone) || spawn.id == 0)
         {
             continue;
@@ -9608,7 +9852,7 @@ void passLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
                 }
             }
             // A help-mob drop is passed below. Anything else still lots once the real players have passed.
-            if (!helpKillItem(bot, PChar, PPool, slot, id) && answer == RealAnswer::Passed && wantsDrop(bot, id) && canHoldDrop(PChar, id) &&
+            if (!huntHelpActive(bot.charId) && !helpKillItem(bot, PChar, PPool, slot, id) && answer == RealAnswer::Passed && wantsDrop(bot, id) && canHoldDrop(PChar, id) &&
                 bot.charId == lowestLotter(PPool, id))
             {
                 auto  packet = makePacket<GP_CLI_COMMAND_TROPHY_ENTRY>();
@@ -9661,7 +9905,11 @@ auto canFarmItem(CCharEntity* PChar, const uint16 itemId) -> bool
     const int  hi    = level + gaps.second;
     for (const auto& spawn : farmSpawns(itemId))
     {
-        if (spawnFits(spawn, lo, hi) && fieldZone(spawn.zone))
+        if (!fieldZone(spawn.zone))
+        {
+            continue;
+        }
+        if ((spawn.nm && nmLevelOk(level, spawn)) || (!spawn.nm && spawnFits(spawn, lo, hi)))
         {
             return true;
         }
@@ -14088,7 +14336,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // The outlier leaves (the side farther from the other bots; the higher side on a tie, the one who leveled faster).
     // A party that levels together keeps a small span and picks a new camp instead of emptying.
     // bandLeft: the leave was already sent, so this does not log again every tick while the party still lists them.
-    if (!bandLeft.contains(PChar->id))
+    // Hunt help is on its way to a player's camp. The band leave would drop them before they arrive.
+    if (!bandLeft.contains(PChar->id) && !huntHelpActive(bot.charId))
     {
         if (auto* rec = recruitFor(PChar); rec != nullptr && PChar->PParty != nullptr && PChar->PParty->members.size() > 1 && PChar->PAI != nullptr &&
                                            !PChar->PAI->IsEngaged() && PChar->GetBattleTarget() == nullptr)
@@ -14761,14 +15010,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     abandonStuck(bot, packets, tick);
 
     considerHelp(bot, packets, PChar, botIds, company.player || keyGather, tick);
-    // A help fight, or a walk to a real leader, owns the tick. The loot window only passes that kill's drops.
-    const bool ownMove = bot.playerFollowParty == 0 && bot.helpMob == 0;
+    huntHelpSteer(bot, packets, PChar, tick);
+    // A help fight, a hunt-help camp, or a walk to a real leader, owns the tick. The loot window only passes that kill's drops.
+    const bool ownMove = bot.playerFollowParty == 0 && bot.helpMob == 0 && !huntHelpActive(bot.charId);
 
     // Farm lot, yield, and the Jeuno sit. True means this tick does not fight, head out, or hunt.
     // Invites above have already gone out, so a party that is still filling keeps sending them.
     // Pass before the farm lot, so a real player's drop is not also lotted.
     // LOOT_PASS reads the pool. Off, the own-party pass is unchanged, and the help pass sends nothing.
     // A help drop is passed as well as the ordinary pass. It does not replace it.
+    passHuntLoot(bot, packets, PChar);
     passHelpLoot(bot, packets, PChar, tick);
     if (settingOr<bool>("bots.LOOT_PASS", false))
     {
@@ -14862,6 +15113,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                           !routeNamed(bot.charId, "starter");
     const bool struck = underAttack(PChar);
     if (idleNow && !struck && bot.focusTarget == 0 && !company.player && PChar->PParty == nullptr && recIdle == nullptr && !bot.egFarm && !bot.zoneLoopDrop &&
+        !huntHelpActive(bot.charId) &&
         !(endgameBot(bot) && (missionsOn() || hourglassOn() || playerBagsOn() || playerJobsOn())))
     {
         standIdle();
@@ -15885,6 +16137,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
+    if (huntHelpActive(bot.charId))
+    {
+        return;
+    }
+
     if (bot.playerFollowParty != 0)
     {
         walkToRealLeader(bot, packets, PChar, tick);
@@ -16174,6 +16431,36 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         wander(bot, packets, PChar, tick);
     }
+}
+
+void pauseForHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (bot.fishing)
+    {
+        stopFishing(bot, packets, tick, "hunt help");
+    }
+    if (bot.crafting)
+    {
+        stopCrafting(bot, tick, "hunt help");
+    }
+    if (bot.gather)
+    {
+        stopGather(bot, packets, tick, "hunt help");
+    }
+    if (bot.shop)
+    {
+        stopShopTrip(bot, packets, PChar, "hunt help");
+    }
+    if (bot.auction)
+    {
+        stopAuctionTrip(bot, packets, PChar, "hunt help");
+    }
+    if (bot.activity != Activity::None)
+    {
+        stopActivity(bot, tick, "hunt help");
+    }
+    bot.order.reset();
+    bot.queued.clear();
 }
 
 } // namespace bots
