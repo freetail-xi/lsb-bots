@@ -735,7 +735,9 @@ auto prepareSplit() -> MapSplit
     for (auto& [zoneId, PZone] : g_PZoneList)
     {
         localZones_.insert(zoneId);
-        if (PZone != nullptr)
+        // Zone 0 ("unknown") is created on every map process with whatever zoneport its row has.
+        // It is not a zone this process serves for players, so it must not count toward the port.
+        if (PZone != nullptr && zoneId != xi::ZoneId{})
         {
             note(PZone->GetPort());
         }
@@ -758,7 +760,7 @@ auto prepareSplit() -> MapSplit
             const auto zoneId   = rset->get<xi::ZoneId>("zoneid");
             const auto zonePort = rset->get<uint16>("zoneport");
             assignedPort_[static_cast<uint16>(zoneId)] = zonePort;
-            if (localZones_.contains(zoneId))
+            if (localZones_.contains(zoneId) && zoneId != xi::ZoneId{})
             {
                 note(zonePort);
             }
@@ -790,6 +792,15 @@ auto prepareSplit() -> MapSplit
         port_ = seenPort;
     }
     split_ = !servesEvery && endpoints > 1 && port_ != 0;
+    if (mixed && !servesEvery && endpoints > 1)
+    {
+        // A process that serves only part of the zone list but sees several ports among its own zones is
+        // misconfigured. It falls back to one-map rules (MAX_ONLINE, no split cap), which can place bots
+        // in zones another process serves. Say so loudly rather than quietly.
+        ShowErrorFmt("bots: split detection saw mixed zoneports among this process's {} zones (of {}); treating it as one map. "
+                     "Check zone_settings.zoneport for the zones this process serves.",
+                     localCount_, allCount_);
+    }
 
     uint32 botZones = 0;
     if (const auto rset = ([&]
