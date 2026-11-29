@@ -15924,17 +15924,36 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    // The half hour before a slot: the leader walks home. Members follow. A real player's party stays put.
-    if (eventScheduleOn() && !company.player && eventGathering(botCohort(bot)) && eventAttends(bot.charId, botCohort(bot)) && !bot.hourglass && !bot.mission && !bot.bag)
+    // Attendance is per member, decided as the night's parties form: a member sitting the night out
+    // leaves a bot-only cohort party at the meet (or at the run, if they logged in late) and is not
+    // invited back until it is over. Inside the event zone they stay with the alliance.
+    if (eventScheduleOn() && !company.player && eventSitsOut(bot) && holdsCohortParty(bot, PChar) && PChar->PParty->m_PAlliance == nullptr &&
+        PChar->loc.zone != nullptr && !eventZone(PChar->getZone()) && !PChar->isInEvent() && !charZoning(PChar))
+    {
+        ShowInfoFmt("bots: {} sits tonight's {} out", bot.name, eventKindWord(botCohort(bot)) != nullptr ? eventKindWord(botCohort(bot)) : "event");
+        leaveParty(bot, packets);
+        return;
+    }
+
+    // The half hour before a slot: the leader walks home and holds there. Members follow. A real player's party stays put.
+    if (eventScheduleOn() && !company.player && eventGathering(botCohort(bot)) && !eventSitsOut(bot) && !bot.hourglass && !bot.mission && !bot.bag)
     {
         const auto cohort = botCohort(bot);
         const bool leads  = PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar;
         if (leads && PChar->status == xi::Status::Normal && PChar->PAI != nullptr && !PChar->isDead() && !PChar->PAI->IsEngaged() && !PChar->isInEvent() && !charZoning(PChar) &&
-            !eventZone(PChar->getZone()) && !cohortGathered(cohort, PChar->getZone()))
+            PChar->loc.zone != nullptr && !eventZone(PChar->getZone()))
         {
-            if (const auto place = cohortLoginPlace(cohort))
+            if (!cohortGathered(cohort, PChar->getZone()))
             {
-                travel(PChar, place->zone, place->pos, "home");
+                if (const auto place = cohortLoginPlace(cohort))
+                {
+                    travel(PChar, place->zone, place->pos, "home");
+                    return;
+                }
+            }
+            else if (PChar->PParty != nullptr)
+            {
+                // At the meet: no head-out to a camp until the slot starts.
                 return;
             }
         }

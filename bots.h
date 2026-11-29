@@ -3729,6 +3729,8 @@ auto eventSlotOpen(uint8 cohort) -> bool;                         // sky, sea, o
 auto eventKindWord(uint8 cohort) -> const char*;                  // "sky", "sea", "dynamis", "nm", "farm", or null
 auto eventAttends(uint32 charId, uint8 cohort) -> bool;           // some members sit a night out. true when the switch is off
 auto eventFarmOpen() -> bool;                                     // a new EG_FARM party may form. true when the switch is off
+auto eventBusy(uint8 cohort) -> bool;                             // the group's meet or run, any kind. false when the switch is off
+auto eventSitsOut(const Bot& bot) -> bool;                        // a cohort member sitting tonight's meet or run out
 auto eventNextLine(uint8 cohort) -> std::string;                  // "Dynamis Saturday 8pm, meet in Bastok"
 auto eventAsk(const std::string& text) -> bool;
 void eventReply(const Bot& bot, uint8 kind, const std::string& to, const std::string& text);

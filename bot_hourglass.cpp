@@ -838,14 +838,11 @@ auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool
     }
     bot.hourglassNext = tick + kCheckGap;
 
-    // A new errand waits for that cohort's Dynamis slot. One already walking finishes.
-    if (eventScheduleOn())
+    // A new errand runs off-night: never during the group's meet or run, which pull it out of the
+    // cohort party. One already walking finishes.
+    if (eventBusy(botCohort(bot)))
     {
-        const auto cohort = botCohort(bot);
-        if (!eventWindow(cohort, "dynamis") || !eventAttends(bot.charId, cohort))
-        {
-            return false;
-        }
+        return false;
     }
 
     if (!isEndgameBot(bot) || bot.citizen || PChar->GetMLevel() < kLevel || withRealPlayer || eventArea(PChar->getZone()) || fighting(PChar) ||

@@ -273,6 +273,7 @@ struct AllianceView
 {
     bool real{};
     bool inEvent{};
+    bool inside{}; // past the entrance: Ru'Aun, the Shrine, Hu'Xzoi, Ru'Hmet, or Dynamis
     bool inDynamis{};
     bool status{};
 };
@@ -311,6 +312,10 @@ auto viewAlliance(CAlliance* PAlliance) -> AllianceView
                 if (dynamisZone(zone))
                 {
                     seen.inDynamis = true;
+                }
+                if (eventZone(zone) && zone != xi::ZoneId::HallOfTheGods && zone != xi::ZoneId::Altaieu)
+                {
+                    seen.inside = true;
                 }
             }
             if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Dynamis))
@@ -573,9 +578,12 @@ void formAlliance(const uint8 cohort, Bot& holder, std::vector<Bot>& online, Pac
     }
 }
 
-// The slot is over and nobody is in the zone. Parties stay; the alliance does not.
-void closeOutside(const uint8 cohort, std::vector<Bot>& online, PacketSystem& packets)
+// The slot is over. A bot alliance still at the entrance (Hall of the Gods, Al'Taieu) or in town
+// comes apart now; one past the entrance gets an hour to finish. One with a real player is left alone.
+// Parties stay; the alliance does not.
+void closeOutside(const uint8 cohort, std::vector<Bot>& online, PacketSystem& packets, const timer::time_point tick)
 {
+    static std::map<uint32, timer::time_point> overSince;
     if (cohort >= std::size(gRuns))
     {
         return;
@@ -608,13 +616,20 @@ void closeOutside(const uint8 cohort, std::vector<Bot>& online, PacketSystem& pa
         snap.alliance = PAlliance;
         snap.leaders.push_back(&bot);
     }
+    std::erase_if(overSince, [&](const auto& row) { return !snaps.contains(row.first) && tick - row.second > std::chrono::hours(3); });
     for (auto& [id, snap] : snaps)
     {
         const auto seen = viewAlliance(snap.alliance);
-        if (seen.real || seen.inEvent)
+        if (seen.real)
         {
             continue;
         }
+        const auto since = overSince.try_emplace(id, tick).first->second;
+        if (seen.inside && tick - since < std::chrono::hours(1))
+        {
+            continue;
+        }
+        overSince.erase(id);
         dissolve(cohort, snap.leaders, packets, id);
         gRuns[cohort].erase(id);
     }
@@ -640,7 +655,7 @@ void cohortPass(const uint8 cohort, std::vector<Bot>& online, PacketSystem& pack
     // is in, or one still inside the zone, is left to finish.
     if (eventScheduleOn() && !eventSlotOpen(cohort))
     {
-        closeOutside(cohort, online, packets);
+        closeOutside(cohort, online, packets, tick);
         return;
     }
     // Entering Sky, Sea, or Dynamis waits until six of this cohort are at 75. Parties, missions, and camps still run.

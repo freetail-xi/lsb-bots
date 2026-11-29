@@ -109,6 +109,8 @@ struct Live
     Kind  kind{ Kind::None };
     int   start{};
     int   duration{};
+    int   year{}; // the occurrence's own date: attendance does not change at midnight
+    int   yday{};
 };
 
 struct Decided
@@ -176,9 +178,11 @@ auto shiftDate(Date date, const int days) -> Date
     return date;
 }
 
-auto dayNumber(const Date& date) -> int
+// Days since 1970, so Dec 31 to Jan 1 is one day.
+auto dayNumber(const int year, const int yday) -> int
 {
-    return date.year * 400 + date.yday;
+    const int y = year - 1;
+    return 365 * (year - 1970) + (y / 4 - y / 100 + y / 400) - (1969 / 4 - 1969 / 100 + 1969 / 400) + yday;
 }
 
 auto trim(std::string_view text) -> std::string_view
@@ -421,6 +425,21 @@ auto defaultText(const uint8 cohort) -> const char*
     }
 }
 
+// The kinds each group can actually run. Keystone, Yamato and Famiglia: sky, sea, dynamis.
+// The Harem: nm. The farm parties: farm.
+auto kindFits(const uint8 cohort, const Kind kind) -> bool
+{
+    if (cohort >= 1 && cohort <= 3)
+    {
+        return kind == Kind::Sky || kind == Kind::Sea || kind == Kind::Dynamis;
+    }
+    if (cohort == 4)
+    {
+        return kind == Kind::Nm;
+    }
+    return kind == Kind::Farm;
+}
+
 // Empty pieces are ignored. One bad piece fails the whole string.
 auto parseSchedule(const std::string& text) -> std::pair<bool, std::vector<Slot>>
 {
@@ -513,7 +532,14 @@ auto loadBook(const uint8 cohort) -> const std::vector<Slot>&
     }
     book.gen = gen;
     book.raw = raw;
-    const auto parsed = parseSchedule(raw);
+    auto parsed = parseSchedule(raw);
+    for (const auto& slot : parsed.second)
+    {
+        if (!kindFits(cohort, slot.kind))
+        {
+            parsed.first = false;
+        }
+    }
     if (raw.empty() || !parsed.first)
     {
         if (!raw.empty() && book.loggedBad != raw)
@@ -553,9 +579,12 @@ auto roll(const uint8 cohort, const Occur& occur) -> uint32
     return hash * 0xCC9E2D51u;
 }
 
+// An earlier Dynamis started less than 72 hours before this one. The run that set gLastDynamis
+// started at or after its own slot time, so it never locks itself.
 auto withinLock(const uint8 cohort, const int64 when) -> bool
 {
-    return when != 0 && gLastDynamis[cohort] != 0 && when < gLastDynamis[cohort] + kDynamisLock;
+    const auto last = gLastDynamis[cohort];
+    return when != 0 && last != 0 && last < when && when < last + kDynamisLock;
 }
 
 // Unix time of this occurrence's start, for the 72-hour check. Local noon of that day, plus the clock.
@@ -712,6 +741,21 @@ auto consider(const uint8 cohort, const Occur& occur, const int minute, const bo
     {
         return;
     }
+    // The cached call may have been made days ahead, or the night was moved in. The lock is
+    // checked again when the night itself comes round.
+    if (occur.kind == Kind::Dynamis && withinLock(cohort, occurUnix(occur)))
+    {
+        if (auto* row = findDecided(cohort, occur); row != nullptr)
+        {
+            row->call = Call::Hours;
+            if (mayLog && !row->logged)
+            {
+                row->logged = true;
+                logCall(cohort, occur, Call::Hours);
+            }
+        }
+        return;
+    }
     Phase phase = Phase::Idle;
     if (today)
     {
@@ -731,6 +775,8 @@ auto consider(const uint8 cohort, const Occur& occur, const int minute, const bo
         best.kind     = occur.kind;
         best.start    = occur.start;
         best.duration = occur.duration;
+        best.year     = occur.year;
+        best.yday     = occur.yday;
     }
 }
 
@@ -757,9 +803,9 @@ auto weekly(const uint8 cohort, const Date& date) -> std::vector<Occur>
 
 void prune(const Date& today)
 {
-    const int now = dayNumber(today);
-    std::erase_if(gDecided, [&](const Decided& row) { return now - (row.year * 400 + row.yday) > 3; });
-    std::erase_if(gMoved, [&](const Extra& row) { return now - (row.year * 400 + row.yday) > 2; });
+    const int now = dayNumber(today.year, today.yday);
+    std::erase_if(gDecided, [&](const Decided& row) { return now - dayNumber(row.year, row.yday) > 3; });
+    std::erase_if(gMoved, [&](const Extra& row) { return now - dayNumber(row.year, row.yday) > 2; });
 }
 
 void noteEdges(const uint8 cohort, const Live& now)
@@ -895,11 +941,22 @@ auto eventAttends(const uint32 charId, const uint8 cohort) -> bool
     }
     uint32 hash = charId * 16777619u;
     hash ^= static_cast<uint32>(cohort) * 0x9E3779B9u;
-    hash ^= static_cast<uint32>(gToday.year);
-    hash ^= static_cast<uint32>(gToday.yday) * 131u;
+    hash ^= static_cast<uint32>(gLive[cohort].year);
+    hash ^= static_cast<uint32>(gLive[cohort].yday) * 131u;
     hash ^= static_cast<uint32>(gLive[cohort].kind) * 17u;
     hash ^= static_cast<uint32>(gLive[cohort].start);
     return hash % 100 >= static_cast<uint32>(kAbsentPercent);
+}
+
+auto eventBusy(const uint8 cohort) -> bool
+{
+    return eventScheduleOn() && cohort < 6 && gLive[cohort].phase != Phase::Idle;
+}
+
+auto eventSitsOut(const Bot& bot) -> bool
+{
+    const auto cohort = botCohort(bot);
+    return eventScheduleOn() && cohort != 0 && cohort < 6 && gLive[cohort].phase != Phase::Idle && !eventAttends(bot.charId, cohort);
 }
 
 auto eventFarmOpen() -> bool
@@ -959,13 +1016,20 @@ auto eventAsk(const std::string& text) -> bool
         return false;
     }
     const auto lower = lowerCase(text);
-    if (saysPhrase(lower, { "schedule" }))
+    // A join, invite or follow line goes on to those handlers. Kings are the pop-notice path.
+    if (saysPhrase(lower, { "join", "invite", "inv", "party", "pt", "follow", "come", "bring", "take me", "can i", "let me", "reserve", "notify",
+                            "fafnir", "nidhogg", "behemoth", "king behemoth", "adamantoise", "aspidochelone", "kings" }))
+    {
+        return false;
+    }
+    const bool asks = lower.find('?') != std::string::npos || lower.rfind("when", 0) == 0 || lower.rfind("what time", 0) == 0;
+    if (saysPhrase(lower, { "schedule" }) && (asks || saysPhrase(lower, { "what", "whats", "what's" })))
     {
         return true;
     }
-    const bool when = saysPhrase(lower, { "when", "next", "time" });
-    const bool noun = saysPhrase(lower, { "event", "events", "dynamis", "sky", "sea", "hunt", "hunts", "hnm", "fafnir", "nidhogg", "behemoth", "adamantoise" });
-    if (when && noun)
+    const bool when = saysPhrase(lower, { "when", "next", "what time" });
+    const bool noun = saysPhrase(lower, { "event", "events", "dynamis", "sky", "sea", "hunt", "hunts", "hnm" });
+    if (asks && when && noun)
     {
         return true;
     }
