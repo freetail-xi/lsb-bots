@@ -3818,6 +3818,27 @@ void tell(const Bot& bot, const std::string& to, const std::string& text)
     shared.replies.push_back({ bot.charId, MESSAGE_TELL, to, text, timer::now() });
 }
 
+auto linkshellSay(const Bot& bot, const std::string& text) -> bool
+{
+    if (text.empty())
+    {
+        return false;
+    }
+    if (const auto quiet = quietUntil.find(bot.charId); quiet != quietUntil.end() && timer::now() < quiet->second)
+    {
+        return false;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || (PChar->PLinkshell1 == nullptr && PChar->PLinkshell2 == nullptr))
+    {
+        return false;
+    }
+    const auto kind = PChar->PLinkshell1 != nullptr ? static_cast<uint8>(MESSAGE_LINKSHELL) : static_cast<uint8>(MESSAGE_LINKSHELL2);
+    std::lock_guard lock(shared.mutex);
+    shared.replies.push_back({ bot.charId, kind, {}, text, timer::now(), false, true });
+    return true;
+}
+
 // A fixed /say. say() logs it. Quiet-down still holds. False when it was not queued.
 auto sayCanned(const Bot& bot, const std::string& text) -> bool
 {

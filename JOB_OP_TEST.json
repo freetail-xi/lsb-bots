@@ -1,0 +1,28 @@
+{
+  "name": "orb-pilot",
+  "note": "Test server only. Before the run: ORB_PILOT true, ORB_PILOTS = 'Kagkor', ORB_PILOT_MODEL = 'shitling', ORB_PILOT_SECONDS 60. Kagkor has a pool row and is online. LLM_URL is the chat gateway. Other bots are logged in too. (a) is the first decision line, soon after login. A lease then runs without another ask until a stop (goal, full bag, time limit, death, party or invite, or a player talking). (c) is a refused tool; it may be the same minute if Kagkor has no rod. (d) is a later run with LLM_URL pointed at a closed port: Kagkor logs no decision and a normal play line still appears. A real player's tell (plan b) and 'other bots have no pilot line' (plan e) are watched by hand; this file does not send a tell.",
+  "vars": {},
+  "steps": [
+    {
+      "name": "Kagkor logs a pilot decision",
+      "do": "server_log",
+      "expect": "bots: pilot Kagkor: [a-z_]+\\(.*\\) — ",
+      "timeout": 180,
+      "on_fail": "stop"
+    },
+    {
+      "name": "a tool Kagkor cannot do is refused",
+      "do": "server_log",
+      "expect": "bots: pilot Kagkor: [a-z_]+ refused \\(.+\\)",
+      "timeout": 900,
+      "on_fail": "continue"
+    },
+    {
+      "name": "gateway down: no decision, and Kagkor is still playing",
+      "do": "server_log",
+      "expect": "bots: pilot Kagkor: no decision \\(HTTP [0-9]+\\)",
+      "timeout": 180,
+      "on_fail": "continue"
+    }
+  ]
+}

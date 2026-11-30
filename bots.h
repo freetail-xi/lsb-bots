@@ -1151,6 +1151,38 @@ inline auto jpOnlyMinutes() -> uint32
     return settingOr<uint32>("bots.JP_ONLY_MINUTES", 10);
 }
 
+// A named bot asks the chat model what to do next. Off, every bot is unchanged.
+inline auto orbPilotOn() -> bool
+{
+    return settingOr<bool>("bots.ORB_PILOT", false);
+}
+
+// Comma-separated names. Empty means nobody.
+inline auto orbPilotNames() -> std::string
+{
+    return settingOr<std::string>("bots.ORB_PILOTS", std::string{});
+}
+
+// How often a piloted bot asks. 0 means the default, 60 seconds.
+inline auto orbPilotSeconds() -> uint32
+{
+    const auto seconds = settingOr<uint32>("bots.ORB_PILOT_SECONDS", 60);
+    return seconds == 0 ? 60 : seconds;
+}
+
+// Model name on the chat router. Empty uses LLM_MODEL.
+inline auto orbPilotModel() -> std::string
+{
+    return settingOr<std::string>("bots.ORB_PILOT_MODEL", std::string{});
+}
+
+// Pilot requests per bot in an hour. 0 means the default, 90.
+inline auto orbPilotMaxPerHour() -> uint32
+{
+    const auto cap = settingOr<uint32>("bots.ORB_PILOT_MAX_PER_HOUR", 90);
+    return cap == 0 ? 90 : cap;
+}
+
 // JP bots' chat model on the router. Empty uses LLM_MODEL, and the request is unchanged.
 inline auto jpLlmModel() -> std::string
 {
@@ -3427,11 +3459,15 @@ auto routeNamed(uint32 charId, std::string_view what) -> bool; // that walk's ca
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();
-auto startFishing(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// asked skips the random chance. Rod, bait, bag, and a free bot are still required.
+auto startFishing(Bot& bot, CCharEntity* PChar, timer::time_point tick, bool asked = false) -> bool;
 auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& botIds, timer::time_point tick) -> bool;
 void stopFishing(Bot& bot, PacketSystem& packets, timer::time_point tick, std::string_view reason);
 void releaseRod(Bot& bot, PacketSystem& packets, CCharEntity* PChar); // the client's end, then release, while a line is out
-auto startCrafting(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// asked skips the random chance. A free bot and a synth it can attempt are still required.
+auto startCrafting(Bot& bot, CCharEntity* PChar, timer::time_point tick, bool asked = false) -> bool;
+// The craft startCrafting would pick for this bot: "cooking", "alchemy", and so on.
+auto pilotCraftName(const Bot& bot) -> const char*;
 auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& botIds, timer::time_point tick) -> bool;
 void stopCrafting(Bot& bot, timer::time_point tick, std::string_view reason);
 auto tradeKept(uint16 itemId) -> bool; // a rod, bait, or fish the bag purge should not throw away
@@ -3903,6 +3939,8 @@ auto huntHelpActive(uint32 charId) -> bool;
 void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
 // One pass while helping, even when LOOT_PASS is off. Never lots.
 void passHuntLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar);
+// A fixed linkshell line, the same send path as partySay. False when the bot wears no pearl, or quiet-down holds.
+auto linkshellSay(const Bot& bot, const std::string& text) -> bool;
 void replyJpOnly(const Bot& bot, uint8 kind, const std::string& to); // fixed "jp only", same channel
 auto noteJpOnly(uint32 charId) -> bool;                              // true the first time inside JP_ONLY_MINUTES
 void markJpOk(uint32 charId);                                        // this real player may group with JP bots for 30 minutes
@@ -4010,6 +4048,38 @@ auto keyAllianceTakeLead(Bot& bot, PacketSystem& packets, uint8 kind, const std:
 // 0x077 is dropped while a cutscene is open. The leader sends it on the first tick that is not one.
 void deliverLeadHandoff(Bot& bot, PacketSystem& packets, CCharEntity* PChar);
 void dropLeadHandoff(uint32 charId);
+
+// bot_pilot.cpp. ORB_PILOT false: each of these returns without changing a bot.
+void notePilotPool(const std::vector<PoolEntry>& pool); // a name in ORB_PILOTS with no pool row
+void pilotThink(Bot& bot, PacketSystem& packets, timer::time_point tick);
+// Suffix for the minute line while ORB_PILOT is on. Empty while it is off.
+auto pilotMinuteNote() -> std::string;
+void pilotOnLevel(const Bot& bot);
+void pilotOnChat(const Bot& bot, const Heard& heard);
+// True when the incoming invite is held or already answered, so think does not accept or decline it.
+// Outgoing invites and join requests still run.
+auto pilotTakeInvite(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
+// Solo stay is honored on the hunt, seek, and wander paths only for a piloted bot.
+auto pilotHoldsStay(const Bot& bot) -> bool;
+// Drop this bot's pilot state and any queued result. A later login starts clean.
+void pilotOnLogout(uint32 charId);
+
+// The existing camp choice, the head-out walk, and a gather trip. A reason is why it was refused.
+// Why think would refuse this accept. Null when the invite may be taken.
+auto pilotInviteBlock(const Bot& bot, CCharEntity* PChar, timer::time_point tick) -> const char*;
+auto pilotCamp(Bot& bot, CCharEntity* PChar, timer::time_point tick, uint8 asked) -> const char*;
+// Keep a pilot walk or solo activity running until the lease ends.
+void pilotStretch(Bot& bot, CCharEntity* PChar, timer::time_point until);
+// Drop a finished head-out so a solo hunt activity can run.
+void pilotDropHead(Bot& bot, CCharEntity* PChar);
+auto pilotTravel(Bot& bot, CCharEntity* PChar, const Place& place, timer::time_point tick) -> const char*;
+auto pilotGather(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> const char*;
+void pilotRelease(Bot& bot, PacketSystem& packets, timer::time_point tick);
+// ACTIVITIES on: the fish or craft trip also becomes the activity think already runs.
+void pilotArmFish(Bot& bot, CCharEntity* PChar, timer::time_point tick);
+void pilotArmCraft(Bot& bot, CCharEntity* PChar, timer::time_point tick);
+// The chain's preparation, then the accept. False means wait and keep the claim.
+auto takeInvite(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
 
 template <typename T>
 auto makePacket() -> std::unique_ptr<CBasicPacket>
