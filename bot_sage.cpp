@@ -321,7 +321,7 @@ void flagSages(std::vector<PoolEntry>& pool)
         db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS sage tinyint(1) unsigned NOT NULL DEFAULT 0");
     }
 
-    // The card is the job and level the bot is heading for. FRESH_START wipes the live level, not the card.
+    // The card is the job the bot is heading for; the level is the character's live one.
     struct Row
     {
         bool  sage{};
@@ -332,7 +332,8 @@ void flagSages(std::vector<PoolEntry>& pool)
     if (const auto rset = ([&]
     {
         bots::BotDbTimer t;
-        return db::preparedStmt("SELECT charid, sage, job, level, card_job, card_level FROM bot_pool WHERE enabled = 1 AND key_bot = 0");
+        return db::preparedStmt("SELECT p.charid, p.sage, p.job, p.level, p.card_job, p.card_level, COALESCE(s.mlvl, p.level) AS live FROM bot_pool p "
+                                "LEFT JOIN char_stats s ON s.charid = p.charid WHERE p.enabled = 1 AND p.key_bot = 0");
     }()))
     {
         while (rset->next())
@@ -341,7 +342,9 @@ void flagSages(std::vector<PoolEntry>& pool)
             const auto card = rset->get<uint8>("card_job");
             row.sage        = rset->get<uint8>("sage") != 0;
             row.job         = card != 0 ? card : rset->get<uint8>("job");
-            row.level       = std::max(rset->get<uint8>("card_level"), rset->get<uint8>("level"));
+            // The live level, not the card: a level-75 card on a level-40 character is a pool bot still levelling,
+            // and as a Sage it went questing out of the cities (Dunstan, Grond, Hrigg on the test server).
+            row.level       = static_cast<uint8>(std::min<uint32>(rset->get<uint32>("live"), 255));
             rows[rset->get<uint32>("charid")] = row;
         }
     }
@@ -349,14 +352,30 @@ void flagSages(std::vector<PoolEntry>& pool)
     const auto citizens = citizenIds(pool);
     const auto want     = static_cast<std::size_t>(sageBotsOnline());
     std::size_t have    = 0;
+    // A row flagged from its card level before the live-level pick is released, outside FRESH_START (where every
+    // Sage is levelling on purpose).
+    std::vector<uint32> release;
     for (auto& entry : pool)
     {
         const auto row = rows.find(entry.charId);
         if (entry.cohort == 0 && row != rows.end() && row->second.sage && !citizens.contains(entry.charId))
         {
+            if (row->second.level < 75 && !freshStartOn())
+            {
+                release.push_back(entry.charId);
+                row->second.sage = false;
+                entry.sage       = false;
+                continue;
+            }
             entry.sage = true;
             ++have;
         }
+    }
+    if (!release.empty())
+    {
+        bots::BotDbTimer t;
+        db::transaction([&]() { db::executeBulk("UPDATE bot_pool SET sage = 0 WHERE charid = ?", release, [](const uint32 id) { return std::make_tuple(id); }); });
+        ShowInfoFmt("bots: {} sage rows released (live level under 75)", release.size());
     }
 
     // Varied jobs: one of each helper job in turn, by name so a restart picks the same rows.
