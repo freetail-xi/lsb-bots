@@ -70,6 +70,7 @@ constexpr std::string_view kSystem =
     "If the state shows a Lease, it is still running. keep_going keeps it.\n"
     "Real players come first: do not take their camp, their claim, their loot, or an alliance spot they need.\n"
     "Do not leave a party that has a real player. Do not trade gil or items, and do not grant yourself anything.\n"
+    "fish, craft and gather are solo only: they are refused in a party. Accepting an invite means you level with that party, and a party you just joined is not left for 20 minutes.\n"
     "travel uses the same walk you already use. If you cannot do a thing, call keep_going.\n"
     "A tool you were refused is named at the end of the state. Pick something else.\n";
 
@@ -543,6 +544,8 @@ struct Lease
     std::string       label;
 };
 
+constexpr auto kStayJoined = std::chrono::minutes(20);
+
 struct Pilot
 {
     bool              seen{};
@@ -578,6 +581,7 @@ struct Pilot
     bool              setRest{};
     Claim             claim{ Claim::None };
     uint32            claimFrom{}; // InvitePending.entity.UniqueNo this claim was for
+    timer::time_point joinedAt{}; // the last party_accept; party_leave waits kStayJoined after it
     std::deque<std::string> lines;
 };
 
@@ -2339,6 +2343,7 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
             {
                 pilot.claim     = alliance ? Claim::AcceptAlliance : Claim::AcceptParty;
                 pilot.claimFrom = PChar->InvitePending.entity.UniqueNo;
+                pilot.joinedAt  = tick;
             }
         }
         else
@@ -2356,6 +2361,11 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
         else if (bot.withPlayer || realInParty(PChar))
         {
             refused = "a real player is in the party";
+        }
+        // Accept, craft refused in the party, leave to craft, accept the next invite: that churned every few minutes.
+        else if (pilot.joinedAt != timer::time_point{} && tick - pilot.joinedAt < kStayJoined)
+        {
+            refused = "just joined this party";
         }
         else
         {

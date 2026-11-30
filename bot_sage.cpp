@@ -298,6 +298,11 @@ auto sageBot(const Bot& bot) -> bool
     return sageBotsOn() && isSageChar(bot.charId);
 }
 
+auto sageCity(const xi::ZoneId zone) -> bool
+{
+    return std::ranges::find(kSageCities, static_cast<uint16>(zone)) != kSageCities.end();
+}
+
 // A Sage at 75 stays a helper: no pool party, no party meet. Under 75 it levels like any pool bot.
 auto sageFull(const Bot& bot) -> bool
 {

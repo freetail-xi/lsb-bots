@@ -2351,6 +2351,34 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     }
 }
 
+// A level-75 Sage that is not helping stays in the Sage cities: back to Lower Jeuno from anywhere else, and
+// in a city only the town stroll (town life where it runs). Errands, camps, activities and missions would
+// otherwise walk it out of reach of the players it answers.
+void sageHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (bot.activity != Activity::None)
+    {
+        stopActivity(bot, tick, "sage");
+    }
+    if (bot.partyMeet)
+    {
+        clearPartyMeet(bot);
+    }
+    if (!sageCity(PChar->getZone()))
+    {
+        if (routeToZone(PChar, xi::ZoneId::LowerJeuno, tick, "home", &bot, &packets) == RouteMove::Failed)
+        {
+            travel(PChar, xi::ZoneId::LowerJeuno, position_t{ -16.089f, -0.101f, -32.041f, 0, 250 }, "home");
+        }
+        return;
+    }
+    if (routeActive(bot.charId))
+    {
+        endRoute(bot.charId);
+    }
+    wander(bot, packets, PChar, tick);
+}
+
 auto partyCanRaise(CCharEntity* PChar) -> bool
 {
     return PChar->PParty != nullptr && std::ranges::any_of(PChar->PParty->members,
@@ -16390,6 +16418,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     passLoot(bot, packets, PChar);
     if (ownMove && egAct(bot, packets, PChar, tick))
     {
+        return;
+    }
+    if (ownMove && sageFull(bot) && PChar->PParty == nullptr && !bot.withPlayer && !underAttack(PChar) && PChar->PAI != nullptr &&
+        !PChar->PAI->IsEngaged() && !PChar->isDead() && !PChar->isInEvent() && PChar->status == xi::Status::Normal && !charZoning(PChar))
+    {
+        sageHold(bot, packets, PChar, tick);
         return;
     }
 
