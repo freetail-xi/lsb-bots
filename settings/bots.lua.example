@@ -37,7 +37,7 @@ xi.settings.bots =
     -- NATURAL_MAGIC is forced on. The character wipe is fresh-start-reset.sql, run by hand
     -- with the map stopped. Citizens (the CITIZENS lowest char ids) are not in that wipe.
     -- The card is bot_pool.card_job, card_level, card_subjob, and card_sublevel, copied once
-    -- from the pool row and capped at 75.
+    -- from the pool row and capped at 75. CARD_BEYOND is a separate switch and is not forced on.
     FRESH_START    = false,
     -- The card's ladder (starting job, subjob quest, unlocks, limit breaks, Maat, the card's jobs).
     -- false: nothing in the planner runs, and reviewJob is unchanged.
@@ -54,10 +54,19 @@ xi.settings.bots =
     -- and sets the spells it has learned. true is the default even when this line is absent.
     -- false leaves the "waits on a mob" line and does not hunt or set blue spells.
     BLUE_LEARN     = true,
-    -- Maat's limit breaks, LB1 through LB5 (In Defiant Challenge through Shattering Stars).
-    -- false: nothing in that walk runs. The planner still lists the breaks and logs them not built yet.
-    -- FRESH_START forces this on. It does not change MAX_LEVEL, and it does not walk LB6 or higher.
+    -- Maat's limit breaks, LB1 through LB5 (In Defiant Challenge through Shattering Stars), and
+    -- LB6 through LB10 when LEVEL_CAP is above the cap that break lifts. false: nothing in that
+    -- walk runs. The planner still lists the breaks and logs them not built yet.
+    -- FRESH_START forces this on. It does not change MAX_LEVEL.
     LIMIT_BREAKS   = false,
+    -- Highest level a bot works toward. Retail steps are 75, 80, 85, 90, 95, and 99.
+    -- Anything else rounds down to a step (a value under 75 stays 75) and is logged once.
+    -- It never goes above main.MAX_LEVEL. That clip is logged once. 75 is today's behaviour.
+    LEVEL_CAP      = 75,
+    -- Once the card is done (for example 75 DRK / 37 SAM), keep levelling the home job toward
+    -- LEVEL_CAP, through the genkai gates at 75, 80, 85, 90, and 95. false: stop at the card.
+    -- The stored card_level stays LEAST(level, 75). FRESH_START does not force this on.
+    CARD_BEYOND    = false,
     ACTIVE_EVERYWHERE = false, -- Test: bots in zones with no real player hunt and fight too, instead of standing idle. Costs tick time
     TICK_PROFILE      = false, -- Once a minute, next to the tick line: ms in idle think, mob walks, pathing, route search, settle, party walks, bot SQL, and navq (navmesh queries per tick, and ms)
     -- A zone with no real player does not build or keep position packets from one bot to another.

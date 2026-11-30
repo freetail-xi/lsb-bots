@@ -2,6 +2,10 @@
 // unless passed --write: a regen recomputes lo/hi and the target lists from mob levels.
 // Targets are mob template names (spaces as '_'). Party bands are the classic ranges, Valkurm from 10.
 // The three plateau rows are solo only. partyCampZone skips zones 102, 108, and 117.
+// Rows tagged levelcap are the 76-99 bands, taken from this server's mob levels in era zones
+// (and the ToAU zones the older rows already use). A party past 75 uses one of those.
+// levelcapRow is every band that starts at 76 or higher. While LEVEL_CAP is 75 those rows
+// are not visible to camp checks: a zone that only has one used to count as unlisted.
 #pragma once
 
 #include <array>
@@ -19,7 +23,13 @@ struct Camp
     std::string_view targets; // comma separated template names
 };
 
-inline constexpr std::array<Camp, 37> kCamps{ {
+// A 76-99 band. The classic rows all start at 70 or below.
+inline constexpr auto levelcapRow(const Camp& row) -> bool
+{
+    return row.lo >= 76;
+}
+
+inline constexpr std::array<Camp, 65> kCamps{ {
     Camp{ 102, 6, 15, "Acro_Bat,Akbaba_LTP,Gale_Bats,Ghost,Goblin_Ambusher,Goblin_Butcher,Goblin_Digger_far,Goblin_Fisher,Goblin_Thug,Goblin_Tinkerer,Goblin_Weaver,Grass_Funguar,Grenade,Huge_Wasp,Mad_Sheep,Orcish_Fodder,Orcish_Grappler,Orcish_Grunt,Orcish_Mesmerizer,Orcish_Neckchopper,Orcish_Stonechucker,Plague_Bats,Poison_Bat,Poison_Funguar_LTP,Poltergeist,Rock_Eater,Skeleton_Sorcerer,Skeleton_Warrior,Steppe_Hare,Strolling_Sapling_LTP_KH,Thickshell,Wolf_Zombie" }, // La_Theine_Plateau (solo)
     Camp{ 108, 6, 15, "Amber_Quadav,Amethyst_Quadav,Ghost,Goblin_Ambusher,Goblin_Butcher,Goblin_Digger_far,Goblin_Thug,Goblin_Tinkerer,Goblin_Weaver,Greater_Quadav,Grenade,Huge_Wasp,Mad_Sheep,Mist_Lizard,Onyx_Quadav,Poltergeist,Rock_Eater,Skeleton_Sorcerer,Skeleton_Warrior,Strolling_Sapling_LTP_KH,Veteran_Quadav,Wolf_Zombie,Young_Quadav" }, // Konschtat_Highlands (solo)
     Camp{ 117, 6, 15, "Akbaba_TC,Barghest,Canyon_Crawler,Canyon_Rarab,Ghost,Goblin_Ambusher,Goblin_Butcher,Goblin_Digger_far,Goblin_Thug,Goblin_Tinkerer,Goblin_Weaver,Grenade,Killer_Bee,Poltergeist,Pygmaioi,Skeleton_Sorcerer,Skeleton_Warrior,Strolling_Sapling,Wild_Dhalmel,Yagudo_Acolyte,Yagudo_Initiate,Yagudo_Mendicant,Yagudo_Persecutor,Yagudo_Piper,Yagudo_Scribe" }, // Tahrongi_Canyon (solo)
@@ -57,6 +67,34 @@ inline constexpr std::array<Camp, 37> kCamps{ {
     Camp{ 68, 65, 75, "Aydeewa_Diremite,Cave_Tiger,Defoliator,Fossorial_Flea,Great_Ameretat,Mold_Eater,Mycohopper,Phlebotomic_Slug,Puktrap,Qiqirn_Archaeologist,Qiqirn_Enterpriser,Qiqirn_Lieuter,Qiqirn_Mosstrooper,Slime_Mold,Treant_Sapling_AS_CM" }, // Aydeewa_Subterrane (classic)
     Camp{ 62, 65, 75, "Antares_H,Black_Pudding,Dahak,Ebony_Pudding,Friars_Lantern,Friars_Lantern_Grow,Magmatic_Eruca,Moblin_Billionaire,Moblin_Millionaire,Purgatory_Bat_Halvung,Qiqirn_Diamantaire,Qiqirn_Mercenary,Troll_Artilleryman_H,Troll_Cameist,Troll_Combatant,Troll_Cuirasser_H,Troll_Engraver,Troll_Gemologist,Troll_Grenadier_H,Troll_Ironworker,Troll_Lapidarist,Troll_Machinist,Troll_Scrimer,Troll_Smelter,Troll_Stoneworker,Troll_Targeteer,Volcanic_Bats,Wamoura,Wamouracampa,Wamouracampa_Small" }, // Halvung (classic)
     Camp{ 24, 70, 75, "Abraxas,Fomor_Bard_LM,Fomor_Black_Mage_LM,Fomor_Dark_Knight_LM,Fomor_Dragoon_LM,Fomor_Paladin_LM,Fomor_Red_Mage_LM,Tavnazian_Ram" }, // Lufaise_Meadows (classic)
+    Camp{ 5, 76, 83, "Agloolik,Kindred_Black_Mage_UR,Kindred_Dark_Knight_UR,Kindred_Summoner_UR,Kindred_Warrior_UR,King_Buffalo,Molech,Scowlenkos,Smolenkos" }, // Uleguerand_Range (levelcap)
+    Camp{ 62, 76, 82, "Antares_H,Ebony_Pudding,Friars_Lantern,Friars_Lantern_Grow,Moblin_Billionaire,Moblin_Millionaire,Troll_Artilleryman_H,Troll_Combatant,Troll_Cuirasser_H,Troll_Grenadier_H,Troll_Machinist,Troll_Scrimer,Troll_Targeteer,Wamoura" }, // Halvung (levelcap)
+    Camp{ 61, 76, 88, "Dahak,Ebony_Pudding,Hilltroll_Dark_Knight,Hilltroll_Monk,Hilltroll_Paladin,Hilltroll_Puppetmaster,Hilltroll_Ranger,Hilltroll_Red_Mage,Hilltroll_Warrior,King_Apkallu,Orichalcumshell,Scoriaceous_Eruca,Sulphuric_Jagil,Sweeping_Cluster,Wamoura_Prince" }, // Mount_Zhayolm (levelcap)
+    Camp{ 24, 76, 80, "Abraxas,Fomor_Dark_Knight_LM,Fomor_Red_Mage_LM" }, // Lufaise_Meadows (levelcap)
+    Camp{ 160, 76, 79, "Bullbeggar,Den_Scorpion,Doom_Toad,Puck,Tormentor" }, // Den_of_Rancor (levelcap)
+    Camp{ 54, 76, 88, "Bhoot,Draugar_Servant_blm,Draugar_Servant_drg,Draugar_Servant_drk,Draugar_Servant_thf,Dweomershell,Emperor_Apkallu,Jnun_AR,Lahama,Lamia_Idolater_blm,Lamia_Idolater_drk,Merrow_Songstress,Merrow_Typhoondancer_Large,Merrow_Wavedancer,Naraka_Bat,Nirgali,Nostokulshedra,Seneschal_Imp_AR,Soulflayer" }, // Arrapago_Reef (levelcap)
+    Camp{ 79, 76, 88, "Draugar_Servant_drg,Draugar_Servant_drk,Draugar_Servant_thf,Elder_Treant,Ephramadian_Shade_cor,Ephramadian_Shade_mnk,Ephramadian_Shade_rdm,Ephramadian_Shade_rng,Heraldic_Imp_CM,Jnun_CM,Lamia_Idolater_blm,Lamia_Idolater_drk,Mosshorn,Slough_Skua,Soulflayer,Spongilla_Fly,Vauxia_Fly" }, // Caedarva_Mire (levelcap)
+    Camp{ 68, 82, 88, "Deforester,Mycoskulker,Slime_Eater" }, // Aydeewa_Subterrane (levelcap)
+    Camp{ 191, 81, 91, "Couloir_Leech,Fume_Lizard,Goblin_Bladesmith,Goblin_Brigand,Goblin_Bushwhacker,Goblin_Conjurer,Goblin_Headsman,Goblin_Healer,Natty_Gibbon,Prim_Pika,Trimmer,Witchetty_Grub" }, // Dangruf_Wadi (levelcap)
+    Camp{ 166, 83, 89, "Bilesucker,Goblin_Artificer,Goblin_Chaser,Goblin_Hoodoo,Goblin_Tanner,Hovering_Oculus" }, // Ranguemont_Pass (levelcap)
+    Camp{ 196, 80, 86, "Accursed_Soldier,Accursed_Sorcerer,Madfly,Rockmill" }, // Gusgen_Mines (levelcap)
+    Camp{ 193, 79, 87, "Bilis_Leech,Buds_Bunny,Swagger_Spruce,Targe_Beetle" }, // Ordelles_Caves (levelcap)
+    Camp{ 198, 79, 87, "Bleeder_Leech,Chaser_Bats,Crypterpillar,Warren_Bat" }, // Maze_of_Shakhrami (levelcap)
+    Camp{ 195, 86, 92, "Hellbound_Warlock,Hellbound_Warrior,Nekros_Hound" }, // The_Eldieme_Necropolis (levelcap)
+    Camp{ 197, 87, 94, "Dancing_Jewel,King_Crawler,Olid_Funguar,Vespo" }, // Crawlers_Nest (levelcap)
+    Camp{ 200, 87, 95, "Donjon_Bat,Fortalice_Bats,Kaboom,Warden_Beetle" }, // Garlaige_Citadel (levelcap)
+    Camp{ 167, 90, 96, "Blind_Bat,Dabilla,Nachtmahr,Panna_Cotta,Wurdalak" }, // Bostaunieux_Oubliette (levelcap)
+    Camp{ 169, 90, 97, "Blackwater_Pugil,Deviling_Bats,Drowned_Bones,Flume_Toad,Plunderer_Crab,Poroggo_Excavator,Sodden_Bones,Starborer" }, // Toraimarai_Canal (levelcap)
+    Camp{ 204, 92, 98, "Balayang,Sentient_Carafe,Wekufe" }, // FeiYin (levelcap)
+    Camp{ 213, 91, 96, "Babaulas,Boribaba" }, // Labyrinth_of_Onzozo (levelcap)
+    Camp{ 173, 84, 88, "Lacerator,Spool_Leech" }, // Korroloka_Tunnel (levelcap)
+    Camp{ 153, 97, 99, "Mourning_Crawler,Snaggletooth_Peapuk,Viseclaw" }, // The_Boyahda_Tree (levelcap)
+    Camp{ 12, 76, 78, "Goblin_Hangman,Goblin_Headman,Goblin_Junkman,Goblin_Marksman,Goblin_Swordsman,Moblin_Aidman,Moblin_Engineman,Moblin_Roadman,Moblin_Scalpelman,Moblin_Topsman" }, // Newton_Movalpolos (levelcap)
+    Camp{ 122, 76, 80, "Apocalyptic_Weapon,Darksteel_Golem,Infernal_Weapon" }, // RoMaeve (levelcap)
+    Camp{ 212, 76, 78, "Antares_GT,Doom_Guard,Doom_Warlock,Erlik,Typhoon_Wyvern" }, // Gustav_Tunnel (levelcap)
+    Camp{ 212, 97, 99, "Boulder_Eater,Pygmytoise" }, // Gustav_Tunnel (levelcap)
+    Camp{ 174, 76, 79, "Greater_Cockatrice,Ladon,Ovinnik" }, // Kuftal_Tunnel (levelcap)
+    Camp{ 174, 96, 99, "Kuftal_Delver,Machairodus" }, // Kuftal_Tunnel (levelcap)
 } };
 
 } // namespace bots::camps

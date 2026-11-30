@@ -3189,8 +3189,17 @@ auto partyCampZone(const uint16 zone) -> bool
     return zone != 102 && zone != 108 && zone != 117;
 }
 
+// A 76-99 row is invisible while LEVEL_CAP is 75. A zone that only has one of those
+// used to have no row, and the local camp was kept.
+auto campRowSeen(const camps::Camp& row) -> bool
+{
+    return !camps::levelcapRow(row) || levelCap() > 75;
+}
+
 // A party row in the camp table. Starter fields are not camps, and neither is a zone with no row.
-auto listedCamp(const uint16 zone) -> bool
+// level >= 0: a 76+ row does not list the zone for a character still under 76. The arrival
+// wait must not treat Gusgen as a camp handoff for a level-25 party.
+auto listedCamp(const uint16 zone, const int level = -1) -> bool
 {
     if (!partyCampZone(zone))
     {
@@ -3198,10 +3207,15 @@ auto listedCamp(const uint16 zone) -> bool
     }
     for (const auto& row : camps::kCamps)
     {
-        if (row.zone == zone)
+        if (row.zone != zone || !campRowSeen(row))
         {
-            return true;
+            continue;
         }
+        if (level >= 0 && camps::levelcapRow(row) && level < 76)
+        {
+            continue;
+        }
+        return true;
     }
     return false;
 }
@@ -3271,7 +3285,7 @@ auto bestRemoteCamp(CCharEntity* PLeader, const int level, const uint16 exceptIn
             continue;
         }
         const auto& row = camps::kCamps[index];
-        if (level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi) || afterEra(row.zone) || !partyCampZone(row.zone))
+        if (!campRowSeen(row) || level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi) || afterEra(row.zone) || !partyCampZone(row.zone))
         {
             continue;
         }
@@ -3332,6 +3346,12 @@ auto localRowCovers(const std::vector<Place>& open, const int level) -> bool
         for (const auto& row : camps::kCamps)
         {
             if (row.zone != zone)
+            {
+                continue;
+            }
+            // A 76+ row does not list the zone for a party still in the classic range.
+            // Gusgen's only row is 80-86; a level-25 camp there stays local.
+            if (!campRowSeen(row) || (camps::levelcapRow(row) && level < 76))
             {
                 continue;
             }
@@ -3667,7 +3687,8 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
             continue;
         }
         const auto& row = camps::kCamps[index];
-        if (level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi) || afterEra(row.zone) || !partyCampZone(row.zone) || !zoneLocal(row.zone, managed))
+        if (!campRowSeen(row) || level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi) || afterEra(row.zone) || !partyCampZone(row.zone) ||
+            !zoneLocal(row.zone, managed))
         {
             continue;
         }
@@ -3921,7 +3942,9 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
     }
 
     const int  average = averageLevel(PChar);
-    const auto level   = static_cast<uint8>(std::clamp(average, 1, 75));
+    // The camp ask uses the working cap. A party past 75 needs a row in that band, not the level-75 camps.
+    const auto ask     = static_cast<int>(levelCap());
+    const auto level   = static_cast<uint8>(std::clamp(average, 1, ask > 0 ? ask : 1));
     bot.nextHeadOut    = tick + kHeadOutWait;
 
     std::optional<Place> camp;
@@ -3979,7 +4002,7 @@ void startHeadOut(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds
     if (rec != nullptr)
     {
         rec->campAvg = static_cast<uint8>(average);
-        rec->center  = static_cast<uint8>(std::clamp(average, 1, 75)); // replacements fit the party as it is now
+        rec->center  = static_cast<uint8>(std::clamp(average, 1, static_cast<int>(levelCap()))); // replacements fit the party as it is now
         rec->atCamp  = false;
         rec->depart  = false;
         rec->zone    = camp->zone;
@@ -5051,6 +5074,10 @@ auto freeSoloCamp(const CCharEntity* PChar, const int level, const int loGap, co
     }
     for (const auto& row : camps::kCamps)
     {
+        if (!campRowSeen(row))
+        {
+            continue;
+        }
         if (campFitsSolo(row, level, loGap, hiGap) && partiesCamping(static_cast<xi::ZoneId>(row.zone), PChar->id) == 0)
         {
             return true;
@@ -5083,7 +5110,7 @@ auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const in
         }
         const auto& row  = camps::kCamps[index];
         const auto  zone = static_cast<xi::ZoneId>(row.zone);
-        if (!campFitsSolo(row, level, loGap, hiGap) || !fieldZone(zone) || partiesCamping(zone, PChar->id) > 0)
+        if (!campRowSeen(row) || !campFitsSolo(row, level, loGap, hiGap) || !fieldZone(zone) || partiesCamping(zone, PChar->id) > 0)
         {
             continue;
         }
@@ -8784,7 +8811,8 @@ void releaseCrowdHold(const uint32 charId)
 
 void noteRemoteParty(CCharEntity* PChar)
 {
-    if (!splitMode() || PChar == nullptr || PChar->loc.zone == nullptr || !listedCamp(static_cast<uint16>(PChar->getZone())))
+    if (!splitMode() || PChar == nullptr || PChar->loc.zone == nullptr ||
+        !listedCamp(static_cast<uint16>(PChar->getZone()), static_cast<int>(PChar->GetMLevel())))
     {
         return;
     }
@@ -15189,7 +15217,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         const bool leaderHere = PLead != nullptr && PLead->loc.zone != nullptr && zoneutils::GetZone(PLead->getZone()) != nullptr;
         // A camp handoff logs the member in before the leader's character is on this process. That wait is not "leader left".
         const bool campArrival = bot.arrivedAt != timer::time_point{} && tick - bot.arrivedAt < kLeaderAway && PChar->loc.zone != nullptr &&
-                                 listedCamp(static_cast<uint16>(PChar->getZone()));
+                                 listedCamp(static_cast<uint16>(PChar->getZone()), static_cast<int>(PChar->GetMLevel()));
         if (!leaderHere)
         {
             // Fighting skips the walk, and the idle stand, only while the party walks. The switch

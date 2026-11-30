@@ -835,8 +835,10 @@ auto bots::lfmLine(const CCharEntity* PChar, const uint8 center) -> std::string
     }
 
     const int spread = bots::partySpread();
-    const int lo     = std::max(1, static_cast<int>(center) - spread);
-    const int hi     = std::min(75, static_cast<int>(center) + spread);
+    const int cap    = std::max(1, static_cast<int>(bots::levelCap()));
+    const int mid    = std::min(static_cast<int>(center), cap);
+    const int lo     = std::max(1, mid - spread);
+    const int hi     = std::max(lo, std::min(cap, mid + spread));
     const bool wantHealer = highest >= kHealerLevel && !healerTaken;
 
     std::vector<std::string> need;
@@ -3388,8 +3390,11 @@ class BotModule : public CPPModule
             bots::beginRecruit(leader->entity(), now);
             const int center = static_cast<int>(leader->entity()->GetMLevel());
             const int spread = bots::partySpread();
-            ShowInfoFmt("bots: {} recruiting (band {}-{}) in zone {}", leader->name, std::max(1, center - spread), std::min(75, center + spread),
-                        zoneText(leader->entity()->getZone()));
+            const int cap    = std::max(1, static_cast<int>(bots::levelCap()));
+            const int mid    = std::min(center, cap);
+            const int lo     = std::max(1, mid - spread);
+            const int hi     = std::max(lo, std::min(cap, mid + spread));
+            ShowInfoFmt("bots: {} recruiting (band {}-{}) in zone {}", leader->name, lo, hi, zoneText(leader->entity()->getZone()));
         }
     }
 
@@ -3903,6 +3908,14 @@ class BotModule : public CPPModule
         else
         {
             ShowInfoFmt("bots: {} logged in ({} online)", bot.name, online_.size() + 1);
+        }
+        // Once per process. A pool that logs in and out would otherwise print this on every session.
+        static bool capLogged = false;
+        if (!capLogged)
+        {
+            capLogged = true;
+            ShowInfoFmt("bots: {} level cap {} (server MAX_LEVEL {})", bot.name, static_cast<unsigned>(bots::levelCap()),
+                        static_cast<unsigned>(settings::get<uint8>("main.MAX_LEVEL")));
         }
         online_.push_back(std::move(bot));
         crowdWait_.erase(entry->charId);
