@@ -2130,6 +2130,7 @@ struct BazaarTrip
     uint8             tried{}; // bits of row indexes already rejected
     bool              scanned{};
     bool              spotLogged{};
+    bool              fixed{}; // a town-life sit: the spot is already chosen, so the Jeuno row is not used
     timer::time_point until{};
     struct Stack
     {
@@ -2584,7 +2585,8 @@ struct Bot
     bool                        shopNoSell{};    // the last sell could not free the bag; the purge may run
     timer::time_point           shopSellAfter{}; // a trip that would free too little waits until this
     timer::time_point           shopCrossAfter{}; // a cross-zone sell cancelled while a field spot or starter trip is set
-    std::optional<BazaarTrip>   bazaar;          // a Jeuno sit; empty when not on one
+    std::optional<BazaarTrip>   bazaar;          // a Jeuno sit, or a town-life sit; empty when not on one
+    bool                        townBazaar{};    // this sit is a town-life mood, not the Jeuno trip
     bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list
     bool                        bazaarRicher{};  // that output prices above what an NPC pays
     bool                        bazaarSat{};     // this stock already had a timed sit; the picker may choose another, the bag will not force one
@@ -3440,6 +3442,7 @@ void markLootAnswered(uint32 charId);                                  // this b
 auto answeredLoot(uint32 charId) -> bool;                                // this bot already sent a lot or a pass this think
 void noteInteraction(std::string_view which);                          // trade, invite, emote, claim, spot, pass. The census counts these
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
+void followStep(CCharEntity* PChar, timer::time_point tick); // walk the path already on the bot. No navmesh query
 // route and packets are set for a guild, shop, bazaar, or auction walk. DOORS false ignores them.
 void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {}, Bot* route = nullptr, PacketSystem* packets = nullptr);
 // queried: a path query actually ran. deferred: the query waited. A follow memo is stamped only when queried.
@@ -3543,6 +3546,20 @@ auto bazaarHeldSource(uint32 charId) -> std::string; // a copy of the source; "t
 void bazaarDropHold(uint32 charId);
 auto bazaarClearForTravel(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;
 auto beginFarmSit(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool; // Lower Jeuno row. EG farm parties only
+auto townHasSellable(Bot& bot, CCharEntity* PChar) -> bool;                       // a bag item the bazaar pricer would list
+void townBazaarBegin(Bot& bot, CCharEntity* PChar);                               // open that pricer here, not on the Jeuno row
+
+// Idle city life. TOWN_LIFE false: every one of these returns without changing the bot.
+auto townLifeOn() -> bool;
+auto townAct(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool; // true: this tick is the mood
+void townAdvance(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);    // empty zone: the clock only
+void townRelease(Bot& bot, PacketSystem* packets, CCharEntity* PChar);                            // drop the mood, the sit, and /away
+void townDropIfBusy(Bot& bot, PacketSystem& packets, CCharEntity* PChar);                         // a trip or a fight owns the tick: end the mood first
+void townForget(uint32 charId);                                                                   // logout or handoff: the entry goes, held or not
+auto townBazaarYield(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;                // close a town sit before a real one; false: still closing
+auto townAfk(const Bot& bot) -> bool;                                                              // the AFK mood is up; chat stays quiet
+void noteTownWatch(const std::set<xi::ZoneId>& zones);                                            // zones a real player is in, once per tick
+void townMinuteLine();                                                                            // moods per city, once a minute
 
 // Cohort endgame gate. ENDGAME_WAKE off: endgameDutyReady is true and endgameWakeTick does nothing.
 // The count is char_stats and char_jobs, never bot_pool.level or the card. Logs once per change:

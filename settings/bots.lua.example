@@ -145,6 +145,14 @@ xi.settings.bots =
     BAZAAR_SIT_MINUTES = 120, -- How long the bot sits after pricing, or until the bazaar is empty
     BAZAAR_MESSAGE     = "Selling.",
 
+    -- Idle bots in a city. false keeps today's stand and the short stroll between NPCs.
+    -- On: a free bot walks between landmarks, sits AFK, or bazaars something it already owns.
+    TOWN_LIFE       = false,
+    TOWN_WALK_PCT   = 55, -- share of the mood roll
+    TOWN_AFK_PCT    = 25,
+    TOWN_BAZAAR_PCT = 20, -- only a bot with something the pricer would list; otherwise walk or AFK
+    TOWN_BAZAAR_MAX = 1,  -- bots on one bazaar tile
+
     -- Gear, ammo, tools, and medicine. Off, prepare and restock grant them. On, nothing is granted.
     PLAYER_ITEMS          = false, -- On: buy, craft, gather, or hunt. Off: prepare and restock grant gear and supplies
     PLAYER_BAGS           = false, -- On: key bots earn inventory from Gobbiebag. Off: prepare grows every bag to 80

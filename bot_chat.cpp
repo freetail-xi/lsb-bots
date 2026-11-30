@@ -2062,6 +2062,11 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
             {
                 continue;
             }
+            // An AFK town mood does not answer say, shout, tell, or linkshell. Party lines still carry orders.
+            if (townAfk(bot) && !isParty(heard.kind))
+            {
+                continue;
+            }
 
             // The same shout can sit on the packet list twice. One copy is enough.
             auto& bucket = byMessage[fmt::format("{}|{}|{}", heard.kind, heard.from, heard.text)];

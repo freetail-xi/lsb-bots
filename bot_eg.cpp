@@ -1000,7 +1000,8 @@ void driveSell(EgRun& run, Bot& bot, PacketSystem& packets, CCharEntity* PChar, 
 {
     if (!run.finished.contains(bot.charId))
     {
-        if (!bot.bazaar && !bot.egSit)
+        // A town-life sit shares bot.bazaar. It closes first, or the farm sit waits a tick.
+        if (!bot.bazaar && !bot.egSit && townBazaarYield(bot, packets, PChar))
         {
             beginFarmSit(bot, PChar, tick);
         }

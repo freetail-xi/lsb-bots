@@ -1097,7 +1097,7 @@ auto navMeshOf(const CCharEntity* PChar) -> NavMesh*
 
 // FollowPath copies each waypoint's y onto the character. A bad poly height is repaired
 // before the next zone save can write it.
-void followStep(CCharEntity* PChar, const timer::time_point tick)
+void stepCurrentPath(CCharEntity* PChar, const timer::time_point tick)
 {
     if (PChar == nullptr || PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
     {
@@ -2242,11 +2242,22 @@ auto followIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* 
 
 void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
-    auto& path = *PChar->PAI->PathFind;
+    auto&      path = *PChar->PAI->PathFind;
+    const bool town = PChar->loc.zone != nullptr &&
+                      (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
 
+    // A town-life walk is followed here too. townAct stops it when the zone is empty, and yields the tick when it owns it.
     if (path.IsFollowingPath())
     {
-        followStep(PChar, tick);
+        if (!(town && townLifeOn() && townAct(bot, packets, PChar, tick)))
+        {
+            followStep(PChar, tick);
+        }
+        return;
+    }
+
+    if (town && townAct(bot, packets, PChar, tick))
+    {
         return;
     }
 
@@ -2255,7 +2266,6 @@ void wander(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
         return;
     }
 
-    const bool town = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
     if (!town)
     {
         bot.strollWait = false;
@@ -8213,7 +8223,8 @@ auto startChosen(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Acti
             beginActivity(bot, PChar, Activity::Craft, "crafting", tick + kActivityFor);
             return true;
         case Activity::Seeking: return startSeeking(bot, PChar, tick);
-        case Activity::Bazaar:  return startBazaar(bot, PChar, tick);
+        // A town-life sit shares bot.bazaar. It closes first, or this roll does not start the trip.
+        case Activity::Bazaar:  return townBazaarYield(bot, packets, PChar) && startBazaar(bot, PChar, tick);
         case Activity::Auction: return startAuction(bot, PChar, tick);
         case Activity::None:    return false;
     }
@@ -9434,7 +9445,13 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
     bot.activity      = Activity::None;
     bot.activityUntil = {};
     bot.activityMove  = {};
-    bot.activitySpot.reset();
+    // A town-life sit that has begun is not this activity. Leaving its spot and trip keeps the bazaar up.
+    // Before townBazaarBegin there is no town trip, and the spot is the stopped activity's own.
+    const bool townSit = bot.townBazaar && bot.bazaar && bot.bazaar->fixed && which != Activity::Bazaar;
+    if (!townSit)
+    {
+        bot.activitySpot.reset();
+    }
     bot.activityCamp = 0xFFFF;
     bot.farmItem     = 0;
     bot.farmGoal     = 0;
@@ -9447,7 +9464,10 @@ void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
     bot.blueSpell  = 0;
     bot.blueSkill  = 0;
     bot.blueFamily = 0;
-    bot.bazaar.reset();
+    if (!townSit)
+    {
+        bot.bazaar.reset();
+    }
     bot.auction.reset();
     if (which == Activity::Fish || which == Activity::Craft || which == Activity::Gather)
     {
@@ -9587,6 +9607,12 @@ auto startGausebitFarm(Bot& bot, CCharEntity* PChar, const uint8 goal, const tim
 void inviteChar(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId)
 {
     invite(bot, packets, charId, targId);
+}
+
+void followStep(CCharEntity* PChar, const timer::time_point tick)
+{
+    // The walker is file-local. This name is the one town life calls.
+    stepCurrentPath(PChar, tick);
 }
 
 // A fight already started, hate already recorded, or a mob that has this character as its battle
@@ -12508,8 +12534,8 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
         return;
     }
 
-    const bool errand = bot.citizen || bot.shop || bot.fishing || bot.crafting || bot.gather || bot.bazaar || bot.auction || bot.preySpot.has_value() ||
-                        bot.activity != Activity::None;
+    const bool errand = bot.citizen || bot.shop || bot.fishing || bot.crafting || bot.gather || (bot.bazaar && !bot.townBazaar) || bot.auction ||
+                        bot.preySpot.has_value() || bot.activity != Activity::None;
     if (!errand)
     {
         // Party, pull, and follow walks keep the block and wait out their own timer.
@@ -12556,7 +12582,7 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     {
         stopActivity(bot, tick, "stuck");
     }
-    else if (bot.bazaar)
+    else if (bot.bazaar && !bot.townBazaar)
     {
         bazaarRelease(bot.charId);
         bot.bazaar.reset();
@@ -14930,6 +14956,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     auto* PChar = bot.entity();
     // A path step last tick can leave a NaN or a huge y. Fix it before a homepoint or a zone-out saves chars.
     repairPosition(PChar, "stood");
+    // Shop, hunt, and combat return before the town hooks. Drop a mood here so /away and a bazaar do not stay up.
+    townDropIfBusy(bot, packets, PChar);
     syncCrowdHold(bot, PChar);
     // Applies a finished decision and may queue the next ask. HTTP stays off this thread.
     pilotThink(bot, packets, tick);
@@ -16375,6 +16403,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         gap.claimIdle();
         tickprof::addIdleSince(idleBegan, idleCovered);
+        // Empty zone: the town-life clock still moves. The walk itself waits for a real player.
+        townAdvance(bot, packets, PChar, tick);
         if (bot.citizen)
         {
             citizenPause(bot);
@@ -17561,6 +17591,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     if (bot.playerFollowParty != 0)
     {
+        // Following a real player ends the city mood, including a sit and the away flag.
+        townRelease(bot, &packets, PChar);
         walkToRealLeader(bot, packets, PChar, tick);
         return;
     }
@@ -17694,6 +17726,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (PGuide != nullptr)
     {
+        // A cohort party idling in its home city takes a town mood instead of stacking on the leader.
+        // townFree also needs the bot leader in a mood in this zone. A leader heading out, on a route, or gone
+        // drops the member's mood, and a real player's party or an event meet fail too. Those follow as before.
+        if (townAct(bot, packets, PChar, tick))
+        {
+            return;
+        }
         // The party leader in a real player's alliance follows that alliance leader, not the old camp.
         const bool allianceLead = (company.player || keyGather) && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar;
         if (!allianceLead)
@@ -17763,6 +17802,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 {
                     travel(PChar, place->zone, place->pos, "home");
                 }
+            }
+            else if (inHome && !held)
+            {
+                // Idle in the home city: the same walk, sit, or bazaar as any other idle bot.
+                townAct(bot, packets, PChar, tick);
             }
             return;
         }
@@ -17862,14 +17906,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             else if (!bot.fishing && !bot.crafting && !bot.gather && bot.activity != Activity::Bazaar && bot.activity != Activity::Auction &&
                      bazaarPreferSell(bot, PChar, tick))
             {
-                if (bot.activity != Activity::None)
+                // A town-life sit shares bot.bazaar. Close it first; while it is still closing, the trip waits a tick.
+                if (townBazaarYield(bot, packets, PChar))
                 {
-                    stopActivity(bot, tick, "bazaar");
-                }
-                if (startBazaar(bot, PChar, tick))
-                {
-                    onBazaarSit(bot, packets, PChar, tick);
-                    return;
+                    if (bot.activity != Activity::None)
+                    {
+                        stopActivity(bot, tick, "bazaar");
+                    }
+                    if (startBazaar(bot, PChar, tick))
+                    {
+                        onBazaarSit(bot, packets, PChar, tick);
+                        return;
+                    }
                 }
             }
             else if (!bot.fishing && !bot.crafting && !bot.gather && bot.activity != Activity::Auction && shopSellIfNeeded(bot, PChar, tick))
@@ -17972,6 +18020,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             wander(bot, packets, PChar, tick);
         }
+    }
+    else if (!company.player && !keyGather && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
+    {
+        // A cohort leader whose members are out on town moods (so partyReady is false) keeps its own mood instead
+        // of a frozen stand. Members only take a mood while this one is live. Outside a cohort city this does nothing.
+        townAct(bot, packets, PChar, tick);
     }
 }
 
