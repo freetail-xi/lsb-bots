@@ -12738,7 +12738,39 @@ void noteNoSource(Bot& bot, const uint16 id, const char* reason, const timer::ti
         loggedDay.clear();
     }
     loggedDay[key] = tick;
-    ShowInfoFmt("bots: {} wants {}, no player source yet ({})", bot.name, wantLabel(id), reason);
+    // One line per bot and item was still ~8,000 lines per restart (every distinct pair once). Count them and
+    // print one summary every 10 minutes: the total and the five items most bots are missing.
+    static std::unordered_map<uint16, uint32> pending;
+    static uint32                             pendingBots = 0;
+    static timer::time_point                  nextSummary{};
+    static std::string                        firstReason;
+    ++pending[id];
+    ++pendingBots;
+    if (firstReason.empty() && reason != nullptr)
+    {
+        firstReason = reason;
+    }
+    if (nextSummary == timer::time_point{})
+    {
+        nextSummary = tick + std::chrono::minutes(10);
+        return;
+    }
+    if (tick < nextSummary)
+    {
+        return;
+    }
+    std::vector<std::pair<uint16, uint32>> top(pending.begin(), pending.end());
+    std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second || (a.second == b.second && a.first < b.first); });
+    std::string list;
+    for (std::size_t i = 0; i < top.size() && i < 5; ++i)
+    {
+        list += fmt::format("{}{} x{}", i == 0 ? "" : ", ", wantLabel(top[i].first), top[i].second);
+    }
+    ShowInfoFmt("bots: {} wants with no player source yet in 10 min ({} items; top {}; e.g. {})", pendingBots, pending.size(), list, firstReason);
+    pending.clear();
+    pendingBots = 0;
+    firstReason.clear();
+    nextSummary = tick + std::chrono::minutes(10);
 }
 
 // Kept until a level-up or a job change. Dropping an older id would put that piece back in front of one the bot can get.
