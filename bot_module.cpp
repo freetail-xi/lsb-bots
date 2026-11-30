@@ -1293,6 +1293,7 @@ class BotModule : public CPPModule
                         ShowInfoFmt("bots: path budget: {} queries, {} deferred", budget.queries, budget.deferred);
                     }
                     bots::reportPrepareRuns();
+                    bots::townMinuteLine();
                     module.tickReported_ = timer::now();
                     module.tickCount_    = 0;
                     module.tickTotal_    = {};
@@ -1535,6 +1536,7 @@ class BotModule : public CPPModule
         }
 
         const auto occupied = bots::occupiedZones(poolIds_);
+        bots::noteTownWatch(occupied);
         // QUIET_ZONES off: this returns immediately, so quietRelease does not run.
         const auto forQuietBots = [&](auto&& step)
         {
@@ -4185,6 +4187,9 @@ class BotModule : public CPPModule
             return false;
         }
         bots::releaseCrowdHold(bot.charId);
+        bots::townRelease(bot, packets_.get(), PChar);
+        // Held or not, the entry does not follow the character to the other map. A stale /away is cleared at login.
+        bots::townForget(bot.charId);
 
         auto       dest = zone;
         position_t at   = pos;
@@ -4691,6 +4696,9 @@ class BotModule : public CPPModule
             return;
         }
         bots::releaseCrowdHold(bot.charId);
+        bots::townRelease(bot, packets_.get(), PChar);
+        // Held or not, the entry goes with the character. A stale /away is cleared at the next login.
+        bots::townForget(bot.charId);
 
         // Before Shutdown. removeCharFromZone's shutdown branch clears PParty, so a later read cannot see the party.
         const auto recruit = recruitKeep(PChar, bot.charId);

@@ -3096,6 +3096,31 @@ auto bazaarOn() -> bool
     return settingOr<bool>("bots.BAZAAR", false);
 }
 
+auto townHasSellable(Bot& bot, CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    fillQuotes(bot, PChar);
+    return pricedQuote(bot);
+}
+
+void townBazaarBegin(Bot& bot, CCharEntity* PChar)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    bot.townBazaar = true;
+    BazaarTrip trip;
+    trip.fixed = true;
+    // The mood ends the sit. This only stops the walk phase's "too long" from firing on an unset clock.
+    bot.bazaar        = std::move(trip);
+    bot.activitySpot  = Place{ PChar->getZone(), PChar->loc.p };
+    bot.activityUntil = timer::now() + std::chrono::minutes(90);
+}
+
 auto bazaarCanReach(const Bot& bot, CCharEntity* PChar) -> bool
 {
     if (!bazaarOn() || PChar == nullptr || bot.bazaarKind == 0)
@@ -3172,6 +3197,12 @@ auto bazaarProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> b
         }
         return listsItem(bot, PChar, PItem);
     }
+    // A town-life sit prices through the same packets. The purge must leave those stacks alone,
+    // including during the walk, before a price is on them.
+    if (bot.townBazaar && (PItem->getCharPrice() != 0 || listsItem(bot, PChar, PItem)))
+    {
+        return true;
+    }
     if (!bazaarOn())
     {
         return false;
@@ -3200,7 +3231,9 @@ auto bazaarPreferSell(const Bot& bot, CCharEntity* PChar, const timer::time_poin
 
 auto startBazaar(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
-    if (!bazaarOn() || PChar == nullptr || PChar->isDead() || bot.citizen || PChar->PParty != nullptr || !bot.bazaarOffer || tick < bot.bazaarRest)
+    // A town-life sit shares bot.bazaar. townBazaarYield closes it before this is called.
+    if (!bazaarOn() || PChar == nullptr || PChar->isDead() || bot.citizen || PChar->PParty != nullptr || !bot.bazaarOffer || tick < bot.bazaarRest ||
+        bot.townBazaar)
     {
         return false;
     }
@@ -3245,7 +3278,7 @@ auto startBazaar(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> 
 
 auto beginFarmSit(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
-    if (PChar == nullptr || PChar->isDead() || !bot.egFarm)
+    if (PChar == nullptr || PChar->isDead() || !bot.egFarm || bot.townBazaar)
     {
         return false;
     }
@@ -3275,9 +3308,9 @@ auto beginFarmSit(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
 
 auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
-    if ((!bazaarOn() && !bot.egSit) || !bot.bazaar || PChar == nullptr)
+    if ((!bazaarOn() && !bot.egSit && !bot.townBazaar) || !bot.bazaar || PChar == nullptr)
     {
-        return endSit(bot, packets, bazaarOn() || bot.egSit ? "no spot" : "turned off");
+        return endSit(bot, packets, bazaarOn() || bot.egSit || bot.townBazaar ? "no spot" : "turned off");
     }
     if (PChar->isDead())
     {
@@ -3333,7 +3366,8 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
             return true;
         }
         auto* PZone = PChar->loc.zone;
-        if (PZone != nullptr && (nearLine(PChar->getZone(), bot.activitySpot->pos) || nearNpc(PZone, bot.activitySpot->pos) ||
+        // A town-life spot is already off the counter. The Jeuno row picker would move it.
+        if (!trip.fixed && PZone != nullptr && (nearLine(PChar->getZone(), bot.activitySpot->pos) || nearNpc(PZone, bot.activitySpot->pos) ||
                                  nearSeller(PZone, bot.activitySpot->pos, PChar->id)))
         {
             trip.tried = static_cast<uint8>(trip.tried | static_cast<uint8>(1u << trip.spot));
@@ -3455,7 +3489,8 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     }
 
     // Sitting, and a real player is on this spot: stand and take another one on the row.
-    if (interactionsOn())
+    // A town-life sit steps aside itself. This row only exists in Jeuno.
+    if (interactionsOn() && !trip.fixed)
     {
         if (const auto* POn = realPlayerAt(PChar->getZone(), PChar->loc.p, 2.0f); POn != nullptr && trip.spot < 8)
         {
@@ -3515,7 +3550,7 @@ void bazaarRelease(const uint32 charId)
 
 auto bazaarSitting(const Bot& bot, const CCharEntity* PChar) -> bool
 {
-    return bot.activity == Activity::Bazaar && bot.bazaar && bot.bazaar->phase >= kPhaseSit && PChar != nullptr && PChar->hasBazaar();
+    return (bot.activity == Activity::Bazaar || bot.townBazaar) && bot.bazaar && bot.bazaar->phase >= kPhaseSit && PChar != nullptr && PChar->hasBazaar();
 }
 
 void bazaarShut(Bot& bot, PacketSystem& packets, CCharEntity* PChar)

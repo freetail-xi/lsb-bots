@@ -193,6 +193,11 @@ With the player-way switches off, prepare and restock create gear, bags, and spe
 | `BAZAAR_MARKUP` | 4 | | Times the vendor sell price when the item has no completed auction-house sales. | The price tag. | `BAZAAR`. On Freetail the auction book is not the source, because the auction house stays off. |
 | `BAZAAR_SIT_MINUTES` | 120 | | How long the bot sits after pricing, or until the bazaar is empty. | A bot sitting on a bazaar for a long time. | `BAZAAR`. |
 | `BAZAAR_MESSAGE` | Selling. | | The bazaar comment. | That sentence on the bazaar. | `BAZAAR`. |
+| `TOWN_LIFE` | false | | Idle bots in a city walk between landmarks, sit AFK, or bazaar something they already own. False keeps today's stand and the short stroll between NPCs. | Bots walking the city, some sitting still, a few bazaars by the auction house. | A real player in that zone. An empty zone only advances the mood clock. |
+| `TOWN_WALK_PCT` | 55 | | Share of the mood roll that walks. The three shares are read together. | More bots on the move. | `TOWN_LIFE`. |
+| `TOWN_AFK_PCT` | 25 | | Share of the mood roll that stands or sits still and ignores most chat. Party lines still carry orders. | A bot that does not answer, sometimes with the away flag. | `TOWN_LIFE`. |
+| `TOWN_BAZAAR_PCT` | 20 | | Share of the mood roll that opens a bazaar. A bot with nothing the pricer would list walks or sits instead. | A priced bazaar at the city's row, not a trip to Jeuno. | `TOWN_LIFE`. An item already in the bag. |
+| `TOWN_BAZAAR_MAX` | 1 | | How many bots may share one bazaar tile. | The row does not stack on one spot. | `TOWN_LIFE`. |
 
 Default `ACTIVITY_WEIGHTS`: solo 22, farm 14, gather 12, fish 8, craft 8, seeking 36, bazaar 10, auction 10. Bazaar applies only while a finished trip left something to list. Auction applies only while `AH_ENABLED` is on.
 
@@ -402,6 +407,8 @@ With `QUIET_ZONES` on, the same minute prints:
 `n` above 0 means the cut is on. The first minute in a crowded camp is the large `m`, because login had already listed every nearby bot. After that, `m` falls until the next zone-in. The line is absent when the switch is off.
 
 If `PATH_BUDGET_MS` is on, or any query was deferred, the same minute prints `bots: path budget: <queries> queries, <deferred> deferred`.
+
+With `TOWN_LIFE` on, and at least one bot in a mood, the same minute prints `bots: town life: <zone> walk <n>, afk <n>, bazaar <n>; ...`.
 
 ### The hourly census
 
