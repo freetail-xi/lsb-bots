@@ -74,6 +74,7 @@ struct Help
     bool              paused{};
     bool              joined{};
     bool              fullSaid{};
+    bool              popSaid{}; // the NM-is-up callout for this pop; cleared once it is gone
     bool              bye{};
     bool              sage{};   // SG: a Sage's row. It runs while SAGE_BOTS is on, whatever HUNT_HELP says
     bool              follow{}; // SG: walk with the player and fight their target (quest, mission, escort), no camp
@@ -1575,6 +1576,25 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     const bool pair    = helpers >= 2;
     const bool guard   = pair && help.lead;
     const auto camp    = survey(help, PChar, player, pair && !help.lead ? kGuardNear : 0.0f);
+    // The lead calls the pop, once, the way a player would: party chat when grouped, else a tell.
+    if (help.lead && camp.nm && !help.popSaid)
+    {
+        help.popSaid    = true;
+        const auto line = fmt::format("{} is up!", prettyName(help.nmName));
+        if (together)
+        {
+            partySay(bot, line);
+        }
+        else
+        {
+            tell(bot, help.playerName, line);
+        }
+        ShowInfoFmt("bots: {} calls the pop of {} for {}", bot.name, help.nmName, help.playerName);
+    }
+    else if (!camp.nm && camp.have)
+    {
+        help.popSaid = false;
+    }
     if (together && player->PAI != nullptr && player->PAI->IsEngaged() && player->loc.zone != nullptr && player->getZone() == PChar->getZone())
     {
         if (auto* mob = dynamic_cast<CMobEntity*>(player->GetBattleTarget()); liveMob(mob) && !otherCamper(PChar, mob, player))

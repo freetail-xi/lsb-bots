@@ -3322,6 +3322,84 @@ auto helpStrangers(Bot& bot, PacketSystem& packets, const timer::time_point tick
 
 } // namespace
 
+// A dead real player shouted, yelled or said "raise" (usually with <pos>). One free bot in that zone that can
+// cast and pay for Raise walks over; helpStrangers casts it once in range. Ten minutes, or until raised.
+namespace
+{
+auto affordRaise(CBattleEntity* PCaster) -> bool;
+} // namespace
+
+struct RaiseCall
+{
+    uint32            deadId{};
+    timer::time_point until{};
+};
+std::map<uint32, RaiseCall> gRaiseCalls; // bot charId -> the call it took
+
+auto raiseShout(const std::string& lower) -> bool
+{
+    return saysPhrase(lower, { "raise", "rr", "need a raise", "raise me", "raise pls", "raise please", "res me" });
+}
+
+auto noteRaiseShout(std::vector<Bot>& online, CCharEntity* PDead) -> bool
+{
+    if (PDead == nullptr || isPoolChar(PDead->id) || PDead->loc.zone == nullptr || PDead->PAI == nullptr || !PDead->isDead() || PDead->m_hasRaise != 0)
+    {
+        return false;
+    }
+    const auto now = timer::now();
+    std::erase_if(gRaiseCalls, [&](const auto& row) { return now >= row.second.until; });
+    if (std::ranges::any_of(gRaiseCalls, [&](const auto& row) { return row.second.deadId == PDead->id; }))
+    {
+        return true; // someone already took it
+    }
+    Bot*  best = nullptr;
+    float near = std::numeric_limits<float>::max();
+    for (auto& bot : online)
+    {
+        auto* PChar = bot.entity();
+        if (bot.leaving || bot.citizen || bot.withPlayer || PChar == nullptr || PChar->loc.zone == nullptr || PChar->getZone() != PDead->getZone() ||
+            PChar->PParty != nullptr || huntHelpActive(bot.charId) || gRaiseCalls.contains(bot.charId) || PChar->PAI == nullptr || PChar->PAI->IsEngaged() ||
+            !affordRaise(PChar))
+        {
+            continue;
+        }
+        const float away = distance(PChar->loc.p, PDead->loc.p);
+        if (away < near)
+        {
+            best = &bot;
+            near = away;
+        }
+    }
+    if (best == nullptr)
+    {
+        return false;
+    }
+    gRaiseCalls[best->charId] = RaiseCall{ PDead->id, now + std::chrono::minutes(10) };
+    tell(*best, PDead->getName(), near <= kSpellRange ? "raise coming" : "on my way with a raise");
+    ShowInfoFmt("bots: {} answers {}'s raise call ({:.0f} yalms)", best->name, PDead->getName(), near);
+    return true;
+}
+
+// The body this bot agreed to raise: still dead, same zone, no raise menu up. Clears the call otherwise.
+auto raiseCallFor(const Bot& bot) -> CCharEntity*
+{
+    const auto it = gRaiseCalls.find(bot.charId);
+    if (it == gRaiseCalls.end())
+    {
+        return nullptr;
+    }
+    auto* PChar = bot.entity();
+    auto* PDead = zoneutils::GetChar(it->second.deadId);
+    if (PChar == nullptr || PDead == nullptr || timer::now() >= it->second.until || PDead->loc.zone == nullptr || PChar->loc.zone == nullptr ||
+        PDead->getZone() != PChar->getZone() || PDead->PAI == nullptr || !PDead->isDead() || PDead->m_hasRaise != 0)
+    {
+        gRaiseCalls.erase(it);
+        return nullptr;
+    }
+    return PDead;
+}
+
 // A dead player or bot a free healer should walk over to and raise.
 auto deadToRaise(CCharEntity* PChar) -> CCharEntity*
 {
@@ -3942,8 +4020,8 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
         return true;
     }
 
-    // A geomancer with no party swings the club as well as nuking. In a party it stays a caster.
-    if ((!isCaster(job) || (job == Job::GEO && PChar->PParty == nullptr)) && (PChar->PAI->IsEngaged() || isRanged(PChar)) &&
+    // A geomancer or a white mage with no party swings the club as well as casting. In a party each stays a caster.
+    if ((!isCaster(job) || ((job == Job::GEO || job == Job::WHM) && PChar->PParty == nullptr)) && (PChar->PAI->IsEngaged() || isRanged(PChar)) &&
         tryWeaponSkill(bot, packets, PTarget, tick))
     {
         return true;

@@ -3692,6 +3692,9 @@ void askForCure(Bot& bot, timer::time_point tick);      // the party's healer an
 auto askedForCure(uint32 charId, timer::time_point tick) -> bool;
 auto hateStatus(CCharEntity* PChar, CBattleEntity* PTarget) -> std::string;
 auto deadToRaise(CCharEntity* PChar) -> CCharEntity*;
+auto raiseShout(const std::string& lower) -> bool;                         // "raise", "rr", "raise me"...
+auto noteRaiseShout(std::vector<Bot>& online, CCharEntity* PDead) -> bool; // one free raiser in the zone takes it
+auto raiseCallFor(const Bot& bot) -> CCharEntity*;                         // the body this bot agreed to raise
 // Dead real player in this party, same zone: walk to cast range, Raise, Tractor if the body is outside camp
 // and Raise is not the spell this bot has. True while that owns the tick. follow() leaves a dead leader to this.
 auto raiseErrand(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;

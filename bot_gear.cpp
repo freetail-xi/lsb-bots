@@ -2839,6 +2839,12 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
     {
         return false;
     }
+    // A level-75 Sage or an endgame shell's leader keeps its job: Bokuza went RNG 75 -> RDM 1 after a help and
+    // would have stopped being a Sage at the next start.
+    if (sageFull(bot) || shellLeader(bot.charId))
+    {
+        return false;
+    }
 
     ensurePlan(bot, PChar);
     if (bot.plan.card)

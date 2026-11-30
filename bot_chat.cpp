@@ -2102,6 +2102,13 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
             continue;
         }
 
+        // A dead player calling for a raise in say, shout or yell: one free raiser in the zone answers and walks over.
+        if (isBroadcast(kind) && PSender != nullptr && !isPoolChar(PSender->id) && PSender->PAI != nullptr && PSender->isDead() && raiseShout(lowerCase(listeners.front().heard.text)) &&
+            noteRaiseShout(online, PSender))
+        {
+            continue;
+        }
+
         // The next event, in plain words. Linkshell members and anyone who asks a bot in that group.
         if (eventScheduleOn() && PSender != nullptr && !isPoolChar(PSender->id) && eventAsk(listeners.front().heard.text))
         {

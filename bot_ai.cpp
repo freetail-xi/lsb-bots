@@ -17657,8 +17657,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 PChar->PAI->PathFind->LookAt(PTarget->loc.p);
             }
         }
-        // No party: a geomancer stands in with the club. In a party it keeps caster range.
-        else if ((isCaster(PChar->GetMJob()) && !(PChar->GetMJob() == xi::Job::GEO && PChar->PParty == nullptr)) || isRanged(PChar))
+        // No party: a geomancer or a white mage stands in with the club, the way a solo player does. In a party
+        // each keeps caster range. Gilion (WHM 5) cast Dia and healed but never swung.
+        else if ((isCaster(PChar->GetMJob()) && !((PChar->GetMJob() == xi::Job::GEO || PChar->GetMJob() == xi::Job::WHM) && PChar->PParty == nullptr)) ||
+                 isRanged(PChar))
         {
             if (PChar->PAI->IsEngaged())
             {
@@ -18014,7 +18016,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             return;
         }
 
-        // A body nearby: go over and raise it before anything else.
+        // A body nearby, or one whose owner shouted for a raise: go over and raise it before anything else.
+        if (auto* PCalled = raiseCallFor(bot); PCalled != nullptr && distance(PChar->loc.p, PCalled->loc.p) > kRaiseRange)
+        {
+            if (bot.activity != Activity::None)
+            {
+                stopActivity(bot, tick, "raise call");
+            }
+            moveToward(PChar, PCalled->loc.p, kRaiseRange - 3.0f, tick);
+            return;
+        }
         if (auto* PDead = deadToRaise(PChar); PDead != nullptr && distance(PChar->loc.p, PDead->loc.p) > kRaiseRange)
         {
             moveToward(PChar, PDead->loc.p, kRaiseRange - 3.0f, tick);
