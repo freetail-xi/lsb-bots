@@ -11193,7 +11193,8 @@ auto meetGiveUps() -> std::map<uint32, MeetGiveUp>&
 
 void setPartyMeet(Bot& bot, const Place& spot)
 {
-    if (static_cast<uint16>(spot.zone) == 0)
+    // A level-75 Sage stays where it helps from; it does not walk to a party meet.
+    if (static_cast<uint16>(spot.zone) == 0 || sageFull(bot))
     {
         return;
     }
@@ -14748,7 +14749,7 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
         bot.partyMeet.reset();
         return false;
     }
-    if (bot.citizen || bot.egFarm || bot.withPlayer)
+    if (bot.citizen || bot.egFarm || bot.withPlayer || sageFull(bot))
     {
         clearPartyMeet(bot);
         return false;

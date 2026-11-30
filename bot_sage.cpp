@@ -298,6 +298,13 @@ auto sageBot(const Bot& bot) -> bool
     return sageBotsOn() && isSageChar(bot.charId);
 }
 
+// A Sage at 75 stays a helper: no pool party, no party meet. Under 75 it levels like any pool bot.
+auto sageFull(const Bot& bot) -> bool
+{
+    const auto* PChar = bot.entity();
+    return sageBot(bot) && PChar != nullptr && PChar->GetMLevel() >= 75;
+}
+
 void flagSages(std::vector<PoolEntry>& pool)
 {
     if (!sageBotsOn())
@@ -348,18 +355,21 @@ void flagSages(std::vector<PoolEntry>& pool)
     }
 
     // Varied jobs: one of each helper job in turn, by name so a restart picks the same rows.
+    // Too few level-75 helper cards (the test pool had one): any other level-75 card fills the rest.
     std::vector<PoolEntry*> open;
+    std::vector<PoolEntry*> spare;
     for (auto& entry : pool)
     {
         const auto row = rows.find(entry.charId);
         if (entry.sage || entry.cohort != 0 || entry.keyBot || entry.charId == 0 || citizens.contains(entry.charId) || row == rows.end() ||
-            row->second.level < 75 || !helperJob(row->second.job))
+            row->second.level < 75)
         {
             continue;
         }
-        open.push_back(&entry);
+        (helperJob(row->second.job) ? open : spare).push_back(&entry);
     }
     std::ranges::sort(open, [](const PoolEntry* a, const PoolEntry* b) { return a->name < b->name; });
+    std::ranges::sort(spare, [](const PoolEntry* a, const PoolEntry* b) { return a->name < b->name; });
 
     std::map<uint8, std::size_t> jobs;
     for (const auto& entry : pool)
@@ -370,30 +380,35 @@ void flagSages(std::vector<PoolEntry>& pool)
         }
     }
     std::vector<PoolEntry*> picked;
-    while (have + picked.size() < want)
+    const auto pickFrom = [&](const std::vector<PoolEntry*>& list)
     {
-        PoolEntry*  best  = nullptr;
-        std::size_t fewest = 0;
-        for (auto* entry : open)
+        while (have + picked.size() < want)
         {
-            if (std::ranges::find(picked, entry) != picked.end())
+            PoolEntry*  best  = nullptr;
+            std::size_t fewest = 0;
+            for (auto* entry : list)
             {
-                continue;
+                if (std::ranges::find(picked, entry) != picked.end())
+                {
+                    continue;
+                }
+                const auto n = jobs[rows[entry->charId].job];
+                if (best == nullptr || n < fewest)
+                {
+                    best   = entry;
+                    fewest = n;
+                }
             }
-            const auto n = jobs[rows[entry->charId].job];
-            if (best == nullptr || n < fewest)
+            if (best == nullptr)
             {
-                best   = entry;
-                fewest = n;
+                break;
             }
+            picked.push_back(best);
+            ++jobs[rows[best->charId].job];
         }
-        if (best == nullptr)
-        {
-            break;
-        }
-        picked.push_back(best);
-        ++jobs[rows[best->charId].job];
-    }
+    };
+    pickFrom(open);
+    pickFrom(spare);
 
     if (!picked.empty())
     {
@@ -431,7 +446,7 @@ void flagSages(std::vector<PoolEntry>& pool)
     }
     if (count < want)
     {
-        ShowWarningFmt("bots: {} sages flagged, SAGE_BOTS_ONLINE wants {} (no more level-75 helper cards in the pool)", count, want);
+        ShowWarningFmt("bots: {} sages flagged, SAGE_BOTS_ONLINE wants {} (no more level-75 cards in the pool)", count, want);
     }
 }
 

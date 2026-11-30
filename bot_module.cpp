@@ -3160,7 +3160,7 @@ class BotModule : public CPPModule
                 const bool poolErrand = bots::botCohort(candidate) == 0 && (candidate.mission || candidate.hourglass || candidate.bag);
                 if (PCand == nullptr || candidate.leaving || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || poolErrand ||
                     bots::bstSoloer(PCand) ||
-                    bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) || bots::eventSitsOut(candidate) ||
+                    bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) || bots::eventSitsOut(candidate) || bots::sageFull(candidate) ||
                     bots::inviteCooling(candidate.name, now) ||
                     PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
                     bots::recruitByLeader(candidate.charId) != nullptr || pending.contains(candidate.name) ||
@@ -3342,7 +3342,7 @@ class BotModule : public CPPModule
             const uint8 side = bots::botCohort(bot);
             // Same as eligible: a Famiglia (or Keystone, or Yamato) bot on an errand can still start the party.
             const bool poolErrand = side == 0 && (bot.mission || bot.hourglass || bot.bag);
-            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || poolErrand || bots::bstSoloer(PChar) || bots::eventSitsOut(bot) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
+            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || poolErrand || bots::bstSoloer(PChar) || bots::eventSitsOut(bot) || bots::sageFull(bot) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
                 PChar->requestedZoneChange || PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {
                 continue;
