@@ -1464,7 +1464,14 @@ auto healthy(const CCharEntity* PChar) -> bool
 
 void snapPilot(Pilot& pilot, const CCharEntity* PChar)
 {
-    pilot.lastParty  = PChar->PParty != nullptr ? PChar->PParty->GetPartyID() : 0;
+    // Any join counts for the 20-minute stay, not only a pilot party_accept: think's own accept let the
+    // craft-refused-then-leave cycle back in.
+    const auto partyNow = PChar->PParty != nullptr ? PChar->PParty->GetPartyID() : 0;
+    if (partyNow != 0 && partyNow != pilot.lastParty)
+    {
+        pilot.joinedAt = timer::now();
+    }
+    pilot.lastParty  = partyNow;
     pilot.allied     = partyAllied(PChar);
     pilot.dead       = PChar->isDead();
     pilot.inviteFrom = PChar->InvitePending.entity.UniqueNo;

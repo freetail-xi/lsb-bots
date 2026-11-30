@@ -3456,7 +3456,8 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                     afterFight ? std::string("You just finished a fight with your party. React to it the way a player would in party chat.")
                                : fmt::format("Start a conversation in party chat about {}.", topics[which]));
         }
-        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter)
+        // A level-75 Sage is not looking for a party; it answers the Waypoint shell instead.
+        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot))
         {
             bot.nextChatter = tick + jitter(shoutMinutes);
 
