@@ -1485,11 +1485,24 @@ inline constexpr std::array<BluePlan, 19> kBluePlan{ {
     { 611, 72, BlueRole::Damage }, // Disseverment
 } };
 
-// Maat's quests, LB1 through LB5. false: no break is walked, and the planner still marks those
-// goals not built yet. FRESH_START forces this on. It does not change main.MAX_LEVEL. There is no LB6.
+// Maat's quests, LB1 through LB5, and LB6 through LB10 when LEVEL_CAP is above the cap that
+// break lifts. false: no break is walked, and the planner still marks those goals not built yet.
+// FRESH_START forces this on. It does not change main.MAX_LEVEL.
 inline auto limitBreaksOn() -> bool
 {
     return freshStartOn() || settingOr<bool>("bots.LIMIT_BREAKS", false);
+}
+
+// Highest level a bot works toward. Retail steps 75, 80, 85, 90, 95, and 99. Anything else
+// rounds down to a step (below 75 stays 75). Never above main.MAX_LEVEL. The round and the
+// clip are each logged once. Defined in bot_goals.cpp.
+auto levelCap() -> uint8;
+
+// After the card is finished, the home job keeps levelling toward LEVEL_CAP. false: the bot
+// stops at the stored card, as before. FRESH_START does not force this on.
+inline auto cardBeyondOn() -> bool
+{
+    return settingOr<bool>("bots.CARD_BEYOND", false);
 }
 
 // Offline exp on the next login. FRESH_START forces this off, whatever bots.CATCH_UP says.
@@ -1867,7 +1880,7 @@ struct GoalStep
 {
     GoalKind          kind{ GoalKind::None };
     uint8             job{};
-    uint8             level{}; // level to reach, or the limit-break number (1-4)
+    uint8             level{}; // level to reach, or the limit-break number (1-4, or 6-10)
     bool              blockNoted{};
     timer::time_point blockedUntil{};
     timer::time_point stalledSince{}; // unlock: when it became current without the runner moving
@@ -2376,7 +2389,8 @@ struct Bot
     bool                        toStarter{};     // the job it is on is under SOLO_BELOW and it is not in a starting area
     JobPlan                     plan{};          // empty until JOB_CHANGE builds it
     std::vector<GoalStep>       goals;           // GOALS. Empty until the first think that plans
-    bool                        goalReady{};     // the card has been read this login
+    bool                        goalReady{};     // the card has been read. Cleared when settings reload, so LEVEL_CAP is read again
+    uint64_t                    goalGen{};       // settings::detail::generation the ladder was built from
     bool                        goalListed{};    // GOALS_LOG_BOT already printed the full list this login
     bool                        goalSteer{};     // FRESH_START and GOALS: this tick's goal may change play
     bool                        goalLeveling{};  // the current goal is a level goal. Activity weights read this
@@ -2454,14 +2468,18 @@ struct Bot
     bool                        subjobStarted{}; // the starts line has been printed
     bool                        subjobNoted{};   // the unlock line has been printed
     timer::time_point           subjobNext{};    // no new subjob check before this
-    uint8                       lbActive{};      // 1-5 while that limit break is the one being walked. 0 when none is
+    uint8                       lbActive{};      // 1-10 while that limit break is the one being walked. 0 when none is
     uint8                       lbJob{};         // main job that break started on. A continued Maat trip uses this, not the job worn now
     uint8                       lbBlockLogged{}; // the break whose blocked line was printed for lbReason
     std::string                 lbReason;        // why the current break is waiting; the planner repeats it
     std::string                 lbStop;          // stopTrip's reason, when the trip was a limit break
     timer::time_point           lbBlockUntil{};  // the other card job levels until this
     uint32                      lbMob{};         // a seal mob already chosen; 0 when the break is not hunting one
+    uint16                      lbMobItem{};     // the item that mob was chosen for; a different item does not reuse it
     timer::time_point           lbMobAt{};       // when that mob was chosen
+    timer::time_point           lbDoorAt{};      // Beyond Infinity: when this bot started waiting at the Horlais door
+    timer::time_point           lbFollowUntil{}; // a follow to that door gave up. Not lbBlockUntil: this bot may be on another break
+    uint8                       lbMeritJob{};    // job the merits wait belongs to. Camping applies only for that break and job
     mutable uint8               cardJob{};       // bot_pool.card_job, 0 until read. The BST unlock reads this
     mutable bool                cardJobRead{};   // cardJobOf fills this from a const caller (craft, a vendor sell)
     uint32                      bstCharm{};      // mob a Charm was just sent at

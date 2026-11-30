@@ -4,10 +4,14 @@
 // is code that already exists (takeJob, the job runner, the mission runner, the activity roll).
 // A step with no runner is blocked for an hour, logged once, and the next goal that can
 // still be done becomes current. Limit breaks walk when LIMIT_BREAKS is on (FRESH_START
-// forces that). Nothing here fights, shops, talks, teleports, or grants.
+// forces that). The ladder goes past 75 up to LEVEL_CAP, with genkai gates at 75, 80, 85,
+// 90, and 95. CARD_BEYOND keeps the home job going after the card. Nothing here fights,
+// shops, talks, teleports, or grants.
 //
 
 #include "bots.h"
+
+#include "bot_camps_data.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -254,19 +258,26 @@ auto unlockHasRunner(const Bot& bot, const uint8 job) -> bool
     return false;
 }
 
-// Jeuno quest log 3. LB1-LB4 are quests 128-131. Maat is 132. Accepted means the break is already underway.
+// Jeuno quest log 3. LB1-LB5 are quests 128-132. LB6-LB9 are 133-136. LB10 is 137, and
+// Prelude to Puissance (170) is the step in front of it. Accepted means the break is already underway.
 auto limitQuestAccepted(const CCharEntity* PChar, const uint8 number) -> bool
 {
-    if (PChar == nullptr || number < 1 || number > 5)
+    if (PChar == nullptr || number < 1 || number > 10)
     {
         return false;
     }
-    const auto quest = static_cast<uint16>(number == 5 ? 132 : 127 + number);
-    return charutils::getQuestStatus(const_cast<CCharEntity*>(PChar), 3, quest) == 1;
+    auto* who = const_cast<CCharEntity*>(PChar);
+    if (number == 10 && charutils::getQuestStatus(who, 3, 170) == 1)
+    {
+        return true;
+    }
+    return charutils::getQuestStatus(who, 3, static_cast<uint16>(127 + number)) == 1;
 }
 
 // The script's accept check. An accepted quest stays ready so a fetch already started is finished.
 // LB1 is level exactly 50 and cap exactly 50. Maat is an old job, level at least 66, cap exactly 70.
+// LB6-LB10 run only when LEVEL_CAP is above the cap that break lifts, and the job is on the
+// level the Nomad Moogle script asks for.
 auto limitReady(const CCharEntity* PChar, const GoalStep& step) -> bool
 {
     if (PChar == nullptr || step.job == 0 || step.job >= MAX_JOBTYPE)
@@ -276,10 +287,16 @@ auto limitReady(const CCharEntity* PChar, const GoalStep& step) -> bool
     const auto number = step.kind == GoalKind::Maat ? static_cast<uint8>(5) : step.level;
     if (limitQuestAccepted(PChar, number))
     {
+        // CARD_BEYOND off stops at the card on this path too. An accepted LB6-LB10 does not keep going.
+        if (number >= 6 && !cardBeyondOn())
+        {
+            return false;
+        }
         return true;
     }
     const auto cap = genkaiOf(PChar);
     const auto lvl = PChar->jobs.job[step.job];
+    const auto top = levelCap();
     if (step.kind == GoalKind::Limit)
     {
         switch (step.level)
@@ -288,6 +305,11 @@ auto limitReady(const CCharEntity* PChar, const GoalStep& step) -> bool
             case 2: return lvl >= 51 && cap == 55;
             case 3: return lvl >= 56 && cap == 60;
             case 4: return lvl >= 61 && cap == 65;
+            case 6: return cardBeyondOn() && top > 75 && lvl == 75 && cap == 75;
+            case 7: return cardBeyondOn() && top > 80 && lvl > 75 && cap == 80;
+            case 8: return cardBeyondOn() && top > 85 && lvl > 80 && cap == 85;
+            case 9: return cardBeyondOn() && top > 90 && lvl > 85 && cap == 90;
+            case 10: return cardBeyondOn() && top > 95 && lvl > 90 && cap == 95;
             default: return false;
         }
     }
@@ -310,12 +332,13 @@ auto stepDone(const CCharEntity* PChar, const GoalStep& step) -> bool
             return jobOpen(PChar, step.job);
         case GoalKind::Limit:
         {
-            static constexpr std::array<uint8, 5> need = { 0, 55, 60, 65, 70 };
-            if (step.level < 1 || step.level > 4)
+            // The cap that break has already written. 5 is Maat, which is its own step.
+            static constexpr std::array<uint8, 11> need = { 0, 55, 60, 65, 70, 0, 80, 85, 90, 95, 99 };
+            if ((step.level >= 1 && step.level <= 4) || (step.level >= 6 && step.level <= 10))
             {
-                return false;
+                return genkaiOf(PChar) >= need[step.level];
             }
-            return genkaiOf(PChar) >= need[step.level];
+            return false;
         }
         case GoalKind::Maat:
             return genkaiOf(PChar) >= 75;
@@ -447,9 +470,10 @@ void addStep(std::vector<GoalStep>& goals, const GoalKind kind, const uint8 job,
         {
             return;
         }
-        if (level > 75)
+        const auto cap = levelCap();
+        if (level > cap)
         {
-            level = 75;
+            level = cap;
         }
         for (const auto& have : goals)
         {
@@ -459,20 +483,34 @@ void addStep(std::vector<GoalStep>& goals, const GoalKind kind, const uint8 job,
             }
         }
     }
+    // A second home path (the card, then CARD_BEYOND) walks the early gates again.
+    // Level steps are skipped above. Limit and Maat are not, so the same gate is not pushed twice.
+    if (kind == GoalKind::Limit || kind == GoalKind::Maat)
+    {
+        for (const auto& have : goals)
+        {
+            if (have.kind == kind && have.job == job && have.level == level)
+            {
+                return;
+            }
+        }
+    }
     goals.push_back(GoalStep{ kind, job, level, false, {} });
 }
 
-// Genkai starts at 50. A card at or under 75 stops there. LB1 is only once the job is 50,
-// and Maat is only when the card level needs the cap at 75.
+// Genkai starts at 50. LB1 is only once the job is 50, and Maat is only when the target
+// needs the cap at 75. Past that, the gates are 75, 80, 85, 90, and 95. The target never
+// goes above LEVEL_CAP.
 void addLevelPath(std::vector<GoalStep>& goals, const uint8 job, uint8 target)
 {
     if (job == 0 || target == 0)
     {
         return;
     }
-    if (target > 75)
+    const auto cap = levelCap();
+    if (target > cap)
     {
-        target = 75;
+        target = cap;
     }
     if (target <= 50)
     {
@@ -509,6 +547,41 @@ void addLevelPath(std::vector<GoalStep>& goals, const uint8 job, uint8 target)
     }
     addStep(goals, GoalKind::Level, job, 66);
     addStep(goals, GoalKind::Maat, job, 0);
+    if (target <= 75)
+    {
+        addStep(goals, GoalKind::Level, job, target);
+        return;
+    }
+    addStep(goals, GoalKind::Level, job, 75);
+    addStep(goals, GoalKind::Limit, job, 6);
+    if (target <= 80)
+    {
+        addStep(goals, GoalKind::Level, job, target);
+        return;
+    }
+    addStep(goals, GoalKind::Level, job, 80);
+    addStep(goals, GoalKind::Limit, job, 7);
+    if (target <= 85)
+    {
+        addStep(goals, GoalKind::Level, job, target);
+        return;
+    }
+    addStep(goals, GoalKind::Level, job, 85);
+    addStep(goals, GoalKind::Limit, job, 8);
+    if (target <= 90)
+    {
+        addStep(goals, GoalKind::Level, job, target);
+        return;
+    }
+    addStep(goals, GoalKind::Level, job, 90);
+    addStep(goals, GoalKind::Limit, job, 9);
+    if (target <= 95)
+    {
+        addStep(goals, GoalKind::Level, job, target);
+        return;
+    }
+    addStep(goals, GoalKind::Level, job, 95);
+    addStep(goals, GoalKind::Limit, job, 10);
     addStep(goals, GoalKind::Level, job, target);
 }
 
@@ -631,13 +704,20 @@ auto loadCard(Bot& bot, CCharEntity* PChar) -> Card
     {
         card.home = bot.job;
     }
-    if (card.homeLevel > 75)
+    // The stored card is LEAST(level, 75). A pool row with no card copied yet still has the raw
+    // level. Clip both to that stored cap. Only CARD_BEYOND, in buildGoals, raises the home target.
+    const auto cardCap = levelCap() < 75 ? levelCap() : static_cast<uint8>(75);
+    if (card.homeLevel > cardCap)
     {
-        card.homeLevel = 75;
+        card.homeLevel = cardCap;
     }
-    if (card.subLevel > 75)
+    if (!haveCard || cardSubLevelNull)
     {
-        card.subLevel = 75;
+        card.subLevel = static_cast<uint8>(card.homeLevel / 2);
+    }
+    else if (card.subLevel > cardCap)
+    {
+        card.subLevel = cardCap;
     }
     if (card.support == card.home || card.support >= MAX_JOBTYPE || static_cast<xi::Job>(card.support) == xi::Job::MON)
     {
@@ -710,10 +790,16 @@ void buildGoals(std::vector<GoalStep>& goals, const Card& card)
     {
         addStep(goals, GoalKind::Unlock, card.support, 0);
     }
+    // Finish the card first: home to the card level, then support to the card sub level.
+    // Only then, with CARD_BEYOND, the home job from the card level up to LEVEL_CAP.
     addLevelPath(goals, card.home, card.homeLevel);
     if (card.support != 0 && card.support != card.home && card.subLevel > 0)
     {
         addLevelPath(goals, card.support, card.subLevel);
+    }
+    if (cardBeyondOn() && levelCap() > card.homeLevel)
+    {
+        addLevelPath(goals, card.home, levelCap());
     }
 }
 
@@ -732,6 +818,25 @@ auto fallbackLevel(const Bot& bot, const CCharEntity* PChar, const timer::time_p
         found = static_cast<uint8>(i);
     }
     return found;
+}
+
+// A party at this level has a camp row whose mobs are above it. Past 75 the old table ended,
+// and a party sent to that top band checks Too Weak. No row means the level goal waits.
+auto highCamp(const int level) -> bool
+{
+    for (const auto& row : camps::kCamps)
+    {
+        // A 76-99 row does not exist while the working cap is still 75.
+        if (camps::levelcapRow(row) && levelCap() <= 75)
+        {
+            continue;
+        }
+        if (level >= static_cast<int>(row.lo) && level <= static_cast<int>(row.hi) && !afterEra(row.zone))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 auto chooseGoal(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const bool steer) -> uint8
@@ -808,6 +913,31 @@ auto chooseGoal(Bot& bot, CCharEntity* PChar, const timer::time_point tick, cons
         {
             continue;
         }
+        // At the cap the job cannot gain a level until the break. Below that, a level with no
+        // camp that still gives exp is blocked instead of camping mobs that check Too Weak.
+        if (step.kind == GoalKind::Level && step.job < MAX_JOBTYPE)
+        {
+            const auto now = static_cast<int>(PChar->jobs.job[step.job]);
+            if (now >= 76 && now < static_cast<int>(step.level) && !highCamp(now))
+            {
+                if (!step.blockNoted)
+                {
+                    ShowInfoFmt("bots: {} goal blocked: {} (no camp)", bot.name, goalLabel(step));
+                }
+                blockStep(bot, step, "no camp", tick + std::chrono::hours(1));
+                continue;
+            }
+        }
+        if (step.kind == GoalKind::Limit && step.level >= 6 && bot.lbReason == "merits" && step.level == bot.lbBlockLogged &&
+            step.job == bot.lbMeritJob && step.job < MAX_JOBTYPE && !highCamp(static_cast<int>(PChar->jobs.job[step.job])))
+        {
+            if (!step.blockNoted)
+            {
+                ShowInfoFmt("bots: {} goal blocked: {} (no camp)", bot.name, goalLabel(step));
+            }
+            blockStep(bot, step, "no camp", tick + std::chrono::hours(1));
+            continue;
+        }
         // A repeating short wait, or a return that never sets jobNext, used to hold this unlock forever.
         if (step.kind == GoalKind::Unlock && unlockHasRunner(bot, step.job))
         {
@@ -863,6 +993,64 @@ void logGoals(Bot& bot)
 
 } // namespace
 
+auto levelCap() -> uint8
+{
+    const auto server = settings::get<uint8>("main.MAX_LEVEL");
+    const int  raw    = static_cast<int>(settingOr<uint32>("bots.LEVEL_CAP", 75));
+    static constexpr int kSteps[] = { 75, 80, 85, 90, 95, 99 };
+    int                  step     = 75;
+    if (raw >= 75)
+    {
+        for (const auto one : kSteps)
+        {
+            if (one <= raw)
+            {
+                step = one;
+            }
+        }
+    }
+    static int sawRaw = -1;
+    if (step != raw && sawRaw != raw)
+    {
+        sawRaw = raw;
+        ShowInfoFmt("bots: LEVEL_CAP {} is not a step, using {}", raw, step);
+    }
+    int result = step;
+    if (result > static_cast<int>(server))
+    {
+        result = 75;
+        if (server >= 75)
+        {
+            for (const auto one : kSteps)
+            {
+                if (one <= static_cast<int>(server))
+                {
+                    result = one;
+                }
+            }
+        }
+        else
+        {
+            result = static_cast<int>(server);
+        }
+        static int sawClip = -1;
+        if (sawClip != result)
+        {
+            sawClip = result;
+            ShowInfoFmt("bots: LEVEL_CAP {} clipped to {} (server MAX_LEVEL {})", step, result, static_cast<unsigned>(server));
+        }
+    }
+    if (result < 0)
+    {
+        result = 0;
+    }
+    if (result > 99)
+    {
+        result = 99;
+    }
+    return static_cast<uint8>(result);
+}
+
 void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 {
     bot.goalSteer    = false;
@@ -876,14 +1064,24 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         return;
     }
 
-    if (!bot.goalReady)
+    // LEVEL_CAP and CARD_BEYOND are read while the ladder is built. A settings reload
+    // bumps the generation. The next tick builds again, or a live bot keeps the old list.
+    const auto gen = settings::detail::generation.load();
+    if (!bot.goalReady || bot.goalGen != gen)
     {
-        const auto card = loadCard(bot, PChar);
+        const bool again = bot.goalReady;
+        const auto card  = loadCard(bot, PChar);
         bot.goals.clear();
         buildGoals(bot.goals, card);
         bot.goalStyle    = card.style;
         bot.goalAppetite = appetiteOf(card.style, card.personality);
         bot.goalReady    = true;
+        bot.goalGen      = gen;
+        if (again)
+        {
+            bot.goalListed   = false;
+            bot.goalLoggedAt = 0xFF;
+        }
     }
 
     cardJobOf(bot);
@@ -901,6 +1099,15 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         bot.goalKind     = step.kind;
         bot.goalJob      = step.job;
         if (step.kind == GoalKind::Level)
+        {
+            bot.goalLeveling = true;
+            const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+            const auto jobLevel  = step.job < MAX_JOBTYPE ? PChar->jobs.job[step.job] : static_cast<uint8>(0);
+            bot.goalSeek         = soloBelow > 0 && static_cast<uint32>(jobLevel) >= soloBelow;
+        }
+        // Short of merits the break stays current, and the capped job has to camp or the bar never fills.
+        // A later Limit step must not inherit the wait: the break number and the job both have to match.
+        if (step.kind == GoalKind::Limit && bot.lbReason == "merits" && step.level == bot.lbBlockLogged && step.job == bot.lbMeritJob)
         {
             bot.goalLeveling = true;
             const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");

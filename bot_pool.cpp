@@ -205,7 +205,7 @@ auto createCharacter(const std::string& name) -> bool
     uint8  useRot   = rot;
     if (freshStartOn())
     {
-        // Once. A later create of the same name does not roll a different card. Level stops at 75.
+        // Once. A later create of the same name does not roll a different card. Level stored here stops at 75.
         {
             bots::BotDbTimer t;
             db::preparedStmt("UPDATE bot_pool SET card_job = job, card_level = LEAST(level, 75), card_subjob = subjob, "
@@ -447,7 +447,7 @@ void ensureSchema()
     }
     // The card. Copied once from job, level, and subjob. The reset and a level-up do not write these.
     // card_sublevel stays NULL: the pool has no sub level. 0 in card_job means the copy has not been taken.
-    // The level stored here stops at 75.
+    // The level stored here stops at 75. The planner reads LEVEL_CAP when it builds the ladder.
     {
         bots::BotDbTimer t;
         db::preparedStmt("ALTER TABLE bot_pool ADD COLUMN IF NOT EXISTS card_job tinyint(2) unsigned NOT NULL DEFAULT 0 AFTER level");

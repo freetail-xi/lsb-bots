@@ -43,3 +43,33 @@ Aydeewa_Subterrane	65	75	classic
 Halvung	65	75	classic
 Lufaise_Meadows	70	75	classic
 Misareaux_Coast	70	75	bgwiki
+# 76-99 bands from this server's mob levels. Era zones, plus the ToAU zones already in the table.
+# lo/hi is the party level. Targets are the normal templates whose spawn levels sit just above that band.
+Uleguerand_Range	76	83	levelcap
+Halvung	76	82	levelcap
+Mount_Zhayolm	76	88	levelcap
+Lufaise_Meadows	76	80	levelcap
+Den_of_Rancor	76	79	levelcap
+Arrapago_Reef	76	88	levelcap
+Caedarva_Mire	76	88	levelcap
+Aydeewa_Subterrane	82	88	levelcap
+Dangruf_Wadi	81	91	levelcap
+Ranguemont_Pass	83	89	levelcap
+Gusgen_Mines	80	86	levelcap
+Ordelles_Caves	79	87	levelcap
+Maze_of_Shakhrami	79	87	levelcap
+The_Eldieme_Necropolis	86	92	levelcap
+Crawlers_Nest	87	94	levelcap
+Garlaige_Citadel	87	95	levelcap
+Bostaunieux_Oubliette	90	96	levelcap
+Toraimarai_Canal	90	97	levelcap
+FeiYin	92	98	levelcap
+Labyrinth_of_Onzozo	91	96	levelcap
+Korroloka_Tunnel	84	88	levelcap
+The_Boyahda_Tree	97	99	levelcap
+Newton_Movalpolos	76	78	levelcap
+RoMaeve	76	80	levelcap
+Gustav_Tunnel	76	78	levelcap
+Gustav_Tunnel	97	99	levelcap
+Kuftal_Tunnel	76	79	levelcap
+Kuftal_Tunnel	96	99	levelcap

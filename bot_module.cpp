@@ -3962,6 +3962,14 @@ class BotModule : public CPPModule
         {
             ShowInfoFmt("bots: {} logged in ({} online)", bot.name, online_.size() + 1);
         }
+        // Once per process. A pool that logs in and out would otherwise print this on every session.
+        static bool capLogged = false;
+        if (!capLogged)
+        {
+            capLogged = true;
+            ShowInfoFmt("bots: {} level cap {} (server MAX_LEVEL {})", bot.name, static_cast<unsigned>(bots::levelCap()),
+                        static_cast<unsigned>(settings::get<uint8>("main.MAX_LEVEL")));
+        }
         online_.push_back(std::move(bot));
         crowdWait_.erase(entry->charId);
     }
