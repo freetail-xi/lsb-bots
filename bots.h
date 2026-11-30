@@ -1223,6 +1223,26 @@ inline auto huntHelpOn() -> bool
     return settingOr<bool>("bots.HUNT_HELP", false);
 }
 
+// SAGE_BOTS (job SG): a few mentor bots in the players' linkshell. false: no row is flagged,
+// none is logged in apart from the pool, and nobody answers in that shell.
+inline auto sageBotsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SAGE_BOTS", false); });
+}
+
+// Sages online at once, always up. 4 to 6.
+inline auto sageBotsOnline() -> uint32
+{
+    return std::clamp<uint32>(settingOr<uint32>("bots.SAGE_BOTS_ONLINE", 5), 4, 6);
+}
+
+// The placeholder linkshell every real player is given (server module player_linkshell.lua). Letters only.
+inline auto playerLsName() -> std::string
+{
+    return settingOr<std::string>("bots.PLAYER_LS_NAME", std::string("Waypoint"));
+}
+
 // How many of the CITIZENS live in Lower Jeuno instead of CITIZEN_ZONE. 0 leaves every citizen where they are.
 inline auto citizenJeuno() -> uint32
 {
@@ -1774,6 +1794,7 @@ struct PoolEntry
     bool        keyBot{}; // key_bot == 1. Keystone. Ignored while KEY_BOTS is off
     uint8       cohort{}; // key_bot column: 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia
     uint8       nation{ 255 }; // chars.nation. 0 San d'Oria, 1 Bastok, 2 Windurst. 255 unknown
+    bool        sage{};        // bot_pool.sage, read by flagSages only while SAGE_BOTS is on
 };
 
 // One true thing that happened to a bot. Newest last in the diary, at most 8.
@@ -2834,6 +2855,14 @@ auto isHaremChar(uint32 charId) -> bool;
 void flagKeyBots(std::vector<PoolEntry>& pool); // KEY_BOTS: flag rows up to KEY_BOTS_POOL. Never clears a flag
 void flagHarem(std::vector<PoolEntry>& pool);   // HAREM: flag women who can hunt, up to HAREM_SIZE. Never clears a flag
 
+// bot_sage.cpp (SAGE_BOTS). Sages are pool rows (key_bot 0) with bot_pool.sage = 1.
+void flagSages(std::vector<PoolEntry>& pool);    // reads the flags, then fills up to SAGE_BOTS_ONLINE from level-75 helper cards
+void registerSageChar(uint32 charId);
+auto isSageChar(uint32 charId) -> bool;          // flagged this start; true even while SAGE_BOTS is off
+auto sageBot(const Bot& bot) -> bool;            // SAGE_BOTS on and this bot is a Sage
+auto sageLoginPlace(const std::vector<Bot>& online, uint8 level) -> std::optional<Place>; // a city no other Sage stands in; empty below 75
+void noteSageChat(std::vector<Bot>& online);     // the players' linkshell and tells to a Sage. Taken lines leave bot.heard
+
 // 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia. A switch that is off makes that group look like the pool.
 inline auto poolCohort(const uint32 charId) -> uint8
 {
@@ -3865,6 +3894,7 @@ void callout(const Bot& bot, const std::string& text, bool macro);
 void partySay(const Bot& bot, const std::string& text); // a fixed party line, bot party or not; other bots don't answer it
 auto lfmLine(const CCharEntity* PChar, uint8 center) -> std::string; // "LFM 18-24, need WHM + 2 DD"
 void tell(const Bot& bot, const std::string& to, const std::string& text);
+void shellSay(const Bot& bot, uint8 kind, const std::string& text); // a fixed linkshell line (kind MESSAGE_LINKSHELL or 2); quiet-down holds
 // One model question: the monster name in the line, or NONE. 0 when chat is off or the queue is full.
 auto askHuntParse(const Bot& bot, const std::string& line) -> uint32;
 auto takeHuntParses() -> std::vector<std::pair<uint32, std::string>>;
@@ -3874,6 +3904,25 @@ auto huntHelpActive(uint32 charId) -> bool;
 void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
 // One pass while helping, even when LOOT_PASS is off. Never lots.
 void passHuntLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar);
+// SAGE_BOTS through HH's flow. The parser and the help rows are HH's; these only pick Sages.
+auto huntFold(std::string_view text) -> std::string;     // HH's fold: lower case, one space, no punctuation but '
+auto huntAsk(const std::string& folded) -> bool;         // HH's help phrases, and not "help me find"
+auto huntThanks(const std::string& folded) -> bool;      // HH's thanks and done
+struct SageOffer
+{
+    Bot*        lead{};     // the Sage who answers; null when none was free
+    bool        taken{};    // help rows were made
+    bool        tooLow{};   // a Sage was free but below the level the request needs
+    bool        already{};  // this player already has helpers
+    bool        invite{};   // the lead will invite the player
+    std::string what;       // the NM name, or the plain word for a quest, a mission or an escort
+};
+// follow: walk with the player and fight what they fight (quests, missions, escorts). Otherwise an NM camp.
+auto sageOffer(std::vector<Bot>& online, CCharEntity* player, const std::string& folded, const std::vector<uint32>& sages, bool follow,
+               const std::string& what) -> SageOffer;
+auto thankHelpers(std::vector<Bot>& online, CCharEntity* player, uint8 kind) -> bool; // thanks from a helped player: the helpers say goodbye and leave
+void forgetOfflineHelpers(const std::vector<Bot>& online);
+auto sageHelping(uint32 charId) -> bool; // a Sage help row for this bot
 void replyJpOnly(const Bot& bot, uint8 kind, const std::string& to); // fixed "jp only", same channel
 auto noteJpOnly(uint32 charId) -> bool;                              // true the first time inside JP_ONLY_MINUTES
 void markJpOk(uint32 charId);                                        // this real player may group with JP bots for 30 minutes
@@ -3920,6 +3969,7 @@ auto yamatoSecondSlot(const CCharEntity* PChar) -> bool;   // Yamato is equipped
 auto famigliaSecondSlot(const CCharEntity* PChar) -> bool; // Famiglia is equipped in linkshell slot 2
 auto haremSecondSlot(const CCharEntity* PChar) -> bool;    // Harem is equipped in linkshell slot 2
 void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
+auto playerShellKind(const CCharEntity* PChar) -> uint8; // MESSAGE_LINKSHELL or MESSAGE_LINKSHELL2 for the slot wearing PLAYER_LS_NAME; 0 when not worn
 void retryCohortPearl(Bot& bot, sol::state& lua); // census: one more handout if this key or JP bot is not wearing its pearl
 
 // bot_gear.cpp

@@ -13,6 +13,7 @@
 #include "common/settings.h"
 
 #include "map/entities/char_entity.h"
+#include "map/enums/chat_message_type.h"
 #include "map/item_container.h"
 #include "map/items.h"
 #include "map/items/item_equipment.h"
@@ -37,6 +38,9 @@ uint32 keyShellId   = 0;
 uint32 jpShellId    = 0;
 uint32 windyShellId = 0;
 uint32 haremShellId = 0;
+uint32 sageShellId  = 0; // PLAYER_LS_NAME, while SAGE_BOTS is on. Real players get it from the server module
+
+constexpr uint16 kSageColor = 0xF0F8; // only used if the shell has to be made here; the one-time SQL sets its own
 
 // Every other pool character, so the same ones carry Wanderers from one start to the next.
 auto member(const uint32 charId) -> bool
@@ -188,6 +192,16 @@ void ensureLinkshell()
     jpShellId    = 0;
     windyShellId = 0;
     haremShellId = 0;
+    sageShellId  = 0;
+    if (sageBotsOn())
+    {
+        const auto name = playerLsName();
+        sageShellId     = openShell(name, kSageColor);
+        if (lettersOnly(name))
+        {
+            ShowInfoFmt("bots: linkshell {} is {}", name, sageShellId != 0 ? fmt::format("id {}", sageShellId) : std::string("unavailable"));
+        }
+    }
     for (const auto& row : cohortRows())
     {
         if (!row.on)
@@ -285,6 +299,23 @@ auto wearsCohortShell(const CCharEntity* PChar, const uint8 cohort) -> bool
     }
 }
 
+auto playerShellKind(const CCharEntity* PChar) -> uint8
+{
+    if (PChar == nullptr || sageShellId == 0)
+    {
+        return 0;
+    }
+    if (PChar->PLinkshell1 != nullptr && PChar->PLinkshell1->getID() == sageShellId)
+    {
+        return MESSAGE_LINKSHELL;
+    }
+    if (PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == sageShellId)
+    {
+        return MESSAGE_LINKSHELL2;
+    }
+    return 0;
+}
+
 auto keystoneSecondSlot(const CCharEntity* PChar) -> bool
 {
     return PChar != nullptr && keyShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == keyShellId;
@@ -336,7 +367,7 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     auto* PChar = bot.entity();
     // A zone change has no inventory to take a pearl, and must not burn the 30 second gap.
     // The first tick back in a zone tries again, then SaveCharEquip keeps it across the next zone.
-    if ((shellId == 0 && keyShellId == 0 && jpShellId == 0 && windyShellId == 0 && haremShellId == 0) || PChar == nullptr || charZoning(PChar))
+    if ((shellId == 0 && keyShellId == 0 && jpShellId == 0 && windyShellId == 0 && haremShellId == 0 && sageShellId == 0) || PChar == nullptr || charZoning(PChar))
     {
         return;
     }
@@ -351,7 +382,11 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     const auto  windyName = windyLinkshell();
     const auto  haremName = haremLinkshell();
     std::string script;
-    const bool  wantWanderers = shellId != 0 && member(bot.charId) && PChar->PLinkshell1 == nullptr;
+    // A Sage wears the players' shell and no other group's: not Wanderers either.
+    const bool  sage          = sageBot(bot);
+    const auto  sageName      = sage ? playerLsName() : std::string{};
+    const bool  wantSage      = sage && sageShellId != 0 && !wearingId(PChar, sageShellId);
+    const bool  wantWanderers = shellId != 0 && member(bot.charId) && PChar->PLinkshell1 == nullptr && !sage;
     const bool  wantKey       = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
     const bool  wantJp        = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
     const bool  wantWindy     = windyBotsOn() && bot.windyBot && windyShellId != 0 && !wearingId(PChar, windyShellId);
@@ -375,6 +410,10 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     if (wantHarem && lettersOnly(haremName) && findPearl(PChar, haremShellId) == nullptr && ensureRoom(PChar, lua))
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, haremName);
+    }
+    if (wantSage && lettersOnly(sageName) && findPearl(PChar, sageShellId) == nullptr && ensureRoom(PChar, lua))
+    {
+        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, sageName);
     }
 
     // Players who asked for one. A JP bot hands out Yamato, a Famiglia bot Famiglia, a Harem bot VanadielsHarem, a key bot Keystone, anyone else Wanderers.
@@ -451,6 +490,12 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
         equipPearl(PChar, findPearl(PChar, haremShellId), wanderersOn ? 2 : 1);
+    }
+
+    // A Sage: slot 1 when it is free, otherwise slot 2 (a Wanderers pearl from before the flag stays where it is).
+    if (wantSage)
+    {
+        equipPearl(PChar, findPearl(PChar, sageShellId), PChar->PLinkshell1 == nullptr ? 1 : 2);
     }
 }
 

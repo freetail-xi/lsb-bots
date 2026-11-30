@@ -1019,6 +1019,8 @@ class BotModule : public CPPModule
         const auto split = bots::prepareSplit();
         bots::clearStaleState(split.port, split.split);
         pool_ = bots::loadPool();
+        // SG: before Harem and Keystone, which skip a Sage row. Off, nothing is read or flagged.
+        bots::flagSages(pool_);
         if (bots::haremOn())
         {
             bots::flagHarem(pool_);
@@ -1074,6 +1076,13 @@ class BotModule : public CPPModule
         bots::loadTradeData();
         bots::loadShopData();
         bots::warmFootReach();
+
+        // SG: the server module player_linkshell.lua asks this so a pool bot is not given the players' pearl.
+        lua.set_function("BotsIsPoolChar",
+                         [](const uint32 charId)
+                         {
+                             return bots::isPoolChar(charId);
+                         });
 
         // For the !bots and !rotatebots commands (bot_commands.lua).
         lua.set_function("BotsStatus",
@@ -1345,8 +1354,16 @@ class BotModule : public CPPModule
         const bool keys = bots::keyBotsOn();
         std::size_t plain = 0;
         std::array<std::size_t, 5> rows{};
+        // SG: Sages log in beside the pool cap, like a cohort, but stay side 0 for everything else.
+        const bool  sagesOn  = bots::sageBotsOn();
+        std::size_t sageRows = 0;
         for (const auto& entry : pool_)
         {
+            if (sagesOn && entry.sage)
+            {
+                ++sageRows;
+                continue;
+            }
             if (entry.cohort >= 2 && entry.cohort < rows.size() && !(entry.cohort == 4 && !bots::haremOn()))
             {
                 ++rows[entry.cohort];
@@ -1401,6 +1418,16 @@ class BotModule : public CPPModule
             return elsewhere >= cap ? 0 : cap - elsewhere;
         };
         sideTarget_[0] = wanted ? std::min<std::size_t>(bots::localOnlineCap(), plain) : 0;
+        std::size_t sagesHere = 0;
+        if (sagesOn)
+        {
+            sagesHere = static_cast<std::size_t>(std::ranges::count_if(online_, [](const bots::Bot& bot) { return bots::sageBot(bot); }));
+            // Counted in side 0 by countSides, so the pool target carries them and no pool bot is dropped for them.
+            if (wanted)
+            {
+                sideTarget_[0] += sagesHere;
+            }
+        }
         for (uint8 id = 1; id < rows.size(); ++id)
         {
             sideTarget_[id] = cohortGoal(id, rows[id]);
@@ -1454,7 +1481,7 @@ class BotModule : public CPPModule
             {
                 // A handoff just landed. Over the share, a free bot can wait.
                 const bool justArrived = bot.arrivedAt != timer::time_point{} && now - bot.arrivedAt < std::chrono::seconds(60);
-                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId);
+                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId) && !bots::sageBot(bot);
             };
             auto it = online_.rend();
             for (uint8 id = 0; id < on.size() && it == online_.rend(); ++id)
@@ -1477,6 +1504,15 @@ class BotModule : public CPPModule
             {
                 enqueueLogout(*it, LogoutWhy::OverCap, false, false);
             }
+        }
+
+        // SG: Sages are always on while a real player is: one login per LOGIN_INTERVAL until SAGE_BOTS_ONLINE.
+        // Split: only the map that serves Lower Jeuno logs them in, so each process does not fill its own five.
+        if (sagesOn && wanted && sagesHere < std::min<std::size_t>(bots::sageBotsOnline(), sageRows) && now >= nextSageLogin_ &&
+            (!bots::splitMode() || bots::zoneLocal(static_cast<xi::ZoneId>(245))))
+        {
+            nextSageLogin_ = now + std::chrono::seconds(settings::get<uint32>("bots.LOGIN_INTERVAL"));
+            loginSage();
         }
 
         for (const auto& row : bots::cohortRows())
@@ -2284,6 +2320,18 @@ class BotModule : public CPPModule
             return false;
         }
 
+        // SG: a full-helper Sage starts in a city, spread out. Under 75 it logs in like any pool bot and levels.
+        if (chosen.sage && bots::sageBotsOn())
+        {
+            if (const auto place = bots::sageLoginPlace(online_, chosen.level))
+            {
+                bots::placeAt(chosen.charId, *place);
+                ShowInfoFmt("bots: sage {} logs in at {}", chosen.name, zoneText(place->zone));
+                login(chosen);
+                return true;
+            }
+        }
+
         const auto soloBelow  = settings::get<uint32>("bots.SOLO_BELOW");
         // FRESH_START never places from the card level. A level under SOLO_BELOW still uses soloPlace below.
         const auto campChance = bots::freshStartOn() ? 0u : bots::settingOr<uint32>("bots.CAMP_CHANCE", 70);
@@ -2476,6 +2524,27 @@ class BotModule : public CPPModule
         return false;
     }
 
+    // SG: the next Sage who is not on yet, by name. placeAndLogin puts a level-75 one in a city no other Sage is in.
+    void loginSage()
+    {
+        std::vector<const bots::PoolEntry*> order;
+        for (const auto& entry : pool_)
+        {
+            if (entry.sage && available(entry))
+            {
+                order.push_back(&entry);
+            }
+        }
+        std::ranges::sort(order, [](const bots::PoolEntry* a, const bots::PoolEntry* b) { return a->name < b->name; });
+        for (const auto* entry : order)
+        {
+            if (placeAndLogin(*entry))
+            {
+                return;
+            }
+        }
+    }
+
     // Least-represented job first, so the online set stays mixed.
     // Citizens (lowest char ids) log in before anyone else, and never at a camp.
     void loginNext()
@@ -2621,7 +2690,7 @@ class BotModule : public CPPModule
         };
         for (const auto& entry : pool_)
         {
-            if (!available(entry) || citizens.contains(entry.charId) ||
+            if (!available(entry) || citizens.contains(entry.charId) || (entry.sage && bots::sageBotsOn()) ||
                 (entry.cohort >= 2 && !(entry.cohort == 4 && !bots::haremOn())) || (bots::keyBotsOn() && entry.keyBot))
             {
                 continue;
@@ -3945,7 +4014,7 @@ class BotModule : public CPPModule
 
         // Citizens, Yamato, and Famiglia stay up. Those two cohorts have no spare roster, so a session logout would leave the group short.
         const auto roster  = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-        const auto minutes = bot.citizen || bots::cohortStaysUp(roster) ? std::optional<uint32>{} : sessionMinutes();
+        const auto minutes = bot.citizen || bots::cohortStaysUp(roster) || bots::sageBot(bot) ? std::optional<uint32>{} : sessionMinutes();
         if (minutes)
         {
             bot.sessionEnds = timer::now() + std::chrono::minutes(*minutes);
@@ -4928,7 +4997,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             const auto roster = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
+            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !bots::sageBot(bot) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
             {
                 free.push_back(&bot);
             }
@@ -5012,6 +5081,7 @@ class BotModule : public CPPModule
     timer::time_point             nextPresenceCheck_{};
     timer::time_point             lastRealPlayer_{};
     timer::time_point             nextLogin_{};
+    timer::time_point             nextSageLogin_{}; // SG
     timer::time_point             nextLogout_{};
     timer::time_point             nextRotate_{};
     timer::time_point             nextBalance_{};
