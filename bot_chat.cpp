@@ -3457,7 +3457,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                                : fmt::format("Start a conversation in party chat about {}.", topics[which]));
         }
         // A level-75 Sage is not looking for a party; it answers the Waypoint shell instead.
-        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot))
+        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot) && PChar->GetMLevel() >= 10)
         {
             bot.nextChatter = tick + jitter(shoutMinutes);
 

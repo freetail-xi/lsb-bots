@@ -299,6 +299,55 @@ auto wearsCohortShell(const CCharEntity* PChar, const uint8 cohort) -> bool
     }
 }
 
+// The leader of each endgame shell (Keystone, Yamato, Famiglia, the Harem) also wears the players' shell,
+// so players can reach the groups. The highest-level member of the roster, then the oldest character,
+// so the pick does not move with who is online. Only while SAGE_BOTS has the players' shell open.
+std::set<uint32> gShellLeaders;
+std::array<std::string, 5> gShellLeaderNames;
+
+void noteShellLeaders(const std::vector<PoolEntry>& pool)
+{
+    gShellLeaders.clear();
+    gShellLeaderNames = {};
+    if (!sageBotsOn())
+    {
+        return;
+    }
+    std::array<const PoolEntry*, 5> best{};
+    for (const auto& entry : pool)
+    {
+        const uint8 group = entry.keyBot ? 1 : entry.cohort;
+        if (entry.charId == 0 || group == 0 || group >= best.size() || entry.sage)
+        {
+            continue;
+        }
+        const auto* now = best[group];
+        if (now == nullptr || entry.level > now->level || (entry.level == now->level && entry.charId < now->charId))
+        {
+            best[group] = &entry;
+        }
+    }
+    for (uint8 group = 1; group < best.size(); ++group)
+    {
+        if (best[group] != nullptr)
+        {
+            gShellLeaders.insert(best[group]->charId);
+            gShellLeaderNames[group] = best[group]->name;
+            ShowInfoFmt("bots: {} leads {} in {}", best[group]->name, cohortWord(group) != nullptr ? cohortWord(group) : "keystone", playerLsName());
+        }
+    }
+}
+
+auto shellLeaderName(const uint8 group) -> std::string
+{
+    return sageBotsOn() && group < gShellLeaderNames.size() ? gShellLeaderNames[group] : std::string{};
+}
+
+auto shellLeader(const uint32 charId) -> bool
+{
+    return sageBotsOn() && gShellLeaders.contains(charId);
+}
+
 auto playerShellKind(const CCharEntity* PChar) -> uint8
 {
     if (PChar == nullptr || sageShellId == 0)
@@ -384,8 +433,9 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     std::string script;
     // A Sage wears the players' shell and no other group's: not Wanderers either.
     const bool  sage          = sageBot(bot);
-    const auto  sageName      = sage ? playerLsName() : std::string{};
-    const bool  wantSage      = sage && sageShellId != 0 && !wearingId(PChar, sageShellId);
+    const auto  sageName      = sage || shellLeader(bot.charId) ? playerLsName() : std::string{};
+    const bool  lead          = !sage && shellLeader(bot.charId);
+    const bool  wantSage      = (sage || lead) && sageShellId != 0 && !wearingId(PChar, sageShellId);
     const bool  wantWanderers = shellId != 0 && member(bot.charId) && PChar->PLinkshell1 == nullptr && !sage;
     const bool  wantKey       = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
     const bool  wantJp        = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
@@ -493,7 +543,12 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     }
 
     // A Sage: slot 1 when it is free, otherwise slot 2 (a Wanderers pearl from before the flag stays where it is).
-    if (wantSage)
+    // A shell leader keeps its own group's pearl and takes whichever slot is free; with both taken it waits.
+    if (wantSage && sage)
+    {
+        equipPearl(PChar, findPearl(PChar, sageShellId), PChar->PLinkshell1 == nullptr ? 1 : 2);
+    }
+    else if (wantSage && (PChar->PLinkshell1 == nullptr || PChar->PLinkshell2 == nullptr))
     {
         equipPearl(PChar, findPearl(PChar, sageShellId), PChar->PLinkshell1 == nullptr ? 1 : 2);
     }

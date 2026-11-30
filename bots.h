@@ -2942,6 +2942,9 @@ void registerSageChar(uint32 charId);
 auto isSageChar(uint32 charId) -> bool;          // flagged this start; true even while SAGE_BOTS is off
 auto sageBot(const Bot& bot) -> bool;            // SAGE_BOTS on and this bot is a Sage
 auto sageCity(xi::ZoneId zone) -> bool;          // one of the Sage login cities
+void noteShellLeaders(const std::vector<PoolEntry>& pool); // each endgame shell's leader, who also wears the players' shell
+auto shellLeader(uint32 charId) -> bool;
+auto shellLeaderName(uint8 group) -> std::string; // 1 Keystone, 2 Yamato, 3 Famiglia, 4 Harem; empty when none
 auto sageFull(const Bot& bot) -> bool;           // a Sage at 75: a helper, kept out of pool parties and the party meet
 auto sageLoginPlace(const std::vector<Bot>& online, uint8 level) -> std::optional<Place>; // a city no other Sage stands in; empty below 75
 void noteSageChat(std::vector<Bot>& online);     // the players' linkshell and tells to a Sage. Taken lines leave bot.heard

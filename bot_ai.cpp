@@ -1117,6 +1117,84 @@ enum class PathTry : uint8
     Deferred, // budget spent; the current path was not cleared
 };
 
+// A long walk goes through one waypoint of the bot's own first: beside the halfway point, 4-12 yalms to the
+// left or right of the straight line, fixed per bot and snapped to the navmesh. Bots heading the same way
+// used to share the exact shortest path and walk it single file. Two helpers on one call mostly take opposite sides.
+struct Via
+{
+    position_t goal{};
+    position_t at{};
+    bool       done{};
+};
+std::unordered_map<uint32, Via> gVia;
+constexpr float kViaFrom = 50.0f;
+
+auto viaFor(CCharEntity* PChar, const position_t& goal) -> std::optional<position_t>
+{
+    const auto here = PChar->loc.p;
+    const auto far  = distance(here, goal);
+    if (far < kViaFrom)
+    {
+        gVia.erase(PChar->id);
+        return std::nullopt;
+    }
+    auto& via = gVia[PChar->id];
+    if (via.goal.x != goal.x || via.goal.z != goal.z)
+    {
+        if (distance(via.goal, goal) > 8.0f || (via.at.x == 0.0f && via.at.z == 0.0f))
+        {
+            via       = Via{};
+            via.goal  = goal;
+            auto* mesh = navMeshOf(PChar);
+            const float dx = goal.x - here.x;
+            const float dz = goal.z - here.z;
+            const float len = std::sqrt(dx * dx + dz * dz);
+            if (mesh == nullptr || len < 1.0f)
+            {
+                via.done = true;
+                return std::nullopt;
+            }
+            const uint32 hash = PChar->id * 2654435761u;
+            const float  side = (hash & 1u) != 0 ? 1.0f : -1.0f;
+            const float  size = std::min(4.0f + static_cast<float>((hash >> 1) % 9), far * 0.15f);
+            position_t   mid  = here;
+            mid.x = here.x + dx * 0.5f + (dz / len) * side * size;
+            mid.z = here.z + dz * 0.5f - (dx / len) * side * size;
+            mid.y = (here.y + goal.y) * 0.5f;
+            const auto near = navClosest(mesh, mid);
+            if (near.later)
+            {
+                gVia.erase(PChar->id); // the mesh query waits; plan the via on a later call
+                return std::nullopt;
+            }
+            if (!near.point || !charsPosOk(*near.point) || distance(*near.point, mid) > 6.0f)
+            {
+                via.done = true;
+                return std::nullopt;
+            }
+            via.at = *near.point;
+        }
+        via.goal = goal;
+    }
+    if (via.done)
+    {
+        return std::nullopt;
+    }
+    if (distance(here, via.at) < 4.0f)
+    {
+        via.done = true;
+        return std::nullopt;
+    }
+    return via.at;
+}
+
+// The walk's current destination is this bot's own via point for the goal, not a stale path.
+auto viaHeading(const uint32 charId, const position_t& destination) -> bool
+{
+    const auto it = gVia.find(charId);
+    return it != gVia.end() && !it->second.done && distance(it->second.at, destination) < 3.0f;
+}
+
 // A path to pos, or else to the nearest point on the navmesh to it: a spot worked out from angles can be inside a wall.
 // Deferred does not call PathTo: that would clear the path the bot is already walking.
 auto pathNear(CCharEntity* PChar, const position_t& pos, const float within) -> PathTry
@@ -1133,6 +1211,15 @@ auto pathNear(CCharEntity* PChar, const position_t& pos, const float within) -> 
         const bool         found = within > 0.0f ? path.PathAround(to, within, PATHFLAG_RUN) : path.PathTo(to, PATHFLAG_RUN);
         return found ? PathTry::Found : PathTry::Miss;
     };
+    if (const auto via = viaFor(PChar, pos))
+    {
+        const auto tried = start(*via);
+        if (tried != PathTry::Miss)
+        {
+            return tried;
+        }
+        gVia[PChar->id].done = true;
+    }
     if (const auto tried = start(pos); tried != PathTry::Miss)
     {
         return tried;
@@ -6448,7 +6535,8 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
         weights.gather /= 2;
         weights.fish /= 2;
         weights.craft /= 2;
-        weights.seeking = std::max(8, weights.seeking / 2);
+        // Parties gather from 10 (Selbina, the Dunes). A level-5 seeker stood at a field spot shouting LFP.
+        weights.seeking = 0;
     }
     else if (!freeSoloCamp(PChar, level, gaps.first, gaps.second))
     {
@@ -9853,7 +9941,7 @@ auto moveToward(CCharEntity* PChar, const position_t& pos, const float within, c
     if (distance(PChar->loc.p, pos) > within)
     {
         const bool route = routeActive(PChar->id);
-        const bool need  = !path.IsFollowingPath() || distance(path.GetDestination(), pos) > within;
+        const bool need  = !path.IsFollowingPath() || (distance(path.GetDestination(), pos) > within && !viaHeading(PChar->id, path.GetDestination()));
         const bool query = need && (!route || meshDue(PChar->id, tick));
         if (query)
         {

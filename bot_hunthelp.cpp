@@ -912,11 +912,20 @@ struct Camp
     uint32     fight{};
     bool       have{};
     bool       blocked{};
+    bool       nm{};       // camp.fight is the NM itself
+    float      fightAway{}; // camp.fight's distance from the player
 };
 
-auto survey(const Help& help, const CCharEntity* self, const CCharEntity* caller) -> Camp
+// Two helpers on one NM camp: the lead stays by the player and takes what spawns within this of them; the
+// other takes the placeholders further out (owner idea, 2026-11-29).
+constexpr float kGuardNear = 15.0f;
+
+auto survey(const Help& help, const CCharEntity* self, const CCharEntity* caller, const float minAway = 0.0f) -> Camp
 {
     Camp camp;
+    uint32     farFight = 0;
+    float      farDist  = std::numeric_limits<float>::max();
+    position_t farPos{};
     auto* zone = zoneutils::GetZone(static_cast<xi::ZoneId>(help.zone));
     if (zone == nullptr)
     {
@@ -998,13 +1007,21 @@ auto survey(const Help& help, const CCharEntity* self, const CCharEntity* caller
             return;
         }
         const float away = caller != nullptr && caller->loc.zone != nullptr ? distance(caller->loc.p, mob->loc.p) : 0.0f;
+        if (!isNm && minAway > 0.0f && away >= minAway && away < farDist && spotReal(mob->loc.p))
+        {
+            farFight = mob->id;
+            farDist  = away;
+            farPos   = mob->loc.p;
+        }
         // The NM always wins; among placeholders, the one nearest the player.
         if (isNm || (!fightNm && (camp.fight == 0 || away < fightDist)))
         {
-            camp.fight   = mob->id;
-            camp.blocked = false;
-            fightDist    = away;
-            fightNm      = fightNm || isNm;
+            camp.fight     = mob->id;
+            camp.blocked   = false;
+            camp.nm        = camp.nm || isNm;
+            camp.fightAway = away;
+            fightDist      = away;
+            fightNm        = fightNm || isNm;
             if (spotReal(mob->loc.p))
             {
                 camp.pos  = mob->loc.p;
@@ -1012,6 +1029,15 @@ auto survey(const Help& help, const CCharEntity* self, const CCharEntity* caller
             }
         }
     });
+    // The far helper: the nearest placeholder past the guard's ring, when there is one. The NM still wins.
+    if (minAway > 0.0f && !camp.nm && farFight != 0)
+    {
+        camp.fight     = farFight;
+        camp.fightAway = farDist;
+        camp.pos       = farPos;
+        camp.have      = true;
+        camp.blocked   = false;
+    }
     return camp;
 }
 
@@ -1544,7 +1570,11 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         return;
     }
 
-    const auto camp = survey(help, PChar, player);
+    // Two helpers on one camp split it: the lead guards the player, the other works the far placeholders.
+    const auto helpers = std::ranges::count_if(gHelp, [&](const auto& row) { return row.second.playerId == help.playerId && !row.second.follow; });
+    const bool pair    = helpers >= 2;
+    const bool guard   = pair && help.lead;
+    const auto camp    = survey(help, PChar, player, pair && !help.lead ? kGuardNear : 0.0f);
     if (together && player->PAI != nullptr && player->PAI->IsEngaged() && player->loc.zone != nullptr && player->getZone() == PChar->getZone())
     {
         if (auto* mob = dynamic_cast<CMobEntity*>(player->GetBattleTarget()); liveMob(mob) && !otherCamper(PChar, mob, player))
@@ -1552,6 +1582,24 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
             bot.focusTarget = mob->id;
             return;
         }
+    }
+    if (guard && together && player->loc.zone != nullptr && PChar->loc.zone != nullptr && player->getZone() == PChar->getZone() &&
+        player->getZone() == static_cast<xi::ZoneId>(help.zone))
+    {
+        if (camp.fight != 0 && !camp.blocked && (camp.nm || camp.fightAway <= kGuardNear))
+        {
+            bot.focusTarget = camp.fight;
+            return;
+        }
+        if (PChar->PAI->IsEngaged())
+        {
+            return; // a mob on the guard: the ordinary fight finishes it
+        }
+        if (distance(PChar->loc.p, player->loc.p) > 6.0f)
+        {
+            walkTo(PChar, player->loc.p, 4.0f, timer::now(), "hunt help", &bot, &packets);
+        }
+        return;
     }
     const auto walkZone = [&](const position_t& at) -> void
     {

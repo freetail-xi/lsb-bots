@@ -165,33 +165,32 @@ auto findMobs(King& king, bool& up) -> void
     {
         return;
     }
-    if (!mobTargetsReady(zone))
-    {
-        snapshotMobs(zone, [](CMobEntity*) {});
-    }
+    // Every mob entity in the zone, spawned or not. The bots' snapshot only lists mobs that are out, so a king
+    // that was down had no drop list and "reserve Ridill" always answered "can't check that drop list".
     const auto nq = fold(king.name);
     const auto hq = fold(king.hqName);
     std::set<uint32> lists;
-    for (auto* mob : zoneMobList(zone))
-    {
-        if (mob == nullptr)
+    zone->ForEachMob(
+        [&](CMobEntity* mob)
         {
-            continue;
-        }
-        const auto name = fold(mob->getName());
-        if (name != nq && (hq.empty() || name != hq))
-        {
-            continue;
-        }
-        if (mob->isAlive() && mob->status != xi::Status::Disappear)
-        {
-            up = true;
-        }
-        if (king.drops.empty() && mob->m_DropID != 0)
-        {
-            lists.insert(mob->m_DropID);
-        }
-    }
+            if (mob == nullptr)
+            {
+                return;
+            }
+            const auto name = fold(mob->getName());
+            if (name != nq && (hq.empty() || name != hq))
+            {
+                return;
+            }
+            if (mob->status != xi::Status::Disappear && mob->PAI != nullptr && mob->isAlive())
+            {
+                up = true;
+            }
+            if (king.drops.empty() && mob->m_DropID != 0)
+            {
+                lists.insert(mob->m_DropID);
+            }
+        });
     for (const auto id : lists)
     {
         const auto* list = itemutils::GetDropList(static_cast<uint16>(id));

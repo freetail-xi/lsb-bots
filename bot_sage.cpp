@@ -251,6 +251,40 @@ auto answerFor(const std::string& line) -> std::string
             }
         }
     }
+    // The endgame groups, with the leader each one keeps in this shell.
+    const auto lead = [](const uint8 group) -> std::string
+    {
+        const auto name = shellLeaderName(group);
+        return name.empty() ? std::string{} : fmt::format(" (ask {})", name);
+    };
+    if (has(line, "keystone"))
+    {
+        return fmt::format("Keystone is a Bastok endgame group: Dynamis, Sky and Sea{}", lead(1));
+    }
+    if (has(line, "yamato"))
+    {
+        return fmt::format("Yamato is a Japanese-speaking endgame group from San d'Oria: Dynamis, Sky and Sea, Japanese only{}", lead(2));
+    }
+    if (has(line, "famiglia"))
+    {
+        return fmt::format("Famiglia is a Windurst endgame group: Dynamis, Sky and Sea{}", lead(3));
+    }
+    if (has(line, "harem") || has(line, "hnm") || has(line, "fafnir") || has(line, "behemoth") || has(line, "adamantoise"))
+    {
+        return fmt::format("Vana'diel's Harem camps the HNM kings out of Jeuno. tell one 'tell me when Fafnir's up' or 'reserve <item>'{}", lead(4));
+    }
+    if (has(line, "endgame") || has(line, "dynamis") || has(line, "linkshells") || has(line, "groups"))
+    {
+        return "the endgame groups: Keystone (Bastok), Yamato (San d'Oria, Japanese only), Famiglia (Windurst) and Vana'diel's Harem (Jeuno, HNM kings). "
+               "their leaders are in this shell";
+    }
+    // What this shell is, and what a Sage does.
+    if (has(line, "linkshell") || word(line, "ls") || has(line, "shell") || has(line, "waypoint") || has(line, "what do you do") ||
+        has(line, "what is this") || has(line, "what's this") || has(line, "whats this") || has(line, "who are you"))
+    {
+        return "Waypoint is the players' help shell. ask about camps for your level, subjobs, the chocobo license or the airship pass, "
+               "or ask for help with a quest, mission, escort or NM and a Sage will come. the endgame group leaders are here too";
+    }
     return {};
 }
 
@@ -716,7 +750,8 @@ void noteSageChat(std::vector<Bot>& online)
             continue;
         }
         const bool sage = sageBot(bot);
-        const auto worn = sage ? playerShellKind(bot.entity()) : uint8{ 0 };
+        const bool lead = !sage && shellLeader(bot.charId);
+        const auto worn = sage || lead ? playerShellKind(bot.entity()) : uint8{ 0 };
         std::erase_if(bot.heard, [&](const Heard& heard)
         {
             // Every shell line leaves a Sage's chat queue: the Sage answer above is the only reply in the players'
@@ -724,6 +759,11 @@ void noteSageChat(std::vector<Bot>& online)
             if (sage && shellKindMatches(heard.kind, worn))
             {
                 return true;
+            }
+            // A group leader in the players' shell listens; it answers only a line that names it.
+            if (lead && shellKindMatches(heard.kind, worn))
+            {
+                return lowerCase(heard.text).find(lowerCase(bot.name)) == std::string::npos;
             }
             if (heard.kind == MESSAGE_TELL)
             {

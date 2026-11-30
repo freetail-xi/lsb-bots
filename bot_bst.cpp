@@ -933,6 +933,12 @@ auto bstSoloer(const CCharEntity* PChar) -> bool
     {
         return false;
     }
+    // A Sage helps players: it joins the helper party and is not walked off to a solo camp. Fatira (BST 75)
+    // declined Bokuza's invite on a Leaping Lizzy help and soloed in South Gustaberg instead.
+    if (sageBotsOn() && isSageChar(PChar->id))
+    {
+        return false;
+    }
     const auto job = static_cast<uint8>(xi::Job::BST);
     return (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;
 }

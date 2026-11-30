@@ -1032,6 +1032,7 @@ class BotModule : public CPPModule
             bots::flagKeyBots(pool_);
         }
         bots::ensureLinkshell();
+        bots::noteShellLeaders(pool_);
 
         std::array<std::size_t, 5> flagged{};
         poolAt_.clear();
@@ -1485,7 +1486,7 @@ class BotModule : public CPPModule
             {
                 // A handoff just landed. Over the share, a free bot can wait.
                 const bool justArrived = bot.arrivedAt != timer::time_point{} && now - bot.arrivedAt < std::chrono::seconds(60);
-                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId) && !bots::sageBot(bot) && !bots::pilotNamed(bot.name);
+                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId) && !bots::sageBot(bot) && !bots::pilotNamed(bot.name) && !bots::shellLeader(bot.charId);
             };
             auto it = online_.rend();
             for (uint8 id = 0; id < on.size() && it == online_.rend(); ++id)
@@ -1529,6 +1530,20 @@ class BotModule : public CPPModule
                 if (entry.charId != 0 && bots::pilotNamed(entry.name) && available(entry) && placeAndLogin(entry))
                 {
                     ShowInfoFmt("bots: pilot {} logs in", entry.name);
+                    break;
+                }
+            }
+        }
+
+        // SG: each endgame shell's leader is in the players' shell, so it stays on too. Its own cohort placement.
+        if (bots::sageBotsOn() && wanted && now >= nextLeaderLogin_)
+        {
+            nextLeaderLogin_ = now + std::chrono::seconds(settings::get<uint32>("bots.LOGIN_INTERVAL"));
+            for (const auto& entry : pool_)
+            {
+                if (entry.charId != 0 && bots::shellLeader(entry.charId) && available(entry) && placeAndLogin(entry))
+                {
+                    ShowInfoFmt("bots: shell leader {} logs in", entry.name);
                     break;
                 }
             }
@@ -2883,7 +2898,8 @@ class BotModule : public CPPModule
         const bool activeEverywhere = settings::get<bool>("bots.ACTIVE_EVERYWHERE");
         const auto soloBelow        = settings::get<uint32>("bots.SOLO_BELOW");
 
-        const auto leveling = [&](const auto level) { return soloBelow > 0 && static_cast<uint32>(level) < soloBelow; };
+        // Owner rule: no bot parties (and no LFP) under 10. SOLO_BELOW can only raise that floor.
+        const auto leveling = [&](const auto level) { return static_cast<uint32>(level) < std::max<uint32>(soloBelow, 10); };
         const auto idle     = [](const bots::Bot& bot)
         {
             auto* PChar = bot.entity();
@@ -4037,7 +4053,7 @@ class BotModule : public CPPModule
 
         // Citizens, Yamato, and Famiglia stay up. Those two cohorts have no spare roster, so a session logout would leave the group short.
         const auto roster  = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-        const auto minutes = bot.citizen || bots::cohortStaysUp(roster) || bots::sageBot(bot) || bots::pilotNamed(bot.name) ? std::optional<uint32>{} : sessionMinutes();
+        const auto minutes = bot.citizen || bots::cohortStaysUp(roster) || bots::sageBot(bot) || bots::pilotNamed(bot.name) || bots::shellLeader(bot.charId) ? std::optional<uint32>{} : sessionMinutes();
         if (minutes)
         {
             bot.sessionEnds = timer::now() + std::chrono::minutes(*minutes);
@@ -5056,7 +5072,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             const auto roster = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !bots::sageBot(bot) && !bots::pilotNamed(bot.name) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
+            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !bots::sageBot(bot) && !bots::pilotNamed(bot.name) && !bots::shellLeader(bot.charId) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
             {
                 free.push_back(&bot);
             }
@@ -5142,6 +5158,7 @@ class BotModule : public CPPModule
     timer::time_point             nextLogin_{};
     timer::time_point             nextSageLogin_{}; // SG
     timer::time_point             nextPilotLogin_{}; // OP
+    timer::time_point             nextLeaderLogin_{}; // SG shell leaders
     timer::time_point             nextLogout_{};
     timer::time_point             nextRotate_{};
     timer::time_point             nextBalance_{};
