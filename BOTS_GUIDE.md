@@ -83,6 +83,20 @@ None of these counts are part of `MAX_ONLINE`. On a split, each group logs in on
 | `HAREM_LINKSHELL` | VanadielsHarem | | Pearl every Harem bot wears. Letters only. Empty turns that shell off. | That pearl. | `HAREM`. |
 | `HAREM_HOME` | jeuno | | Where idle Harem members gather. `jeuno`, `bastok`, `sandoria`, or `windurst`. | They meet in Lower Jeuno when this is jeuno. | `HAREM`. |
 
+### The Sages
+
+The Sages are a few ordinary pool rows (`key_bot` 0) with `bot_pool.sage` set. They wear the players' linkshell (`PLAYER_LS_NAME`) and no group's pearl, and they stay online. They are filled once at start from level-75 cards of helper jobs: White Mage, Red Mage, Thief, Paladin, Bard and Ninja, one of each in turn. Fresh start wipes them like any bot. Under 75 they level the player way and still answer questions. A Sage helps only at or above your level, and the NM's. Below that it says it is too low. A level-75 Sage logs in in a city where no other Sage is standing. The rest of the time it plays like any pool bot.
+
+In that shell, or by tell, one Sage answers a plain game question in one short line: chocobo stables and the license, the subjob quests, the airship pass, and where to level at a given level, from the bots' own camp table. Anything else gets "not sure, try bg-wiki". A help request ("can someone help me camp Leaping Lizzy", "help with the Ruby quest", "need help with Bastok 2-3", "escort me to Jeuno") goes through `HUNT_HELP`'s flow. Up to two free Sages say they will come, invite you, and walk there. An NM is a camp, and you get the drop. A quest, a mission or an escort means they walk with you and fight what you fight. They do not talk to NPCs or trade quest items for you. If nobody is free, one Sage says "all busy right now, try again in a bit", once. They leave when you say thanks or done, when you leave the party, or after 2 hours. `HUNT_HELP` itself can stay off.
+
+The players' pearl comes from the server module `player_linkshell.lua`. It has its own switch, `PLAYER_LS`, which is off by default. The shell comes from the one-time SQL `2026-11-29_player_linkshell.sql`. Pool bots never get the pearl from the module.
+
+| Switch | Default | Fresh start | What it does | What a player notices | What it needs |
+| --- | --- | --- | --- | --- | --- |
+| `SAGE_BOTS` | false | Wiped like the rest. They level toward their card | Flags up to `SAGE_BOTS_ONLINE` helper-job pool rows as Sages, keeps them online and in the players' shell, and has them answer there and by tell. False: none is flagged, none answers. | Short answers in the shell, and one or two bots who come to help when asked. | `PLAYER_LS_NAME`. The pearl on real players needs the server module's `PLAYER_LS`. |
+| `SAGE_BOTS_ONLINE` | 5 | | How many Sages stay online, 4 to 6. They do not count toward `MAX_ONLINE`, `MAP_CAP`, or the cohort caps. | That many Sages in the shell. | `SAGE_BOTS`, and that many level-75 helper cards in the pool. |
+| `PLAYER_LS_NAME` | Waypoint | | The players' linkshell. Letters only. The bot module makes it if the SQL has not, and the Sages wear it. | The Waypoint pearl. | `SAGE_BOTS` for the bots. The server module reads the same name. |
+
 ### Talking
 
 Chat is optional. Bots still play with `CHAT_ENABLED` false. Personalities live on the pool row. A hosted chat service needs its own address and a key. Keep the key in the private settings file.

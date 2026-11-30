@@ -1,0 +1,103 @@
+{
+  "name": "sage-bots",
+  "note": "Before the run: SAGE_BOTS on, SAGE_BOTS_ONLINE 5, PLAYER_LS_NAME 'Waypoint', PLAYER_LS true (bots.lua or the module), FRESH_START off, and at least two level-75 pool rows whose card is WHM, RDM, THF, PLD, BRD or NIN. The SQL 2026-11-29_player_linkshell.sql has been run and player_linkshell.lua is listed in modules/init.txt. The tester logs in as a level 10 or higher real character in South Gustaberg (Leaping Lizzy, Rock Lizard placeholders) with no party and nothing in linkshell slot 2. HUNT_HELP may stay off. server_log needs config.json server_log_cmd (left for the manager).",
+  "vars": { "me": "Tester" },
+  "steps": [
+    {
+      "name": "the sages are flagged and the shell is open",
+      "do": "server_log",
+      "expect": "bots: linkshell Waypoint is id [0-9]+",
+      "timeout": 120,
+      "on_fail": "stop"
+    },
+    {
+      "name": "a sage logs in in a city",
+      "do": "server_log",
+      "expect": "bots: sage .+ logs in at .+",
+      "timeout": 300,
+      "on_fail": "continue"
+    },
+    {
+      "name": "the real character gets the Waypoint pearl at login",
+      "do": "server_log",
+      "expect": "\\[player_linkshell\\] {me} gets a Waypoint pearl",
+      "timeout": 60,
+      "on_fail": "continue"
+    },
+    { "do": "sleep", "seconds": 60 },
+    {
+      "name": "a plain question in the shell",
+      "do": "run",
+      "line": "/l how do I get my subjob?"
+    },
+    {
+      "name": "one sage answers the subjob question",
+      "do": "wait_chat",
+      "channel": "linkshell",
+      "expect": "subjob at level 18: The Old Lady from Vera in Mhaura, or Elder Memories from Isacio in Selbina",
+      "timeout": 30,
+      "on_fail": "continue"
+    },
+    {
+      "name": "an uncovered question",
+      "do": "run",
+      "line": "/l where is the best place to fish?"
+    },
+    {
+      "name": "not covered: bg-wiki",
+      "do": "wait_chat",
+      "channel": "linkshell",
+      "expect": "not sure, try bg-wiki",
+      "timeout": 30,
+      "on_fail": "continue"
+    },
+    {
+      "name": "ask for help camping Leaping Lizzy in the shell",
+      "do": "run",
+      "line": "/l can someone help me camp Leaping Lizzy"
+    },
+    {
+      "name": "one sage takes it",
+      "do": "wait_chat",
+      "channel": "linkshell",
+      "expect": "I can help with Leaping Lizzy, inviting you",
+      "timeout": 30,
+      "on_fail": "stop"
+    },
+    {
+      "name": "the log names the sage",
+      "do": "server_log",
+      "expect": "bots: sage .+ helps {me} with Leaping Lizzy",
+      "timeout": 30,
+      "on_fail": "continue"
+    },
+    {
+      "name": "the lead sage invites",
+      "do": "wait_event",
+      "type": "party_invite",
+      "timeout": 120,
+      "on_fail": "stop"
+    },
+    { "do": "accept_invite" },
+    {
+      "name": "the sage walks to the Lizzy camp (no teleport: a route line, not a zone set)",
+      "do": "server_log",
+      "expect": "bots: .+ (route|walks|rides|takes).+",
+      "timeout": 1200,
+      "on_fail": "continue"
+    },
+    { "do": "screenshot", "name": "sage-fights-rock-lizard-at-lizzy-camp" },
+    {
+      "name": "thanks ends it",
+      "do": "run",
+      "line": "/p thanks!"
+    },
+    {
+      "name": "the sage says goodbye and leaves",
+      "do": "server_log",
+      "expect": "bots: .+ stops helping {me} \\(thanks\\)",
+      "timeout": 60,
+      "on_fail": "continue"
+    }
+  ]
+}

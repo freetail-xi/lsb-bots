@@ -1939,6 +1939,8 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 {
     tickprof::Span chat(tickprof::Part::Chat);
     // Before the chat switch. A help shout is a request even when bots are not chatting.
+    // The Sages read the players' linkshell and their tells first, so HH does not answer a tell to a Sage.
+    noteSageChat(online);
     noteHuntChat(online);
     if (!settings::get<bool>("bots.CHAT_ENABLED"))
     {
@@ -3842,6 +3844,21 @@ auto linkshellSay(const Bot& bot, const std::string& text) -> bool
     std::lock_guard lock(shared.mutex);
     shared.replies.push_back({ bot.charId, kind, {}, text, timer::now(), false, true });
     return true;
+}
+
+// A fixed linkshell line (SG). The kind is the slot the bot wears that shell in. Quiet-down still holds.
+void shellSay(const Bot& bot, const uint8 kind, const std::string& text)
+{
+    if (text.empty() || (kind != MESSAGE_LINKSHELL && kind != MESSAGE_LINKSHELL2))
+    {
+        return;
+    }
+    if (const auto quiet = quietUntil.find(bot.charId); quiet != quietUntil.end() && timer::now() < quiet->second)
+    {
+        return;
+    }
+    std::lock_guard lock(shared.mutex);
+    shared.replies.push_back({ bot.charId, kind, {}, text, timer::now(), false, true });
 }
 
 // A fixed /say. say() logs it. Quiet-down still holds. False when it was not queued.

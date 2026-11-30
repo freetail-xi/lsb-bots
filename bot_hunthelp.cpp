@@ -41,6 +41,7 @@ namespace
 {
 
 constexpr auto kHelpFor = std::chrono::minutes(90);
+constexpr auto kSageFor = std::chrono::hours(2); // SG: a Sage leaves after 2 hours
 constexpr float kTogether = 40.0f;
 constexpr float kEngage  = 25.0f;
 
@@ -74,6 +75,8 @@ struct Help
     bool              joined{};
     bool              fullSaid{};
     bool              bye{};
+    bool              sage{};   // SG: a Sage's row. It runs while SAGE_BOTS is on, whatever HUNT_HELP says
+    bool              follow{}; // SG: walk with the player and fight their target (quest, mission, escort), no camp
     timer::time_point askedAt{};
     timer::time_point routeAfter{};
     uint32            brought[2]{};
@@ -95,6 +98,12 @@ std::unordered_map<uint32, Help>             gHelp;
 std::unordered_map<uint32, Pending>          gPending;
 std::unordered_map<std::string, timer::time_point> gSorry;
 std::unordered_map<std::string, timer::time_point> gAskedModel;
+
+// HH rows run under HUNT_HELP. A Sage's row runs under SAGE_BOTS.
+auto helpOn(const Help& help) -> bool
+{
+    return help.sage ? sageBotsOn() : huntHelpOn();
+}
 
 auto fold(std::string_view text) -> std::string
 {
@@ -705,7 +714,8 @@ auto startHelp(std::vector<Bot>& online, CCharEntity* player, const uint8 kind, 
             help.bandLo   = target.bandLo;
             help.bandHi   = target.bandHi;
             help.lottery  = target.lottery;
-            help.until    = timer::now() + kHelpFor;
+            help.follow   = false;
+            help.until    = timer::now() + (help.sage ? kSageFor : kHelpFor);
         }
         return;
     }
@@ -1005,7 +1015,269 @@ auto survey(const Help& help, const CCharEntity* self, const CCharEntity* caller
     return camp;
 }
 
+// SG: a quest, a mission, or an escort. Walk with the player and fight what they fight; no camp, no NPC trade.
+auto followHelp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* player, Help& help, const bool together) -> void
+{
+    if (player->loc.zone == nullptr || PChar->loc.zone == nullptr || charZoning(player))
+    {
+        return;
+    }
+    const bool here = player->getZone() == PChar->getZone();
+    if (together && here && player->PAI != nullptr && player->PAI->IsEngaged())
+    {
+        if (auto* mob = dynamic_cast<CMobEntity*>(player->GetBattleTarget()); liveMob(mob) && !otherCamper(PChar, mob, player))
+        {
+            bot.focusTarget = mob->id;
+            return;
+        }
+    }
+    if (!here)
+    {
+        if (help.routeAfter != timer::time_point{} && timer::now() < help.routeAfter)
+        {
+            return;
+        }
+        if (routeToZone(PChar, player->getZone(), timer::now(), "hunt help", &bot, &packets, player->loc.p) == RouteMove::Failed)
+        {
+            help.routeAfter = timer::now() + std::chrono::seconds(60);
+        }
+        return;
+    }
+    if (routeNamed(PChar->id, "hunt help"))
+    {
+        endRoute(PChar->id);
+    }
+    bot.focusTarget = 0;
+    if (distance(PChar->loc.p, player->loc.p) > 8.0f)
+    {
+        walkTo(PChar, player->loc.p, 5.0f, timer::now(), "hunt help", &bot, &packets);
+    }
+}
+
+// SG: HH's free test without the zone and level parts. A Sage answers the shell from anywhere.
+auto sageFree(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    if (bot.leaving || PChar == nullptr || PChar->PAI == nullptr || PChar->isDead() || charZoning(PChar) || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (PChar->status != xi::Status::Normal || PChar->isInEvent() || PChar->PBattlefield != nullptr)
+    {
+        return false;
+    }
+    if (eventPlace(PChar->getZone()) || bot.mission || bot.hourglass || realInParty(PChar))
+    {
+        return false;
+    }
+    if (PChar->PAI->IsEngaged())
+    {
+        if (const auto* current = PChar->GetBattleTarget(); current != nullptr && !current->isDead())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
+
+auto huntFold(const std::string_view text) -> std::string
+{
+    return fold(text);
+}
+
+auto huntAsk(const std::string& folded) -> bool
+{
+    return helpIntent(folded) && !notAHunt(folded);
+}
+
+auto huntThanks(const std::string& folded) -> bool
+{
+    return saysThanks(folded);
+}
+
+auto sageOffer(std::vector<Bot>& online, CCharEntity* player, const std::string& folded, const std::vector<uint32>& sages, const bool follow,
+               const std::string& what) -> SageOffer
+{
+    SageOffer offer;
+    if (player == nullptr || isPoolChar(player->id) || player->loc.zone == nullptr)
+    {
+        return offer;
+    }
+    if (helpingPlayer(player->id) > 0)
+    {
+        offer.already = true;
+        return offer;
+    }
+
+    // An NM goes through HH's parser: its name table, "this nm", the speaker's target. Anything else walks with them.
+    Target target;
+    bool   nm = false;
+    if (!follow)
+    {
+        if (const auto parsed = parseTarget(std::string("help with ") + folded, player))
+        {
+            target = *parsed;
+            nm     = true;
+        }
+    }
+    if (!nm)
+    {
+        target      = Target{};
+        target.name = what;
+        target.zone = static_cast<uint16>(player->getZone());
+    }
+    offer.what = target.name;
+
+    // Real players first: at or above the player's level, and the NM's.
+    const int need = std::max(static_cast<int>(player->GetMLevel()), nm ? static_cast<int>(target.minLevel) : 0);
+    struct Cand
+    {
+        Bot* bot{};
+        int  rank{};
+        int  level{};
+    };
+    std::vector<Cand> cands;
+    Bot*              low = nullptr;
+    for (auto& bot : online)
+    {
+        if (std::ranges::find(sages, bot.charId) == sages.end() || !sageBot(bot) || gHelp.contains(bot.charId))
+        {
+            continue;
+        }
+        auto* PChar = bot.entity();
+        if (!sageFree(bot, PChar))
+        {
+            continue;
+        }
+        const int level = static_cast<int>(PChar->GetMLevel());
+        if (level < need)
+        {
+            if (low == nullptr)
+            {
+                low = &bot;
+            }
+            continue;
+        }
+        Cand cand;
+        cand.bot   = &bot;
+        cand.level = level;
+        cand.rank  = PChar->getZone() == player->getZone() ? 0 : PChar->getZone() == static_cast<xi::ZoneId>(target.zone) ? 1 : 2;
+        cands.push_back(cand);
+    }
+    if (cands.empty())
+    {
+        offer.lead   = low;
+        offer.tooLow = low != nullptr;
+        return offer;
+    }
+    std::ranges::sort(cands, [](const Cand& a, const Cand& b)
+    {
+        if (a.rank != b.rank)
+        {
+            return a.rank < b.rank;
+        }
+        return a.level > b.level;
+    });
+    // At most two Sages on one player's request.
+    if (cands.size() > 2)
+    {
+        cands.resize(2);
+    }
+
+    offer.invite = player->PParty == nullptr && !invitesRefused(player->id);
+    bool first   = true;
+    for (const auto& cand : cands)
+    {
+        Help help;
+        help.playerId   = player->id;
+        help.playerName = player->getName();
+        help.nmName     = target.name;
+        help.zone       = target.zone;
+        help.nmId       = target.nmId;
+        help.minLevel   = target.minLevel;
+        help.maxLevel   = target.maxLevel;
+        help.bandLo     = target.bandLo;
+        help.bandHi     = target.bandHi;
+        help.lottery    = target.lottery;
+        help.lead       = first;
+        help.spoken     = first; // the caller says the first line on the channel that asked
+        help.sage       = true;
+        help.follow     = !nm;
+        help.until      = timer::now() + kSageFor;
+        if (first)
+        {
+            offer.lead = cand.bot;
+            first      = false;
+        }
+        ShowInfoFmt("bots: sage {} helps {} with {}", cand.bot->name, help.playerName, help.nmName);
+        gHelp.emplace(cand.bot->charId, std::move(help));
+    }
+    offer.taken = true;
+    return offer;
+}
+
+auto thankHelpers(std::vector<Bot>& online, CCharEntity* player, const uint8 kind) -> bool
+{
+    if (player == nullptr)
+    {
+        return false;
+    }
+    std::vector<uint32> ids;
+    for (const auto& [id, help] : gHelp)
+    {
+        if (help.playerId == player->id)
+        {
+            ids.push_back(id);
+        }
+    }
+    for (const auto id : ids)
+    {
+        const auto bot = std::ranges::find(online, id, &Bot::charId);
+        if (bot == online.end())
+        {
+            gHelp.erase(id);
+            continue;
+        }
+        auto* PChar = bot->entity();
+        if (PChar != nullptr && PChar->PParty != nullptr && partyWith(PChar, player->id))
+        {
+            Help leftover = gHelp[id];
+            leftover.until  = timer::now();
+            leftover.joined = true;
+            leftover.bye    = true;
+            leftover.lead   = false;
+            gHelp[id]       = std::move(leftover);
+        }
+        else
+        {
+            if (gHelp[id].spoken)
+            {
+                speak(*bot, player, kind, "goodbye");
+            }
+            ShowInfoFmt("bots: {} stops helping {} (thanks)", bot->name, player->getName());
+            gHelp.erase(id);
+        }
+    }
+    return !ids.empty();
+}
+
+void forgetOfflineHelpers(const std::vector<Bot>& online)
+{
+    std::vector<uint32> gone;
+    for (const auto& [id, help] : gHelp)
+    {
+        (void)help;
+        if (std::ranges::find(online, id, &Bot::charId) == online.end())
+        {
+            gone.push_back(id);
+        }
+    }
+    for (const auto id : gone)
+    {
+        gHelp.erase(id);
+    }
+}
 
 void noteHuntChat(std::vector<Bot>& online)
 {
@@ -1015,21 +1287,7 @@ void noteHuntChat(std::vector<Bot>& online)
         return;
     }
 
-    {
-        std::vector<uint32> gone;
-        for (const auto& [id, help] : gHelp)
-        {
-            (void)help;
-            if (std::ranges::find(online, id, &Bot::charId) == online.end())
-            {
-                gone.push_back(id);
-            }
-        }
-        for (const auto id : gone)
-        {
-            gHelp.erase(id);
-        }
-    }
+    forgetOfflineHelpers(online);
 
     for (const auto& [stamp, text] : takeHuntParses())
     {
@@ -1100,42 +1358,7 @@ void noteHuntChat(std::vector<Bot>& online)
         const auto folded = fold(row.text);
         if (helpingPlayer(player->id) > 0 && saysThanks(folded))
         {
-            std::vector<uint32> ids;
-            for (const auto& [id, help] : gHelp)
-            {
-                if (help.playerId == player->id)
-                {
-                    ids.push_back(id);
-                }
-            }
-            for (const auto id : ids)
-            {
-                const auto bot = std::ranges::find(online, id, &Bot::charId);
-                if (bot == online.end())
-                {
-                    gHelp.erase(id);
-                    continue;
-                }
-                auto* PChar = bot->entity();
-                if (PChar != nullptr && PChar->PParty != nullptr && partyWith(PChar, player->id))
-                {
-                    Help leftover = gHelp[id];
-                    leftover.until  = timer::now();
-                    leftover.joined = true;
-                    leftover.bye    = true;
-                    leftover.lead   = false;
-                    gHelp[id]       = std::move(leftover);
-                }
-                else
-                {
-                    if (gHelp[id].spoken)
-                    {
-                        speak(*bot, player, row.kind, "goodbye");
-                    }
-                    ShowInfoFmt("bots: {} stops helping {} (thanks)", bot->name, player->getName());
-                    gHelp.erase(id);
-                }
-            }
+            thankHelpers(online, player, row.kind);
             taken.push_back(key);
             continue;
         }
@@ -1178,23 +1401,27 @@ void noteHuntChat(std::vector<Bot>& online)
 
 auto huntHelpActive(const uint32 charId) -> bool
 {
-    return huntHelpOn() && gHelp.contains(charId);
+    const auto it = gHelp.find(charId);
+    return it != gHelp.end() && helpOn(it->second);
+}
+
+auto sageHelping(const uint32 charId) -> bool
+{
+    const auto it = gHelp.find(charId);
+    return it != gHelp.end() && it->second.sage;
 }
 
 void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
     (void)tick;
-    if (!huntHelpOn())
-    {
-        if (const auto it = gHelp.find(bot.charId); it != gHelp.end())
-        {
-            endHelp(bot, &packets, PChar, "switch off");
-        }
-        return;
-    }
     const auto it = gHelp.find(bot.charId);
     if (it == gHelp.end())
     {
+        return;
+    }
+    if (!helpOn(it->second))
+    {
+        endHelp(bot, &packets, PChar, "switch off");
         return;
     }
     auto& help = it->second;
@@ -1309,6 +1536,12 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
                 help.brought[1] = id;
             }
         }
+    }
+
+    if (help.follow)
+    {
+        followHelp(bot, packets, PChar, player, help, together);
+        return;
     }
 
     const auto camp = survey(help, PChar, player);
