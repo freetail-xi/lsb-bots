@@ -533,6 +533,13 @@ void noteSageChat(std::vector<Bot>& online)
         std::vector<uint32> heard;
     };
     std::map<std::string, Line> lines;
+    // Sages hear a shell line on different ticks (another zone, another tick's chat drain). Each tick only
+    // de-duplicated its own copies, so a Sage that heard it a tick later answered again: several Sages
+    // replied to one line on the test server. An answered shell line is remembered for 30 seconds.
+    static std::map<std::string, timer::time_point> answered;
+    const auto                                      now = timer::now();
+    std::erase_if(answered, [&](const auto& row) { return now - row.second > std::chrono::seconds(30); });
+    std::set<std::string>                           late;
     for (auto& bot : online)
     {
         if (!sageBot(bot) || bot.heard.empty())
@@ -570,6 +577,11 @@ void noteSageChat(std::vector<Bot>& online)
             }
             // A tell is to one Sage. A shell or a say line is the same line for every Sage who heard it.
             const auto key = kind == 't' ? fmt::format("t|{}|{}|{}", bot.charId, heard.from, heard.text) : fmt::format("{}|{}|{}", kind, heard.from, heard.text);
+            if (kind != 't' && answered.contains(key))
+            {
+                late.insert(key);
+                continue;
+            }
             auto&      row = lines[key];
             if (row.text.empty())
             {
@@ -581,13 +593,9 @@ void noteSageChat(std::vector<Bot>& online)
             row.heard.push_back(bot.charId);
         }
     }
-    if (lines.empty())
-    {
-        return;
-    }
+    std::set<std::string> taken = late;
 
     const auto            sages = sagesOnline(online);
-    std::set<std::string> taken;
     for (const auto& [key, row] : lines)
     {
         auto* player = zoneutils::GetCharByName(row.from);
@@ -694,9 +702,12 @@ void noteSageChat(std::vector<Bot>& online)
         }
     }
 
-    if (taken.empty())
+    for (const auto& key : taken)
     {
-        return;
+        if (!key.starts_with("t|"))
+        {
+            answered.try_emplace(key, now);
+        }
     }
     for (auto& bot : online)
     {
@@ -708,9 +719,11 @@ void noteSageChat(std::vector<Bot>& online)
         const auto worn = sage ? playerShellKind(bot.entity()) : uint8{ 0 };
         std::erase_if(bot.heard, [&](const Heard& heard)
         {
+            // Every shell line leaves a Sage's chat queue: the Sage answer above is the only reply in the players'
+            // shell. Left in, each Sage's ordinary chat answered it too, in its own words.
             if (sage && shellKindMatches(heard.kind, worn))
             {
-                return taken.contains(fmt::format("l|{}|{}", heard.from, heard.text));
+                return true;
             }
             if (heard.kind == MESSAGE_TELL)
             {

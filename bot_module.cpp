@@ -15,6 +15,7 @@
 #include "common/xirand.h"
 
 #include "map/ai/ai_container.h"
+#include "map/items/item_equipment.h"
 #include "map/items/transactions/player_trade.h"
 #include "map/ai/helpers/pathfind.h"
 #include "map/alliance.h"
@@ -4169,6 +4170,27 @@ class BotModule : public CPPModule
                     ShowErrorFmt("bots: could not create a session for {}", bot.name);
                     return false;
                 }
+            }
+        }
+
+        // LoadChar ran before this row existed, so the core's linkshell join (AddMember's UPDATE of
+        // linkshellid1/2) hit nothing and every bot showed linkshell 0 in its session: /sea linkshell and the
+        // member list never listed a bot, Sages included. Copy what LoadChar bound into the new row.
+        {
+            const auto rankOf = [&](const uint8 slot) -> uint8
+            {
+                // 513 linkshell, 514 pearlsack, 515 linkpearl: LSTYPE 1, 2, 3.
+                const auto* PItem = PChar->getEquip(static_cast<SLOTTYPE>(slot));
+                const auto  id    = PItem != nullptr ? PItem->getID() : 0;
+                return id >= 513 && id <= 515 ? static_cast<uint8>(id - 512) : 3;
+            };
+            const uint32 ls1 = PChar->PLinkshell1 != nullptr ? PChar->PLinkshell1->getID() : 0;
+            const uint32 ls2 = PChar->PLinkshell2 != nullptr ? PChar->PLinkshell2->getID() : 0;
+            if (ls1 != 0 || ls2 != 0)
+            {
+                bots::BotDbTimer t;
+                db::preparedStmt("UPDATE accounts_sessions SET linkshellid1 = ?, linkshellrank1 = ?, linkshellid2 = ?, linkshellrank2 = ? WHERE charid = ?",
+                                 ls1, ls1 != 0 ? rankOf(SLOT_LINK1) : 0, ls2, ls2 != 0 ? rankOf(SLOT_LINK2) : 0, bot.charId);
             }
         }
 
