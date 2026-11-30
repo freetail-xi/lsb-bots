@@ -793,14 +793,14 @@ auto argLevel(const Json& args) -> uint8
     {
         int level = 0;
         const auto [ptr, ec] = std::from_chars(text->data(), text->data() + text->size(), level);
-        if (ec != std::errc{} || level <= 0 || level > 75)
+        if (ec != std::errc{} || level <= 0 || level > static_cast<int>(levelCap()))
         {
             return 0;
         }
         return static_cast<uint8>(level);
     }
     const auto level = static_cast<int>(value->num());
-    if (level <= 0 || level > 75)
+    if (level <= 0 || level > static_cast<int>(levelCap()))
     {
         return 0;
     }
@@ -2109,7 +2109,7 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
         const auto level   = argLevel(args);
         const auto minutes = minutesOf();
         uint8      untilLevel = 0;
-        if (const auto until = argInt(args, "until"); until && *until > 0 && *until <= 75)
+        if (const auto until = argInt(args, "until"); until && *until > 0 && *until <= static_cast<int>(levelCap()))
         {
             if (*until <= static_cast<int>(PChar->GetMLevel()))
             {

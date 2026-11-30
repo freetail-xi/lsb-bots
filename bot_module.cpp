@@ -4036,7 +4036,7 @@ class BotModule : public CPPModule
         if (!capLogged)
         {
             capLogged = true;
-            ShowInfoFmt("bots: {} level cap {} (server MAX_LEVEL {})", bot.name, static_cast<unsigned>(bots::levelCap()),
+            ShowInfoFmt("bots: level cap {} (server MAX_LEVEL {})", static_cast<unsigned>(bots::levelCap()),
                         static_cast<unsigned>(settings::get<uint8>("main.MAX_LEVEL")));
         }
         online_.push_back(std::move(bot));

@@ -15887,14 +15887,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     // A pilot hold blocks only the accept and the decline. Outgoing invites and join requests still run.
     const bool pilotHolds = pilotTakeInvite(bot, packets, tick);
-    if (!pilotHolds && bot.citizen)
+    // A citizen never reaches the invite branches below, held by the pilot or not. Only the decline waits for it.
+    if (bot.citizen)
     {
         if (!bot.invites.empty())
         {
             bot.invites.clear();
             noteInvitesChanged();
         }
-        if (PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr)
+        if (!pilotHolds && PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr)
         {
             declineInvite(bot, packets);
         }
@@ -18094,24 +18095,21 @@ void pauseForHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
 // The row runSolo hunts. 0xFFFF is the starter roam, which walks to a spot and does not pull.
 auto campIndexFor(const xi::ZoneId zone, const int level) -> uint16
 {
-    uint16 fallback = 0xFFFF;
+    // Only a visible row that covers the level. Another band's row (or a hidden 76+ row) would pull mobs
+    // far above or below the bot; the starter roam is the safe answer.
     for (uint16 index = 0; index < camps::kCamps.size(); ++index)
     {
         const auto& row = camps::kCamps[index];
-        if (static_cast<xi::ZoneId>(row.zone) != zone)
+        if (static_cast<xi::ZoneId>(row.zone) != zone || !campRowSeen(row))
         {
             continue;
-        }
-        if (fallback == 0xFFFF)
-        {
-            fallback = index;
         }
         if (level >= static_cast<int>(row.lo) && level <= static_cast<int>(row.hi))
         {
             return index;
         }
     }
-    return fallback;
+    return 0xFFFF;
 }
 
 // The pilot's camp and travel. The walk is the head-out the party already uses.
@@ -18254,7 +18252,7 @@ auto pilotCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const
     {
         return "level range";
     }
-    const auto level = static_cast<uint8>(std::clamp(asked != 0 ? static_cast<int>(asked) : mine, 1, 75));
+    const auto level = static_cast<uint8>(std::clamp(asked != 0 ? static_cast<int>(asked) : mine, 1, std::max(1, static_cast<int>(levelCap()))));
     const auto camp  = pickPartyCamp(PChar, level);
     if (!camp)
     {

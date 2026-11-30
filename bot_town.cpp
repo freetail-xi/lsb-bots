@@ -166,7 +166,8 @@ auto townFree(const Bot& bot, CCharEntity* PChar) -> bool
     {
         return false;
     }
-    if (bot.citizen || bot.helpMob != 0 || bot.playerFollowParty != 0 || bot.stay || bot.restNow)
+    // A help row (HH or a Sage) is a reason to drop the mood: /away, a seat or a priced bazaar must not stay up while helping.
+    if (bot.citizen || bot.helpMob != 0 || bot.playerFollowParty != 0 || bot.stay || bot.restNow || huntHelpActive(bot.charId))
     {
         return false;
     }
@@ -401,7 +402,8 @@ auto pickMood(Bot& bot, PacketSystem& packets, CCharEntity* PChar, TownState& st
     {
         mood = Mood::Bazaar;
     }
-    if (mood == Mood::Bazaar && !townHasSellable(bot, PChar))
+    // The town sit writes the bot-wide activity spot and timer. A Seeking activity would inherit a 90-120 minute sit.
+    if (mood == Mood::Bazaar && (!townHasSellable(bot, PChar) || bot.activity != Activity::None))
     {
         mood = fallbackMood(walk, afk);
     }

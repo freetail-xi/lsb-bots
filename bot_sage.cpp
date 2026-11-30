@@ -43,7 +43,7 @@ constexpr auto kAnswerFor = std::chrono::minutes(2);
 // Jobs that help a low player: WHM, RDM, THF, PLD, BRD, NIN.
 constexpr std::array<uint8, 6> kHelperJobs = { 3, 5, 6, 7, 10, 13 };
 
-// Where a full helper logs in. Jeuno twice, so five Sages still have a city each.
+// Where a full helper logs in: the three nation cities and three Jeuno zones, so six Sages still have a city each.
 constexpr std::array<uint16, 6> kSageCities = { 245, 235, 230, 241, 244, 243 }; // Lower Jeuno, Bastok Markets, S. San d'Oria, Windurst Woods, Upper Jeuno, Ru'Lude
 
 auto helperJob(const uint8 job) -> bool
