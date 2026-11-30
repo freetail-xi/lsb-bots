@@ -8217,6 +8217,13 @@ auto startGathering(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     {
         return false;
     }
+    // A point no zone line reaches from here (Yuhtunga Jungle from the Bastok cities): the free walk escaped
+    // through every Bastok exit, stalled, the point unloaded, and the same gather was taken again three minutes
+    // later. The roll picks something else instead.
+    if (moveFreeOn() && PChar->loc.zone != nullptr && helm->zone != PChar->getZone() && !zoneReach(PChar->getZone(), helm->zone).has_value())
+    {
+        return false;
+    }
     bot.activitySpot = Place{ helm->zone, spotNear(helm->zone, helm->pos, 2.0f, 6.0f, true).point };
     beginActivity(bot, PChar, Activity::Gather, helm->toolName, tick + kGatherTrip + std::chrono::minutes(2));
     return true;
@@ -11222,7 +11229,9 @@ auto meetGiveUps() -> std::map<uint32, MeetGiveUp>&
 void setPartyMeet(Bot& bot, const Place& spot)
 {
     // A level-75 Sage stays where it helps from; it does not walk to a party meet.
-    if (static_cast<uint16>(spot.zone) == 0 || sageFull(bot))
+    // A city-group bot parties in its own city: a meet outside it (Whitegate for 65-75) and the cohort walk home
+    // ping-ponged Cyrha between Whitegate and Lower Jeuno all day.
+    if (static_cast<uint16>(spot.zone) == 0 || sageFull(bot) || (botCohort(bot) != 0 && !cohortGathered(botCohort(bot), spot.zone)))
     {
         return;
     }

@@ -2551,6 +2551,11 @@ auto pilotMinuteNote() -> std::string
     return pilotRateNote();
 }
 
+auto pilotNamed(const std::string& name) -> bool
+{
+    return isPilot(name);
+}
+
 void notePilotPool(const std::vector<PoolEntry>& pool)
 {
     // Names are kept even while the switch is off, so a later reload can tell a bot from a player.

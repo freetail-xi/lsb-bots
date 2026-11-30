@@ -1484,7 +1484,7 @@ class BotModule : public CPPModule
             {
                 // A handoff just landed. Over the share, a free bot can wait.
                 const bool justArrived = bot.arrivedAt != timer::time_point{} && now - bot.arrivedAt < std::chrono::seconds(60);
-                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId) && !bots::sageBot(bot);
+                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId) && !bots::sageBot(bot) && !bots::pilotNamed(bot.name);
             };
             auto it = online_.rend();
             for (uint8 id = 0; id < on.size() && it == online_.rend(); ++id)
@@ -1516,6 +1516,21 @@ class BotModule : public CPPModule
         {
             nextSageLogin_ = now + std::chrono::seconds(settings::get<uint32>("bots.LOGIN_INTERVAL"));
             loginSage();
+        }
+
+        // OP: a piloted bot stays on while a real player is, like a Sage, so the pilot is not left with nobody to
+        // steer after every rotation. One login per LOGIN_INTERVAL; ordinary placement (it is a pool bot).
+        if (bots::orbPilotOn() && wanted && now >= nextPilotLogin_)
+        {
+            nextPilotLogin_ = now + std::chrono::seconds(settings::get<uint32>("bots.LOGIN_INTERVAL"));
+            for (const auto& entry : pool_)
+            {
+                if (entry.charId != 0 && bots::pilotNamed(entry.name) && available(entry) && placeAndLogin(entry))
+                {
+                    ShowInfoFmt("bots: pilot {} logs in", entry.name);
+                    break;
+                }
+            }
         }
 
         for (const auto& row : bots::cohortRows())
@@ -4021,7 +4036,7 @@ class BotModule : public CPPModule
 
         // Citizens, Yamato, and Famiglia stay up. Those two cohorts have no spare roster, so a session logout would leave the group short.
         const auto roster  = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-        const auto minutes = bot.citizen || bots::cohortStaysUp(roster) || bots::sageBot(bot) ? std::optional<uint32>{} : sessionMinutes();
+        const auto minutes = bot.citizen || bots::cohortStaysUp(roster) || bots::sageBot(bot) || bots::pilotNamed(bot.name) ? std::optional<uint32>{} : sessionMinutes();
         if (minutes)
         {
             bot.sessionEnds = timer::now() + std::chrono::minutes(*minutes);
@@ -5019,7 +5034,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             const auto roster = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !bots::sageBot(bot) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
+            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !bots::sageBot(bot) && !bots::pilotNamed(bot.name) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
             {
                 free.push_back(&bot);
             }
@@ -5104,6 +5119,7 @@ class BotModule : public CPPModule
     timer::time_point             lastRealPlayer_{};
     timer::time_point             nextLogin_{};
     timer::time_point             nextSageLogin_{}; // SG
+    timer::time_point             nextPilotLogin_{}; // OP
     timer::time_point             nextLogout_{};
     timer::time_point             nextRotate_{};
     timer::time_point             nextBalance_{};

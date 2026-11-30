@@ -4138,6 +4138,7 @@ void dropLeadHandoff(uint32 charId);
 
 // bot_pilot.cpp. ORB_PILOT false: each of these returns without changing a bot.
 void notePilotPool(const std::vector<PoolEntry>& pool); // a name in ORB_PILOTS with no pool row
+auto pilotNamed(const std::string& name) -> bool; // ORB_PILOT on and the name is in ORB_PILOTS
 void pilotThink(Bot& bot, PacketSystem& packets, timer::time_point tick);
 // Suffix for the minute line while ORB_PILOT is on. Empty while it is off.
 auto pilotMinuteNote() -> std::string;
