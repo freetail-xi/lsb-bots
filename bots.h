@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <iterator>
 #include <deque>
 #include <map>
 #include <memory>
@@ -269,97 +270,30 @@ enum class Part : uint8_t
     ChkGate,   // recruit, activity, trip, and route predicates
     ChkStruck, // underAttack, including the zone's one mob walk when this bot is first
     ChkStand,  // the idle stand, and the endgame switches that can refuse it
-    ChkLate,   // the second idle stand, after the walks
+    ChkLate, // the second idle stand, after the walks
+    Count,   // not a bucket. One past the last part, so an array indexed by Part has this many slots
 };
 
+inline constexpr auto kParts = static_cast<std::size_t>(Part::Count);
+
+// Part buckets live in v[], indexed by Part. navqN and loginN are counts per tick, not milliseconds.
+// near and away are think time and are not Parts, so they stay out of v[] and out of the cover.
 struct Ms
 {
-    double idle{};
-    double mob{};
-    double path{};
-    double route{};
-    double settle{};
-    double party{};
-    double db{};
-    double rest{};
-    double harem{};
-    double gear{};
-    double body{};
-    double upkeep{};
-    double meet{};
-    double review{};
-    double prepare{};
-    double wear{};
-    double starter{};
-    double sort{};
-    double restock{};
-    double lsupkeep{};
-    double navq{};  // ms per tick
-    double navqN{}; // queries per tick
-    double pkt{};
-    double lead{};
-    double activity{};
-    double combat{};
-    double checks{};
-    double chat{};
-    double cohort{};
-    double roll{};
-    double camp{};
-    double spot{};
-    double errand{};
-    double login{};
-    double loginN{}; // first-login steps per tick
-    double chkGate{};
-    double chkStruck{};
-    double chkStand{};
-    double chkLate{};
-    double near{}; // think() in a zone a real player is in, ms per tick
-    double away{}; // think() everywhere else, ms per tick
+    std::array<double, kParts> v{};
+    double                     navqN{};
+    double                     loginN{};
+    double                     near{};
+    double                     away{};
 };
 
 struct Totals
 {
-    int64 idle{};
-    int64 mob{};
-    int64 path{};
-    int64 route{};
-    int64 settle{};
-    int64 party{};
-    int64 db{};
-    int64 rest{};
-    int64 harem{};
-    int64 gear{};
-    int64 body{};
-    int64 upkeep{};
-    int64 meet{};
-    int64 review{};
-    int64 prepare{};
-    int64 wear{};
-    int64 starter{};
-    int64 sort{};
-    int64 restock{};
-    int64 lsupkeep{};
-    int64 navq{};
-    int64 navqN{};
-    int64 pkt{};
-    int64 lead{};
-    int64 activity{};
-    int64 combat{};
-    int64 checks{};
-    int64 chat{};
-    int64 cohort{};
-    int64 roll{};
-    int64 camp{};
-    int64 spot{};
-    int64 errand{};
-    int64 login{};
-    int64 loginN{};
-    int64 chkGate{};
-    int64 chkStruck{};
-    int64 chkStand{};
-    int64 chkLate{};
-    int64 near{};
-    int64 away{};
+    std::array<int64, kParts> v{};
+    int64                     navqN{};
+    int64                     loginN{};
+    int64                     near{};
+    int64                     away{};
 };
 
 inline bool    on = false;
@@ -376,121 +310,7 @@ inline void setOn(const bool enabled)
 
 inline void add(const Part part, const int64 ns)
 {
-    auto& held = totals();
-    switch (part)
-    {
-        case Part::Idle:
-            held.idle += ns;
-            break;
-        case Part::Mob:
-            held.mob += ns;
-            break;
-        case Part::Path:
-            held.path += ns;
-            break;
-        case Part::Route:
-            held.route += ns;
-            break;
-        case Part::Settle:
-            held.settle += ns;
-            break;
-        case Part::Party:
-            held.party += ns;
-            break;
-        case Part::Db:
-            held.db += ns;
-            break;
-        case Part::Rest:
-            held.rest += ns;
-            break;
-        case Part::Harem:
-            held.harem += ns;
-            break;
-        case Part::Gear:
-            held.gear += ns;
-            break;
-        case Part::Body:
-            held.body += ns;
-            break;
-        case Part::Upkeep:
-            held.upkeep += ns;
-            break;
-        case Part::Meet:
-            held.meet += ns;
-            break;
-        case Part::Review:
-            held.review += ns;
-            break;
-        case Part::Prepare:
-            held.prepare += ns;
-            break;
-        case Part::Wear:
-            held.wear += ns;
-            break;
-        case Part::Starter:
-            held.starter += ns;
-            break;
-        case Part::Sort:
-            held.sort += ns;
-            break;
-        case Part::Restock:
-            held.restock += ns;
-            break;
-        case Part::LsUpkeep:
-            held.lsupkeep += ns;
-            break;
-        case Part::Navq:
-            held.navq += ns;
-            break;
-        case Part::Packets:
-            held.pkt += ns;
-            break;
-        case Part::Lead:
-            held.lead += ns;
-            break;
-        case Part::Activity:
-            held.activity += ns;
-            break;
-        case Part::Combat:
-            held.combat += ns;
-            break;
-        case Part::Checks:
-            held.checks += ns;
-            break;
-        case Part::Chat:
-            held.chat += ns;
-            break;
-        case Part::Cohort:
-            held.cohort += ns;
-            break;
-        case Part::Roll:
-            held.roll += ns;
-            break;
-        case Part::Camp:
-            held.camp += ns;
-            break;
-        case Part::Spot:
-            held.spot += ns;
-            break;
-        case Part::Errand:
-            held.errand += ns;
-            break;
-        case Part::Login:
-            held.login += ns;
-            break;
-        case Part::ChkGate:
-            held.chkGate += ns;
-            break;
-        case Part::ChkStruck:
-            held.chkStruck += ns;
-            break;
-        case Part::ChkStand:
-            held.chkStand += ns;
-            break;
-        case Part::ChkLate:
-            held.chkLate += ns;
-            break;
-    }
+    totals().v[static_cast<std::size_t>(part)] += ns;
 }
 
 // One first-login step (the login itself, or its first prepare, sort, or wear). The minute line
@@ -509,20 +329,164 @@ inline void reset()
 }
 
 // Milliseconds per tick over the minute that was just logged. Clears the counters.
+// navqN and loginN stay counts per tick. Every Part bucket is milliseconds per tick.
 inline auto takeMs(const int64 ticks) -> Ms
 {
     const auto scale  = 1.0e6 * static_cast<double>(std::max<int64>(1, ticks));
-    const auto ms     = [&](const int64 ns) { return static_cast<double>(ns) / scale; };
+    const auto msOf   = [&](const int64 ns) { return static_cast<double>(ns) / scale; };
     const auto held   = totals();
     const auto ticksD = static_cast<double>(std::max<int64>(1, ticks));
     reset();
-    return Ms{ ms(held.idle),     ms(held.mob),    ms(held.path),   ms(held.route), ms(held.settle), ms(held.party),    ms(held.db),
-               ms(held.rest),     ms(held.harem),  ms(held.gear),   ms(held.body),  ms(held.upkeep), ms(held.meet),     ms(held.review),
-               ms(held.prepare),  ms(held.wear),   ms(held.starter), ms(held.sort), ms(held.restock), ms(held.lsupkeep), ms(held.navq),
-               static_cast<double>(held.navqN) / ticksD, ms(held.pkt), ms(held.lead), ms(held.activity), ms(held.combat),
-               ms(held.checks), ms(held.chat), ms(held.cohort), ms(held.roll), ms(held.camp), ms(held.spot),
-               ms(held.errand), ms(held.login), static_cast<double>(held.loginN) / ticksD, ms(held.chkGate),
-               ms(held.chkStruck), ms(held.chkStand), ms(held.chkLate), ms(held.near), ms(held.away) };
+    Ms out;
+    for (std::size_t i = 0; i < kParts; ++i)
+    {
+        out.v[i] = msOf(held.v[i]);
+    }
+    out.navqN  = static_cast<double>(held.navqN) / ticksD;
+    out.loginN = static_cast<double>(held.loginN) / ticksD;
+    out.near   = msOf(held.near);
+    out.away   = msOf(held.away);
+    return out;
+}
+
+// How one field is printed on the minute line. None is " <name> {:.1f}". The other tails are the
+// only extra words the historical line inserts, and they are not in enum order.
+enum class MinuteTail : uint8_t
+{
+    None,
+    OpenParen,  // " (<name> {:.1f}"
+    CloseParen, // " <name> {:.1f})"
+    Queries,    // " <name> {:.1f} ms ({:.1f} queries)" using navqN
+    Steps,      // " <name> {:.1f} ms ({:.1f} steps)" using loginN
+};
+
+enum class MinuteSrc : uint8_t
+{
+    Part,
+    Near,
+    Away,
+};
+
+struct MinuteField
+{
+    const char* name;
+    MinuteSrc   src;
+    Part        part; // only read when src is Part
+    MinuteTail  tail;
+};
+
+// Print order. Names that are not the lowercased enumerator are the historical words
+// (lsupkeep, pkt, gate, struck, stand, late).
+inline constexpr MinuteField kMinute[] = {
+    { "idle", MinuteSrc::Part, Part::Idle, MinuteTail::None },
+    { "mob", MinuteSrc::Part, Part::Mob, MinuteTail::None },
+    { "path", MinuteSrc::Part, Part::Path, MinuteTail::None },
+    { "route", MinuteSrc::Part, Part::Route, MinuteTail::None },
+    { "settle", MinuteSrc::Part, Part::Settle, MinuteTail::None },
+    { "party", MinuteSrc::Part, Part::Party, MinuteTail::None },
+    { "db", MinuteSrc::Part, Part::Db, MinuteTail::None },
+    { "rest", MinuteSrc::Part, Part::Rest, MinuteTail::None },
+    { "harem", MinuteSrc::Part, Part::Harem, MinuteTail::None },
+    { "gear", MinuteSrc::Part, Part::Gear, MinuteTail::None },
+    { "body", MinuteSrc::Part, Part::Body, MinuteTail::None },
+    { "upkeep", MinuteSrc::Part, Part::Upkeep, MinuteTail::None },
+    { "meet", MinuteSrc::Part, Part::Meet, MinuteTail::None },
+    { "review", MinuteSrc::Part, Part::Review, MinuteTail::None },
+    { "prepare", MinuteSrc::Part, Part::Prepare, MinuteTail::None },
+    { "wear", MinuteSrc::Part, Part::Wear, MinuteTail::None },
+    { "starter", MinuteSrc::Part, Part::Starter, MinuteTail::None },
+    { "sort", MinuteSrc::Part, Part::Sort, MinuteTail::None },
+    { "restock", MinuteSrc::Part, Part::Restock, MinuteTail::None },
+    { "lsupkeep", MinuteSrc::Part, Part::LsUpkeep, MinuteTail::None },
+    { "navq", MinuteSrc::Part, Part::Navq, MinuteTail::Queries },
+    { "pkt", MinuteSrc::Part, Part::Packets, MinuteTail::None },
+    { "lead", MinuteSrc::Part, Part::Lead, MinuteTail::None },
+    { "activity", MinuteSrc::Part, Part::Activity, MinuteTail::None },
+    { "roll", MinuteSrc::Part, Part::Roll, MinuteTail::OpenParen },
+    { "camp", MinuteSrc::Part, Part::Camp, MinuteTail::None },
+    { "spot", MinuteSrc::Part, Part::Spot, MinuteTail::None },
+    { "errand", MinuteSrc::Part, Part::Errand, MinuteTail::CloseParen },
+    { "combat", MinuteSrc::Part, Part::Combat, MinuteTail::None },
+    { "checks", MinuteSrc::Part, Part::Checks, MinuteTail::None },
+    { "gate", MinuteSrc::Part, Part::ChkGate, MinuteTail::OpenParen },
+    { "struck", MinuteSrc::Part, Part::ChkStruck, MinuteTail::None },
+    { "stand", MinuteSrc::Part, Part::ChkStand, MinuteTail::None },
+    { "late", MinuteSrc::Part, Part::ChkLate, MinuteTail::CloseParen },
+    { "chat", MinuteSrc::Part, Part::Chat, MinuteTail::None },
+    { "cohort", MinuteSrc::Part, Part::Cohort, MinuteTail::None },
+    { "login", MinuteSrc::Part, Part::Login, MinuteTail::Steps },
+    { "near", MinuteSrc::Near, Part::Idle, MinuteTail::None },
+    { "away", MinuteSrc::Away, Part::Idle, MinuteTail::None },
+};
+
+constexpr auto minuteCoversParts() -> bool
+{
+    bool seen[kParts]{};
+    for (const auto& field : kMinute)
+    {
+        if (field.src != MinuteSrc::Part)
+        {
+            continue;
+        }
+        const auto index = static_cast<std::size_t>(field.part);
+        if (index >= kParts || seen[index])
+        {
+            return false;
+        }
+        seen[index] = true;
+    }
+    for (const bool bit : seen)
+    {
+        if (!bit)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static_assert(minuteCoversParts());
+
+// The profile clause of the minute line, starting with " idle" and ending at the away figure.
+// The wording matches the historical ShowInfoFmt text, including the parenthetical groups.
+inline auto minuteClause(const Ms& ms) -> std::string
+{
+    fmt::memory_buffer out;
+    const auto         value = [&](const MinuteField& field) -> double
+    {
+        if (field.src == MinuteSrc::Near)
+        {
+            return ms.near;
+        }
+        if (field.src == MinuteSrc::Away)
+        {
+            return ms.away;
+        }
+        return ms.v[static_cast<std::size_t>(field.part)];
+    };
+    for (const auto& field : kMinute)
+    {
+        const auto n = value(field);
+        switch (field.tail)
+        {
+            case MinuteTail::None:
+                fmt::format_to(std::back_inserter(out), " {} {:.1f}", field.name, n);
+                break;
+            case MinuteTail::OpenParen:
+                fmt::format_to(std::back_inserter(out), " ({} {:.1f}", field.name, n);
+                break;
+            case MinuteTail::CloseParen:
+                fmt::format_to(std::back_inserter(out), " {} {:.1f})", field.name, n);
+                break;
+            case MinuteTail::Queries:
+                fmt::format_to(std::back_inserter(out), " {} {:.1f} ms ({:.1f} queries)", field.name, n, ms.navqN);
+                break;
+            case MinuteTail::Steps:
+                fmt::format_to(std::back_inserter(out), " {} {:.1f} ms ({:.1f} steps)", field.name, n, ms.loginN);
+                break;
+        }
+    }
+    return std::string(out.data(), out.size());
 }
 
 inline auto clock() -> std::chrono::steady_clock::time_point
@@ -754,10 +718,9 @@ struct Span
 
     static auto depth(const Part which) -> int&
     {
-        // Larger than the last Part. A new bucket has to fit here or the depth read walks off the array.
-        static int held[48]{};
-        static_assert(static_cast<uint8_t>(Part::ChkLate) < 48);
-        return held[static_cast<uint8_t>(which)];
+        // One slot per Part. Count is not a bucket and must not be passed in.
+        static int held[kParts]{};
+        return held[static_cast<std::size_t>(which)];
     }
 };
 
