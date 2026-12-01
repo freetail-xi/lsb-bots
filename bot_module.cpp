@@ -1988,6 +1988,18 @@ class BotModule : public CPPModule
                         starterRetryNow = true;
                     }
                 }
+                // A bag fallback used to drop a bot under SOLO_BELOW in a field SOLO_ACTIVE does not
+                // count. The idle stand then never raised this flag again, so the walk home never
+                // restarted. The hold above keeps the flag down for its window. armGear is the
+                // weapon buy, which sets the flag itself once the piece is in hand.
+                if (!bot.toStarter && !starterRetry.contains(bot.charId) && !bot.armGear && !bot.mission && !bot.citizen && !bot.withPlayer &&
+                    !bot.bag && bot.bagSeek == 0 && !bot.hourglass && PChar->PParty == nullptr && PChar->loc.zone != nullptr &&
+                    PChar->PAI != nullptr && !PChar->isDead() && !PChar->isInEvent() && PChar->status == xi::Status::Normal &&
+                    !bots::charZoning(PChar) && soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow &&
+                    !bots::inStartingArea(PChar->getZone()))
+                {
+                    bot.toStarter = true;
+                }
                 // A job change clears toStarter on its own. Drop the old spot so the next trip looks the place up again.
                 // The same clear drops a route the hold just turned off. think() still treats that route as not idle.
                 if (!bot.toStarter)
@@ -2042,7 +2054,9 @@ class BotModule : public CPPModule
                         // walk is still the trip to that area.
                         const bool partyOwns = PChar->PParty != nullptr;
                         const bool soloHere  = PChar->loc.zone != nullptr && bots::inStartingArea(PChar->getZone());
-                        const bool soloOwns  = bot.focusTarget != 0 || bot.preySpot.has_value() || (bot.activity == bots::Activity::Solo && soloHere);
+                        // Outside the starting area a focus or a prey spot is the field this walk is leaving.
+                        // Counting it here used to skip the walk on every tick once think() had swung at a mob.
+                        const bool soloOwns  = soloHere && (bot.focusTarget != 0 || bot.preySpot.has_value() || bot.activity == bots::Activity::Solo);
                         if (!partyOwns && !soloOwns && !bots::underAttack(PChar) && !PChar->isDead() && !PChar->isInEvent() &&
                             PChar->status == xi::Status::Normal && !bots::charZoning(PChar))
                         {

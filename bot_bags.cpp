@@ -818,6 +818,32 @@ auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool with
         return false;
     }
 
+    // Fame rank 1 is 0 points, so Gobbiebag Part I is open on a fresh character. The walk
+    // leaves the starter zone through King Ranperre's Tomb, the mesh stalls, and the
+    // fallback hop drops the bot in a field where an empty zone then stands it idle.
+    // Under the solo band the starter hunt owns the bot. The quest waits until that band.
+    // A zone change already in flight is left alone. Returning true with no trip would
+    // swallow the rest of think for every low-level zone line.
+    if (underSoloBand(static_cast<uint32>(PChar->GetMLevel())))
+    {
+        const bool zoning = PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+        // bagSeek is not a zone trip. Returning true for it used to end think() on every zone line.
+        if (zoning && bot.bag)
+        {
+            return true;
+        }
+        if (!zoning && (bot.bag || bot.bagSeek != 0))
+        {
+            ShowInfoFmt("bots: {} leaves the bag quest until level {}", bot.name, soloBandLevel());
+            if (bot.bag || routeNamed(bot.charId, "bag"))
+            {
+                release(bot);
+            }
+            bot.bagSeek = 0;
+        }
+        return false;
+    }
+
     // Outside the meeting zone a solo cohort member walks home first. The trip stays set.
     if (cohortMeetFirst(bot, PChar) && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
     {

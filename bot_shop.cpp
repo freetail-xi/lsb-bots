@@ -2330,6 +2330,11 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
+    // A sell walks to a city vendor and often hits the 20 minute cap. Under the focus it waits.
+    if (soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel())))
+    {
+        return false;
+    }
     const auto room = freeRoom(PChar);
     if (room < 0)
     {
