@@ -2040,6 +2040,16 @@ class BotModule : public CPPModule
                     uint8             job{};
                 };
                 static std::map<uint32, StarterRetry> starterRetry;
+                // A starter walk failed for a missing pass, permit, or fare. Every starting area is on the
+                // same side of that crossing, so no other one is reachable either. Not re-raised while the
+                // crossing is still denied; a pass, the fare, or a zone back on this side drops the hold.
+                static std::set<uint32> starterShipHold;
+                constexpr auto          kStarterProbeZone = static_cast<xi::ZoneId>(100); // West Ronfaure, same side as every starting area
+                if (starterShipHold.contains(bot.charId) &&
+                    (PChar->loc.zone == nullptr || bots::shipDenied(PChar->getZone(), kStarterProbeZone, PChar).empty()))
+                {
+                    starterShipHold.erase(bot.charId);
+                }
                 // The hold is read with the flag down. A town roll sets it while leveling the support job, and
                 // a finished weapon buy sets it too. Neither runs again for a failed walk on this same job, so
                 // the end of the hold is what puts the flag back. A job change drops the hold and leaves the
@@ -2070,7 +2080,14 @@ class BotModule : public CPPModule
                 // count. The idle stand then never raised this flag again, so the walk home never
                 // restarted. The hold above keeps the flag down for its window. armGear is the
                 // weapon buy, which sets the flag itself once the piece is in hand.
-                if (!bot.toStarter && !starterRetry.contains(bot.charId) && !bot.armGear && !bot.mission && !bot.citizen && !bot.withPlayer &&
+                // Only a free bot: walkHome stops an activity, so an errand or a town activity is left alone.
+                // A city is town life unless SOLO_FOCUS is on, which already skips those rolls under the band.
+                const bool starterFree = !bots::errandBusy(bot) && bot.activity == bots::Activity::None;
+                const bool inCity      = PChar->loc.zone != nullptr &&
+                                    (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
+                if (!bot.toStarter && starterFree && (!inCity || bots::soloFocusOn()) && !starterRetry.contains(bot.charId) &&
+                    !starterShipHold.contains(bot.charId) && !bot.armGear &&
+                    !bot.mission && !bot.citizen && !bot.withPlayer &&
                     !bot.bag && bot.bagSeek == 0 && !bot.hourglass && PChar->PParty == nullptr && PChar->loc.zone != nullptr &&
                     PChar->PAI != nullptr && !PChar->isDead() && !PChar->isInEvent() && PChar->status == xi::Status::Normal &&
                     !bots::charZoning(PChar) && soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow &&
@@ -2262,6 +2279,10 @@ class BotModule : public CPPModule
                                         const auto step = bots::routeToZone(PChar, goal->second.zone, now, "starter", &bot, packets_.get(), goal->second.pos);
                                         if (step == bots::RouteMove::Failed)
                                         {
+                                            if (shipBlock)
+                                            {
+                                                starterShipHold.insert(bot.charId);
+                                            }
                                             bot.toStarter = false;
                                             starterGoals.erase(goal);
                                             bots::endRoute(bot.charId);

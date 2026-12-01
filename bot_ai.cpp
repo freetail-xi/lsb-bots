@@ -2475,12 +2475,10 @@ void sageHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     }
     if (!sageCity(PChar->getZone()))
     {
+        // A missing pass still takes the travel() fallback: a Sage off in Kazham or Whitegate is no service at all.
         if (routeToZone(PChar, xi::ZoneId::LowerJeuno, tick, "home", &bot, &packets) == RouteMove::Failed)
         {
-            if (shipDenied(PChar->getZone(), xi::ZoneId::LowerJeuno, PChar).empty())
-            {
-                travel(PChar, xi::ZoneId::LowerJeuno, position_t{ -16.089f, -0.101f, -32.041f, 0, 250 }, "home");
-            }
+            travel(PChar, xi::ZoneId::LowerJeuno, position_t{ -16.089f, -0.101f, -32.041f, 0, 250 }, "home");
         }
         return;
     }
@@ -15022,9 +15020,27 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     // MOVE_MISSIONS alone still walks, and a failure travels, because that trip is not closed while MOVE_PARTY is off.
     const bool shipBlock = PChar->loc.zone != nullptr && !shipDenied(PChar->getZone(), spot.zone, PChar).empty();
     const bool canWalk   = PChar->loc.zone != nullptr && (partyRoutes(PChar->getZone(), spot.zone) || shipBlock);
+    // A party route stands (Moving) when the search found no crossing for a missing pass. That stand
+    // is a failed meet: give it up for the hop window, or the meet never ends.
+    const auto shipGiveUp = [&]() -> bool
+    {
+        if (!shipBlock || !routeShipHeld(bot.charId))
+        {
+            return false;
+        }
+        auto& row = meetGiveUps()[bot.charId];
+        row.fails = 0;
+        row.until = tick + std::chrono::minutes(static_cast<std::chrono::minutes::rep>(moveHopMinutes()));
+        clearPartyMeet(bot);
+        return true;
+    };
     if (movePartyOn() && canWalk)
     {
         const auto step = routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
+        if (shipGiveUp())
+        {
+            return false;
+        }
         if (step == RouteMove::Failed)
         {
             if (const auto until = routeHopUntil(bot.charId, PChar->getZone(), spot.zone); until != timer::time_point{})
@@ -15049,7 +15065,12 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     }
     if (moveMissionsOn() && canWalk)
     {
-        if (routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos) == RouteMove::Failed)
+        const auto step = routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
+        if (shipGiveUp())
+        {
+            return false;
+        }
+        if (step == RouteMove::Failed)
         {
             // A hop-cap deny from another caller used to return here with the meet still set,
             // so the band waited out the window. Clear it, then travel: this trip is not closed.
@@ -15073,7 +15094,7 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     {
         // No walk switch, and no pass. Do not teleport onto the other continent.
         (void)routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
-        return true;
+        return !shipGiveUp();
     }
     travel(PChar, spot.zone, spot.pos, "party");
     return true;
@@ -17297,6 +17318,21 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     if (ownMove && !haremCamp && !missionHolds && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() != bot.returnCamp->zone)
     {
         const bool remoteCamp = splitMode() && !zoneLocal(bot.returnCamp->zone);
+        // A camp route stands (Moving, never Failed) once the search finds no crossing for a missing pass.
+        // That stand ends the head-out the tick it starts, the way a failed walk does.
+        const auto campShipGiveUp = [&]() -> bool
+        {
+            if (!routeShipHeld(PChar->id))
+            {
+                return false;
+            }
+            endHeadOut(bot, PChar);
+            bot.nextHeadOut = tick + moveEvery();
+            bot.returnCamp.reset();
+            bot.returnUntil = {};
+            endRoute(PChar->id);
+            return true;
+        };
         // Zone lines and a home point up to the gate, then one handoff into the camp zone. A failed walk still hands off.
         // MOVE_PARTY walks those lines without MOVE_MISSIONS. Both switches off still travel().
         const auto walkRemote = [&]()
@@ -17320,6 +17356,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 return;
             }
             const auto step = routeToZone(PChar, bot.returnCamp->zone, tick, "camp", &bot, &packets, bot.returnCamp->pos);
+            if (campShipGiveUp())
+            {
+                return;
+            }
             if (step == RouteMove::Failed)
             {
                 endRoute(PChar->id);
@@ -17456,6 +17496,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 else
                 {
                     const auto step = routeToZone(PChar, bot.returnCamp->zone, tick, "camp", &bot, &packets, bot.returnCamp->pos);
+                    if (campShipGiveUp())
+                    {
+                        return;
+                    }
                     if (step == RouteMove::Failed)
                     {
                         // endHeadOut copies the leader's outing onto a member and would replace this delay.
@@ -17480,6 +17524,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 else if (!shipDenied(PChar->getZone(), bot.returnCamp->zone, PChar).empty())
                 {
                     const auto step = routeToZone(PChar, bot.returnCamp->zone, tick, "camp", &bot, &packets, bot.returnCamp->pos);
+                    if (campShipGiveUp())
+                    {
+                        return;
+                    }
                     if (step == RouteMove::Failed)
                     {
                         endHeadOut(bot, PChar);

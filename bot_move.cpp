@@ -219,6 +219,8 @@ struct WalkTrack
     timer::time_point touched{};
     float             startDist{};
     position_t        footAt{}; // where the bot was when this stuck window started
+    position_t        footPrev{}; // where the window before it started, after a bend reset
+    bool              footHasPrev{};
     uint8             strikes{};
     bool              blocked{};
     position_t        blockedAt{};
@@ -535,6 +537,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
             track.since   = tick;
             track.touched = tick;
             track.footAt  = PChar->loc.p;
+            track.footHasPrev = false;
         }
         if (newWalk)
         {
@@ -612,6 +615,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
         track.startDist = distance(PChar->loc.p, fitted);
         track.since     = tick;
         track.footAt    = PChar->loc.p;
+        track.footHasPrev = false;
     }
     else if (track.touched != timer::time_point{} && tick - track.touched > std::chrono::seconds(2))
     {
@@ -628,6 +632,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
         track.since     = tick;
         track.startDist = dist;
         track.footAt    = PChar->loc.p;
+        track.footHasPrev = false;
         track.strikes   = 0;
         return { WalkTake::Goal, track.fitted };
     }
@@ -638,18 +643,24 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
         track.startDist = dist;
         track.since     = tick;
         track.footAt    = PChar->loc.p;
+        track.footHasPrev = false;
         track.strikes   = 0;
     }
     else if (track.since != timer::time_point{} && tick - track.since >= kStuckWindow)
     {
-        // A road that bends walks away from the line for a while. Still moving is not stuck.
-        const float moved = distance(PChar->loc.p, track.footAt, true);
-        if (moved >= 5.0f)
+        // A road that bends walks away from the line for a while. Still moving on is not stuck.
+        // Back toward where the last bend window started is pacing, and it does count as stuck.
+        const float moved  = distance(PChar->loc.p, track.footAt, true);
+        const bool  walkOn = moved >= 5.0f && (!track.footHasPrev || distance(PChar->loc.p, track.footPrev, true) > distance(track.footAt, track.footPrev, true));
+        if (walkOn)
         {
-            track.startDist = dist;
-            track.since     = tick;
-            track.footAt    = PChar->loc.p;
-            track.strikes   = 0;
+            // startDist keeps the closest this walk has been, so coming back toward the line is not a new gain.
+            track.startDist   = std::min(track.startDist, dist);
+            track.since       = tick;
+            track.footPrev    = track.footAt;
+            track.footHasPrev = true;
+            track.footAt      = PChar->loc.p;
+            track.strikes     = 0;
         }
         else if (track.strikes == 0)
         {

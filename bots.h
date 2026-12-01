@@ -3572,7 +3572,8 @@ struct MoveTry
 auto moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick) -> MoveTry;
 auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS / FREE / PARTY)
 auto routeWalking(uint32 charId) -> bool; // hops or a search, not the 60s stand after a failed party route
-auto routeStepping(uint32 charId) -> bool; // a hop list is in hand, not only a search waiting on the path budget
+auto routeStepping(uint32 charId) -> bool; // a hop list is in hand (or a ship-blocked stand), not only a search waiting on the path budget
+auto routeShipHeld(uint32 charId) -> bool; // standing on a continent trip the search found no crossing for (missing pass)
 auto routeDeckWait(uint32 charId) -> bool; // on a ferry, airship, or pirate deck, waiting out the voyage
 auto routeClosedHeld(uint32 charId, timer::time_point tick) -> bool; // the 60s stand after a failed closed trip is still running
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress

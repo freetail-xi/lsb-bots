@@ -316,6 +316,8 @@ struct Walk
     timer::time_point       progressCheck{};
     float                   progressDist{};
     position_t              progressPos{}; // where the stall clock last saw the bot moving
+    position_t              progressPrev{}; // where the window before this one started
+    bool                    progressHasPrev{};
     bool                    progressOn{};
     std::size_t             progressHop{static_cast<std::size_t>(-1)};
     bool                    fallbackWarp{}; // this hop is the fallback warp; landing starts a fresh search
@@ -3400,6 +3402,18 @@ auto stallSeconds(const Walk& walk) -> uint32
     return static_cast<uint32>(std::chrono::duration_cast<std::chrono::seconds>(walk.routeTick - walk.progressAt).count());
 }
 
+// Net movement that is not pacing: 5 yalms from where this window started, and farther from where the
+// window before it started than this one began. A winding road keeps walking on. A bot pacing between two
+// points walks back toward the earlier start, so that does not count.
+auto walkedOn(const position_t& at, const position_t& from, const position_t& prev, const bool hasPrev) -> bool
+{
+    if (distance(at, from, true) < 5.0f)
+    {
+        return false;
+    }
+    return !hasPrev || distance(at, prev, true) > distance(from, prev, true);
+}
+
 // Once a second. A touch detour clears progressOn so the clock starts over.
 // Straight-line distance to a zone line falls while the road curves around a hill, so a bot
 // who is still walking is not stalled. Standing still for the fallback window is the stall.
@@ -3417,6 +3431,7 @@ auto progressStalled(Walk& walk, CCharEntity* PChar, const position_t& target, c
         walk.progressCheck = tick;
         walk.progressDist  = distance(PChar->loc.p, target, true);
         walk.progressPos   = PChar->loc.p;
+        walk.progressHasPrev = false;
         return false;
     }
     if (tick - walk.progressCheck < std::chrono::seconds(1))
@@ -3425,13 +3440,15 @@ auto progressStalled(Walk& walk, CCharEntity* PChar, const position_t& target, c
     }
     walk.progressCheck = tick;
     const auto dist    = distance(PChar->loc.p, target, true);
-    const auto moved   = distance(PChar->loc.p, walk.progressPos, true);
-    // Already on the hop, closer, or still walking. Waiting on the line is not a stall.
-    if (dist <= 5.0f || walk.progressDist - dist >= 5.0f || moved >= 5.0f)
+    // Already on the hop, closer than this window has been, or still walking on. Waiting on the line is not a stall.
+    // Walking back toward where the last window started is pacing, and it does not reset the clock.
+    if (dist <= 5.0f || walk.progressDist - dist >= 5.0f || walkedOn(PChar->loc.p, walk.progressPos, walk.progressPrev, walk.progressHasPrev))
     {
-        walk.progressAt   = tick;
-        walk.progressDist = dist;
-        walk.progressPos  = PChar->loc.p;
+        walk.progressAt      = tick;
+        walk.progressDist    = std::min(walk.progressDist, dist);
+        walk.progressPrev    = walk.progressPos;
+        walk.progressHasPrev = true;
+        walk.progressPos     = PChar->loc.p;
         return false;
     }
     return tick - walk.progressAt >= std::chrono::seconds(moveFallbackSeconds());
@@ -3881,6 +3898,8 @@ auto shipDropHeld(Walk& walk, CCharEntity* PChar) -> std::optional<RouteMove>
     const auto it = gShipDrop.find(PChar->id);
     if (it == gShipDrop.end())
     {
+        // The row expired or was swept. The walk plans again, so it is not standing on a ship gap.
+        walk.shipHold = false;
         return std::nullopt;
     }
     // A hop list is a route the search already accepted. Do not throw it out for an older miss.
@@ -5185,6 +5204,8 @@ struct SupplyRun
     timer::time_point progressCheck{};
     float             progressDist{};
     position_t        progressPos{};
+    position_t        progressPrev{};
+    bool              progressHasPrev{};
     bool              progressOn{};
 };
 
@@ -5887,6 +5908,7 @@ auto supplyStalled(SupplyRun& run, CCharEntity* PChar, const position_t& target,
         run.progressCheck = tick;
         run.progressDist  = distance(PChar->loc.p, target, true);
         run.progressPos   = PChar->loc.p;
+        run.progressHasPrev = false;
         return false;
     }
     if (tick - run.progressCheck < std::chrono::seconds(1))
@@ -5895,12 +5917,13 @@ auto supplyStalled(SupplyRun& run, CCharEntity* PChar, const position_t& target,
     }
     run.progressCheck = tick;
     const auto dist   = distance(PChar->loc.p, target, true);
-    const auto moved  = distance(PChar->loc.p, run.progressPos, true);
-    if (dist <= 5.0f || run.progressDist - dist >= 5.0f || moved >= 5.0f)
+    if (dist <= 5.0f || run.progressDist - dist >= 5.0f || walkedOn(PChar->loc.p, run.progressPos, run.progressPrev, run.progressHasPrev))
     {
-        run.progressAt   = tick;
-        run.progressDist = dist;
-        run.progressPos  = PChar->loc.p;
+        run.progressAt      = tick;
+        run.progressDist    = std::min(run.progressDist, dist);
+        run.progressPrev    = run.progressPos;
+        run.progressHasPrev = true;
+        run.progressPos     = PChar->loc.p;
         return false;
     }
     return tick - run.progressAt >= serviceGiveUp();
@@ -6442,10 +6465,15 @@ auto routeWalking(const uint32 charId) -> bool
 auto routeStepping(const uint32 charId) -> bool
 {
     const auto it = gWalks.find(charId);
-    // shipHold is a denied continent trip that is standing on purpose. A search still in hand
-    // is the same: follow treats a still walk as a stall and travel()s it.
-    return it != gWalks.end() && it->second.used &&
-           (it->second.shipHold || it->second.search != nullptr || !it->second.hops.empty());
+    // shipHold is a denied continent trip that is standing on purpose. A search still waiting on the
+    // path budget is not stepping: the follow stall clock must still run for it.
+    return it != gWalks.end() && it->second.used && (it->second.shipHold || !it->second.hops.empty());
+}
+
+auto routeShipHeld(const uint32 charId) -> bool
+{
+    const auto it = gWalks.find(charId);
+    return it != gWalks.end() && it->second.used && it->second.shipHold;
 }
 
 auto routeDeckWait(const uint32 charId) -> bool
@@ -7215,6 +7243,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                     walk.progressAt   = tick;
                     walk.progressDist = distance(PChar->loc.p, hop.origin, true);
                     walk.progressPos  = PChar->loc.p;
+                    walk.progressHasPrev = false;
                 }
                 const auto wait = moveFallbackSeconds() > 0 ? moveFallbackSeconds() : 15;
                 if (tick - walk.progressAt >= std::chrono::seconds(wait))
@@ -7238,6 +7267,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             walk.progressAt   = tick;
             walk.progressDist = distance(PChar->loc.p, hop.origin, true);
             walk.progressPos  = PChar->loc.p;
+            walk.progressHasPrev = false;
             walk.progressOn   = true;
             walk.progressHop  = walk.at;
             // The line leaves this process. Land in the camp zone, not the first zone past the gate.
