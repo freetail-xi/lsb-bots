@@ -218,6 +218,7 @@ struct WalkTrack
     timer::time_point since{};
     timer::time_point touched{};
     float             startDist{};
+    position_t        footAt{}; // where the bot was when this stuck window started
     uint8             strikes{};
     bool              blocked{};
     position_t        blockedAt{};
@@ -533,6 +534,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
         {
             track.since   = tick;
             track.touched = tick;
+            track.footAt  = PChar->loc.p;
         }
         if (newWalk)
         {
@@ -609,12 +611,14 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
         track.fitted    = fitted;
         track.startDist = distance(PChar->loc.p, fitted);
         track.since     = tick;
+        track.footAt    = PChar->loc.p;
     }
     else if (track.touched != timer::time_point{} && tick - track.touched > std::chrono::seconds(2))
     {
         // The walk was not asked for a moment (a talk, a cast, a step aside). That gap is not time spent stuck.
         track.since     = tick;
         track.startDist = distance(PChar->loc.p, track.fitted);
+        track.footAt    = PChar->loc.p;
     }
     track.touched = tick;
 
@@ -623,6 +627,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
     {
         track.since     = tick;
         track.startDist = dist;
+        track.footAt    = PChar->loc.p;
         track.strikes   = 0;
         return { WalkTake::Goal, track.fitted };
     }
@@ -632,15 +637,26 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
     {
         track.startDist = dist;
         track.since     = tick;
+        track.footAt    = PChar->loc.p;
         track.strikes   = 0;
     }
     else if (track.since != timer::time_point{} && tick - track.since >= kStuckWindow)
     {
-        if (track.strikes == 0)
+        // A road that bends walks away from the line for a while. Still moving is not stuck.
+        const float moved = distance(PChar->loc.p, track.footAt, true);
+        if (moved >= 5.0f)
+        {
+            track.startDist = dist;
+            track.since     = tick;
+            track.footAt    = PChar->loc.p;
+            track.strikes   = 0;
+        }
+        else if (track.strikes == 0)
         {
             track.strikes   = 1;
             track.since     = tick;
             track.startDist = dist;
+            track.footAt    = PChar->loc.p;
             ++gRepaths;
             clearPath(PChar);
         }

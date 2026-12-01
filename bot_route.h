@@ -36,6 +36,10 @@ struct ZoneReach
 
 auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
 
+// A pass, permit, or ferry fare this character does not have. Empty when the pair is the same
+// continent, or they already hold the item, so a search may still use an outpost, a ferry, or a warp.
+auto shipDenied(xi::ZoneId from, xi::ZoneId to, const CCharEntity* PChar) -> std::string_view;
+
 // A Wings of the Goddess zone. The enum slug ends in "_s" (sauromugue_champaign_s). No present-day zone does.
 auto pastZone(xi::ZoneId zone) -> bool;
 

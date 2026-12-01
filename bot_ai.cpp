@@ -2145,13 +2145,32 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
         }
         else if (movePartyOn())
         {
-            dropPartyRoute(PChar->id);
-            const auto moved = travel(PChar, PLeader->getZone(), PLeader->loc.p, "follow");
-            if (reachLeader && gEventBot != nullptr && gEventBot->entity() == PChar)
+            // No zone line, but a pass may be all that is missing. Search, and stand if nothing else crosses.
+            // travel() would put them on the other continent without the pass.
+            if (!shipDenied(PChar->getZone(), PLeader->getZone(), PChar).empty())
             {
-                countLeaderTravel(*gEventBot, packets, PChar, moved, tick);
+                if (routeToZone(PChar, PLeader->getZone(), tick, "pfollow", gEventBot, packets, PLeader->loc.p) != RouteMove::Arrived)
+                {
+                    return;
+                }
             }
-            return;
+            else
+            {
+                dropPartyRoute(PChar->id);
+                const auto moved = travel(PChar, PLeader->getZone(), PLeader->loc.p, "follow");
+                if (reachLeader && gEventBot != nullptr && gEventBot->entity() == PChar)
+                {
+                    countLeaderTravel(*gEventBot, packets, PChar, moved, tick);
+                }
+                return;
+            }
+        }
+        else if (!shipDenied(PChar->getZone(), PLeader->getZone(), PChar).empty())
+        {
+            if (routeToZone(PChar, PLeader->getZone(), tick, "follow", gEventBot, packets, PLeader->loc.p) != RouteMove::Arrived)
+            {
+                return;
+            }
         }
         else
         {
@@ -2458,7 +2477,10 @@ void sageHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     {
         if (routeToZone(PChar, xi::ZoneId::LowerJeuno, tick, "home", &bot, &packets) == RouteMove::Failed)
         {
-            travel(PChar, xi::ZoneId::LowerJeuno, position_t{ -16.089f, -0.101f, -32.041f, 0, 250 }, "home");
+            if (shipDenied(PChar->getZone(), xi::ZoneId::LowerJeuno, PChar).empty())
+            {
+                travel(PChar, xi::ZoneId::LowerJeuno, position_t{ -16.089f, -0.101f, -32.041f, 0, 250 }, "home");
+            }
         }
         return;
     }
@@ -14728,6 +14750,7 @@ void walkTowardReal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     // The 60 second loop block inside travel() still applies.
     releaseZoneTravel(PChar->id);
     const bool partyWalk = movePartyOn() && partyRoutes(PChar->getZone(), dest);
+    const bool shipBlock = !shipDenied(PChar->getZone(), dest, PChar).empty();
     const bool fighting  = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
 
     // One log per stall, then the existing instant hop. A later retry stays quiet.
@@ -14742,6 +14765,11 @@ void walkTowardReal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     };
     const auto followFallback = [&]()
     {
+        if (shipBlock)
+        {
+            bot.followStallAt = {};
+            return;
+        }
         endRoute(PChar->id);
         bot.followStallAt = tick;
         if (!usableSpot(at))
@@ -14766,7 +14794,7 @@ void walkTowardReal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
 
     // Past, Sky, Sea, Dynamis, and a pair with no zone line stay instant, even when MOVE_PARTY is on.
     // A real player's party is never dropped from here. A refused hop logs once.
-    if (movePartyOn() && !partyWalk)
+    if (movePartyOn() && !partyWalk && !shipBlock)
     {
         dropPartyRoute(PChar->id);
         if (!usableSpot(at) || travel(PChar, dest, at, "follow") != TravelResult::Moved)
@@ -14782,7 +14810,7 @@ void walkTowardReal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     {
         return;
     }
-    if (!held && (partyWalk || moveMissionsOn()))
+    if (!held && (partyWalk || shipBlock || moveMissionsOn()))
     {
         const auto step = routeToZone(PChar, dest, tick, partyWalk ? "pfollow" : "follow", &bot, &packets, usableSpot(at) ? at : position_t{});
         if (step == RouteMove::Arrived || step == RouteMove::Zoning)
@@ -14811,9 +14839,12 @@ void walkTowardReal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
         }
         if (step == RouteMove::Failed && !partyWalk)
         {
-            if (!usableSpot(at) || travel(PChar, dest, at, "follow") != TravelResult::Moved)
+            if (shipBlock || !usableSpot(at) || travel(PChar, dest, at, "follow") != TravelResult::Moved)
             {
-                followMiss();
+                if (!shipBlock)
+                {
+                    followMiss();
+                }
             }
             return;
         }
@@ -14989,7 +15020,8 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     // A failed party route stands for the closed-trip hold. Three failures clear the meet.
     // Past, Sky, Sea, Dynamis, and a pair with no zone line stay on travel().
     // MOVE_MISSIONS alone still walks, and a failure travels, because that trip is not closed while MOVE_PARTY is off.
-    const bool canWalk = PChar->loc.zone != nullptr && partyRoutes(PChar->getZone(), spot.zone);
+    const bool shipBlock = PChar->loc.zone != nullptr && !shipDenied(PChar->getZone(), spot.zone, PChar).empty();
+    const bool canWalk   = PChar->loc.zone != nullptr && (partyRoutes(PChar->getZone(), spot.zone) || shipBlock);
     if (movePartyOn() && canWalk)
     {
         const auto step = routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
@@ -15035,6 +15067,12 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
             }
             travel(PChar, spot.zone, spot.pos, "party");
         }
+        return true;
+    }
+    if (shipBlock)
+    {
+        // No walk switch, and no pass. Do not teleport onto the other continent.
+        (void)routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
         return true;
     }
     travel(PChar, spot.zone, spot.pos, "party");
@@ -16992,7 +17030,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 recruitRetry.erase(hold);
             }
             const bool recruitHeld = recruitRetry.contains(PChar->id);
-            if (movePartyOn() && partyRoutes(PChar->getZone(), rec->zone) && !recruitHeld && !yankHeld(bot, PChar, rec->zone, tick) && !errandBusy(bot) &&
+            const bool recruitWalk = partyRoutes(PChar->getZone(), rec->zone) || !shipDenied(PChar->getZone(), rec->zone, PChar).empty();
+            if ((movePartyOn() || !shipDenied(PChar->getZone(), rec->zone, PChar).empty()) && recruitWalk && !recruitHeld && !yankHeld(bot, PChar, rec->zone, tick) && !errandBusy(bot) &&
                 !moveSwapHeld(PChar, rec->zone, "recruit"))
             {
                 clearPartyMeet(bot);
@@ -17003,7 +17042,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
                 return;
             }
-            if ((!movePartyOn() || !partyRoutes(PChar->getZone(), rec->zone)) && !(splitMode() && !zoneLocal(rec->zone)) && !yankHeld(bot, PChar, rec->zone, tick) && !errandBusy(bot) &&
+            if ((!movePartyOn() || !recruitWalk) && shipDenied(PChar->getZone(), rec->zone, PChar).empty() && !(splitMode() && !zoneLocal(rec->zone)) && !yankHeld(bot, PChar, rec->zone, tick) && !errandBusy(bot) &&
                 !moveSwapHeld(PChar, rec->zone, "recruit"))
             {
                 // The gather walk is over: this yank is the join. Don't also step a zone-line route.
@@ -17268,7 +17307,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 return;
             }
             // Past, Sky, Sea, Dynamis, and a pair with no zone line do not start a walk that can only fail.
-            if (movePartyOn() && !partyRoutes(PChar->getZone(), bot.returnCamp->zone))
+            if (movePartyOn() && !partyRoutes(PChar->getZone(), bot.returnCamp->zone) &&
+                shipDenied(PChar->getZone(), bot.returnCamp->zone, PChar).empty())
             {
                 dropPartyRoute(PChar->id);
                 const auto moved = travel(PChar, bot.returnCamp->zone, bot.returnCamp->pos, "camp");
@@ -17375,13 +17415,24 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     {
                         if (!partyRoutes(PChar->getZone(), followTo))
                         {
-                            dropPartyRoute(PChar->id);
-                            auto moved = TravelResult::Failed;
-                            if (usableSpot(followAt))
+                            if (!shipDenied(PChar->getZone(), followTo, PChar).empty())
                             {
-                                moved = travel(PChar, followTo, followAt, "follow");
+                                const auto step = routeToZone(PChar, followTo, tick, "pfollow", &bot, &packets, followAt);
+                                if (step == RouteMove::Failed)
+                                {
+                                    countClosedWalk(bot, &packets, PChar, followTo, tick);
+                                }
                             }
-                            countLeaderTravel(bot, &packets, PChar, moved, tick);
+                            else
+                            {
+                                dropPartyRoute(PChar->id);
+                                auto moved = TravelResult::Failed;
+                                if (usableSpot(followAt))
+                                {
+                                    moved = travel(PChar, followTo, followAt, "follow");
+                                }
+                                countLeaderTravel(bot, &packets, PChar, moved, tick);
+                            }
                         }
                         else if (!holdLeader(bot, &packets, PChar, followTo, tick))
                         {
@@ -17425,6 +17476,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 if (remoteCamp)
                 {
                     walkRemote();
+                }
+                else if (!shipDenied(PChar->getZone(), bot.returnCamp->zone, PChar).empty())
+                {
+                    const auto step = routeToZone(PChar, bot.returnCamp->zone, tick, "camp", &bot, &packets, bot.returnCamp->pos);
+                    if (step == RouteMove::Failed)
+                    {
+                        endHeadOut(bot, PChar);
+                        bot.nextHeadOut = tick + moveEvery();
+                        bot.returnCamp.reset();
+                        bot.returnUntil = {};
+                        endRoute(PChar->id);
+                    }
                 }
                 else
                 {

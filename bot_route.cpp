@@ -300,6 +300,7 @@ struct Walk
     std::vector<uint16>     rideMiss; // ferries and airships that could not be walked this trip
     std::vector<uint32>     blocked; // line indexes that could not be walked or crossed
     bool                    escaped{}; // already walked out of a zone that cannot reach the goal
+    bool                    shipHold{}; // search found no hop, and a pass is missing; stand instead of escaping
     bool                    meshSet{};
     bool                    meshOk{};
     uint32                  meshLine{};
@@ -314,6 +315,7 @@ struct Walk
     timer::time_point       progressAt{};
     timer::time_point       progressCheck{};
     float                   progressDist{};
+    position_t              progressPos{}; // where the stall clock last saw the bot moving
     bool                    progressOn{};
     std::size_t             progressHop{static_cast<std::size_t>(-1)};
     bool                    fallbackWarp{}; // this hop is the fallback warp; landing starts a fresh search
@@ -616,6 +618,16 @@ constexpr auto kPartyRetry = std::chrono::seconds(60);
 constexpr auto kMemberSearchGap = std::chrono::seconds(10);
 
 std::map<uint32, timer::time_point> gClosedHold;
+
+// A search that already returned no hop for this goal. The row is not a reason to skip the first search:
+// an outpost, a ferry, or a warp can still cross. It only stops a later tick from planning that miss again.
+struct ShipDrop
+{
+    xi::ZoneId        goal{};
+    timer::time_point at{};
+};
+
+std::map<uint32, ShipDrop> gShipDrop;
 // char id in the high 32, start zone in the next 16, goal in the low 16.
 // Set only when the plan is already over the cap before the walk starts. A wall-clock
 // cap mid-trip does not write one: the bot may be closer on the next try.
@@ -3388,7 +3400,9 @@ auto stallSeconds(const Walk& walk) -> uint32
     return static_cast<uint32>(std::chrono::duration_cast<std::chrono::seconds>(walk.routeTick - walk.progressAt).count());
 }
 
-// Once a second, and only a flat distance. A touch detour clears progressOn so the clock starts over.
+// Once a second. A touch detour clears progressOn so the clock starts over.
+// Straight-line distance to a zone line falls while the road curves around a hill, so a bot
+// who is still walking is not stalled. Standing still for the fallback window is the stall.
 auto progressStalled(Walk& walk, CCharEntity* PChar, const position_t& target, const timer::time_point tick) -> bool
 {
     if (moveFallbackSeconds() == 0 || PChar == nullptr)
@@ -3402,6 +3416,7 @@ auto progressStalled(Walk& walk, CCharEntity* PChar, const position_t& target, c
         walk.progressAt    = tick;
         walk.progressCheck = tick;
         walk.progressDist  = distance(PChar->loc.p, target, true);
+        walk.progressPos   = PChar->loc.p;
         return false;
     }
     if (tick - walk.progressCheck < std::chrono::seconds(1))
@@ -3410,11 +3425,13 @@ auto progressStalled(Walk& walk, CCharEntity* PChar, const position_t& target, c
     }
     walk.progressCheck = tick;
     const auto dist    = distance(PChar->loc.p, target, true);
-    // Already on the hop, or at least 5 yalms closer than the last gain. Waiting on the line is not a stall.
-    if (dist <= 5.0f || walk.progressDist - dist >= 5.0f)
+    const auto moved   = distance(PChar->loc.p, walk.progressPos, true);
+    // Already on the hop, closer, or still walking. Waiting on the line is not a stall.
+    if (dist <= 5.0f || walk.progressDist - dist >= 5.0f || moved >= 5.0f)
     {
         walk.progressAt   = tick;
         walk.progressDist = dist;
+        walk.progressPos  = PChar->loc.p;
         return false;
     }
     return tick - walk.progressAt >= std::chrono::seconds(moveFallbackSeconds());
@@ -3811,6 +3828,124 @@ auto shipGapReason(const xi::ZoneId from, const xi::ZoneId to, const CCharEntity
         return "ship wait";
     }
     return "no zone line";
+}
+
+// No pass, permit, or fare. Empty when the missing item is not what blocks the pair, so a search can
+// still take an outpost, a ferry, or a warp. Call this only after that search found no hop.
+// The public shipDenied, below the anonymous namespace, forwards here.
+auto shipGapBlock(const xi::ZoneId from, const xi::ZoneId to, const CCharEntity* PChar) -> std::string_view
+{
+    if (PChar == nullptr || from == to)
+    {
+        return {};
+    }
+    const auto why = shipGapReason(from, to, PChar);
+    if (why == "needs kazham airship pass" || why == "needs boarding permit" || why == "needs ferry ticket")
+    {
+        return why;
+    }
+    return {};
+}
+
+// Camp and follow travel() on Failed. A mission, citizen, hourglass, bag, or starter stops on Failed.
+// The hold is not refreshed here: gClosedHold is per character, and refreshing it would freeze
+// every other party walk for the whole three minutes.
+auto shipStandTrip(const std::string_view what) -> bool
+{
+    return what == "camp" || what == "follow" || what == "pfollow" || what == "party";
+}
+
+auto finishShipDrop(Walk& walk, CCharEntity* PChar) -> RouteMove
+{
+    if (!shipStandTrip(walk.tripWhat))
+    {
+        gWalks.erase(PChar->id);
+        return RouteMove::Failed;
+    }
+    walk.search.reset();
+    walk.hops.clear();
+    walk.at          = 0;
+    walk.escaped     = false;
+    walk.shipHold    = true;
+    walk.progressOn  = false;
+    walk.progressAt  = {};
+    walk.progressHop = static_cast<std::size_t>(-1);
+    stand(PChar);
+    return RouteMove::Moving;
+}
+
+// The last search found nothing, and the pass is still missing. Nullopt when the row is gone, the
+// three minutes are up, or the bot can board now, so the search runs again.
+auto shipDropHeld(Walk& walk, CCharEntity* PChar) -> std::optional<RouteMove>
+{
+    const auto it = gShipDrop.find(PChar->id);
+    if (it == gShipDrop.end())
+    {
+        return std::nullopt;
+    }
+    // A hop list is a route the search already accepted. Do not throw it out for an older miss.
+    if (walk.search != nullptr || !walk.hops.empty())
+    {
+        walk.shipHold = false;
+        gShipDrop.erase(it);
+        return std::nullopt;
+    }
+    const auto now = timer::now();
+    if (it->second.goal != walk.goal || it->second.at == timer::time_point{} || now - it->second.at >= std::chrono::minutes(3))
+    {
+        walk.shipHold = false;
+        gShipDrop.erase(it);
+        return std::nullopt;
+    }
+    if (shipGapBlock(PChar->getZone(), walk.goal, PChar).empty())
+    {
+        walk.shipHold = false;
+        gShipDrop.erase(it);
+        return std::nullopt;
+    }
+    return finishShipDrop(walk, PChar);
+}
+
+// One line per bot per goal. The search has already failed, so this does not walk out the nearest line.
+auto dropShipGap(Walk& walk, CCharEntity* PChar, const std::string_view why) -> RouteMove
+{
+    const auto now  = timer::now();
+    const auto it   = gShipDrop.find(PChar->id);
+    const bool quiet = it != gShipDrop.end() && it->second.goal == walk.goal && it->second.at != timer::time_point{} &&
+                       now - it->second.at < std::chrono::minutes(3);
+    if (!quiet)
+    {
+        auto& row = gShipDrop[PChar->id];
+        row.goal  = walk.goal;
+        row.at    = now;
+        noteWalkGap(PChar->getZone(), walk.goal, why);
+        if (!shipStandTrip(walk.tripWhat))
+        {
+            return failRoute(PChar->id, PChar->getName(), why);
+        }
+        noteUnboardedRide(walk, PChar->getName(), why);
+        const auto label = walk.tripWhat.empty() ? std::string_view("walk") : std::string_view(walk.tripWhat);
+        if (partyClosed(walk.tripWhat))
+        {
+            gClosedHold[PChar->id] = now + kPartyRetry;
+        }
+        if (closedTrip(walk.tripWhat))
+        {
+            gFallback.erase(PChar->id);
+        }
+        ShowInfoFmt("bots: {} route failed ({}): {}", PChar->getName(), label, why);
+        walk.search.reset();
+        walk.hops.clear();
+        walk.at          = 0;
+        walk.escaped     = false;
+        walk.shipHold    = true;
+        walk.progressOn  = false;
+        walk.progressAt  = {};
+        walk.progressHop = static_cast<std::size_t>(-1);
+        stand(PChar);
+        return RouteMove::Moving;
+    }
+    return finishShipDrop(walk, PChar);
 }
 
 auto giveUp(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> RouteMove
@@ -5049,6 +5184,7 @@ struct SupplyRun
     timer::time_point progressAt{};
     timer::time_point progressCheck{};
     float             progressDist{};
+    position_t        progressPos{};
     bool              progressOn{};
 };
 
@@ -5750,6 +5886,7 @@ auto supplyStalled(SupplyRun& run, CCharEntity* PChar, const position_t& target,
         run.progressAt    = tick;
         run.progressCheck = tick;
         run.progressDist  = distance(PChar->loc.p, target, true);
+        run.progressPos   = PChar->loc.p;
         return false;
     }
     if (tick - run.progressCheck < std::chrono::seconds(1))
@@ -5758,10 +5895,12 @@ auto supplyStalled(SupplyRun& run, CCharEntity* PChar, const position_t& target,
     }
     run.progressCheck = tick;
     const auto dist   = distance(PChar->loc.p, target, true);
-    if (dist <= 5.0f || run.progressDist - dist >= 5.0f)
+    const auto moved  = distance(PChar->loc.p, run.progressPos, true);
+    if (dist <= 5.0f || run.progressDist - dist >= 5.0f || moved >= 5.0f)
     {
         run.progressAt   = tick;
         run.progressDist = dist;
+        run.progressPos  = PChar->loc.p;
         return false;
     }
     return tick - run.progressAt >= serviceGiveUp();
@@ -5846,6 +5985,11 @@ auto walkSupplyNpc(CCharEntity* PChar, Bot* bot, PacketSystem* packets, const ti
 }
 
 } // namespace
+
+auto shipDenied(const xi::ZoneId from, const xi::ZoneId to, const CCharEntity* PChar) -> std::string_view
+{
+    return shipGapBlock(from, to, PChar);
+}
 
 // One zone-line search from `from`, kept for the process. A camp pick asks this for every row in range.
 auto reachFrom(const xi::ZoneId from) -> const std::vector<ZoneReach>&
@@ -5960,6 +6104,7 @@ void clearHopDeny(const uint32 charId)
         {
             it = gHopDeny.erase(it);
         }
+        gShipDrop.erase(charId);
     }
     pruneHopDeny(timer::now());
 }
@@ -6215,6 +6360,9 @@ void warmFootReach()
 void dropRoute(const uint32 charId)
 {
     gWalks.erase(charId);
+    // Arrival and an ended trip forget the denial. A stand that is still holding the goal keeps
+    // its row: that path erases nothing through here.
+    gShipDrop.erase(charId);
 }
 
 void noteGapCensus(const timer::time_point tick)
@@ -6248,6 +6396,17 @@ void endRoute(const uint32 charId)
             }
         }
         pruneHopDeny(now);
+        for (auto it = gShipDrop.begin(); it != gShipDrop.end();)
+        {
+            if (it->second.at == timer::time_point{} || now >= it->second.at + std::chrono::minutes(3))
+            {
+                it = gShipDrop.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
     }
 }
 
@@ -6283,7 +6442,10 @@ auto routeWalking(const uint32 charId) -> bool
 auto routeStepping(const uint32 charId) -> bool
 {
     const auto it = gWalks.find(charId);
-    return it != gWalks.end() && it->second.used && !it->second.hops.empty();
+    // shipHold is a denied continent trip that is standing on purpose. A search still in hand
+    // is the same: follow treats a still walk as a stall and travel()s it.
+    return it != gWalks.end() && it->second.used &&
+           (it->second.shipHold || it->second.search != nullptr || !it->second.hops.empty());
 }
 
 auto routeDeckWait(const uint32 charId) -> bool
@@ -6749,6 +6911,15 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             walk.deckGaveUp = true;
         }
     }
+    // A previous search already found no hop, and the pass is still missing. Do not plan that miss
+    // again, and do not walk out. A new pass, or three minutes, lets the search run.
+    if (!onAnyVoyage(static_cast<uint16>(PChar->getZone())))
+    {
+        if (const auto held = shipDropHeld(walk, PChar); held.has_value())
+        {
+            return *held;
+        }
+    }
     if (walk.holdFallback != timer::time_point{} && tick < walk.holdFallback && PChar->getZone() == walk.holdZone)
     {
         return RouteMove::Moving;
@@ -6866,6 +7037,12 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         }
         if (result == PlanResult::None)
         {
+            // Warps, rides, and services were already in this search. A missing pass with no other
+            // hop is unreachable: drop it. A same-continent miss still walks the nearest exit.
+            if (const auto why = shipGapBlock(PChar->getZone(), walk.goal, PChar); !why.empty())
+            {
+                return dropShipGap(walk, PChar, why);
+            }
             if (!installEscape(walk, PChar))
             {
                 return giveUp(walk, PChar, "no zone line");
@@ -6875,6 +7052,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
 
     if (walk.hops.empty())
     {
+        if (const auto why = shipGapBlock(PChar->getZone(), walk.goal, PChar); !why.empty())
+        {
+            return dropShipGap(walk, PChar, why);
+        }
         return giveUp(walk, PChar, "no zone line");
     }
 
@@ -7033,6 +7214,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                     walk.progressHop  = walk.at;
                     walk.progressAt   = tick;
                     walk.progressDist = distance(PChar->loc.p, hop.origin, true);
+                    walk.progressPos  = PChar->loc.p;
                 }
                 const auto wait = moveFallbackSeconds() > 0 ? moveFallbackSeconds() : 15;
                 if (tick - walk.progressAt >= std::chrono::seconds(wait))
@@ -7055,6 +7237,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         {
             walk.progressAt   = tick;
             walk.progressDist = distance(PChar->loc.p, hop.origin, true);
+            walk.progressPos  = PChar->loc.p;
             walk.progressOn   = true;
             walk.progressHop  = walk.at;
             // The line leaves this process. Land in the camp zone, not the first zone past the gate.
