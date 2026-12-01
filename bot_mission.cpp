@@ -107,11 +107,18 @@ auto                  exFactRows() -> const std::vector<ms::Fact>&;
 constexpr uint16 kDoorFactBase = 4000;
 constexpr uint16 kExFactBase   = 5000;
 
-constexpr uint32 kCancelOption = 1u << 30; // utils.EVENT_CANCELLED_OPTION
-constexpr float  kStand        = 4.0f;
-constexpr float  kPlayerGap    = 6.0f;
-constexpr auto   kEventWait    = std::chrono::seconds(30);
-constexpr auto   kPlayerWait   = std::chrono::seconds(60);
+using errand::kCancelOption;
+using errand::kStand;
+using errand::kPlayerGap;
+using errand::kEventWait;
+using errand::kPlayerWait;
+using errand::eventArea;
+using errand::fighting;
+using errand::standUp;
+using errand::realPlayerNear;
+using errand::sendTalk;
+using errand::endCutscene;
+using errand::gilOf;
 auto checkGap() -> std::chrono::seconds
 {
     return std::chrono::seconds(missionCheckSeconds());
@@ -122,76 +129,8 @@ constexpr auto   kLossWindow   = std::chrono::hours(1);
 constexpr float  kLastSlot     = 20.0f;
 constexpr uint8  kLossCap      = 3; // one try and two retries inside the hour
 
-// The order is the chain. The header only holds facts.
-constexpr ms::FactId kSandy[] = {
-    ms::FactId::SandyAccept11, ms::FactId::SandyFarm11,    ms::FactId::SandyTrade11,  ms::FactId::SandyAccept12,
-    ms::FactId::SandyTomb12,   ms::FactId::SandyFarm12,    ms::FactId::SandyTrade12,  ms::FactId::SandyAccept13,
-    ms::FactId::SandyArnau13,  ms::FactId::SandyBcnm13,    ms::FactId::SandyDoor13,   ms::FactId::SandyFinish13,
-};
-
-constexpr ms::FactId kBastok[] = {
-    ms::FactId::BastokAccept11, ms::FactId::BastokReport11, ms::FactId::BastokNaji11,   ms::FactId::BastokAccept12,
-    ms::FactId::BastokCid12,    ms::FactId::BastokGeyser12, ms::FactId::BastokCidDone12, ms::FactId::BastokAccept13,
-    ms::FactId::BastokFarm13,   ms::FactId::BastokTrade13,
-};
-
-constexpr ms::FactId kWindy[] = {
-    ms::FactId::WindyAccept11, ms::FactId::WindyHakkuru11, ms::FactId::WindyGate11,   ms::FactId::WindyGizmo11,
-    ms::FactId::WindyOrb11,    ms::FactId::WindyAccept12,  ms::FactId::WindyApururu12, ms::FactId::WindyPore12,
-    ms::FactId::WindyPlace12,  ms::FactId::WindyStar12,    ms::FactId::WindyCollect12, ms::FactId::WindyZone12,
-    ms::FactId::WindyDone12,   ms::FactId::WindyAccept13,  ms::FactId::WindyLeepe13,   ms::FactId::WindyFood13,
-    ms::FactId::WindyDrink13,  ms::FactId::WindyRoof13,    ms::FactId::WindyFinish13,
-};
-
-// Same 1-x steps, then 2-1 and Journey Abroad. Walked only while MISSION_ABROAD is on.
-constexpr ms::FactId kSandyAbroad[] = {
-    ms::FactId::SandyAccept11,    ms::FactId::SandyFarm11,      ms::FactId::SandyTrade11,     ms::FactId::SandyAccept12,
-    ms::FactId::SandyTomb12,      ms::FactId::SandyFarm12,      ms::FactId::SandyTrade12,     ms::FactId::SandyAccept13,
-    ms::FactId::SandyArnau13,     ms::FactId::SandyBcnm13,      ms::FactId::SandyDoor13,      ms::FactId::SandyFinish13,
-    ms::FactId::SandyAccept21,    ms::FactId::SandyGalai21,     ms::FactId::SandyEqueso21,    ms::FactId::SandyDeauf21,
-    ms::FactId::SandyVico21,      ms::FactId::SandyLauri21,     ms::FactId::SandyNarve21,     ms::FactId::SandyRuillont21,
-    ms::FactId::SandySwordG21,    ms::FactId::SandySwordE21,    ms::FactId::SandySwordD21,    ms::FactId::SandySwordTrade21,
-    ms::FactId::SandyCert21,      ms::FactId::SandyTurnin21,    ms::FactId::SandyAccept23,    ms::FactId::SandyHalver505,
-    ms::FactId::SandySavae204,    ms::FactId::SandyMourices448, ms::FactId::SandyPius355,     ms::FactId::SandyGrohm423,
-    ms::FactId::SandyGrohm425,    ms::FactId::SandySand,        ms::FactId::SandyOut,         ms::FactId::SandyIn,
-    ms::FactId::SandyGravel,      ms::FactId::SandySeam,        ms::FactId::SandyPick,        ms::FactId::SandyMourices462,
-    ms::FactId::SandyKupipi242,   ms::FactId::SandyWaitBalgas,  ms::FactId::SandyMourices467, ms::FactId::SandyHeavens42,   ms::FactId::SandyKupipi238,
-    ms::FactId::SandyUu42,        ms::FactId::SandyShields,     ms::FactId::SandyMourices457, ms::FactId::SandySavae206,
-    ms::FactId::SandyPius28,      ms::FactId::SandyGrohm426,    ms::FactId::SandyWaitWaugh,   ms::FactId::SandySavae207,
-    ms::FactId::SandyHalver507,
-};
-
-constexpr ms::FactId kBastokAbroad[] = {
-    ms::FactId::BastokAccept11,   ms::FactId::BastokReport11,   ms::FactId::BastokNaji11,     ms::FactId::BastokAccept12,
-    ms::FactId::BastokCid12,      ms::FactId::BastokGeyser12,   ms::FactId::BastokCidDone12,  ms::FactId::BastokAccept13,
-    ms::FactId::BastokFarm13,     ms::FactId::BastokTrade13,    ms::FactId::BastokAccept21,   ms::FactId::BastokCid505,
-    ms::FactId::BastokFade21,     ms::FactId::BastokCid506,     ms::FactId::BastokAyame21,    ms::FactId::BastokAccept23,
-    ms::FactId::BastokNaji713,    ms::FactId::BastokBaraka581,  ms::FactId::BastokMelek48,    ms::FactId::BastokHelaku536,
-    ms::FactId::BastokHalver501,  ms::FactId::BastokVatgit,     ms::FactId::BastokHelaku543,  ms::FactId::BastokMelek61,
-    ms::FactId::BastokKupipi242,  ms::FactId::BastokWaitBalgas, ms::FactId::BastokMelek66,    ms::FactId::BastokHeavens42,  ms::FactId::BastokKupipi239,
-    ms::FactId::BastokGold53,     ms::FactId::BastokUu40,       ms::FactId::BastokKnife,      ms::FactId::BastokKnifeTrade,
-    ms::FactId::BastokMelek55,    ms::FactId::BastokHelaku537,  ms::FactId::BastokHalver503,  ms::FactId::BastokWaitHorlais,
-    ms::FactId::BastokHelaku545,  ms::FactId::BastokNaji714,
-};
-
-constexpr ms::FactId kWindyAbroad[] = {
-    ms::FactId::WindyAccept11,    ms::FactId::WindyHakkuru11,   ms::FactId::WindyGate11,      ms::FactId::WindyGizmo11,
-    ms::FactId::WindyOrb11,       ms::FactId::WindyAccept12,    ms::FactId::WindyApururu12,   ms::FactId::WindyPore12,
-    ms::FactId::WindyPlace12,     ms::FactId::WindyStar12,      ms::FactId::WindyCollect12,   ms::FactId::WindyZone12,
-    ms::FactId::WindyDone12,      ms::FactId::WindyAccept13,    ms::FactId::WindyLeepe13,     ms::FactId::WindyFood13,
-    ms::FactId::WindyDrink13,     ms::FactId::WindyRoof13,      ms::FactId::WindyFinish13,    ms::FactId::WindyAccept21,
-    ms::FactId::WindyTosuka160,   ms::FactId::WindyNanaa165,    ms::FactId::WindyRock21,      ms::FactId::WindyNanaa169,
-    ms::FactId::WindyDoor5ca,     ms::FactId::WindyDoor6n2,     ms::FactId::WindyTosuka168,   ms::FactId::WindyAccept23,
-    ms::FactId::WindyKupipi95,    ms::FactId::WindyPatt254,     ms::FactId::WindyHeruze582,   ms::FactId::WindyPius355,
-    ms::FactId::WindyGrohm423,    ms::FactId::WindyGrohm425,    ms::FactId::WindySand,        ms::FactId::WindyOut,
-    ms::FactId::WindyIn,          ms::FactId::WindyGravel,      ms::FactId::WindySeam,        ms::FactId::WindyPick,
-    ms::FactId::WindyKasaroro547, ms::FactId::WindyHalver504,   ms::FactId::WindyWaitHorlais, ms::FactId::WindyKasaroro551,
-    ms::FactId::WindyKasaroro546,
-    ms::FactId::WindyHalver502,   ms::FactId::WindyVatgit,      ms::FactId::WindyKasaroro550, ms::FactId::WindyPatt256,
-    ms::FactId::WindyPius28,      ms::FactId::WindyGrohm426,    ms::FactId::WindyWaitWaugh,   ms::FactId::WindyPatt257,
-    ms::FactId::WindyKupipi101,
-};
-
+// The order is the chain. Rank 1 and the abroad walk are prefixes of the rank-6 array.
+// The header only holds facts.
 // 1-1 through 5-2. Walked only while MISSION_TO_RANK6 is on. The abroad steps stay first.
 constexpr ms::FactId kSandyRank6[] = {
     ms::FactId::SandyAccept11,    ms::FactId::SandyFarm11,      ms::FactId::SandyTrade11,     ms::FactId::SandyAccept12,
@@ -271,6 +210,21 @@ constexpr ms::FactId kWindyRank6[] = {
     ms::FactId::WindyReturn215,   ms::FactId::WindySeal216,
 };
 
+// Cuts into the rank-6 chains. Rank 1 ends on the 1-3 finish. Abroad ends on the 2-3 turn-in.
+constexpr std::size_t kSandyRank1N   = 12; // SandyFinish13
+constexpr std::size_t kSandyAbroadN  = 54; // SandyHalver507
+constexpr std::size_t kBastokRank1N  = 10; // BastokTrade13
+constexpr std::size_t kBastokAbroadN = 39; // BastokNaji714
+constexpr std::size_t kWindyRank1N   = 19; // WindyFinish13
+constexpr std::size_t kWindyAbroadN  = 54; // WindyKupipi101
+
+static_assert(kSandyRank6[kSandyRank1N - 1] == ms::FactId::SandyFinish13);
+static_assert(kSandyRank6[kSandyAbroadN - 1] == ms::FactId::SandyHalver507);
+static_assert(kBastokRank6[kBastokRank1N - 1] == ms::FactId::BastokTrade13);
+static_assert(kBastokRank6[kBastokAbroadN - 1] == ms::FactId::BastokNaji714);
+static_assert(kWindyRank6[kWindyRank1N - 1] == ms::FactId::WindyFinish13);
+static_assert(kWindyRank6[kWindyAbroadN - 1] == ms::FactId::WindyKupipi101);
+
 enum class Step : uint8
 {
     Moving  = 1,
@@ -294,22 +248,6 @@ auto nationWord(const uint8 nation) -> const char*
     }
 }
 
-auto eventArea(const xi::ZoneId zone) -> bool
-{
-    switch (zone)
-    {
-        case xi::ZoneId::HallOfTheGods:
-        case xi::ZoneId::RuaunGardens:
-        case xi::ZoneId::TheShrineOfRuavitau:
-        case xi::ZoneId::Altaieu:
-        case xi::ZoneId::GrandPalaceOfHuxzoi:
-        case xi::ZoneId::TheGardenOfRuhmet:
-            return true;
-        default:
-            return dynamisZone(zone);
-    }
-}
-
 // Horlais, Waughroon, Balgas, Throne Room, Qu'Bia. Ghelsba is a normal zone and is not here.
 auto battlefieldMap(const xi::ZoneId zone) -> bool
 {
@@ -329,11 +267,6 @@ auto battlefieldMap(const xi::ZoneId zone) -> bool
 auto spotAt(const float x, const float y, const float z) -> position_t
 {
     return position_t{ x, y, z, 0, 0 };
-}
-
-auto fighting(const CCharEntity* PChar) -> bool
-{
-    return (PChar->PAI != nullptr && PChar->PAI->IsEngaged()) || PChar->GetBattleTarget() != nullptr;
 }
 
 auto zoning(const CCharEntity* PChar) -> bool
@@ -750,33 +683,42 @@ auto ready(CCharEntity* PChar, const ms::Fact& fact) -> bool
 
 auto chainFor(const uint8 nation) -> std::pair<const ms::FactId*, std::size_t>
 {
+    const ms::FactId* ids = nullptr;
+    std::size_t       rank1  = 0;
+    std::size_t       abroad = 0;
+    std::size_t       all    = 0;
+    switch (nation)
+    {
+        case 0:
+            ids    = kSandyRank6;
+            rank1  = kSandyRank1N;
+            abroad = kSandyAbroadN;
+            all    = std::size(kSandyRank6);
+            break;
+        case 1:
+            ids    = kBastokRank6;
+            rank1  = kBastokRank1N;
+            abroad = kBastokAbroadN;
+            all    = std::size(kBastokRank6);
+            break;
+        case 2:
+            ids    = kWindyRank6;
+            rank1  = kWindyRank1N;
+            abroad = kWindyAbroadN;
+            all    = std::size(kWindyRank6);
+            break;
+        default:
+            return { nullptr, 0 };
+    }
     if (missionToRank6On())
     {
-        switch (nation)
-        {
-            case 0: return { kSandyRank6, std::size(kSandyRank6) };
-            case 1: return { kBastokRank6, std::size(kBastokRank6) };
-            case 2: return { kWindyRank6, std::size(kWindyRank6) };
-            default: return { nullptr, 0 };
-        }
+        return { ids, all };
     }
     if (missionAbroadOn())
     {
-        switch (nation)
-        {
-            case 0: return { kSandyAbroad, std::size(kSandyAbroad) };
-            case 1: return { kBastokAbroad, std::size(kBastokAbroad) };
-            case 2: return { kWindyAbroad, std::size(kWindyAbroad) };
-            default: return { nullptr, 0 };
-        }
+        return { ids, abroad };
     }
-    switch (nation)
-    {
-        case 0: return { kSandy, std::size(kSandy) };
-        case 1: return { kBastok, std::size(kBastok) };
-        case 2: return { kWindy, std::size(kWindy) };
-        default: return { nullptr, 0 };
-    }
+    return { ids, rank1 };
 }
 
 // Lower is sooner. Holding the item beats standing in its zone, which beats a loaded zone.
@@ -1274,30 +1216,6 @@ void noteMission(Bot& bot, CCharEntity* PChar)
     }
 }
 
-void endCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option, const uint16 mode = static_cast<uint16>(GP_CLI_COMMAND_EVENTEND_MODE::End))
-{
-    const auto* target = PChar->currentEvent != nullptr ? PChar->currentEvent->targetEntity : nullptr;
-    auto        packet = makePacket<GP_CLI_COMMAND_EVENTEND>();
-    auto*       end    = packet->as<GP_CLI_COMMAND_EVENTEND>();
-    end->UniqueNo      = target != nullptr ? target->id : PChar->id;
-    end->ActIndex      = target != nullptr ? target->targid : PChar->targid;
-    end->EndPara       = option;
-    end->Mode          = mode;
-    end->EventNum      = static_cast<uint16_t>(PChar->getZone());
-    end->EventPara     = static_cast<uint16_t>(PChar->currentEvent->eventId);
-    send(bot, packets, *packet);
-}
-
-void sendTalk(Bot& bot, PacketSystem& packets, const uint32 id, const uint16 targid)
-{
-    auto  packet     = makePacket<GP_CLI_COMMAND_ACTION>();
-    auto* action     = packet->as<GP_CLI_COMMAND_ACTION>();
-    action->UniqueNo = id;
-    action->ActIndex = targid;
-    action->ActionID = GP_CLI_COMMAND_ACTION_ACTIONID::Talk;
-    send(bot, packets, *packet);
-}
-
 void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 id, const uint16 targid, const ms::Fact& fact)
 {
     auto* bag = PChar->getStorage(xi::Container::Inventory);
@@ -1406,26 +1324,6 @@ auto sendRegister(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uin
     return true;
 }
 
-auto realPlayerNear(CCharEntity* PChar, const position_t& at) -> bool
-{
-    if (PChar->loc.zone == nullptr)
-    {
-        return false;
-    }
-    bool near = false;
-    PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
-        if (near || other == nullptr || other->id == PChar->id || isPoolChar(other->id) || other->isDead() || other->status != xi::Status::Normal)
-        {
-            return;
-        }
-        if (distance(other->loc.p, at) <= kPlayerGap)
-        {
-            near = true;
-        }
-    });
-    return near;
-}
-
 // A real player's party is on the battlefield menu, or someone is standing on the door.
 auto playerRegistering(CCharEntity* PChar, const position_t& door) -> bool
 {
@@ -1477,42 +1375,9 @@ auto otherBotNear(CCharEntity* PChar, const position_t& at) -> bool
     return near;
 }
 
-void standUp(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
-{
-    if (bot.sitting)
-    {
-        setSitting(bot, packets, false);
-    }
-    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
-    {
-        auto  packet = makePacket<GP_CLI_COMMAND_CAMP>();
-        packet->as<GP_CLI_COMMAND_CAMP>()->Mode = static_cast<uint32_t>(GP_CLI_COMMAND_CAMP_MODE::Off);
-        send(bot, packets, *packet);
-    }
-}
-
 void dropSide(Bot& bot, PacketSystem& packets, const timer::time_point tick)
 {
-    if (bot.bazaar || bot.auction)
-    {
-        return;
-    }
-    if (bot.fishing)
-    {
-        stopFishing(bot, packets, tick, "mission");
-    }
-    if (bot.crafting)
-    {
-        stopCrafting(bot, tick, "mission");
-    }
-    bot.gather.reset();
-    releaseShop(bot);
-    if (bot.woundsFarm)
-    {
-        endWoundsFarm(bot, tick, "mission");
-        return;
-    }
-    bot.activity = Activity::None;
+    errand::dropSide(bot, packets, tick, "mission", true);
 }
 
 auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint16 zoneId, const position_t& pos, const float within) -> Step
@@ -1646,24 +1511,7 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
 
 auto resolveNpc(MissionTrip& trip, CCharEntity* PChar, const uint32 npc) -> bool
 {
-    if (trip.looked && trip.lookedZone == PChar->getZone() && trip.npcId == npc)
-    {
-        return trip.targid != 0;
-    }
-    trip.looked     = true;
-    trip.lookedZone = PChar->getZone();
-    trip.npcId      = 0;
-    trip.targid     = 0;
-    auto* entity    = dynamic_cast<CNpcEntity*>(zoneutils::GetEntity(npc, TYPE_NPC));
-    if (entity == nullptr || entity->loc.zone == nullptr || entity->getZone() != PChar->getZone() || entity->PAI == nullptr || !entity->PAI->IsSpawned() ||
-        entity->status != xi::Status::Normal || entity->contentDisabled())
-    {
-        return false;
-    }
-    trip.npcId  = entity->id;
-    trip.targid = entity->targid;
-    trip.at     = entity->loc.p;
-    return true;
+    return errand::resolveNpc(PChar, npc, trip.npcId, trip.targid, trip.at, trip.looked, trip.lookedZone, true);
 }
 
 auto chooseGuard(MissionTrip& trip, CCharEntity* PChar, const uint8 nation) -> const ms::Guard*
@@ -2009,24 +1857,64 @@ struct MapDoor
     float  lz;
 };
 
-constexpr MapDoor kMaps[] = {
-    { 206, 204, packLine('z', '5', 'o', '2'), 244.965f, -26.953f, 59.998f },
-    { 165, 162, packLine('z', '4', 'i', '2'), -559.607f, -72.731f, 59.959f },
-};
-
+// Qu'Bia and the Throne Room. The parent line is the one already stored on that circle.
 auto mapFor(const uint16 zone) -> const MapDoor*
 {
-    for (const auto& row : kMaps)
+    if (zone != 206 && zone != 165)
     {
-        if (row.zone == zone)
+        return nullptr;
+    }
+    static MapDoor doors[2]{};
+    static bool    ready = false;
+    if (!ready)
+    {
+        ready        = true;
+        uint8 filled = 0;
+        for (const auto& row : kCircles)
         {
-            return &row;
+            if (filled >= 2 || (row.zone != 206 && row.zone != 165))
+            {
+                continue;
+            }
+            doors[filled].zone   = row.zone;
+            doors[filled].parent = row.parent;
+            doors[filled].line   = row.line;
+            doors[filled].lx     = row.lx;
+            doors[filled].ly     = row.ly;
+            doors[filled].lz     = row.lz;
+            ++filled;
+        }
+    }
+    for (const auto& door : doors)
+    {
+        if (door.zone == zone)
+        {
+            return &door;
         }
     }
     return nullptr;
 }
 
 auto leaderChar(CCharEntity* PChar) -> CCharEntity*;
+
+auto circleInZone(const uint16 zone) -> const Circle*;
+
+// Entrance, parent line, and exits. The caller's bcnm, menu, and player rules stay as they were.
+void copyCirclePlace(Circle& row, const Circle& src)
+{
+    row.entry    = src.entry;
+    row.ex       = src.ex;
+    row.ey       = src.ey;
+    row.ez       = src.ez;
+    row.parent   = src.parent;
+    row.line     = src.line;
+    row.lx       = src.lx;
+    row.ly       = src.ly;
+    row.lz       = src.lz;
+    row.exits[0] = src.exits[0];
+    row.exits[1] = src.exits[1];
+    row.exits[2] = src.exits[2];
+}
 
 // Shattering Stars. One circle per old job. maxPlayers on the server is 1, so minPlayers stays 0.
 // The entrance, parent line, and exits are the same burning circles the rank battles use.
@@ -2060,75 +1948,21 @@ auto maatCircle(const uint8 job) -> const Circle*
             row.fixedArea  = 0;
             row.levelCap   = 0;
             row.nFacts     = 0;
-            switch (kJob[i].zone)
+            if (const auto* src = circleInZone(kJob[i].zone))
             {
-                case 139:
-                    row.entry  = 17347120u;
-                    row.ex     = -502.952f;
-                    row.ey     = 158.290f;
-                    row.ez     = -212.555f;
-                    row.parent = 142;
-                    row.line   = packLine('z', '3', 'y', '8');
-                    row.lx     = 443.240f;
-                    row.ly     = -43.033f;
-                    row.lz     = 169.684f;
-                    row.exits[0] = { 17347121u, -416.581f, 118.290f, -27.347f };
-                    row.exits[1] = { 17347122u, -176.798f, -1.709f, 152.569f };
-                    row.exits[2] = { 17347123u, 63.131f, -121.709f, 332.551f };
-                    break;
-                case 144:
-                    row.entry  = 17367784u;
-                    row.ex     = -339.601f;
-                    row.ey     = 104.304f;
-                    row.ez     = -260.341f;
-                    row.parent = 143;
-                    row.line   = packLine('z', '3', 'z', '2');
-                    row.lx     = 117.365f;
-                    row.ly     = -43.612f;
-                    row.lz     = -140.074f;
-                    row.exits[0] = { 17367785u, -260.800f, 60.304f, -139.564f };
-                    row.exits[1] = { 17367786u, -60.971f, 0.304f, 20.262f };
-                    row.exits[2] = { 17367787u, 139.246f, -59.695f, 140.031f };
-                    break;
-                case 146:
-                    row.entry  = 17375822u;
-                    row.ex     = 298.946f;
-                    row.ey     = -124.124f;
-                    row.ez     = 341.304f;
-                    row.parent = 145;
-                    row.line   = packLine('z', '4', '1', '2');
-                    row.lx     = -139.999f;
-                    row.ly     = -7.532f;
-                    row.lz     = -300.329f;
-                    row.exits[0] = { 17375823u, -139.043f, 55.885f, -140.739f };
-                    row.exits[1] = { 17375824u, 21.007f, -4.114f, 59.248f };
-                    row.exits[2] = { 17375825u, 180.940f, -64.114f, 259.256f };
-                    break;
-                case 206:
-                    row.entry  = 17621587u;
-                    row.ex     = -213.708f;
-                    row.ey     = -24.624f;
-                    row.ez     = 20.092f;
-                    row.parent = 204;
-                    row.line   = packLine('z', '5', 'o', '2');
-                    row.lx     = 244.965f;
-                    row.ly     = -26.953f;
-                    row.lz     = 59.998f;
-                    row.exits[0] = { 17621588u, -399.882f, -199.500f, 496.178f };
-                    row.exits[1] = { 17621589u, 0.015f, 0.499f, 96.205f };
-                    row.exits[2] = { 17621590u, 399.915f, 200.499f, -303.828f };
-                    break;
-                default:
-                    // Chamber of Oracles. The quest teleport lands on this entrance. There is no parent line here.
-                    row.entry  = 17465524u;
-                    row.ex     = -220.147f;
-                    row.ey     = -1.882f;
-                    row.ez     = 22.995f;
-                    row.parent = 0;
-                    row.exits[0] = { 17465525u, -0.039f, 97.124f, -306.483f };
-                    row.exits[1] = { 17465526u, -0.014f, -2.874f, -66.402f };
-                    row.exits[2] = { 17465527u, 0.016f, -102.874f, 173.852f };
-                    break;
+                copyCirclePlace(row, *src);
+            }
+            else
+            {
+                // Chamber of Oracles. The quest teleport lands on this entrance. There is no parent line here.
+                row.entry    = 17465524u;
+                row.ex       = -220.147f;
+                row.ey       = -1.882f;
+                row.ez       = 22.995f;
+                row.parent   = 0;
+                row.exits[0] = { 17465525u, -0.039f, 97.124f, -306.483f };
+                row.exits[1] = { 17465526u, -0.014f, -2.874f, -66.402f };
+                row.exits[2] = { 17465527u, 0.016f, -102.874f, 173.852f };
             }
         }
     }
@@ -2156,18 +1990,10 @@ auto beyondCircle() -> const Circle*
         row.fixedArea  = 0;
         row.levelCap   = 0;
         row.nFacts     = 0;
-        row.entry      = 17347120u;
-        row.ex         = -502.952f;
-        row.ey         = 158.290f;
-        row.ez         = -212.555f;
-        row.parent     = 142;
-        row.line       = packLine('z', '3', 'y', '8');
-        row.lx         = 443.240f;
-        row.ly         = -43.033f;
-        row.lz         = 169.684f;
-        row.exits[0]   = { 17347121u, -416.581f, 118.290f, -27.347f };
-        row.exits[1]   = { 17347122u, -176.798f, -1.709f, 152.569f };
-        row.exits[2]   = { 17347123u, 63.131f, -121.709f, 332.551f };
+        if (const auto* src = circleInZone(139))
+        {
+            copyCirclePlace(row, *src);
+        }
     }
     return &row;
 }
@@ -2535,62 +2361,19 @@ void sendZoneLine(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uin
     send(bot, packets, *packet);
 }
 
+auto approachMap(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const MapDoor& map, const position_t& at) -> Step;
+
 // Walk to the entrance. A battlefield map is reached by the parent zoneline, never by travel().
+// A parent of 0 travels to the entrance. Every other circle is the same walk as approachMap.
 auto approachCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const Circle& circle) -> Step
 {
-    auto&      trip  = *bot.mission;
-    const auto zone  = static_cast<xi::ZoneId>(circle.zone);
-    const auto door  = spotAt(circle.ex, circle.ey, circle.ez);
-    if (PChar->getZone() == zone)
-    {
-        trip.leftAt = {};
-        if (distance(PChar->loc.p, door) > kStand)
-        {
-            walkTo(PChar, door, kStand, tick, "mission");
-            return Step::Moving;
-        }
-        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
-        {
-            PChar->PAI->PathFind->Clear();
-        }
-        return Step::Arrived;
-    }
-    if (circle.parent == 0)
+    const auto door = spotAt(circle.ex, circle.ey, circle.ez);
+    if (circle.parent == 0 && PChar->getZone() != static_cast<xi::ZoneId>(circle.zone))
     {
         return goTo(bot, packets, PChar, tick, circle.zone, door, kStand);
     }
-    const auto parent = static_cast<xi::ZoneId>(circle.parent);
-    const auto line   = spotAt(circle.lx, circle.ly, circle.lz);
-    if (PChar->getZone() != parent)
-    {
-        return goTo(bot, packets, PChar, tick, circle.parent, line, 4.0f);
-    }
-    if (zoning(PChar))
-    {
-        return Step::Moving;
-    }
-    if (distance(PChar->loc.p, line) > 4.0f)
-    {
-        walkTo(PChar, line, 4.0f, tick, "mission");
-        return Step::Moving;
-    }
-    if (trip.leftAt != timer::time_point{})
-    {
-        if (tick - trip.leftAt < kEventWait)
-        {
-            return Step::Moving;
-        }
-        trip.leftAt = {};
-        if (trip.hops >= 1)
-        {
-            stopTrip(bot, tick, "no path");
-            return Step::Stopped;
-        }
-        trip.hops++;
-    }
-    sendZoneLine(bot, packets, PChar, circle.line);
-    trip.leftAt = tick;
-    return Step::Moving;
+    const MapDoor map{ circle.zone, circle.parent, circle.line, circle.lx, circle.ly, circle.lz };
+    return approachMap(bot, packets, PChar, tick, map, door);
 }
 
 // Same parent-line entry as a circle, then walk to the NPC. Used for the throne-room door and a
@@ -2703,6 +2486,7 @@ auto woundsTrip(const Bot& bot) -> bool;
 
 // The quest bit was restored and came clear again. Leave the licence trip down for one hop window.
 void holdWoundsTrip(Bot& bot, CCharEntity* PChar, timer::time_point tick, bool licenceOnly);
+void noteGrassHour(Bot& bot, const timer::time_point tick);
 
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
@@ -3743,7 +3527,10 @@ auto outsiderOn(CCharEntity* PChar, CBattleEntity* mob) -> bool
     return false;
 }
 
-auto walkNm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+// limitBreakLabel: walkNm names a limit break. clearNoted: walkSlay forgets the wait line once the mob is up.
+// waitingOn, when set, is the line printed while that mob is not spawned.
+auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact,
+              CBattleEntity* (*findMob)(CCharEntity*, const ms::Fact&), const bool limitBreakLabel, const bool clearNoted, const char* waitingOn) -> bool
 {
     auto&      trip = *bot.mission;
     const auto camp = spotAt(fact.x, fact.y, fact.z);
@@ -3757,7 +3544,7 @@ auto walkNm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
         goTo(bot, packets, PChar, tick, fact.zone, camp, 20.0f);
         return true;
     }
-    auto*      mob    = livingMob(PChar, fact.npc);
+    auto*      mob    = findMob(PChar, fact);
     const bool player = realPlayerAt(zone, camp, kPlayerGap) != nullptr || (mob != nullptr && realPlayerAt(zone, mob->loc.p, kPlayerGap) != nullptr);
     if (player || (mob != nullptr && outsiderOn(PChar, mob)))
     {
@@ -3765,7 +3552,7 @@ auto walkNm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
         if (!trip.farmNoted)
         {
             const char* what = "mission";
-            if (trip.lb)
+            if (limitBreakLabel && trip.lb)
             {
                 what = "limit break";
             }
@@ -3792,11 +3579,28 @@ auto walkNm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     }
     if (mob != nullptr)
     {
+        if (clearNoted)
+        {
+            trip.farmNoted = false;
+        }
         bot.focusTarget = mob->id;
         trip.mobId      = mob->id;
         return false;
     }
+    if (waitingOn != nullptr && !trip.farmNoted)
+    {
+        ShowInfoFmt("bots: {} {}", bot.name, waitingOn);
+        trip.farmNoted = true;
+    }
     return true;
+}
+
+auto walkNm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    return walkHunt(
+        bot, packets, PChar, tick, fact,
+        [](CCharEntity* who, const ms::Fact& row) -> CBattleEntity* { return livingMob(who, row.npc); },
+        true, false, nullptr);
 }
 
 // Bastok 3-1 counts Copper Quadav deaths. The name on the entity is the script name with underscores.
@@ -3837,55 +3641,10 @@ auto copperQuadav(CCharEntity* PChar) -> CMobEntity*
 
 auto walkSlay(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
 {
-    auto&      trip = *bot.mission;
-    const auto camp = spotAt(fact.x, fact.y, fact.z);
-    const auto zone = static_cast<xi::ZoneId>(fact.zone);
-    if (PChar->getZone() != zone)
-    {
-        if (fighting(PChar))
-        {
-            return false;
-        }
-        goTo(bot, packets, PChar, tick, fact.zone, camp, 20.0f);
-        return true;
-    }
-    auto*      mob    = copperQuadav(PChar);
-    const bool player = realPlayerAt(zone, camp, kPlayerGap) != nullptr || (mob != nullptr && realPlayerAt(zone, mob->loc.p, kPlayerGap) != nullptr);
-    if (player || (mob != nullptr && outsiderOn(PChar, mob)))
-    {
-        dropFocus(bot);
-        if (!trip.farmNoted)
-        {
-            ShowInfoFmt("bots: {} {} yields camp", bot.name, trip.job ? "job quest" : "mission");
-            trip.farmNoted = true;
-        }
-        auto away = camp;
-        away.x += 20.0f;
-        goTo(bot, packets, PChar, tick, fact.zone, away, kStand);
-        return true;
-    }
-    if (fighting(PChar) || bot.focusTarget != 0)
-    {
-        return false;
-    }
-    const auto step = goTo(bot, packets, PChar, tick, fact.zone, camp, 20.0f);
-    if (step != Step::Arrived)
-    {
-        return true;
-    }
-    if (mob != nullptr)
-    {
-        trip.farmNoted  = false;
-        bot.focusTarget = mob->id;
-        trip.mobId      = mob->id;
-        return false;
-    }
-    if (!trip.farmNoted)
-    {
-        ShowInfoFmt("bots: {} mission waiting on copper quadav", bot.name);
-        trip.farmNoted = true;
-    }
-    return true;
+    return walkHunt(
+        bot, packets, PChar, tick, fact,
+        [](CCharEntity* who, const ms::Fact&) -> CBattleEntity* { return copperQuadav(who); },
+        false, true, "mission waiting on copper quadav");
 }
 
 auto walkRock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
@@ -3920,9 +3679,7 @@ auto walkCrystal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
 
 auto gilCount(CCharEntity* PChar) -> uint32
 {
-    auto*       bag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
-    const auto* gil = bag != nullptr ? bag->GetItem(0) : nullptr;
-    return gil != nullptr ? gil->getQuantity() : 0;
+    return gilOf(PChar);
 }
 
 auto walkShop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
@@ -5979,24 +5736,49 @@ auto gausebitGoal(const ju::Step& step) -> uint8
     return static_cast<uint8>(7 - step.varEq);
 }
 
+// flies 0: too high. flies > 0: the crane line. flies < 0: no loaded source.
+// party false sends no partySay. stopSolo logs the stop line when nothing was said and flies <= 0.
+// negativeAsCrane says the crane line for flies < 0 (the cohort-party stop does).
+// noteHour arms the job and licence clocks. A grassAskAt hour stays with the caller.
+void askGrass(Bot& bot, const timer::time_point tick, const int flies, const bool party, const bool noteHour, const bool stopSolo, const bool negativeAsCrane)
+{
+    const bool tooHigh = flies == 0;
+    const bool crane   = flies > 0 || (negativeAsCrane && flies < 0);
+    if (party && (tooHigh || crane))
+    {
+        partySay(bot, tooHigh ? "need gausebit wildgrass, the flies in Meriphataud are too high for me"
+                              : "need gausebit wildgrass from the crane flies in Meriphataud");
+        ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+    }
+    else if (stopSolo && flies <= 0)
+    {
+        if (flies == 0)
+        {
+            ShowInfoFmt("bots: {} job quest stopped: gausebit wildgrass is above this level", bot.name);
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, kGausebitWildgrass);
+        }
+    }
+    if (noteHour)
+    {
+        noteGrassHour(bot, tick);
+    }
+}
+
 // The hour from part 1. A party whose flies are above this bot is asked instead of walked in.
 // flies 0: loaded, too high. flies < 0: no Crane Fly is loaded.
 void holdGrass(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const int flies)
 {
     const bool party = PChar->PParty != nullptr && PChar->PParty->members.size() > 1;
-    if (flies == 0 && party)
+    // Any non-zero count, including a positive one, is the no-source line. Callers pass <= 0.
+    if (flies == 0)
     {
-        partySay(bot, "need gausebit wildgrass, the flies in Meriphataud are too high for me");
-        ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+        askGrass(bot, tick, 0, party, true, true, false);
+        return;
     }
-    else if (flies == 0)
-    {
-        ShowInfoFmt("bots: {} job quest stopped: gausebit wildgrass is above this level", bot.name);
-    }
-    else
-    {
-        ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, kGausebitWildgrass);
-    }
+    ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, kGausebitWildgrass);
     noteGrassHour(bot, tick);
 }
 
@@ -6131,25 +5913,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
         asked = tick + std::chrono::hours(1);
         const bool party = PChar->PParty != nullptr && PChar->PParty->members.size() > 1;
-        const auto flies = gausebitFlies(PChar);
-        if (party && flies == 0)
-        {
-            partySay(bot, "need gausebit wildgrass, the flies in Meriphataud are too high for me");
-            ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
-        }
-        else if (party && flies > 0)
-        {
-            partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
-            ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
-        }
-        else if (flies == 0)
-        {
-            ShowInfoFmt("bots: {} job quest stopped: gausebit wildgrass is above this level", bot.name);
-        }
-        else if (flies < 0)
-        {
-            ShowInfoFmt("bots: {} job quest stopped: no source for item {}", bot.name, kGausebitWildgrass);
-        }
+        askGrass(bot, tick, gausebitFlies(PChar), party, false, true, false);
         return false;
     }
     if (PChar->isInEvent())
@@ -6209,16 +5973,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         stopGrassFarm(bot, tick, "party");
         if (PChar->PParty != nullptr && PChar->PParty->members.size() > 1)
         {
-            const auto flies = gausebitFlies(PChar);
-            if (flies == 0)
-            {
-                partySay(bot, "need gausebit wildgrass, the flies in Meriphataud are too high for me");
-            }
-            else
-            {
-                partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
-            }
-            ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+            askGrass(bot, tick, gausebitFlies(PChar), true, false, false, true);
         }
         // A party stop does not arm the hour on its own. This wait is the ask.
         noteGrassHour(bot, tick);
@@ -6507,8 +6262,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
                         auto& asked = grassAskAt(PChar->id);
                         if (tick >= asked)
                         {
-                            partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
-                            ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+                            askGrass(bot, tick, 1, true, false, false, false);
                             asked = tick + std::chrono::hours(1);
                         }
                     }
@@ -6519,8 +6273,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
                 {
                     if (PChar->PParty != nullptr && PChar->PParty->members.size() > 1)
                     {
-                        partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
-                        ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+                        askGrass(bot, tick, 1, true, false, false, false);
                     }
                     noteGrassHour(bot, tick);
                     return false;
@@ -6587,9 +6340,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
             }
             else if (PChar->PParty != nullptr && PChar->PParty->members.size() > 1)
             {
-                partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
-                ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
-                noteGrassHour(bot, tick);
+                askGrass(bot, tick, flies, true, true, false, false);
             }
             else
             {
@@ -6646,8 +6397,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
                     auto& asked = grassAskAt(PChar->id);
                     if (tick >= asked)
                     {
-                        partySay(bot, "need gausebit wildgrass from the crane flies in Meriphataud");
-                        ShowInfoFmt("bots: {} asks the party for gausebit wildgrass", bot.name);
+                        askGrass(bot, tick, 1, true, false, false, false);
                         asked = tick + std::chrono::hours(1);
                     }
                 }
@@ -9937,5 +9687,146 @@ auto npcQueuePlace(CCharEntity* self, const position_t& at) -> int
     });
     return overflow ? count + 1 : count;
 }
+
+namespace errand
+{
+
+auto eventArea(const xi::ZoneId zone) -> bool
+{
+    switch (zone)
+    {
+        case xi::ZoneId::HallOfTheGods:
+        case xi::ZoneId::RuaunGardens:
+        case xi::ZoneId::TheShrineOfRuavitau:
+        case xi::ZoneId::Altaieu:
+        case xi::ZoneId::GrandPalaceOfHuxzoi:
+        case xi::ZoneId::TheGardenOfRuhmet:
+            return true;
+        default:
+            return dynamisZone(zone);
+    }
+}
+
+auto fighting(const CCharEntity* PChar) -> bool
+{
+    return (PChar->PAI != nullptr && PChar->PAI->IsEngaged()) || PChar->GetBattleTarget() != nullptr;
+}
+
+void standUp(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (bot.sitting)
+    {
+        setSitting(bot, packets, false);
+    }
+    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+    {
+        auto  packet = makePacket<GP_CLI_COMMAND_CAMP>();
+        packet->as<GP_CLI_COMMAND_CAMP>()->Mode = static_cast<uint32_t>(GP_CLI_COMMAND_CAMP_MODE::Off);
+        send(bot, packets, *packet);
+    }
+}
+
+auto realPlayerNear(CCharEntity* PChar, const position_t& at) -> bool
+{
+    if (PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    bool near = false;
+    PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
+        if (near || other == nullptr || other->id == PChar->id || isPoolChar(other->id) || other->isDead() || other->status != xi::Status::Normal)
+        {
+            return;
+        }
+        if (distance(other->loc.p, at) <= kPlayerGap)
+        {
+            near = true;
+        }
+    });
+    return near;
+}
+
+auto resolveNpc(CCharEntity* PChar, const uint32 npc, uint32& npcId, uint16& targid, position_t& at, bool& looked, xi::ZoneId& lookedZone, const bool matchStoredId) -> bool
+{
+    if (looked && lookedZone == PChar->getZone() && (!matchStoredId || npcId == npc))
+    {
+        return matchStoredId ? targid != 0 : npcId != 0;
+    }
+    looked     = true;
+    lookedZone = PChar->getZone();
+    npcId      = 0;
+    targid     = 0;
+    auto* entity = dynamic_cast<CNpcEntity*>(zoneutils::GetEntity(npc, TYPE_NPC));
+    if (entity == nullptr || entity->loc.zone == nullptr || entity->getZone() != PChar->getZone() || entity->PAI == nullptr || !entity->PAI->IsSpawned() ||
+        entity->status != xi::Status::Normal || entity->contentDisabled())
+    {
+        return false;
+    }
+    npcId  = entity->id;
+    targid = entity->targid;
+    at     = entity->loc.p;
+    return true;
+}
+
+void sendTalk(Bot& bot, PacketSystem& packets, const uint32 id, const uint16 targid)
+{
+    auto  packet     = makePacket<GP_CLI_COMMAND_ACTION>();
+    auto* action     = packet->as<GP_CLI_COMMAND_ACTION>();
+    action->UniqueNo = id;
+    action->ActIndex = targid;
+    action->ActionID = GP_CLI_COMMAND_ACTION_ACTIONID::Talk;
+    send(bot, packets, *packet);
+}
+
+void endCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option, const uint16 mode)
+{
+    const auto* target = PChar->currentEvent != nullptr ? PChar->currentEvent->targetEntity : nullptr;
+    auto        packet = makePacket<GP_CLI_COMMAND_EVENTEND>();
+    auto*       end    = packet->as<GP_CLI_COMMAND_EVENTEND>();
+    end->UniqueNo      = target != nullptr ? target->id : PChar->id;
+    end->ActIndex      = target != nullptr ? target->targid : PChar->targid;
+    end->EndPara       = option;
+    end->Mode          = mode;
+    end->EventNum      = static_cast<uint16_t>(PChar->getZone());
+    end->EventPara     = static_cast<uint16_t>(PChar->currentEvent->eventId);
+    send(bot, packets, *packet);
+}
+
+void dropSide(Bot& bot, PacketSystem& packets, const timer::time_point tick, const char* reason, const bool missionStyle)
+{
+    if (missionStyle && (bot.bazaar || bot.auction))
+    {
+        return;
+    }
+    if (bot.fishing)
+    {
+        stopFishing(bot, packets, tick, reason);
+    }
+    if (bot.crafting)
+    {
+        stopCrafting(bot, tick, reason);
+    }
+    bot.gather.reset();
+    releaseShop(bot);
+    if (!missionStyle)
+    {
+        return;
+    }
+    if (bot.woundsFarm)
+    {
+        endWoundsFarm(bot, tick, reason);
+        return;
+    }
+    bot.activity = Activity::None;
+}
+
+auto gilOf(const CCharEntity* PChar) -> uint32
+{
+    const auto* bag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
+    const auto* gil = bag != nullptr ? bag->GetItem(0) : nullptr;
+    return gil != nullptr ? gil->getQuantity() : 0;
+}
+
+} // namespace errand
 
 } // namespace bots

@@ -4258,6 +4258,33 @@ void pilotArmCraft(Bot& bot, CCharEntity* PChar, timer::time_point tick);
 // The chain's preparation, then the accept. False means wait and keep the claim.
 auto takeInvite(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
 
+// One copy of the NPC-errand helpers used by missions, the hourglass, and Gobbiebag.
+// Callers keep a thin wrapper where a trip struct or a reason string differs.
+namespace errand
+{
+
+inline constexpr uint32 kCancelOption = 1u << 30; // utils.EVENT_CANCELLED_OPTION
+inline constexpr float  kStand        = 4.0f;     // inside the 6 yalm talk and trade range
+inline constexpr float  kPlayerGap    = 6.0f;
+inline constexpr auto   kEventWait    = std::chrono::seconds(30);
+inline constexpr auto   kPlayerWait   = std::chrono::seconds(60);
+
+auto eventArea(xi::ZoneId zone) -> bool; // Sky, Sea, and classic Dynamis
+auto fighting(const CCharEntity* PChar) -> bool;
+void standUp(Bot& bot, PacketSystem& packets, CCharEntity* PChar);
+auto realPlayerNear(CCharEntity* PChar, const position_t& at) -> bool;
+// matchStoredId: a cached look counts only when the stored id equals npc, and success is targid != 0.
+// Otherwise any look in this zone counts, and success is npcId != 0.
+auto resolveNpc(CCharEntity* PChar, uint32 npc, uint32& npcId, uint16& targid, position_t& at, bool& looked, xi::ZoneId& lookedZone, bool matchStoredId) -> bool;
+void sendTalk(Bot& bot, PacketSystem& packets, uint32 id, uint16 targid);
+// mode 0 is GP_CLI_COMMAND_EVENTEND_MODE::End. A mission update passes 1 (UpdatePending).
+void endCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint32 option, uint16 mode = 0);
+// missionStyle: return at once on a bazaar or auction, then end a wounds farm or clear the activity.
+void dropSide(Bot& bot, PacketSystem& packets, timer::time_point tick, const char* reason, bool missionStyle);
+auto gilOf(const CCharEntity* PChar) -> uint32;
+
+} // namespace errand
+
 template <typename T>
 auto makePacket() -> std::unique_ptr<CBasicPacket>
 {

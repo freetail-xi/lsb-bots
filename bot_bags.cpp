@@ -44,7 +44,17 @@ namespace bots
 namespace
 {
 
-constexpr uint32 kCancelOption = 1u << 30; // utils.EVENT_CANCELLED_OPTION
+using errand::kCancelOption;
+using errand::kStand;
+using errand::kPlayerGap;
+using errand::kEventWait;
+using errand::kPlayerWait;
+using errand::eventArea;
+using errand::fighting;
+using errand::standUp;
+using errand::realPlayerNear;
+using errand::sendTalk;
+using errand::endCutscene;
 constexpr uint8  kJeunoLog     = 3;        // xi.questLog.JEUNO
 constexpr uint16 kAcceptEvent  = 43;       // helpers.lua onTrigger
 constexpr uint16 kTradeEvent   = 73;       // helpers.lua onTrade, the bag grows in onEventFinish
@@ -53,10 +63,6 @@ constexpr uint16 kStew         = 4094;     // Goblin Stew 880, the one-item trad
 constexpr uint32 kBluffnix     = 17780762; // data/zones/lower_jeuno/npcs.yaml
 constexpr uint16 kLowerJeuno   = 245;
 constexpr uint8  kBagFull      = 80;
-constexpr float  kStand        = 4.0f;
-constexpr float  kPlayerGap    = 6.0f;
-constexpr auto   kEventWait    = std::chrono::seconds(30);
-constexpr auto   kPlayerWait   = std::chrono::seconds(60);
 constexpr auto   kCheckGap     = std::chrono::seconds(30);
 constexpr auto   kFailWait     = std::chrono::minutes(30);
 constexpr auto   kWaitHour     = std::chrono::hours(1);
@@ -214,27 +220,6 @@ auto firstMissing(CCharEntity* PChar, const BagQuest& quest) -> uint16
     return 0;
 }
 
-auto eventArea(const xi::ZoneId zone) -> bool
-{
-    switch (zone)
-    {
-        case xi::ZoneId::HallOfTheGods:
-        case xi::ZoneId::RuaunGardens:
-        case xi::ZoneId::TheShrineOfRuavitau:
-        case xi::ZoneId::Altaieu:
-        case xi::ZoneId::GrandPalaceOfHuxzoi:
-        case xi::ZoneId::TheGardenOfRuhmet:
-            return true;
-        default:
-            return dynamisZone(zone);
-    }
-}
-
-auto fighting(const CCharEntity* PChar) -> bool
-{
-    return (PChar->PAI != nullptr && PChar->PAI->IsEngaged()) || PChar->GetBattleTarget() != nullptr;
-}
-
 auto seeking(const Bot& bot) -> bool
 {
     return bot.shop || bot.fishing || bot.crafting || bot.gather || bot.bazaar || bot.auction || bot.activity != Activity::None;
@@ -275,84 +260,14 @@ void stopWalking(CCharEntity* PChar)
     }
 }
 
-void standUp(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
-{
-    if (bot.sitting)
-    {
-        setSitting(bot, packets, false);
-    }
-    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
-    {
-        auto  packet = makePacket<GP_CLI_COMMAND_CAMP>();
-        packet->as<GP_CLI_COMMAND_CAMP>()->Mode = static_cast<uint32_t>(GP_CLI_COMMAND_CAMP_MODE::Off);
-        send(bot, packets, *packet);
-    }
-}
-
 void dropSide(Bot& bot, PacketSystem& packets, const timer::time_point tick)
 {
-    if (bot.fishing)
-    {
-        stopFishing(bot, packets, tick, "bag");
-    }
-    if (bot.crafting)
-    {
-        stopCrafting(bot, tick, "bag");
-    }
-    bot.gather.reset();
-    releaseShop(bot);
-}
-
-auto realPlayerNear(CCharEntity* PChar, const position_t& at) -> bool
-{
-    if (PChar->loc.zone == nullptr)
-    {
-        return false;
-    }
-    bool near = false;
-    PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
-        if (near || other == nullptr || other->id == PChar->id || isPoolChar(other->id) || other->isDead() || other->status != xi::Status::Normal)
-        {
-            return;
-        }
-        if (distance(other->loc.p, at) <= kPlayerGap)
-        {
-            near = true;
-        }
-    });
-    return near;
+    errand::dropSide(bot, packets, tick, "bag", false);
 }
 
 auto resolveNpc(BagTrip& trip, CCharEntity* PChar) -> bool
 {
-    if (trip.looked && trip.lookedZone == PChar->getZone())
-    {
-        return trip.npcId != 0;
-    }
-    trip.looked     = true;
-    trip.lookedZone = PChar->getZone();
-    trip.npcId      = 0;
-    trip.targid     = 0;
-    auto* entity    = dynamic_cast<CNpcEntity*>(zoneutils::GetEntity(trip.npc, TYPE_NPC));
-    if (entity == nullptr || entity->loc.zone == nullptr || entity->getZone() != PChar->getZone() || entity->PAI == nullptr || !entity->PAI->IsSpawned() ||
-        entity->status != xi::Status::Normal || entity->contentDisabled())
-    {
-        return false;
-    }
-    trip.npcId  = entity->id;
-    trip.targid = entity->targid;
-    trip.at     = entity->loc.p;
-    return true;
-}
-
-void sendTalk(Bot& bot, PacketSystem& packets, const uint32 id, const uint16 targid)
-{
-    auto  packet     = makePacket<GP_CLI_COMMAND_ACTION>();
-    auto* action     = packet->as<GP_CLI_COMMAND_ACTION>();
-    action->UniqueNo = id;
-    action->ActIndex = targid;
-    action->ActionID = GP_CLI_COMMAND_ACTION_ACTIONID::Talk;
-    send(bot, packets, *packet);
+    return errand::resolveNpc(PChar, trip.npc, trip.npcId, trip.targid, trip.at, trip.looked, trip.lookedZone, false);
 }
 
 // One of each piece, or the single stew. A short stack sends nothing.
@@ -431,20 +346,6 @@ auto sendTurnIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint3
     trade->ItemNum = count;
     send(bot, packets, *packet);
     return true;
-}
-
-void endCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option)
-{
-    const auto* target = PChar->currentEvent != nullptr ? PChar->currentEvent->targetEntity : nullptr;
-    auto        packet = makePacket<GP_CLI_COMMAND_EVENTEND>();
-    auto*       end    = packet->as<GP_CLI_COMMAND_EVENTEND>();
-    end->UniqueNo      = target != nullptr ? target->id : PChar->id;
-    end->ActIndex      = target != nullptr ? target->targid : PChar->targid;
-    end->EndPara       = option;
-    end->Mode          = static_cast<uint16_t>(GP_CLI_COMMAND_EVENTEND_MODE::End);
-    end->EventNum      = static_cast<uint16_t>(PChar->getZone());
-    end->EventPara     = static_cast<uint16_t>(PChar->currentEvent->eventId);
-    send(bot, packets, *packet);
 }
 
 // True when this event belonged to the trip. A warp menu stays on the trip.
