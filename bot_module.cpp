@@ -1382,6 +1382,7 @@ class BotModule : public CPPModule
                       {
                           return bot.entity() == nullptr;
                       });
+        onlineAtStale_ = true;
 
         if (now >= nextPresenceCheck_)
         {
@@ -2449,6 +2450,7 @@ class BotModule : public CPPModule
                       {
                           return bot.entity() == nullptr;
                       });
+        onlineAtStale_ = true;
 
         bots::handleChat(online_, poolNames_);
         bots::chatter(online_, poolNames_, now);
@@ -2464,6 +2466,7 @@ class BotModule : public CPPModule
                       {
                           return bot.entity() == nullptr;
                       });
+        onlineAtStale_ = true;
     }
 
     // Claims, places, and logs this bot in. False when another map owns them or their zone is not here.
@@ -2741,8 +2744,8 @@ class BotModule : public CPPModule
             return;
         }
 
-        const auto citizens = bots::citizenIds(pool_);
-        bots::bindCitizenHomes(pool_);
+        const auto& citizens = citizenSet();
+        bindHomes();
         if (!citizens.empty())
         {
             const bots::PoolEntry* citizen = nullptr;
@@ -3950,6 +3953,30 @@ class BotModule : public CPPModule
                       });
     }
 
+    // citizenIds(pool_), worked out again only when CITIZENS or the pool changes. The pool is loaded once in OnInit.
+    auto citizenSet() -> const std::set<uint32>&
+    {
+        const std::tuple key{ settings::get<uint32>("bots.CITIZENS"), pool_.size() };
+        if (citizensKey_ != key)
+        {
+            citizens_    = bots::citizenIds(pool_);
+            citizensKey_ = key;
+        }
+        return citizens_;
+    }
+
+    // bindCitizenHomes(pool_) is the only writer of the homes. It reads the pool and these three settings, so a
+    // pass with the same values would write the same map. A reload that changes one binds again.
+    void bindHomes()
+    {
+        const std::tuple key{ settings::get<uint32>("bots.CITIZENS"), settings::get<uint32>("bots.CITIZEN_ZONE"), bots::citizenJeuno(), pool_.size() };
+        if (homesKey_ != key)
+        {
+            bots::bindCitizenHomes(pool_);
+            homesKey_ = key;
+        }
+    }
+
     // Bots rotated out sit out a while, unless nobody else is left.
     auto available(const bots::PoolEntry& entry) const -> bool
     {
@@ -4011,11 +4038,11 @@ class BotModule : public CPPModule
         const auto window   = static_cast<int>(settings::get<uint32>("bots.LEVEL_WINDOW"));
         const auto leeway   = static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY"));
         const auto zones    = bots::playerZones(poolIds_);
-        const auto citizens = bots::citizenIds(pool_);
+        const auto& citizens = citizenSet();
         const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
         // A bot under SOLO_BELOW is out leveling. Don't log it into a player's zone or haul it out of a starting area.
         const auto leveling = [&](const auto level) { return soloBelow > 0 && static_cast<uint32>(level) < soloBelow; };
-        bots::bindCitizenHomes(pool_);
+        bindHomes();
         const bool citizenWaiting = std::ranges::any_of(pool_, [&](const auto& entry) {
             return citizens.contains(entry.charId) && available(entry) && bots::zoneLocal(bots::citizenHomeZone(entry.charId));
         });
@@ -4118,7 +4145,7 @@ class BotModule : public CPPModule
             .name   = entry->name,
             .job    = entry->job,
         };
-        bot.citizen = bots::citizenIds(pool_).contains(entry->charId);
+        bot.citizen = citizenSet().contains(entry->charId);
         if (const auto pooled = poolRow(entry->charId); pooled != pool_.end())
         {
             bot.cohort   = pooled->cohort;
@@ -4201,6 +4228,7 @@ class BotModule : public CPPModule
                         static_cast<unsigned>(settings::get<uint8>("main.MAX_LEVEL")));
         }
         online_.push_back(std::move(bot));
+        onlineAtStale_ = true;
         crowdWait_.erase(entry->charId);
     }
 
@@ -5147,13 +5175,47 @@ class BotModule : public CPPModule
         return bot.leaving || releaseAfterZone_.contains(bot.charId);
     }
 
+    // A bot in online_ with a live character. The char id index replaces the scan; the entity is still read live.
     auto isOnline(const uint32 charId) const -> bool
     {
-        return std::ranges::any_of(online_,
-                                   [&](const auto& bot)
-                                   {
-                                       return bot.charId == charId && bot.entity() != nullptr;
-                                   });
+        // Stale after the three erase_if sweeps and login's push_back, the only places online_ changes shape.
+        // A size change or an index that no longer names this char id also rebuilds, as a safety net.
+        if (onlineAtStale_ || onlineAtSize_ != online_.size())
+        {
+            indexOnline();
+        }
+        if (onlineDupes_)
+        {
+            // Two entries with one char id: any of them with a character counts, as the old scan did.
+            return std::ranges::any_of(online_, [&](const auto& bot) { return bot.charId == charId && bot.entity() != nullptr; });
+        }
+        auto at = onlineAt_.find(charId);
+        if (at != onlineAt_.end() && (at->second >= online_.size() || online_[at->second].charId != charId))
+        {
+            indexOnline();
+            if (onlineDupes_)
+            {
+                return std::ranges::any_of(online_, [&](const auto& bot) { return bot.charId == charId && bot.entity() != nullptr; });
+            }
+            at = onlineAt_.find(charId);
+        }
+        return at != onlineAt_.end() && online_[at->second].entity() != nullptr;
+    }
+
+    void indexOnline() const
+    {
+        onlineAt_.clear();
+        onlineAt_.reserve(online_.size());
+        onlineDupes_ = false;
+        for (std::size_t i = 0; i < online_.size(); ++i)
+        {
+            if (!onlineAt_.emplace(online_[i].charId, i).second)
+            {
+                onlineDupes_ = true;
+            }
+        }
+        onlineAtSize_  = online_.size();
+        onlineAtStale_ = false;
     }
 
     // When KEY_BOTS is on, a resting key bot only comes back early if every other key bot is resting too.
@@ -5267,6 +5329,16 @@ class BotModule : public CPPModule
     std::set<uint32>                        poolIds_;
     std::set<std::string>         poolNames_;
     std::vector<bots::Bot>        online_;
+    // isOnline's char id -> index in online_. Marked stale where online_ changes shape (erase_if sweeps, login's push_back).
+    mutable std::unordered_map<uint32, std::size_t> onlineAt_;
+    mutable std::size_t                             onlineAtSize_{};
+    mutable bool                                    onlineAtStale_{ true };
+    mutable bool                                    onlineDupes_{};
+    // citizenIds(pool_) and bindCitizenHomes, kept until a setting they read changes. pool_ is loaded once in OnInit
+    // and never reshaped, so the settings and the pool size are the whole key.
+    std::set<uint32>                                citizens_;
+    std::optional<std::tuple<uint32, std::size_t>>  citizensKey_;
+    std::optional<std::tuple<uint32, uint32, uint32, std::size_t>> homesKey_;
     timer::time_point             nextPresenceCheck_{};
     timer::time_point             lastRealPlayer_{};
     timer::time_point             nextLogin_{};

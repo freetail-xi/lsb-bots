@@ -1358,6 +1358,40 @@ void stepNearCamp(CCharEntity* PChar, const position_t& camp, const timer::time_
     moveToSpot(PChar, spread.point, tick);
 }
 
+// A PC in this party that is not a pool character. realNear, partyHoldsPlayer and pilotMoveBlock share it.
+auto realInParty(const CParty* PParty) -> bool
+{
+    if (PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* PMember : PParty->members)
+    {
+        if (PMember != nullptr && PMember->objtype == TYPE_PC && !isPoolChar(PMember->id))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The first such member with a name, or null. realMemberName and partyHasRealPlayer share it; no string is built.
+auto namedRealMember(const CParty* PParty) -> const CBattleEntity*
+{
+    if (PParty == nullptr)
+    {
+        return nullptr;
+    }
+    for (const auto* PMember : PParty->members)
+    {
+        if (PMember != nullptr && PMember->objtype == TYPE_PC && !isPoolChar(PMember->id) && !PMember->getName().empty())
+        {
+            return PMember;
+        }
+    }
+    return nullptr;
+}
+
 // A real player in this party or its alliance. A mission trip yields to them.
 auto realNear(const CCharEntity* PChar) -> bool
 {
@@ -1365,22 +1399,7 @@ auto realNear(const CCharEntity* PChar) -> bool
     {
         return false;
     }
-    const auto person = [](const CParty* PParty)
-    {
-        if (PParty == nullptr)
-        {
-            return false;
-        }
-        for (const auto* PMember : PParty->members)
-        {
-            if (PMember != nullptr && PMember->objtype == TYPE_PC && !isPoolChar(PMember->id))
-            {
-                return true;
-            }
-        }
-        return false;
-    };
-    if (person(PChar->PParty))
+    if (realInParty(PChar->PParty))
     {
         return true;
     }
@@ -1388,7 +1407,7 @@ auto realNear(const CCharEntity* PChar) -> bool
     {
         for (const auto* PParty : PAlliance->partyList)
         {
-            if (person(PParty))
+            if (realInParty(PParty))
             {
                 return true;
             }
@@ -9461,18 +9480,8 @@ void syncCrowdHold(const Bot& bot, const CCharEntity* PChar)
 
 auto realMemberName(const CParty* PParty) -> std::string
 {
-    if (PParty == nullptr)
-    {
-        return {};
-    }
-    for (const auto* PMember : PParty->members)
-    {
-        if (PMember != nullptr && PMember->objtype == TYPE_PC && !isPoolChar(PMember->id) && !PMember->getName().empty())
-        {
-            return PMember->getName();
-        }
-    }
-    return {};
+    const auto* PMember = namedRealMember(PParty);
+    return PMember != nullptr ? PMember->getName() : std::string{};
 }
 
 auto partyHasRealPlayer(const CParty* PParty) -> bool
@@ -9481,7 +9490,7 @@ auto partyHasRealPlayer(const CParty* PParty) -> bool
     {
         return false;
     }
-    if (!realMemberName(PParty).empty())
+    if (namedRealMember(PParty) != nullptr)
     {
         return true;
     }
@@ -9491,7 +9500,7 @@ auto partyHasRealPlayer(const CParty* PParty) -> bool
     }
     for (const auto* POther : PParty->m_PAlliance->partyList)
     {
-        if (!realMemberName(POther).empty())
+        if (namedRealMember(POther) != nullptr)
         {
             return true;
         }
@@ -11257,14 +11266,7 @@ auto partyHoldsPlayer(const CCharEntity* PChar) -> bool
     {
         return false;
     }
-    for (const auto* member : PChar->PParty->members)
-    {
-        if (member != nullptr && member->objtype == TYPE_PC && !isPoolChar(member->id))
-        {
-            return true;
-        }
-    }
-    return false;
+    return realInParty(PChar->PParty);
 }
 
 void holdPartyToBand(Bot& bot, CCharEntity* PChar)
@@ -18549,12 +18551,9 @@ auto pilotMoveBlock(const Bot& bot, const CCharEntity* PChar) -> const char*
     }
     if (PChar->PParty != nullptr)
     {
-        for (const auto* member : PChar->PParty->members)
+        if (realInParty(PChar->PParty))
         {
-            if (member != nullptr && member->objtype == TYPE_PC && !isPoolChar(member->id))
-            {
-                return "a real player is in the party";
-            }
+            return "a real player is in the party";
         }
         if (PChar->PParty->GetLeader() != PChar)
         {
@@ -18562,18 +18561,11 @@ auto pilotMoveBlock(const Bot& bot, const CCharEntity* PChar) -> const char*
         }
         if (PChar->PParty->m_PAlliance != nullptr)
         {
-            for (auto* party : PChar->PParty->m_PAlliance->partyList)
+            for (const auto* party : PChar->PParty->m_PAlliance->partyList)
             {
-                if (party == nullptr)
+                if (realInParty(party))
                 {
-                    continue;
-                }
-                for (const auto* member : party->members)
-                {
-                    if (member != nullptr && member->objtype == TYPE_PC && !isPoolChar(member->id))
-                    {
-                        return "a real player is in the party";
-                    }
+                    return "a real player is in the party";
                 }
             }
         }
