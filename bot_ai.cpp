@@ -6685,6 +6685,17 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
     {
         weights.fish = 0;
     }
+    // After the job and goal bonuses, so a beastmaster cook or a supply farm does not win the roll back.
+    if (soloFocusOn() && underSoloBand(static_cast<uint32>(std::max(level, 0))))
+    {
+        weights.farm    = 0;
+        weights.gather  = 0;
+        weights.fish    = 0;
+        weights.craft   = 0;
+        weights.seeking = 0;
+        weights.bazaar  = 0;
+        weights.auction = 0;
+    }
     return weights;
 }
 
@@ -13804,6 +13815,11 @@ auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     {
         return static_cast<bool>(bot.shop);
     }
+    // The weapon above is the one buy that still happens. Scrolls, ammo, and armour wait.
+    if (soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel())))
+    {
+        return false;
+    }
 
     uint16 plan[16]{};
     const auto held = auctionHeldGear(bot, PChar);
@@ -16676,6 +16692,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
     auto* PTarget = combatTarget(bot, PChar, partner(PChar, bot.assistId, PLeader));
+    // Walking back to a starting area. A mob in this field is not the camp: taking it sets
+    // focusTarget, and the module then treats that fight as the hunt and never advances the walk.
+    // A mob that is already on this bot is still fought. struck was measured just above.
+    const bool walkHome = bot.toStarter && PChar->loc.zone != nullptr && !inStartingArea(PChar->getZone()) && !struck;
+    if (walkHome && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
+    {
+        PTarget         = nullptr;
+        bot.focusTarget = 0;
+    }
     // Inside an allowed event zone the alliance walk picked the mob a real member is already fighting. Without one,
     // PTarget is only combatTarget's self-defence pick (a mob already attacking this party); nothing new is started.
     // A noted mob is kept while that zone's switch is on. Anywhere else it clears.
@@ -17498,7 +17523,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    if (ownMove && !subjobFocus && !bot.citizen && !company.player && !keyGather && !haremHunt && pull(bot, packets, PChar, PLeader, tick))
+    if (ownMove && !subjobFocus && !bot.citizen && !company.player && !keyGather && !haremHunt && !walkHome && pull(bot, packets, PChar, PLeader, tick))
     {
         return;
     }
@@ -18042,7 +18067,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
 
         // A purse under the old reserve buys one early piece before a hunt. The switch off does not reach this.
-        if (smallPurseOn() && PChar->PParty == nullptr && !bot.citizen && shopSmallPurse(bot, PChar, tick))
+        // SOLO_FOCUS still buys the weapon. A scroll or a piece of armour is the trip this switch skips.
+        const bool purseWeaponOnly = soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel())) && mainWeaponReady(PChar);
+        if (smallPurseOn() && PChar->PParty == nullptr && !bot.citizen && !purseWeaponOnly && shopSmallPurse(bot, PChar, tick))
         {
             if (bot.activity != Activity::None)
             {
@@ -18121,6 +18148,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
             }
             else if (!bot.fishing && !bot.crafting && !bot.gather && bot.activity != Activity::Bazaar && bot.activity != Activity::Auction &&
+                     !(soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel()))) &&
                      bazaarPreferSell(bot, PChar, tick))
             {
                 // A town-life sit shares bot.bazaar. Close it first; while it is still closing, the trip waits a tick.
@@ -18149,6 +18177,19 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 return;
             }
+        }
+
+        // The starter walk already ran this tick. A solo, a hunt, or a wander would replace its path,
+        // and the focus left behind would own every later tick. A mob already on this bot was fought above.
+        if (walkHome && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
+        {
+            if (bot.activity != Activity::None)
+            {
+                stopActivity(bot, tick, "starter walk");
+            }
+            bot.focusTarget = 0;
+            bot.preySpot.reset();
+            return;
         }
 
         // ACTIVITIES off still hunts the blue spell. A party is not pulled along.
@@ -18199,7 +18240,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             // Nothing to hunt (this is where seekPrey runs). One roll per hunt look, and only if a point is close.
             // Fishing and crafting are the same look, and only for a bot with no party. A party leader stays at camp.
-            if (looked && PChar->PParty == nullptr && !bot.fishing && !bot.crafting && !holdStay)
+            if (looked && PChar->PParty == nullptr && !bot.fishing && !bot.crafting && !holdStay &&
+                !(soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel()))))
             {
                 if (gatheringOn && !bot.gather && startGather(bot, PChar, tick) && onGatherTrip(bot, packets, PChar, tick))
                 {

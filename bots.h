@@ -165,6 +165,35 @@ inline auto soloBelowLevel() -> uint32
     return tickMemo<Tag, uint32>([] { return settings::get<uint32>("bots.SOLO_BELOW"); });
 }
 
+// The solo floor parties already use: SOLO_BELOW, and never under 10. 0 leaves the rule off.
+inline auto soloBandLevel() -> uint32
+{
+    struct Tag;
+    return tickMemo<Tag, uint32>([] {
+        const auto below = settings::get<uint32>("bots.SOLO_BELOW");
+        if (below == 0)
+        {
+            return 0u;
+        }
+        return std::max(below, 10u);
+    });
+}
+
+inline auto underSoloBand(const uint32 level) -> bool
+{
+    const auto band = soloBandLevel();
+    return band > 0 && level < band;
+}
+
+// Default false. On: under the solo band, skip supply runs, sells, and the
+// farm, gather, fish, craft, bazaar, and auction rolls so the bot stays on the
+// starter hunt. A missing weapon is still bought. The Gobbiebag defer is not this switch.
+inline auto soloFocusOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SOLO_FOCUS", false); });
+}
+
 // Milliseconds of navmesh query shared by every bot on one think. 0 is off: queries run as before.
 inline auto pathBudgetMs() -> uint32
 {
