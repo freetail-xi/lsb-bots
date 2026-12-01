@@ -1261,8 +1261,51 @@ class BotModule : public CPPModule
         return false;
     }
 
+    // AWAY_THINK_EVERY 1 thinks every tick, which is today's loop. Near a player, in a player's
+    // party, helping, a Sage, or a pilot with a decision waiting also thinks every tick. An
+    // engaged bot away from players uses min(N, 2) so a fight still takes a turn every 800 ms.
+    auto thinkThisTick(const bots::Bot& bot, CCharEntity* PChar, const bool nearZone) const -> bool
+    {
+        const auto every = bots::awayThinkEvery();
+        if (every <= 1 || nearZone || PChar == nullptr)
+        {
+            return true;
+        }
+        if (bot.withPlayer || bot.playerFollowParty != 0 ||
+            (PChar->PParty != nullptr && bots::partyHasRealPlayer(PChar->PParty)))
+        {
+            return true;
+        }
+        if (bot.helpMob != 0 || bots::huntHelpActive(bot.charId) || bots::raiseCallPending(bot))
+        {
+            return true;
+        }
+        if (bots::sageBot(bot) || bots::pilotDecisionPending(bot))
+        {
+            return true;
+        }
+        // A zone-out (no zone, Disappear, Shutdown, or requestedZoneChange) is finished inside
+        // think(), before its early return. A cutscene or a charm is repaired there too.
+        // A fishing bite or minigame (phase 1 and 2) is a short wall-clock window; the walk and the pause can wait.
+        if (bots::charZoning(PChar) || PChar->PAI == nullptr || PChar->isCharmed || PChar->isInEvent())
+        {
+            return true;
+        }
+        if (bot.fishing.has_value() && (bot.fishing->phase == 1 || bot.fishing->phase == 2))
+        {
+            return true;
+        }
+        const auto pace = PChar->PAI->IsEngaged() ? std::min<uint32>(every, 2u) : every;
+        if (pace <= 1)
+        {
+            return true;
+        }
+        return (bot.charId % pace) == (logicTick_ % pace);
+    }
+
     void tick()
     {
+        ++logicTick_;
         bots::tickprof::setOn(bots::settingOr<bool>("bots.TICK_PROFILE", false));
         bots::beginSettingTick();
         struct SettingTickEnd
@@ -1298,8 +1341,8 @@ class BotModule : public CPPModule
                     if (bots::tickprof::on)
                     {
                         const auto p = bots::tickprof::takeMs(ticks);
-                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} (roll {:.1f} camp {:.1f} spot {:.1f} errand {:.1f}) combat {:.1f} checks {:.1f} (gate {:.1f} struck {:.1f} stand {:.1f} late {:.1f}) chat {:.1f} cohort {:.1f} login {:.1f} ms ({:.1f} steps){}",
-                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.roll, p.camp, p.spot, p.errand, p.combat, p.checks, p.chkGate, p.chkStruck, p.chkStand, p.chkLate, p.chat, p.cohort, p.login, p.loginN, pilotNote);
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} (roll {:.1f} camp {:.1f} spot {:.1f} errand {:.1f}) combat {:.1f} checks {:.1f} (gate {:.1f} struck {:.1f} stand {:.1f} late {:.1f}) chat {:.1f} cohort {:.1f} login {:.1f} ms ({:.1f} steps) near {:.1f} away {:.1f}{}",
+                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.roll, p.camp, p.spot, p.errand, p.combat, p.checks, p.chkGate, p.chkStruck, p.chkStand, p.chkLate, p.chat, p.cohort, p.login, p.loginN, p.near, p.away, pilotNote);
                     }
                     else
                     {
@@ -1352,7 +1395,13 @@ class BotModule : public CPPModule
         const auto grace  = std::chrono::seconds(settings::get<uint32>("bots.LOGOUT_GRACE"));
         // KEEP_ONLINE (test servers): the pool stays logged in with no real player on, so overnight watches keep running.
         static const bool keepOnline = bots::settingOr<bool>("bots.KEEP_ONLINE", false);
-        const bool        wanted     = keepOnline || (lastRealPlayer_ != timer::time_point{} && now - lastRealPlayer_ <= kPresenceInterval + grace);
+        const bool        seenPlayer = lastRealPlayer_ != timer::time_point{};
+        const bool        playerOn   = seenPlayer && now - lastRealPlayer_ <= kPresenceInterval + grace;
+        const bool        wanted     = keepOnline || playerOn;
+        // Past LOGOUT_GRACE, not merely "no player yet". A cold start has not seen one, so the
+        // cap stays MAX_ONLINE until a real player has been on and the grace has run out.
+        // EMPTY_MAX_ONLINE 0 ignores the flag and localOnlineCap stays on MAX_ONLINE.
+        bots::noteEmptyHold(keepOnline && seenPlayer && !playerOn);
         // Each cohort sits beside the normal cap. None of them is part of MAX_ONLINE or MAP_CAP, and none takes its slots.
         // Cohort 2 and 3 stay out of the pool even while their switch is off.
         // Cohort 4 does not: HAREM false leaves those rows in the pool.
@@ -1715,10 +1764,39 @@ class BotModule : public CPPModule
             }
             quietDrain(PChar);
         };
+        // PATH_BUDGET_MS on: bots in a real player's zone run first, so their navmesh queries
+        // spend the budget before away bots. Off: botOrder is the order online_ already had.
+        // The loop does not add or erase online_, so these indexes stay valid.
+        const bool pathFirst = bots::pathbudget::on;
+        std::vector<std::size_t> botOrder;
+        botOrder.reserve(online_.size());
+        const auto inPlayerZone = [&](const bots::Bot& one) -> bool
+        {
+            const auto* PHere = one.entity();
+            return PHere != nullptr && PHere->loc.zone != nullptr && occupied.contains(PHere->getZone());
+        };
+        if (pathFirst)
+        {
+            for (std::size_t i = 0; i < online_.size(); ++i)
+            {
+                if (inPlayerZone(online_[i]))
+                {
+                    botOrder.push_back(i);
+                }
+            }
+        }
+        for (std::size_t i = 0; i < online_.size(); ++i)
+        {
+            if (!pathFirst || !inPlayerZone(online_[i]))
+            {
+                botOrder.push_back(i);
+            }
+        }
         int loginPreparesLeft = kLoginPrepareBudget;
         int loginSortsLeft    = kLoginSortBudget;
-        for (auto& bot : online_)
+        for (const auto index : botOrder)
         {
+            auto& bot = online_[index];
             // Logged out this tick; a logout also leaves the session pending a zone, so check this first.
             if (bot.entity() == nullptr)
             {
@@ -2264,7 +2342,18 @@ class BotModule : public CPPModule
                     bot.levelJob     = static_cast<uint8>(PChar->GetMJob());
                     bot.levelSeen    = PChar->jobs.job[bot.levelJob];
                 }
-                timed("think", [&] { bots::think(bot, *packets_, poolIds_, active, now); });
+                const bool nearZone = PChar->loc.zone != nullptr && occupied.contains(PChar->getZone());
+                if (thinkThisTick(bot, PChar, nearZone))
+                {
+                    const auto thinkStart = bots::tickprof::clock();
+                    timed("think", [&] { bots::think(bot, *packets_, poolIds_, active, now); });
+                    bots::tickprof::addNearAway(nearZone, thinkStart);
+                }
+                else
+                {
+                    // Same drain a logout or a pending zone already uses. think() is what pops the list.
+                    drainIfQuiet(PChar);
+                }
                 if (auto* PNow = bot.entity(); PNow != nullptr)
                 {
                     timed("settle", [&] { bots::settle(bot); });
@@ -5140,6 +5229,7 @@ class BotModule : public CPPModule
     }
 
     int64                         tickCount_{};
+    uint64                        logicTick_{}; // not cleared with the minute line; AWAY_THINK_EVERY staggers on it
     std::size_t                   playAt_{}; // next online bot whose playtime is written, one per tick
     timer::duration               tickTotal_{};
     timer::duration               tickWorst_{};

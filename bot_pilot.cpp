@@ -2562,6 +2562,21 @@ auto pilotNamed(const std::string& name) -> bool
     return isPilot(name);
 }
 
+auto pilotDecisionPending(const Bot& bot) -> bool
+{
+    if (!isPilot(bot.name))
+    {
+        return false;
+    }
+    const auto it = pilots().find(bot.charId);
+    if (it == pilots().end())
+    {
+        return false;
+    }
+    const auto& pilot = it->second;
+    return pilot.inFlight || pilot.event || pilot.claim != Claim::None;
+}
+
 void notePilotPool(const std::vector<PoolEntry>& pool)
 {
     // Names are kept even while the switch is off, so a later reload can tell a bot from a player.

@@ -200,6 +200,17 @@ inline auto pathBudgetMs() -> uint32
     return settingOr<uint32>("bots.PATH_BUDGET_MS", 0);
 }
 
+// AWAY_THINK_EVERY (default 1, off). A bot in a zone with no real player calls think() every N logic ticks.
+// 0 is treated as 1, so a blank value cannot stall the pool. Read once a tick.
+inline auto awayThinkEvery() -> uint32
+{
+    struct Tag;
+    return tickMemo<Tag, uint32>([] {
+        const auto n = settingOr<uint32>("bots.AWAY_THINK_EVERY", 1);
+        return n == 0 ? 1u : n;
+    });
+}
+
 // TICK_PROFILE (default false). One bool checked per span, and a steady-clock read only while the
 // switch is on, so a profiled tick stays under 1% and an unprofiled tick does not take the clock.
 namespace tickprof
@@ -302,6 +313,8 @@ struct Ms
     double chkStruck{};
     double chkStand{};
     double chkLate{};
+    double near{}; // think() in a zone a real player is in, ms per tick
+    double away{}; // think() everywhere else, ms per tick
 };
 
 struct Totals
@@ -345,6 +358,8 @@ struct Totals
     int64 chkStruck{};
     int64 chkStand{};
     int64 chkLate{};
+    int64 near{};
+    int64 away{};
 };
 
 inline bool    on = false;
@@ -507,7 +522,7 @@ inline auto takeMs(const int64 ticks) -> Ms
                static_cast<double>(held.navqN) / ticksD, ms(held.pkt), ms(held.lead), ms(held.activity), ms(held.combat),
                ms(held.checks), ms(held.chat), ms(held.cohort), ms(held.roll), ms(held.camp), ms(held.spot),
                ms(held.errand), ms(held.login), static_cast<double>(held.loginN) / ticksD, ms(held.chkGate),
-               ms(held.chkStruck), ms(held.chkStand), ms(held.chkLate) };
+               ms(held.chkStruck), ms(held.chkStand), ms(held.chkLate), ms(held.near), ms(held.away) };
 }
 
 inline auto clock() -> std::chrono::steady_clock::time_point
@@ -526,6 +541,25 @@ inline void addSince(const Part part, const std::chrono::steady_clock::time_poin
         return;
     }
     add(part, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+// think() time for a bot in a real player's zone, or for one that is not. No clock read while profiling is off:
+// pass clock() as start. Not a Part, so it does not enter the cover or the body gap.
+inline void addNearAway(const bool near, const std::chrono::steady_clock::time_point start)
+{
+    if (!on || start == std::chrono::steady_clock::time_point{})
+    {
+        return;
+    }
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+    if (near)
+    {
+        totals().near += ns;
+    }
+    else
+    {
+        totals().away += ns;
+    }
 }
 
 // Wall time already inside some other section. An idle think subtracts this so a party span
@@ -731,6 +765,8 @@ struct Span
 
 // PATH_BUDGET_MS, one wall-clock budget per module tick for every bot navmesh query.
 // 0 is off: allow() is true, Charge does not read the clock, and nothing is deferred.
+// While it is on, the module tick runs bots standing in a real player's zone before the rest,
+// so those queries spend the budget first. A deferred query waits until a later tick.
 // The route-search cap (MOVE_PLANS_PER_TICK, MOVE_PLAN_MS) is unchanged. While this is on,
 // that search's time counts toward the same budget and does not increment the query count.
 namespace pathbudget
@@ -2931,7 +2967,8 @@ auto splitMode() -> bool;
 auto mapPort() -> uint16;
 auto zoneLocal(xi::ZoneId zone) -> bool;         // true for every zone when this process is not split
 auto zonePort(xi::ZoneId zone) -> uint16;        // zone_settings.zoneport, 0 when the zone is unknown
-auto localOnlineCap() -> uint32;                 // pool cap: a non-zero MAP_CAP, else MAX_ONLINE or the zone share
+void noteEmptyHold(bool holding);                // KEEP_ONLINE, a real player was seen, and LOGOUT_GRACE has since passed
+auto localOnlineCap() -> uint32;                 // pool cap: a non-zero MAP_CAP, else MAX_ONLINE (or EMPTY_MAX_ONLINE while noteEmptyHold) or the zone share
 auto writtenMapCap() -> uint32;                  // split: MAP_CAP_<zoneport> if set, else MAP_CAP. One map: MAP_CAP only. 0 keeps today's rule
 auto mapCensusOn() -> bool;                      // hourly map-cap line: split, or a non-zero written cap
 void noteMapBeat();                              // split: stamp this port. A port that stops is treated as down
@@ -3724,6 +3761,7 @@ auto deadToRaise(CCharEntity* PChar) -> CCharEntity*;
 auto raiseShout(const std::string& lower) -> bool;                         // "raise", "rr", "raise me"...
 auto noteRaiseShout(std::vector<Bot>& online, CCharEntity* PDead) -> bool; // one free raiser in the zone takes it
 auto raiseCallFor(const Bot& bot) -> CCharEntity*;                         // the body this bot agreed to raise
+auto raiseCallPending(const Bot& bot) -> bool;                            // a live raise call. A stale one is dropped here, same as raiseCallFor
 // Dead real player in this party, same zone: walk to cast range, Raise, Tractor if the body is outside camp
 // and Raise is not the spell this bot has. True while that owns the tick. follow() leaves a dead leader to this.
 auto raiseErrand(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
@@ -4186,6 +4224,8 @@ void dropLeadHandoff(uint32 charId);
 void notePilotPool(const std::vector<PoolEntry>& pool); // a name in ORB_PILOTS with no pool row
 auto pilotNamed(const std::string& name) -> bool; // ORB_PILOT on and the name is in ORB_PILOTS
 void pilotThink(Bot& bot, PacketSystem& packets, timer::time_point tick);
+// An ask is in flight, a stop is waiting to be sent, or an invite answer is not finished.
+auto pilotDecisionPending(const Bot& bot) -> bool;
 // Suffix for the minute line while ORB_PILOT is on. Empty while it is off.
 auto pilotMinuteNote() -> std::string;
 void pilotOnLevel(const Bot& bot);
