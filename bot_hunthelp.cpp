@@ -1432,6 +1432,19 @@ auto huntHelpActive(const uint32 charId) -> bool
     return it != gHelp.end() && helpOn(it->second);
 }
 
+auto huntHelpRow(const uint32 charId) -> std::optional<HuntHelpRow>
+{
+    const auto it = gHelp.find(charId);
+    if (it == gHelp.end() || !helpOn(it->second))
+    {
+        return std::nullopt;
+    }
+    HuntHelpRow row;
+    row.player = it->second.playerName;
+    row.what   = it->second.nmName;
+    return row;
+}
+
 auto sageHelping(const uint32 charId) -> bool
 {
     const auto it = gHelp.find(charId);

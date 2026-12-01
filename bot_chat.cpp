@@ -1220,6 +1220,82 @@ auto followEta(const Bot& bot) -> std::string
     return "about 2 min";
 }
 
+// One line for the model while this bot is helping, so a reply cannot say the opposite.
+// A hunt or Sage row leaves when the player says thanks. A call for help is the mob they answered.
+// A raise call is the body they are walking to. Empty when none of those is active.
+auto helpingLine(const Bot& bot, const CCharEntity* PChar, const CBattleEntity* PFight) -> std::string
+{
+    std::string fight;
+    if (PFight != nullptr && PFight->PAI != nullptr && !PFight->isDead())
+    {
+        fight = prettyName(PFight->getName());
+    }
+
+    // A call for help can be taken while a hunt row is still open: the invite is out, the party
+    // has not formed, and considerHelp does not look at the row. The prompt has to name that mob.
+    std::string call;
+    if (bot.helpMob != 0)
+    {
+        std::string player = "a player";
+        if (bot.helpCaller != 0)
+        {
+            if (const auto* PCaller = zoneutils::GetChar(bot.helpCaller); PCaller != nullptr && !PCaller->getName().empty())
+            {
+                player = PCaller->getName();
+            }
+        }
+        std::string what = "a monster";
+        if (PChar != nullptr && PChar->loc.zone != nullptr && bot.helpTargid != 0)
+        {
+            if (const auto* PMob = dynamic_cast<const CMobEntity*>(PChar->GetEntity(bot.helpTargid, TYPE_MOB));
+                PMob != nullptr && PMob->id == bot.helpMob)
+            {
+                auto name = prettyName(PMob->getName());
+                if (!name.empty())
+                {
+                    what = std::move(name);
+                }
+            }
+        }
+        call = fmt::format("You are helping {} with {}", player, what);
+        call += "; you are fighting ";
+        call += (fight.empty() ? what : fight);
+        call += ".";
+    }
+
+    if (const auto row = huntHelpRow(bot.charId); row.has_value())
+    {
+        const auto player = row->player.empty() ? std::string("a player") : row->player;
+        auto       what   = row->what.empty() ? std::string("that") : row->what;
+        std::ranges::replace(what, '_', ' ');
+        std::string line = fmt::format("You are helping {} with {}", player, what);
+        if (call.empty() && !fight.empty())
+        {
+            line += "; you are fighting ";
+            line += fight;
+        }
+        line += "; you will leave when they say thanks.";
+        if (!call.empty())
+        {
+            line += " ";
+            line += call;
+        }
+        return line;
+    }
+
+    if (!call.empty())
+    {
+        return call;
+    }
+
+    if (const auto* PDead = raiseCallFor(bot); PDead != nullptr)
+    {
+        const auto player = PDead->getName().empty() ? std::string("a player") : PDead->getName();
+        return fmt::format("You are helping {} with a raise.", player);
+    }
+    return {};
+}
+
 auto describe(const Bot& bot, const bool places = false, const bool sentInvite = true) -> std::string
 {
     static constexpr std::array<const char*, 9> races = { "", "Hume", "Hume", "Elvaan", "Elvaan", "Tarutaru", "Tarutaru", "Mithra", "Galka" };
@@ -1404,6 +1480,11 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
     if (bot.playerWithAt != timer::time_point{} && timer::now() - bot.playerWithAt < std::chrono::minutes(10))
     {
         prompt += "\nYou just joined. You are not AFK. Do not say you are stepping away, brb, or afk.";
+    }
+    if (const auto line = helpingLine(bot, PChar, PFight); !line.empty())
+    {
+        prompt += "\n";
+        prompt += line;
     }
     return prompt;
 }
@@ -3029,6 +3110,8 @@ void respond(std::vector<Listener>& listeners)
                              : std::ranges::find_if(listeners, [&](const Listener& listener) { return listener.bot->charId == partner->second.first; });
 
     // Unaddressed party chat: a question gets an answer; anything else only if a bot has something to say.
+    // Party small talk while helping is the optional chime. A question still goes out, with helpingLine in the prompt.
+    const auto partyHelping = [&](const Bot& who) { return isParty(kind) && (huntHelpActive(who.charId) || who.helpMob != 0); };
     if (isGroup(kind) && !named && talking != listeners.end())
     {
         ask(*talking->bot, talking->heard, false);
@@ -3036,8 +3119,11 @@ void respond(std::vector<Listener>& listeners)
     else if (isGroup(kind) && !named)
     {
         const bool question = listeners.front().heard.text.find('?') != std::string::npos;
-        ask(*listeners.front().bot, listeners.front().heard, !question);
-        if (listeners.size() > 1 && listeners[1].bot->charId != listeners.front().bot->charId)
+        if (question || !partyHelping(*listeners.front().bot))
+        {
+            ask(*listeners.front().bot, listeners.front().heard, !question);
+        }
+        if (listeners.size() > 1 && listeners[1].bot->charId != listeners.front().bot->charId && !partyHelping(*listeners[1].bot))
         {
             ask(*listeners[1].bot, listeners[1].heard, true);
         }
@@ -3433,6 +3519,16 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                 {
                     continue;
                 }
+            }
+            // A hunt or Sage row, or a call for help: don't start party small talk. Slide this bot's
+            // timer only, so the party's quiet window stays for anyone who is not helping.
+            if (huntHelpActive(bot.charId) || bot.helpMob != 0)
+            {
+                if (tick >= bot.nextChatter)
+                {
+                    bot.nextChatter = tick + jitter(partyMinutes);
+                }
+                continue;
             }
             auto& quiet         = partyQuietUntil[PChar->PParty->GetPartyID()];
             const bool afterFight = bot.foughtAt != timer::time_point{} && tick - bot.foughtAt < std::chrono::seconds(10) && !PChar->PAI->IsEngaged();

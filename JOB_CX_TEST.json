@@ -1,0 +1,64 @@
+{
+  "name": "cx",
+  "note": "Two checks. Set vars.harem to an online Harem bot (cohort 4, pearl on) and leave HNM_CAMP on; the tell can be sent from anywhere. The call-for-help half needs Ddd already in the same zone as a free Sage: not in a party, not in a fight, not in an event, within 20 yalms of the mob (so considerHelp takes it) and within 6 yalms of Ddd (so the /say answer is that Sage). Sages idle in the nation cities and Jeuno, so a starter-field rabbit only works when a Sage is already standing there. CHAT_ENABLED stays on. No new setting.",
+  "vars": {
+    "me": "Ddd",
+    "harem": "HaremBot",
+    "mob": "Wild Rabbit"
+  },
+  "steps": [
+    {
+      "name": "ask a Harem bot for Fafnir's tod",
+      "do": "run",
+      "line": "/tell {harem} what's Fafnir's tod?",
+      "on_fail": "stop"
+    },
+    {
+      "name": "the reply is statusLine, not the model",
+      "do": "wait_chat",
+      "from": "{harem}",
+      "channel": "tell",
+      "expect": "Nobody has a time of death on Fafnir yet\\.|Fafnir is up right now in .+|Fafnir's window is open, we're camping .+|Fafnir's window opens within the hour\\.|Fafnir's window opens in about [0-9]+ hours?",
+      "regex": true,
+      "timeout": 45,
+      "on_fail": "continue"
+    },
+    {
+      "name": "engage the mob beside the Sage",
+      "do": "engage",
+      "mob": "{mob}",
+      "within": 25,
+      "on_fail": "stop"
+    },
+    {
+      "name": "let one swing land so the mob has Ddd",
+      "do": "sleep",
+      "seconds": 12
+    },
+    {
+      "name": "call for help",
+      "do": "call_for_help",
+      "on_fail": "stop"
+    },
+    {
+      "name": "a bot answers the call",
+      "do": "server_log",
+      "expect": "bots: .+ answers {me}'s call for help",
+      "timeout": 60,
+      "on_fail": "stop"
+    },
+    {
+      "name": "say help while that answer is in force",
+      "do": "run",
+      "line": "/say Help?"
+    },
+    {
+      "name": "the say back does not say stay back",
+      "do": "wait_chat",
+      "channel": "say",
+      "timeout": 60,
+      "judge": "Pass only if this line does not tell the player to stay back and does not say the speaker is not helping or not fighting. A short line about the fight or about helping passes.",
+      "on_fail": "continue"
+    }
+  ]
+}
