@@ -914,7 +914,12 @@ void noteDeaths()
     static timer::time_point                    scannedAt{};
     static std::map<uint16, std::set<std::string>> liveNames;
     const auto now = timer::now();
-    if (scannedAt == timer::time_point{} || now >= scannedAt + std::chrono::seconds(3))
+    // Between scans liveNames is unchanged and nmWasLive (written only below) already equals the
+    // live set this pass would rebuild, so the pass would bump nothing. Only a rescan can.
+    if (scannedAt != timer::time_point{} && now < scannedAt + std::chrono::seconds(3))
+    {
+        return;
+    }
     {
         scannedAt = now;
         liveNames.clear();

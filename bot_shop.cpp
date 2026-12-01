@@ -64,6 +64,7 @@ constexpr float  kShopNear   = 5.5f; // talk is accepted out to 6
 constexpr int    kBagRoom    = 5;    // Z1 calls the bag nearly full under this many free slots
 constexpr int    kSellSlots  = 3;    // a vendor trip has to free at least this many slots
 constexpr auto   kSellWait   = std::chrono::minutes(30); // otherwise, don't look again until this
+constexpr auto   kSellRescan = std::chrono::seconds(5);  // inside that wait, an unchanged bag is re-scanned this often
 constexpr auto   kShopCap    = std::chrono::minutes(20);
 constexpr uint16 kWillowRod  = 17391;
 constexpr uint16 kLugworm    = 17395;
@@ -2318,6 +2319,36 @@ auto sellableSlots(const Bot& bot, CCharEntity* PChar) -> int
     return n;
 }
 
+// The inputs of sellableSlots that change tick to tick: every bag slot (id, quantity, bazaar price,
+// busy), the free-slot count, and the Bot fields keepItem reads. A match means a rescan would give the
+// same "not worth it" answer, short of the slower inputs (craft level, learned spells, AH state), which
+// kSellRescan re-reads.
+auto sellFingerprint(const Bot& bot, CCharEntity* PChar, const int room) -> uint64
+{
+    uint64 h   = 1469598103934665603ull;
+    auto   mix = [&h](const uint64 v)
+    {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h *= 1099511628211ull;
+    };
+    mix(static_cast<uint64>(room));
+    mix((static_cast<uint64>(bot.wantedItem) << 32) | (static_cast<uint64>(bot.farmItem) << 16) | bot.farmGoal);
+    mix((static_cast<uint64>(bot.job) << 24) | (static_cast<uint64>(PChar->GetMLevel()) << 16) | (static_cast<uint64>(bot.activity) << 3) |
+        (static_cast<uint64>(bot.egFarm) << 2) | (static_cast<uint64>(bot.townBazaar) << 1) | static_cast<uint64>(bot.bazaarOffer));
+    if (auto* PBag = PChar->getStorage(xi::Container::Inventory); PBag != nullptr)
+    {
+        for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+        {
+            if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr)
+            {
+                mix((static_cast<uint64>(slot) << 48) | (static_cast<uint64>(PItem->getID()) << 32) | PItem->getQuantity());
+                mix((static_cast<uint64>(PItem->getCharPrice()) << 1) | static_cast<uint64>(PItem->isBusy()));
+            }
+        }
+    }
+    return h;
+}
+
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     tickprof::Span errand(tickprof::Part::Errand);
@@ -2344,6 +2375,7 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         bot.shopNoSell    = false;
         bot.shopSellAfter = {};
+        bot.shopSellScan  = {};
         return false;
     }
     // The same stacks price higher on a bazaar. Leave them for that sit; do not walk them to an NPC.
@@ -2359,6 +2391,15 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
 
     // One sellable stack among crystals and seals is not a trip. A full bag still goes, for any slot it frees.
     // A later tick that becomes worth it does not wait out the rest of the backoff.
+    // Inside the backoff an unchanged fingerprint repeats the last "not worth it" (nothing to log, nothing
+    // to set) without the keepItem pass. Invalidated by any fingerprint change, kSellRescan, the end of the
+    // backoff, a "worth it" scan, and a bag with room (both clear shopSellScan).
+    const bool backoff = tick < bot.shopSellAfter;
+    const auto print   = backoff ? sellFingerprint(bot, PChar, room) : uint64{ 0 };
+    if (backoff && bot.shopSellScan != timer::time_point{} && tick < bot.shopSellScan + kSellRescan && print == bot.shopSellSeen)
+    {
+        return false;
+    }
     const auto freeing = sellableSlots(bot, PChar);
     if (freeing < 0)
     {
@@ -2367,14 +2408,17 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     const bool worth = freeing >= kSellSlots || (room == 0 && freeing >= 1);
     if (!worth)
     {
-        if (tick >= bot.shopSellAfter)
+        if (!backoff)
         {
             ShowInfoFmt("bots: {} skips shopping: selling would free {} slot{}", bot.name, freeing, freeing == 1 ? "" : "s");
             bot.shopSellAfter = tick + kSellWait;
         }
+        bot.shopSellSeen = backoff ? print : sellFingerprint(bot, PChar, room);
+        bot.shopSellScan = tick;
         return false;
     }
     bot.shopSellAfter = {};
+    bot.shopSellScan  = {};
 
     // The field spot, or a starter trip that has not left, is what bounces a sell back into the zone
     // loop. An idle bot under SOLO_BELOW, or one whose activity already stopped, can still leave to sell.
@@ -2657,22 +2701,20 @@ auto skipOffer(const char* reason) -> bool
     return why == "party invite" || why == "joined a party" || why == "idle" || why == "bazaar" || why == "zoning";
 }
 
-auto medianSale(const uint16 itemId) -> std::optional<uint32>
+// A bazaar price is per unit, so a stack sale counts as its per-unit price.
+auto unitSale(const uint16 itemId, const uint32 sale, const bool stack) -> uint32
 {
-    const auto          rows = ([&]
+    if (!stack)
     {
-        bots::BotDbTimer t;
-        return db::preparedStmt("SELECT sale, stack FROM auction_house WHERE itemid = ? AND sale > 0 ORDER BY sell_date DESC LIMIT 10", itemId);
-    }());
-    // A bazaar price is per unit, so a stack sale counts as its per-unit price.
-    const auto*         PItem = xi::items::lookup(itemId);
-    const uint32        units = PItem != nullptr ? std::max<uint32>(PItem->getStackSize(), 1) : 1;
-    std::vector<uint32> sales;
-    FOR_DB_MULTIPLE_RESULTS(rows)
-    {
-        const auto sale = rows->get<uint32>("sale");
-        sales.push_back(rows->get<uint8>("stack") != 0 ? std::max<uint32>(sale / units, 1) : sale);
+        return sale;
     }
+    const auto*  PItem = xi::items::lookup(itemId);
+    const uint32 units = PItem != nullptr ? std::max<uint32>(PItem->getStackSize(), 1) : 1;
+    return std::max<uint32>(sale / units, 1);
+}
+
+auto saleMedian(std::vector<uint32>& sales) -> std::optional<uint32>
+{
     if (sales.empty())
     {
         return std::nullopt;
@@ -2686,11 +2728,65 @@ auto medianSale(const uint16 itemId) -> std::optional<uint32>
     return static_cast<uint32>((static_cast<uint64>(sales[n / 2 - 1]) + sales[n / 2]) / 2);
 }
 
+auto medianSale(const uint16 itemId) -> std::optional<uint32>
+{
+    const auto          rows = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT sale, stack FROM auction_house WHERE itemid = ? AND sale > 0 ORDER BY sell_date DESC LIMIT 10", itemId);
+    }());
+    std::vector<uint32> sales;
+    FOR_DB_MULTIPLE_RESULTS(rows)
+    {
+        sales.push_back(unitSale(itemId, rows->get<uint32>("sale"), rows->get<uint8>("stack") != 0));
+    }
+    return saleMedian(sales);
+}
+
+// medianSale for many items in one round trip per kMedianBatch ids: the same last 10 sales per item
+// (ROW_NUMBER over sell_date DESC stands in for the per-item LIMIT 10). Unused placeholders bind
+// item 0, which has no sales. An item with no sales, or a failed query, has no entry, as medianSale
+// would return nullopt. Nothing is cached: every call reads the table as it is now.
+constexpr std::size_t kMedianBatch = 16;
+
+auto medianSales(const std::vector<uint16>& ids) -> std::map<uint16, uint32>
+{
+    std::map<uint16, uint32> out;
+    for (std::size_t at = 0; at < ids.size(); at += kMedianBatch)
+    {
+        std::array<uint16, kMedianBatch> q{};
+        std::copy_n(ids.begin() + static_cast<std::ptrdiff_t>(at), std::min(kMedianBatch, ids.size() - at), q.begin());
+        const auto rows = ([&]
+        {
+            bots::BotDbTimer t;
+            return db::preparedStmt("SELECT itemid, sale, stack FROM (SELECT itemid, sale, stack, "
+                                    "ROW_NUMBER() OVER (PARTITION BY itemid ORDER BY sell_date DESC) AS n "
+                                    "FROM auction_house WHERE itemid IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AND sale > 0) AS t "
+                                    "WHERE n <= 10",
+                                    q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
+        }());
+        std::map<uint16, std::vector<uint32>> sales;
+        FOR_DB_MULTIPLE_RESULTS(rows)
+        {
+            const auto id = rows->get<uint16>("itemid");
+            sales[id].push_back(unitSale(id, rows->get<uint32>("sale"), rows->get<uint8>("stack") != 0));
+        }
+        for (auto& [id, list] : sales)
+        {
+            if (const auto med = saleMedian(list))
+            {
+                out[id] = *med;
+            }
+        }
+    }
+    return out;
+}
+
 // Floor, then the cached history or the markup. The same-zone undercut is applied later, once, at the sit.
-auto quoteOf(const uint16 itemId, const uint32 floor) -> uint32
+auto quoteFrom(const std::optional<uint32> med, const uint32 floor) -> uint32
 {
     uint32 price = 0;
-    if (const auto med = medianSale(itemId))
+    if (med)
     {
         price = *med;
     }
@@ -2716,6 +2812,11 @@ auto quoteOf(const uint16 itemId, const uint32 floor) -> uint32
         }
     }
     return std::min(price, kPriceCap);
+}
+
+auto quoteOf(const uint16 itemId, const uint32 floor) -> uint32
+{
+    return quoteFrom(medianSale(itemId), floor);
 }
 
 void fillQuotes(Bot& bot, CCharEntity* PChar)
@@ -3203,17 +3304,32 @@ void noteBazaarStock(Bot& bot, const Activity which, const char* reason)
     {
         return;
     }
+    // Listable stacks first, so their sale history is read in one query rather than one per item.
+    std::vector<const CItem*> listed;
+    std::vector<uint16>       ids;
     for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
     {
-        auto* PItem = PBag->GetItem(slot);
+        const auto* PItem = PBag->GetItem(slot);
         if (!listsItem(bot, PChar, PItem))
         {
             continue;
         }
+        listed.push_back(PItem);
+        if (std::ranges::find(ids, PItem->getID()) == ids.end())
+        {
+            ids.push_back(PItem->getID());
+        }
+    }
+    const auto medians = ids.empty() ? std::map<uint16, uint32>{} : medianSales(ids);
+    for (const auto* PItem : listed)
+    {
         const auto id    = PItem->getID();
         const auto floor = PItem->getBasePrice();
         const auto known = bot.bazaarQuote.find(id);
-        const auto price = known != bot.bazaarQuote.end() ? known->second : quoteOf(id, floor);
+        const auto med   = medians.find(id);
+        const auto price = known != bot.bazaarQuote.end()
+                               ? known->second
+                               : quoteFrom(med != medians.end() ? std::optional<uint32>(med->second) : std::nullopt, floor);
         if (known == bot.bazaarQuote.end())
         {
             bot.bazaarQuote[id] = price;
