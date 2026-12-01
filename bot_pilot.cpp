@@ -33,7 +33,6 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
-#include <cstdlib>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -42,7 +41,6 @@
 #include <string_view>
 #include <thread>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace bots
@@ -78,287 +76,6 @@ constexpr std::string_view kSystem =
 // The only tools the model may call. reason is required on every one.
 constexpr std::string_view kTools = R"([{"type":"function","function":{"name":"hunt_camp","description":"Camp and fight until the until level or the time limit. Pulls and weapon skills stay with the bot. until is the level to stop at. minutes defaults to 90.","parameters":{"type":"object","properties":{"level":{"type":"integer"},"until":{"type":"integer"},"minutes":{"type":"integer"},"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"follow","description":"Follow this party or alliance member until the time limit. minutes defaults to 90.","parameters":{"type":"object","properties":{"name":{"type":"string"},"minutes":{"type":"integer"},"reason":{"type":"string"}},"required":["name","reason"]}}},{"type":"function","function":{"name":"stay","description":"Stay put until the time limit. Fight, but do not follow. minutes defaults to 90.","parameters":{"type":"object","properties":{"minutes":{"type":"integer"},"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"party_invite","description":"Invite this person into the party.","parameters":{"type":"object","properties":{"name":{"type":"string"},"reason":{"type":"string"}},"required":["name","reason"]}}},{"type":"function","function":{"name":"party_accept","description":"Accept the pending party invite.","parameters":{"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"party_decline","description":"Decline the pending party invite.","parameters":{"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"party_leave","description":"Leave this bot-only party.","parameters":{"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"alliance_accept","description":"Accept the pending alliance invite. ALLIANCE must be on.","parameters":{"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"alliance_decline","description":"Decline the pending alliance invite.","parameters":{"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"say","description":"Say this in /say.","parameters":{"type":"object","properties":{"text":{"type":"string"},"reason":{"type":"string"}},"required":["text","reason"]}}},{"type":"function","function":{"name":"tell","description":"Send this as a tell.","parameters":{"type":"object","properties":{"name":{"type":"string"},"text":{"type":"string"},"reason":{"type":"string"}},"required":["name","text","reason"]}}},{"type":"function","function":{"name":"party_chat","description":"Say this in party chat.","parameters":{"type":"object","properties":{"text":{"type":"string"},"reason":{"type":"string"}},"required":["text","reason"]}}},{"type":"function","function":{"name":"linkshell_chat","description":"Say this in linkshell chat.","parameters":{"type":"object","properties":{"text":{"type":"string"},"reason":{"type":"string"}},"required":["text","reason"]}}},{"type":"function","function":{"name":"fish","description":"Fish until the trip ends, the bag fills, or the time limit. minutes defaults to 90.","parameters":{"type":"object","properties":{"minutes":{"type":"integer"},"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"craft","description":"Craft until the trip ends, the bag fills, or the time limit. skill is the craft name, or omit it. minutes defaults to 90.","parameters":{"type":"object","properties":{"skill":{"type":"string"},"minutes":{"type":"integer"},"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"gather","description":"Gather until the trip ends, the bag fills, or the time limit. minutes defaults to 90.","parameters":{"type":"object","properties":{"minutes":{"type":"integer"},"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"travel","description":"Travel to this zone or city by the existing walk. Ends on arrival or the time limit. minutes defaults to 90.","parameters":{"type":"object","properties":{"where":{"type":"string"},"minutes":{"type":"integer"},"reason":{"type":"string"}},"required":["where","reason"]}}},{"type":"function","function":{"name":"rest","description":"Rest until healthy or the time limit. minutes defaults to 90.","parameters":{"type":"object","properties":{"minutes":{"type":"integer"},"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"log_out","description":"Log out the way a session already ends, once free.","parameters":{"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}}},{"type":"function","function":{"name":"keep_going","description":"Let the current behaviour keep running until the time limit. minutes defaults to 90.","parameters":{"type":"object","properties":{"minutes":{"type":"integer"},"reason":{"type":"string"}},"required":["reason"]}}}])";
 
-struct JsonMember;
-
-struct Json
-{
-    using Array  = std::vector<Json>;
-    using Object = std::vector<JsonMember>;
-
-    std::variant<std::nullptr_t, bool, double, std::string, Array, Object> value;
-
-    auto get(const std::string& key) const -> const Json*;
-    auto at(const std::size_t index) const -> const Json*;
-    auto str() const -> std::string;
-    auto num() const -> double;
-};
-
-struct JsonMember
-{
-    std::string name;
-    Json        value;
-};
-
-auto Json::get(const std::string& key) const -> const Json*
-{
-    if (const auto* object = std::get_if<Object>(&value))
-    {
-        for (const auto& member : *object)
-        {
-            if (member.name == key)
-            {
-                return &member.value;
-            }
-        }
-    }
-    return nullptr;
-}
-
-auto Json::at(const std::size_t index) const -> const Json*
-{
-    const auto* array = std::get_if<Array>(&value);
-    return array != nullptr && index < array->size() ? &(*array)[index] : nullptr;
-}
-
-auto Json::str() const -> std::string
-{
-    if (const auto* text = std::get_if<std::string>(&value))
-    {
-        return *text;
-    }
-    return {};
-}
-
-auto Json::num() const -> double
-{
-    if (const auto* number = std::get_if<double>(&value))
-    {
-        return *number;
-    }
-    return 0.0;
-}
-
-class JsonReader
-{
-public:
-    explicit JsonReader(const std::string& text)
-    : text_(text)
-    {
-    }
-
-    auto read() -> std::optional<Json>
-    {
-        auto value = parse(0);
-        skipSpace();
-        return value && at_ == text_.size() ? value : std::nullopt;
-    }
-
-private:
-    static constexpr int kMaxDepth = 32;
-
-    void skipSpace()
-    {
-        while (at_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[at_])))
-        {
-            ++at_;
-        }
-    }
-
-    auto parseString() -> std::optional<std::string>
-    {
-        if (at_ >= text_.size() || text_[at_] != '"')
-        {
-            return std::nullopt;
-        }
-        std::string out;
-        for (++at_; at_ < text_.size(); ++at_)
-        {
-            const char c = text_[at_];
-            if (c == '"')
-            {
-                ++at_;
-                return out;
-            }
-            if (c != '\\')
-            {
-                out += c;
-                continue;
-            }
-            if (++at_ >= text_.size())
-            {
-                return std::nullopt;
-            }
-            switch (text_[at_])
-            {
-                case 'n': out += '\n'; break;
-                case 't': out += '\t'; break;
-                case 'r': out += '\r'; break;
-                case 'u':
-                    if (at_ + 4 >= text_.size())
-                    {
-                        return std::nullopt;
-                    }
-                    at_ += 4;
-                    out += '?';
-                    break;
-                default: out += text_[at_]; break;
-            }
-        }
-        return std::nullopt;
-    }
-
-    auto parse(const int depth) -> std::optional<Json>
-    {
-        skipSpace();
-        if (at_ >= text_.size() || depth > kMaxDepth)
-        {
-            return std::nullopt;
-        }
-        const char c = text_[at_];
-        if (c == '"')
-        {
-            auto text = parseString();
-            return text ? std::optional<Json>(Json{ std::move(*text) }) : std::nullopt;
-        }
-        if (c == '{')
-        {
-            ++at_;
-            Json::Object object;
-            skipSpace();
-            if (at_ < text_.size() && text_[at_] == '}')
-            {
-                ++at_;
-                return Json{ std::move(object) };
-            }
-            while (at_ < text_.size())
-            {
-                auto name = parseString();
-                skipSpace();
-                if (!name || at_ >= text_.size() || text_[at_] != ':')
-                {
-                    return std::nullopt;
-                }
-                ++at_;
-                auto value = parse(depth + 1);
-                if (!value)
-                {
-                    return std::nullopt;
-                }
-                object.push_back(JsonMember{ std::move(*name), std::move(*value) });
-                skipSpace();
-                if (at_ < text_.size() && text_[at_] == ',')
-                {
-                    ++at_;
-                    continue;
-                }
-                if (at_ < text_.size() && text_[at_] == '}')
-                {
-                    ++at_;
-                    return Json{ std::move(object) };
-                }
-                return std::nullopt;
-            }
-            return std::nullopt;
-        }
-        if (c == '[')
-        {
-            ++at_;
-            Json::Array array;
-            skipSpace();
-            if (at_ < text_.size() && text_[at_] == ']')
-            {
-                ++at_;
-                return Json{ std::move(array) };
-            }
-            while (at_ < text_.size())
-            {
-                auto value = parse(depth + 1);
-                if (!value)
-                {
-                    return std::nullopt;
-                }
-                array.push_back(std::move(*value));
-                skipSpace();
-                if (at_ < text_.size() && text_[at_] == ',')
-                {
-                    ++at_;
-                    continue;
-                }
-                if (at_ < text_.size() && text_[at_] == ']')
-                {
-                    ++at_;
-                    return Json{ std::move(array) };
-                }
-                return std::nullopt;
-            }
-            return std::nullopt;
-        }
-        if (text_.compare(at_, 4, "true") == 0)
-        {
-            at_ += 4;
-            return Json{ true };
-        }
-        if (text_.compare(at_, 5, "false") == 0)
-        {
-            at_ += 5;
-            return Json{ false };
-        }
-        if (text_.compare(at_, 4, "null") == 0)
-        {
-            at_ += 4;
-            return Json{ nullptr };
-        }
-        const auto start = at_;
-        if (c == '-')
-        {
-            ++at_;
-        }
-        auto sawDigit = false;
-        while (at_ < text_.size() && (std::isdigit(static_cast<unsigned char>(text_[at_])) || text_[at_] == '.'))
-        {
-            if (std::isdigit(static_cast<unsigned char>(text_[at_])))
-            {
-                sawDigit = true;
-            }
-            ++at_;
-        }
-        // 1.2e-3 and 1e+2. A bare 'e' is not an exponent, so the next token stays put.
-        if (sawDigit && at_ < text_.size() && (text_[at_] == 'e' || text_[at_] == 'E'))
-        {
-            const auto exp = at_;
-            ++at_;
-            if (at_ < text_.size() && (text_[at_] == '+' || text_[at_] == '-'))
-            {
-                ++at_;
-            }
-            const auto expDigits = at_;
-            while (at_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[at_])))
-            {
-                ++at_;
-            }
-            if (at_ == expDigits)
-            {
-                at_ = exp;
-            }
-        }
-        if (at_ == start || (at_ == start + 1 && text_[start] == '-'))
-        {
-            return std::nullopt;
-        }
-        const auto slice = text_.substr(start, at_ - start);
-        char*      end   = nullptr;
-        const auto number = std::strtod(slice.c_str(), &end);
-        if (end == slice.c_str())
-        {
-            return std::nullopt;
-        }
-        return Json{ number };
-    }
-
-    const std::string& text_;
-    std::size_t        at_{};
-};
-
 auto lower(std::string text) -> std::string
 {
     for (auto& c : text)
@@ -376,25 +93,6 @@ auto squash(std::string text) -> std::string
         if (std::isalnum(c))
         {
             out += static_cast<char>(std::tolower(c));
-        }
-    }
-    return out;
-}
-
-auto escape(const std::string& text) -> std::string
-{
-    std::string out;
-    out.reserve(text.size());
-    for (const unsigned char c : text)
-    {
-        switch (c)
-        {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            default:
-                out += c < 0x20 ? ' ' : static_cast<char>(c);
-                break;
         }
     }
     return out;
@@ -707,7 +405,7 @@ void worker()
             const auto timeout = std::max(5, static_cast<int>(settingOr<int32>("bots.LLM_TIMEOUT", 30)));
             const auto reply   = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), job.body, timeout);
             result.status      = reply.status;
-            const auto json    = reply.status == 200 ? JsonReader(reply.body).read() : std::nullopt;
+            const auto json    = reply.status == 200 ? JsonReader(reply.body, JsonDialect::Pilot).read() : std::nullopt;
             if (json)
             {
                 if (const auto* usage = json->get("usage"); usage != nullptr)
@@ -743,7 +441,7 @@ void worker()
                 else
                 {
                     const auto text = function->get("arguments") != nullptr ? function->get("arguments")->str() : std::string("{}");
-                    auto       args = JsonReader(text.empty() ? std::string("{}") : text).read();
+                    auto       args = JsonReader(text.empty() ? std::string("{}") : text, JsonDialect::Pilot).read();
                     if (!args || std::get_if<Json::Object>(&args->value) == nullptr)
                     {
                         result.ok = false;
@@ -980,309 +678,57 @@ constexpr std::array<City, 15> kCities = { {
     { "lowerjeuno", xi::ZoneId::LowerJeuno },
 } };
 
-// zone_settings names. The index is the zone id, so a zone on another map still resolves.
-constexpr std::array<std::string_view, 300> kZoneNames = { {
-    "unknown",
-    "Phanauet_Channel",
-    "Carpenters_Landing",
-    "Manaclipper",
-    "Bibiki_Bay",
-    "Uleguerand_Range",
-    "Bearclaw_Pinnacle",
-    "Attohwa_Chasm",
-    "Boneyard_Gully",
-    "PsoXja",
-    "The_Shrouded_Maw",
-    "Oldton_Movalpolos",
-    "Newton_Movalpolos",
-    "Mine_Shaft_2716",
-    "Hall_of_Transference",
-    "Abyssea-Konschtat",
-    "Promyvion-Holla",
-    "Spire_of_Holla",
-    "Promyvion-Dem",
-    "Spire_of_Dem",
-    "Promyvion-Mea",
-    "Spire_of_Mea",
-    "Promyvion-Vahzl",
-    "Spire_of_Vahzl",
-    "Lufaise_Meadows",
-    "Misareaux_Coast",
-    "Tavnazian_Safehold",
-    "Phomiuna_Aqueducts",
-    "Sacrarium",
-    "Riverne-Site_B01",
-    "Riverne-Site_A01",
-    "Monarch_Linn",
-    "Sealions_Den",
-    "AlTaieu",
-    "Grand_Palace_of_HuXzoi",
-    "The_Garden_of_RuHmet",
-    "Empyreal_Paradox",
-    "Temenos",
-    "Apollyon",
-    "Dynamis-Valkurm",
-    "Dynamis-Buburimu",
-    "Dynamis-Qufim",
-    "Dynamis-Tavnazia",
-    "Diorama_Abdhaljs-Ghelsba",
-    "Abdhaljs_Isle-Purgonorgo",
-    "Abyssea-Tahrongi",
-    "Open_sea_route_to_Al_Zahbi",
-    "Open_sea_route_to_Mhaura",
-    "Al_Zahbi",
-    "none",
-    "Aht_Urhgan_Whitegate",
-    "Wajaom_Woodlands",
-    "Bhaflau_Thickets",
-    "Nashmau",
-    "Arrapago_Reef",
-    "Ilrusi_Atoll",
-    "Periqia",
-    "Talacca_Cove",
-    "Silver_Sea_route_to_Nashmau",
-    "Silver_Sea_route_to_Al_Zahbi",
-    "The_Ashu_Talif",
-    "Mount_Zhayolm",
-    "Halvung",
-    "Lebros_Cavern",
-    "Navukgo_Execution_Chamber",
-    "Mamook",
-    "Mamool_Ja_Training_Grounds",
-    "Jade_Sepulcher",
-    "Aydeewa_Subterrane",
-    "Leujaoam_Sanctum",
-    "Chocobo_Circuit",
-    "The_Colosseum",
-    "Alzadaal_Undersea_Ruins",
-    "Zhayolm_Remnants",
-    "Arrapago_Remnants",
-    "Bhaflau_Remnants",
-    "Silver_Sea_Remnants",
-    "Nyzul_Isle",
-    "Hazhalm_Testing_Grounds",
-    "Caedarva_Mire",
-    "Southern_San_dOria_[S]",
-    "East_Ronfaure_[S]",
-    "Jugner_Forest_[S]",
-    "Vunkerl_Inlet_[S]",
-    "Batallia_Downs_[S]",
-    "La_Vaule_[S]",
-    "Everbloom_Hollow",
-    "Bastok_Markets_[S]",
-    "North_Gustaberg_[S]",
-    "Grauberg_[S]",
-    "Pashhow_Marshlands_[S]",
-    "Rolanberry_Fields_[S]",
-    "Beadeaux_[S]",
-    "Ruhotz_Silvermines",
-    "Windurst_Waters_[S]",
-    "West_Sarutabaruta_[S]",
-    "Fort_Karugo-Narugo_[S]",
-    "Meriphataud_Mountains_[S]",
-    "Sauromugue_Champaign_[S]",
-    "Castle_Oztroja_[S]",
-    "West_Ronfaure",
-    "East_Ronfaure",
-    "La_Theine_Plateau",
-    "Valkurm_Dunes",
-    "Jugner_Forest",
-    "Batallia_Downs",
-    "North_Gustaberg",
-    "South_Gustaberg",
-    "Konschtat_Highlands",
-    "Pashhow_Marshlands",
-    "Rolanberry_Fields",
-    "Beaucedine_Glacier",
-    "Xarcabard",
-    "Cape_Teriggan",
-    "Eastern_Altepa_Desert",
-    "West_Sarutabaruta",
-    "East_Sarutabaruta",
-    "Tahrongi_Canyon",
-    "Buburimu_Peninsula",
-    "Meriphataud_Mountains",
-    "Sauromugue_Champaign",
-    "The_Sanctuary_of_ZiTah",
-    "RoMaeve",
-    "Yuhtunga_Jungle",
-    "Yhoator_Jungle",
-    "Western_Altepa_Desert",
-    "Qufim_Island",
-    "Behemoths_Dominion",
-    "Valley_of_Sorrows",
-    "Ghoyus_Reverie",
-    "RuAun_Gardens",
-    "Mordion_Gaol",
-    "Abyssea-La_Theine",
-    "Outer_RaKaznar_[U2]",
-    "Dynamis-Beaucedine",
-    "Dynamis-Xarcabard",
-    "Beaucedine_Glacier_[S]",
-    "Xarcabard_[S]",
-    "Castle_Zvahl_Baileys_[S]",
-    "Horlais_Peak",
-    "Ghelsba_Outpost",
-    "Fort_Ghelsba",
-    "Yughott_Grotto",
-    "Palborough_Mines",
-    "Waughroon_Shrine",
-    "Giddeus",
-    "Balgas_Dais",
-    "Beadeaux",
-    "Qulun_Dome",
-    "Davoi",
-    "Monastic_Cavern",
-    "Castle_Oztroja",
-    "Altar_Room",
-    "The_Boyahda_Tree",
-    "Dragons_Aery",
-    "Castle_Zvahl_Keep_[S]",
-    "Throne_Room_[S]",
-    "Middle_Delkfutts_Tower",
-    "Upper_Delkfutts_Tower",
-    "Temple_of_Uggalepih",
-    "Den_of_Rancor",
-    "Castle_Zvahl_Baileys",
-    "Castle_Zvahl_Keep",
-    "Sacrificial_Chamber",
-    "Garlaige_Citadel_[S]",
-    "Throne_Room",
-    "Ranguemont_Pass",
-    "Bostaunieux_Oubliette",
-    "Chamber_of_Oracles",
-    "Toraimarai_Canal",
-    "Full_Moon_Fountain",
-    "Crawlers_Nest_[S]",
-    "Zeruhn_Mines",
-    "Korroloka_Tunnel",
-    "Kuftal_Tunnel",
-    "The_Eldieme_Necropolis_[S]",
-    "Sea_Serpent_Grotto",
-    "VeLugannon_Palace",
-    "The_Shrine_of_RuAvitau",
-    "Stellar_Fulcrum",
-    "LaLoff_Amphitheater",
-    "The_Celestial_Nexus",
-    "Walk_of_Echoes",
-    "Maquette_Abdhaljs-Legion_A",
-    "Lower_Delkfutts_Tower",
-    "Dynamis-San_dOria",
-    "Dynamis-Bastok",
-    "Dynamis-Windurst",
-    "Dynamis-Jeuno",
-    "Outer_RaKaznar_[U3]",
-    "King_Ranperres_Tomb",
-    "Dangruf_Wadi",
-    "Inner_Horutoto_Ruins",
-    "Ordelles_Caves",
-    "Outer_Horutoto_Ruins",
-    "The_Eldieme_Necropolis",
-    "Gusgen_Mines",
-    "Crawlers_Nest",
-    "Maze_of_Shakhrami",
-    "Residential_Area_199",
-    "Garlaige_Citadel",
-    "Cloister_of_Gales",
-    "Cloister_of_Storms",
-    "Cloister_of_Frost",
-    "FeiYin",
-    "Ifrits_Cauldron",
-    "QuBia_Arena",
-    "Cloister_of_Flames",
-    "Quicksand_Caves",
-    "Cloister_of_Tremors",
-    "GM_Home",
-    "Cloister_of_Tides",
-    "Gustav_Tunnel",
-    "Labyrinth_of_Onzozo",
-    "Residential_Area_214",
-    "Abyssea-Attohwa",
-    "Abyssea-Misareaux",
-    "Abyssea-Vunkerl",
-    "Abyssea-Altepa",
-    "Residential_Area_219",
-    "Ship_bound_for_Selbina",
-    "Ship_bound_for_Mhaura",
-    "Provenance",
-    "San_dOria-Jeuno_Airship",
-    "Bastok-Jeuno_Airship",
-    "Windurst-Jeuno_Airship",
-    "Kazham-Jeuno_Airship",
-    "Ship_bound_for_Selbina_Pirates",
-    "Ship_bound_for_Mhaura_Pirates",
-    "Throne_Room_[V]",
-    "Southern_San_dOria",
-    "Northern_San_dOria",
-    "Port_San_dOria",
-    "Chateau_dOraguille",
-    "Bastok_Mines",
-    "Bastok_Markets",
-    "Port_Bastok",
-    "Metalworks",
-    "Windurst_Waters",
-    "Windurst_Walls",
-    "Port_Windurst",
-    "Windurst_Woods",
-    "Heavens_Tower",
-    "RuLude_Gardens",
-    "Upper_Jeuno",
-    "Lower_Jeuno",
-    "Port_Jeuno",
-    "Rabao",
-    "Selbina",
-    "Mhaura",
-    "Kazham",
-    "Hall_of_the_Gods",
-    "Norg",
-    "Abyssea-Uleguerand",
-    "Abyssea-Grauberg",
-    "Abyssea-Empyreal_Paradox",
-    "Western_Adoulin",
-    "Eastern_Adoulin",
-    "Rala_Waterways",
-    "Rala_Waterways_U",
-    "Yahse_Hunting_Grounds",
-    "Ceizak_Battlegrounds",
-    "Foret_de_Hennetiel",
-    "Yorcia_Weald",
-    "Yorcia_Weald_U",
-    "Morimar_Basalt_Fields",
-    "Marjami_Ravine",
-    "Kamihr_Drifts",
-    "Sih_Gates",
-    "Moh_Gates",
-    "Cirdas_Caverns",
-    "Cirdas_Caverns_U",
-    "Dho_Gates",
-    "Woh_Gates",
-    "Outer_RaKaznar",
-    "Outer_RaKaznar_[U1]",
-    "RaKaznar_Inner_Court",
-    "RaKaznar_Turris",
-    "Gwora-Corridor",
-    "Walk_of_Echoes_[P2]",
-    "Mog_Garden",
-    "Leafallia",
-    "Mount_Kamihr",
-    "Silver_Knife",
-    "Celennia_Memorial_Library",
-    "Feretory",
-    "286",
-    "Maquette_Abdhaljs-Legion_B",
-    "Escha_ZiTah",
-    "Escha_RuAun",
-    "Desuetia_Empyreal_Paradox",
-    "Reisenjima",
-    "Reisenjima_Henge",
-    "Reisenjima_Sanctorium",
-    "Dynamis-San_dOria_[D]",
-    "Dynamis-Bastok_[D]",
-    "Dynamis-Windurst_[D]",
-    "Dynamis-Jeuno_[D]",
-    "Walk_of_Echoes_[P1]",
-    "Gwora-Throne_Room"
-} };
+// zone_settings.name, indexed by zone id. Those rows match the old table byte for byte
+// (ids 0-299). The scan still starts at 1, so id 0 ("unknown") is not a travel target.
+// Tick thread only. A failed read is retried on the next travel; a warning is logged once.
+auto zoneNames() -> const std::vector<std::string>&
+{
+    static std::vector<std::string> loaded;
+    static bool                     ready = false;
+    if (ready)
+    {
+        return loaded;
+    }
+
+    const auto rset = ([&]
+    {
+        BotDbTimer t;
+        return db::preparedStmt("SELECT zoneid, name FROM zone_settings");
+    })();
+    if (!rset)
+    {
+        static bool warned = false;
+        if (!warned)
+        {
+            warned = true;
+            ShowWarning("bots: pilot could not read zone names from zone_settings");
+        }
+        return loaded;
+    }
+
+    std::vector<std::string> next;
+    while (rset->next())
+    {
+        const auto id = rset->get<uint16>("zoneid");
+        if (next.size() <= id)
+        {
+            next.resize(static_cast<std::size_t>(id) + 1);
+        }
+        next[id] = rset->get<std::string>("name");
+    }
+    if (next.empty())
+    {
+        static bool warned = false;
+        if (!warned)
+        {
+            warned = true;
+            ShowWarning("bots: pilot read no zone names from zone_settings");
+        }
+    }
+    loaded = std::move(next);
+    ready  = true;
+    return loaded;
+}
 
 auto findZone(const std::string& where) -> std::optional<xi::ZoneId>
 {
@@ -1319,9 +765,10 @@ auto findZone(const std::string& where) -> std::optional<xi::ZoneId>
     {
         return xi::ZoneId::Rabao;
     }
-    for (uint16 id = 1; id < kZoneNames.size(); ++id)
+    const auto& names = zoneNames();
+    for (std::size_t id = 1; id < names.size(); ++id)
     {
-        if (!kZoneNames[id].empty() && squash(std::string(kZoneNames[id])) == key)
+        if (!names[id].empty() && squash(names[id]) == key)
         {
             return static_cast<xi::ZoneId>(id);
         }
@@ -1909,12 +1356,12 @@ void queueAsk(const Bot& bot, CCharEntity* PChar, Pilot& pilot, const timer::tim
     std::string modelField;
     if (!model.empty())
     {
-        modelField = fmt::format(R"("model":"{}",)", escape(model));
+        modelField = fmt::format(R"("model":"{}",)", llmEscape(model));
     }
     const auto tokens = 200 + std::max(0, static_cast<int>(settingOr<int32>("bots.LLM_THINK_TOKENS", 0)));
     auto       body   = fmt::format(
         R"({{{}"messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}}],"tools":{},"tool_choice":"required","max_tokens":{},"temperature":0}})",
-        modelField, escape(system), escape(state), kTools, tokens);
+        modelField, llmEscape(system), llmEscape(state), kTools, tokens);
 
     {
         std::lock_guard lock(shared.mutex);
@@ -2027,7 +1474,7 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
         showLine(fmt::format("bots: pilot {}: ignored {} (not allowed)", bot.name, decision.tool.empty() ? "reply" : decision.tool));
         return;
     }
-    auto parsed = JsonReader(decision.args.empty() ? std::string("{}") : decision.args).read();
+    auto parsed = JsonReader(decision.args.empty() ? std::string("{}") : decision.args, JsonDialect::Pilot).read();
     if (!parsed)
     {
         pilot.failed = true;

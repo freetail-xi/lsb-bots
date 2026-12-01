@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
 #include <deque>
 #include <map>
 #include <memory>
@@ -35,6 +36,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 class CBaseEntity;
@@ -4222,6 +4224,60 @@ auto keyAllianceTakeLead(Bot& bot, PacketSystem& packets, uint8 kind, const std:
 // 0x077 is dropped while a cutscene is open. The leader sends it on the first tick that is not one.
 void deliverLeadHandoff(Bot& bot, PacketSystem& packets, CCharEntity* PChar);
 void dropLeadHandoff(uint32 charId);
+
+// One JSON reader for the pilot and the party brain. JsonDialect keeps the places the two
+// copies disagreed: space before an object key, \u / \b / \f, and how a number token is cut.
+// Chat does not use this. Its jsonEscape is a stricter encoder and stays in bot_chat.cpp.
+enum class JsonDialect : uint8
+{
+    Pilot,
+    Brain,
+};
+
+struct JsonMember;
+
+struct Json
+{
+    using Array  = std::vector<Json>;
+    using Object = std::vector<JsonMember>;
+
+    std::variant<std::nullptr_t, bool, double, std::string, Array, Object> value;
+
+    auto get(const std::string& key) const -> const Json*;
+    auto at(std::size_t index) const -> const Json*;
+    auto size() const -> std::size_t;
+    auto str() const -> std::string;
+    auto num() const -> double;
+};
+
+struct JsonMember
+{
+    std::string name;
+    Json        value;
+};
+
+class JsonReader
+{
+public:
+    // Copies text, so a temporary argument is still alive in read().
+    JsonReader(const std::string& text, JsonDialect dialect);
+
+    auto read() -> std::optional<Json>;
+
+private:
+    static constexpr int kMaxDepth = 32;
+
+    void skipSpace();
+    auto parseString() -> std::optional<std::string>;
+    auto parse(int depth) -> std::optional<Json>;
+
+    std::string text_;
+    std::size_t at_{};
+    JsonDialect dialect_;
+};
+
+// Pilot and brain. '"' '\\' and newline are escaped; every other control byte becomes a space.
+auto llmEscape(const std::string& text) -> std::string;
 
 // bot_pilot.cpp. ORB_PILOT false: each of these returns without changing a bot.
 void notePilotPool(const std::vector<PoolEntry>& pool); // a name in ORB_PILOTS with no pool row
