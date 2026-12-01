@@ -463,22 +463,25 @@ auto snapPoint(CCharEntity* PChar, const int index, position_t& out) -> Snap
     want.x = row.x;
     want.y = row.y;
     want.z = row.z;
-    auto* mesh = PChar->loc.zone != nullptr ? PChar->loc.zone->navMesh() : nullptr;
-    if (mesh == nullptr)
-    {
-        out = want;
-        return Snap::Ok;
-    }
-    const auto near = navClosest(mesh, want);
-    if (near.later)
+    // A town point always queries, even when the row is already on the mesh, and keeps the mesh facing.
+    // There is no floor gap and no chars-column check: a close mesh point is the stand.
+    const auto snap = snapToMesh(PChar->loc.zone, want, MeshSnapOpt{
+        .maxFlat       = kSnap,
+        .limitY        = false,
+        .keepRotation  = false,
+        .acceptValid   = false,
+        .checkIn       = false,
+        .checkOut      = false,
+    });
+    if (snap.take == MeshSnapTake::Later)
     {
         return Snap::Later;
     }
-    if (!near.point.has_value() || distance(*near.point, want) > kSnap)
+    if (snap.take != MeshSnapTake::Point)
     {
         return Snap::Miss;
     }
-    out = *near.point;
+    out = snap.point;
     return Snap::Ok;
 }
 

@@ -283,27 +283,19 @@ struct Snap
 
 auto snapPoint(CZone* PZone, position_t pos) -> Snap
 {
-    if (!charsPosOk(pos))
-    {
-        return {};
-    }
-    auto* mesh = PZone != nullptr ? PZone->navMesh() : nullptr;
-    if (mesh == nullptr || mesh->validPosition(pos))
-    {
-        return { false, pos };
-    }
-    const auto near = navClosest(mesh, pos);
-    if (near.later)
+    const auto snap = snapToMesh(PZone, pos, MeshSnapOpt{
+        .maxFlat = kSnapWithin,
+        .maxY    = 4.0f,
+    });
+    if (snap.take == MeshSnapTake::Later)
     {
         return { true, std::nullopt };
     }
-    if (!near.point || !charsPosOk(*near.point) || distance(*near.point, pos) > kSnapWithin || std::fabs(near.point->y - pos.y) > 4.0f)
+    if (snap.take != MeshSnapTake::Point)
     {
         return {};
     }
-    auto snapped     = *near.point;
-    snapped.rotation = pos.rotation;
-    return { false, snapped };
+    return { false, snap.point };
 }
 
 struct Stood
@@ -421,18 +413,23 @@ auto ringAround(CCharEntity* PChar, const position_t& around) -> std::optional<p
 
         if (mesh != nullptr && !mesh->validPosition(spot))
         {
-            const auto near = navClosest(mesh, spot);
-            if (near.later)
+            // spot.y is around.y: the copy only moves x and z. The input is not a chars column yet.
+            const auto snap = snapToMesh(PChar->loc.zone, spot, MeshSnapOpt{
+                .maxFlat     = kSnapWithin,
+                .maxY        = 4.0f,
+                .acceptValid = false,
+                .checkIn     = false,
+            });
+            if (snap.take == MeshSnapTake::Later)
             {
                 return std::nullopt;
             }
-            if (!near.point || !charsPosOk(*near.point) || distance(*near.point, spot) > kSnapWithin || std::fabs(near.point->y - around.y) > 4.0f)
+            if (snap.take != MeshSnapTake::Point)
             {
                 continue;
             }
-            spot          = *near.point;
-            spot.rotation = around.rotation;
-            snapped       = true;
+            spot    = snap.point;
+            snapped = true;
         }
         if (slotTaken(stood, spot))
         {
@@ -799,6 +796,48 @@ auto navClosest(NavMesh* mesh, const position_t& pos, const bool required) -> Na
     }
     pathbudget::Charge charge;
     return { false, mesh->findClosestValidPoint(pos) };
+}
+
+auto snapToMesh(CZone* zone, const position_t& pos, const MeshSnapOpt& opt) -> MeshSnap
+{
+    if (opt.checkIn && !charsPosOk(pos))
+    {
+        return {};
+    }
+    auto* mesh = zone != nullptr ? zone->navMesh() : nullptr;
+    // No mesh is the caller's point. A valid point is too, unless this caller always queries (town).
+    if (mesh == nullptr || (opt.acceptValid && mesh->validPosition(pos)))
+    {
+        return { MeshSnapTake::Point, pos };
+    }
+    const auto near = navClosest(mesh, pos);
+    if (near.later)
+    {
+        return { MeshSnapTake::Later, {} };
+    }
+    if (!near.point)
+    {
+        return {};
+    }
+    if (opt.checkOut && !charsPosOk(*near.point))
+    {
+        return {};
+    }
+    const float away = opt.flat ? distance(*near.point, pos, true) : distance(*near.point, pos);
+    if (away > opt.maxFlat)
+    {
+        return {};
+    }
+    if (opt.limitY && std::fabs(near.point->y - pos.y) > opt.maxY)
+    {
+        return {};
+    }
+    auto snapped = *near.point;
+    if (opt.keepRotation)
+    {
+        snapped.rotation = pos.rotation;
+    }
+    return { MeshSnapTake::Point, snapped };
 }
 
 auto navRay(const XiMesh* mesh, const Vector3& from, const Vector3& to, const bool required) -> NavRay
