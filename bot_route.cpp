@@ -352,10 +352,12 @@ std::map<uint32, Walk>            gWalks;
 std::map<uint32, Fallback>        gFallback;
 std::set<uint16>                  gGuideMiss; // a survival guide in this zone could not be walked to
 std::set<uint16>                  gCrystalMiss; // a home point index the mesh walk could not reach
+std::map<uint16, std::set<uint32>> gCrystalMissBy; // which bots gave that home point up; 3 different bots before it is skipped
 struct CityStuck
 {
-    uint16 zone{};
-    uint8  count{}; // stuck failures of a starter or solo walk in this city, in a row
+    uint16            zone{};
+    uint8             count{}; // stuck failures of a starter or solo walk in this city, in a row
+    timer::time_point at{};    // the last one; an old stuck does not count toward the pair
 };
 std::map<uint32, CityStuck>       gCityStuck;
 timer::time_point                 gSlotTick{};
@@ -3105,7 +3107,10 @@ void missCrystal(CCharEntity* PChar, const uint16 index)
     {
         return;
     }
-    if (!gCrystalMiss.insert(index).second)
+    // One bot standing still in a login rush is not an unreachable crystal: skip it only after three different bots gave up.
+    auto& by = gCrystalMissBy[index];
+    by.insert(PChar->id);
+    if (by.size() < 3 || !gCrystalMiss.insert(index).second)
     {
         return;
     }
@@ -3789,7 +3794,14 @@ auto leaveAfterStuck(Walk& walk, CCharEntity* PChar, const std::string_view reas
     {
         return std::nullopt;
     }
-    if (reason != "stuck" || PChar->loc.zone == nullptr)
+    // "no progress" is the same stall seen by progressStalled; it must not reset the pair.
+    if ((reason != "stuck" && reason != "no progress") || PChar->loc.zone == nullptr)
+    {
+        gCityStuck.erase(PChar->id);
+        return std::nullopt;
+    }
+    // Owner, Dec 1: the instant move is for stranded low-level bots, not a shortcut for everyone.
+    if (const auto band = soloBandLevel(); band == 0 || PChar->GetMLevel() >= band)
     {
         gCityStuck.erase(PChar->id);
         return std::nullopt;
@@ -3802,11 +3814,13 @@ auto leaveAfterStuck(Walk& walk, CCharEntity* PChar, const std::string_view reas
     }
     const auto zone = static_cast<uint16>(PChar->getZone());
     auto&      row  = gCityStuck[PChar->id];
-    if (row.zone != zone)
+    const auto now  = timer::now();
+    if (row.zone != zone || now - row.at > std::chrono::minutes(15))
     {
         row.zone  = zone;
         row.count = 0;
     }
+    row.at = now;
     if (row.count < 1)
     {
         row.count = 1;
@@ -3829,6 +3843,7 @@ auto leaveAfterStuck(Walk& walk, CCharEntity* PChar, const std::string_view reas
         return std::nullopt;
     }
     ShowInfoFmt("bots: {} leaves {} for {} (stuck)", PChar->getName(), zoneLabel(from), zoneLabel(to));
+    noteWalkGap(from, to, reason);
     const auto id = PChar->id;
     gCityStuck.erase(id);
     gWalks.erase(id);

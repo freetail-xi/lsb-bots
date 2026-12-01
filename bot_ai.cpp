@@ -7862,7 +7862,7 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 }
                 else
                 {
-                    stopActivity(bot, tick, "route stuck");
+                    stopActivity(bot, tick, "route failed");
                 }
             }
             return;
