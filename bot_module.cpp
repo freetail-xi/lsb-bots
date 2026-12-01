@@ -284,10 +284,29 @@ struct Roles
     int  highest{};
 };
 
+// One member. healer is set as soon as that slot is taken, so a later red mage counts as support.
+// The caller skips a null. This reads the job and the level.
+void foldRole(Roles& roles, const CBattleEntity* PMember)
+{
+    const auto job = PMember->GetMJob();
+    roles.highest  = std::max(roles.highest, static_cast<int>(PMember->GetMLevel()));
+    if (bots::isTank(job))
+    {
+        roles.tank = true;
+    }
+    if (healerRank(job) > 0 && !roles.healer)
+    {
+        roles.healer = true;
+    }
+    else if (isSupportJob(job))
+    {
+        roles.support = true;
+    }
+}
+
 auto rolesOf(const std::vector<bots::Bot*>& group) -> Roles
 {
     Roles roles;
-    bool  healerTaken = false;
     for (const auto* bot : group)
     {
         auto* PChar = bot->entity();
@@ -295,23 +314,32 @@ auto rolesOf(const std::vector<bots::Bot*>& group) -> Roles
         {
             continue;
         }
-        const auto job = PChar->GetMJob();
-        roles.highest  = std::max(roles.highest, static_cast<int>(PChar->GetMLevel()));
-        if (bots::isTank(job))
+        foldRole(roles, PChar);
+    }
+    return roles;
+}
+
+// Party members, or the character alone when they have no party.
+// seedHighest keeps the leader's level when the member list is empty (the LFM line).
+// A party fold that starts from 0 leaves an empty member list at 0.
+auto rolesOfChar(const CCharEntity* PChar, const bool seedHighest) -> Roles
+{
+    Roles roles;
+    if (seedHighest)
+    {
+        roles.highest = static_cast<int>(PChar->GetMLevel());
+    }
+    if (PChar->PParty == nullptr)
+    {
+        foldRole(roles, PChar);
+    }
+    else
+    {
+        for (const auto* PMember : PChar->PParty->members)
         {
-            roles.tank = true;
-        }
-        const bool heal = healerRank(job) > 0;
-        if (heal && !healerTaken)
-        {
-            healerTaken = true;
-        }
-        else if (isSupportJob(job))
-        {
-            roles.support = true;
+            foldRole(roles, PMember);
         }
     }
-    roles.healer = healerTaken;
     return roles;
 }
 
@@ -624,11 +652,13 @@ auto recruitKeep(const CCharEntity* PChar, const uint32 charId) -> RecruitKeep
     return out;
 }
 
-void applyRecruit(const bots::Bot& bot, const bool keep, const uint32 partyId)
+// writeZero is the handoff path: it still stores party id 0 and notes the change.
+// Logout leaves a 0 id untouched.
+void applyRecruit(const bots::Bot& bot, const bool keep, const uint32 partyId, const bool writeZero)
 {
     if (keep)
     {
-        if (auto* rec = bots::recruitByLeader(bot.charId); rec != nullptr && rec->partyId == 0 && partyId != 0)
+        if (auto* rec = bots::recruitByLeader(bot.charId); rec != nullptr && rec->partyId == 0 && (partyId != 0 || writeZero))
         {
             rec->partyId = partyId;
             bots::noteRecruitChanged();
@@ -796,51 +826,18 @@ auto bots::lfmLine(const CCharEntity* PChar, const uint8 center) -> std::string
         return {};
     }
 
-    bool tank        = false;
-    bool healerTaken = false;
-    bool support     = false;
-    int  count       = 0;
-    int  highest     = static_cast<int>(PChar->GetMLevel());
-    const auto note  = [&](const CBattleEntity* PMember)
-    {
-        ++count;
-        highest            = std::max(highest, static_cast<int>(PMember->GetMLevel()));
-        const auto job    = PMember->GetMJob();
-        const bool heal   = healerRank(job) > 0;
-        if (bots::isTank(job))
-        {
-            tank = true;
-        }
-        if (heal && !healerTaken)
-        {
-            healerTaken = true;
-        }
-        else if (isSupportJob(job))
-        {
-            support = true;
-        }
-    };
-    if (PChar->PParty == nullptr)
-    {
-        note(PChar);
-    }
-    else
-    {
-        for (const auto* PMember : PChar->PParty->members)
-        {
-            note(PMember);
-        }
-    }
+    const auto roles = rolesOfChar(PChar, true);
+    const int  count = PChar->PParty == nullptr ? 1 : static_cast<int>(PChar->PParty->members.size());
     if (count >= 6)
     {
         return {};
     }
 
     const auto [lo, hi] = bots::partyBandRange(static_cast<int>(center));
-    const bool wantHealer = highest >= kHealerLevel && !healerTaken;
+    const bool wantHealer = roles.highest >= kHealerLevel && !roles.healer;
 
     std::vector<std::string> need;
-    if (!tank)
+    if (!roles.tank)
     {
         need.emplace_back("PLD");
     }
@@ -848,12 +845,12 @@ auto bots::lfmLine(const CCharEntity* PChar, const uint8 center) -> std::string
     {
         need.emplace_back("WHM");
     }
-    if (!support)
+    if (!roles.support)
     {
         need.emplace_back("BRD");
     }
-    const int open = 6 - count;
-    const int reserved = (!tank ? 1 : 0) + (wantHealer ? 1 : 0) + (!support ? 1 : 0);
+    const int open     = 6 - count;
+    const int reserved = (!roles.tank ? 1 : 0) + (wantHealer ? 1 : 0) + (!roles.support ? 1 : 0);
     const int dd = std::max(0, open - reserved);
     if (dd == 1)
     {
@@ -1341,8 +1338,8 @@ class BotModule : public CPPModule
                     if (bots::tickprof::on)
                     {
                         const auto p = bots::tickprof::takeMs(ticks);
-                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile idle {:.1f} mob {:.1f} path {:.1f} route {:.1f} settle {:.1f} party {:.1f} db {:.1f} rest {:.1f} harem {:.1f} gear {:.1f} body {:.1f} upkeep {:.1f} meet {:.1f} review {:.1f} prepare {:.1f} wear {:.1f} starter {:.1f} sort {:.1f} restock {:.1f} lsupkeep {:.1f} navq {:.1f} ms ({:.1f} queries) pkt {:.1f} lead {:.1f} activity {:.1f} (roll {:.1f} camp {:.1f} spot {:.1f} errand {:.1f}) combat {:.1f} checks {:.1f} (gate {:.1f} struck {:.1f} stand {:.1f} late {:.1f}) chat {:.1f} cohort {:.1f} login {:.1f} ms ({:.1f} steps) near {:.1f} away {:.1f}{}",
-                                    avg, worst, ticks, module.online_.size(), p.idle, p.mob, p.path, p.route, p.settle, p.party, p.db, p.rest, p.harem, p.gear, p.body, p.upkeep, p.meet, p.review, p.prepare, p.wear, p.starter, p.sort, p.restock, p.lsupkeep, p.navq, p.navqN, p.pkt, p.lead, p.activity, p.roll, p.camp, p.spot, p.errand, p.combat, p.checks, p.chkGate, p.chkStruck, p.chkStand, p.chkLate, p.chat, p.cohort, p.login, p.loginN, p.near, p.away, pilotNote);
+                        ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online, profile{}{}",
+                                    avg, worst, ticks, module.online_.size(), bots::tickprof::minuteClause(p), pilotNote);
                     }
                     else
                     {
@@ -2097,16 +2094,60 @@ class BotModule : public CPPModule
                 {
                     bot.toStarter = true;
                 }
-                // A job change clears toStarter on its own. Drop the old spot so the next trip looks the place up again.
-                // The same clear drops a route the hold just turned off. think() still treats that route as not idle.
-                if (!bot.toStarter)
+                // Drop the starter trip. The flag and the goal always go.
+                // clearNear is off on the routeToZone failure: that branch already erased near on the zone line.
+                // clearRetry is off when a hold is about to be written, and when the flag is already down,
+                // so a hold that is still running stays.
+                // IfNamed ends a route only when it is still named "starter". Always is the failed routeToZone path.
+                enum class EndStarterRoute : uint8_t
                 {
+                    No,
+                    IfNamed,
+                    Always,
+                };
+                struct DropStarter
+                {
+                    bool            clearNear{};
+                    bool            clearRetry{};
+                    EndStarterRoute route{ EndStarterRoute::No };
+                };
+                const auto dropStarter = [&](const DropStarter drop)
+                {
+                    bot.toStarter = false;
                     starterGoals.erase(bot.charId);
-                    starterNear.erase(bot.charId);
-                    if (bots::routeNamed(bot.charId, "starter"))
+                    if (drop.clearNear)
+                    {
+                        starterNear.erase(bot.charId);
+                    }
+                    if (drop.clearRetry)
+                    {
+                        starterRetry.erase(bot.charId);
+                    }
+                    if (drop.route == EndStarterRoute::IfNamed)
+                    {
+                        if (bots::routeNamed(bot.charId, "starter"))
+                        {
+                            bots::endRoute(bot.charId);
+                        }
+                    }
+                    else if (drop.route == EndStarterRoute::Always)
                     {
                         bots::endRoute(bot.charId);
                     }
+                };
+                const auto holdStarter = [&]()
+                {
+                    starterRetry[bot.charId] = StarterRetry{
+                        now + std::chrono::minutes(static_cast<std::chrono::minutes::rep>(bots::moveHopMinutes())),
+                        static_cast<uint8>(PChar->GetMJob()),
+                    };
+                };
+                // A job change clears toStarter on its own. Drop the old spot so the next trip looks the place up again.
+                // The same clear drops a route the hold just turned off. think() still treats that route as not idle.
+                // The flag is already down. clearRetry stays off so the hold above is not thrown away.
+                if (!bot.toStarter)
+                {
+                    dropStarter({ .clearNear = true, .clearRetry = false, .route = EndStarterRoute::IfNamed });
                 }
                 if (bot.toStarter)
                 {
@@ -2116,34 +2157,20 @@ class BotModule : public CPPModule
                     const bool started = bots::inStartingArea(PChar->getZone()) && !starterGoals.contains(bot.charId) && !starterRetryNow;
                     const bool qualify = !bot.mission && soloBelow > 0 && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal &&
                                          static_cast<uint32>(PChar->GetMLevel()) < soloBelow && !started;
-                    if (bot.toStarter && !qualify)
+                    if (!qualify)
                     {
-                        bot.toStarter = false;
-                        starterGoals.erase(bot.charId);
-                        starterNear.erase(bot.charId);
-                        starterRetry.erase(bot.charId);
-                        if (bots::routeNamed(bot.charId, "starter"))
-                        {
-                            bots::endRoute(bot.charId);
-                        }
+                        dropStarter({ .clearNear = true, .clearRetry = true, .route = EndStarterRoute::IfNamed });
                     }
-                    else if (bot.toStarter && bots::errandBusy(bot))
+                    else if (bots::errandBusy(bot))
                     {
                         const auto home   = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
                         const auto nation = bots::starterNation(PChar->getZone(), home);
                         if (!bots::starterSpotExists(PChar->GetMLevel(), nation))
                         {
-                            bot.toStarter = false;
-                            starterGoals.erase(bot.charId);
-                            starterNear.erase(bot.charId);
-                            starterRetry.erase(bot.charId);
-                            if (bots::routeNamed(bot.charId, "starter"))
-                            {
-                                bots::endRoute(bot.charId);
-                            }
+                            dropStarter({ .clearNear = true, .clearRetry = true, .route = EndStarterRoute::IfNamed });
                         }
                     }
-                    else if (bot.toStarter && bots::movePartyOn())
+                    else if (bots::movePartyOn())
                     {
                         // think() runs after this. A party follow, a solo hunt it already owns, or a fight
                         // would swap the path with this walk on the same tick. Between hunts the walk still goes.
@@ -2214,13 +2241,8 @@ class BotModule : public CPPModule
                                         if (stalled)
                                         {
                                             ShowInfoFmt("bots: {} route failed (starter): no path", bot.name);
-                                            bot.toStarter = false;
-                                            starterGoals.erase(goal);
-                                            starterNear.erase(bot.charId);
-                                            starterRetry[bot.charId] = StarterRetry{
-                                                now + std::chrono::minutes(static_cast<std::chrono::minutes::rep>(bots::moveHopMinutes())),
-                                                static_cast<uint8>(PChar->GetMJob()),
-                                            };
+                                            dropStarter({ .clearNear = true, .clearRetry = false, .route = EndStarterRoute::No });
+                                            holdStarter();
                                         }
                                         else if (packets_ != nullptr)
                                         {
@@ -2229,10 +2251,7 @@ class BotModule : public CPPModule
                                     }
                                     else
                                     {
-                                        bot.toStarter = false;
-                                        starterGoals.erase(goal);
-                                        starterNear.erase(bot.charId);
-                                        starterRetry.erase(bot.charId);
+                                        dropStarter({ .clearNear = true, .clearRetry = true, .route = EndStarterRoute::No });
                                     }
                                 }
                                 else
@@ -2256,25 +2275,13 @@ class BotModule : public CPPModule
                                             const auto moved   = bots::travel(PChar, zone, standAt, "starter");
                                             if (moved == bots::TravelResult::Moved)
                                             {
-                                                bot.toStarter = false;
-                                                starterGoals.erase(goal);
-                                                starterNear.erase(bot.charId);
-                                                starterRetry.erase(bot.charId);
+                                                dropStarter({ .clearNear = true, .clearRetry = true, .route = EndStarterRoute::No });
                                                 ShowInfoFmt("bots: {} goes to {} to level (level {})", bot.name, zoneText(zone), static_cast<int>(PChar->GetMLevel()));
                                             }
                                             else
                                             {
-                                                bot.toStarter = false;
-                                                starterGoals.erase(goal);
-                                                starterNear.erase(bot.charId);
-                                                if (bots::routeNamed(bot.charId, "starter"))
-                                                {
-                                                    bots::endRoute(bot.charId);
-                                                }
-                                                starterRetry[bot.charId] = StarterRetry{
-                                                    now + std::chrono::minutes(static_cast<std::chrono::minutes::rep>(bots::moveHopMinutes())),
-                                                    static_cast<uint8>(PChar->GetMJob()),
-                                                };
+                                                dropStarter({ .clearNear = true, .clearRetry = false, .route = EndStarterRoute::IfNamed });
+                                                holdStarter();
                                             }
                                         }
                                     }
@@ -2287,20 +2294,15 @@ class BotModule : public CPPModule
                                             {
                                                 starterShipHold.insert(bot.charId);
                                             }
-                                            bot.toStarter = false;
-                                            starterGoals.erase(goal);
-                                            bots::endRoute(bot.charId);
-                                            starterRetry[bot.charId] = StarterRetry{
-                                                now + std::chrono::minutes(static_cast<std::chrono::minutes::rep>(bots::moveHopMinutes())),
-                                                static_cast<uint8>(PChar->GetMJob()),
-                                            };
+                                            dropStarter({ .clearNear = false, .clearRetry = false, .route = EndStarterRoute::Always });
+                                            holdStarter();
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    else if (bot.toStarter && due)
+                    else if (due)
                     {
                         bots::tickprof::Span starter(bots::tickprof::Part::Starter);
                         const auto home   = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
@@ -3426,37 +3428,8 @@ class BotModule : public CPPModule
             }
 
             // Same zone first. Roles come from everyone in the party, players included.
-            Roles folded;
-            bool  healerTaken = false;
-            const auto addJob = [&](const CBattleEntity* PMember)
-            {
-                folded.highest = std::max(folded.highest, static_cast<int>(PMember->GetMLevel()));
-                const auto job = PMember->GetMJob();
-                if (bots::isTank(job))
-                {
-                    folded.tank = true;
-                }
-                if (healerRank(job) > 0 && !healerTaken)
-                {
-                    healerTaken = true;
-                }
-                else if (isSupportJob(job))
-                {
-                    folded.support = true;
-                }
-            };
-            if (PChar->PParty == nullptr)
-            {
-                addJob(PChar);
-            }
-            else
-            {
-                for (auto* PMember : PChar->PParty->members)
-                {
-                    addJob(PMember);
-                }
-            }
-            folded.healer = healerTaken;
+            // Highest starts at 0, so an empty member list stays at 0.
+            const auto folded = rolesOfChar(PChar, false);
 
             bots::Bot* pick = nullptr;
             if (PChar->PParty == nullptr)
@@ -3749,32 +3722,14 @@ class BotModule : public CPPModule
                 }
             }
 
-            bool  hasTank     = false;
-            bool  healerTaken = false;
-            bool  hasSupport  = false;
-            uint8 lo          = static_cast<uint8>(PChar->GetMLevel());
-            uint8 hi          = lo;
-            const auto note   = [&](const CBattleEntity* PMember)
-            {
-                lo = std::min(lo, static_cast<uint8>(PMember->GetMLevel()));
-                hi = std::max(hi, static_cast<uint8>(PMember->GetMLevel()));
-                const auto job = PMember->GetMJob();
-                if (bots::isTank(job))
-                {
-                    hasTank = true;
-                }
-                if (healerRank(job) > 0 && !healerTaken)
-                {
-                    healerTaken = true;
-                }
-                else if (isSupportJob(job))
-                {
-                    hasSupport = true;
-                }
-            };
+            // lo/hi stay here. An empty party resets them to 255 and 0, and wantHealer uses that span,
+            // which is not the same as Roles::highest.
+            Roles roles;
+            uint8 lo = static_cast<uint8>(PChar->GetMLevel());
+            uint8 hi = lo;
             if (PChar->PParty == nullptr)
             {
-                note(PChar);
+                foldRole(roles, PChar);
             }
             else
             {
@@ -3782,14 +3737,16 @@ class BotModule : public CPPModule
                 hi = 0;
                 for (auto* PMember : PChar->PParty->members)
                 {
-                    note(PMember);
+                    lo = std::min(lo, static_cast<uint8>(PMember->GetMLevel()));
+                    hi = std::max(hi, static_cast<uint8>(PMember->GetMLevel()));
+                    foldRole(roles, PMember);
                 }
             }
 
             // The stored centre can still be the level they formed at. The tell and this filter use the band the gate uses.
-            const auto center = static_cast<uint8>(std::min(75, bots::partyBandCenter(PChar)));
-            const bool  wantHealer = std::max(lo, hi) >= kHealerLevel && !healerTaken;
-            offers.push_back(Offer{ &bot, lo, hi, center, !hasTank, wantHealer, !hasSupport, true, recruiting });
+            const auto center     = static_cast<uint8>(std::min(75, bots::partyBandCenter(PChar)));
+            const bool wantHealer = std::max(lo, hi) >= kHealerLevel && !roles.healer;
+            offers.push_back(Offer{ &bot, lo, hi, center, !roles.tank, wantHealer, !roles.support, true, recruiting });
         }
         if (offers.empty())
         {
@@ -4593,30 +4550,9 @@ class BotModule : public CPPModule
         {
             bots::noteCitizenLogout(bot.charId);
         }
-        bool keepRecruit = false;
-        if (PChar->PParty != nullptr && bots::recruitByLeader(bot.charId) != nullptr)
-        {
-            for (const auto* PMember : PChar->PParty->members)
-            {
-                if (PMember != PChar && PMember->objtype == TYPE_PC && bots::isPoolChar(PMember->id))
-                {
-                    keepRecruit = true;
-                    break;
-                }
-            }
-            if (keepRecruit)
-            {
-                if (auto* rec = bots::recruitByLeader(bot.charId); rec != nullptr && rec->partyId == 0)
-                {
-                    rec->partyId = PChar->PParty->GetPartyID();
-                    bots::noteRecruitChanged();
-                }
-            }
-        }
-        if (!keepRecruit)
-        {
-            bots::dropRecruit(bot.charId);
-        }
+        // Same walk as a logout. writeZero keeps a party id of 0 being stored and noted.
+        const auto keep = recruitKeep(PChar, bot.charId);
+        applyRecruit(bot, keep.keep, keep.partyId, true);
 
         bots::noteLastSeen(bot);
         // Destroy first, while the session still names this map, so the destructor's party reload lands here.
@@ -4941,7 +4877,7 @@ class BotModule : public CPPModule
         {
             bots::noteCitizenLogout(bot.charId);
         }
-        applyRecruit(bot, keepRecruit, partyId);
+        applyRecruit(bot, keepRecruit, partyId, false);
 
         // Logout may have deferred. The character is still up here, so a farm that outlived that call still ends.
         if (bot.woundsFarm)
