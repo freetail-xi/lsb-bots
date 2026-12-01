@@ -2240,8 +2240,10 @@ class BotModule : public CPPModule
                                     // Past, or no zone line: the same instant move as the switch off. Do not walk and retry.
                                     const bool shipBlock = PChar->loc.zone != nullptr &&
                                                            !bots::shipDenied(PChar->getZone(), goal->second.zone, PChar).empty();
-                                    const bool instant = PChar->loc.zone != nullptr && !shipBlock &&
-                                                         (bots::pastZone(PChar->getZone()) || bots::pastZone(goal->second.zone) ||
+                                    // A low-level bot stranded across a pass it does not hold goes home the instant way too
+                                    // (owner, Dec 1): standing on the wrong continent for good is worse than one move home.
+                                    const bool instant = PChar->loc.zone != nullptr &&
+                                                         (shipBlock || bots::pastZone(PChar->getZone()) || bots::pastZone(goal->second.zone) ||
                                                           !bots::zoneReach(PChar->getZone(), goal->second.zone));
                                     if (instant)
                                     {
