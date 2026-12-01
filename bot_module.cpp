@@ -1668,7 +1668,10 @@ class BotModule : public CPPModule
             nextRotate_ = now + std::chrono::minutes(minutes);
         }
 
-        const auto occupied = bots::occupiedZones(poolIds_);
+        // passLoot picks one lotter from this list. Cleared before anyone erases a bot.
+        // Also drops the real-player list; occupiedZones below rebuilds it once for the whole tick.
+        bots::setLootBots(online_);
+        const auto occupied = bots::occupiedZones();
         bots::noteTownWatch(occupied);
         // QUIET_ZONES off: this returns immediately, so quietRelease does not run.
         const auto forQuietBots = [&](auto&& step)
@@ -1694,8 +1697,6 @@ class BotModule : public CPPModule
         const bool crowd            = bots::crowdOn();
         const bool jobChange        = settings::get<bool>("bots.JOB_CHANGE");
 
-        // passLoot picks one lotter from this list. Cleared before anyone erases a bot.
-        bots::setLootBots(online_);
         // One pass per cohort per KEY_ALLIANCE_MINUTES. Invites are pending before think() accepts them.
         // The wake tick logs a duty that is still asleep before that pass tries to enter.
         bots::endgameWakeTick(now);
@@ -3022,7 +3023,7 @@ class BotModule : public CPPModule
 
         const auto now              = timer::now();
         const auto minutes          = bots::settingOr<uint32>("bots.PARTY_RECRUIT_MINUTES", 20);
-        const auto occupied         = bots::occupiedZones(poolIds_);
+        const auto occupied         = bots::occupiedZones();
         const bool activeEverywhere = settings::get<bool>("bots.ACTIVE_EVERYWHERE");
         const auto soloBelow        = settings::get<uint32>("bots.SOLO_BELOW");
 

@@ -940,24 +940,24 @@ auto playerZones(const std::set<uint32>& botIds) -> std::map<xi::ZoneId, PlayerZ
 }
 
 // Zones with any real player in them, Mog Houses included; bots elsewhere go idle.
-auto occupiedZones(const std::set<uint32>& botIds) -> std::set<xi::ZoneId>
+// Read from the per-tick real-player list instead of a second walk of every zone's characters.
+// The list holds every character for which !isPoolChar, per zone, from the same ForEachZone/ForEachChar walk.
+// isPoolChar's set and the module's poolIds_ are filled together in one loop (bot_module.cpp) and
+// never erased, so the old "!botIds.contains(id)" test picked the same characters.
+// Invalidation: rebuilt fresh here (clearRealPlayers), so a list built early by zone AI between ticks
+// is never read. The per-tick caller runs this right after setLootBots cleared it, so later
+// realPlayerIds calls in the same tick reuse this walk instead of making their own.
+auto occupiedZones() -> std::set<xi::ZoneId>
 {
+    clearRealPlayers();
+    ensureRealPlayers();
     std::set<xi::ZoneId> zones;
-    for (auto& [zoneId, PZone] : g_PZoneList)
+    for (const auto& [zoneId, ids] : realByZone)
     {
-        if (PZone == nullptr)
+        if (!ids.empty())
         {
-            continue;
+            zones.insert(static_cast<xi::ZoneId>(zoneId));
         }
-
-        PZone->ForEachChar(
-            [&](CCharEntity* PChar)
-            {
-                if (!botIds.contains(PChar->id))
-                {
-                    zones.insert(zoneId);
-                }
-            });
     }
     return zones;
 }

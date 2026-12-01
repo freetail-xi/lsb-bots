@@ -4024,7 +4024,7 @@ void placeAt(uint32 charId, const Place& place);
 void placeAtHome(uint32 charId);
 auto homeSpot(xi::ZoneId zone) -> std::optional<position_t>; // near a random NPC or mob spawn in the zone, for a character standing at (0,0,0)
 auto playerZones(const std::set<uint32>& botIds) -> std::map<xi::ZoneId, PlayerZone>;
-auto occupiedZones(const std::set<uint32>& botIds) -> std::set<xi::ZoneId>;
+auto occupiedZones() -> std::set<xi::ZoneId>; // non-pool characters present; rebuilds the per-tick real-player list
 
 // bot_http.cpp
 struct HttpResult

@@ -67,6 +67,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -342,6 +343,10 @@ struct Fallback
 std::vector<Edge>                 gEdges;
 std::vector<std::vector<uint32>>  gExits;
 std::vector<uint8>                gLoaded;
+// lineId -> index of the first gEdges entry with that id, so edgeByLine does not scan gEdges.
+// gEdges only grows (loadZone push_backs, nothing erases), and loadZone inserts here in the
+// same step, so the index never goes stale. try_emplace keeps the first match, as the old scan did.
+std::unordered_map<uint32, uint32> gLineIndex;
 std::map<uint32, Walk>            gWalks;
 std::map<uint32, Fallback>        gFallback;
 std::set<uint16>                  gGuideMiss; // a survival guide in this zone could not be walked to
@@ -451,6 +456,7 @@ void loadZone(const uint16 id, const bool quiet = false)
         edge.origin      = line.Origin;
         edge.destination = line.Destination;
         gExits[id].push_back(static_cast<uint32>(gEdges.size()));
+        gLineIndex.try_emplace(edge.lineId, static_cast<uint32>(gEdges.size()));
         gEdges.push_back(std::move(edge));
     }
     // Same files LoadZoneLines reads (data/zones/<zone>/zone.yaml). Mog and same-zone lines are not edges.
@@ -1057,14 +1063,12 @@ auto edgeByLine(const uint32 lineId) -> const Edge*
     {
         return nullptr;
     }
-    for (const auto& edge : gEdges)
+    const auto it = gLineIndex.find(lineId);
+    if (it == gLineIndex.end() || it->second >= gEdges.size())
     {
-        if (edge.lineId == lineId)
-        {
-            return &edge;
-        }
+        return nullptr;
     }
-    return nullptr;
+    return &gEdges[it->second];
 }
 
 // The landing of one line sits inside the other's 40-yalm cross, and taking it puts the bot back
