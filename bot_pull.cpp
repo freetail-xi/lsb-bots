@@ -673,11 +673,6 @@ auto toughestGap(const CCharEntity* PChar) -> int
     return size >= 5 ? 5 : size >= 3 ? 3 : 2;
 }
 
-auto pullable(const CCharEntity* PChar, CMobEntity* PMob, const position_t& camp, const int level, const int weakest = kWeakestGap) -> bool
-{
-    return unpullable(PChar, PMob, camp, level, weakest, toughestGap(PChar)) == nullptr;
-}
-
 // Another party's puller is already on this monster: its Pull still holds that target (outbound or bringing it back).
 auto takenByPuller(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
 {
@@ -716,45 +711,68 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
 {
     const auto& camp  = pull.camp;
     const int   level = levelOf(PChar);
-    const auto  search = [&](const bool preferred) -> CMobEntity*
+    const float link2    = kLinkRadius * kLinkRadius;
+    const int   toughest = toughestGap(PChar); // party size; fixed for the call, so not rebuilt per candidate
+
+    // "Crowded" = another live, spawned mob within kLinkRadius. Asked of up to every candidate in up to 8 passes, so
+    // the live list is sorted by x once per call (built on first use) and each ask only looks at the mobs whose x is
+    // within kLinkRadius (+1 margin; the exact test is still distanceSquared). Lives only for this call: nothing moves
+    // or dies while it runs, so it answers exactly as walking the whole list per candidate did.
+    std::vector<std::pair<float, CMobEntity*>> byX;
+    bool                                       byXBuilt = false;
+    const auto                                 isCrowded = [&](CMobEntity* PMob) -> bool
+    {
+        if (!byXBuilt)
+        {
+            byXBuilt = true;
+            for (auto* POther : zoneLiveList(PChar->loc.zone))
+            {
+                if (POther != nullptr && POther->PAI != nullptr && POther->isAlive() && POther->PAI->IsSpawned())
+                {
+                    byX.emplace_back(POther->loc.p.x, POther);
+                }
+            }
+            std::sort(byX.begin(), byX.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+        const float x  = PMob->loc.p.x;
+        auto        it = std::lower_bound(byX.begin(), byX.end(), x - kLinkRadius - 1.0f, [](const auto& e, const float v) { return e.first < v; });
+        for (; it != byX.end() && it->first <= x + kLinkRadius + 1.0f; ++it)
+        {
+            if (it->second != PMob && distanceSquared(it->second->loc.p, PMob->loc.p) < link2)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const auto search = [&](const bool preferred) -> CMobEntity*
     {
         for (const auto& [radius, weakest] : { std::pair{ kPullNear, kWeakestGap }, std::pair{ kPullNear, kFallbackGap }, std::pair{ kPullLimit, kWeakestGap },
                                                std::pair{ kPullLimit, kFallbackGap } })
         {
             CMobEntity* PBest       = nullptr;
             bool        bestCrowded = true;
+            float       bestAway2   = 0.0f;
             const float radius2     = radius * radius;
-            const float link2       = kLinkRadius * kLinkRadius;
             snapshotLive(PChar->loc.zone,
                 [&](CMobEntity* PMob)
                 {
                     const float away2 = distanceSquared(camp, PMob->loc.p);
-                    if (away2 > radius2 || (preferred && !campPreferredMob(PChar, PMob)) || !egAllowsPull(PChar, PMob) ||
-                        !pullable(PChar, PMob, camp, level, weakest) || (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) ||
-                        takenByPuller(PChar, PMob))
+                    // A lone best is only beaten by a closer lone mob, so a farther one is out before any check.
+                    if (away2 > radius2 || (PBest != nullptr && !bestCrowded && away2 >= bestAway2) || (preferred && !campPreferredMob(PChar, PMob)) ||
+                        !egAllowsPull(PChar, PMob) || unpullable(PChar, PMob, camp, level, weakest, toughest) != nullptr ||
+                        (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) || takenByPuller(PChar, PMob))
                     {
                         return;
                     }
 
-                    bool crowded = false;
-                    if (!mobTargetsReady(PChar->loc.zone))
-                    {
-                        snapshotMobs(PChar->loc.zone, [](CMobEntity*) {});
-                    }
-                    for (auto* POther : zoneLiveList(PChar->loc.zone))
-                    {
-                        if (POther != PMob && POther != nullptr && POther->PAI != nullptr && POther->isAlive() && POther->PAI->IsSpawned() &&
-                            distanceSquared(POther->loc.p, PMob->loc.p) < link2)
-                        {
-                            crowded = true;
-                            break;
-                        }
-                    }
-
-                    if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && away2 < distanceSquared(camp, PBest->loc.p)))
+                    const bool crowded = isCrowded(PMob);
+                    if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && away2 < bestAway2))
                     {
                         PBest       = PMob;
                         bestCrowded = crowded;
+                        bestAway2   = away2;
                     }
                 });
             if (PBest != nullptr)

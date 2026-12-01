@@ -53,6 +53,7 @@
 
 #include <array>
 #include <cctype>
+#include <map>
 #include <set>
 #include <tuple>
 #include <vector>
@@ -231,7 +232,7 @@ auto allEquipment() -> const std::vector<std::pair<uint16, const CItemEquipment*
 // Item id per equipment slot, 0 for none.
 // skip is ids the plan must not choose (PLAYER_ITEMS passed a piece with no source). Null, or a count of 0, skips nothing.
 // bareRanged drops bows and guns, so the slot can hold a throwing weapon that needs no ammunition.
-auto planGear(const xi::Job job, const uint8 level, const uint8 race, const uint16* skip = nullptr, const std::size_t skipCount = 0, const bool bareRanged = false) -> std::array<uint16, 16>
+auto planGearFresh(const xi::Job job, const uint8 level, const uint8 race, const uint16* skip, const std::size_t skipCount, const bool bareRanged) -> std::array<uint16, 16>
 {
     std::array<uint16, 16> plan{};
     std::array<int32, 16>  best{};
@@ -431,6 +432,36 @@ auto planGear(const xi::Job job, const uint8 level, const uint8 race, const uint
     takeTwo(rings, SLOT_RING1, SLOT_RING2);
     takeTwo(earrings, SLOT_EAR1, SLOT_EAR2);
 
+    return plan;
+}
+
+// planGearFresh walks every equipment item in the game, and one idle check asks for the same plan up to ten times.
+// The answer depends only on these arguments, the static item and shop tables, and BST_SOLO / PLAYER_ITEMS (the jug
+// filter). Settings are fixed within a module tick, so the memo is dropped whenever gSettingTick changes, and it is not
+// used outside a tick (gSettingTick 0). The skip list is part of the key as given, order included.
+auto planGear(const xi::Job job, const uint8 level, const uint8 race, const uint16* skip = nullptr, const std::size_t skipCount = 0, const bool bareRanged = false) -> std::array<uint16, 16>
+{
+    if (gSettingTick == 0)
+    {
+        return planGearFresh(job, level, race, skip, skipCount, bareRanged);
+    }
+    using Key = std::tuple<uint8, uint8, uint8, bool, bool, std::vector<uint16>>;
+    static thread_local uint32                                  memoTick = 0;
+    static thread_local std::map<Key, std::array<uint16, 16>> memo;
+    if (memoTick != gSettingTick)
+    {
+        memoTick = gSettingTick;
+        memo.clear();
+    }
+    const bool jugsFromShops = job == xi::Job::BST && bstSoloOn() && playerItemsOn();
+    Key        key{ static_cast<uint8>(job), level, race, bareRanged, jugsFromShops,
+                    skip != nullptr ? std::vector<uint16>(skip, skip + skipCount) : std::vector<uint16>{} };
+    if (const auto it = memo.find(key); it != memo.end())
+    {
+        return it->second;
+    }
+    const auto plan = planGearFresh(job, level, race, skip, skipCount, bareRanged);
+    memo.emplace(std::move(key), plan);
     return plan;
 }
 
@@ -1467,14 +1498,16 @@ void rememberOwned(CCharEntity* PChar, const uint8 job, const uint8 level, const
 }
 
 // Best main-hand weapon already in a bag wearOwned can equip from. Preferred skill first, then damage per delay.
-auto ownedMain(CCharEntity* PChar, const uint8 job, const uint8 level) -> uint16
+// knownStamp: gearStamp(PChar) already taken by a caller whose bags have not changed since (see prepare). Without it the
+// bags are walked here.
+auto ownedMain(CCharEntity* PChar, const uint8 job, const uint8 level, const std::optional<uint32> knownStamp = std::nullopt) -> uint16
 {
     tickprof::Span span(tickprof::Part::Gear);
     if (PChar == nullptr || job == 0 || static_cast<xi::Job>(job) == xi::Job::MON)
     {
         return 0;
     }
-    const auto stamp = gearStamp(PChar);
+    const auto stamp = knownStamp ? *knownStamp : gearStamp(PChar);
     if (const auto hit = recallOwned(PChar, job, level, SLOT_MAIN, stamp))
     {
         return *hit;
@@ -1506,7 +1539,8 @@ auto ownedMain(CCharEntity* PChar, const uint8 job, const uint8 level) -> uint16
 }
 
 // A piece the bag already holds for this slot, when the plan's piece is not there. Main prefers the job's weapon skill.
-auto ownedForSlot(CCharEntity* PChar, const uint8 slot) -> uint16
+// knownStamp as for ownedMain.
+auto ownedForSlot(CCharEntity* PChar, const uint8 slot, const std::optional<uint32> knownStamp = std::nullopt) -> uint16
 {
     if (PChar == nullptr)
     {
@@ -1514,11 +1548,11 @@ auto ownedForSlot(CCharEntity* PChar, const uint8 slot) -> uint16
     }
     if (slot == SLOT_MAIN)
     {
-        return ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel());
+        return ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel(), knownStamp);
     }
     const auto job   = PChar->GetMJob();
     const auto level = PChar->GetMLevel();
-    const auto stamp = gearStamp(PChar);
+    const auto stamp = knownStamp ? *knownStamp : gearStamp(PChar);
     if (const auto hit = recallOwned(PChar, static_cast<uint8>(job), level, slot, stamp))
     {
         return *hit;
@@ -2320,12 +2354,23 @@ void prepare(Bot& bot, sol::state& lua)
     // The plan can name a shield while the piece that will actually go in the main hand is two-handed:
     // the plan's sword is not in the bag, and the bag's weapon is. Equipping the shield takes that
     // weapon off, holdForWeapon asks again, and prepare runs every tick.
+    // From here to lua.safe_script below, prepare only writes the script: no bag changes, so one gearStamp walk serves
+    // every ownedForSlot call (up to 8). Taken on first use.
+    std::optional<uint32> bagStamp;
+    const auto            stampNow = [&]() -> uint32
+    {
+        if (!bagStamp)
+        {
+            bagStamp = gearStamp(PChar);
+        }
+        return *bagStamp;
+    };
     if (playerItemsOn())
     {
         auto mainId = plan[SLOT_MAIN];
         if (mainId == 0 || charutils::getItemCount(PChar, mainId) == 0)
         {
-            if (const auto owned = ownedForSlot(PChar, SLOT_MAIN); owned != 0)
+            if (const auto owned = ownedForSlot(PChar, SLOT_MAIN, stampNow()); owned != 0)
             {
                 mainId = owned;
             }
@@ -2382,7 +2427,7 @@ void prepare(Bot& bot, sol::state& lua)
             const bool armour    = slot == SLOT_HEAD || slot == SLOT_BODY || slot == SLOT_HANDS || slot == SLOT_LEGS || slot == SLOT_FEET || slot == SLOT_WAIST;
             if (!ownedPlan && (slot == SLOT_MAIN || armour || (slot == SLOT_SUB && plan[slot] != 0)))
             {
-                wear = ownedForSlot(PChar, slot);
+                wear = ownedForSlot(PChar, slot, stampNow());
             }
             if (wear == 0)
             {
