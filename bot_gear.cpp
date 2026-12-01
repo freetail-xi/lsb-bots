@@ -745,6 +745,9 @@ auto storedLevel(const CCharEntity* PChar, const uint8 job) -> uint8
     return PChar->jobs.job[job];
 }
 
+} // namespace
+
+// Goals card and ensurePlan share this pick. The support table stays in this file.
 auto nameHash(const Bot& bot, const uint8 race, const uint8 home) -> uint32
 {
     uint32 hash = 2166136261u;
@@ -777,6 +780,9 @@ auto pickSupport(const uint32 hash, const uint8 home, const uint8 race) -> uint8
     }
     return options.job[hash % options.count];
 }
+
+namespace
+{
 
 // `hash` advances so a second extra is not the same draw.
 auto pickWeighted(uint32& hash, const uint8 home, const uint8 support, const uint8 race, const uint8 skip) -> uint8

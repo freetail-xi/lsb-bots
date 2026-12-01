@@ -4210,6 +4210,9 @@ auto playerShellKind(const CCharEntity* PChar) -> uint8; // MESSAGE_LINKSHELL or
 void retryCohortPearl(Bot& bot, sol::state& lua); // census: one more handout if this key or JP bot is not wearing its pearl
 
 // bot_gear.cpp
+// Support subjob for a home job. ensurePlan stores it; the goals card calls the same pick.
+auto nameHash(const Bot& bot, uint8 race, uint8 home) -> uint32;
+auto pickSupport(uint32 hash, uint8 home, uint8 race) -> uint8;
 auto nextGearBuy(CCharEntity* PChar) -> uint16; // first planned piece it does not hold; the ammo slot is a separate bid
 void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out); // 16 slots. PLAYER_ITEMS applies skips and a no-ammo ranged weapon
 void prepare(Bot& bot, sol::state& lua);
