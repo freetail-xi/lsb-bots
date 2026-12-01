@@ -6,7 +6,8 @@
 //   The zone graph is built the first time a plan needs a zone, from the same zone.yaml lines
 //   LoadZoneLines stored. m_zoneLineList is private, so the list is not walked in place. The
 //   cross itself uses the live line (GetZoneLine, nextSpawnPosition) and the fields 0x05E writes.
-//   A failed walk does not call travel().
+//   A failed walk does not call travel(), except a starter or solo walk that sticks
+//   twice in a row in the same city: that one uses the starter yank's travel().
 //   MOVE_SHIPS adds ferry, airship, and dungeon-exit edges. The edges are a static table.
 //   MOVE_SERVICES adds chocobo rental and outpost teleporter edges. The licence is the quest, not a grant.
 //   A ship wait compares the transport clock. It does not search again.
@@ -345,6 +346,13 @@ std::vector<uint8>                gLoaded;
 std::map<uint32, Walk>            gWalks;
 std::map<uint32, Fallback>        gFallback;
 std::set<uint16>                  gGuideMiss; // a survival guide in this zone could not be walked to
+std::set<uint16>                  gCrystalMiss; // a home point index the mesh walk could not reach
+struct CityStuck
+{
+    uint16 zone{};
+    uint8  count{}; // stuck failures of a starter or solo walk in this city, in a row
+};
+std::map<uint32, CityStuck>       gCityStuck;
 timer::time_point                 gSlotTick{};
 uint32                            gPlans{};
 timer::time_point                 gPlanUntil{};
@@ -3030,6 +3038,10 @@ void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
             index = static_cast<uint8>(found);
             bit   = static_cast<uint8>(index % 32);
             set   = static_cast<uint8>(index / 32);
+            if (gCrystalMiss.contains(index))
+            {
+                return;
+            }
             if (holdsBit(PChar->teleport.homepoint.access, bit, set))
             {
                 return;
@@ -3080,6 +3092,20 @@ void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
     walk.touch.index  = picked->index;
     walk.touch.bit    = picked->bit;
     walk.touch.set    = picked->set;
+}
+
+// A home point the walk could not reach. Remembered by index, same as a missed guide, so the next hop skips it.
+void missCrystal(CCharEntity* PChar, const uint16 index)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    if (!gCrystalMiss.insert(index).second)
+    {
+        return;
+    }
+    ShowInfoFmt("bots: {} skips home point {} in {}", PChar->getName(), index, zoneLabel(PChar->getZone()));
 }
 
 // A guide the mesh cannot put inside talk range. Remembered per zone so the next hop does not try it again.
@@ -3248,6 +3274,10 @@ auto detour(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, con
             if (walk.touch.guide)
             {
                 missGuide(PChar);
+            }
+            else
+            {
+                missCrystal(PChar, walk.touch.index);
             }
             walk.touch.phase = TouchPhase::Done;
             return false;
@@ -3653,6 +3683,7 @@ auto travelHop(Walk& walk, CCharEntity* PChar, const xi::ZoneId to, const positi
     travel(PChar, to, at, tripLiteral(walk.tripWhat));
     if (PChar->requestedZoneChange || PChar->status == xi::Status::Disappear)
     {
+        gCityStuck.erase(PChar->id);
         return RouteMove::Zoning;
     }
     // travel() can refuse a zone-loop hold. Wait before spending another fallback on the same spot.
@@ -3746,6 +3777,61 @@ void gapCensus(const timer::time_point tick)
     gGapCount.clear();
 }
 
+// The second stuck starter or solo walk out of this city. The first still fails closed.
+// Zoning is travel() to the goal, the same call the starter yank uses when there is no zone line.
+auto leaveAfterStuck(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> std::optional<RouteMove>
+{
+    if (PChar == nullptr || (walk.tripWhat != "starter" && walk.tripWhat != "solo"))
+    {
+        return std::nullopt;
+    }
+    if (reason != "stuck" || PChar->loc.zone == nullptr)
+    {
+        gCityStuck.erase(PChar->id);
+        return std::nullopt;
+    }
+    const auto mask = static_cast<uint16>(PChar->loc.zone->GetTypeMask());
+    if ((mask & static_cast<uint16>(xi::ZoneType::City)) == 0)
+    {
+        gCityStuck.erase(PChar->id);
+        return std::nullopt;
+    }
+    const auto zone = static_cast<uint16>(PChar->getZone());
+    auto&      row  = gCityStuck[PChar->id];
+    if (row.zone != zone)
+    {
+        row.zone  = zone;
+        row.count = 0;
+    }
+    if (row.count < 1)
+    {
+        row.count = 1;
+        return std::nullopt;
+    }
+    const auto to   = walk.goal;
+    const auto at   = walk.goalAt;
+    const auto from = PChar->getZone();
+    if (to == xi::ZoneId::Unknown || !spotSet(at))
+    {
+        return std::nullopt;
+    }
+    const auto* why = tripLiteral(walk.tripWhat);
+    if (moveSwapHeld(PChar, to, why))
+    {
+        return std::nullopt;
+    }
+    if (travel(PChar, to, at, why) != TravelResult::Moved)
+    {
+        return std::nullopt;
+    }
+    ShowInfoFmt("bots: {} leaves {} for {} (stuck)", PChar->getName(), zoneLabel(from), zoneLabel(to));
+    const auto id = PChar->id;
+    gCityStuck.erase(id);
+    gWalks.erase(id);
+    gFallback.erase(id);
+    return RouteMove::Zoning;
+}
+
 auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> RouteMove
 {
     if (PChar == nullptr)
@@ -3800,8 +3886,13 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
 
     // Zone lines and a paid warp are the player way. A citizen, a party trip, or a free-time errand does not skip the rest.
     // Following a real player does, after the stall clock that called this. The log is the instant line below.
+    // A starter or solo walk that has already stuck once in this city takes the starter yank's travel().
     if (closedTrip(walk.tripWhat) && !realFollow(walk))
     {
+        if (const auto left = leaveAfterStuck(walk, PChar, reason))
+        {
+            return *left;
+        }
         return failRoute(PChar->id, PChar->getName(), reason);
     }
 
@@ -6128,6 +6219,7 @@ void clearHopDeny(const uint32 charId)
             it = gHopDeny.erase(it);
         }
         gShipDrop.erase(charId);
+        gCityStuck.erase(charId);
     }
     pruneHopDeny(timer::now());
 }
@@ -7337,6 +7429,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 return RouteMove::Moving;
             }
             // This process is about to lose the bot. The next map plans again from the arrival.
+            gCityStuck.erase(PChar->id);
             if (splitMode() && !zoneLocal(hop.to))
             {
                 gWalks.erase(PChar->id);

@@ -7830,11 +7830,20 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 const auto nation = starterNation(PChar->getZone(), home);
                 bot.activitySpot  = soloPlace(static_cast<uint8>(PChar->GetMLevel()), nation);
             }
-            if (!bot.activitySpot || !goToSpot(bot, packets, PChar, *bot.activitySpot, tick))
+            if (!bot.activitySpot)
             {
-                if (!bot.activitySpot || PChar->getZone() != bot.activitySpot->zone)
+                stopActivity(bot, tick, "no starting area");
+            }
+            else if (!goToSpot(bot, packets, PChar, *bot.activitySpot, tick) && PChar->getZone() != bot.activitySpot->zone)
+            {
+                // The spot exists and this zone is not it. A loaded field means the walk failed.
+                if (zoneutils::GetZone(bot.activitySpot->zone) == nullptr)
                 {
                     stopActivity(bot, tick, "no starting area");
+                }
+                else
+                {
+                    stopActivity(bot, tick, "route stuck");
                 }
             }
             return;
