@@ -662,6 +662,25 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         equipPearl(PChar, findPearl(PChar, sageShellId), PChar->PLinkshell1 == nullptr ? 1 : 2);
     }
+    else if (wantSage && shellId != 0)
+    {
+        // Both slots full: a leader trades its Wanderers pearl for the players' shell (Bitugatu wore
+        // Wanderers + Famiglia and held the Waypoint pearl unworn). The group's own pearl stays.
+        // Same order as the client's linkshell equip: leave the old shell's online list, then bind.
+        const uint8 lsNum = PChar->PLinkshell1 != nullptr && PChar->PLinkshell1->getID() == shellId ? 1
+                            : PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == shellId ? 2
+                                                                                                    : 0;
+        auto* PWaypoint = lsNum != 0 ? findPearl(PChar, sageShellId) : nullptr;
+        auto* POld      = lsNum != 0 ? PChar->getLinkshell(lsNum == 2 ? SLOT_LINK2 : SLOT_LINK1) : nullptr;
+        if (PWaypoint != nullptr && POld != nullptr && POld->GetLSID() == shellId)
+        {
+            linkshell::DelOnlineMember(PChar, POld);
+            if (equipPearl(PChar, PWaypoint, lsNum))
+            {
+                ShowInfoFmt("bots: shell leader {} swaps Wanderers for {}", PChar->getName(), playerLsName());
+            }
+        }
+    }
 
     // Already worn at login: the session row was copied then, and a pearl bound later
     // goes through equipPearl. This catches a worn pearl whose session id is still 0,

@@ -1854,7 +1854,10 @@ auto buildState(const Bot& bot, CCharEntity* PChar, const Pilot& pilot, const ti
         {
             state += "\nBag: " + bagText + ".";
         }
-        state += fmt::format("\nCraft: {}.", pilotCraftName(bot));
+        // A new character has the craft name but no skill or materials: every pilot's first ask
+        // after the fresh start was a refused craft (test, Dec 1).
+        state += PChar->GetMLevel() < 10 ? fmt::format("\nCraft: {} (untrained, no materials yet).", pilotCraftName(bot))
+                                         : fmt::format("\nCraft: {}.", pilotCraftName(bot));
     }
     if (why == "idle" && !pilot.lines.empty())
     {
