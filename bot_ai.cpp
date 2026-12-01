@@ -4801,8 +4801,7 @@ auto seekPrey(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     }
 
     // Engaged or healing pauses the hop. The walk stays, and the next calm tick resumes it.
-    // No PAI null check here: this gate has always read it directly.
-    if (PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing) || PChar->PAI->IsEngaged())
+    if (PChar->PAI == nullptr || PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing) || PChar->PAI->IsEngaged())
     {
         return false;
     }

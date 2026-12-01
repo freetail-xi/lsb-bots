@@ -724,6 +724,7 @@ auto zoneNames() -> const std::vector<std::string>&
             warned = true;
             ShowWarning("bots: pilot read no zone names from zone_settings");
         }
+        return loaded; // not cached: the next travel reads again
     }
     loaded = std::move(next);
     ready  = true;

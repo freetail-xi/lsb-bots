@@ -218,11 +218,9 @@ auto JsonReader::parse(const int depth) -> std::optional<Json>
         }
         while (at_ < text_.size())
         {
-            // Brain skips space before the next key. Pilot does not, so "k": 1, "k2" fails there.
-            if (dialect_ == JsonDialect::Brain)
-            {
-                skipSpace();
-            }
+            // Both dialects skip space before the next key. The pilot copy did not, so a tool call written
+            // as {"where": "X", "reason": "y"} failed and the decision was dropped.
+            skipSpace();
             auto name = parseString();
             skipSpace();
             if (!name || at_ >= text_.size() || text_[at_] != ':')
