@@ -399,12 +399,14 @@ auto planGear(const xi::Job job, const uint8 level, const uint8 race, const uint
         uint8 bestJug = 0;
         for (const auto* PJug : ammo)
         {
-            if (bstSoloOn() && playerItemsOn())
+            // Only jugs (subskill 21+). Pet food shares the slot with skill 0 and would be sent to Call Beast.
+            if (PJug->getSkillType() != xi::SkillType::None || PJug->getSubSkillType() < 21)
             {
-                if (PJug->getSkillType() != xi::SkillType::None || PJug->getSubSkillType() < 21 || !shopSells(PJug->getID()))
-                {
-                    continue;
-                }
+                continue;
+            }
+            if (bstSoloOn() && playerItemsOn() && !shopSells(PJug->getID()))
+            {
+                continue;
             }
             if (PJug->getReqLvl() > bestJug)
             {

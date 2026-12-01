@@ -453,6 +453,14 @@ void worker()
     }
 }
 
+// One worker for both askBrain and askHuntReply: they share shared.jobs.
+std::once_flag workerStarted;
+
+void ensureWorker()
+{
+    std::call_once(workerStarted, [] { std::thread(worker).detach(); });
+}
+
 struct Context
 {
     std::string         text;
@@ -1429,8 +1437,7 @@ auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<
         return 0;
     }
 
-    static std::once_flag started;
-    std::call_once(started, [] { std::thread(worker).detach(); });
+    ensureWorker();
 
     std::vector<std::string> botNames;
     std::vector<uint32>      botIds;
@@ -1489,8 +1496,7 @@ void askHuntReply(const std::string& from, const std::string& text)
         return;
     }
 
-    static std::once_flag started;
-    std::call_once(started, [] { std::thread(worker).detach(); });
+    ensureWorker();
 
     std::string model;
     if (const auto name = settings::get<std::string>("bots.LLM_MODEL"); !name.empty())

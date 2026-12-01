@@ -4599,6 +4599,11 @@ auto rankMates(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> st
         {
             return;
         }
+        // Signet wears off; without it no crystal drops, so this bot must go back for it. Not mid-cutscene: the effect lands on event end.
+        if (who.rankSignet && !ch->isInEvent() && ch->StatusEffectContainer != nullptr && !ch->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Signet))
+        {
+            who.rankSignet = false;
+        }
         RankMate mate;
         mate.bot     = &who;
         mate.ch      = ch;

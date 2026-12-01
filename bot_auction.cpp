@@ -1917,6 +1917,11 @@ void stopAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
 
 void auctionCensus(const timer::time_point tick)
 {
+    // Off, the book is empty and the line is all zeros: skip the JOIN.
+    if (!settingOr<bool>("bots.AH_ENABLED", false))
+    {
+        return;
+    }
     static timer::time_point next{};
     const auto minutes = settingOr<uint32>("bots.AH_CENSUS_MINUTES", 10);
     const auto period  = std::chrono::minutes(minutes == 0 ? 10u : minutes);

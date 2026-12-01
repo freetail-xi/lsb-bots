@@ -404,11 +404,13 @@ auto clip(std::string text, const std::size_t cap) -> std::string
 {
     if (text.size() > cap)
     {
-        text.resize(cap);
-        while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0) == 0x80)
+        // Cut before the lead byte of a split character: a dangling lead is invalid UTF-8 and the JP path drops the line.
+        auto end = cap;
+        while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80)
         {
-            text.pop_back();
+            --end;
         }
+        text.resize(end);
     }
     return text;
 }

@@ -3641,7 +3641,7 @@ auto auctionChargesFee() -> bool; // false when the storehouse pays a deposit an
 auto startAuction(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto onAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 void stopAuctionTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the counter and drop the walk
-void auctionCensus(timer::time_point tick); // the ah line, including while the switch is off
+void auctionCensus(timer::time_point tick); // the ah line, only while AH_ENABLED is on
 auto matListed(CCharEntity* PChar, uint16 itemId) -> bool; // AH_BUY, AH_BUY_MATS, and a bid matOffer would place (stock above the reserve when the storehouse is on)
 
 // bot_citizen.cpp — pool bots who live in one city. CITIZENS 0 leaves every hook dormant.

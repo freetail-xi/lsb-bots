@@ -178,9 +178,10 @@ auto rankOk(CCharEntity* PChar, const shops::Offer& offer) -> bool
 }
 
 // A Wings of the Goddess counter is not a free-time shop. Pool bots have no [S] errand.
+// Abyssea (Silver_Owl in zone 15) is after the era: no bot goes there either.
 auto pastShop(const uint16 zone) -> bool
 {
-    return pastZone(static_cast<xi::ZoneId>(zone));
+    return pastZone(static_cast<xi::ZoneId>(zone)) || afterEra(zone);
 }
 
 // San d'Oria, Bastok, or Windurst, matching the character's nation. Jeuno is not a home city.
@@ -1189,9 +1190,12 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     return true;
 }
 
+// Only vendors the buy path uses: an item stocked only past the era would stall the supply plan at "no vendor".
 auto shopSells(const uint16 itemId) -> bool
 {
-    return itemId != 0 && gByItem.contains(itemId);
+    const auto it = itemId != 0 ? gByItem.find(itemId) : gByItem.end();
+    return it != gByItem.end() &&
+           std::ranges::any_of(it->second, [](const Shelf& shelf) { return !pastShop(shops::kVendors[shelf.vendor].zone); });
 }
 
 // Same job, level, and race gate prepare uses. A fishing rod is not a weapon a job fights with.
@@ -2653,12 +2657,16 @@ auto medianSale(const uint16 itemId) -> std::optional<uint32>
     const auto          rows = ([&]
     {
         bots::BotDbTimer t;
-        return db::preparedStmt("SELECT sale FROM auction_house WHERE itemid = ? AND sale > 0 ORDER BY sell_date DESC LIMIT 10", itemId);
+        return db::preparedStmt("SELECT sale, stack FROM auction_house WHERE itemid = ? AND sale > 0 ORDER BY sell_date DESC LIMIT 10", itemId);
     }());
+    // A bazaar price is per unit, so a stack sale counts as its per-unit price.
+    const auto*         PItem = xi::items::lookup(itemId);
+    const uint32        units = PItem != nullptr ? std::max<uint32>(PItem->getStackSize(), 1) : 1;
     std::vector<uint32> sales;
     FOR_DB_MULTIPLE_RESULTS(rows)
     {
-        sales.push_back(rows->get<uint32>("sale"));
+        const auto sale = rows->get<uint32>("sale");
+        sales.push_back(rows->get<uint8>("stack") != 0 ? std::max<uint32>(sale / units, 1) : sale);
     }
     if (sales.empty())
     {

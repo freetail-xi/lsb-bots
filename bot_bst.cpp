@@ -1298,8 +1298,10 @@ void noteBstCensus(const Bot& bot, const CCharEntity* PChar, const timer::time_p
     // The trip, not the cast animation. A pause between casts is still fishing.
     // Craft counts on the walk to the guild, before the trip object exists.
     const bool fishingNow = bot.fishing.has_value() || bot.activity == Activity::Fish || PChar->isFishing();
-    const bool cookingNow = (bot.crafting && bot.crafting->craft == static_cast<uint8>(xi::SkillType::Cooking)) ||
-                            bot.activity == Activity::Craft || PChar->isCrafting();
+    // Only cooking. The trip names its craft; before it exists, the craft startCrafting would pick.
+    const bool craftingNow = bot.crafting.has_value() || bot.activity == Activity::Craft || PChar->isCrafting();
+    const bool cookingNow  = craftingNow && (bot.crafting ? bot.crafting->craft == static_cast<uint8>(xi::SkillType::Cooking)
+                                                          : std::string_view(pilotCraftName(bot)) == "cooking");
     if (!fishingNow && !cookingNow)
     {
         return;

@@ -1051,7 +1051,7 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
         bot.focusTarget = 0;
     }
 
-    if (!eventFight && PLeader != nullptr && PLeader->PAI->IsEngaged() && valid(PLeader->GetBattleTarget()))
+    if (!eventFight && PLeader != nullptr && PLeader->PAI != nullptr && PLeader->PAI->IsEngaged() && valid(PLeader->GetBattleTarget()))
     {
         return PLeader->GetBattleTarget();
     }
@@ -1686,10 +1686,12 @@ auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest, const char* sour
     {
         std::string zones;
         std::string callers;
+        // Whole names, not a text search of the joined list: that missed a repeat of the first entry ("A, B, A").
+        std::vector<std::string> listed;
         for (const auto& hop : guard.hops)
         {
-            const auto name = zonePlaceName(hop.zone);
-            if (zones == name || zones.ends_with(", " + name) || zones.find(", " + name + ",") != std::string::npos)
+            auto name = zonePlaceName(hop.zone);
+            if (std::ranges::find(listed, name) != listed.end())
             {
                 continue;
             }
@@ -1698,6 +1700,7 @@ auto zoneLoopBlocked(CCharEntity* PChar, const xi::ZoneId dest, const char* sour
                 zones += ", ";
             }
             zones += name;
+            listed.push_back(std::move(name));
         }
         std::vector<const char*> seen;
         for (const auto& hop : guard.hops)
@@ -2983,7 +2986,7 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
     bool leaderResting = false;
     if (PLeader != nullptr)
     {
-        leaderResting = PLeader->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
+        leaderResting = PLeader->StatusEffectContainer != nullptr && PLeader->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
         const auto camp = campSpot(PChar);
         near            = camp ? distance(PChar->loc.p, *camp) <= kCampSpread
                                : PLeader->getZone() == PChar->getZone() && distance(PChar->loc.p, PLeader->loc.p) <= kFollowDistance + 2.0f;
@@ -12553,8 +12556,8 @@ auto inspect(const Bot& bot) -> std::vector<std::string>
         return { fmt::format("{} isn't online.", bot.name) };
     }
 
-    static constexpr std::array<const char*, static_cast<std::size_t>(OrderKind::HeadOut) + 1> orders = {
-        "cast", "provoke", "attack", "stop", "rest", "stay", "follow", "pull", "stop pulling", "camp", "assist", "ability", "head out",
+    static constexpr std::array<const char*, static_cast<std::size_t>(OrderKind::Charm) + 1> orders = {
+        "cast", "provoke", "attack", "stop", "rest", "stay", "follow", "pull", "stop pulling", "camp", "assist", "ability", "head out", "charm",
     };
     static_assert(orders.back() != nullptr, "one name per OrderKind");
 

@@ -551,7 +551,7 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     const bool  wantJp        = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
     const bool  wantWindy     = windyBotsOn() && bot.windyBot && windyShellId != 0 && !wearingId(PChar, windyShellId);
     const bool  wantHarem     = haremOn() && bot.haremBot && haremShellId != 0 && !wearingId(PChar, haremShellId);
-    if (wantWanderers && lettersOnly(wanderers) && findPearl(PChar, shellId) == nullptr)
+    if (wantWanderers && lettersOnly(wanderers) && findPearl(PChar, shellId) == nullptr && ensureRoom(PChar, lua))
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, wanderers);
     }

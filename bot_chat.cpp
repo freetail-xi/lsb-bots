@@ -938,6 +938,14 @@ void worker()
     }
 }
 
+// Started on the first request, like pilot and brain, so a reload that turns CHAT_ENABLED on still gets a worker.
+std::once_flag workerStarted;
+
+void ensureWorker()
+{
+    std::call_once(workerStarted, [] { std::thread(worker).detach(); });
+}
+
 auto personalityOf(const Bot& bot) -> const std::string&
 {
     if (const auto it = personalities.find(bot.charId); it != personalities.end())
@@ -1498,6 +1506,11 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
 auto request(const Bot& bot, const uint8 kind, const std::string& to, const bool optional, const std::string& system, const std::string& prompt,
              const uint32 stamp = 0, const uint32 cancelStamp = 0, const uint8 jpSituation = 0) -> bool
 {
+    // greet() reaches here without its own check. With chat off, nothing is queued and no worker starts.
+    if (!settings::get<bool>("bots.CHAT_ENABLED"))
+    {
+        return false;
+    }
     // The bot's own lines go back as its turns, everyone else's as the other side; the newest is the one being answered.
     // Lines in a row from one side are one turn, and the last turn is always the other side's: chat templates refuse
     // two assistant turns at the end, and some drop the system prompt when no user turn follows it.
@@ -1571,6 +1584,7 @@ auto request(const Bot& bot, const uint8 kind, const std::string& to, const bool
             shared.dropped.emplace(cancelStamp, now);
         }
     }
+    ensureWorker();
     shared.requests.push_back(Request{ bot.charId, kind, to, optional, body, bot.name, stamp, jpBotsOn() && bot.jpBot, jpSituation });
     shared.wake.notify_one();
     return true;
@@ -1796,7 +1810,7 @@ void startChat()
 {
     if (settings::get<bool>("bots.CHAT_ENABLED"))
     {
-        std::thread(worker).detach();
+        ensureWorker();
     }
 }
 
@@ -2140,7 +2154,8 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 
     for (auto& bot : online)
     {
-        if (bot.leaving)
+        // respond() and describe() use the listener's entity unchecked.
+        if (bot.leaving || bot.entity() == nullptr)
         {
             bot.heard.clear();
             continue;
@@ -3911,6 +3926,7 @@ auto askHuntParse(const Bot& bot, const std::string& line) -> uint32
     {
         return 0;
     }
+    ensureWorker();
     shared.requests.push_back(Request{ bot.charId, MESSAGE_TELL, {}, true, body, bot.name, mine, false, 0, true });
     shared.wake.notify_one();
     return mine;

@@ -980,7 +980,15 @@ void noteDeaths()
         // One generation per pop window, so an NQ death and the HQ row do not each open a new tell.
         if (bumped.insert(windowName(nm)).second)
         {
-            windowGen[windowName(nm)]++;
+            const auto window = windowName(nm);
+            windowGen[window]++;
+            // The old generation's keys can never match again; drop them so told stays bounded.
+            std::erase_if(told, [&](const std::string& key)
+                          {
+                              const auto first = key.find('|');
+                              const auto last  = key.rfind('|');
+                              return first != last && key.compare(first + 1, last - first - 1, window) == 0;
+                          });
         }
     }
     nmWasLive = std::move(nowLive);
