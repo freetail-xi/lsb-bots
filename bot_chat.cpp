@@ -187,60 +187,6 @@ void notePartyLine(const CCharEntity* PSpeaker, const std::string& text)
     }
 }
 
-auto isTell(const uint8 kind) -> bool
-{
-    return kind == MESSAGE_TELL;
-}
-
-auto isGroup(const uint8 kind) -> bool
-{
-    switch (kind)
-    {
-        case MESSAGE_PARTY:
-        case MESSAGE_NS_PARTY:
-        case MESSAGE_LINKSHELL:
-        case MESSAGE_NS_LINKSHELL:
-        case MESSAGE_LINKSHELL2:
-        case MESSAGE_NS_LINKSHELL2:
-            return true;
-        default:
-            return false;
-    }
-}
-
-auto isParty(const uint8 kind) -> bool
-{
-    return kind == MESSAGE_PARTY || kind == MESSAGE_NS_PARTY;
-}
-
-auto isBroadcast(const uint8 kind) -> bool
-{
-    switch (kind)
-    {
-        case MESSAGE_SAY:
-        case MESSAGE_NS_SAY:
-        case MESSAGE_SHOUT:
-        case MESSAGE_NS_SHOUT:
-        case MESSAGE_YELL:
-        case MESSAGE_UNITY:
-        case MESSAGE_JP_ASSIST:
-        case MESSAGE_NA_ASSIST:
-            return true;
-        default:
-            return false;
-    }
-}
-
-auto isShout(const uint8 kind) -> bool
-{
-    return kind == MESSAGE_SHOUT || kind == MESSAGE_NS_SHOUT;
-}
-
-auto isSay(const uint8 kind) -> bool
-{
-    return kind == MESSAGE_SAY || kind == MESSAGE_NS_SAY;
-}
-
 auto channelName(const uint8 kind) -> const char*
 {
     switch (kind)
@@ -672,6 +618,38 @@ auto isJpLetter(const uint32 cp) -> bool
     return kana || cjk;
 }
 
+// The next UTF-8 codepoint, or empty when this byte is not one to inspect (a 4-byte sequence, or a bad lead).
+// i advances either way, the same distances jpLineProblem and containsJapanese used to step.
+auto nextCodepoint(const std::string& text, std::size_t& i) -> std::optional<uint32>
+{
+    const auto c = static_cast<unsigned char>(text[i]);
+    if (c < 0x80)
+    {
+        const uint32 cp = c;
+        ++i;
+        return cp;
+    }
+    if ((c & 0xE0) == 0xC0 && i + 1 < text.size())
+    {
+        const uint32 cp = (c & 0x1F) << 6 | (static_cast<unsigned char>(text[i + 1]) & 0x3F);
+        i += 2;
+        return cp;
+    }
+    if ((c & 0xF0) == 0xE0 && i + 2 < text.size())
+    {
+        const uint32 cp = (c & 0x0F) << 12 | (static_cast<unsigned char>(text[i + 1]) & 0x3F) << 6 | (static_cast<unsigned char>(text[i + 2]) & 0x3F);
+        i += 3;
+        return cp;
+    }
+    if ((c & 0xF8) == 0xF0 && i + 3 < text.size())
+    {
+        i += 4;
+        return std::nullopt;
+    }
+    ++i;
+    return std::nullopt;
+}
+
 // The kana/kanji run is one syllable, or a pair of them, said again and again.
 auto repeatedSyllables(const std::vector<uint32>& cps) -> bool
 {
@@ -706,43 +684,20 @@ auto jpLineProblem(const std::string& text) -> std::string
     int                 letters  = 0;
     for (std::size_t i = 0; i < text.size();)
     {
-        const auto c  = static_cast<unsigned char>(text[i]);
-        uint32     cp = 0;
-        std::size_t n = 1;
-        if (c < 0x80)
+        const auto cp = nextCodepoint(text, i);
+        if (!cp)
         {
-            cp = c;
-        }
-        else if ((c & 0xE0) == 0xC0 && i + 1 < text.size())
-        {
-            cp = (c & 0x1F) << 6 | (static_cast<unsigned char>(text[i + 1]) & 0x3F);
-            n  = 2;
-        }
-        else if ((c & 0xF0) == 0xE0 && i + 2 < text.size())
-        {
-            cp = (c & 0x0F) << 12 | (static_cast<unsigned char>(text[i + 1]) & 0x3F) << 6 | (static_cast<unsigned char>(text[i + 2]) & 0x3F);
-            n  = 3;
-        }
-        else if ((c & 0xF8) == 0xF0 && i + 3 < text.size())
-        {
-            i += 4;
             continue;
         }
-        else
-        {
-            ++i;
-            continue;
-        }
-        i += n;
-        if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x3000 || cp == 0x00A0)
+        if (*cp == ' ' || *cp == '\t' || *cp == '\n' || *cp == '\r' || *cp == 0x3000 || *cp == 0x00A0)
         {
             continue;
         }
         ++nonspace;
-        if (isJpLetter(cp))
+        if (isJpLetter(*cp))
         {
             ++letters;
-            syllables.push_back(cp);
+            syllables.push_back(*cp);
         }
     }
     if (nonspace < 4)
@@ -2217,21 +2172,14 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
             uint8 cohort = 0;
             if (isGroup(kind))
             {
-                if (wearsKeystone(PSender))
+                // Keystone first, then Yamato, Famiglia, the Harem. The first pearl worn wins.
+                for (uint8 c = 1; c <= 4; ++c)
                 {
-                    cohort = 1;
-                }
-                else if (wearsYamato(PSender))
-                {
-                    cohort = 2;
-                }
-                else if (wearsFamiglia(PSender))
-                {
-                    cohort = 3;
-                }
-                else if (wearsHarem(PSender))
-                {
-                    cohort = 4;
+                    if (wearsCohortShell(PSender, c))
+                    {
+                        cohort = c;
+                        break;
+                    }
                 }
             }
             const Listener* who = nullptr;
@@ -3082,7 +3030,12 @@ void respond(std::vector<Listener>& listeners)
             if (isTell(kind) && (wantsPearl(listener.heard.text) || (jpBotsOn() && listener.bot->jpBot && wantsJpPearl(listener.heard.text))))
             {
                 // A JP bot gives Yamato, a key bot gives Keystone. Anyone else still gives Wanderers.
-                if (offersYamato(*listener.bot) || offersFamiglia(*listener.bot) || offersHarem(*listener.bot) || offersKeystone(*listener.bot) || offersPearls(*listener.bot))
+                bool inShell = offersPearls(*listener.bot);
+                for (uint8 cohort = 1; cohort <= 4 && !inShell; ++cohort)
+                {
+                    inShell = offersCohort(*listener.bot, cohort);
+                }
+                if (inShell)
                 {
                     listener.bot->pearlFor.push_back(listener.heard.from);
                     ask(*listener.bot, listener.heard, false, "They asked to join your linkshell. You're giving them a linkpearl now; it's in their inventory to equip.");
@@ -3343,148 +3296,86 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
         "levelling: what level you just hit or are close to",
         "greeting the linkshell",
     };
-    // kindOf is per speaker: Keystone chat uses linkshell 2 when that pearl is in the second slot.
-    const auto sayInShell = [&](std::vector<Bot*> wearers, const auto& kindOf, const uint32 skipId) -> uint32
+    static constexpr std::array<const char*, 4> yamatoTopics = {
+        "今いる場所",
+        "一緒にやりたいこと",
+        "さっきあったこと",
+        "リンクシェルへの挨拶",
+    };
+    static constexpr std::array<const char*, 4> haremTopics = {
+        "a notorious monster you heard is up, and where",
+        "a claim the crew just took",
+        "a spawn window you are watching",
+        "whether anyone in the shell is free to hunt",
+    };
+    // Wanderers, Keystone and Famiglia share lsTopics and skip a bot who is helping.
+    // Yamato and the Harem keep their own topics, and they still speak while helping.
+    // Only Wanderers records the speaker. The other shells skip that bot. Wanderers always uses slot 1.
+    struct ShellTalk
     {
-        std::erase_if(wearers, [&](const Bot* bot) { return bot->charId == skipId || bot->helpMob != 0 || huntHelpActive(bot->charId); });
+        uint8              cohort{};
+        bool               skipHelpers{};
+        bool               secondSlot{};
+        bool               claimSpoke{};
+        bool               japanese{};
+        const char* const* topics{};
+        std::size_t        topicCount{};
+    };
+    const std::array<ShellTalk, 5> shells{ {
+        { 0, true, false, true, false, lsTopics.data(), lsTopics.size() },
+        { 1, true, true, false, false, lsTopics.data(), lsTopics.size() },
+        { 2, false, true, false, true, yamatoTopics.data(), yamatoTopics.size() },
+        { 3, true, true, false, false, lsTopics.data(), lsTopics.size() },
+        { 4, false, true, false, false, haremTopics.data(), haremTopics.size() },
+    } };
+    const auto sayInShell = [&](std::vector<Bot*> wearers, const ShellTalk& shell, const uint32 skipId) -> uint32
+    {
+        std::erase_if(wearers, [&](const Bot* bot)
+        {
+            return bot->charId == skipId || (shell.skipHelpers && (bot->helpMob != 0 || huntHelpActive(bot->charId)));
+        });
         if (wearers.empty())
         {
             return 0;
         }
-        auto* speaker = wearers[xirand::GetRandomNumber<std::size_t>(wearers.size())];
-        speakUp(*speaker, kindOf(*speaker),
-                fmt::format("Say something in linkshell chat about {}.", lsTopics[xirand::GetRandomNumber<std::size_t>(lsTopics.size())]));
+        auto*      speaker = wearers[xirand::GetRandomNumber<std::size_t>(wearers.size())];
+        const auto topic   = shell.topics[xirand::GetRandomNumber<std::size_t>(shell.topicCount)];
+        const auto kind    = static_cast<uint8>(shell.secondSlot && cohortSecondSlot(speaker->entity(), shell.cohort) ? MESSAGE_LINKSHELL2 : MESSAGE_LINKSHELL);
+        const auto line    = shell.japanese ? fmt::format("リンクシェルで短く話して。話題は{}。", topic)
+                                            : fmt::format("Say something in linkshell chat about {}.", topic);
+        speakUp(*speaker, kind, line);
         return speaker->charId;
     };
 
-    static timer::time_point nextLinkshell{};
-    static timer::time_point nextKeystone{};
-    static timer::time_point nextYamato{};
-    static timer::time_point nextFamiglia{};
-    static timer::time_point nextHarem{};
-    uint32                   spoke = 0;
-    if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextLinkshell)
+    // Index is the cohort id. 0 is Wanderers.
+    static std::array<timer::time_point, 5> nextShell{};
+    uint32                                   spoke = 0;
+    for (const auto& shell : shells)
     {
-        if (nextLinkshell != timer::time_point{} && !linkshellPlayers().empty())
+        if (shell.cohort != 0 && !cohortOn(shell.cohort))
         {
-            std::vector<Bot*> wearers;
-            for (auto& bot : online)
-            {
-                if (offersPearls(bot) && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
-                {
-                    wearers.push_back(&bot);
-                }
-            }
-            spoke = sayInShell(wearers, [](const Bot&) { return static_cast<uint8>(MESSAGE_LINKSHELL); }, 0);
+            continue;
         }
-        nextLinkshell = tick + jitter(lsMinutes);
-    }
-    if (keyBotsOn())
-    {
-        if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextKeystone)
+        if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextShell[shell.cohort])
         {
-            if (nextKeystone != timer::time_point{} && !keystonePlayers().empty())
+            if (nextShell[shell.cohort] != timer::time_point{} && cohortHasPlayers(shell.cohort))
             {
                 std::vector<Bot*> wearers;
                 for (auto& bot : online)
                 {
-                    if (offersKeystone(bot) && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
+                    const bool offers = shell.cohort == 0 ? offersPearls(bot) : offersCohort(bot, shell.cohort);
+                    if (offers && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
                     {
                         wearers.push_back(&bot);
                     }
                 }
-                sayInShell(wearers,
-                           [](const Bot& bot)
-                           {
-                               return static_cast<uint8>(keystoneSecondSlot(bot.entity()) ? MESSAGE_LINKSHELL2 : MESSAGE_LINKSHELL);
-                           },
-                           spoke);
-            }
-            nextKeystone = tick + jitter(lsMinutes);
-        }
-    }
-    if (jpBotsOn())
-    {
-        if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextYamato)
-        {
-            if (nextYamato != timer::time_point{} && !yamatoPlayers().empty())
-            {
-                std::vector<Bot*> wearers;
-                for (auto& bot : online)
+                const auto said = sayInShell(wearers, shell, shell.claimSpoke ? 0u : spoke);
+                if (shell.claimSpoke)
                 {
-                    if (offersYamato(bot) && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead() && bot.charId != spoke)
-                    {
-                        wearers.push_back(&bot);
-                    }
-                }
-                if (!wearers.empty())
-                {
-                    static constexpr std::array<const char*, 4> topics = {
-                        "今いる場所",
-                        "一緒にやりたいこと",
-                        "さっきあったこと",
-                        "リンクシェルへの挨拶",
-                    };
-                    auto* speaker = wearers[xirand::GetRandomNumber<std::size_t>(wearers.size())];
-                    speakUp(*speaker, static_cast<uint8>(yamatoSecondSlot(speaker->entity()) ? MESSAGE_LINKSHELL2 : MESSAGE_LINKSHELL),
-                            fmt::format("リンクシェルで短く話して。話題は{}。", topics[xirand::GetRandomNumber<std::size_t>(topics.size())]));
+                    spoke = said;
                 }
             }
-            nextYamato = tick + jitter(lsMinutes);
-        }
-    }
-    if (windyBotsOn())
-    {
-        if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextFamiglia)
-        {
-            if (nextFamiglia != timer::time_point{} && !famigliaPlayers().empty())
-            {
-                std::vector<Bot*> wearers;
-                for (auto& bot : online)
-                {
-                    if (offersFamiglia(bot) && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead())
-                    {
-                        wearers.push_back(&bot);
-                    }
-                }
-                sayInShell(wearers,
-                           [](const Bot& bot)
-                           {
-                               return static_cast<uint8>(famigliaSecondSlot(bot.entity()) ? MESSAGE_LINKSHELL2 : MESSAGE_LINKSHELL);
-                           },
-                           spoke);
-            }
-            nextFamiglia = tick + jitter(lsMinutes);
-        }
-    }
-    if (haremOn())
-    {
-        if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextHarem)
-        {
-            if (nextHarem != timer::time_point{} && !haremPlayers().empty())
-            {
-                std::vector<Bot*> wearers;
-                for (auto& bot : online)
-                {
-                    if (offersHarem(bot) && !bot.leaving && !bot.citizen && bot.entity() != nullptr && !bot.entity()->isDead() && bot.charId != spoke)
-                    {
-                        wearers.push_back(&bot);
-                    }
-                }
-                if (!wearers.empty())
-                {
-                    static constexpr std::array<const char*, 4> topics = {
-                        "a notorious monster you heard is up, and where",
-                        "a claim the crew just took",
-                        "a spawn window you are watching",
-                        "whether anyone in the shell is free to hunt",
-                    };
-                    auto* speaker = wearers[xirand::GetRandomNumber<std::size_t>(wearers.size())];
-                    speakUp(*speaker, static_cast<uint8>(haremSecondSlot(speaker->entity()) ? MESSAGE_LINKSHELL2 : MESSAGE_LINKSHELL),
-                            fmt::format("Say something in linkshell chat about {}.", topics[xirand::GetRandomNumber<std::size_t>(topics.size())]));
-                }
-            }
-            nextHarem = tick + jitter(lsMinutes);
+            nextShell[shell.cohort] = tick + jitter(lsMinutes);
         }
     }
 
@@ -3724,38 +3615,8 @@ auto containsJapanese(const std::string& text) -> bool
 {
     for (std::size_t i = 0; i < text.size();)
     {
-        const auto c  = static_cast<unsigned char>(text[i]);
-        uint32     cp = 0;
-        std::size_t n = 1;
-        if (c < 0x80)
-        {
-            cp = c;
-        }
-        else if ((c & 0xE0) == 0xC0 && i + 1 < text.size())
-        {
-            cp = (c & 0x1F) << 6 | (static_cast<unsigned char>(text[i + 1]) & 0x3F);
-            n  = 2;
-        }
-        else if ((c & 0xF0) == 0xE0 && i + 2 < text.size())
-        {
-            cp = (c & 0x0F) << 12 | (static_cast<unsigned char>(text[i + 1]) & 0x3F) << 6 | (static_cast<unsigned char>(text[i + 2]) & 0x3F);
-            n  = 3;
-        }
-        else if ((c & 0xF8) == 0xF0 && i + 3 < text.size())
-        {
-            i += 4;
-            continue;
-        }
-        else
-        {
-            ++i;
-            continue;
-        }
-        i += n;
-        const bool kana = (cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) ||
-                          (cp >= 0xFF66 && cp <= 0xFF9D);
-        const bool cjk = (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF);
-        if (kana || cjk)
+        const auto cp = nextCodepoint(text, i);
+        if (cp && isJpLetter(*cp))
         {
             return true;
         }
