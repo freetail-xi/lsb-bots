@@ -7892,7 +7892,8 @@ auto needPiece(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     {
         bot.wantedItem = item;
         bot.wantItem   = item;
-        auto* mob      = sealMob(bot, PChar, tick, item);
+        // sealDrop is false for every crest while ABYSSEA is off, so the world scan could only come back empty.
+        auto* mob = item == 1127 || luautils::IsContentEnabled("ABYSSEA") ? sealMob(bot, PChar, tick, item) : nullptr;
         if (mob == nullptr)
         {
             // Kindred's Seals only come from the seal roll. Crests, with ABYSSEA off, fall through

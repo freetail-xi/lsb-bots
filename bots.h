@@ -2688,6 +2688,8 @@ struct Bot
     timer::time_point           scrollHoldUntil{}; // that answer, cached so the spell table is not scanned every tick
     bool                        shopNoSell{};    // the last sell could not free the bag; the purge may run
     timer::time_point           shopSellAfter{}; // a trip that would free too little waits until this
+    uint64                      shopSellSeen{};  // bag fingerprint at the last "not worth it" scan (bot_shop sellFingerprint)
+    timer::time_point           shopSellScan{};  // when that scan ran; unset once a scan says worth it or the bag has room
     timer::time_point           shopCrossAfter{}; // a cross-zone sell cancelled while a field spot or starter trip is set
     std::optional<BazaarTrip>   bazaar;          // a Jeuno sit, or a town-life sit; empty when not on one
     bool                        townBazaar{};    // this sit is a town-life mood, not the Jeuno trip

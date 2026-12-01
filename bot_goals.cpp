@@ -824,10 +824,11 @@ auto fallbackLevel(const Bot& bot, const CCharEntity* PChar, const timer::time_p
 // and a party sent to that top band checks Too Weak. No row means the level goal waits.
 auto highCamp(const int level) -> bool
 {
+    const bool capped = levelCap() <= 75;
     for (const auto& row : camps::kCamps)
     {
         // A 76-99 row does not exist while the working cap is still 75.
-        if (camps::levelcapRow(row) && levelCap() <= 75)
+        if (camps::levelcapRow(row) && capped)
         {
             continue;
         }
@@ -991,9 +992,7 @@ void logGoals(Bot& bot)
     }
 }
 
-} // namespace
-
-auto levelCap() -> uint8
+auto readLevelCap() -> uint8
 {
     const auto server = settings::get<uint8>("main.MAX_LEVEL");
     const int  raw    = static_cast<int>(settingOr<uint32>("bots.LEVEL_CAP", 75));
@@ -1049,6 +1048,16 @@ auto levelCap() -> uint8
         result = 99;
     }
     return static_cast<uint8>(result);
+}
+
+} // namespace
+
+// Read once a tick, like missionsOn. A settings reload is seen on the next tick (tickMemo's generation).
+// The round and clip logs still fire on the first read after the value changes.
+auto levelCap() -> uint8
+{
+    struct Tag;
+    return tickMemo<Tag, uint8>(readLevelCap);
 }
 
 void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
