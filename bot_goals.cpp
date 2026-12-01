@@ -24,7 +24,6 @@
 #include "map/utils/charutils.h"
 
 #include <array>
-#include <cctype>
 #include <chrono>
 #include <string>
 #include <string_view>
@@ -44,143 +43,6 @@ auto jobAbbr(const uint8 job) -> const char*
         "SAM", "NIN", "DRG", "SMN", "BLU", "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
     };
     return job < names.size() && names[job][0] != '\0' ? names[job] : "??";
-}
-
-// Same mapping as freshStartJob in bot_pool.cpp. Used when start_job is still 0.
-auto startJobFor(const uint8 cardJob, const uint8 race) -> uint8
-{
-    if (cardJob >= 1 && cardJob <= 6)
-    {
-        return cardJob;
-    }
-    const bool galka = race == 8;
-    switch (cardJob)
-    {
-        case 7:
-        case 13:
-        case 22:
-            return 1;
-        case 8:
-        case 9:
-        case 12:
-        case 14:
-        case 16:
-        case 18:
-            return galka ? static_cast<uint8>(2) : static_cast<uint8>(1);
-        case 10:
-        case 17:
-        case 20:
-        case 21:
-            return 5;
-        case 11:
-        case 19:
-            return 6;
-        case 15:
-            return 4;
-        default:
-            return 1;
-    }
-}
-
-// Same support table and pick as bot_gear.cpp. A NULL subjob stays in step with ensurePlan
-// even when that plan has not been built yet this login.
-struct SupportOptions
-{
-    uint8 job[3]{};
-    uint8 count{};
-};
-
-auto supportRow(const xi::Job a, const xi::Job b = xi::Job::NONE, const xi::Job c = xi::Job::NONE) -> SupportOptions
-{
-    SupportOptions out;
-    out.job[out.count++] = static_cast<uint8>(a);
-    if (b != xi::Job::NONE)
-    {
-        out.job[out.count++] = static_cast<uint8>(b);
-    }
-    if (c != xi::Job::NONE)
-    {
-        out.job[out.count++] = static_cast<uint8>(c);
-    }
-    return out;
-}
-
-auto supportOptions(const uint8 home) -> SupportOptions
-{
-    switch (static_cast<xi::Job>(home))
-    {
-        case xi::Job::WAR: return supportRow(xi::Job::NIN, xi::Job::SAM, xi::Job::THF);
-        case xi::Job::MNK: return supportRow(xi::Job::WAR, xi::Job::NIN, xi::Job::THF);
-        case xi::Job::WHM: return supportRow(xi::Job::BLM, xi::Job::RDM);
-        case xi::Job::BLM: return supportRow(xi::Job::RDM, xi::Job::WHM);
-        case xi::Job::RDM: return supportRow(xi::Job::WHM, xi::Job::BLM, xi::Job::NIN);
-        case xi::Job::THF: return supportRow(xi::Job::NIN, xi::Job::WAR);
-        case xi::Job::PLD: return supportRow(xi::Job::WAR, xi::Job::NIN);
-        case xi::Job::DRK: return supportRow(xi::Job::SAM, xi::Job::WAR);
-        case xi::Job::BST: return supportRow(xi::Job::NIN, xi::Job::WAR);
-        case xi::Job::BRD: return supportRow(xi::Job::WHM);
-        case xi::Job::RNG: return supportRow(xi::Job::NIN, xi::Job::SAM, xi::Job::WAR);
-        case xi::Job::SAM: return supportRow(xi::Job::WAR, xi::Job::THF, xi::Job::NIN);
-        case xi::Job::NIN: return supportRow(xi::Job::WAR, xi::Job::THF);
-        case xi::Job::DRG: return supportRow(xi::Job::SAM, xi::Job::WAR);
-        case xi::Job::SMN: return supportRow(xi::Job::RDM, xi::Job::WHM);
-        case xi::Job::BLU: return supportRow(xi::Job::NIN, xi::Job::WAR);
-        case xi::Job::COR: return supportRow(xi::Job::NIN, xi::Job::WHM);
-        case xi::Job::PUP: return supportRow(xi::Job::WAR, xi::Job::WHM);
-        case xi::Job::DNC: return supportRow(xi::Job::NIN, xi::Job::WAR);
-        case xi::Job::SCH: return supportRow(xi::Job::RDM, xi::Job::WHM);
-        case xi::Job::GEO: return supportRow(xi::Job::WHM, xi::Job::RDM);
-        case xi::Job::RUN: return supportRow(xi::Job::WAR, xi::Job::SAM);
-        default: return supportRow(xi::Job::WAR);
-    }
-}
-
-auto raceFavors(const uint8 race, const uint8 job) -> bool
-{
-    const auto id = static_cast<xi::Job>(job);
-    switch (race)
-    {
-        case 3:
-        case 4: return id == xi::Job::WAR || id == xi::Job::PLD || id == xi::Job::DRG || id == xi::Job::WHM || id == xi::Job::RDM;
-        case 5:
-        case 6: return id == xi::Job::BLM || id == xi::Job::WHM || id == xi::Job::RDM || id == xi::Job::SMN;
-        case 7: return id == xi::Job::THF || id == xi::Job::NIN || id == xi::Job::RNG || id == xi::Job::WAR;
-        case 8: return id == xi::Job::WAR || id == xi::Job::MNK || id == xi::Job::DRK || id == xi::Job::SAM;
-        default: return false;
-    }
-}
-
-auto nameHash(const Bot& bot, const uint8 race, const uint8 home) -> uint32
-{
-    uint32 hash = 2166136261u;
-    for (const char ch : bot.name)
-    {
-        hash ^= static_cast<uint8>(std::tolower(static_cast<unsigned char>(ch)));
-        hash *= 16777619u;
-    }
-    hash ^= static_cast<uint32>(race) + 0x9E3779B9u + (hash << 6) + (hash >> 2);
-    hash ^= static_cast<uint32>(home) + 0x9E3779B9u + (hash << 6) + (hash >> 2);
-    return hash;
-}
-
-auto pickSupport(const uint32 hash, const uint8 home, const uint8 race) -> uint8
-{
-    const auto options = supportOptions(home);
-    if (options.count == 0)
-    {
-        return static_cast<uint8>(xi::Job::WAR);
-    }
-    if ((hash % 4) != 0)
-    {
-        for (uint8 i = 0; i < options.count; ++i)
-        {
-            if (raceFavors(race, options.job[i]))
-            {
-                return options.job[i];
-            }
-        }
-    }
-    return options.job[hash % options.count];
 }
 
 struct Card
@@ -731,11 +593,12 @@ auto loadCard(Bot& bot, CCharEntity* PChar) -> Card
         }
         else
         {
+            // Same pick as ensurePlan, so a NULL subjob stays in step before that plan exists.
             card.support = pickSupport(nameHash(bot, PChar->look.race, card.home), card.home, PChar->look.race);
         }
     }
 
-    card.start = startJob >= 1 && startJob <= 6 ? startJob : startJobFor(card.home, PChar->look.race);
+    card.start = startJob >= 1 && startJob <= 6 ? startJob : freshStartJob(card.home, PChar->look.race);
     if (!styleNull)
     {
         card.style = style <= 2 ? style : static_cast<uint8>(1);
