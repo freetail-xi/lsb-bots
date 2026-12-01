@@ -2129,7 +2129,9 @@ class BotModule : public CPPModule
                                     // Back on a zone line. The in-zone clock starts again after the next arrival.
                                     starterNear.erase(bot.charId);
                                     // Past, or no zone line: the same instant move as the switch off. Do not walk and retry.
-                                    const bool instant = PChar->loc.zone != nullptr &&
+                                    const bool shipBlock = PChar->loc.zone != nullptr &&
+                                                           !bots::shipDenied(PChar->getZone(), goal->second.zone, PChar).empty();
+                                    const bool instant = PChar->loc.zone != nullptr && !shipBlock &&
                                                          (bots::pastZone(PChar->getZone()) || bots::pastZone(goal->second.zone) ||
                                                           !bots::zoneReach(PChar->getZone(), goal->second.zone));
                                     if (instant)
