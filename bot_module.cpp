@@ -4189,27 +4189,6 @@ class BotModule : public CPPModule
             }
         }
 
-        // LoadChar ran before this row existed, so the core's linkshell join (AddMember's UPDATE of
-        // linkshellid1/2) hit nothing and every bot showed linkshell 0 in its session: /sea linkshell and the
-        // member list never listed a bot, Sages included. Copy what LoadChar bound into the new row.
-        {
-            const auto rankOf = [&](const uint8 slot) -> uint8
-            {
-                // 513 linkshell, 514 pearlsack, 515 linkpearl: LSTYPE 1, 2, 3.
-                const auto* PItem = PChar->getEquip(static_cast<SLOTTYPE>(slot));
-                const auto  id    = PItem != nullptr ? PItem->getID() : 0;
-                return id >= 513 && id <= 515 ? static_cast<uint8>(id - 512) : 3;
-            };
-            const uint32 ls1 = PChar->PLinkshell1 != nullptr ? PChar->PLinkshell1->getID() : 0;
-            const uint32 ls2 = PChar->PLinkshell2 != nullptr ? PChar->PLinkshell2->getID() : 0;
-            if (ls1 != 0 || ls2 != 0)
-            {
-                bots::BotDbTimer t;
-                db::preparedStmt("UPDATE accounts_sessions SET linkshellid1 = ?, linkshellrank1 = ?, linkshellid2 = ?, linkshellrank2 = ? WHERE charid = ?",
-                                 ls1, ls1 != 0 ? rankOf(SLOT_LINK1) : 0, ls2, ls2 != 0 ? rankOf(SLOT_LINK2) : 0, bot.charId);
-            }
-        }
-
         // A pool home or saved position at (0,0,0) is off the map. Stand near an NPC or spawn instead, and keep it as the new home.
         if (PChar->loc.p.x == 0.0f && PChar->loc.p.z == 0.0f)
         {
@@ -4252,6 +4231,11 @@ class BotModule : public CPPModule
         PChar->PSession       = bot.session.get();
         PChar->PAI->PathFind  = bots::makePathFind(PChar.get());
         bot.session->PChar    = std::move(PChar);
+        // LoadChar's AddMember UPDATE misses on the first login (the session row does not exist yet).
+        // On a zone change the previous character is destroyed by the move above, and its destructor
+        // calls DelMember, which sets this session's linkshell ids back to 0. Write after that, even
+        // when the pearls match the last write. The log is the later upkeep, once per bot.
+        bots::syncSessionLinkshells(bot.session->PChar.get(), true);
 
         auto  packet          = bots::makePacket<GP_CLI_COMMAND_LOGIN>();
         packet->as<GP_CLI_COMMAND_LOGIN>()->UniqueNo = bot.charId;

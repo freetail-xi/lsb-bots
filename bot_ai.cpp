@@ -6279,9 +6279,11 @@ auto goToSpot(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const Place& 
         bot.focusTarget = 0;
         if (moveFreeOn())
         {
+            // A hop-cap hold is still on the way. False is only "standing on the spot" or
+            // "zone not loaded", and every caller treats false as the walk ending.
             if (routeHopHeld(PChar->id, PChar->getZone(), spot.zone, tick))
             {
-                return false;
+                return true;
             }
             const auto step = routeFree(PChar, spot.zone, spot.pos, activityName(bot.activity), tick, &bot, &packets);
             if (step == RouteMove::Failed)
@@ -8159,9 +8161,16 @@ void runSeeking(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     const bool town = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
     if (!town && bot.activitySpot && (PChar->getZone() != bot.activitySpot->zone || distance(PChar->loc.p, bot.activitySpot->pos) > kPreyNear))
     {
+        const auto spotZone = bot.activitySpot->zone;
         if (!goToSpot(bot, packets, PChar, *bot.activitySpot, tick))
         {
-            bot.activitySpot.reset();
+            // goToSpot is false once the bot is standing on the spot. Still being in the
+            // other zone means the route failed or the zone is not loaded. Clearing the
+            // spot and leaving Seeking up is what stood a bot in the field until the timer.
+            if (PChar->getZone() != spotZone)
+            {
+                stopActivity(bot, tick, "no route");
+            }
         }
         return;
     }

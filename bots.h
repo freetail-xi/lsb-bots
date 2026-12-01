@@ -4079,6 +4079,10 @@ auto yamatoSecondSlot(const CCharEntity* PChar) -> bool;   // Yamato is equipped
 auto famigliaSecondSlot(const CCharEntity* PChar) -> bool; // Famiglia is equipped in linkshell slot 2
 auto haremSecondSlot(const CCharEntity* PChar) -> bool;    // Harem is equipped in linkshell slot 2
 void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
+// Both session linkshell slots, one UPDATE. force writes even when the cache matches, and does not log.
+// enterZone passes true after the previous character is destroyed: its destructor clears these columns.
+// Other calls log once ("bots: name linkshell session id/id") and skip an unchanged UPDATE.
+void syncSessionLinkshells(CCharEntity* PChar, bool force);
 auto playerShellKind(const CCharEntity* PChar) -> uint8; // MESSAGE_LINKSHELL or MESSAGE_LINKSHELL2 for the slot wearing PLAYER_LS_NAME; 0 when not worn
 void retryCohortPearl(Bot& bot, sol::state& lua); // census: one more handout if this key or JP bot is not wearing its pearl
 

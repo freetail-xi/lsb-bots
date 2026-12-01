@@ -1,0 +1,13 @@
+{
+  "name": "linkshell-session",
+  "note": "After this build is on the map server, the first linkshell upkeep (within about 30 seconds of a bot being online with a pearl) logs the session ids once. No client setup. Seeking and the empty-server logout are log checks in JOB_PS_NOTES.md; KEEP_ONLINE is on for the test server, so Empty does not run there.",
+  "steps": [
+    {
+      "name": "a bot's session linkshell ids are synced after login",
+      "do": "server_log",
+      "expect": "bots: .+ linkshell session [0-9]+/[0-9]+",
+      "timeout": 180,
+      "on_fail": "stop"
+    }
+  ]
+}

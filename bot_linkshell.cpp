@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <unordered_map>
 
 namespace bots
 {
@@ -108,9 +109,11 @@ auto equipPearl(CCharEntity* PChar, CItemLinkshell* PPearl, const uint8 lsNum) -
     if (PChar->bindEquip(slot, PPearl))
     {
         charutils::SaveCharEquip(PChar);
+        syncSessionLinkshells(PChar, false);
         return true;
     }
     linkshell::DelOnlineMember(PChar, PPearl);
+    syncSessionLinkshells(PChar, false);
     return false;
 }
 
@@ -176,7 +179,108 @@ auto realMembers(const uint32 id) -> std::vector<std::string>
     return names;
 }
 
+// Last ids written to accounts_sessions. A later bind skips the UPDATE when these still match.
+struct SessionShell
+{
+    uint32 id1 = 0;
+    uint32 id2 = 0;
+    uint8  rank1 = 0;
+    uint8  rank2 = 0;
+    bool   known = false;
+    bool   announced = false;
+};
+
+std::unordered_map<uint32, SessionShell> sessionShells;
+
+// 513 linkshell, 514 pearlsack, 515 linkpearl: LSTYPE 1, 2, 3. Anything else worn there is rank 3.
+auto sessionRank(CCharEntity* PChar, const uint8 slot) -> uint8
+{
+    const auto* PItem = PChar->getEquip(static_cast<SLOTTYPE>(slot));
+    const auto  id    = PItem != nullptr ? PItem->getID() : 0;
+    return id >= 513 && id <= 515 ? static_cast<uint8>(id - 512) : 3;
+}
+
+// The item is in the slot but PLinkshell was never set: AddMember returns without
+// writing when this character is already in that shell's online list.
+void alignLinkshellSlot(CCharEntity* PChar, const uint8 lsNum)
+{
+    const auto slot = lsNum == 2 ? SLOT_LINK2 : SLOT_LINK1;
+    auto*      item = dynamic_cast<CItemLinkshell*>(PChar->getEquip(slot));
+    if (item == nullptr)
+    {
+        return;
+    }
+    auto* bound = lsNum == 2 ? PChar->PLinkshell2 : PChar->PLinkshell1;
+    if (bound != nullptr && bound->getID() == item->GetLSID())
+    {
+        return;
+    }
+    linkshell::AddOnlineMember(PChar, item, lsNum);
+    bound = lsNum == 2 ? PChar->PLinkshell2 : PChar->PLinkshell1;
+    if (bound != nullptr && bound->getID() == item->GetLSID())
+    {
+        return;
+    }
+    if (auto* shell = linkshell::GetLinkshell(item->GetLSID()))
+    {
+        if (lsNum == 2)
+        {
+            PChar->PLinkshell2 = shell;
+        }
+        else
+        {
+            PChar->PLinkshell1 = shell;
+        }
+    }
+}
+
 } // namespace
+
+void syncSessionLinkshells(CCharEntity* PChar, const bool force)
+{
+    if (PChar == nullptr || !isPoolChar(PChar->id))
+    {
+        return;
+    }
+    alignLinkshellSlot(PChar, 1);
+    alignLinkshellSlot(PChar, 2);
+
+    const uint32 ls1 = PChar->PLinkshell1 != nullptr ? PChar->PLinkshell1->getID() : 0;
+    const uint32 ls2 = PChar->PLinkshell2 != nullptr ? PChar->PLinkshell2->getID() : 0;
+    const uint8  r1  = ls1 != 0 ? sessionRank(PChar, SLOT_LINK1) : 0;
+    const uint8  r2  = ls2 != 0 ? sessionRank(PChar, SLOT_LINK2) : 0;
+
+    auto& prev = sessionShells[PChar->id];
+    // One line per bot, the first time the ids are seen after enterZone's write.
+    if (!force && !prev.announced && (ls1 != 0 || ls2 != 0))
+    {
+        ShowInfoFmt("bots: {} linkshell session {}/{}", PChar->getName(), ls1, ls2);
+        prev.announced = true;
+    }
+    const bool same = prev.known && prev.id1 == ls1 && prev.rank1 == r1 && prev.id2 == ls2 && prev.rank2 == r2;
+    if (!force && same)
+    {
+        return;
+    }
+    // No pearl and nothing written yet: the session row is already 0. enterZone still
+    // writes, because the previous character's destructor just cleared the columns,
+    // and an arrival can keep a row that has the previous ids.
+    if (!force && !prev.known && ls1 == 0 && ls2 == 0)
+    {
+        prev.known = true;
+        return;
+    }
+    {
+        BotDbTimer t;
+        db::preparedStmt("UPDATE accounts_sessions SET linkshellid1 = ?, linkshellrank1 = ?, linkshellid2 = ?, linkshellrank2 = ? WHERE charid = ?",
+                         ls1, r1, ls2, r2, PChar->id);
+    }
+    prev.id1       = ls1;
+    prev.rank1     = r1;
+    prev.id2       = ls2;
+    prev.rank2     = r2;
+    prev.known     = true;
+}
 
 void ensureLinkshell()
 {
@@ -552,6 +656,11 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         equipPearl(PChar, findPearl(PChar, sageShellId), PChar->PLinkshell1 == nullptr ? 1 : 2);
     }
+
+    // Already worn at login: the session row was copied then, and a pearl bound later
+    // goes through equipPearl. This catches a worn pearl whose session id is still 0,
+    // and logs once. Unchanged ids do not write.
+    syncSessionLinkshells(PChar, false);
 }
 
 void retryCohortPearl(Bot& bot, sol::state& lua)
