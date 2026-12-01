@@ -211,17 +211,23 @@ void alignLinkshellSlot(CCharEntity* PChar, const uint8 lsNum)
         return;
     }
     auto* bound = lsNum == 2 ? PChar->PLinkshell2 : PChar->PLinkshell1;
-    if (bound != nullptr && bound->getID() == item->GetLSID())
+    // A slot bound to a different shell is left alone: rebinding it here would leave the bot
+    // in that shell's member list with no pointer to clear it, and a later DelOnlineMember
+    // could free a shell the other slot still points at.
+    if (bound != nullptr)
     {
         return;
     }
     linkshell::AddOnlineMember(PChar, item, lsNum);
     bound = lsNum == 2 ? PChar->PLinkshell2 : PChar->PLinkshell1;
-    if (bound != nullptr && bound->getID() == item->GetLSID())
+    if (bound != nullptr)
     {
         return;
     }
-    if (auto* shell = linkshell::GetLinkshell(item->GetLSID()))
+    // AddMember returned early: the bot is already in that shell's list. Point this slot at it
+    // only when the other slot does not, so DelMember's if / else-if clears exactly one slot.
+    auto* other = lsNum == 2 ? PChar->PLinkshell1 : PChar->PLinkshell2;
+    if (auto* shell = linkshell::GetLinkshell(item->GetLSID()); shell != nullptr && shell != other)
     {
         if (lsNum == 2)
         {

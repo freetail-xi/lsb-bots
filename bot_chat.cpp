@@ -1230,6 +1230,12 @@ auto helpingLine(const Bot& bot, const CCharEntity* PChar, const CBattleEntity* 
     {
         fight = prettyName(PFight->getName());
     }
+    // PFight can be a party member's target: only say "fighting" when this bot is engaged.
+    const bool engaged = PChar != nullptr && PChar->PAI != nullptr && PChar->PAI->IsEngaged();
+    if (!engaged)
+    {
+        fight.clear();
+    }
 
     // A call for help can be taken while a hunt row is still open: the invite is out, the party
     // has not formed, and considerHelp does not look at the row. The prompt has to name that mob.
@@ -1258,8 +1264,8 @@ auto helpingLine(const Bot& bot, const CCharEntity* PChar, const CBattleEntity* 
             }
         }
         call = fmt::format("You are helping {} with {}", player, what);
-        call += "; you are fighting ";
-        call += (fight.empty() ? what : fight);
+        call += engaged ? "; you are fighting " : "; you are on your way to ";
+        call += (engaged && !fight.empty() ? fight : what);
         call += ".";
     }
 
@@ -3325,7 +3331,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
     // kindOf is per speaker: Keystone chat uses linkshell 2 when that pearl is in the second slot.
     const auto sayInShell = [&](std::vector<Bot*> wearers, const auto& kindOf, const uint32 skipId) -> uint32
     {
-        std::erase_if(wearers, [&](const Bot* bot) { return bot->charId == skipId; });
+        std::erase_if(wearers, [&](const Bot* bot) { return bot->charId == skipId || bot->helpMob != 0 || huntHelpActive(bot->charId); });
         if (wearers.empty())
         {
             return 0;
@@ -3484,7 +3490,8 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
 
         // A short party's leader shouts the band and the open slots, on the same timer as an unpartied LFP.
         const auto* rec = recruitFor(PChar);
-        const bool leadingShort = rec != nullptr && (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && PChar->PParty->members.size() < 6));
+        const bool helping = huntHelpActive(bot.charId) || bot.helpMob != 0;
+        const bool leadingShort = !helping && rec != nullptr && (PChar->PParty == nullptr || (PChar->PParty->GetLeader() == PChar && PChar->PParty->members.size() < 6));
         if (leadingShort && shoutMinutes > 0 && tick >= bot.nextChatter)
         {
             bot.nextChatter = tick + jitter(shoutMinutes);
@@ -3560,7 +3567,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                                : fmt::format("Start a conversation in party chat about {}.", topics[which]));
         }
         // A level-75 Sage is not looking for a party; it answers the Waypoint shell instead.
-        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot) && PChar->GetMLevel() >= 10)
+        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot) && PChar->GetMLevel() >= 10 && bot.helpMob == 0 && !huntHelpActive(bot.charId))
         {
             bot.nextChatter = tick + jitter(shoutMinutes);
 

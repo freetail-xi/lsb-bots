@@ -1156,8 +1156,9 @@ auto sageOffer(std::vector<Bot>& online, CCharEntity* player, const std::string&
     }
     offer.what = target.name;
 
-    // Real players first: at or above the player's level, and the NM's.
-    const int need = std::max(static_cast<int>(player->GetMLevel()), nm ? static_cast<int>(target.minLevel) : 0);
+    // An NM needs only the NM's level (owner, Dec 1): a Sage helps with any fight its level can carry.
+    // A quest, mission or escort still needs the player's level.
+    const int need = nm ? static_cast<int>(target.minLevel) : static_cast<int>(player->GetMLevel());
     struct Cand
     {
         Bot* bot{};
