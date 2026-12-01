@@ -42,12 +42,19 @@ namespace bots
 namespace
 {
 
-constexpr uint32 kCancelOption = 1u << 30; // utils.EVENT_CANCELLED_OPTION (scripts/utils/utils.lua)
+using errand::kCancelOption;
+using errand::kStand;
+using errand::kPlayerGap;
+using errand::kEventWait;
+using errand::kPlayerWait;
+using errand::eventArea;
+using errand::fighting;
+using errand::standUp;
+using errand::realPlayerNear;
+using errand::sendTalk;
+using errand::endCutscene;
+using errand::gilOf;
 constexpr int32  kXarcabardCs  = 13;       // zones/Xarcabard/Zone.lua onZoneIn
-constexpr float  kStand        = 4.0f;     // inside the 6 yalm talk and trade range
-constexpr float  kPlayerGap    = 6.0f;
-constexpr auto   kEventWait    = std::chrono::seconds(30);
-constexpr auto   kPlayerWait   = std::chrono::seconds(60);
 constexpr auto   kCheckGap     = std::chrono::minutes(1);
 constexpr auto   kFailWait     = std::chrono::hours(6);
 constexpr auto   kSaveGap      = std::chrono::hours(1);
@@ -121,13 +128,6 @@ void fail(Bot& bot, const timer::time_point tick, const std::string_view why)
     bot.hourglassNext = tick + kFailWait;
 }
 
-auto gilOf(const CCharEntity* PChar) -> uint32
-{
-    const auto* PBag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
-    const auto* PGil = PBag != nullptr ? PBag->GetItem(0) : nullptr;
-    return PGil != nullptr ? PGil->getQuantity() : 0;
-}
-
 auto hasGlass(const CCharEntity* PChar) -> bool
 {
     return charutils::hasKeyItem(PChar, xi::KeyItem::PrismaticHourglass);
@@ -151,28 +151,6 @@ auto nationRank(const CCharEntity* PChar) -> uint8
         return 0;
     }
     return PChar->profile.rank[nation];
-}
-
-// Sky, Sea, and classic Dynamis. The same zones eventZone covers, switches ignored.
-auto eventArea(const xi::ZoneId zone) -> bool
-{
-    switch (zone)
-    {
-        case xi::ZoneId::HallOfTheGods:
-        case xi::ZoneId::RuaunGardens:
-        case xi::ZoneId::TheShrineOfRuavitau:
-        case xi::ZoneId::Altaieu:
-        case xi::ZoneId::GrandPalaceOfHuxzoi:
-        case xi::ZoneId::TheGardenOfRuhmet:
-            return true;
-        default:
-            return dynamisZone(zone);
-    }
-}
-
-auto fighting(const CCharEntity* PChar) -> bool
-{
-    return (PChar->PAI != nullptr && PChar->PAI->IsEngaged()) || PChar->GetBattleTarget() != nullptr;
 }
 
 auto vialEvent(const xi::ZoneId zone) -> int32
@@ -304,84 +282,14 @@ void stopWalking(CCharEntity* PChar)
     }
 }
 
-void standUp(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
-{
-    if (bot.sitting)
-    {
-        setSitting(bot, packets, false);
-    }
-    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
-    {
-        auto  packet = makePacket<GP_CLI_COMMAND_CAMP>();
-        packet->as<GP_CLI_COMMAND_CAMP>()->Mode = static_cast<uint32_t>(GP_CLI_COMMAND_CAMP_MODE::Off);
-        send(bot, packets, *packet);
-    }
-}
-
 void dropSideTrips(Bot& bot, PacketSystem& packets, const timer::time_point tick)
 {
-    if (bot.fishing)
-    {
-        stopFishing(bot, packets, tick, "hourglass");
-    }
-    if (bot.crafting)
-    {
-        stopCrafting(bot, tick, "hourglass");
-    }
-    bot.gather.reset();
-    releaseShop(bot);
-}
-
-auto realPlayerNear(CCharEntity* PChar, const position_t& at) -> bool
-{
-    if (PChar->loc.zone == nullptr)
-    {
-        return false;
-    }
-    bool near = false;
-    PChar->loc.zone->ForEachChar([&](CCharEntity* POther) {
-        if (near || POther == nullptr || POther->id == PChar->id || isPoolChar(POther->id) || POther->isDead() || POther->status != xi::Status::Normal)
-        {
-            return;
-        }
-        if (distance(POther->loc.p, at) <= kPlayerGap)
-        {
-            near = true;
-        }
-    });
-    return near;
+    errand::dropSide(bot, packets, tick, "hourglass", false);
 }
 
 auto resolveNpc(HourglassTrip& trip, CCharEntity* PChar) -> bool
 {
-    if (trip.looked && trip.lookedZone == PChar->getZone())
-    {
-        return trip.npcId != 0;
-    }
-    trip.looked     = true;
-    trip.lookedZone = PChar->getZone();
-    trip.npcId      = 0;
-    trip.targid     = 0;
-    auto* PNpc      = dynamic_cast<CNpcEntity*>(zoneutils::GetEntity(trip.npc, TYPE_NPC));
-    if (PNpc == nullptr || PNpc->loc.zone == nullptr || PNpc->getZone() != PChar->getZone() || PNpc->PAI == nullptr || !PNpc->PAI->IsSpawned() ||
-        PNpc->status != xi::Status::Normal || PNpc->contentDisabled())
-    {
-        return false;
-    }
-    trip.npcId  = PNpc->id;
-    trip.targid = PNpc->targid;
-    trip.at     = PNpc->loc.p; // the live spot, so the 6 yalm talk and trade check is against the NPC
-    return true;
-}
-
-void sendTalk(Bot& bot, PacketSystem& packets, const uint32 id, const uint16 targid)
-{
-    auto  packet     = makePacket<GP_CLI_COMMAND_ACTION>();
-    auto* action     = packet->as<GP_CLI_COMMAND_ACTION>();
-    action->UniqueNo = id;
-    action->ActIndex = targid;
-    action->ActionID = GP_CLI_COMMAND_ACTION_ACTIONID::Talk;
-    send(bot, packets, *packet);
+    return errand::resolveNpc(PChar, trip.npc, trip.npcId, trip.targid, trip.at, trip.looked, trip.lookedZone, false);
 }
 
 void sendGil(Bot& bot, PacketSystem& packets, const uint32 id, const uint16 targid, const uint32 gil)
@@ -398,20 +306,6 @@ void sendGil(Bot& bot, PacketSystem& packets, const uint32 id, const uint16 targ
     }
     trade->ItemNumTbl[0]           = gil;
     trade->PropertyItemIndexTbl[0] = 0;
-    send(bot, packets, *packet);
-}
-
-void endCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option)
-{
-    const auto* PTarget = PChar->currentEvent != nullptr ? PChar->currentEvent->targetEntity : nullptr;
-    auto        packet  = makePacket<GP_CLI_COMMAND_EVENTEND>();
-    auto*       end     = packet->as<GP_CLI_COMMAND_EVENTEND>();
-    end->UniqueNo       = PTarget != nullptr ? PTarget->id : PChar->id;
-    end->ActIndex       = PTarget != nullptr ? PTarget->targid : PChar->targid;
-    end->EndPara        = option;
-    end->Mode           = static_cast<uint16_t>(GP_CLI_COMMAND_EVENTEND_MODE::End);
-    end->EventNum       = static_cast<uint16_t>(PChar->getZone());
-    end->EventPara      = static_cast<uint16_t>(PChar->currentEvent->eventId);
     send(bot, packets, *packet);
 }
 
