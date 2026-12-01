@@ -771,6 +771,58 @@ void resetWarp(Walk& walk)
     walk.warp.at = static_cast<std::size_t>(-1);
 }
 
+// What a hop change clears. announced, refusals, and backing always go.
+// The other fields are only cleared by the copies that cleared them.
+struct HopClear
+{
+    bool zeroAt{};
+    bool mesh{};
+    bool search{};
+    bool touch{};
+    bool warp{};
+    bool ride{};
+};
+
+void resetHop(Walk& walk, const HopClear clear)
+{
+    if (clear.zeroAt)
+    {
+        walk.at = 0;
+    }
+    walk.announced = false;
+    walk.refusals  = 0;
+    walk.backing   = false;
+    if (clear.mesh)
+    {
+        walk.meshSet = false;
+    }
+    if (clear.search)
+    {
+        walk.search.reset();
+    }
+    if (clear.touch)
+    {
+        resetTouch(walk);
+    }
+    if (clear.warp)
+    {
+        resetWarp(walk);
+    }
+    if (clear.ride)
+    {
+        walk.ride = RideRun{};
+    }
+}
+
+// The next hop in the list. zeroAt is ignored: at moves forward by one.
+void advanceHop(Walk& walk, const HopClear clear)
+{
+    ++walk.at;
+    HopClear step = clear;
+    step.zeroAt   = false;
+    resetHop(walk, step);
+}
+
 auto hopPoint(const Planned& hop) -> position_t
 {
     if (hop.kind == HopKind::Line && hop.line < gEdges.size())
@@ -811,7 +863,6 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
         }
     }
     walk.hadFailure = false;
-    walk.meshSet    = false;
     walk.hops       = std::move(hops);
     // A stuck replan and a refusal both call installHops again. Count the ride once per walk.
     bool hasRide = false;
@@ -828,18 +879,12 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
         ++gRidesPlanned;
         walk.rideCounted = true;
     }
-    walk.at         = 0;
-    walk.announced  = false;
-    walk.refusals   = 0;
-    walk.backing    = false;
+    resetHop(walk, HopClear{ .zeroAt = true, .mesh = true, .search = true, .touch = true, .warp = true });
     // A stuck replan keeps the clock. A homepoint clears it before the new search.
     if (walk.started == timer::time_point{})
     {
         walk.started = tick;
     }
-    walk.search.reset();
-    resetTouch(walk);
-    resetWarp(walk);
     return PlanResult::Ready;
 }
 
@@ -990,29 +1035,28 @@ auto chainOf(const Search& search, uint16 node) -> std::vector<Planned>
     return rev;
 }
 
-// The hop that entered the goal is a crystal, a guide, or Warp. A player who has it uses that, not the boat.
-auto chainLandsByWarp(const Search& search, const uint16 node) -> bool
+// The link recorded on this node. Null when the hop is a zone line, a gap (via == -1),
+// or the index is past the table. The caller has already rejected a node past the search width.
+// The pointer is into search.links. Do not push links while holding it.
+auto linkOn(const Search& search, const uint16 node) -> const WarpLink*
 {
-    if (node >= search.width)
-    {
-        return false;
-    }
     const auto via = search.via[node];
     if (via > -2)
     {
-        return false;
+        return nullptr;
     }
     const auto li = static_cast<std::size_t>(-via - 2);
     if (li >= search.links.size())
     {
-        return false;
+        return nullptr;
     }
-    const auto kind = search.links[li].kind;
-    return kind == HopKind::Home || kind == HopKind::Guide || kind == HopKind::Spell;
+    return &search.links[li];
 }
 
-// A homepoint, guide, or Warp anywhere on the way in, not only the hop that enters the goal.
-auto chainHasWarp(const Search& search, const uint16 node) -> bool
+// Walk back from node toward start, at most 64 hops. fn(at) sees the node before prev.
+// True from fn stops the walk and returns true. A node past the search width returns false.
+template <typename Fn>
+auto walkChain(const Search& search, const uint16 node, Fn&& fn) -> bool
 {
     auto at = node;
     for (int n = 0; n < 64 && at != search.start; ++n)
@@ -1021,22 +1065,46 @@ auto chainHasWarp(const Search& search, const uint16 node) -> bool
         {
             return false;
         }
-        const auto via = search.via[at];
-        if (via <= -2)
+        if (fn(at))
         {
-            const auto li = static_cast<std::size_t>(-via - 2);
-            if (li < search.links.size())
-            {
-                const auto kind = search.links[li].kind;
-                if (kind == HopKind::Home || kind == HopKind::Guide || kind == HopKind::Spell)
-                {
-                    return true;
-                }
-            }
+            return true;
         }
         at = search.prev[at];
     }
     return false;
+}
+
+// Each warp-style hop on the way back. A zone line, a gap, or a bad index is skipped.
+template <typename Fn>
+auto forEachLink(const Search& search, const uint16 node, Fn&& fn) -> bool
+{
+    return walkChain(search, node, [&](const uint16 at) {
+        const auto* link = linkOn(search, at);
+        return link != nullptr && fn(*link);
+    });
+}
+
+auto warpKind(const HopKind kind) -> bool
+{
+    return kind == HopKind::Home || kind == HopKind::Guide || kind == HopKind::Spell;
+}
+
+// The hop that entered the goal is a crystal, a guide, or Warp. A player who has it uses that, not the boat.
+// This is that one hop, not the walk back: a line into the goal is not a warp even if an earlier hop was.
+auto chainLandsByWarp(const Search& search, const uint16 node) -> bool
+{
+    if (node >= search.width)
+    {
+        return false;
+    }
+    const auto* link = linkOn(search, node);
+    return link != nullptr && warpKind(link->kind);
+}
+
+// A homepoint, guide, or Warp anywhere on the way in, not only the hop that enters the goal.
+auto chainHasWarp(const Search& search, const uint16 node) -> bool
+{
+    return forEachLink(search, node, [](const WarpLink& link) { return warpKind(link.kind); });
 }
 
 // Walk to the dock, then the ship. Empty when that boarding was not recorded.
@@ -1416,15 +1484,7 @@ auto replan(const uint32 id, const std::string_view name, const position_t& at, 
     walk.failedKind = kind;
     walk.failedAt   = at;
     walk.hops.clear();
-    walk.at        = 0;
-    walk.announced = false;
-    walk.refusals  = 0;
-    walk.backing   = false;
-    walk.meshSet   = false;
-    walk.search.reset();
-    resetTouch(walk);
-    resetWarp(walk);
-    walk.ride = RideRun{};
+    resetHop(walk, HopClear{ .zeroAt = true, .mesh = true, .search = true, .touch = true, .warp = true, .ride = true });
     ShowInfoFmt("bots: {} route replanned", name);
     return RouteMove::Moving;
 }
@@ -2134,6 +2194,63 @@ auto guidePos(const GuideRow& row) -> position_t
     return at;
 }
 
+// One live crystal in this zone, in table order. Index 122 and a dead landing are not origins.
+struct CrystalPick
+{
+    uint8          index{};
+    uint8          local{};
+    position_t     at{};
+    const HomeDef* def{};
+};
+
+auto crystalsIn(const uint16 zone) -> std::vector<CrystalPick>
+{
+    std::vector<CrystalPick> origins;
+    for (const auto& row : kCrystals)
+    {
+        if (row.zone != zone || row.index >= 122)
+        {
+            continue;
+        }
+        const auto& def = kHome[row.index];
+        if (def.live == 0)
+        {
+            continue;
+        }
+        origins.push_back(CrystalPick{ row.index, row.local, homePos(def), &def });
+    }
+    return origins;
+}
+
+auto homeLink(const uint8 index, const uint8 local, const uint32 gil, const uint16 fromZone, const HomeDef& dest, const position_t& standAt) -> WarpLink
+{
+    WarpLink link;
+    link.kind   = HopKind::Home;
+    link.index  = index;
+    link.local  = local;
+    link.gil    = gil;
+    link.option = kHomeTeleport | (static_cast<uint32>(index) << 16);
+    link.from   = static_cast<xi::ZoneId>(fromZone);
+    link.to     = static_cast<xi::ZoneId>(dest.zone);
+    link.stand  = standAt;
+    link.land   = homePos(dest);
+    return link;
+}
+
+auto guideLink(const uint8 menu, const uint32 gil, const uint16 fromZone, const GuideRow& dest, const position_t& standAt) -> WarpLink
+{
+    WarpLink link;
+    link.kind   = HopKind::Guide;
+    link.menu   = menu;
+    link.gil    = gil;
+    link.option = kGuideTeleport | (static_cast<uint32>(menu) << 16);
+    link.from   = static_cast<xi::ZoneId>(fromZone);
+    link.to     = static_cast<xi::ZoneId>(dest.zone);
+    link.stand  = standAt;
+    link.land   = guidePos(dest);
+    return link;
+}
+
 // The same pay the home point and survival guide scripts use. Commit writes the inventory row.
 auto payMenuGil(CCharEntity* PChar, const uint32 gil) -> bool
 {
@@ -2261,27 +2378,8 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
 
     if (homeWarpOpen())
     {
-        struct Origin
-        {
-            uint8         index{};
-            uint8         local{};
-            position_t    at{};
-            const HomeDef* def{};
-        };
-        std::vector<Origin> origins;
-        for (const auto& row : kCrystals)
-        {
-            if (row.zone != zone || row.index >= 122)
-            {
-                continue;
-            }
-            const auto& def = kHome[row.index];
-            if (def.live == 0)
-            {
-                continue;
-            }
-            origins.push_back(Origin{ row.index, row.local, homePos(def), &def });
-        }
+        // Shorter walk wins. The same walk keeps the cheaper crystal. nearerWarp ranks by cost only.
+        const auto origins = crystalsIn(zone);
         if (!origins.empty())
         {
             const auto* access = PChar->teleport.homepoint.access;
@@ -2300,9 +2398,9 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
                 {
                     continue;
                 }
-                const Origin* best     = nullptr;
-                float         bestWalk = std::numeric_limits<float>::infinity();
-                uint32        bestGil  = 0;
+                const CrystalPick* best     = nullptr;
+                float              bestWalk = std::numeric_limits<float>::infinity();
+                uint32             bestGil  = 0;
                 for (const auto& origin : origins)
                 {
                     const auto cost = homeCost(*origin.def, dest, rhyme);
@@ -2323,17 +2421,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
                 {
                     continue;
                 }
-                WarpLink link;
-                link.kind   = HopKind::Home;
-                link.index  = index;
-                link.local  = best->local;
-                link.gil    = bestGil;
-                link.option = kHomeTeleport | (static_cast<uint32>(index) << 16);
-                link.from   = static_cast<xi::ZoneId>(zone);
-                link.to     = static_cast<xi::ZoneId>(dest.zone);
-                link.stand  = best->at;
-                link.land   = homePos(dest);
-                offerWarp(search, zone, std::move(link), bestWalk + kZoneSeconds, cap, tie);
+                offerWarp(search, zone, homeLink(index, best->local, bestGil, zone, dest, best->at), bestWalk + kZoneSeconds, cap, tie);
             }
         }
     }
@@ -2343,9 +2431,9 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
         const auto cost = guideCost(rhyme);
         if (gil >= cost)
         {
-            const auto* access = PChar->teleport.survival.access;
-            const auto  stand  = guidePos(*here);
-            const auto  walk   = walkSeconds(PChar, search.entry[zone], stand);
+            const auto* access  = PChar->teleport.survival.access;
+            const auto  standAt = guidePos(*here);
+            const auto  walk    = walkSeconds(PChar, search.entry[zone], standAt);
             for (const auto& dest : kGuides)
             {
                 if (dest.zone == zone || dest.menu > 97)
@@ -2364,16 +2452,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
                 {
                     continue;
                 }
-                WarpLink link;
-                link.kind   = HopKind::Guide;
-                link.menu   = dest.menu;
-                link.gil    = cost;
-                link.option = kGuideTeleport | (static_cast<uint32>(dest.menu) << 16);
-                link.from   = static_cast<xi::ZoneId>(zone);
-                link.to     = static_cast<xi::ZoneId>(dest.zone);
-                link.stand  = stand;
-                link.land   = guidePos(dest);
-                offerWarp(search, zone, std::move(link), walk + kZoneSeconds, cap, tie);
+                offerWarp(search, zone, guideLink(dest.menu, cost, zone, dest, standAt), walk + kZoneSeconds, cap, tie);
             }
         }
     }
@@ -2733,29 +2812,9 @@ auto deckWaitLimit(const uint16 zone) -> std::chrono::seconds
 
 auto chainHasService(const Search& search, const uint16 node) -> bool
 {
-    auto at = node;
-    for (int n = 0; n < 64 && at != search.start; ++n)
-    {
-        if (at >= search.width)
-        {
-            return false;
-        }
-        const auto via = search.via[at];
-        if (via <= -2)
-        {
-            const auto li = static_cast<std::size_t>(-via - 2);
-            if (li < search.links.size())
-            {
-                const auto kind = search.links[li].kind;
-                if (kind == HopKind::Ride || kind == HopKind::Exit)
-                {
-                    return true;
-                }
-            }
-        }
-        at = search.prev[at];
-    }
-    return false;
+    return forEachLink(search, node, [](const WarpLink& link) {
+        return link.kind == HopKind::Ride || link.kind == HopKind::Exit;
+    });
 }
 
 auto placed(const float x, const float y, const float z) -> position_t
@@ -2771,29 +2830,14 @@ auto placed(const float x, const float y, const float z) -> position_t
 auto chainSpentTicket(const Search& search, const uint16 node, const RideNeed need) -> bool
 {
     const auto key = ticketKey(need);
-    auto       at  = node;
-    for (int n = 0; n < 64 && at != search.start; ++n)
-    {
-        if (at >= search.width)
+    return forEachLink(search, node, [&](const WarpLink& link) {
+        if (link.kind != HopKind::Ride || link.gil != 0)
         {
             return false;
         }
-        const auto via = search.via[at];
-        if (via <= -2)
-        {
-            const auto li = static_cast<std::size_t>(-via - 2);
-            if (li < search.links.size() && search.links[li].kind == HopKind::Ride && search.links[li].gil == 0)
-            {
-                const auto index = search.links[li].index;
-                if (index < std::size(kRides) && kRides[index].gil > 0 && ticketKey(kRides[index].need) == key)
-                {
-                    return true;
-                }
-            }
-        }
-        at = search.prev[at];
-    }
-    return false;
+        const auto index = link.index;
+        return index < std::size(kRides) && kRides[index].gil > 0 && ticketKey(kRides[index].need) == key;
+    });
 }
 
 // A ship or an exit stays on the layer it left, so the rest of the route can still walk.
@@ -3145,31 +3189,29 @@ struct MeshPick
     position_t point{};
 };
 
-// The nearest navmesh point still inside talk range. None when standing there could not open the guide.
-// Later when the query was deferred, so the caller retries instead of marking the guide missed.
-auto guideStand(CZone* zone, const position_t& npc) -> MeshPick
+auto asMeshPick(const MeshSnap& snap) -> MeshPick
 {
-    if (!charsPosOk(npc))
-    {
-        return {};
-    }
-    auto* mesh = zone != nullptr ? zone->navMesh() : nullptr;
-    if (mesh == nullptr || mesh->validPosition(npc))
-    {
-        return { MeshTake::Point, npc };
-    }
-    const auto near = navClosest(mesh, npc);
-    if (near.later)
+    if (snap.take == MeshSnapTake::Later)
     {
         return { MeshTake::Later, {} };
     }
-    if (!near.point || !charsPosOk(*near.point) || distance(*near.point, npc, true) > (kCrowd - 1.0f) || std::fabs(near.point->y - npc.y) > 8.0f)
+    if (snap.take != MeshSnapTake::Point)
     {
         return {};
     }
-    auto at     = *near.point;
-    at.rotation = npc.rotation;
-    return { MeshTake::Point, at };
+    return { MeshTake::Point, snap.point };
+}
+
+// The nearest navmesh point still inside talk range. None when standing there could not open the guide.
+// Later when the query was deferred, so the caller retries instead of marking the guide missed.
+// The floor gap is 8. The flat reach is one yalm inside the talk range.
+auto guideStand(CZone* zone, const position_t& npc) -> MeshPick
+{
+    return asMeshPick(snapToMesh(zone, npc, MeshSnapOpt{
+        .maxFlat = kCrowd - 1.0f,
+        .maxY    = 8.0f,
+        .flat    = true,
+    }));
 }
 
 // True while this tick belongs to the detour. A give-up or a missed menu returns false and the hop continues.
@@ -3370,6 +3412,28 @@ void sendWarpMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uin
     send(bot, packets, *packet);
 }
 
+// before is the gil counted before the script, or before payMenuGil. A spell ignores it.
+void logWarpPaid(CCharEntity* PChar, const WarpLink& link, const uint32 before)
+{
+    if (link.kind == HopKind::Home || link.kind == HopKind::Guide)
+    {
+        const auto now  = gilOf(PChar);
+        const auto paid = before >= now ? before - now : 0u;
+        if (link.kind == HopKind::Home)
+        {
+            ShowInfoFmt("bots: {} warps by home point {} to {} for {} gil", PChar->getName(), link.index, zoneLabel(link.to), paid);
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} warps by survival guide to {} for {} gil", PChar->getName(), zoneLabel(link.to), paid);
+        }
+    }
+    else if (link.kind == HopKind::Spell)
+    {
+        ShowInfoFmt("bots: {} casts {}", PChar->getName(), link.spell == static_cast<uint16>(SpellID::Warp_II) ? "warp II" : "warp");
+    }
+}
+
 // The gil is what the script took, not the estimate. A changed death homepoint is the stage 2 failure line.
 void noteWarp(CCharEntity* PChar, Walk& walk, const WarpLink& link)
 {
@@ -3384,22 +3448,7 @@ void noteWarp(CCharEntity* PChar, Walk& walk, const WarpLink& link)
         return;
     }
     walk.warp.noted = true;
-    if (link.kind == HopKind::Home)
-    {
-        const auto now  = gilOf(PChar);
-        const auto paid = walk.warp.gilBefore >= now ? walk.warp.gilBefore - now : 0u;
-        ShowInfoFmt("bots: {} warps by home point {} to {} for {} gil", PChar->getName(), link.index, zoneLabel(link.to), paid);
-    }
-    else if (link.kind == HopKind::Guide)
-    {
-        const auto now  = gilOf(PChar);
-        const auto paid = walk.warp.gilBefore >= now ? walk.warp.gilBefore - now : 0u;
-        ShowInfoFmt("bots: {} warps by survival guide to {} for {} gil", PChar->getName(), zoneLabel(link.to), paid);
-    }
-    else if (link.kind == HopKind::Spell)
-    {
-        ShowInfoFmt("bots: {} casts {}", PChar->getName(), link.spell == static_cast<uint16>(SpellID::Warp_II) ? "warp II" : "warp");
-    }
+    logWarpPaid(PChar, link, walk.warp.gilBefore);
     if (!sameHome(walk.warp.home, PChar->profile.home_point))
     {
         ShowInfoFmt("bots: {} home point changed", PChar->getName());
@@ -3411,20 +3460,12 @@ void dropPaidPlan(Walk& walk, const std::string_view why = "plan dropped")
     const auto who = walk.routeBot != nullptr ? std::string_view(walk.routeBot->name) : std::string_view("?");
     noteUnboardedRide(walk, who, why);
     walk.hops.clear();
-    walk.at         = 0;
-    walk.announced  = false;
-    walk.refusals   = 0;
-    walk.backing     = false;
+    resetHop(walk, HopClear{ .zeroAt = true, .mesh = true, .search = true, .touch = true, .warp = true, .ride = true });
     walk.started      = {};
     walk.dockApproach = {};
     walk.rideCounted  = false;
-    walk.replanned   = false;
-    walk.hadFailure  = false;
-    walk.meshSet     = false;
-    walk.search.reset();
-    resetTouch(walk);
-    resetWarp(walk);
-    walk.ride = RideRun{};
+    walk.replanned    = false;
+    walk.hadFailure   = false;
 }
 
 auto spotSet(const position_t& at) -> bool
@@ -3565,7 +3606,9 @@ auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
 
     if (homeWarpOpen())
     {
-        const auto* access = PChar->teleport.homepoint.access;
+        // Cheapest crystal wins. Walk time is not a tie-break here; considerWarps uses it.
+        const auto  origins = crystalsIn(zone);
+        const auto* access  = PChar->teleport.homepoint.access;
         for (uint8 index = 0; index < 122; ++index)
         {
             const auto& dest = kHome[index];
@@ -3579,15 +3622,11 @@ auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
             {
                 continue;
             }
-            const CrystalRow* origin = nullptr;
-            uint32            cost   = 0;
-            for (const auto& row : kCrystals)
+            const CrystalPick* origin = nullptr;
+            uint32             cost   = 0;
+            for (const auto& row : origins)
             {
-                if (row.zone != zone || row.index >= 122 || kHome[row.index].live == 0)
-                {
-                    continue;
-                }
-                const auto pay = homeCost(kHome[row.index], dest, rhyme);
+                const auto pay = homeCost(*row.def, dest, rhyme);
                 if (gil < pay)
                 {
                     continue;
@@ -3603,17 +3642,7 @@ auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
             {
                 continue;
             }
-            WarpLink link;
-            link.kind   = HopKind::Home;
-            link.index  = index;
-            link.local  = origin->local;
-            link.gil    = cost;
-            link.option = kHomeTeleport | (static_cast<uint32>(index) << 16);
-            link.from   = static_cast<xi::ZoneId>(zone);
-            link.to     = to;
-            link.stand  = homePos(kHome[origin->index]);
-            link.land   = homePos(dest);
-            keep(std::move(link), rank);
+            keep(homeLink(index, origin->local, cost, zone, dest, origin->at), rank);
         }
     }
 
@@ -3635,16 +3664,7 @@ auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
                 {
                     continue;
                 }
-                WarpLink link;
-                link.kind   = HopKind::Guide;
-                link.menu   = dest.menu;
-                link.gil    = cost;
-                link.option = kGuideTeleport | (static_cast<uint32>(dest.menu) << 16);
-                link.from   = static_cast<xi::ZoneId>(zone);
-                link.to     = to;
-                link.stand  = guidePos(*here);
-                link.land   = guidePos(dest);
-                keep(std::move(link), rank);
+                keep(guideLink(dest.menu, cost, zone, dest, guidePos(*here)), rank);
             }
         }
     }
@@ -3851,6 +3871,39 @@ auto leaveAfterStuck(Walk& walk, CCharEntity* PChar, const std::string_view reas
     return RouteMove::Zoning;
 }
 
+// A citizen, party, or free-time trip never finishes by teleport. The walk fails and they try again later.
+// A follow to a real player does: the zone-line walk already failed, and standing is the bug.
+// doFallback also enters when the count reaches 3. This sets rest, after the closed-trip check.
+// routeToZone calls it only once rest is already set, and its gap reason is "no path".
+auto restOfTrip(Walk& walk, CCharEntity* PChar, Fallback& fb, const std::string_view reason) -> RouteMove
+{
+    if (closedTrip(walk.tripWhat) && !realFollow(walk))
+    {
+        return failRoute(PChar->id, PChar->getName(), "no path");
+    }
+    fb.rest = true;
+    const auto from    = PChar->getZone();
+    const auto elapsed = stallSeconds(walk);
+    if (!spotSet(walk.goalAt))
+    {
+        if (!fb.restLogged)
+        {
+            fb.restLogged = true;
+            noteWalkGap(from, walk.goal, reason);
+        }
+        return failRoute(PChar->id, PChar->getName(), "no path");
+    }
+    if (!fb.restLogged)
+    {
+        fb.restLogged = true;
+        noteWalkGap(from, walk.goal, reason);
+        ShowInfoFmt("bots: {} walk fallback instant {} -> {} (rest of trip, {}s)", PChar->getName(), zoneLabel(from), zoneLabel(walk.goal), elapsed);
+    }
+    walk.fallbackWarp = false;
+    dropPaidPlan(walk);
+    return travelHop(walk, PChar, walk.goal, walk.goalAt);
+}
+
 auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> RouteMove
 {
     if (PChar == nullptr)
@@ -3862,31 +3915,7 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
     const auto elapsed = stallSeconds(walk);
     if (fb.rest || fb.count >= 3)
     {
-        // A citizen, party, or free-time trip never finishes by teleport. The warp attempt below is a real menu or spell.
-        // A follow to a real player does: the zone-line walk already failed, and standing is the bug.
-        if (closedTrip(walk.tripWhat) && !realFollow(walk))
-        {
-            return failRoute(PChar->id, PChar->getName(), "no path");
-        }
-        fb.rest = true;
-        if (!spotSet(walk.goalAt))
-        {
-            if (!fb.restLogged)
-            {
-                fb.restLogged = true;
-                noteWalkGap(from, walk.goal, reason);
-            }
-            return failRoute(PChar->id, PChar->getName(), "no path");
-        }
-        if (!fb.restLogged)
-        {
-            fb.restLogged = true;
-            noteWalkGap(from, walk.goal, reason);
-            ShowInfoFmt("bots: {} walk fallback instant {} -> {} (rest of trip, {}s)", PChar->getName(), zoneLabel(from), zoneLabel(walk.goal), elapsed);
-        }
-        walk.fallbackWarp = false;
-        dropPaidPlan(walk);
-        return travelHop(walk, PChar, walk.goal, walk.goalAt);
+        return restOfTrip(walk, PChar, fb, reason);
     }
 
     if (auto link = nearerWarp(walk, PChar))
@@ -4226,7 +4255,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
         disarmTeleport(PChar);
         if (!walk.warp.noted)
         {
-            ShowInfoFmt("bots: {} casts {}", PChar->getName(), link.spell == static_cast<uint16>(SpellID::Warp_II) ? "warp II" : "warp");
+            logWarpPaid(PChar, link, 0);
             walk.warp.noted = true;
         }
         const auto step = finishCampHandoff(walk, PChar, walk.goalAt);
@@ -4387,17 +4416,9 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
             {
                 ShowInfoFmt("bots: {} could not pay {} gil for the warp", PChar->getName(), link.gil);
             }
-            else if (link.kind == HopKind::Home)
+            else
             {
-                const auto now  = gilOf(PChar);
-                const auto paid = before >= now ? before - now : 0u;
-                ShowInfoFmt("bots: {} warps by home point {} to {} for {} gil", PChar->getName(), link.index, zoneLabel(link.to), paid);
-            }
-            else if (link.kind == HopKind::Guide)
-            {
-                const auto now  = gilOf(PChar);
-                const auto paid = before >= now ? before - now : 0u;
-                ShowInfoFmt("bots: {} warps by survival guide to {} for {} gil", PChar->getName(), zoneLabel(link.to), paid);
+                logWarpPaid(PChar, link, before);
             }
         }
         if (step == RouteMove::Holding)
@@ -4453,27 +4474,11 @@ constexpr float kMeshGap = 8.0f;
 
 auto lineMeshPoint(CZone* zone, const position_t& origin) -> MeshPick
 {
-    if (!charsPosOk(origin))
-    {
-        return {};
-    }
-    auto* mesh = zone != nullptr ? zone->navMesh() : nullptr;
-    if (mesh == nullptr || mesh->validPosition(origin))
-    {
-        return { MeshTake::Point, origin };
-    }
-    const auto near = navClosest(mesh, origin);
-    if (near.later)
-    {
-        return { MeshTake::Later, {} };
-    }
-    if (!near.point || !charsPosOk(*near.point) || distance(*near.point, origin, true) > kLineRange || std::fabs(near.point->y - origin.y) > kMeshGap)
-    {
-        return {};
-    }
-    auto snapped     = *near.point;
-    snapped.rotation = origin.rotation;
-    return { MeshTake::Point, snapped };
+    return asMeshPick(snapToMesh(zone, origin, MeshSnapOpt{
+        .maxFlat = kLineRange,
+        .maxY    = kMeshGap,
+        .flat    = true,
+    }));
 }
 
 // The stand the walker aims at. A mesh point on another floor (a cliff the 1-yalm probe still calls
@@ -4582,10 +4587,7 @@ void adoptLine(Walk& walk, CCharEntity* PChar, const uint32 index)
         return;
     }
     walk.hops[walk.at].line = index;
-    walk.announced          = false;
-    walk.refusals           = 0;
-    walk.backing            = false;
-    walk.meshSet            = false;
+    resetHop(walk, HopClear{ .mesh = true });
     clearStuck(PChar->id);
     const auto& edge = gEdges[index];
     if (routeNoted(PChar->id, 'n', index))
@@ -4625,13 +4627,8 @@ auto installEscape(Walk& walk, CCharEntity* PChar) -> bool
     hop.line = *next;
     walk.hops.clear();
     walk.hops.push_back(hop);
-    walk.at        = 0;
-    walk.announced = false;
-    walk.refusals  = 0;
-    walk.backing   = false;
-    walk.meshSet   = false;
-    walk.escaped   = true;
-    walk.search.reset();
+    resetHop(walk, HopClear{ .zeroAt = true, .mesh = true, .search = true });
+    walk.escaped = true;
     if (routeNoted(PChar->id, 'o', static_cast<uint32>(edge.from)))
     {
         ShowInfoFmt("bots: {} route out of {} toward {} (no line to the goal)", PChar->getName(), zoneLabel(edge.from), zoneLabel(edge.to));
@@ -5435,48 +5432,18 @@ auto outpostFeeOf(const CCharEntity* PChar, const Outpost& row) -> uint32
 
 auto chainHasKind(const Search& search, uint16 node, const HopKind kind) -> bool
 {
-    auto at = node;
-    for (int n = 0; n < 64 && at != search.start; ++n)
-    {
-        if (at >= search.width)
-        {
-            return false;
-        }
-        const auto via = search.via[at];
-        if (via <= -2)
-        {
-            const auto li = static_cast<std::size_t>(-via - 2);
-            if (li < search.links.size() && search.links[li].kind == kind)
-            {
-                return true;
-            }
-        }
-        at = search.prev[at];
-    }
-    return false;
+    return forEachLink(search, node, [kind](const WarpLink& link) { return link.kind == kind; });
 }
 
 // A stay rental is a mounted child, not a link. Either one means this chain already rented.
+// The second walk looks at the parent: the rental flag sits on the node the mounted line leaves.
 auto chainRode(const Search& search, const uint16 node) -> bool
 {
     if (chainHasKind(search, node, HopKind::Chocobo) || nodeMounted(search, node))
     {
         return true;
     }
-    auto at = node;
-    for (int n = 0; n < 64 && at != search.start; ++n)
-    {
-        if (at >= search.width)
-        {
-            return false;
-        }
-        at = search.prev[at];
-        if (nodeMounted(search, at))
-        {
-            return true;
-        }
-    }
-    return false;
+    return walkChain(search, node, [&](const uint16 at) { return nodeMounted(search, search.prev[at]); });
 }
 
 auto pickStable(const CCharEntity* PChar, const uint16 zone) -> const Stable*
@@ -7065,30 +7032,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     }
     if (const auto it = gFallback.find(PChar->id); it != gFallback.end() && it->second.rest)
     {
-        // A citizen, party, or free-time trip does not take the instant hop. The walk fails and they try again later.
-        // A follow to a real player does take it. Standing on the closed hold is how the walk never started.
-        if (closedTrip(walk.tripWhat) && !realFollow(walk))
-        {
-            return failRoute(PChar->id, PChar->getName(), "no path");
-        }
-        if (!spotSet(walk.goalAt))
-        {
-            if (!it->second.restLogged)
-            {
-                it->second.restLogged = true;
-                noteWalkGap(PChar->getZone(), walk.goal, "no path");
-            }
-            return failRoute(PChar->id, PChar->getName(), "no path");
-        }
-        if (!it->second.restLogged)
-        {
-            it->second.restLogged = true;
-            noteWalkGap(PChar->getZone(), walk.goal, "no path");
-            ShowInfoFmt("bots: {} walk fallback instant {} -> {} (rest of trip, {}s)", PChar->getName(), zoneLabel(PChar->getZone()), zoneLabel(walk.goal), stallSeconds(walk));
-        }
-        walk.fallbackWarp = false;
-        dropPaidPlan(walk);
-        return travelHop(walk, PChar, walk.goal, walk.goalAt);
+        return restOfTrip(walk, PChar, it->second, "no path");
     }
     // Already in a [S] zone, and the goal is not. There is no present-day line out, so leave by warp or one hop.
     if (moveFallbackSeconds() > 0 && pastZone(PChar->getZone()) && !pastZone(walk.goal) && !walk.pastOut && !walk.fallbackWarp)
@@ -7209,13 +7153,9 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 {
                     ShowInfoFmt("bots: {} lands in {}", PChar->getName(), zoneLabel(PChar->getZone()));
                 }
-                ++walk.at;
-                walk.announced = false;
-                walk.refusals  = 0;
-                walk.backing   = false;
-                walk.ride      = RideRun{};
+                advanceHop(walk, HopClear{ .ride = true });
                 // The voyage is not the next walk's clock. Restart it so the cap does not fire for the walk already done.
-                walk.started   = tick;
+                walk.started = tick;
                 continue;
             }
             return runService(walk, PChar, bot, packets, planned, tick);
@@ -7228,13 +7168,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             if (there)
             {
                 noteServiceLand(PChar, planned);
-                ++walk.at;
-                walk.announced = false;
-                walk.refusals  = 0;
-                walk.backing   = false;
-                walk.ride      = RideRun{};
-                walk.started   = {};
-                resetWarp(walk);
+                advanceHop(walk, HopClear{ .warp = true, .ride = true });
+                walk.started = {};
                 continue;
             }
             if (PChar->getZone() != link.from)
@@ -7261,11 +7196,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                     beginSearch(walk, PChar);
                     return RouteMove::Moving;
                 }
-                ++walk.at;
-                walk.announced = false;
-                walk.refusals  = 0;
-                walk.backing   = false;
-                resetWarp(walk);
+                advanceHop(walk, HopClear{ .warp = true });
                 continue;
             }
             if (PChar->getZone() != link.from)
@@ -7299,10 +7230,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         const Edge hop       = gEdges[lineIndex];
         if (PChar->getZone() == hop.to)
         {
-            ++walk.at;
-            walk.announced = false;
-            walk.refusals  = 0;
-            walk.backing   = false;
+            advanceHop(walk, {});
             continue;
         }
         if (PChar->getZone() != hop.from)
@@ -7537,12 +7465,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     if (walk.escaped)
     {
         walk.hops.clear();
-        walk.at        = 0;
-        walk.announced = false;
-        walk.refusals  = 0;
-        walk.backing   = false;
-        walk.meshSet   = false;
-        walk.search.reset();
+        resetHop(walk, HopClear{ .zeroAt = true, .mesh = true, .search = true });
         beginSearch(walk, PChar);
         return RouteMove::Moving;
     }

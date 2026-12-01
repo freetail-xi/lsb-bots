@@ -56,12 +56,14 @@ auto routeHopUntil(uint32 charId, xi::ZoneId from, xi::ZoneId zone) -> timer::ti
 void clearHopDeny(uint32 charId);
 
 // Walk zone lines from the bot's zone to `zone`. The caller walks the last yards inside that zone.
-// Party callers (pfollow, camp, recruit, starter, party) and free-time labels never finish the rest of the trip with travel.
-// A switch that is off does not call this. There is no instant move on failure.
+// Party callers (pfollow, camp, recruit, starter, party) and free-time labels never finish the rest of the trip with travel,
+// except a follow to a real player. A citizen trip is closed the same way.
+// A switch that is off does not call this. Other trips can take one instant hop when MOVE_FALLBACK_SECONDS is on.
 // bot and packets are set by the mission and hourglass callers so MOVE_TOUCH can talk. Null skips the detour.
 auto routeToZone(CCharEntity* PChar, xi::ZoneId zone, timer::time_point tick, std::string_view what, Bot* bot = nullptr, PacketSystem* packets = nullptr, const position_t& goalAt = {}) -> RouteMove;
 
-// Free-time zone change. MOVE_FREE is on. This does not call travel().
+// Free-time zone change. MOVE_FREE is on.
+// Does not call travel(), except a bot already standing in a past zone: there is no present-day line out, so that one travels.
 // Holding: the plan budget is full, bazaar prices are still clearing, or the swap hold is up.
 // A Dynamis interior is Failed. The caller gives that up. Arrived and Failed drop the fallback count.
 // Arrived means the caller walks the last yards inside the zone.

@@ -44,6 +44,7 @@ class CParty;
 class CItem;
 class CMobEntity;
 class CPathFind;
+class CZone;
 class NavMesh;
 class PacketSystem;
 class XiMesh;
@@ -964,6 +965,39 @@ struct NavClosest
     std::optional<position_t> point{};
 };
 auto navClosest(NavMesh* mesh, const position_t& pos, bool required = false) -> NavClosest;
+
+// A point pulled onto the navmesh. Later: the query waited. None: nothing close enough.
+enum class MeshSnapTake : uint8
+{
+    Point = 0,
+    None,
+    Later,
+};
+
+struct MeshSnap
+{
+    MeshSnapTake take{ MeshSnapTake::None };
+    position_t   point{};
+};
+
+// How a snap differs from the others. maxFlat is the reject distance. maxY is the floor gap.
+// flat: XZ only (a zone line or a guide). limitY false: no floor check (a town point).
+// keepRotation copies the source facing onto the mesh point.
+// acceptValid returns a point the mesh already accepts, without a query. Town still queries.
+// checkIn / checkOut run charsPosOk on the source and on the mesh point.
+struct MeshSnapOpt
+{
+    float maxFlat{};
+    float maxY{};
+    bool  flat{};
+    bool  limitY{ true };
+    bool  keepRotation{ true };
+    bool  acceptValid{ true };
+    bool  checkIn{ true };
+    bool  checkOut{ true };
+};
+
+auto snapToMesh(CZone* zone, const position_t& pos, const MeshSnapOpt& opt) -> MeshSnap;
 
 enum class NavRay : uint8_t
 {
