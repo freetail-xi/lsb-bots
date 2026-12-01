@@ -34,14 +34,39 @@ namespace
 
 constexpr uint16 kColor    = 0xF5A3; // Wanderers
 
-uint32 shellId      = 0;
-uint32 keyShellId   = 0;
-uint32 jpShellId    = 0;
-uint32 windyShellId = 0;
-uint32 haremShellId = 0;
-uint32 sageShellId  = 0; // PLAYER_LS_NAME, while SAGE_BOTS is on. Real players get it from the server module
+uint32 shellId     = 0;
+uint32 sageShellId = 0; // PLAYER_LS_NAME, while SAGE_BOTS is on. Real players get it from the server module
+
+// Index is the cohort id: 1 Keystone, 2 Yamato, 3 Famiglia, 4 Harem. 0 is unused.
+std::array<uint32, 5> cohortShellIds{};
+
+// First worn shell wins when one bot qualifies for more than one. Not cohort-id order.
+constexpr std::array<uint8, 4> kPearlPriority{ 2, 3, 4, 1 };
 
 constexpr uint16 kSageColor = 0xF0F8; // only used if the shell has to be made here; the one-time SQL sets its own
+
+auto shellIdOf(const uint8 id) -> uint32
+{
+    return id < cohortShellIds.size() ? cohortShellIds[id] : 0;
+}
+
+// The group's flag on this bot. The switch is checked by the caller (cohortOn).
+auto botInCohort(const Bot& bot, const uint8 id) -> bool
+{
+    switch (id)
+    {
+        case 1:
+            return bot.keyBot;
+        case 2:
+            return bot.jpBot;
+        case 3:
+            return bot.windyBot;
+        case 4:
+            return bot.haremBot;
+        default:
+            return false;
+    }
+}
 
 // Every other pool character, so the same ones carry Wanderers from one start to the next.
 auto member(const uint32 charId) -> bool
@@ -163,22 +188,6 @@ auto ensureRoom(CCharEntity* PChar, sol::state& lua) -> bool
     return false;
 }
 
-auto realMembers(const uint32 id) -> std::vector<std::string>
-{
-    std::vector<std::string> names;
-    if (auto* PShell = id != 0 ? linkshell::GetLinkshell(id) : nullptr)
-    {
-        for (const auto* PMember : PShell->members)
-        {
-            if (!isPoolChar(PMember->id))
-            {
-                names.push_back(PMember->getName());
-            }
-        }
-    }
-    return names;
-}
-
 // Last ids written to accounts_sessions. A later bind skips the UPDATE when these still match.
 struct SessionShell
 {
@@ -298,11 +307,8 @@ void ensureLinkshell()
     }
 
     // A cohort shell only exists while that group is on. Off, this start does not create it or hand pearls out.
-    keyShellId   = 0;
-    jpShellId    = 0;
-    windyShellId = 0;
-    haremShellId = 0;
-    sageShellId  = 0;
+    cohortShellIds = {};
+    sageShellId    = 0;
     if (sageBotsOn())
     {
         const auto name = playerLsName();
@@ -319,21 +325,9 @@ void ensureLinkshell()
             continue;
         }
         const auto id = openShell(row.shell, row.color);
-        if (row.id == 1)
+        if (row.id >= 1 && row.id < cohortShellIds.size())
         {
-            keyShellId = id;
-        }
-        else if (row.id == 2)
-        {
-            jpShellId = id;
-        }
-        else if (row.id == 3)
-        {
-            windyShellId = id;
-        }
-        else if (row.id == 4)
-        {
-            haremShellId = id;
+            cohortShellIds[row.id] = id;
         }
         if (lettersOnly(row.shell))
         {
@@ -348,65 +342,15 @@ auto offersPearls(const Bot& bot) -> bool
     return PChar != nullptr && wearingId(PChar, shellId);
 }
 
-auto offersKeystone(const Bot& bot) -> bool
+auto offersCohort(const Bot& bot, const uint8 cohort) -> bool
 {
     const auto* PChar = bot.entity();
-    return keyBotsOn() && bot.keyBot && PChar != nullptr && wearingId(PChar, keyShellId);
-}
-
-auto offersYamato(const Bot& bot) -> bool
-{
-    const auto* PChar = bot.entity();
-    return jpBotsOn() && bot.jpBot && PChar != nullptr && wearingId(PChar, jpShellId);
-}
-
-auto offersFamiglia(const Bot& bot) -> bool
-{
-    const auto* PChar = bot.entity();
-    return windyBotsOn() && bot.windyBot && PChar != nullptr && wearingId(PChar, windyShellId);
-}
-
-auto offersHarem(const Bot& bot) -> bool
-{
-    const auto* PChar = bot.entity();
-    return haremOn() && bot.haremBot && PChar != nullptr && wearingId(PChar, haremShellId);
-}
-
-auto wearsKeystone(const CCharEntity* PChar) -> bool
-{
-    return PChar != nullptr && wearingId(PChar, keyShellId);
-}
-
-auto wearsYamato(const CCharEntity* PChar) -> bool
-{
-    return PChar != nullptr && wearingId(PChar, jpShellId);
-}
-
-auto wearsFamiglia(const CCharEntity* PChar) -> bool
-{
-    return PChar != nullptr && wearingId(PChar, windyShellId);
-}
-
-auto wearsHarem(const CCharEntity* PChar) -> bool
-{
-    return PChar != nullptr && wearingId(PChar, haremShellId);
+    return cohortOn(cohort) && botInCohort(bot, cohort) && PChar != nullptr && wearingId(PChar, shellIdOf(cohort));
 }
 
 auto wearsCohortShell(const CCharEntity* PChar, const uint8 cohort) -> bool
 {
-    switch (cohort)
-    {
-        case 1:
-            return wearsKeystone(PChar);
-        case 2:
-            return wearsYamato(PChar);
-        case 3:
-            return wearsFamiglia(PChar);
-        case 4:
-            return wearsHarem(PChar);
-        default:
-            return false;
-    }
+    return PChar != nullptr && wearingId(PChar, shellIdOf(cohort));
 }
 
 // The leader of each endgame shell (Keystone, Yamato, Famiglia, the Harem) also wears the players' shell,
@@ -475,50 +419,27 @@ auto playerShellKind(const CCharEntity* PChar) -> uint8
     return 0;
 }
 
-auto keystoneSecondSlot(const CCharEntity* PChar) -> bool
+auto cohortSecondSlot(const CCharEntity* PChar, const uint8 cohort) -> bool
 {
-    return PChar != nullptr && keyShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == keyShellId;
+    const auto id = shellIdOf(cohort);
+    return PChar != nullptr && id != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == id;
 }
 
-auto yamatoSecondSlot(const CCharEntity* PChar) -> bool
+// Callers only ask whether any real player is in the shell, so this stops at the first one.
+auto cohortHasPlayers(const uint8 cohort) -> bool
 {
-    return PChar != nullptr && jpShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == jpShellId;
-}
-
-auto famigliaSecondSlot(const CCharEntity* PChar) -> bool
-{
-    return PChar != nullptr && windyShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == windyShellId;
-}
-
-auto haremSecondSlot(const CCharEntity* PChar) -> bool
-{
-    return PChar != nullptr && haremShellId != 0 && PChar->PLinkshell2 != nullptr && PChar->PLinkshell2->getID() == haremShellId;
-}
-
-// Real players in the Wanderers linkshell right now, by name.
-auto linkshellPlayers() -> std::vector<std::string>
-{
-    return realMembers(shellId);
-}
-
-auto keystonePlayers() -> std::vector<std::string>
-{
-    return realMembers(keyShellId);
-}
-
-auto yamatoPlayers() -> std::vector<std::string>
-{
-    return realMembers(jpShellId);
-}
-
-auto famigliaPlayers() -> std::vector<std::string>
-{
-    return realMembers(windyShellId);
-}
-
-auto haremPlayers() -> std::vector<std::string>
-{
-    return realMembers(haremShellId);
+    const auto id = cohort == 0 ? shellId : shellIdOf(cohort);
+    if (auto* PShell = id != 0 ? linkshell::GetLinkshell(id) : nullptr)
+    {
+        for (const auto* PMember : PShell->members)
+        {
+            if (!isPoolChar(PMember->id))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
@@ -526,7 +447,8 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     auto* PChar = bot.entity();
     // A zone change has no inventory to take a pearl, and must not burn the 30 second gap.
     // The first tick back in a zone tries again, then SaveCharEquip keeps it across the next zone.
-    if ((shellId == 0 && keyShellId == 0 && jpShellId == 0 && windyShellId == 0 && haremShellId == 0 && sageShellId == 0) || PChar == nullptr || charZoning(PChar))
+    const bool anyCohort = std::ranges::any_of(cohortShellIds, [](const uint32 id) { return id != 0; });
+    if ((shellId == 0 && !anyCohort && sageShellId == 0) || PChar == nullptr || charZoning(PChar))
     {
         return;
     }
@@ -535,11 +457,15 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
         return;
     }
 
-    const auto  wanderers = settings::get<std::string>("bots.LINKSHELL");
-    const auto  keyName   = keyLinkshell();
-    const auto  jpName    = jpLinkshell();
-    const auto  windyName = windyLinkshell();
-    const auto  haremName = haremLinkshell();
+    const auto wanderers = settings::get<std::string>("bots.LINKSHELL");
+    // Same read order as the old named getters: Keystone, Yamato, Famiglia, Harem.
+    std::array<std::string, 5> shellName;
+    std::array<bool, 5>        wantCohort{};
+    for (uint8 id = 1; id <= 4; ++id)
+    {
+        shellName[id]  = cohortShell(id);
+        wantCohort[id] = cohortOn(id) && botInCohort(bot, id) && shellIdOf(id) != 0 && !wearingId(PChar, shellIdOf(id));
+    }
     std::string script;
     // A Sage wears the players' shell and no other group's: not Wanderers either.
     const bool  sage          = sageBot(bot);
@@ -547,29 +473,16 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
     const bool  lead          = !sage && shellLeader(bot.charId);
     const bool  wantSage      = (sage || lead) && sageShellId != 0 && !wearingId(PChar, sageShellId);
     const bool  wantWanderers = shellId != 0 && member(bot.charId) && PChar->PLinkshell1 == nullptr && !sage;
-    const bool  wantKey       = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
-    const bool  wantJp        = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
-    const bool  wantWindy     = windyBotsOn() && bot.windyBot && windyShellId != 0 && !wearingId(PChar, windyShellId);
-    const bool  wantHarem     = haremOn() && bot.haremBot && haremShellId != 0 && !wearingId(PChar, haremShellId);
     if (wantWanderers && lettersOnly(wanderers) && findPearl(PChar, shellId) == nullptr && ensureRoom(PChar, lua))
     {
         script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, wanderers);
     }
-    if (wantKey && lettersOnly(keyName) && findPearl(PChar, keyShellId) == nullptr && ensureRoom(PChar, lua))
+    for (uint8 id = 1; id <= 4; ++id)
     {
-        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, keyName);
-    }
-    if (wantJp && lettersOnly(jpName) && findPearl(PChar, jpShellId) == nullptr && ensureRoom(PChar, lua))
-    {
-        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, jpName);
-    }
-    if (wantWindy && lettersOnly(windyName) && findPearl(PChar, windyShellId) == nullptr && ensureRoom(PChar, lua))
-    {
-        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, windyName);
-    }
-    if (wantHarem && lettersOnly(haremName) && findPearl(PChar, haremShellId) == nullptr && ensureRoom(PChar, lua))
-    {
-        script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, haremName);
+        if (wantCohort[id] && lettersOnly(shellName[id]) && findPearl(PChar, shellIdOf(id)) == nullptr && ensureRoom(PChar, lua))
+        {
+            script += fmt::format("do local p = GetPlayerByID({}); if p ~= nil then p:addLinkpearl('{}', false) end end\n", PChar->id, shellName[id]);
+        }
     }
     if (wantSage && lettersOnly(sageName) && findPearl(PChar, sageShellId) == nullptr && ensureRoom(PChar, lua))
     {
@@ -578,12 +491,17 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
 
     // Players who asked for one. A JP bot hands out Yamato, a Famiglia bot Famiglia, a Harem bot VanadielsHarem, a key bot Keystone, anyone else Wanderers.
     // Names are letters only, so they go into the script as they are.
-    const bool giveJp    = offersYamato(bot);
-    const bool giveWindy = !giveJp && offersFamiglia(bot);
-    const bool giveHarem = !giveJp && !giveWindy && offersHarem(bot);
-    const bool giveKey   = !giveJp && !giveWindy && !giveHarem && offersKeystone(bot);
-    const auto giveId    = giveJp ? jpShellId : giveWindy ? windyShellId : giveHarem ? haremShellId : giveKey ? keyShellId : shellId;
-    const auto giveName  = giveJp ? jpName : giveWindy ? windyName : giveHarem ? haremName : giveKey ? keyName : wanderers;
+    uint8 giveCohort = 0;
+    for (const auto id : kPearlPriority)
+    {
+        if (offersCohort(bot, id))
+        {
+            giveCohort = id;
+            break;
+        }
+    }
+    const auto giveId   = giveCohort != 0 ? shellIdOf(giveCohort) : shellId;
+    const auto giveName = giveCohort != 0 ? shellName[giveCohort] : wanderers;
     std::vector<std::string> given;
     if (giveId != 0 && lettersOnly(giveName))
     {
@@ -624,32 +542,16 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
         equipPearl(PChar, findPearl(PChar, shellId), 1);
     }
 
-    // Slot 2 when Wanderers is already in slot 1. Otherwise Keystone takes slot 1.
-    if (wantKey)
+    // Slot 2 when Wanderers is already in slot 1. Otherwise the cohort pearl takes slot 1.
+    // Id order, so a bot flagged for two groups still equips Keystone, then Yamato, then Famiglia, then the Harem.
+    for (uint8 id = 1; id <= 4; ++id)
     {
+        if (!wantCohort[id])
+        {
+            continue;
+        }
         const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
-        equipPearl(PChar, findPearl(PChar, keyShellId), wanderersOn ? 2 : 1);
-    }
-
-    // Same slot rule for Yamato. A JP bot is not a key bot, so the two pearls are never both equipped here.
-    if (wantJp)
-    {
-        const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
-        equipPearl(PChar, findPearl(PChar, jpShellId), wanderersOn ? 2 : 1);
-    }
-
-    // Same slot rule for Famiglia.
-    if (wantWindy)
-    {
-        const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
-        equipPearl(PChar, findPearl(PChar, windyShellId), wanderersOn ? 2 : 1);
-    }
-
-    // Same slot rule for the Harem.
-    if (wantHarem)
-    {
-        const bool wanderersOn = PChar->PLinkshell1 != nullptr && shellId != 0 && PChar->PLinkshell1->getID() == shellId;
-        equipPearl(PChar, findPearl(PChar, haremShellId), wanderersOn ? 2 : 1);
+        equipPearl(PChar, findPearl(PChar, shellIdOf(id)), wanderersOn ? 2 : 1);
     }
 
     // A Sage: slot 1 when it is free, otherwise slot 2 (a Wanderers pearl from before the flag stays where it is).
@@ -695,17 +597,22 @@ void retryCohortPearl(Bot& bot, sol::state& lua)
     {
         return;
     }
-    const bool key   = keyBotsOn() && bot.keyBot && keyShellId != 0 && !wearingId(PChar, keyShellId);
-    const bool jp    = jpBotsOn() && bot.jpBot && jpShellId != 0 && !wearingId(PChar, jpShellId);
-    const bool windy = windyBotsOn() && bot.windyBot && windyShellId != 0 && !wearingId(PChar, windyShellId);
-    const bool harem = haremOn() && bot.haremBot && haremShellId != 0 && !wearingId(PChar, haremShellId);
-    if (!key && !jp && !windy && !harem)
+    uint8 picked = 0;
+    for (const auto id : kPearlPriority)
+    {
+        if (cohortOn(id) && botInCohort(bot, id) && shellIdOf(id) != 0 && !wearingId(PChar, shellIdOf(id)))
+        {
+            picked = id;
+            break;
+        }
+    }
+    if (picked == 0)
     {
         return;
     }
-    const auto  id    = jp ? jpShellId : windy ? windyShellId : harem ? haremShellId : keyShellId;
-    const auto  name  = jp ? jpLinkshell() : windy ? windyLinkshell() : harem ? haremLinkshell() : keyLinkshell();
-    const char* which = jp ? "yamato" : windy ? "famiglia" : harem ? "harem" : "keystone";
+    const auto  id    = shellIdOf(picked);
+    const auto  name  = cohortShell(picked);
+    const char* which = cohortWord(picked);
     if (!lettersOnly(name))
     {
         ShowInfoFmt("bots: {} retries {} pearl (no shell)", bot.name, which);

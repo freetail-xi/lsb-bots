@@ -18,6 +18,7 @@
 #include "data/enums/zone.h"
 
 #include "map/entities/entity_id.h"
+#include "map/enums/chat_message_type.h"
 #include "map/map_session.h"
 #include "map/lua/luautils.h"
 #include "map/packets/basic.h"
@@ -4064,6 +4065,61 @@ auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<
 auto brainOutcomes(std::vector<Bot>& online) -> std::vector<BrainOutcome>;
 
 // bot_chat.cpp
+// Channel tests. Shout is shout only: yell is a broadcast, and the hunt-help copy that includes it stays in that file.
+inline auto isTell(const uint8 kind) -> bool
+{
+    return kind == MESSAGE_TELL;
+}
+
+inline auto isParty(const uint8 kind) -> bool
+{
+    return kind == MESSAGE_PARTY || kind == MESSAGE_NS_PARTY;
+}
+
+inline auto isSay(const uint8 kind) -> bool
+{
+    return kind == MESSAGE_SAY || kind == MESSAGE_NS_SAY;
+}
+
+inline auto isShout(const uint8 kind) -> bool
+{
+    return kind == MESSAGE_SHOUT || kind == MESSAGE_NS_SHOUT;
+}
+
+inline auto isGroup(const uint8 kind) -> bool
+{
+    switch (kind)
+    {
+        case MESSAGE_PARTY:
+        case MESSAGE_NS_PARTY:
+        case MESSAGE_LINKSHELL:
+        case MESSAGE_NS_LINKSHELL:
+        case MESSAGE_LINKSHELL2:
+        case MESSAGE_NS_LINKSHELL2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline auto isBroadcast(const uint8 kind) -> bool
+{
+    switch (kind)
+    {
+        case MESSAGE_SAY:
+        case MESSAGE_NS_SAY:
+        case MESSAGE_SHOUT:
+        case MESSAGE_NS_SHOUT:
+        case MESSAGE_YELL:
+        case MESSAGE_UNITY:
+        case MESSAGE_JP_ASSIST:
+        case MESSAGE_NA_ASSIST:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void startChat();
 void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames);
 void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, timer::time_point tick);
@@ -4137,24 +4193,12 @@ auto partyChat(uint32 partyId) -> std::vector<std::string>; // the party's recen
 // bot_linkshell.cpp
 void ensureLinkshell();
 auto offersPearls(const Bot& bot) -> bool;
-auto offersKeystone(const Bot& bot) -> bool;
-auto offersYamato(const Bot& bot) -> bool;
-auto offersFamiglia(const Bot& bot) -> bool;
-auto offersHarem(const Bot& bot) -> bool;
-auto linkshellPlayers() -> std::vector<std::string>;
-auto keystonePlayers() -> std::vector<std::string>;
-auto yamatoPlayers() -> std::vector<std::string>;
-auto famigliaPlayers() -> std::vector<std::string>;
-auto haremPlayers() -> std::vector<std::string>;
-auto wearsKeystone(const CCharEntity* PChar) -> bool;
-auto wearsYamato(const CCharEntity* PChar) -> bool;
-auto wearsFamiglia(const CCharEntity* PChar) -> bool;
-auto wearsHarem(const CCharEntity* PChar) -> bool;
+// 1 Keystone, 2 Yamato, 3 Famiglia, 4 Harem. That group is on, this bot is in it, and it is wearing the pearl.
+auto offersCohort(const Bot& bot, uint8 cohort) -> bool;
+// 0 is Wanderers. 1-4 are the cohort shells. True when a real player is in that shell right now.
+auto cohortHasPlayers(uint8 cohort) -> bool;
 auto wearsCohortShell(const CCharEntity* PChar, uint8 cohort) -> bool;
-auto keystoneSecondSlot(const CCharEntity* PChar) -> bool; // Keystone is equipped in linkshell slot 2
-auto yamatoSecondSlot(const CCharEntity* PChar) -> bool;   // Yamato is equipped in linkshell slot 2
-auto famigliaSecondSlot(const CCharEntity* PChar) -> bool; // Famiglia is equipped in linkshell slot 2
-auto haremSecondSlot(const CCharEntity* PChar) -> bool;    // Harem is equipped in linkshell slot 2
+auto cohortSecondSlot(const CCharEntity* PChar, uint8 cohort) -> bool; // that cohort's pearl is equipped in linkshell slot 2
 void linkshellUpkeep(Bot& bot, sol::state& lua, timer::time_point tick);
 // Both session linkshell slots, one UPDATE. force writes even when the cache matches, and does not log.
 // enterZone passes true after the previous character is destroyed: its destructor clears these columns.
