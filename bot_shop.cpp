@@ -2765,6 +2765,17 @@ auto medianSales(const std::vector<uint16>& ids) -> std::map<uint16, uint32>
                                     "WHERE n <= 10",
                                     q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
         }());
+        if (!rows)
+        {
+            // Needs window functions (MariaDB 10.2+). A failure would quietly turn every quote into the markup.
+            thread_local bool warned = false;
+            if (!warned)
+            {
+                warned = true;
+                ShowWarningFmt("bots: bazaar median query failed; quotes fall back to the markup");
+            }
+            continue;
+        }
         std::map<uint16, std::vector<uint32>> sales;
         FOR_DB_MULTIPLE_RESULTS(rows)
         {
