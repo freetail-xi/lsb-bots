@@ -1155,19 +1155,55 @@ auto cohortSessionCount(const uint8 cohort) -> std::optional<uint32>
     return cache.n[cohort];
 }
 
+namespace
+{
+
+// False until the module tick says KEEP_ONLINE is holding an empty server. Startup then still
+// reports MAX_ONLINE, which is what the cap is until that tick.
+bool gEmptyHold = false;
+
+void noteCapSwitch(const bool useEmpty, const uint32 cap)
+{
+    static bool   have     = false;
+    static bool   wasEmpty = false;
+    static uint32 wasCap   = 0;
+    // One line when the presence cap actually changes. A settings edit that does not flip
+    // empty against full does not claim a player arrived or left.
+    if (have && useEmpty != wasEmpty && cap != wasCap)
+    {
+        ShowInfoFmt("bots: pool cap {} -> {} ({})", wasCap, cap, useEmpty ? "player off" : "player on");
+    }
+    have     = true;
+    wasEmpty = useEmpty;
+    wasCap   = cap;
+}
+
+} // namespace
+
+void noteEmptyHold(const bool holding)
+{
+    gEmptyHold = holding;
+}
+
 auto localOnlineCap() -> uint32
 {
     // A written cap is this process's own ceiling. 0 leaves the rule below, so one map with
     // MAP_CAP at 0 still returns MAX_ONLINE and a split with no cap still uses the zone share.
+    // EMPTY_MAX_ONLINE (0 off) replaces MAX_ONLINE only while KEEP_ONLINE is holding an empty
+    // server. The share below still applies, so a split keeps the same fraction of whichever cap.
     const auto written = writtenMapCap();
     if (written > 0)
     {
+        noteCapSwitch(false, written);
         return written;
     }
 
-    const auto cap = settings::get<uint32>("bots.MAX_ONLINE");
+    const auto emptyCap = settingOr<uint32>("bots.EMPTY_MAX_ONLINE", 0);
+    const bool useEmpty = gEmptyHold && emptyCap > 0;
+    const auto cap      = useEmpty ? emptyCap : settings::get<uint32>("bots.MAX_ONLINE");
     if (!split_ || allCount_ == 0)
     {
+        noteCapSwitch(useEmpty, cap);
         return cap;
     }
 
@@ -1177,6 +1213,7 @@ auto localOnlineCap() -> uint32
     {
         share = 1;
     }
+    noteCapSwitch(useEmpty, share);
     return share;
 }
 

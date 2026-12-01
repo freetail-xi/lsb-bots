@@ -3400,6 +3400,26 @@ auto raiseCallFor(const Bot& bot) -> CCharEntity*
     return PDead;
 }
 
+auto raiseCallPending(const Bot& bot) -> bool
+{
+    const auto it = gRaiseCalls.find(bot.charId);
+    if (it == gRaiseCalls.end())
+    {
+        return false;
+    }
+    // Same drop as raiseCallFor. A call think() never reaches (a home-city return, a cutscene)
+    // must not keep this bot on the every-tick path after the body is gone or the ten minutes end.
+    auto* PChar = bot.entity();
+    auto* PDead = zoneutils::GetChar(it->second.deadId);
+    if (PChar == nullptr || PDead == nullptr || timer::now() >= it->second.until || PDead->loc.zone == nullptr || PChar->loc.zone == nullptr ||
+        PDead->getZone() != PChar->getZone() || PDead->PAI == nullptr || !PDead->isDead() || PDead->m_hasRaise != 0)
+    {
+        gRaiseCalls.erase(it);
+        return false;
+    }
+    return true;
+}
+
 // A dead player or bot a free healer should walk over to and raise.
 auto deadToRaise(CCharEntity* PChar) -> CCharEntity*
 {
