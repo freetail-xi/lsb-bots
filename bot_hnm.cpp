@@ -750,7 +750,10 @@ auto hnmChat(const Bot& bot, const uint8 kind, const std::string& from, CCharEnt
 
     const bool reserve = saysPhrase(lower, { "reserve", "dibs", "put me down for", "i want the", "i'd like the", "id like the" });
     const bool notify  = !reserve && saysPhrase(lower, { "tell me when", "notify me", "let me know when", "ping me", "send me a tell", "notify" });
-    const bool when    = !reserve && !notify && !kings.empty() && saysPhrase(lower, { "when", "window", "up yet", "is up", "pop", "popped" });
+    // A king by name, and a clear time-of-death or window question. "tod", "time of death", and "last killed"
+    // used to miss this list and fall through to the model. A line that names no king is not this, and stays ordinary chat.
+    const bool when    = !reserve && !notify && !kings.empty() &&
+                      saysPhrase(lower, { "when", "window", "up yet", "is up", "pop", "popped", "tod", "time of death", "last killed" });
     if (!reserve && !notify && !when)
     {
         return false;

@@ -4009,6 +4009,13 @@ auto takeHuntParses() -> std::vector<std::pair<uint32, std::string>>;
 // HUNT_HELP. Reads say, shout, yell, and tells. A matched line is taken off bot.heard.
 void noteHuntChat(std::vector<Bot>& online);
 auto huntHelpActive(uint32 charId) -> bool;
+// The player and the NM, quest, mission, or escort on this bot's active help row. No value when there is no row.
+struct HuntHelpRow
+{
+    std::string player;
+    std::string what;
+};
+auto huntHelpRow(uint32 charId) -> std::optional<HuntHelpRow>;
 void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
 // One pass while helping, even when LOOT_PASS is off. Never lots.
 void passHuntLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar);
