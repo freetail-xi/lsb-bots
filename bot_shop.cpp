@@ -3035,7 +3035,8 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     }
     auto*      PSpell    = spell::GetSpell(static_cast<SpellID>(core.spell));
     const bool poorPurse = gilOf(PChar) < kOldReserve;
-    const bool fundBuy   = bot.coreFund != 0 && core.price <= bot.coreFund;
+    // Same rule as shopSmallPurse: only a fund raised for this scroll lifts the share.
+    const bool fundBuy   = bot.coreFundItem == core.item && bot.coreFund != 0 && core.price <= bot.coreFund;
     const auto cap       = (poorPurse || fundBuy) ? gilAboveFloor(PChar) : earlySpend(PChar);
     const bool canPay    = cap > 0 && core.price <= cap;
     if (canPay)
@@ -3048,7 +3049,7 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
             return false;
         }
     }
-    else if (!fundCoreSell(bot, PChar, core.price, false, tick))
+    else if (!fundCoreSell(bot, PChar, core.price, core.item, false, tick))
     {
         waitEarly(bot, tick, std::chrono::minutes(1));
         return false;
