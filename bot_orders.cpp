@@ -166,10 +166,14 @@ struct KillLine
 };
 
 // Words that may sit in front of the order and still leave it an order. "go killing" is the exception: "go" is the verb there.
+// "plz", "hey", "let", "you", "can", "could", "would", "will", "somebody", and "someone" are the polite forms
+// ("can you kill that", "plz kill it"). "you got the kill" is still chat: "got" is not the verb.
 auto orderFiller(const std::string_view word) -> bool
 {
-    return word == "please" || word == "pls" || word == "ok" || word == "okay" || word == "now" || word == "just" || word == "go" ||
-           word == "lets" || word == "everyone" || word == "guys" || word == "all";
+    return word == "please" || word == "pls" || word == "plz" || word == "ok" || word == "okay" || word == "now" || word == "just" ||
+           word == "go" || word == "lets" || word == "let" || word == "hey" || word == "you" || word == "can" || word == "could" ||
+           word == "would" || word == "will" || word == "somebody" || word == "someone" || word == "everyone" || word == "guys" ||
+           word == "all";
 }
 
 auto apostropheLen(const std::string& text, const std::size_t i) -> std::size_t
@@ -224,12 +228,13 @@ auto namedBot(const std::string_view word, const std::vector<std::string>* names
     return names != nullptr && std::ranges::any_of(*names, [&](const std::string& name) { return name == word; });
 }
 
-// "don't" / "dont" / "do not" / "no" / "stop" / "never", on the apostrophe-normalised sentence.
+// "don't" / "dont" / "do not" / "no" / "stop" / "never" / "can't" / "cannot", on the apostrophe-normalised sentence.
+// "can't" is "cant" once the apostrophe is dropped, so "can't kill that" is not an order.
 auto sentenceNegated(const std::vector<std::string_view>& words) -> bool
 {
     for (std::size_t i = 0; i < words.size(); ++i)
     {
-        if (words[i] == "dont" || words[i] == "no" || words[i] == "stop" || words[i] == "never")
+        if (words[i] == "dont" || words[i] == "no" || words[i] == "stop" || words[i] == "never" || words[i] == "cant" || words[i] == "cannot")
         {
             return true;
         }
@@ -247,8 +252,15 @@ auto killingVerb(const std::vector<std::string_view>& words, const std::size_t i
     return i + 1 < words.size() && (words[i] == "start" || words[i] == "keep" || words[i] == "go") && words[i + 1] == "killing";
 }
 
-// Nothing after the verb is an order. So is an object. "kill time" is not. "kill the" with no noun is not.
-// "start killing it" and "go killing time" are not: that object is "it" or "time". Trailing fillers stay ("kill it now").
+// Nothing after the verb is an order. So is an object. "kill time" and "kill later" are not. "kill the" with no noun is not.
+// "start killing it" and "go killing time" are not: that object is "it", "time", or "later".
+// "time" or "later" anywhere after the verb is the same refusal: "kill it later", "attack the crab later".
+// Trailing fillers stay ("kill it now").
+auto deadTarget(const std::string_view word) -> bool
+{
+    return word == "time" || word == "later";
+}
+
 auto objectAllowed(const std::vector<std::string_view>& words, std::size_t i, const bool killing) -> bool
 {
     auto end = words.size();
@@ -268,11 +280,22 @@ auto objectAllowed(const std::vector<std::string_view>& words, std::size_t i, co
             return false;
         }
     }
-    if (killing && (words[i] == "it" || words[i] == "time"))
+    if (killing && (words[i] == "it" || deadTarget(words[i])))
     {
         return false;
     }
-    return words[i] != "time";
+    if (deadTarget(words[i]))
+    {
+        return false;
+    }
+    for (std::size_t j = i + 1; j < end; ++j)
+    {
+        if (deadTarget(words[j]))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 // One sentence. ". , ! ? ; :" and a newline already split it. A leading bot name is a filler, and only that bot is told.
@@ -318,13 +341,27 @@ auto sentenceAttack(const std::vector<std::string_view>& words, const std::vecto
 
 // "kill" or "attack" as the first non-filler word of a sentence, or "start/keep/go killing".
 // Everything else that merely contains the word ("nice kill", "Krok got the kill", "we're killing it") is chat.
+// A sentence that is only a party bot's name is a vocative: "Krok, kill that" tells Krok, "Krok, nice kill" is chat.
 auto attackLine(const std::string& raw, const std::vector<std::string>* names) -> KillLine
 {
     const auto text = dropInteriorApostrophes(raw);
     std::vector<std::string_view> words;
+    bool                          carryName = false;
     const auto take = [&]() -> KillLine
     {
-        const auto hit = sentenceAttack(words, names);
+        if (words.size() == 1 && namedBot(words[0], names) && words[0] != "kill" && words[0] != "attack")
+        {
+            carryName = true;
+            words.clear();
+            return {};
+        }
+        auto hit = sentenceAttack(words, names);
+        if (hit.hit && carryName)
+        {
+            hit.needsName = true;
+        }
+        // The vocative applies to the next sentence only. "Krok, nice. kill" is the whole party.
+        carryName = false;
         words.clear();
         return hit;
     };

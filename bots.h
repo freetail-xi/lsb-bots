@@ -2224,6 +2224,8 @@ struct ShopTrip
     uint16            fundItem{};   // the scroll that sell is paying for
     uint8             fundJob{};    // main job when the sell started. A change before it finishes drops the fund
     uint8             fundLevel{};
+    timer::time_point menuTalked{}; // Regine: when the talk that should open event 510 was sent
+    bool              menuRetried{}; // the one repeat of that talk has been sent
 };
 
 // A Jeuno bazaar sit. Empty when the bot is not on one. Prices for the sit live in Bot::bazaarQuote.
@@ -2691,14 +2693,21 @@ struct Bot
     bool                        shopGilNoted{};  // "no gil" has already been logged for this bot
     timer::time_point           earlyBuyAt{};    // SMALL_PURSE: do not ask for the early buy again before this
     uint32                      coreFund{};      // gil earmarked for coreFundItem. That scroll's buy may spend down to the floor
-    uint16                      coreFundItem{};  // the scroll the gil was raised for. Only a buy of this item clears it
+    uint16                      coreFundItem{};  // the scroll the gil was raised for. A buy of it, a known spell, nothing owed, or 30 minutes clears it
     uint8                       coreFundJob{};   // main job when the fund was raised. A job change clears it
     uint8                       coreFundLevel{}; // main level when the fund was raised. A level change clears it
     bool                        coreFundWatch{}; // the next shop trip must buy coreFundItem. Ending without that buy clears the fund
+    timer::time_point           coreFundAt{};    // when the earmark was set. It does not outlive 30 minutes
     bool                        scrollHold{};    // cheap armour waits: a small-purse scroll is still the buy
     uint8                       scrollHoldJob{};
     uint8                       scrollHoldLevel{};
     timer::time_point           scrollHoldUntil{}; // that answer, cached so the spell table is not scanned every tick
+    bool                        coreReadWait{};    // a core scroll is in the bag and still owed. Cached with the job, level, and bag
+    uint8                       coreReadJob{};
+    uint8                       coreReadLevel{};
+    uint32                      coreReadStamp{};   // unlearned scrolls in the bag when coreReadWait was cached
+    timer::time_point           coreReadUntil{};
+    timer::time_point           coreShelfUntil{};  // party core trip found nothing owed, or no open counter. Not earlyBuyAt
     uint16                      coreSpellId{};   // missing core spell, cached with the job and level below. 0 is none
     uint8                       coreSpellJob{};
     uint8                       coreSpellLevel{};
@@ -3646,7 +3655,10 @@ auto shopCheapWeapon(CCharEntity* PChar, uint8 job, uint8 level, const xi::Skill
 // Cached on the bot for a minute.
 auto scrollHoldsArmour(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 // A core scroll is in the bag and still owed, including a temporary read refusal. A weapon or armour buy waits.
+// Cached on the bot for a minute. An empty bag does not scan the spell table.
 auto coreReadWaiting(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// Drops a core-scroll earmark that has expired, whose spell is already known, or that is no longer owed.
+void clearStaleCoreFund(Bot& bot, CCharEntity* PChar, timer::time_point tick);
 // The cheap weapon shopCheapWeapon would pick for this job, inside budget. 0 when none.
 // hereOnly keeps that pick in the zone they are standing in.
 auto smallPurseWeapon(CCharEntity* PChar, uint32 budget, bool hereOnly = false) -> uint16;

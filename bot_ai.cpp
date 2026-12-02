@@ -13860,6 +13860,7 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             bot.learnItem      = 0;
             bot.learnSent      = {};
             bot.coreSpellUntil = {};
+            bot.coreReadUntil  = {};
             return false;
         }
         const bool reading = PChar->PAI != nullptr && PChar->PAI->IsCurrentState<CItemState>();

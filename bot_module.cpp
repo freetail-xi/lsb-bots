@@ -2461,9 +2461,10 @@ class BotModule : public CPPModule
             nextPanel_ = now + std::chrono::seconds(2);
             bots::pollPanelChat(online_, *packets_);
         }
-        // Each logic tick while PANEL_GM is on. The poll itself does not read when the switch is off.
-        if (bots::panelGmOn())
+        // Once a second while PANEL_GM is on. The poll itself does not read when the switch is off.
+        if (bots::panelGmOn() && now >= nextPanelGm_)
         {
+            nextPanelGm_ = now + std::chrono::seconds(1);
             bots::pollPanelGm();
         }
         bots::deliverChat(online_, *packets_);
@@ -5298,6 +5299,7 @@ class BotModule : public CPPModule
     timer::time_point             nextSeek_{};
     timer::time_point             nextHandoff_{};
     timer::time_point             nextPanel_{}; // PANEL_CHAT outbox, about every 2 seconds
+    timer::time_point             nextPanelGm_{}; // PANEL_GM queue, once a second
     struct DueInvite
     {
         uint32            charId{};

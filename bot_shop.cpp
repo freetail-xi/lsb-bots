@@ -35,6 +35,7 @@
 #include "map/packet_system.h"
 #include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x05b_eventend.h"
+#include "map/packets/s2c/0x052_eventucoff.h"
 #include "map/packets/c2s/0x083_shop_buy.h"
 #include "map/packets/c2s/0x084_shop_sell_req.h"
 #include "map/packets/c2s/0x085_shop_sell_set.h"
@@ -640,6 +641,25 @@ void endEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 
     send(bot, packets, *packet);
 }
 
+// Leaves the event without onEventFinish. Regine's csid 603 completes Flyers for Regine on every option,
+// so that cutscene cannot be ended with a packet. This is the same release the server uses for a skipped event.
+void abortOpenEvent(CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->currentEvent == nullptr || !PChar->isInEvent())
+    {
+        return;
+    }
+    PChar->inSequence = false;
+    PChar->pushPacket<GP_SERV_COMMAND_EVENTUCOFF>(PChar, GP_SERV_COMMAND_EVENTUCOFF_MODE::CancelEvent);
+    PChar->pushPacket<GP_SERV_COMMAND_EVENTUCOFF>(PChar, GP_SERV_COMMAND_EVENTUCOFF_MODE::EventRecvPending);
+    PChar->endCurrentEvent();
+    if (PChar->animation == xi::Animation::Event)
+    {
+        PChar->animation = xi::Animation::None;
+        PChar->updatemask |= UPDATE_HP;
+    }
+}
+
 auto findNpc(CCharEntity* PChar, const std::string& name) -> CNpcEntity*
 {
     CNpcEntity* found = nullptr;
@@ -956,6 +976,7 @@ void clearCoreFund(Bot& bot)
     bot.coreFundJob   = 0;
     bot.coreFundLevel = 0;
     bot.coreFundWatch = false;
+    bot.coreFundAt    = {};
 }
 
 // `watch` is set when the gil is already in hand and the buy trip is the one that must spend it.
@@ -967,13 +988,20 @@ void noteCoreFund(Bot& bot, CCharEntity* PChar, const uint16 item, const uint32 
     bot.coreFundJob   = PChar != nullptr ? static_cast<uint8>(PChar->GetMJob()) : static_cast<uint8>(0);
     bot.coreFundLevel = PChar != nullptr ? PChar->GetMLevel() : static_cast<uint8>(0);
     bot.coreFundWatch = watch;
+    bot.coreFundAt    = timer::now();
 }
 
-// A job or level change drops the earmark. The scroll it was raised for may no longer be the one.
+// A job or level change drops the earmark. So does thirty minutes, and learning the spell it was raised for.
+// The scroll it was raised for may no longer be the one. A weapon or armour buy must not wait on what is left.
 void dropStaleCoreFund(Bot& bot, CCharEntity* PChar)
 {
     if (bot.coreFund == 0 && bot.coreFundItem == 0)
     {
+        return;
+    }
+    if (bot.coreFundAt == timer::time_point{} || timer::now() >= bot.coreFundAt + std::chrono::minutes(30))
+    {
+        clearCoreFund(bot);
         return;
     }
     const auto job   = PChar != nullptr ? static_cast<uint8>(PChar->GetMJob()) : static_cast<uint8>(0);
@@ -981,6 +1009,15 @@ void dropStaleCoreFund(Bot& bot, CCharEntity* PChar)
     if (PChar == nullptr || job != bot.coreFundJob || level != bot.coreFundLevel)
     {
         clearCoreFund(bot);
+        return;
+    }
+    if (bot.coreFundItem > kScrollBase)
+    {
+        const auto spellId = static_cast<uint16>(bot.coreFundItem - kScrollBase);
+        if (spellId < MAX_SPELL_ID && charutils::hasSpell(PChar, spellId) != 0)
+        {
+            clearCoreFund(bot);
+        }
     }
 }
 
@@ -1669,7 +1706,24 @@ auto rankHash(const CCharEntity* PChar) -> uint32
     return hash;
 }
 
+// Vendor zones, once. routeHopHeld is per character, so the shop cache key has to see which of these are held.
+auto vendorZones() -> const std::vector<uint16>&
+{
+    static const auto zones = []()
+    {
+        std::set<uint16> seen;
+        for (const auto& vendor : shops::kVendors)
+        {
+            seen.insert(vendor.zone);
+        }
+        return std::vector<uint16>(seen.begin(), seen.end());
+    }();
+    return zones;
+}
+
 // Fame and a settings reload change the counter price. Two bots with the same job must not share a scan.
+// vendorUnreached also reads this character's hop hold, Regine's Flyers turn-in, and whether the purse covers a ferry fare.
+// Paid rides are 100 gil. The silver-sea ticket is the other half of that fare check.
 auto buyerKey(const CCharEntity* PChar) -> uint32
 {
     uint32 hash = rankHash(PChar);
@@ -1685,6 +1739,22 @@ auto buyerKey(const CCharEntity* PChar) -> uint32
     mix(charutils::hasKeyItem(PChar, xi::KeyItem::AirshipPassForKazham) ? 1u : 0u);
     mix(charutils::hasKeyItem(PChar, xi::KeyItem::BoardingPermit) ? 1u : 0u);
     mix(charutils::hasKeyItem(PChar, xi::KeyItem::FerryTicket) ? 1u : 0u);
+    mix(charutils::hasKeyItem(PChar, xi::KeyItem::SilverSeaFerryTicket) ? 1u : 0u);
+    mix(gilOf(const_cast<CCharEntity*>(PChar)) >= 100u ? 1u : 0u);
+    mix(regineQuestTurnin(const_cast<CCharEntity*>(PChar)) ? 1u : 0u);
+    const auto from = PChar->getZone();
+    const auto tick = timer::now();
+    for (const auto zone : vendorZones())
+    {
+        if (static_cast<xi::ZoneId>(zone) == from)
+        {
+            continue;
+        }
+        if (routeHopHeld(PChar->id, from, static_cast<xi::ZoneId>(zone), tick))
+        {
+            mix(zone);
+        }
+    }
     mix(static_cast<uint32>(settings::detail::generation.load(std::memory_order_relaxed)));
     return hash;
 }
@@ -2450,7 +2520,11 @@ auto priceScroll(CCharEntity* PChar, const uint16 spellId, const bool hereOnly) 
     out.item  = static_cast<uint16>(spellId + kScrollBase);
     if (!supplyShelf(PChar, out.item, out.price, out.zone, hereOnly) || out.price == 0)
     {
-        return {};
+        // Still owed. Spell 0 is "nothing to buy" (known, or this job has no core scroll). A closed
+        // counter used to look the same, and the earmark was dropped while the spell was unlearned.
+        out.price = 0;
+        out.zone  = 0;
+        return out;
     }
     return out;
 }
@@ -2465,13 +2539,24 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
         return {};
     }
     const auto job = PChar->GetMJob();
+    // A missing counter is not a price. The cheaper-of loops skip it and remember the spell.
+    CoreScroll unshelved{};
     auto       take = [&](const uint16 spellId) -> CoreScroll
     {
         if (!castReady(PChar, spellId) || scrollHeld(bot, PChar, spellId, tick))
         {
             return {};
         }
-        return priceScroll(PChar, spellId, hereOnly);
+        auto priced = priceScroll(PChar, spellId, hereOnly);
+        if (priced.spell == 0 || priced.price == 0 || priced.zone == 0)
+        {
+            if (unshelved.spell == 0 && priced.spell != 0)
+            {
+                unshelved = priced;
+            }
+            return {};
+        }
+        return priced;
     };
 
     if (job == xi::Job::WHM)
@@ -2504,7 +2589,7 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
                 best = pick;
             }
         }
-        return best;
+        return best.spell != 0 ? best : unshelved;
     }
     if (job == xi::Job::BLM)
     {
@@ -2558,7 +2643,7 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
                 best = pick;
             }
         }
-        return best;
+        return best.spell != 0 ? best : unshelved;
     }
 
     uint16 firstId  = 0;
@@ -2640,6 +2725,55 @@ auto coreSpellMissing(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     return pick.spell != 0;
 }
 
+// Expiry, a job or level change, and a spell that is now known. A live chooseCore of spell 0 too:
+// that is nothing owed. An unshelved scroll keeps its spell id, so it is not this.
+// A cached 0 is not a clear. The last walk may have missed a counter the bot is standing on now,
+// and a weapon or armour hold calls this before it spends the gil.
+void clearStaleCoreFund(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    dropStaleCoreFund(bot, PChar);
+    if (bot.coreFundItem == 0 || PChar == nullptr)
+    {
+        return;
+    }
+    const auto job   = static_cast<uint8>(PChar->GetMJob());
+    const auto level = PChar->GetMLevel();
+    if (tick < bot.coreSpellUntil && bot.coreSpellJob == job && bot.coreSpellLevel == level)
+    {
+        if (bot.coreSpellId == 0)
+        {
+            return;
+        }
+        if (bot.coreFundItem > kScrollBase)
+        {
+            const auto spellId = static_cast<uint16>(bot.coreFundItem - kScrollBase);
+            if (spellId < MAX_SPELL_ID && spellId != bot.coreSpellId)
+            {
+                clearCoreFund(bot);
+            }
+        }
+        return;
+    }
+    const auto pick    = chooseCore(bot, PChar, false, tick);
+    bot.coreSpellId    = pick.spell;
+    bot.coreSpellJob   = job;
+    bot.coreSpellLevel = level;
+    bot.coreSpellUntil = tick + std::chrono::minutes(1);
+    if (pick.spell == 0)
+    {
+        clearCoreFund(bot);
+        return;
+    }
+    if (bot.coreFundItem > kScrollBase)
+    {
+        const auto spellId = static_cast<uint16>(bot.coreFundItem - kScrollBase);
+        if (spellId < MAX_SPELL_ID && spellId != pick.spell)
+        {
+            clearCoreFund(bot);
+        }
+    }
+}
+
 auto scrollHoldsArmour(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (!smallPurseOn() || PChar == nullptr)
@@ -2664,14 +2798,81 @@ auto scrollHoldsArmour(Bot& bot, CCharEntity* PChar, const timer::time_point tic
     return hold;
 }
 
+// 0 when the bag holds no unlearned shop scroll and none of the three EX starters. Otherwise a mix of
+// those item ids. chooseCore cannot report an unread core scroll without one, so an empty bag skips it.
+// The mix changes when a scroll arrives or is learned, so the minute cache cannot outlive the bag.
+auto unlearnedScrollStamp(CCharEntity* PChar) -> uint32
+{
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
+    if (PBag == nullptr)
+    {
+        return 0;
+    }
+    uint32 stamp = 0;
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* PItem = PBag->GetItem(slot);
+        if (PItem == nullptr)
+        {
+            continue;
+        }
+        const auto id = PItem->getID();
+        uint16     spellId = 0;
+        if (id == 4608)
+        {
+            spellId = 1;
+        }
+        else if (id == 4606)
+        {
+            spellId = 23;
+        }
+        else if (id == 4607)
+        {
+            spellId = 159;
+        }
+        else if (id > kScrollBase)
+        {
+            const auto name = lowerCase(PItem->getName());
+            if (name.rfind("scroll_", 0) != 0)
+            {
+                continue;
+            }
+            spellId = static_cast<uint16>(id - kScrollBase);
+        }
+        if (spellId != 0 && spellId < MAX_SPELL_ID && charutils::hasSpell(PChar, spellId) == 0)
+        {
+            stamp = (stamp ^ (0x9E3779B9u + id)) * 16777619u;
+            if (stamp == 0)
+            {
+                stamp = id | 1u;
+            }
+        }
+    }
+    return stamp;
+}
+
 // A core scroll is in the bag and still owed, including one readScroll is skipping for a few minutes. Gear waits.
+// Cached for a minute at this job, level, and bag. No unlearned scroll skips chooseCore.
 auto coreReadWaiting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (!naturalMagicOn() || PChar == nullptr || bot.citizen)
     {
         return false;
     }
-    return chooseCore(bot, PChar, false, tick).unread;
+    const auto job   = static_cast<uint8>(PChar->GetMJob());
+    const auto level = PChar->GetMLevel();
+    const auto stamp = unlearnedScrollStamp(PChar);
+    if (tick < bot.coreReadUntil && bot.coreReadJob == job && bot.coreReadLevel == level && bot.coreReadStamp == stamp)
+    {
+        return bot.coreReadWait;
+    }
+    const bool wait   = stamp != 0 && chooseCore(bot, PChar, false, tick).unread;
+    bot.coreReadWait  = wait;
+    bot.coreReadJob   = job;
+    bot.coreReadLevel = level;
+    bot.coreReadStamp = stamp;
+    bot.coreReadUntil = tick + std::chrono::minutes(1);
+    return wait;
 }
 
 // One cheapest piece for an empty armour slot. The early buy stops after that piece.
@@ -2806,8 +3007,14 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     const bool focus  = soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel()));
     // The core scroll comes before a weapon. An unaffordable weapon used to return here and the scroll never started.
     const auto core = chooseCore(bot, PChar, here, tick);
-    // The earmark belongs to one scroll. A different core pick drops it. An empty pick (no counter this tick) does not.
+    // The earmark belongs to one scroll. A different core pick drops it.
+    // Spell 0 is nothing owed, including a party whose town does not stock it: a closed counter keeps the
+    // spell id and a price of 0, so the gil stays put until the spell is known, the job changes, or 30 minutes.
     if (bot.coreFundItem != 0 && core.item != 0 && core.item != bot.coreFundItem)
+    {
+        clearCoreFund(bot);
+    }
+    if (bot.coreFundItem != 0 && core.spell == 0)
     {
         clearCoreFund(bot);
     }
@@ -3027,10 +3234,39 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     {
         return false;
     }
+    dropStaleCoreFund(bot, PChar);
+    if (tick < bot.coreShelfUntil)
+    {
+        return false;
+    }
+    // A job that never learns scrolls, or a mage who owes nothing, must not push earlyBuyAt. Every party
+    // bot used to wait a minute here, including the ones with no scroll to buy.
+    if (!learnsScrolls(PChar->GetMJob()))
+    {
+        if (bot.coreFundItem != 0)
+        {
+            clearCoreFund(bot);
+        }
+        return false;
+    }
     const auto core = chooseCore(bot, PChar, false, tick);
-    if (core.unread || core.spell == 0 || core.price == 0 || core.zone == 0)
+    if (core.spell == 0)
+    {
+        clearCoreFund(bot);
+        // Nothing owed. Remember it here, not on earlyBuyAt, so the vendor walk is not every tick
+        // and an in-town weapon buy is not held up.
+        bot.coreShelfUntil = tick + std::chrono::minutes(1);
+        return false;
+    }
+    if (core.unread)
     {
         waitEarly(bot, tick, std::chrono::minutes(1));
+        return false;
+    }
+    if (core.price == 0 || core.zone == 0)
+    {
+        // Owed, and no open counter. The earmark stays. earlyBuyAt would block a weapon in this town.
+        bot.coreShelfUntil = tick + std::chrono::minutes(1);
         return false;
     }
     auto*      PSpell    = spell::GetSpell(static_cast<SpellID>(core.spell));
@@ -3438,14 +3674,23 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                 trip.phase  = 2;
                 return true;
             }
-            if (trip.phase < 2)
+            // Still inside an event. 510's page options do not complete a quest. csid 603 completes Flyers
+            // on every option, so that one is aborted instead of finished. Phase 2 used to return true forever.
+            const bool page = eventId == 510;
+            if (page)
             {
-                // csid 603 completes Flyers for Regine on any option. Leave that event; do not finish it.
+                endEvent(bot, packets, PChar, regineOption(trip));
+            }
+            // A page that closed can be bought. Anything still open, including csid 603, is aborted and the trip stops.
+            // Leaving phase 2 inside that event used to return true forever.
+            const bool stuck = !page || PChar->isInEvent();
+            if (PChar->isInEvent())
+            {
+                abortOpenEvent(PChar);
+            }
+            if (trip.phase < 2 || stuck || PChar->isInEvent())
+            {
                 ShowInfoFmt("bots: {} stops shopping: menu", bot.name);
-                if (eventId == 510)
-                {
-                    endEvent(bot, packets, PChar);
-                }
                 releaseShop(bot);
                 return false;
             }
@@ -3460,6 +3705,11 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         sendTalk(bot, packets, PNpc);
         trip.opened = true;
         trip.phase  = 1;
+        if (regine)
+        {
+            trip.menuTalked  = tick;
+            trip.menuRetried = false;
+        }
         if (!regine && PChar->isInEvent())
         {
             endEvent(bot, packets, PChar);
@@ -3468,7 +3718,25 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     if (regine && trip.phase < 2)
     {
-        return true;
+        // The talk did not open event 510. One more talk after 5 s, then the trip stops.
+        if (trip.menuTalked == timer::time_point{})
+        {
+            trip.menuTalked = tick;
+        }
+        if (tick < trip.menuTalked + std::chrono::seconds(5))
+        {
+            return true;
+        }
+        if (!trip.menuRetried)
+        {
+            sendTalk(bot, packets, PNpc);
+            trip.menuRetried = true;
+            trip.menuTalked  = tick;
+            return true;
+        }
+        ShowInfoFmt("bots: {} stops shopping: menu", bot.name);
+        releaseShop(bot);
+        return false;
     }
     if (trip.selling)
     {
@@ -3486,7 +3754,15 @@ void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const cha
     }
     if (PChar != nullptr)
     {
-        endEvent(bot, packets, PChar);
+        // csid 603 completes Flyers for Regine on every option, so it is aborted. A shop menu still ends with option 0.
+        if (PChar->isInEvent() && PChar->currentEvent != nullptr && PChar->currentEvent->eventId == 603)
+        {
+            abortOpenEvent(PChar);
+        }
+        else
+        {
+            endEvent(bot, packets, PChar);
+        }
         if (PChar->Container != nullptr)
         {
             PChar->Container->Clean();
