@@ -323,6 +323,9 @@ xi.settings.bots =
     MISSION_BEADEAUX       = false, -- Mysteries of Beadeaux before the Aurastone, when a Qulun key item is missing. Needs MISSIONS and MISSION_TO_RANK6
     LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
 
+    -- Operator panel outbox (bot_panel_say): a bot the operator names speaks that queued line. Test server only.
+    PANEL_CHAT = false,
+
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.
     -- Default is the local llama-server (systemctl --user start lsb-chat). For a hosted API, e.g. OpenAI:
     --   LLM_URL = 'https://api.openai.com/v1/chat/completions', LLM_API_KEY = 'sk-...', LLM_MODEL = 'gpt-4o-mini'

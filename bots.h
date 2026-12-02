@@ -4085,10 +4085,22 @@ inline auto isBroadcast(const uint8 kind) -> bool
     }
 }
 
+// PANEL_CHAT (default false). Test server only: speak rows from bot_panel_say. Off, that table is not read.
+inline auto panelChatOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PANEL_CHAT", false); });
+}
+
 void startChat();
 void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames);
 void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, timer::time_point tick);
 void deliverChat(std::vector<Bot>& online, PacketSystem& packets);
+// One poll of bot_panel_say. No query while PANEL_CHAT is off. The send is sendPanelLine.
+void pollPanelChat(std::vector<Bot>& online, PacketSystem& packets);
+auto sendPanelLine(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& text) -> bool;
+// True when deliverChat will send a line for this bot in the same tick. Chat packets are 200 ms apart.
+auto chatReplyDue(uint32 charId) -> bool;
 void callout(const Bot& bot, const std::string& text, bool macro);
 void partySay(const Bot& bot, const std::string& text); // a fixed party line, bot party or not; other bots don't answer it
 auto lfmLine(const CCharEntity* PChar, uint8 center) -> std::string; // "LFM 18-24, need WHM + 2 DD"

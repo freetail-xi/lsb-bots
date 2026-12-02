@@ -95,6 +95,7 @@ struct Reply
     bool              callout{}; // a macro-style announcement, not conversation
     bool              canned{};  // partyShout: its own timer, not the model shout cap
     uint32            stamp{};
+    bool              panel{}; // operator line: the text they typed, not a model reply
 };
 
 struct Shared
@@ -1643,8 +1644,11 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
 
     // JP bots speak Japanese. "jp only" is the one ASCII line they send. Anything else that isn't
     // Japanese is dropped. The wire bytes are Shift-JIS, which is what the client packet carries.
+    // An operator line is exempt from that language gate: they typed it. Japanese in it still
+    // goes out as Shift-JIS, or the client cannot show it. ASCII is the same in both encodings.
     std::string wire = reply.text;
-    if (jpBotsOn() && bot.jpBot)
+    const bool  jpWire = (jpBotsOn() && bot.jpBot) || (reply.panel && containsJapanese(reply.text));
+    if (jpBotsOn() && bot.jpBot && !reply.panel)
     {
         // The event line is the one other ASCII sentence, so a player can read the night.
         const bool eventLine = reply.canned && (reply.text.find("meet in") != std::string::npos || reply.text.find("Nothing on the schedule") != std::string::npos);
@@ -1652,6 +1656,9 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
         {
             return false;
         }
+    }
+    if (jpWire)
+    {
         try
         {
             wire = encoding::utf8ToShiftJis(reply.text);
@@ -3742,6 +3749,37 @@ auto jpOk(const uint32 charId) -> bool
         return false;
     }
     return true;
+}
+
+// The operator panel. Same packet as a model reply (say), with the language gate off.
+// False when the line could not be put on the wire.
+auto sendPanelLine(Bot& bot, PacketSystem& packets, const uint8 kind, const std::string& text) -> bool
+{
+    if (text.empty())
+    {
+        return false;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+
+    Reply reply;
+    reply.charId = bot.charId;
+    reply.kind   = kind;
+    reply.text   = text;
+    reply.sendAt = timer::now();
+    reply.canned = true; // not the model shout cap
+    reply.panel  = true;
+    return say(bot, packets, reply);
+}
+
+auto chatReplyDue(const uint32 charId) -> bool
+{
+    std::lock_guard lock(shared.mutex);
+    const auto      now = timer::now();
+    return std::ranges::any_of(shared.replies, [&](const Reply& reply) { return reply.charId == charId && reply.sendAt <= now; });
 }
 
 void eventReply(const Bot& bot, const uint8 kind, const std::string& to, const std::string& text)
