@@ -1644,10 +1644,11 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
 
     // JP bots speak Japanese. "jp only" is the one ASCII line they send. Anything else that isn't
     // Japanese is dropped. The wire bytes are Shift-JIS, which is what the client packet carries.
-    // An operator line is exempt from that language gate: they typed it. Japanese in it still
-    // goes out as Shift-JIS, or the client cannot show it. ASCII is the same in both encodings.
+    // An operator line is exempt from that language gate: they typed it. Panel text always goes
+    // out as Shift-JIS, or a non-ASCII character reaches the client as UTF-8 and shows as
+    // mojibake. ASCII is the same in both encodings.
     std::string wire = reply.text;
-    const bool  jpWire = (jpBotsOn() && bot.jpBot) || (reply.panel && containsJapanese(reply.text));
+    const bool  jpWire = (jpBotsOn() && bot.jpBot) || reply.panel;
     if (jpBotsOn() && bot.jpBot && !reply.panel)
     {
         // The event line is the one other ASCII sentence, so a player can read the night.
@@ -1702,13 +1703,18 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
             recentCallouts[fmt::format("{}|{}", bot.name, reply.text)] = now;
             return true;
         }
-        if (isParty(reply.kind))
+        if (isParty(reply.kind) && !reply.panel)
         {
             notePartyLine(bot.entity(), reply.text);
         }
     }
 
-    remember(bot.charId, fmt::format("{}{}", kOwnPrefix, reply.text));
+    // Operator text is not something the bot said. It must not land in its own memory or the
+    // party history the brain reads back.
+    if (!reply.panel)
+    {
+        remember(bot.charId, fmt::format("{}{}", kOwnPrefix, reply.text));
+    }
     return true;
 }
 
@@ -3780,6 +3786,34 @@ auto chatReplyDue(const uint32 charId) -> bool
     std::lock_guard lock(shared.mutex);
     const auto      now = timer::now();
     return std::ranges::any_of(shared.replies, [&](const Reply& reply) { return reply.charId == charId && reply.sendAt <= now; });
+}
+
+void holdChatReplies(const uint32 charId, const timer::time_point until)
+{
+    // The logic tick is 400 ms. Two lines 200 ms apart are still both due the next time
+    // deliverChat runs, and the limiter drops the second after it has left the queue.
+    constexpr auto kLogicTick = std::chrono::milliseconds(400);
+
+    std::lock_guard lock(shared.mutex);
+    std::vector<Reply*> pending;
+    for (auto& reply : shared.replies)
+    {
+        // Tells go out as 0x0B6, which the chat limiter does not cover.
+        if (reply.charId == charId && !isTell(reply.kind))
+        {
+            pending.push_back(&reply);
+        }
+    }
+    std::ranges::sort(pending, [](const Reply* a, const Reply* b) { return a->sendAt < b->sendAt; });
+    auto next = until;
+    for (auto* reply : pending)
+    {
+        if (reply->sendAt < next)
+        {
+            reply->sendAt = next;
+        }
+        next = reply->sendAt + kLogicTick;
+    }
 }
 
 void eventReply(const Bot& bot, const uint8 kind, const std::string& to, const std::string& text)
