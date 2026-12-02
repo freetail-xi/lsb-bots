@@ -5,3 +5,11 @@ settings/bots.lua
 *.log
 *.out.txt
 build/
+
+# Job specs, notes, fix lists and reviews live on the notes-archive branch, not here.
+JOB_*.md
+JOB_*_TEST.json
+FIX_*.md
+REVIEW*.md
+*_DESIGN.md
+FOLLOWUP_*.md
