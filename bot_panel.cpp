@@ -3,8 +3,10 @@
 //
 //   A row in bot_panel_say is spoken by that online pool bot, through sendPanelLine
 //   (the same client chat packet say() sends for a model reply). The table itself
-//   is created in ensureSchema. One indexed read per poll. A name that is not on
+//   is created in ensureSchema. One indexed read per page. A name that is not on
 //   this map gets one more lookup, so another map can still send the line.
+//   A page this map leaves entirely queued is followed by the next ids, and a row
+//   older than 120 seconds is refused.
 //
 
 #include "bots.h"
@@ -12,17 +14,20 @@
 #include "common/database.h"
 #include "common/earth_time.h"
 #include "common/logging.h"
+#include "common/sjis.h"
 #include "common/utils.h"
 
 #include "data/enums/zone_misc.h"
 
 #include "map/entities/char_entity.h"
+#include "map/enums/packet_c2s.h"
 #include "map/linkshell.h"
 #include "map/packet_system.h"
 #include "map/utils/jailutils.h"
 #include "map/zone.h"
 
 #include <cctype>
+#include <chrono>
 #include <set>
 #include <string>
 #include <string_view>
@@ -37,9 +42,23 @@ namespace
 // GP_CLI_COMMAND_CHAT_STD::Str is 128 bytes. say() keeps one for the NUL.
 constexpr std::size_t kChatBytes = 127;
 
+// network.lua PACKET_RATE_LIMITS. The duration lives inside PacketRateLimiter, which is private,
+// so this mirrors the core default. isLimited() is not called here: it records the send, and the
+// real packet would then be the one the limiter drops.
+constexpr uint16 kChatStd = static_cast<uint16>(PacketC2S::GP_CLI_COMMAND_CHAT_STD);
+constexpr auto   kChatGap = std::chrono::milliseconds(200);
+
+// A queued row older than this is refused, so a stuck head cannot sit on the outbox.
+constexpr uint32 kRowAgeSec = 120;
+
+// One page. A page this map leaves entirely queued is followed by the next id, a few times.
+constexpr std::size_t kPollRows = 16;
+constexpr int         kMaxPages = 4;
+
 struct Row
 {
     uint32      id{};
+    uint32      created{}; // unix time; 0 when the column could not be read
     std::string speaker;
     std::string channel;
     std::string lsname;
@@ -71,7 +90,19 @@ auto sameName(const std::string_view a, const std::string_view b) -> bool
     return true;
 }
 
-// Drop C0/C1 controls and a broken UTF-8 byte. Clip on a character boundary.
+// True when CP932 can carry this code point. A surrogate makes utf8::next throw; an emoji and
+// anything else the table leaves at 0 cannot be shown, so they are dropped before the claim.
+auto shiftJisHolds(const uint32 cp) -> bool
+{
+    if (cp == 0 || cp > 0xFFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+    {
+        return false;
+    }
+    return encoding::UnicodeToSjis[cp] != 0;
+}
+
+// Drop C0/C1 controls, a broken UTF-8 byte, and a code point Shift-JIS cannot hold. Clip on a
+// character boundary. What remains is safe for utf8ToShiftJis, and ASCII is unchanged by it.
 auto cleanText(const std::string& text) -> std::string
 {
     std::string out;
@@ -134,7 +165,7 @@ auto cleanText(const std::string& text) -> std::string
                 break;
             }
         }
-        if (!ok || cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F))
+        if (!ok || cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) || !shiftJisHolds(cp))
         {
             i += ok ? len : 1;
             continue;
@@ -212,14 +243,16 @@ auto findId(std::vector<Bot>& online, const uint32 charId) -> Bot*
     return nullptr;
 }
 
-auto loadQueued() -> std::vector<Row>
+// LIMIT matches kPollRows. CheckedQuery wants a literal, so the two are kept in step by hand.
+auto loadQueued(const uint32 afterId) -> std::vector<Row>
 {
     std::vector<Row> rows;
     const auto       rset = [&]()
     {
         BotDbTimer t;
-        return db::preparedStmt("SELECT id, speaker, channel, lsname, text FROM bot_panel_say "
-                                "WHERE status = 'queued' ORDER BY id LIMIT 5");
+        return db::preparedStmt("SELECT id, UNIX_TIMESTAMP(created) AS created_at, speaker, channel, lsname, text "
+                                "FROM bot_panel_say WHERE status = 'queued' AND id > ? ORDER BY id LIMIT 16",
+                                afterId);
     }();
     if (!rset)
     {
@@ -228,7 +261,15 @@ auto loadQueued() -> std::vector<Row>
     while (rset->next())
     {
         Row row;
-        row.id      = rset->get<uint32>("id");
+        row.id = rset->get<uint32>("id");
+        if (!rset->isNull("created_at"))
+        {
+            const auto created = rset->get<int64>("created_at");
+            if (created > 0)
+            {
+                row.created = static_cast<uint32>(created);
+            }
+        }
         row.speaker = rset->get<std::string>("speaker");
         row.channel = rset->get<std::string>("channel");
         if (!rset->isNull("lsname"))
@@ -360,34 +401,68 @@ auto decide(CCharEntity* PChar, const std::string& channel, const std::string& l
         return { true, MESSAGE_PARTY, {} };
     }
 
+    // An empty lsname means the channel's own slot. A name still wins over the channel word:
+    // linkshell and linkshell2 both search either slot.
+    if (lsname.empty())
+    {
+        const bool second = channel == "linkshell2";
+        if ((second ? PChar->PLinkshell2 : PChar->PLinkshell1) == nullptr)
+        {
+            return { false, 0, "not wearing" };
+        }
+        return { true, static_cast<uint8>(second ? MESSAGE_LINKSHELL2 : MESSAGE_LINKSHELL), {} };
+    }
+
     const auto slot = shellSlot(PChar, lsname);
     if (slot == 0)
     {
-        return { false, 0, lsname.empty() ? std::string("not wearing") : fmt::format("not wearing {}", lsname) };
+        return { false, 0, fmt::format("not wearing {}", lsname) };
     }
     return { true, static_cast<uint8>(slot == 1 ? MESSAGE_LINKSHELL : MESSAGE_LINKSHELL2), {} };
 }
 
-void handleRow(std::vector<Bot>& online, PacketSystem& packets, const Row& row, std::set<uint32>& spoke)
+// The core drops a second 0x0B5 inside kChatGap. Read the stamp; do not call isLimited.
+auto chatLimited(CCharEntity* PChar) -> bool
+{
+    const auto it = PChar->m_PacketRateLimits.find(kChatStd);
+    if (it == PChar->m_PacketRateLimits.end())
+    {
+        return false;
+    }
+    return timer::now() < it->second.lastHandled + kChatGap;
+}
+
+// False leaves the row queued. True means it was sent or refused (or another map claimed it).
+auto handleRow(std::vector<Bot>& online, PacketSystem& packets, const Row& row, std::set<uint32>& spoke) -> bool
 {
     const auto channel = lowerCopy(row.channel);
+    if (row.created != 0)
+    {
+        const auto now = earth_time::timestamp();
+        if (now > row.created && now - row.created > kRowAgeSec)
+        {
+            refuse(row, channel, "timed out");
+            return true;
+        }
+    }
     if (!knownChannel(channel))
     {
         refuse(row, channel, "bad channel");
-        return;
+        return true;
     }
 
     const auto text = cleanText(row.text);
     if (text.empty())
     {
         refuse(row, channel, "empty");
-        return;
+        return true;
     }
-    // The chat packet treats a leading ! as a command and # as a GM broadcast.
-    if (text[0] == '!' || text[0] == '#')
+    // A leading ! is a command for anyone. A leading # is a GM broadcast only when m_GMlevel > 0,
+    // so that check waits until the character is in hand.
+    if (text[0] == '!')
     {
         refuse(row, channel, "not chat");
-        return;
+        return true;
     }
 
     auto* bot = findNamed(online, row.speaker);
@@ -396,45 +471,56 @@ void handleRow(std::vector<Bot>& online, PacketSystem& packets, const Row& row, 
         if (!leaveQueued(row.speaker))
         {
             refuse(row, channel, "not an online bot");
+            return true;
         }
-        return;
+        return false;
     }
     if (!isPoolChar(bot->charId))
     {
         refuse(row, channel, "not an online bot");
-        return;
+        return true;
+    }
+    if (bot->leaving)
+    {
+        refuse(row, channel, "leaving");
+        return true;
     }
 
     auto* PChar = bot->entity();
     if (PChar == nullptr)
     {
         refuse(row, channel, "not an online bot");
-        return;
+        return true;
     }
     if (PChar->loc.zone == nullptr)
     {
-        return;
+        return false;
+    }
+    if (text[0] == '#' && PChar->m_GMlevel > 0)
+    {
+        refuse(row, channel, "not chat");
+        return true;
     }
 
     const auto decision = decide(PChar, channel, row.lsname);
     if (!decision.send)
     {
         refuse(row, channel, decision.reason);
-        return;
+        return true;
     }
 
-    // One chat packet per character per 200 ms. A second line in this poll, or a reply
-    // deliverChat is about to send, stays queued for the next poll.
+    // One 0x0B5 per character per 200 ms. A second line in this poll, a reply deliverChat is
+    // about to send, or a chat packet still inside the limiter window stays queued.
     const auto charId = bot->charId;
-    if (spoke.contains(charId) || chatReplyDue(charId))
+    if (spoke.contains(charId) || chatReplyDue(charId) || chatLimited(PChar))
     {
-        return;
+        return false;
     }
 
     // Claim before the packet, so two maps cannot both speak the row.
     if (!claim(row.id, "sent", {}))
     {
-        return;
+        return true;
     }
 
     auto* again = findId(online, charId);
@@ -446,10 +532,20 @@ void handleRow(std::vector<Bot>& online, PacketSystem& packets, const Row& row, 
                              std::string("could not send"), row.id);
         }
         logLine(row.speaker, channel, false, "could not send");
-        return;
+        return true;
     }
     spoke.insert(charId);
+    // The send stamped the limiter. A model reply still waiting would be the packet it drops.
+    if (auto* live = again->entity(); live != nullptr)
+    {
+        const auto it = live->m_PacketRateLimits.find(kChatStd);
+        if (it != live->m_PacketRateLimits.end())
+        {
+            holdChatReplies(charId, it->second.lastHandled + kChatGap);
+        }
+    }
     logLine(row.speaker, channel, true, {});
+    return true;
 }
 
 } // namespace
@@ -461,9 +557,34 @@ void pollPanelChat(std::vector<Bot>& online, PacketSystem& packets)
         return;
     }
     std::set<uint32> spoke;
-    for (const auto& row : loadQueued())
+    uint32           afterId = 0;
+    for (int page = 0; page < kMaxPages; ++page)
     {
-        handleRow(online, packets, row, spoke);
+        const auto rows = loadQueued(afterId);
+        if (rows.empty())
+        {
+            return;
+        }
+        bool finished = false;
+        bool deferred = false;
+        for (const auto& row : rows)
+        {
+            if (handleRow(online, packets, row, spoke))
+            {
+                finished = true;
+            }
+            else
+            {
+                deferred = true;
+            }
+        }
+        // A short page is the end of the queue. A page that sent or refused a row already
+        // reached past a deferred prefix. A full page left entirely queued is read past.
+        if (rows.size() < kPollRows || finished || !deferred)
+        {
+            return;
+        }
+        afterId = rows.back().id;
     }
 }
 

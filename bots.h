@@ -4101,6 +4101,10 @@ void pollPanelChat(std::vector<Bot>& online, PacketSystem& packets);
 auto sendPanelLine(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& text) -> bool;
 // True when deliverChat will send a line for this bot in the same tick. Chat packets are 200 ms apart.
 auto chatReplyDue(uint32 charId) -> bool;
+// A panel line just took this character's 0x0B5 slot. Space this character's unsent chat
+// replies so the first is not before `until` and each later one is a logic tick after that.
+// Tells are left where they are.
+void holdChatReplies(uint32 charId, timer::time_point until);
 void callout(const Bot& bot, const std::string& text, bool macro);
 void partySay(const Bot& bot, const std::string& text); // a fixed party line, bot party or not; other bots don't answer it
 auto lfmLine(const CCharEntity* PChar, uint8 center) -> std::string; // "LFM 18-24, need WHM + 2 DD"
