@@ -2456,6 +2456,11 @@ class BotModule : public CPPModule
 
         bots::handleChat(online_, poolNames_);
         bots::chatter(online_, poolNames_, now);
+        if (bots::panelChatOn() && now >= nextPanel_)
+        {
+            nextPanel_ = now + std::chrono::seconds(2);
+            bots::pollPanelChat(online_, *packets_);
+        }
         bots::deliverChat(online_, *packets_);
 
         // After settle, chat, and any zone-in this tick. The PC spawn list is cleared and the
@@ -5287,6 +5292,7 @@ class BotModule : public CPPModule
     timer::time_point             nextGrouping_{};
     timer::time_point             nextSeek_{};
     timer::time_point             nextHandoff_{};
+    timer::time_point             nextPanel_{}; // PANEL_CHAT outbox, about every 2 seconds
     struct DueInvite
     {
         uint32            charId{};

@@ -483,6 +483,24 @@ void ensureSchema()
                          "PRIMARY KEY (port)"
                          ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
     }
+    // Operator panel outbox. The poll reads it only while PANEL_CHAT is on.
+    // (status, id) is the queued scan: oldest id first, a few rows.
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("CREATE TABLE IF NOT EXISTS bot_panel_say ("
+                         "id int(10) unsigned NOT NULL AUTO_INCREMENT, "
+                         "created timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                         "speaker varchar(15) NOT NULL, "
+                         "channel varchar(16) NOT NULL, "
+                         "lsname varchar(20) NULL, "
+                         "text varchar(255) NOT NULL, "
+                         "status varchar(16) NOT NULL DEFAULT 'queued', "
+                         "reason varchar(64) NULL, "
+                         "handled timestamp NULL DEFAULT NULL, "
+                         "PRIMARY KEY (id), "
+                         "KEY idx_panel_queued (status, id)"
+                         ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+    }
 }
 
 namespace
