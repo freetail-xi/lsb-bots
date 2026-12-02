@@ -2158,11 +2158,25 @@ auto castReady(CCharEntity* PChar, const uint16 spellId) -> bool
     return req > 0 && req <= PChar->GetMLevel();
 }
 
+// The shop scroll, or charCreate's exclusive starter scroll (Cure EX, Dia EX, Stone EX).
+auto scrollInBag(CCharEntity* PChar, const uint16 spellId) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (charutils::getItemCount(PChar, static_cast<uint16>(spellId + kScrollBase)) > 0)
+    {
+        return true;
+    }
+    const auto ex = starterScrollItem(spellId);
+    return ex != 0 && charutils::getItemCount(PChar, ex) > 0;
+}
+
 // Known, or the scroll is already in the bag waiting to be read.
 auto scrollHeld(CCharEntity* PChar, const uint16 spellId) -> bool
 {
-    return PChar != nullptr && (charutils::hasSpell(PChar, spellId) != 0 ||
-                                charutils::getItemCount(PChar, static_cast<uint16>(spellId + kScrollBase)) > 0);
+    return PChar != nullptr && (charutils::hasSpell(PChar, spellId) != 0 || scrollInBag(PChar, spellId));
 }
 
 // readScroll's filters. Defined in bot_ai.cpp.
@@ -2197,7 +2211,7 @@ auto unreadCore(Bot& bot, CCharEntity* PChar, const std::initializer_list<uint16
         {
             continue;
         }
-        if (charutils::getItemCount(PChar, static_cast<uint16>(spellId + kScrollBase)) > 0)
+        if (scrollInBag(PChar, spellId))
         {
             return spellId;
         }
@@ -2598,16 +2612,14 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     else if (core.spell != 0)
     {
-        if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(core.spell)); PSpell != nullptr)
-        {
-            noteScroll(bot, PSpell, core.zone, tick);
-        }
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(core.spell));
         // Under 1000 gil the share does not apply: spend gil above the floor.
         // A fund sell stops on that same figure, so the buy after it may too. At or above 1000, a direct buy keeps the share.
         const bool poorPurse = gilOf(PChar) < kOldReserve;
         const bool fundBuy   = bot.coreFund != 0 && core.price > 0 && core.price <= bot.coreFund;
         const auto cap       = (poorPurse || fundBuy) ? gilAboveFloor(PChar) : earlySpend(PChar);
-        if (cap > 0 && core.price > 0 && core.price <= cap)
+        const bool canPay    = cap > 0 && core.price > 0 && core.price <= cap;
+        if (canPay)
         {
             const std::vector<ShopBuy> wants{ ShopBuy{ core.item, 1 } };
             uint16                     unsold = 0;
@@ -2627,17 +2639,31 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
                 releaseShop(bot);
                 return false;
             }
+            // The trip is walking. "wants scroll" is that plan, not a line with nowhere to go.
+            if (PSpell != nullptr)
+            {
+                noteScroll(bot, PSpell, core.zone, tick);
+            }
             return true;
         }
         // Gil from a crystal or a drop, then the buy. One stack is enough to start; the trip stops once it covers the scroll.
         if (core.price > 0 && fundCoreSell(bot, PChar, core.price, here, tick))
         {
+            if (PSpell != nullptr)
+            {
+                noteScroll(bot, PSpell, core.zone, tick);
+            }
             stretchForeignTrip(bot, PChar, tick);
             return true;
         }
         if (budget == 0 && gilOf(PChar) == 0)
         {
             noteNoGil(bot);
+        }
+        // Nothing to sell and the purse does not cover the counter. Keep fighting. Say so once an hour.
+        if (PSpell != nullptr && core.price > 0 && throttle(bot, 0xB2000u, static_cast<uint32>(core.spell), std::chrono::hours(1), tick))
+        {
+            ShowInfoFmt("bots: {} can't afford scroll {} yet ({} gil, price {})", bot.name, prettyName(PSpell->getName()), gilOf(PChar), core.price);
         }
         // Can't pay for the scroll and nothing in the bag funds it. Only an empty main hand continues, and not into armour.
     }

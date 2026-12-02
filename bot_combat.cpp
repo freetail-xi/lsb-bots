@@ -4109,9 +4109,58 @@ auto throttle(Bot& bot, const uint32 key, const uint32 targetId, const timer::du
 // A mage that knows no spells yet (NATURAL_MAGIC: spells come from scrolls) has nothing to cast, so it
 // fights in melee like any other player until it learns one. Test server, Dec 2: all 124 pool BLMs sat at
 // level 1, keeping caster range with auto-attack off and never landing a hit.
+// A trust bit, or a spell this job cannot cast yet, is not a way to fight. Those used to fail the empty
+// list check and leave a level-1 BLM at caster range.
 auto knowsNoSpells(const CCharEntity* PChar) -> bool
 {
-    return PChar != nullptr && PChar->m_SpellList.none();
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (PChar->m_SpellList.none())
+    {
+        return true;
+    }
+    const auto job   = PChar->GetMJob();
+    const auto level = PChar->GetMLevel();
+    for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
+    {
+        if (!PChar->m_SpellList.test(id))
+        {
+            continue;
+        }
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
+        if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST)
+        {
+            continue;
+        }
+        const auto need = PSpell->getJob(job);
+        if (need > 0 && need <= level)
+        {
+            return false;
+        }
+        if (PChar->GetSLevel() > 0 && (PSpell->getRequirements() & SPELLREQ_MAIN_JOB_ONLY) == 0)
+        {
+            const auto sub = PSpell->getJob(PChar->GetSJob());
+            if (sub > 0 && sub <= PChar->GetSLevel())
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// WHM, BLM, RDM, and the other casting jobs, with nothing they can cast. Prey, rest, and a lost fight
+// follow the melee lines. RDM is not isCaster, and still sits for MP until it has a spell.
+auto spelllessMelee(const CCharEntity* PChar) -> bool
+{
+    if (!knowsNoSpells(PChar))
+    {
+        return false;
+    }
+    const auto job = PChar->GetMJob();
+    return isCaster(job) || job == xi::Job::RDM;
 }
 
 auto isCaster(const Job job) -> bool
@@ -4156,7 +4205,9 @@ auto wantsRest(const CBattleEntity* PMember) -> bool
     {
         return false;
     }
-    const bool caster  = (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
+    // A spell-less mage rests on HP, the same line a melee job uses. Sitting for MP with nothing to cast
+    // is the "rests (mp 100%)" kneel on the sync41 log.
+    const bool caster  = !spelllessMelee(PChar) && (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
     const bool lowHP   = PChar->GetHPP() < kRestHPP;
     const bool lowMP   = PChar->GetMaxMP() > 0 && PChar->GetMPP() <= restMpPct();
     const bool keepsTP = signetWorks(PChar) || PChar->health.tp == 0;
