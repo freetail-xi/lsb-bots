@@ -2550,6 +2550,30 @@ auto partyReady(CCharEntity* PLeader) -> bool
                                });
 }
 
+// Pool members are here and fit. A real player still walking to the camp does not hold the puller.
+auto poolReady(CCharEntity* PLeader) -> bool
+{
+    if (PLeader == nullptr || PLeader->PParty == nullptr)
+    {
+        return false;
+    }
+    bool any = false;
+    for (auto* PMember : PLeader->PParty->members)
+    {
+        if (PMember == nullptr || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+        {
+            continue;
+        }
+        any = true;
+        if (PMember->PAI == nullptr || PMember->isDead() || PMember->getZone() != PLeader->getZone() || PMember->GetHPP() < 70 ||
+            distance(PMember->loc.p, PLeader->loc.p) >= 15.0f)
+        {
+            return false;
+        }
+    }
+    return any;
+}
+
 // One walk of a starter zone every few seconds, shared by every solo there. Claim and "a player is
 // standing on it" come from this list. A mob another bot already chose is held without a second walk.
 constexpr auto kCrowdSnap = std::chrono::seconds(4);
@@ -4266,6 +4290,75 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
 void kickFromParty(Bot& bot, PacketSystem& packets, const CCharEntity* PVictim);
 
 // Full (6), or a real player said to go, or the camp is outgrown. Not merely because the party is standing in town.
+// One canned party line: where this bot-led party is camping and who pulls. Said once per party.
+void tellCampPlan(Bot& bot, CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || !partyHasRealPlayer(PChar->PParty))
+    {
+        return;
+    }
+    static std::set<uint32> told;
+    if (told.size() > 64)
+    {
+        told.clear();
+    }
+    const auto partyId = PChar->PParty->GetPartyID();
+    if (partyId == 0 || told.contains(partyId))
+    {
+        return;
+    }
+
+    std::optional<xi::ZoneId> where;
+    if (bot.returnCamp && (bot.headingOut || bot.returnUntil != timer::time_point{}))
+    {
+        where = bot.returnCamp->zone;
+    }
+    else if (const auto place = campPlace(PChar))
+    {
+        where = place->zone;
+    }
+    else if (const auto* rec = recruitFor(PChar);
+             rec != nullptr && !rec->farm && (rec->atCamp || rec->campAvg > 0) && static_cast<uint16>(rec->zone) != 0)
+    {
+        // The pull may be paused in another zone, or this leader may still be in town. Say that camp,
+        // not the zone they are standing in. No zone yet: wait, and do not remember the party as told.
+        where = rec->zone;
+    }
+    if (!where || static_cast<uint16>(*where) == 0)
+    {
+        return;
+    }
+
+    CBattleEntity* PPuller = nullptr;
+    if (const auto id = pullerOf(PChar); id != 0)
+    {
+        if (auto* PWho = zoneutils::GetChar(id); PWho != nullptr)
+        {
+            PPuller = PWho;
+        }
+    }
+    if (PPuller == nullptr)
+    {
+        for (auto* PMember : PChar->PParty->members)
+        {
+            if (PMember == nullptr || !isPoolChar(PMember->id))
+            {
+                continue;
+            }
+            if (PPuller == nullptr || pullerRank(PMember->GetMJob(), PMember->GetMLevel()) < pullerRank(PPuller->GetMJob(), PPuller->GetMLevel()))
+            {
+                PPuller = PMember;
+            }
+        }
+    }
+    if (PPuller == nullptr || PPuller->getName().empty())
+    {
+        return;
+    }
+    told.insert(partyId);
+    partySay(bot, fmt::format("Camp is in {}. {} is pulling.", campZoneText(PChar, *where), PPuller->getName()));
+}
+
 void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& /*botIds*/, const timer::time_point tick)
 {
     if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || bot.returnUntil != timer::time_point{})
@@ -4279,8 +4372,13 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         return;
     }
 
-    const bool full   = PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6;
-    const bool depart = (rec != nullptr && rec->depart) || departSoon.contains(PChar->id);
+    const bool full = PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6;
+    // A real player joined a bot-led party that has not camped. Go, even short of six. Once the walk
+    // has set a camp average and this leader is in that zone, this stays false so arrival is not another head-out.
+    const bool playerGo = partyHasRealPlayer(PChar->PParty) && !hasPull(PChar) &&
+                          (rec == nullptr || (!rec->farm && !rec->atCamp &&
+                                              (rec->campAvg == 0 || (PChar->loc.zone != nullptr && PChar->getZone() != rec->zone))));
+    const bool depart = (rec != nullptr && rec->depart) || departSoon.contains(PChar->id) || playerGo;
     if (!full && !depart)
     {
         return;
@@ -4306,12 +4404,10 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     {
         // A member who has not reached the party for kApartKick is dropped, the way a player leader gives up
         // on someone who never shows. Without this a full party waited in town for hours on one member.
+        // A real player is not one of those members (apart ignores them) and is not kicked. Waiting here
+        // forever used to freeze the camp walk the moment a player joined.
         static std::map<std::pair<uint32, uint32>, timer::time_point> apartSince;
         std::erase_if(apartSince, [&](const auto& row) { return row.first.first == PChar->id && tick - row.second > std::chrono::hours(2); });
-        if (partyHasRealPlayer(PChar->PParty))
-        {
-            return;
-        }
         for (auto* PMember : PChar->PParty->members)
         {
             if (PMember == PChar || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
@@ -4409,7 +4505,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     // row covered the level) is any camp zone that is not a starter field or a nation's city.
     // Rejecting those kept a full party in town. A farm or an errand keeps the spot it was given.
     // Drop the table stay too: while it is still "go", the five-minute wait above is skipped.
-    if (!farmParty && !bot.egSit && !bot.mission && !bot.hourglass && !bot.bag && !bot.withPlayer && !partyHoldsPlayer(PChar) && average >= 10)
+    if (!farmParty && !bot.egSit && !bot.mission && !bot.hourglass && !bot.bag && average >= 10)
     {
         const bool fromTable = table.has_value();
         const auto campId    = static_cast<uint16>(camp->zone);
@@ -16978,6 +17074,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             watchCampLevel(bot, PChar, botIds, tick);
         }
         startHeadOut(bot, packets, PChar, botIds, tick);
+        if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
+        {
+            tellCampPlan(bot, PChar);
+        }
     }
 
     // A dead real party member, same zone, before follow, camp, or a trip home. PF uses this same helper.
@@ -17953,13 +18053,17 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
 
-    // Harem NM hunt does not run with a real player in the party. autoCamp refuses withPlayer, so
-    // there is no new camp. A camp already set is the normal party camp. Otherwise the party
-    // follows that player. An alliance already follows its main leader further down.
+    // Harem NM hunt does not run with a real player in the party. A party this bot is leading
+    // (formed, camped, or walking out) keeps that plan and falls through to the camp. With no
+    // plan, the party follows the player. An alliance already follows its main leader further down.
     // A help call still owns the tick. A short drop off the member list is a zone: stand, and
     // drop the hunt path so it does not keep walking. A player who is here but dead or in a
     // cutscene is stayed with. The band camp is only when that player is not in this zone.
-    if (bot.haremBot && bot.withPlayer && !company.player && bot.helpMob == 0 && PChar->PParty != nullptr)
+    // The plan belongs to the party. A member used to take the follow-the-player branch and leave the walk.
+    const auto* PLeadEnt   = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
+    const bool  botLedPlan = PLeadEnt != nullptr && isPoolChar(PLeadEnt->id) &&
+                            (hasPull(PChar) || bot.headingOut || bot.returnUntil != timer::time_point{} || recruitFor(PChar) != nullptr);
+    if (bot.haremBot && bot.withPlayer && !company.player && bot.helpMob == 0 && PChar->PParty != nullptr && !botLedPlan)
     {
         const bool leader = PChar->PParty->GetLeader() == PChar;
         const auto standHere = [&]()
@@ -18082,8 +18186,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         keyEventEntrance(bot, PChar);
     }
-    else if (!company.player && !keyGather && !haremHunt && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && (campSpot(PChar) || partyReady(PChar)) && autoCamp(PChar, bot.withPlayer))
+    else if (!company.player && !keyGather && !haremHunt && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
+             (campSpot(PChar) || partyReady(PChar) || (partyHasRealPlayer(PChar->PParty) && poolReady(PChar))) && autoCamp(PChar, false))
     {
+        // This bot leads. false keeps the camp: withPlayer used to mean "a player placed us" and autoCamp
+        // then refused to name a puller. A player-led party never reaches here. poolReady lets the bots
+        // name a puller while the real player is still walking to the spot.
         // A bot-led party at its camp: the leader stays there and the puller brings the fights in.
         if (const auto camp = campSpot(PChar); camp && distance(PChar->loc.p, *camp) > kCampSpread)
         {
