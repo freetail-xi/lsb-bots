@@ -162,38 +162,14 @@ auto stopLineNegated(const std::string& text) -> bool
 struct KillLine
 {
     bool hit{};
-    bool needsName{}; // "Name kill X": only the named bot. "kill it" / "kill the X" does not need a name.
+    bool needsName{}; // a party bot's name led the sentence: only that bot. "kill it" does not need a name.
 };
 
-auto nextAlphaWord(const std::string& text, std::size_t& pos) -> std::string_view
+// Words that may sit in front of the order and still leave it an order. "go killing" is the exception: "go" is the verb there.
+auto orderFiller(const std::string_view word) -> bool
 {
-    while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])) != 0)
-    {
-        ++pos;
-    }
-    const auto start = pos;
-    while (pos < text.size() && std::isalpha(static_cast<unsigned char>(text[pos])) != 0)
-    {
-        ++pos;
-    }
-    return std::string_view(text).substr(start, pos - start);
-}
-
-// Praise sitting on the word, with only spaces between it and "kill". "nice kill that" is talk.
-// "good, kill" is not: a comma starts a new sentence.
-auto praiseWord(const std::string_view word) -> bool
-{
-    return word == "nice" || word == "good" || word == "fast" || word == "great" || word == "clean" || word == "solid";
-}
-
-// A filler is not a bot's name. "please kill them", "go kill bats", "let's kill it", and "start killing" are still orders.
-// "lets" and "let's" are the same word once the apostrophe is dropped.
-auto fillerWord(const std::string_view word) -> bool
-{
-    return word == "please" || word == "plz" || word == "pls" || word == "just" || word == "go" || word == "now" || word == "hey" ||
-           word == "ok" || word == "okay" || word == "lets" || word == "let's" || word == "let" || word == "you" || word == "can" ||
-           word == "could" || word == "would" || word == "will" || word == "everyone" || word == "all" || word == "somebody" ||
-           word == "someone" || word == "guys" || word == "start" || word == "keep";
+    return word == "please" || word == "pls" || word == "ok" || word == "okay" || word == "now" || word == "just" || word == "go" ||
+           word == "lets" || word == "everyone" || word == "guys" || word == "all";
 }
 
 auto apostropheLen(const std::string& text, const std::size_t i) -> std::size_t
@@ -242,131 +218,142 @@ auto dropInteriorApostrophes(const std::string& text) -> std::string
     return out;
 }
 
-// Fillers and names count only in the current sentence. ". , ! ? ; :" start a new one.
-auto sentenceStart(const std::string& text, const std::size_t at) -> std::size_t
+// A party bot, already lowered. Unknown words are not names: "nice kill" is chat, "Krok kill that" is an order.
+auto namedBot(const std::string_view word, const std::vector<std::string>* names) -> bool
 {
-    std::size_t start = 0;
-    for (std::size_t i = 0; i < at && i < text.size(); ++i)
-    {
-        switch (text[i])
-        {
-            case '.':
-            case ',':
-            case '!':
-            case '?':
-            case ';':
-            case ':':
-                start = i + 1;
-                break;
-            default:
-                break;
-        }
-    }
-    return start;
+    return names != nullptr && std::ranges::any_of(*names, [&](const std::string& name) { return name == word; });
 }
 
-// True when this sentence names no bot: no words, or only fillers ("please", "let's kill").
-auto onlyFillersBefore(const std::string& text, const std::size_t at) -> bool
+// "don't" / "dont" / "do not" / "no" / "stop" / "never", on the apostrophe-normalised sentence.
+auto sentenceNegated(const std::vector<std::string_view>& words) -> bool
 {
-    std::size_t i = sentenceStart(text, at);
-    while (i < at)
+    for (std::size_t i = 0; i < words.size(); ++i)
     {
-        if (std::isalpha(static_cast<unsigned char>(text[i])) == 0)
+        if (words[i] == "dont" || words[i] == "no" || words[i] == "stop" || words[i] == "never")
         {
-            ++i;
-            continue;
+            return true;
         }
-        const auto start = i;
-        while (i < at && std::isalpha(static_cast<unsigned char>(text[i])) != 0)
+        if (words[i] == "do" && i + 1 < words.size() && words[i + 1] == "not")
         {
-            ++i;
+            return true;
         }
-        if (!fillerWord(std::string_view(text).substr(start, i - start)))
+    }
+    return false;
+}
+
+// "start killing", "keep killing", "go killing". "go kill" is the filler plus "kill", not this.
+auto killingVerb(const std::vector<std::string_view>& words, const std::size_t i) -> bool
+{
+    return i + 1 < words.size() && (words[i] == "start" || words[i] == "keep" || words[i] == "go") && words[i + 1] == "killing";
+}
+
+// Nothing after the verb is an order. So is an object. "kill time" is not. "kill the" with no noun is not.
+// "start killing it" and "go killing time" are not: that object is "it" or "time". Trailing fillers stay ("kill it now").
+auto objectAllowed(const std::vector<std::string_view>& words, std::size_t i, const bool killing) -> bool
+{
+    auto end = words.size();
+    while (end > i && orderFiller(words[end - 1]))
+    {
+        --end;
+    }
+    if (i >= end)
+    {
+        return true;
+    }
+    if (words[i] == "the" || words[i] == "a")
+    {
+        ++i;
+        if (i >= end)
         {
             return false;
         }
     }
-    return true;
+    if (killing && (words[i] == "it" || words[i] == "time"))
+    {
+        return false;
+    }
+    return words[i] != "time";
 }
 
-// The word before `at` when nothing but spaces separates them. A comma or a period means there is no such word.
-auto spacedWordBefore(const std::string& text, const std::size_t at) -> std::string_view
+// One sentence. ". , ! ? ; :" and a newline already split it. A leading bot name is a filler, and only that bot is told.
+auto sentenceAttack(const std::vector<std::string_view>& words, const std::vector<std::string>* names) -> KillLine
 {
-    std::size_t i = at;
-    while (i > 0 && std::isspace(static_cast<unsigned char>(text[i - 1])) != 0)
-    {
-        --i;
-    }
-    if (i == 0 || std::isalpha(static_cast<unsigned char>(text[i - 1])) == 0)
+    if (words.empty() || sentenceNegated(words))
     {
         return {};
     }
-    const auto end = i;
-    while (i > 0 && std::isalpha(static_cast<unsigned char>(text[i - 1])) != 0)
+    std::size_t i = 0;
+    while (i < words.size() && orderFiller(words[i]) && !killingVerb(words, i))
     {
-        --i;
+        ++i;
     }
-    return std::string_view(text).substr(i, end - i);
-}
-
-// "we're killing it" and "you're killing it" are talk. Apostrophes are already dropped, so those words are "were" and "youre".
-auto killingTalk(const std::string_view word) -> bool
-{
-    return praiseWord(word) || word == "were" || word == "youre" || word == "theyre" || word == "im" || word == "hes" || word == "shes" ||
-           word == "are" || word == "was";
-}
-
-// An order to kill, not praise. "kill", "kill!", "kill it", "start killing", "please kill them", or "Krok kill that".
-// "nice kill", "good kill", "that was a fast kill", and "we're killing it" are not.
-// "good, kill the next one" and "nice. kill the bat" are: praise does not cross a break.
-auto killLine(const std::string& raw) -> KillLine
-{
-    const auto text = dropInteriorApostrophes(raw);
-    for (auto at = text.find("kill"); at != std::string::npos; at = text.find("kill", at + 4))
+    bool needsName = false;
+    if (i < words.size() && namedBot(words[i], names) && words[i] != "kill" && words[i] != "attack" && !killingVerb(words, i))
     {
-        const bool startOk = at == 0 || std::isalpha(static_cast<unsigned char>(text[at - 1])) == 0;
-        if (!startOk)
+        needsName = true;
+        ++i;
+        while (i < words.size() && orderFiller(words[i]) && !killingVerb(words, i))
         {
-            continue;
+            ++i;
         }
-        const bool killing = at + 7 <= text.size() && text.compare(at, 7, "killing") == 0 &&
-                             (at + 7 == text.size() || std::isalpha(static_cast<unsigned char>(text[at + 7])) == 0);
-        const auto end = at + (killing ? std::size_t{ 7 } : std::size_t{ 4 });
-        if (!killing)
+    }
+    if (i >= words.size())
+    {
+        return {};
+    }
+    if (words[i] == "kill" || words[i] == "attack")
+    {
+        if (!objectAllowed(words, i + 1, false))
         {
-            const bool endOk = end >= text.size() || std::isalpha(static_cast<unsigned char>(text[end])) == 0;
-            if (!endOk)
-            {
-                continue;
-            }
+            return {};
         }
-        auto       pos    = end;
-        const auto target = nextAlphaWord(text, pos);
-        // "kill the" with nothing after it is not an order. A bare "kill" or "kill!" is.
-        if (target == "the" && nextAlphaWord(text, pos).empty())
-        {
-            continue;
-        }
-        const auto prev = spacedWordBefore(text, at);
-        if (killing)
-        {
-            if (killingTalk(prev))
-            {
-                continue;
-            }
-        }
-        else if (praiseWord(prev))
-        {
-            continue;
-        }
-        // Nothing in this sentence, or only fillers: the whole party. A name in this sentence: only that bot.
-        if (onlyFillersBefore(text, at))
-        {
-            return KillLine{ true, false };
-        }
-        return KillLine{ true, true };
+        return KillLine{ true, needsName };
+    }
+    if (killingVerb(words, i) && objectAllowed(words, i + 2, true))
+    {
+        return KillLine{ true, needsName };
     }
     return {};
+}
+
+// "kill" or "attack" as the first non-filler word of a sentence, or "start/keep/go killing".
+// Everything else that merely contains the word ("nice kill", "Krok got the kill", "we're killing it") is chat.
+auto attackLine(const std::string& raw, const std::vector<std::string>* names) -> KillLine
+{
+    const auto text = dropInteriorApostrophes(raw);
+    std::vector<std::string_view> words;
+    const auto take = [&]() -> KillLine
+    {
+        const auto hit = sentenceAttack(words, names);
+        words.clear();
+        return hit;
+    };
+    for (std::size_t at = 0; at < text.size();)
+    {
+        const auto c = static_cast<unsigned char>(text[at]);
+        if (text[at] == '.' || text[at] == ',' || text[at] == '!' || text[at] == '?' || text[at] == ';' || text[at] == ':' || text[at] == '\n' ||
+            text[at] == '\r')
+        {
+            if (const auto hit = take(); hit.hit)
+            {
+                return hit;
+            }
+            ++at;
+            continue;
+        }
+        if (std::isalpha(c) == 0)
+        {
+            ++at;
+            continue;
+        }
+        const auto start = at;
+        while (at < text.size() && std::isalpha(static_cast<unsigned char>(text[at])) != 0)
+        {
+            ++at;
+        }
+        words.emplace_back(std::string_view(text).substr(start, at - start));
+    }
+    return take();
 }
 
 struct Request
@@ -378,7 +365,7 @@ struct Request
     bool                 needsName{}; // only when a bot is named in the line
 };
 
-auto parse(const std::string& text) -> std::optional<Request>
+auto parse(const std::string& text, const std::vector<std::string>* names = nullptr) -> std::optional<Request>
 {
     // "{ Raise } ..." is a raise call, handled before this parser. Matching "raise" here cast it on the speaker.
     if (autoTranslateRaise(text))
@@ -493,17 +480,18 @@ auto parse(const std::string& text) -> std::optional<Request>
         return Request{ OrderKind::Charm, {}, true, "charm the monster" };
     }
     // "help me" is an attack. "help with ..." is not: that request belongs to the help-call path.
-    // "kill", "kill the bat", and "Krok kill that" are attacks. "nice kill" and "we're killing it" are not.
-    // "good, kill the next one" is an attack: praise does not cross a comma. "don't kill" and "no more killing" are not.
-    const bool killRefused = negatedPhrase(t, "kill") || negatedPhrase(t, "killing") || negatedPhrase(t, "attack") ||
-                             saysAny(t, { "no kill", "no killing", "not kill", "not killing", "no more kill", "no more killing", "no attack", "not attack",
-                                          "not attacking", "no more attack", "no more attacking" });
-    const auto killed = killLine(t);
+    // "kill" or "attack" has to lead the sentence. "engage" and "get it" stay whole-line orders.
+    // "nice kill", "we're killing it", "kill time", and "don't kill" are chat. "stop" is still a stop, above.
+    const auto killed = attackLine(t, names);
     const bool helpMe = says(t, "help me") && !says(t, "help with");
-    const bool attackWord = saysAny(t, { "attack", "attacking", "engage", "get it" });
-    if (!killRefused && (attackWord || killed.hit || helpMe))
+    const bool engage = saysAny(t, { "engage", "get it" });
+    if (killed.hit)
     {
-        return Request{ OrderKind::Attack, {}, true, "attack the monster", killed.needsName && !attackWord && !helpMe };
+        return Request{ OrderKind::Attack, {}, true, "attack the monster", killed.needsName };
+    }
+    if (helpMe || engage)
+    {
+        return Request{ OrderKind::Attack, {}, true, "attack the monster", false };
     }
     if (saysAny(t, { "rest", "heal up", "/heal", "take a break" }))
     {
@@ -697,8 +685,23 @@ auto pullerRank(const Job job, const uint8 level) -> int
 
 auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::vector<OrderPlan>
 {
-    const auto request = parse(text);
-    if (!request || PSpeaker == nullptr || PSpeaker->PParty == nullptr)
+    if (PSpeaker == nullptr || PSpeaker->PParty == nullptr)
+    {
+        return {};
+    }
+    // Names the attack rule may treat as a leading filler. "Krok kill that" is an order; "nice kill" is not.
+    std::vector<std::string> names;
+    for (auto* bot : bots)
+    {
+        auto* PChar = bot->entity();
+        if (PChar == nullptr || PChar->PParty != PSpeaker->PParty)
+        {
+            continue;
+        }
+        names.push_back(lowered(bot->name));
+    }
+    const auto request = parse(text, &names);
+    if (!request)
     {
         return {};
     }

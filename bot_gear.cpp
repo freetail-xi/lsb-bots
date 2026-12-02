@@ -3307,6 +3307,11 @@ auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
+    // A scroll still owed, or gil raised for one, is not spent on a weapon from this town.
+    if (bot.coreFundItem != 0 || coreReadWaiting(bot, PChar, tick))
+    {
+        return false;
+    }
     const auto                   job = static_cast<uint8>(PChar->GetMJob());
     std::array<xi::SkillType, 4> prefer{};
     const auto                   count = preferSkills(PChar->GetMJob(), prefer.data(), static_cast<uint8>(prefer.size()));
@@ -3345,7 +3350,7 @@ auto holdForWeapon(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
         clearWeaponRegear(bot);
         // The scroll comes before cheap armour, including one this purse cannot pay for yet.
         // shopSmallPurse is what buys it. The answer is cached for a minute.
-        if (scrollHoldsArmour(bot, PChar, tick))
+        if (scrollHoldsArmour(bot, PChar, tick) || bot.coreFundItem != 0 || coreReadWaiting(bot, PChar, tick))
         {
             return false;
         }
@@ -3389,6 +3394,11 @@ auto holdForWeapon(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     }
     // Already asked. The clock spaces the next try. Selling, gathering, and hunting still run.
     if (tick < bot.weaponTryAt)
+    {
+        return false;
+    }
+    // The scroll's gil, or a scroll still owed in the bag, is not spent on a weapon.
+    if (bot.coreFundItem != 0 || coreReadWaiting(bot, PChar, tick))
     {
         return false;
     }

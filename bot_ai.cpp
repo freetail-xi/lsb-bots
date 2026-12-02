@@ -13379,7 +13379,8 @@ void noteScroll(Bot& bot, CSpell* PSpell, const uint16 zone, const timer::time_p
     ShowInfoFmt("bots: {} wants scroll {} ({})", bot.name, prettyName(PSpell->getName()), zonePlaceName(static_cast<xi::ZoneId>(zone)));
 }
 
-// A scroll the server refused to read, ignored until scrollSkipAt. unreadCore uses the same test.
+// A scroll the server refused to read, ignored until scrollSkipAt. The skip is temporary:
+// a core scroll in the bag is still owed, so the next buy waits. A job that cannot cast it is not.
 auto scrollSkipped(const Bot& bot, const uint16 item, const timer::time_point tick) -> bool
 {
     if (item == 0)
