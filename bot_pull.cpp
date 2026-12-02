@@ -37,6 +37,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -885,18 +886,62 @@ auto typos(const std::string& a, const std::string& b) -> std::size_t
     return d[a.size()][b.size()];
 }
 
+// The map loads lua from ./scripts (luautils). That directory is the script root. A process whose
+// cwd is elsewhere still has the scripts next to the binary, or in a parent of the build directory.
+auto openMobFamilies() -> std::ifstream
+{
+    const std::filesystem::path rel{ "scripts/enum/mob_family.codegen.lua" };
+    std::ifstream               in{ std::filesystem::path(".") / rel };
+    if (in)
+    {
+        return in;
+    }
+    std::error_code ec;
+    auto            dir = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec)
+    {
+        return {};
+    }
+    dir = dir.parent_path();
+    for (int hop = 0; hop < 6 && !dir.empty(); ++hop)
+    {
+        std::ifstream next{ dir / rel };
+        if (next)
+        {
+            return next;
+        }
+        const auto parent = dir.parent_path();
+        if (parent == dir)
+        {
+            break;
+        }
+        dir = parent;
+    }
+    return {};
+}
+
 // Full family names from the enum ("bat", "lizard", "sea monk"). Not the pieces of a compound:
-// "monk" from Sea Monk would make "can the monk pull" a missing monster. Empty if the file is not there.
+// "monk" from Sea Monk would make "can the monk pull" a missing monster. A failed read is not cached.
 auto familyNames() -> const std::set<std::string>&
 {
-    static const auto names = []
+    static std::set<std::string> names;
+    static bool                  loaded = false;
+    if (loaded)
     {
-        std::set<std::string> out;
-        std::ifstream         in("scripts/enum/mob_family.codegen.lua");
-        if (!in)
+        return names;
+    }
+    auto in = openMobFamilies();
+    if (!in)
+    {
+        static bool warned = false;
+        if (!warned)
         {
-            return out;
+            warned = true;
+            ShowWarningFmt("bots: couldn't read scripts/enum/mob_family.codegen.lua; family names stay empty until the file can be read");
         }
+        return names;
+    }
+    {
         std::string line;
         while (std::getline(in, line))
         {
@@ -948,11 +993,11 @@ auto familyNames() -> const std::set<std::string>&
             keep();
             if (!name.empty())
             {
-                out.insert(name);
+                names.insert(name);
             }
         }
-        return out;
-    }();
+    }
+    loaded = true;
     return names;
 }
 
@@ -1953,9 +1998,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             startSample(PChar, *pull);
             ShowInfoFmt("bots: {} is going for {} (level {}, {:.0f} yalms from camp, back in ~{:.0f}s{})", PChar->getName(), PMob->getName(), PMob->GetMLevel(),
                         distance(camp, PMob->loc.p), pull->expected * pull->pace, pull->force ? ", told to pull anyway" : "");
-            // announced is the "incoming!" line, once the mob is coming. This one is only "pulling X",
-            // and a re-pick of the same mob (or any pick inside 30s) does not say it again.
-            if (pull->selectAt == timer::time_point{} || tick - pull->selectAt >= std::chrono::seconds(30))
+            // announced stays the "incoming!" line. This one is only "pulling X": a new mob always,
+            // the same mob again only after 30s. The opener does not say a second "Pulling X".
+            if (pull->selectId != PMob->id || pull->selectAt == timer::time_point{} || tick - pull->selectAt >= std::chrono::seconds(30))
             {
                 pull->selectId = PMob->id;
                 pull->selectAt = tick;
@@ -2034,7 +2079,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             PChar->PAI->PathFind->LookAt(PMob->loc.p);
             if (range > 0.0f ? openPull(bot, packets, PMob, tick) : (engage(bot, packets, PMob), true))
             {
-                if (!pull->announced)
+                // The selection line already named this mob. "incoming!" still uses announced.
+                if (!pull->announced && pull->selectId != PMob->id)
                 {
                     pull->announced = true;
                     callout(bot, fmt::format("Pulling {}", prettyName(PMob->getName())), false);

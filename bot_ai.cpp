@@ -16294,7 +16294,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         else if (idle && PChar->InvitePending.entity.UniqueNo == 0 && !joinRequest)
         {
             // A trip already walking keeps going. One that cannot finish in this party is dropped.
-            // The next piece waits until the following tick, so one buy does not start another.
+            // The next piece waits until the following tick, so a trip that just ended does not start another.
             if (bot.shop)
             {
                 if (onShopTrip(bot, packets, PChar, tick))
@@ -16303,13 +16303,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
             }
             // The scroll just bought is read before the next one is walked to. A party that is moving does not reach this.
-            if (readScroll(bot, packets, PChar, tick))
+            else if (readScroll(bot, packets, PChar, tick))
             {
                 return;
             }
-            if (smallPurseOn() && shopSmallPurse(bot, PChar, tick) && onShopTrip(bot, packets, PChar, tick))
+            else if (smallPurseOn() && shopSmallPurse(bot, PChar, tick))
             {
-                return;
+                if (onShopTrip(bot, packets, PChar, tick))
+                {
+                    return;
+                }
             }
             else if (playerItemsOn() && !mainWeaponReady(PChar) && shopWeaponInTown(bot, PChar, tick) &&
                      onShopTrip(bot, packets, PChar, tick))

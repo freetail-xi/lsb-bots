@@ -1584,11 +1584,13 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
     }
     if (walk)
     {
-        // Only the main healer walks out to a cure, and only while nothing is on them.
-        // A tank or a melee with a cure sub cures in range, the way it did before the walk.
+        // The main healer walks out to a cure, and so does a party with no WHM/RDM/SCH, or a bot
+        // covering while that healer can't cast. Not while this bot is engaged or holding hate.
+        // A tank or a melee with a cure sub, and a healer who is up, cures in range.
         const bool selfEngaged = PChar->PAI != nullptr && (PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr);
+        const bool mainWalk    = PHealer == PChar || PHealer == nullptr || cover;
         bool       holdingHate = false;
-        if (PHealer == PChar && !selfEngaged && PChar->loc.zone != nullptr)
+        if (mainWalk && !selfEngaged && PChar->loc.zone != nullptr)
         {
             snapshotHot(PChar->loc.zone, [&](CMobEntity* PMob)
                         {
@@ -1599,7 +1601,7 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
                             }
                         });
         }
-        if (PHealer == PChar && !selfEngaged && !holdingHate)
+        if (mainWalk && !selfEngaged && !holdingHate)
         {
             noteHealSkip(bot, PChar, PWorst, 1, "out of range", tick);
             walkTo(PChar, PWorst->loc.p, std::max(4.0f, kSpellRange - 4.0f), tick, "a cure");

@@ -159,6 +159,116 @@ auto stopLineNegated(const std::string& text) -> bool
     return negatedPhrase(text, "stop");
 }
 
+struct KillLine
+{
+    bool hit{};
+    bool needsName{}; // "Name kill X": only the named bot. "kill it" / "kill the X" does not need a name.
+};
+
+auto nextAlphaWord(const std::string& text, std::size_t& pos) -> std::string_view
+{
+    while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])) != 0)
+    {
+        ++pos;
+    }
+    const auto start = pos;
+    while (pos < text.size() && std::isalpha(static_cast<unsigned char>(text[pos])) != 0)
+    {
+        ++pos;
+    }
+    return std::string_view(text).substr(start, pos - start);
+}
+
+auto prevAlphaWord(const std::string& text, const std::size_t at) -> std::string_view
+{
+    std::size_t i = at;
+    while (i > 0 && std::isalpha(static_cast<unsigned char>(text[i - 1])) == 0)
+    {
+        --i;
+    }
+    const auto end = i;
+    while (i > 0 && std::isalpha(static_cast<unsigned char>(text[i - 1])) != 0)
+    {
+        --i;
+    }
+    return std::string_view(text).substr(i, end - i);
+}
+
+// Praise sitting on the word. "nice kill that" and "fast kill the bats" are talk.
+auto praiseWord(const std::string_view word) -> bool
+{
+    return word == "nice" || word == "good" || word == "fast" || word == "great" || word == "clean" || word == "solid";
+}
+
+// A filler is not a bot's name. "please kill them" and "go kill bats" are still orders.
+auto fillerWord(const std::string_view word) -> bool
+{
+    return word == "please" || word == "plz" || word == "pls" || word == "just" || word == "go" || word == "now" || word == "hey" ||
+           word == "ok" || word == "okay" || word == "lets" || word == "let" || word == "you" || word == "can" || word == "could" ||
+           word == "would" || word == "will" || word == "everyone" || word == "all" || word == "somebody" || word == "someone" || word == "guys";
+}
+
+// True when nothing before `at` names a bot: no words, or only fillers ("please", "go kill").
+auto onlyFillersBefore(const std::string& text, const std::size_t at) -> bool
+{
+    std::size_t i = 0;
+    while (i < at)
+    {
+        if (std::isalpha(static_cast<unsigned char>(text[i])) == 0)
+        {
+            ++i;
+            continue;
+        }
+        const auto start = i;
+        while (i < at && std::isalpha(static_cast<unsigned char>(text[i])) != 0)
+        {
+            ++i;
+        }
+        if (!fillerWord(std::string_view(text).substr(start, i - start)))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// An order to kill, not praise. "kill it", "kill that", "kill the bat", "please kill them", or "Krok kill that".
+// "nice kill", "nice kill that", "that was a fast kill", and "we're killing it" are not.
+auto killLine(const std::string& text) -> KillLine
+{
+    for (auto at = text.find("kill"); at != std::string::npos; at = text.find("kill", at + 4))
+    {
+        const bool startOk = at == 0 || std::isalpha(static_cast<unsigned char>(text[at - 1])) == 0;
+        const auto end     = at + 4;
+        const bool endOk   = end >= text.size() || std::isalpha(static_cast<unsigned char>(text[end])) == 0;
+        if (!startOk || !endOk)
+        {
+            continue;
+        }
+        auto       pos    = end;
+        const auto target = nextAlphaWord(text, pos);
+        if (target.empty())
+        {
+            continue;
+        }
+        if (target == "the" && nextAlphaWord(text, pos).empty())
+        {
+            continue;
+        }
+        if (praiseWord(prevAlphaWord(text, at)))
+        {
+            continue;
+        }
+        // Nothing in front, or only fillers: the whole party. A name in front: only that bot.
+        if (onlyFillersBefore(text, at))
+        {
+            return KillLine{ true, false };
+        }
+        return KillLine{ true, true };
+    }
+    return {};
+}
+
 struct Request
 {
     OrderKind            kind{};
@@ -283,14 +393,17 @@ auto parse(const std::string& text) -> std::optional<Request>
         return Request{ OrderKind::Charm, {}, true, "charm the monster" };
     }
     // "help me" is an attack. "help with ..." is not: that request belongs to the help-call path.
-    // "kill the bat" is an attack too. pullChoice no longer keeps it as a pull list.
+    // "kill the bat" and "Krok kill that" are attacks. "nice kill" and "we're killing it" are not.
     // "don't kill", "no kill", "no more killing" and "not killing" are not.
     const bool killRefused = negatedPhrase(t, "kill") || negatedPhrase(t, "killing") || negatedPhrase(t, "attack") ||
                              saysAny(t, { "no kill", "no killing", "not kill", "not killing", "no more kill", "no more killing", "no attack", "not attack",
                                           "not attacking", "no more attack", "no more attacking" });
-    if (!killRefused && (saysAny(t, { "attack", "attacking", "engage", "kill", "killing", "kill it", "get it" }) || (says(t, "help me") && !says(t, "help with"))))
+    const auto killed = killLine(t);
+    const bool helpMe = says(t, "help me") && !says(t, "help with");
+    const bool attackWord = saysAny(t, { "attack", "attacking", "engage", "get it" });
+    if (!killRefused && (attackWord || killed.hit || helpMe))
     {
-        return Request{ OrderKind::Attack, {}, true, "attack the monster" };
+        return Request{ OrderKind::Attack, {}, true, "attack the monster", killed.needsName && !attackWord && !helpMe };
     }
     if (saysAny(t, { "rest", "heal up", "/heal", "take a break" }))
     {

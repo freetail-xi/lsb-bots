@@ -49,7 +49,9 @@
 #include "map/zone.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -105,6 +107,14 @@ auto budgetOf(CCharEntity* PChar) -> uint32
     }
     const auto slice = static_cast<uint32>((static_cast<uint64>(gil) * std::min<uint32>(share, 100)) / 100);
     return std::min(slice, gil - reserve);
+}
+
+// Gil above SHOP_GIL_FLOOR. The core-scroll fund stops on this, and the buy spends the same figure.
+auto gilAboveFloor(CCharEntity* PChar) -> uint32
+{
+    const auto held  = gilOf(PChar);
+    const auto floor = shopGilFloor();
+    return held > floor ? held - floor : 0u;
 }
 
 // What the early buy may spend. Under the old reserve, the share does not apply: the purse above the floor.
@@ -332,30 +342,44 @@ auto nationFameShop(const shops::Vendor& vendor) -> bool
     return std::binary_search(std::begin(kNames), std::end(kNames), vendor.name, [](const char* a, const char* b) { return std::strcmp(a, b) < 0; });
 }
 
-// Nation fame, price rank 6 at zero fame: list * 105 / 100. A new character pays 70 for the 67 gil Cure.
-// A shop that does not pass a fame area charges the list price. Proud Beard is 270, not 283.
-auto nationBuyPrice(const CCharEntity* PChar, const shops::Vendor& vendor, const uint32 list) -> uint32
+// xi.shop.general opened with xi.fameArea.SELBINA_RABAO. Plain Selbina/Rabao counters (Falgima, Generoit) are not here.
+auto selbinaFameShop(const shops::Vendor& vendor) -> bool
 {
-    if (list == 0 || !nationFameShop(vendor))
+    if (vendor.name == nullptr)
     {
-        return list;
+        return false;
     }
-    const auto nation = vendorNation(vendor.zone);
-    if (nation > 2 || PChar == nullptr)
+    static constexpr const char* kNames[] = {
+        "Brave_Ox", "Brave_Wolf", "Chutarmire", "Dohdjuma", "Herminia", "Quelpia", "Scamplix", "Shiny_Teeth", "Torapiont",
+    };
+    return std::binary_search(std::begin(kNames), std::end(kNames), vendor.name, [](const char* a, const char* b) { return std::strcmp(a, b) < 0; });
+}
+
+// xi.shop.general opened with xi.fameArea.NORG. Solby-Maholby is a plain general and stays at the list.
+auto norgFameShop(const shops::Vendor& vendor) -> bool
+{
+    return vendor.name != nullptr && std::strcmp(vendor.name, "Ghebi_Damomohe") == 0;
+}
+
+// xi.shop.general opened with xi.fameArea.JEUNO. Rank stays 11, so only SHOP_PRICE moves the gil.
+auto jeunoFameShop(const shops::Vendor& vendor) -> bool
+{
+    if (vendor.name == nullptr)
     {
-        return list;
+        return false;
     }
-    const auto mine  = fameOf(PChar, nation);
-    uint32     other = 0;
-    for (uint8 n = 0; n < 3; ++n)
-    {
-        if (n != nation)
-        {
-            other += fameOf(PChar, n);
-        }
-    }
-    const auto raw  = static_cast<int64>(2400) + static_cast<int64>(mine) * 4 - static_cast<int64>(other) + 399;
-    auto       rank = raw > 0 ? static_cast<int>(raw / 400) : 0;
+    static constexpr const char* kNames[] = { "Dabih_Jajalioh", "Macchi_Gazlitah" };
+    return std::binary_search(std::begin(kNames), std::end(kNames), vendor.name, [](const char* a, const char* b) { return std::strcmp(a, b) < 0; });
+}
+
+// getFame caps at 2500. The shop script reads that capped value.
+auto fameCapped(const CCharEntity* PChar, const uint8 nation) -> uint16
+{
+    return std::min<uint16>(fameOf(PChar, nation), 2500);
+}
+
+auto clampPriceRank(int rank) -> int
+{
     if (rank < 1)
     {
         rank = 1;
@@ -364,7 +388,80 @@ auto nationBuyPrice(const CCharEntity* PChar, const shops::Vendor& vendor, const
     {
         rank = 21;
     }
-    return std::max<uint32>(1, list * static_cast<uint32>(111 - rank) / 100);
+    return rank;
+}
+
+// scripts/globals/shop.lua getPriceRank, then floor(list * (111 - rank) / 100), then floor(that * SHOP_PRICE).
+// A shop that does not pass a fame area charges the list. Proud Beard is 270, not 283, and is not multiplied.
+auto nationBuyPrice(const CCharEntity* PChar, const shops::Vendor& vendor, const uint32 list) -> uint32
+{
+    if (list == 0 || PChar == nullptr)
+    {
+        return list;
+    }
+    const bool nation  = nationFameShop(vendor);
+    const bool selbina = !nation && selbinaFameShop(vendor);
+    const bool norg    = !nation && !selbina && norgFameShop(vendor);
+    const bool jeuno   = !nation && !selbina && !norg && jeunoFameShop(vendor);
+    if (!nation && !selbina && !norg && !jeuno)
+    {
+        return list;
+    }
+
+    int rank = 11;
+    if (nation)
+    {
+        // Kazham and Mhaura are outside the three cities and still pass Windurst fame, then SHOP_PRICE.
+        auto area = vendorNation(vendor.zone);
+        if (area > 2)
+        {
+            area = 2;
+        }
+        const auto mine  = fameOf(PChar, area);
+        uint32     other = 0;
+        for (uint8 n = 0; n < 3; ++n)
+        {
+            if (n != area)
+            {
+                other += fameOf(PChar, n);
+            }
+        }
+        const auto raw = static_cast<int64>(2400) + static_cast<int64>(mine) * 4 - static_cast<int64>(other) + 399;
+        rank           = raw > 0 ? static_cast<int>(raw / 400) : 0;
+    }
+    else if (selbina)
+    {
+        // floor((1200 + Sandoria + Bastok - Windurst + 199) / 200). Zero fame is rank 6, the same 105%.
+        const auto total = static_cast<int64>(fameCapped(PChar, 0)) + fameCapped(PChar, 1) - fameCapped(PChar, 2);
+        const auto raw   = static_cast<int64>(1200) + total + 199;
+        rank             = raw > 0 ? static_cast<int>(raw / 200) : 0;
+    }
+    else if (norg)
+    {
+        const auto norgFame = std::min<uint16>(PChar->profile.fame.Norg, 2500);
+        const auto nations  = static_cast<int64>(fameCapped(PChar, 0)) + fameCapped(PChar, 1) + fameCapped(PChar, 2);
+        const auto raw      = static_cast<int64>(7200) + static_cast<int64>(norgFame) * 12 - nations + 1199;
+        rank                = raw > 0 ? static_cast<int>(raw / 1200) : 0;
+    }
+    rank = clampPriceRank(rank);
+    const auto adjusted = std::max<uint32>(1, list * static_cast<uint32>(111 - rank) / 100);
+
+    // main.SHOP_PRICE. 1.0 leaves the fame price unchanged. Every purse check uses this return.
+    const auto mult = static_cast<double>(settingOr<float>("main.SHOP_PRICE", 1.0f));
+    if (!(mult > 0.0) || std::abs(mult - 1.0) < 0.0000001)
+    {
+        return adjusted;
+    }
+    const auto scaled = std::floor(static_cast<double>(adjusted) * mult + 1e-6);
+    if (scaled <= 1.0)
+    {
+        return 1;
+    }
+    if (scaled >= 4000000000.0)
+    {
+        return 4000000000u;
+    }
+    return static_cast<uint32>(scaled);
 }
 
 // Sororo and Kususu stock Banish while their nation is not third. Regine's counter is an event menu.
@@ -938,8 +1035,9 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 {
     auto& trip = *bot.shop;
-    // A core-scroll sell keeps going while the bag has room, and stops once the purse can pay.
-    if (trip.fundGil != 0 && earlySpend(PChar) >= trip.fundGil)
+    // A core-scroll sell keeps going while the bag has room, and stops once gil above the floor covers the scroll.
+    // earlySpend drops to the 30% share at 1000 gil, so that check sold the rest of the bag.
+    if (trip.fundGil != 0 && gilAboveFloor(PChar) >= trip.fundGil)
     {
         if (trip.sold > 0)
         {
@@ -1138,7 +1236,7 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     // playerWant is the PLAYER_ITEMS list. SHOPPING stays the gate for every other caller.
     // ownGil spends the bot's gil. The shop reserve stays in place for every other buy.
     // early is the small-purse buy: under 1000 gil the share does not cap it.
-    // spendAtLeast is the bait floor: only a fishing trip passes it.
+    // spendAtLeast is a floor under that budget: a fishing trip passes the bait money, a core scroll its counter price.
     if ((!shoppingOn() && !playerWant && !early) || PChar == nullptr || wants.empty() || bot.shop)
     {
         return false;
@@ -1149,6 +1247,12 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     if (early || (ownGil && poorPurse))
     {
         budget = earlySpend(PChar);
+        // The fund sell stops on gil above the floor. A scroll that figure covers is bought with it,
+        // not with the 30% share, or the sell would stop and the buy would refuse the same price.
+        if (early && spendAtLeast > budget && gilAboveFloor(PChar) >= spendAtLeast)
+        {
+            budget = gilAboveFloor(PChar);
+        }
     }
     else if (ownGil)
     {
@@ -1235,6 +1339,24 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
 
     for (const auto& want : wants)
     {
+        // Banish is not in the generated table. Sororo and Kususu stock it while their nation is not third.
+        if (want.item == kBanishScroll)
+        {
+            bool stocked = false;
+            for (const auto& vendor : shops::kVendors)
+            {
+                if (!pastShop(vendor.zone) && banishStocked(vendor))
+                {
+                    stocked = true;
+                    break;
+                }
+            }
+            if (!stocked)
+            {
+                nobody.push_back(want.item);
+            }
+            continue;
+        }
         const auto it = gByItem.find(want.item);
         if (it == gByItem.end())
         {
@@ -1423,6 +1545,23 @@ auto rankHash(const CCharEntity* PChar) -> uint32
     return hash;
 }
 
+// Fame and a settings reload change the counter price. Two bots with the same job must not share a scan.
+auto buyerKey(const CCharEntity* PChar) -> uint32
+{
+    uint32 hash = rankHash(PChar);
+    const auto mix = [&](const uint32 value)
+    {
+        hash ^= value;
+        hash *= 16777619u;
+    };
+    mix(PChar->profile.fame.Sandoria);
+    mix(PChar->profile.fame.Bastok);
+    mix(PChar->profile.fame.Windurst);
+    mix(PChar->profile.fame.Norg);
+    mix(static_cast<uint32>(settings::detail::generation.load(std::memory_order_relaxed)));
+    return hash;
+}
+
 auto preferHash(const xi::SkillType* prefer, const uint8 count) -> uint32
 {
     uint32 hash = count;
@@ -1598,7 +1737,7 @@ auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, con
     const auto gil        = cap != 0 ? cap : spendCap(PChar);
     const auto race       = PChar->look.race;
     const WeaponKey key{ job, level, race, static_cast<uint8>(PChar->profile.nation), static_cast<uint16>(PChar->getZone()),
-                         static_cast<uint8>(hereOnly ? 1 : 0), preferHash(prefer, preferCount), gil, rankHash(PChar) };
+                         static_cast<uint8>(hereOnly ? 1 : 0), preferHash(prefer, preferCount), gil, buyerKey(PChar) };
     static std::map<WeaponKey, ShopHit<WeaponOffer>> held;
     if (const auto hit = recallShop(held, key, std::chrono::minutes(1)))
     {
@@ -1640,7 +1779,9 @@ auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, con
                 continue;
             }
             anyOpen = true;
-            if (offer.price > gil)
+            // The counter price, fame and SHOP_PRICE included. The list price would pick a weapon the purse cannot pay.
+            const auto pay = nationBuyPrice(PChar, vendor, offer.price);
+            if (pay == 0 || pay > gil)
             {
                 continue;
             }
@@ -1648,14 +1789,14 @@ auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, con
             const auto where = vendorScore(PChar, vendor);
             const bool better = bestItem == 0 || rank < bestRank ||
                                 (rank == bestRank && (tier < bestTier ||
-                                  (tier == bestTier && (score > bestScore || (score == bestScore && (offer.price < bestPrice || (offer.price == bestPrice && where < bestVendor)))))));
+                                  (tier == bestTier && (score > bestScore || (score == bestScore && (pay < bestPrice || (pay == bestPrice && where < bestVendor)))))));
             if (better)
             {
                 bestItem   = itemId;
                 bestRank   = rank;
                 bestTier   = tier;
                 bestScore  = score;
-                bestPrice  = offer.price;
+                bestPrice  = pay;
                 bestVendor = where;
             }
         }
@@ -1696,7 +1837,7 @@ auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
     {
         return wants;
     }
-    const ArmourKey key{ job, level, race, static_cast<uint8>(PChar->profile.nation), static_cast<uint16>(PChar->getZone()), rankHash(PChar) };
+    const ArmourKey key{ job, level, race, static_cast<uint8>(PChar->profile.nation), static_cast<uint16>(PChar->getZone()), buyerKey(PChar) };
     static std::map<ArmourKey, ShopHit<ArmourPick>> held;
     ArmourPick pick{};
     if (const auto hit = recallShop(held, key, std::chrono::minutes(1)))
@@ -1727,11 +1868,16 @@ auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
                     {
                         continue;
                     }
+                    const auto pay   = nationBuyPrice(PChar, vendor, offer.price);
                     const auto where = vendorScore(PChar, vendor);
-                    if (bestId == 0 || offer.price < bestPrice || (offer.price == bestPrice && where < bestWhere))
+                    if (pay == 0)
+                    {
+                        continue;
+                    }
+                    if (bestId == 0 || pay < bestPrice || (pay == bestPrice && where < bestWhere))
                     {
                         bestId    = itemId;
-                        bestPrice = offer.price;
+                        bestPrice = pay;
                         bestWhere = where;
                     }
                 }
@@ -1769,40 +1915,62 @@ auto cheapestShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint1
     {
         return false;
     }
+
+    bool found     = false;
+    bool foundOpen = false;
+    int  bestScore = 0;
+    // Same counter price supplyShelf returns (fame and SHOP_PRICE). The list price sent a bot to a shelf it could not pay.
+    const auto take = [&](const shops::Vendor& vendor, const shops::Offer& offer)
+    {
+        if (pastShop(vendor.zone) || !rankOk(PChar, offer) || offer.price == 0)
+        {
+            return;
+        }
+        const bool now = openNow(vendor);
+        if (foundOpen && !now)
+        {
+            return;
+        }
+        const auto pay   = nationBuyPrice(PChar, vendor, offer.price);
+        const auto score = vendorScore(PChar, vendor);
+        if (pay == 0)
+        {
+            return;
+        }
+        const bool better = !found || (now && !foundOpen) || (now == foundOpen && (pay < price || (pay == price && score < bestScore)));
+        if (!better)
+        {
+            return;
+        }
+        found     = true;
+        foundOpen = now;
+        price     = pay;
+        zone      = vendor.zone;
+        open      = now;
+        bestScore = score;
+    };
+
+    // Banish is conquest place 2, so it is not in the generated table. Sororo and Kususu stock it while not third.
+    if (itemId == kBanishScroll)
+    {
+        for (const auto& vendor : shops::kVendors)
+        {
+            if (banishStocked(vendor))
+            {
+                take(vendor, kBanishOffer);
+            }
+        }
+        return found;
+    }
+
     const auto it = gByItem.find(itemId);
     if (it == gByItem.end())
     {
         return false;
     }
-
-    bool found     = false;
-    bool foundOpen = false;
-    int  bestScore = 0;
     for (const auto& shelf : it->second)
     {
-        const auto& offer  = shops::kOffers[shelf.offer];
-        const auto& vendor = shops::kVendors[shelf.vendor];
-        if (pastShop(vendor.zone) || !rankOk(PChar, offer) || offer.price == 0)
-        {
-            continue;
-        }
-        const bool now = openNow(vendor);
-        if (foundOpen && !now)
-        {
-            continue;
-        }
-        const auto score  = vendorScore(PChar, vendor);
-        const bool better = !found || (now && !foundOpen) || (now == foundOpen && (offer.price < price || (offer.price == price && score < bestScore)));
-        if (!better)
-        {
-            continue;
-        }
-        found     = true;
-        foundOpen = now;
-        price     = offer.price;
-        zone      = vendor.zone;
-        open      = now;
-        bestScore = score;
+        take(shops::kVendors[shelf.vendor], shops::kOffers[shelf.offer]);
     }
     return found;
 }
@@ -1856,28 +2024,36 @@ auto supplyShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint16&
 // Cheapest open offer. hereOnly keeps a party in the town it is already standing in.
 auto openPrice(CCharEntity* PChar, const uint16 itemId, const bool hereOnly) -> uint32
 {
+    if (PChar == nullptr || itemId == 0)
+    {
+        return 0;
+    }
+    // Banish is not in the generated table. The lookup miss must not skip Sororo and Kususu.
     const auto it = gByItem.find(itemId);
-    if (it == gByItem.end() || PChar == nullptr)
+    if (it == gByItem.end() && itemId != kBanishScroll)
     {
         return 0;
     }
     uint32 best = 0;
-    for (const auto& shelf : it->second)
+    if (it != gByItem.end())
     {
-        const auto& vendor = shops::kVendors[shelf.vendor];
-        const auto& offer  = shops::kOffers[shelf.offer];
-        if (pastShop(vendor.zone) || (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone))
+        for (const auto& shelf : it->second)
         {
-            continue;
-        }
-        if (!openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0)
-        {
-            continue;
-        }
-        const auto pay = nationBuyPrice(PChar, vendor, offer.price);
-        if (best == 0 || pay < best)
-        {
-            best = pay;
+            const auto& vendor = shops::kVendors[shelf.vendor];
+            const auto& offer  = shops::kOffers[shelf.offer];
+            if (pastShop(vendor.zone) || (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone))
+            {
+                continue;
+            }
+            if (!openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0)
+            {
+                continue;
+            }
+            const auto pay = nationBuyPrice(PChar, vendor, offer.price);
+            if (best == 0 || pay < best)
+            {
+                best = pay;
+            }
         }
     }
     if (itemId == kBanishScroll)
@@ -1938,6 +2114,7 @@ struct CoreScroll
     uint16 item{};
     uint32 price{}; // what the counter charges, not the list price
     uint16 zone{};
+    bool   unread{}; // in the bag and not learned. Read it before another scroll or a piece of gear.
 };
 
 auto learnsScrolls(const xi::Job job) -> bool
@@ -1980,6 +2157,36 @@ auto scrollHeld(CCharEntity* PChar, const uint16 spellId) -> bool
                                 charutils::getItemCount(PChar, static_cast<uint16>(spellId + kScrollBase)) > 0);
 }
 
+// A core scroll in the bag that this job can cast and has not learned. The next buy waits until it is read.
+auto unreadCore(CCharEntity* PChar, const std::initializer_list<uint16> spells) -> uint16
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    for (const auto spellId : spells)
+    {
+        if (!castReady(PChar, spellId) || charutils::hasSpell(PChar, spellId) != 0)
+        {
+            continue;
+        }
+        if (charutils::getItemCount(PChar, static_cast<uint16>(spellId + kScrollBase)) > 0)
+        {
+            return spellId;
+        }
+    }
+    return 0;
+}
+
+auto heldUnread(const uint16 spellId) -> CoreScroll
+{
+    CoreScroll out;
+    out.spell  = spellId;
+    out.item   = static_cast<uint16>(spellId + kScrollBase);
+    out.unread = true;
+    return out;
+}
+
 auto priceScroll(CCharEntity* PChar, const uint16 spellId, const bool hereOnly) -> CoreScroll
 {
     CoreScroll out;
@@ -2016,6 +2223,10 @@ auto chooseCore(CCharEntity* PChar, const bool hereOnly) -> CoreScroll
         constexpr uint16 kCure   = 1;
         constexpr uint16 kDia    = 23;
         constexpr uint16 kBanish = 28;
+        if (const auto waiting = unreadCore(PChar, { kCure, kDia, kBanish }))
+        {
+            return heldUnread(waiting);
+        }
         if (castReady(PChar, kCure) && !scrollHeld(PChar, kCure))
         {
             return priceScroll(PChar, kCure, hereOnly);
@@ -2038,8 +2249,17 @@ auto chooseCore(CCharEntity* PChar, const bool hereOnly) -> CoreScroll
     if (job == xi::Job::BLM)
     {
         // Stone, Water, Aero, Fire, Blizzard, Thunder. The first one still missing.
-        for (const auto spellId : { static_cast<uint16>(159), static_cast<uint16>(169), static_cast<uint16>(154),
-                                    static_cast<uint16>(144), static_cast<uint16>(149), static_cast<uint16>(164) })
+        constexpr uint16 kStone = 159;
+        constexpr uint16 kWater = 169;
+        constexpr uint16 kAero  = 154;
+        constexpr uint16 kFire  = 144;
+        constexpr uint16 kBliz  = 149;
+        constexpr uint16 kThun  = 164;
+        if (const auto waiting = unreadCore(PChar, { kStone, kWater, kAero, kFire, kBliz, kThun }))
+        {
+            return heldUnread(waiting);
+        }
+        for (const auto spellId : { kStone, kWater, kAero, kFire, kBliz, kThun })
         {
             if (!castReady(PChar, spellId) || scrollHeld(PChar, spellId))
             {
@@ -2051,8 +2271,14 @@ auto chooseCore(CCharEntity* PChar, const bool hereOnly) -> CoreScroll
     }
     if (job == xi::Job::RDM)
     {
+        constexpr uint16 kCure = 1;
+        constexpr uint16 kDia  = 23;
+        if (const auto waiting = unreadCore(PChar, { kCure, kDia }))
+        {
+            return heldUnread(waiting);
+        }
         CoreScroll best{};
-        for (const auto spellId : { static_cast<uint16>(1), static_cast<uint16>(23) })
+        for (const auto spellId : { kCure, kDia })
         {
             auto pick = take(spellId);
             if (pick.spell == 0)
@@ -2087,9 +2313,13 @@ auto chooseCore(CCharEntity* PChar, const bool hereOnly) -> CoreScroll
             firstId  = id;
         }
     }
-    if (firstId == 0 || firstReq > PChar->GetMLevel() || scrollHeld(PChar, firstId))
+    if (firstId == 0 || firstReq > PChar->GetMLevel() || charutils::hasSpell(PChar, firstId) != 0)
     {
         return {};
+    }
+    if (charutils::getItemCount(PChar, static_cast<uint16>(firstId + kScrollBase)) > 0)
+    {
+        return heldUnread(firstId);
     }
     return priceScroll(PChar, firstId, hereOnly);
 }
@@ -2101,6 +2331,10 @@ auto earlyScroll(CCharEntity* PChar, const uint32 budget, const bool hereOnly) -
         return 0;
     }
     const auto pick = chooseCore(PChar, hereOnly);
+    if (pick.unread)
+    {
+        return pick.item;
+    }
     if (pick.item == 0 || pick.price == 0 || pick.price > budget)
     {
         return 0;
@@ -2279,18 +2513,29 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     const auto budget = earlySpend(PChar);
     const bool focus  = soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel()));
     // The core scroll comes before a weapon. An unaffordable weapon used to return here and the scroll never started.
-    const auto core = chooseCore(PChar, here);
-    if (core.spell != 0)
+    const auto core    = chooseCore(PChar, here);
+    const bool oweCore = core.spell != 0;
+    if (core.unread)
+    {
+        // In the bag, not learned. Read it before a weapon, armour, or the next scroll.
+        // With natural magic off the read never runs, so an empty main hand may still buy its weapon.
+        if (naturalMagicOn())
+        {
+            waitEarly(bot, tick, std::chrono::minutes(1));
+            return false;
+        }
+    }
+    else if (core.spell != 0)
     {
         if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(core.spell)); PSpell != nullptr)
         {
             noteScroll(bot, PSpell, core.zone, tick);
         }
-        if (budget > 0 && core.price > 0 && core.price <= budget)
+        if (gilAboveFloor(PChar) > 0 && core.price > 0 && core.price <= gilAboveFloor(PChar))
         {
             const std::vector<ShopBuy> wants{ ShopBuy{ core.item, 1 } };
             uint16                     unsold = 0;
-            if (!shopForSupplies(bot, PChar, wants, unsold, true, false, here, true) || !bot.shop)
+            if (!shopForSupplies(bot, PChar, wants, unsold, true, false, here, true, core.price) || !bot.shop)
             {
                 waitEarly(bot, tick, std::chrono::minutes(1));
                 return false;
@@ -2317,15 +2562,21 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         {
             noteNoGil(bot);
         }
-        waitEarly(bot, tick, std::chrono::minutes(1));
-        return false;
+        // Can't pay for the scroll and nothing in the bag funds it. Only an empty main hand continues, and not into armour.
     }
-    if (budget == 0)
+    else if (budget == 0)
     {
         if (gilOf(PChar) == 0)
         {
             noteNoGil(bot);
         }
+        waitEarly(bot, tick, std::chrono::minutes(1));
+        return false;
+    }
+
+    // The scroll is still owed. Armour would spend the gil the fund sell is waiting on.
+    if (oweCore && holdsMainWeapon(PChar))
+    {
         waitEarly(bot, tick, std::chrono::minutes(1));
         return false;
     }
@@ -2353,8 +2604,8 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
             return false;
         }
     }
-    // Under the focus, armour stays blocked. The weapon above is the buy this switch still allows.
-    if (item == 0 && poor && !focus)
+    // Under the focus, armour stays blocked. So does a purse that still owes a core scroll.
+    if (item == 0 && poor && !focus && !oweCore)
     {
         item = oneArmour(PChar, here);
     }
@@ -2432,9 +2683,10 @@ auto replacementRod(CCharEntity* PChar, const uint16 broken) -> uint16
             {
                 const auto& vendor = shops::kVendors[shelf.vendor];
                 const auto& offer  = shops::kOffers[shelf.offer];
-                if (openNow(vendor) && rankOk(PChar, offer) && offer.price != 0 && offer.price < price)
+                const auto pay = nationBuyPrice(PChar, vendor, offer.price);
+                if (openNow(vendor) && rankOk(PChar, offer) && pay != 0 && pay < price)
                 {
-                    price = offer.price;
+                    price = pay;
                 }
             }
         }
@@ -2455,12 +2707,13 @@ auto replacementRod(CCharEntity* PChar, const uint16 broken) -> uint16
         {
             const auto& vendor = shops::kVendors[shelf.vendor];
             const auto& offer  = shops::kOffers[shelf.offer];
-            if (!openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0 || offer.price > purse || offer.price >= bestPrice)
+            const auto pay = nationBuyPrice(PChar, vendor, offer.price);
+            if (!openNow(vendor) || !rankOk(PChar, offer) || pay == 0 || pay > purse || pay >= bestPrice)
             {
                 continue;
             }
             bestId    = item;
-            bestPrice = offer.price;
+            bestPrice = pay;
         }
     }
     return bestId;
