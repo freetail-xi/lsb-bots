@@ -283,7 +283,12 @@ auto parse(const std::string& text) -> std::optional<Request>
         return Request{ OrderKind::Charm, {}, true, "charm the monster" };
     }
     // "help me" is an attack. "help with ..." is not: that request belongs to the help-call path.
-    if (saysAny(t, { "attack", "engage", "kill it", "get it" }) || (says(t, "help me") && !says(t, "help with")))
+    // "kill the bat" is an attack too. pullChoice no longer keeps it as a pull list.
+    // "don't kill", "no kill", "no more killing" and "not killing" are not.
+    const bool killRefused = negatedPhrase(t, "kill") || negatedPhrase(t, "killing") || negatedPhrase(t, "attack") ||
+                             saysAny(t, { "no kill", "no killing", "not kill", "not killing", "no more kill", "no more killing", "no attack", "not attack",
+                                          "not attacking", "no more attack", "no more attacking" });
+    if (!killRefused && (saysAny(t, { "attack", "attacking", "engage", "kill", "killing", "kill it", "get it" }) || (says(t, "help me") && !says(t, "help with"))))
     {
         return Request{ OrderKind::Attack, {}, true, "attack the monster" };
     }

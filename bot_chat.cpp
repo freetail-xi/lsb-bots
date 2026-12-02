@@ -1888,6 +1888,14 @@ auto answerWhoPulls(const std::string& text, CCharEntity* PSpeaker, const std::v
     {
         return false;
     }
+    // A camp already in this zone (not a city, not a pull for somewhere else): name the puller.
+    // With no camp, setPuller would pitch one where the party is standing, including town.
+    const bool camped = hasPull(best->entity()) && (campSpot(best->entity()).has_value() || campPlace(best->entity()).has_value());
+    if (!camped)
+    {
+        sayFrom(best, fmt::format("{} will pull once we're camped", best->name));
+        return true;
+    }
     setPuller(best->entity()->PParty->GetLeader(), best->charId);
     const auto list = pullOnlyList(best->entity());
     sayFrom(best, list.empty() ? fmt::format("{} pulling", best->name) : fmt::format("{} pulling: {}", best->name, list));
@@ -3593,11 +3601,48 @@ void carryOut(const std::vector<OrderPlan>& plans, const Heard& heard)
     if (!canned.empty() && who != nullptr)
     {
         partySay(*who, canned);
-        return;
     }
 
+    // The canned line is one bot. A plan with no order, or an order that had no canned line, is still
+    // a "can't": that bot asks, and the conversation remembers who answered.
+    const auto planHasCanned = [&](const OrderPlan& plan) -> bool
+    {
+        if (plan.bot == nullptr)
+        {
+            return false;
+        }
+        if (!plan.order)
+        {
+            return !plan.note.empty() && !confirmNote(plan.note, *plan.bot).empty();
+        }
+        if (plan.order->kind == OrderKind::Pull)
+        {
+            const auto told = notes.find(plan.bot);
+            if (told != notes.end() && told->second.find("don't say you're pulling") != std::string::npos)
+            {
+                return true;
+            }
+        }
+        return !confirmLine(*plan.order, *plan.bot).empty() || !confirmNote(plan.note, *plan.bot).empty();
+    };
     for (auto* bot : answering)
     {
+        if (bot == nullptr)
+        {
+            continue;
+        }
+        if (!canned.empty())
+        {
+            const bool needs = std::ranges::any_of(plans, [&](const OrderPlan& plan)
+                                                   {
+                                                       return plan.bot == bot && !plan.quiet && !planHasCanned(plan);
+                                                   });
+            // who already said the canned line. Asking them too is the reply that used to contradict the order.
+            if (!needs || bot == who)
+            {
+                continue;
+            }
+        }
         ask(*bot, heard, false, notes[bot]);
         partners[heard.from] = { bot->charId, timer::now() };
     }

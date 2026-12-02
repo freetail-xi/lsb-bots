@@ -1447,6 +1447,8 @@ auto cureOwed(CCharEntity* PChar, const uint8 line, const timer::time_point tick
     {
         return false;
     }
+    // An asked-for cure is the main healer's (the bot that answers asks). A tank or melee with a cure sub is not silenced by it.
+    const bool answers = partyHealer(PChar) == PChar;
     const auto owed = [&](const CBattleEntity* PMember)
     {
         if (PMember == nullptr || PMember->PAI == nullptr || PMember->isDead() || PMember->getZone() != PChar->getZone())
@@ -1458,7 +1460,7 @@ auto cureOwed(CCharEntity* PChar, const uint8 line, const timer::time_point tick
         {
             return false;
         }
-        return PMember->GetHPP() < line || (PMember->GetHPP() < 100 && askedForCure(PMember->id, tick));
+        return PMember->GetHPP() < line || (answers && PMember->GetHPP() < 100 && askedForCure(PMember->id, tick));
     };
     if (PChar->PParty == nullptr)
     {
@@ -1582,9 +1584,36 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
     }
     if (walk)
     {
-        noteHealSkip(bot, PChar, PWorst, 1, "out of range", tick);
-        walkTo(PChar, PWorst->loc.p, std::max(4.0f, kSpellRange - 4.0f), tick, "a cure");
-        return true;
+        // Only the main healer walks out to a cure, and only while nothing is on them.
+        // A tank or a melee with a cure sub cures in range, the way it did before the walk.
+        const bool selfEngaged = PChar->PAI != nullptr && (PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr);
+        bool       holdingHate = false;
+        if (PHealer == PChar && !selfEngaged && PChar->loc.zone != nullptr)
+        {
+            snapshotHot(PChar->loc.zone, [&](CMobEntity* PMob)
+                        {
+                            if (!holdingHate && PMob != nullptr && PMob->PAI != nullptr && PMob->isAlive() && PMob->PAI->IsEngaged() &&
+                                PMob->GetBattleTarget() == PChar)
+                            {
+                                holdingHate = true;
+                            }
+                        });
+        }
+        if (PHealer == PChar && !selfEngaged && !holdingHate)
+        {
+            noteHealSkip(bot, PChar, PWorst, 1, "out of range", tick);
+            walkTo(PChar, PWorst->loc.p, std::max(4.0f, kSpellRange - 4.0f), tick, "a cure");
+            return true;
+        }
+        if (PCast != nullptr)
+        {
+            PWorst = PCast;
+        }
+        else
+        {
+            noteHealSkip(bot, PChar, PWorst, 1, "out of range", tick);
+            return false;
+        }
     }
 
     const auto away = distance(PChar->loc.p, PWorst->loc.p);
@@ -4319,20 +4348,6 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
         }
     }
 
-    // Idle, and this caster is low on MP: sit. Buffs and enfeebles wait. A cure above already ran.
-    if (PTarget == nullptr && keepsCureMp(PChar) && wantsRest(PChar))
-    {
-        const bool fighting = PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr ||
-                              (PChar->PParty != nullptr && std::ranges::any_of(withTrusts(PChar), [](const CBattleEntity* PMember)
-                                                                              {
-                                                                                  return PMember->PAI != nullptr && PMember->PAI->IsEngaged();
-                                                                              }));
-        if (!fighting)
-        {
-            return false;
-        }
-    }
-
     if (PTarget != nullptr && sleepAdds(bot, packets, PTarget, tick))
     {
         return true;
@@ -4341,6 +4356,22 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
     if (directed(bot, packets, members, PTarget, tick))
     {
         return true;
+    }
+
+    // Idle, and this caster is low on MP: sit. Buffs and enfeebles wait. A cure above already ran.
+    // This used to return before directed(), so a keep-up the player had just asked for never cast.
+    // An order still sitting on the bot is the same: followOrder did not finish it, and sitting must not swallow it.
+    if (!bot.order && PTarget == nullptr && keepsCureMp(PChar) && wantsRest(PChar))
+    {
+        const bool fighting = (PChar->PAI != nullptr && (PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr)) ||
+                              (PChar->PParty != nullptr && std::ranges::any_of(withTrusts(PChar), [](const CBattleEntity* PMember)
+                                                                              {
+                                                                                  return PMember->PAI != nullptr && PMember->PAI->IsEngaged();
+                                                                              }));
+        if (!fighting)
+        {
+            return false;
+        }
     }
 
     if (job == Job::BRD && sing(bot, packets, PTarget, tick))

@@ -4289,6 +4289,15 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
 
 void kickFromParty(Bot& bot, PacketSystem& packets, const CCharEntity* PVictim);
 
+// Leader id -> the camp zone they arrived in. Stops playerGo from starting another trip the moment
+// arrival clears returnCamp. Not set when the trip starts: a failed walk has to be allowed to try again.
+// Dropped when that leader is no longer in the zone, or the real player leaves.
+auto playerHeadedOut() -> std::map<uint32, xi::ZoneId>&
+{
+    static std::map<uint32, xi::ZoneId> headed;
+    return headed;
+}
+
 // Full (6), or a real player said to go, or the camp is outgrown. Not merely because the party is standing in town.
 // One canned party line: where this bot-led party is camping and who pulls. Said once per party.
 void tellCampPlan(Bot& bot, CCharEntity* PChar)
@@ -4375,9 +4384,23 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     const bool full = PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6;
     // A real player joined a bot-led party that has not camped. Go, even short of six. Once the walk
     // has set a camp average and this leader is in that zone, this stays false so arrival is not another head-out.
+    // No recruit row: arrival remembers the camp zone. Leaving that zone, or losing the player, forgets it
+    // so a failed walk or a later trip out of town is not stuck. A logout in another zone hits the same clear.
+    auto&      headed   = playerHeadedOut();
+    const bool inReturn = bot.returnCamp && PChar->loc.zone != nullptr && PChar->getZone() == bot.returnCamp->zone;
+    if (const auto it = headed.find(PChar->id); it != headed.end() &&
+                                                   (PChar->loc.zone == nullptr || PChar->getZone() != it->second || !partyHasRealPlayer(PChar->PParty)))
+    {
+        headed.erase(it);
+    }
+    if (rec == nullptr && inReturn && partyHasRealPlayer(PChar->PParty))
+    {
+        headed[PChar->id] = bot.returnCamp->zone;
+    }
     const bool playerGo = partyHasRealPlayer(PChar->PParty) && !hasPull(PChar) &&
-                          (rec == nullptr || (!rec->farm && !rec->atCamp &&
-                                              (rec->campAvg == 0 || (PChar->loc.zone != nullptr && PChar->getZone() != rec->zone))));
+                          (rec == nullptr ? !headed.contains(PChar->id)
+                                          : (!rec->farm && !rec->atCamp &&
+                                             (rec->campAvg == 0 || (PChar->loc.zone != nullptr && PChar->getZone() != rec->zone))));
     const bool depart = (rec != nullptr && rec->depart) || departSoon.contains(PChar->id) || playerGo;
     if (!full && !depart)
     {
@@ -16900,6 +16923,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // the same way an alliance leader follows the player instead of walking to a camp.
         if (capped || arrived || (bot.withPlayer && !bot.headingOut) || company.player || keyGather || (bot.haremBot && bot.withPlayer && !bot.headingOut) || !bot.returnCamp)
         {
+            // Arrival drops returnCamp before startHeadOut. Remember the leader, in this zone, so that tick
+            // does not head out again. A follower reaching the spot records the leader, not themselves.
+            if (arrived && bot.returnCamp && PChar->PParty != nullptr && PChar->getZone() == bot.returnCamp->zone &&
+                partyHasRealPlayer(PChar->PParty))
+            {
+                auto* PLead = PChar->PParty->GetLeader();
+                auto* PLeadChar = PLead != nullptr && PLead->objtype == TYPE_PC ? static_cast<CCharEntity*>(PLead) : PChar;
+                if (PLeadChar != nullptr && recruitFor(PLeadChar) == nullptr)
+                {
+                    playerHeadedOut()[PLeadChar->id] = bot.returnCamp->zone;
+                }
+            }
             if (capped && !arrived && !bot.withPlayer && bot.returnCamp)
             {
                 ShowInfoFmt("bots: {} stopped heading {} to {}", PChar->getName(), bot.headingOut ? "out" : "back", campZoneText(PChar, bot.returnCamp->zone));

@@ -37,6 +37,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <numeric>
@@ -91,7 +92,10 @@ struct Pull
     EntityId              mob;
     timer::time_point     stageAt{};
     timer::time_point     deadline{};  // give up on this stage after
-    bool                  announced{}; // "Pulling X" goes out once per pull
+    bool                  announced{}; // "Pulling X - incoming!" once it is actually coming. Not the selection line.
+    uint32                selectId{};  // mob the "pulling X" line last named
+    timer::time_point     selectAt{};  // that line, not repeated inside 30s
+    bool                  ordered{};   // set_camp: a player put the camp here. autoCamp does not break it.
     EntityId              gaveUpOn;    // a monster it couldn't get, left alone for a while
     timer::time_point     gaveUpUntil{};
     timer::time_point     heldUntil{}; // called back: no new pull before this
@@ -881,6 +885,77 @@ auto typos(const std::string& a, const std::string& b) -> std::size_t
     return d[a.size()][b.size()];
 }
 
+// Full family names from the enum ("bat", "lizard", "sea monk"). Not the pieces of a compound:
+// "monk" from Sea Monk would make "can the monk pull" a missing monster. Empty if the file is not there.
+auto familyNames() -> const std::set<std::string>&
+{
+    static const auto names = []
+    {
+        std::set<std::string> out;
+        std::ifstream         in("scripts/enum/mob_family.codegen.lua");
+        if (!in)
+        {
+            return out;
+        }
+        std::string line;
+        while (std::getline(in, line))
+        {
+            const auto eq = line.find('=');
+            if (eq == std::string::npos)
+            {
+                continue;
+            }
+            auto end = eq;
+            while (end > 0 && std::isspace(static_cast<unsigned char>(line[end - 1])))
+            {
+                --end;
+            }
+            auto start = end;
+            while (start > 0 && (std::isupper(static_cast<unsigned char>(line[start - 1])) || line[start - 1] == '_'))
+            {
+                --start;
+            }
+            if (start == end)
+            {
+                continue;
+            }
+            const auto raw = line.substr(start, end - start);
+            if (raw == "UNCLASSIFIED")
+            {
+                continue;
+            }
+            std::string name;
+            std::string word;
+            const auto  keep = [&]()
+            {
+                if (!word.empty())
+                {
+                    name += (name.empty() ? "" : " ") + singular(word);
+                    word.clear();
+                }
+            };
+            for (const char c : raw)
+            {
+                if (c == '_')
+                {
+                    keep();
+                }
+                else
+                {
+                    word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+            }
+            keep();
+            if (!name.empty())
+            {
+                out.insert(name);
+            }
+        }
+        return out;
+    }();
+    return names;
+}
+
 // A word of the line against a word of a monster's name: plurals and a typo in a longer word allowed.
 auto sameWord(const std::string& said, const std::string& name) -> bool
 {
@@ -1019,9 +1094,10 @@ void setCamp(CBattleEntity* PLeader)
     {
         return;
     }
-    auto& pull = pulls[PLeader->id];
-    pull.zone  = PLeader->getZone();
-    pull.camp  = PLeader->loc.p;
+    auto& pull   = pulls[PLeader->id];
+    pull.zone    = PLeader->getZone();
+    pull.camp    = PLeader->loc.p;
+    pull.ordered = true; // a set_camp order. autoCamp leaves this spot alone.
     notePullZones();
     ShowInfoFmt("bots: {}'s party camps at {:.0f},{:.0f}", PLeader->getName(), pull.camp.x, pull.camp.z);
 }
@@ -1175,17 +1251,52 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
             }
             return false;
         };
-        bool content = false;
+        // "pull slower", "kill everything", "I can pull if you want" have a spare word that is not a monster.
+        // Say the monster is missing only when a leftover word is a family name, or a fuzzy hit on a mob in this zone.
+        std::vector<std::string> content;
         for (const auto& word : wordsOf(said))
         {
             if (!kFiller.contains(word) && !memberWord(word))
             {
-                content = true;
-                break;
+                content.push_back(word);
             }
         }
         const bool prey = saysPhrase(said, { "hunt", "hunting", "kill", "killing", "pull", "pulls", "pulling" });
-        if (prey && content)
+        std::string phrase;
+        for (const auto& word : content)
+        {
+            phrase += (phrase.empty() ? "" : " ") + singular(word);
+        }
+        const auto padded = " " + phrase + " ";
+        bool       family = false;
+        for (const auto& name : familyNames())
+        {
+            if (padded.find(" " + name + " ") != std::string::npos)
+            {
+                family = true;
+                break;
+            }
+        }
+        // Shorter than 6, one typo matches a different word ("sleep" / "sheep"). Zone names only, and only the long ones.
+        const bool fuzzy = !family && std::ranges::any_of(content, [&](const std::string& word)
+                                                         {
+                                                             if (word.size() < 6)
+                                                             {
+                                                                 return false;
+                                                             }
+                                                             for (const auto& kind : kinds | std::views::keys)
+                                                             {
+                                                                 for (const auto& part : wordsOf(kind))
+                                                                 {
+                                                                     if (part.size() >= 6 && sameWord(word, part))
+                                                                     {
+                                                                         return true;
+                                                                     }
+                                                                 }
+                                                             }
+                                                             return false;
+                                                         });
+        if (prey && (family || fuzzy))
         {
             return "You were just told to pull something that isn't in this zone. Say you don't see it; don't claim to be pulling it.";
         }
@@ -1194,7 +1305,39 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
 
     const bool avoid = saysPhrase(said, { "don't pull", "dont pull", "do not pull", "stop pulling", "no more", "avoid", "skip", "leave the", "not the", "except", "but not",
                                           "don't hunt", "dont hunt", "do not hunt", "don't kill", "dont kill", "do not kill" });
-    if (!avoid && !saysPhrase(said, { "only", "just", "pull", "pulls", "pulling", "stick to", "go for", "hunt", "hunting", "kill", "killing" }))
+    // Pull-list wording only: "only X", "pull X", "pull only X", "hunt X for camp", "we hunt X".
+    // "just", "stick to" and "go for" were already list wording. "kill" and a bare "hunt" are not.
+    const bool listWords = saysPhrase(said, { "only", "just", "pull", "pulls", "pulling", "stick to", "go for" });
+    const bool huntWords = saysPhrase(said, { "hunt", "hunting" });
+    const bool huntCamp  = huntWords && (saysPhrase(said, { "for camp" }) || saysPhrase(said, { "we hunt", "we hunting", "we're hunting", "were hunting" }));
+    const bool killWords = saysPhrase(said, { "kill", "killing", "attack", "attacking" });
+    // "only" / "just" / "stick to" / "go for" still edit the list while a fight is up. "pull the bat" does not, when that bat is already on the party.
+    const bool lockedList = avoid || saysPhrase(said, { "only", "just", "stick to", "go for" });
+    bool       partyFight = PSpeaker->PAI != nullptr && (PSpeaker->PAI->IsEngaged() || PSpeaker->GetBattleTarget() != nullptr);
+    if (!partyFight && PSpeaker->PParty != nullptr)
+    {
+        partyFight = std::ranges::any_of(PSpeaker->PParty->members, [](const CBattleEntity* PMember)
+                                        {
+                                            return PMember != nullptr && PMember->PAI != nullptr &&
+                                                   (PMember->PAI->IsEngaged() || PMember->GetBattleTarget() != nullptr);
+                                        });
+    }
+    const auto onParty = partyMobs(PSpeaker);
+    const bool namedOnParty = std::ranges::any_of(named, [&](const std::string& kind)
+                                                 {
+                                                     return std::ranges::any_of(onParty, [&](const CMobEntity* PMob)
+                                                                                {
+                                                                                    return PMob != nullptr && prettyName(PMob->getName()) == kind;
+                                                                                });
+                                                 });
+    // "kill the bat" mid-fight, or naming a mob that is already on the party, is an attack. The brain and the keyword parser take it.
+    if (!lockedList && !huntCamp && (namedOnParty || (killWords && partyFight)))
+    {
+        return std::nullopt;
+    }
+    // Bare "hunt lizards" at camp still names what to pull. The same line during a fight does not.
+    const bool huntList = huntCamp || (huntWords && !partyFight && !namedOnParty);
+    if (!avoid && !listWords && !huntList)
     {
         return std::nullopt;
     }
@@ -1395,11 +1538,20 @@ auto autoCamp(CCharEntity* PLeader, const bool withPlayer) -> bool
         return false;
     }
     // A bot-only band of 10 or higher camps on its table row or at its gathering spot, not in a starter field or a nation's city.
-    // A real player's party is left where that player put it. A farm or an errand keeps the spot it was given.
+    // A real player's party, and a camp a set_camp order placed, stay where they were put. The caller passes
+    // withPlayer false so a puller can still be named. A farm or an errand keeps the spot it was given.
     bool ownSpot = withPlayer;
+    if (!ownSpot && PLeader->PParty != nullptr && partyHasRealPlayer(PLeader->PParty))
+    {
+        ownSpot = true;
+    }
     if (!ownSpot)
     {
-        if (const auto* rec = recruitFor(PLeader); rec != nullptr && rec->farm)
+        if (const auto* existing = pullFor(PLeader); existing != nullptr && existing->ordered)
+        {
+            ownSpot = true;
+        }
+        else if (const auto* rec = recruitFor(PLeader); rec != nullptr && rec->farm)
         {
             ownSpot = true;
         }
@@ -1801,9 +1953,12 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             startSample(PChar, *pull);
             ShowInfoFmt("bots: {} is going for {} (level {}, {:.0f} yalms from camp, back in ~{:.0f}s{})", PChar->getName(), PMob->getName(), PMob->GetMLevel(),
                         distance(camp, PMob->loc.p), pull->expected * pull->pace, pull->force ? ", told to pull anyway" : "");
-            if (!pull->announced)
+            // announced is the "incoming!" line, once the mob is coming. This one is only "pulling X",
+            // and a re-pick of the same mob (or any pick inside 30s) does not say it again.
+            if (pull->selectAt == timer::time_point{} || tick - pull->selectAt >= std::chrono::seconds(30))
             {
-                pull->announced = true;
+                pull->selectId = PMob->id;
+                pull->selectAt = tick;
                 callout(bot, fmt::format("pulling {}", prettyName(PMob->getName())), false);
             }
             [[fallthrough]];
