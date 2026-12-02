@@ -2654,7 +2654,43 @@ auto crowdSnap(CCharEntity* PChar, const timer::time_point tick) -> const CrowdS
     return snap;
 }
 
+// TryLink's add: a roaming party member that CanLink from this mob (its own radius, sight, facing,
+// superlink). A same-family member is skipped unless this mob links with kin or force-links.
+// No party, or a party of one, means engaging this mob does not pull another.
+auto linkBeside(CMobEntity* PMob) -> bool
+{
+    if (PMob == nullptr || PMob->loc.zone == nullptr || PMob->PParty == nullptr || PMob->PParty->members.size() < 2 ||
+        PMob->getMobMod(xi::MobMod::OneWayLinking) != 0)
+    {
+        return false;
+    }
+    const auto super = static_cast<int16>(PMob->getMobMod(xi::MobMod::Superlink));
+    for (auto* member : PMob->PParty->members)
+    {
+        if (member == nullptr || member == PMob || member->objtype != TYPE_MOB)
+        {
+            continue;
+        }
+        auto* other = static_cast<CMobEntity*>(member);
+        // isAlive reads the AI. A pet links with its master only, and TryLink does not pull it here.
+        if (other->PAI == nullptr || !other->isAlive() || other->PMaster != nullptr || !other->PAI->IsRoaming())
+        {
+            continue;
+        }
+        if (PMob->m_Family == other->m_Family && !PMob->ShouldForceLink() && PMob->m_Link == 0)
+        {
+            continue;
+        }
+        if (other->CanLink(&PMob->loc.p, super))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Nearest open mob in hunt range that no other bot is already walking to. The snapshot is the claim check.
+// A spell-less mage takes a mob at or below its level, and not one with a linker standing beside it.
 auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
 {
     auto& holds = crowdHolds();
@@ -2672,6 +2708,8 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
 
     const auto& snap   = crowdSnap(PChar, tick);
     const int   level  = static_cast<int>(PChar->GetMLevel());
+    const int   hiGap  = spelllessMelee(PChar) ? 0 : 1;
+    const bool  weak   = spelllessMelee(PChar);
     const float leeway = static_cast<float>(playerLeeway());
     CMobEntity* best   = nullptr;
     float       bestDist = 0.0f;
@@ -2682,7 +2720,7 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
             continue;
         }
         const int gap = row.level - level;
-        if (gap < -6 || gap > 1)
+        if (gap < -6 || gap > hiGap)
         {
             continue;
         }
@@ -2693,7 +2731,7 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
             continue;
         }
         const int live = static_cast<int>(PMob->GetMLevel()) - level;
-        if (live < -6 || live > 1 || distance(PChar->loc.p, PMob->loc.p) > kHuntRange)
+        if (live < -6 || live > hiGap || distance(PChar->loc.p, PMob->loc.p) > kHuntRange || (weak && linkBeside(PMob)))
         {
             continue;
         }
@@ -2759,8 +2797,14 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
         }
     }
 
-    const int   level    = PChar->GetMLevel();
-    const int   toughest = PChar->PParty != nullptr && withTrusts(PChar).size() >= 3 ? 3 : 1;
+    const int level = PChar->GetMLevel();
+    // +1 is Tough at low levels (exp 220). A spell-less mage dies to that. At or below is Even Match.
+    int       toughest = PChar->PParty != nullptr && withTrusts(PChar).size() >= 3 ? 3 : 1;
+    const bool weak    = spelllessMelee(PChar);
+    if (weak)
+    {
+        toughest = 0;
+    }
     const float hunt2    = kHuntRange * kHuntRange;
     CMobEntity* PBest    = nullptr;
     float       best2    = 0.0f;
@@ -2778,7 +2822,7 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
             }
             const int gap = PMob->GetMLevel() - level;
             if (gap < -6 || gap > toughest || PMob->isDead() || !PMob->PAI->IsSpawned() || PMob->animation == xi::Animation::Attack ||
-                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob))
+                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob) || (weak && linkBeside(PMob)))
             {
                 return;
             }
@@ -3055,7 +3099,7 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         bot.fightRest = false;
     }
     const bool full    = PChar->GetHPP() == 100 && (PChar->GetMaxMP() == 0 || PChar->GetMPP() == 100);
-    const bool caster  = (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
+    const bool caster  = !spelllessMelee(PChar) && (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
     const bool lowHP   = PChar->GetHPP() < kRestHPP;
     const bool keepsTP = signetWorks(PChar) || PChar->health.tp == 0;
     const bool healer  = healerBeside(PChar);
@@ -3127,7 +3171,15 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         if (!bot.restNoted)
         {
             // Spec line, including a low-HP sit and an order. The MP is where they knelt.
-            ShowInfoFmt("bots: {} rests (mp {}%)", PChar->getName(), PChar->GetMPP());
+            // A spell-less mage knelt for HP. Name that, so a full MP bar is not read as an MP sit.
+            if (spelllessMelee(PChar))
+            {
+                ShowInfoFmt("bots: {} rests (hp {}%)", PChar->getName(), PChar->GetHPP());
+            }
+            else
+            {
+                ShowInfoFmt("bots: {} rests (mp {}%)", PChar->getName(), PChar->GetMPP());
+            }
             bot.restNoted = true;
         }
         return true;
@@ -3172,7 +3224,8 @@ auto restInFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEnt
     }
 
     const auto job = PChar->GetMJob();
-    if ((!isCaster(job) && job != xi::Job::RDM) || PChar->PPet != nullptr || PChar->GetMaxMP() == 0 || PTarget == nullptr)
+    // Nothing to cast: do not disengage and sit for MP in front of the mob. Melee stays up and swings.
+    if (spelllessMelee(PChar) || (!isCaster(job) && job != xi::Job::RDM) || PChar->PPet != nullptr || PChar->GetMaxMP() == 0 || PTarget == nullptr)
     {
         return false;
     }
@@ -5522,7 +5575,13 @@ auto soloGaps(const CCharEntity* PChar) -> std::pair<int, int>
         // No camp in the charm band. A jug can take the usual solo band; an empty one leaves solo weight at 0.
         return { -1, 2 };
     }
-    return soloGaps(PChar != nullptr ? PChar->GetMJob() : xi::Job::NONE);
+    auto gaps = soloGaps(PChar != nullptr ? PChar->GetMJob() : xi::Job::NONE);
+    // Easy prey is the levels under the bot. +1 is Tough and is what killed the spell-less BLMs.
+    if (spelllessMelee(PChar))
+    {
+        gaps.second = std::min(gaps.second, 0);
+    }
+    return gaps;
 }
 
 // The camp's own band starts at or under the bot and still reaches the solo window.
@@ -13276,6 +13335,19 @@ auto scrollBook() -> const ScrollBook&
         built.rows.push_back(ScrollBook::Row{ id, item });
         built.spellByItem.emplace(item, id);
     }
+    // charCreate hands out Cure EX, Dia EX, and Stone EX. Those names are exclusive, so the lookup
+    // above skips them, and readScroll never used the scroll a level-1 mage already had.
+    if (!built.rows.empty())
+    {
+        for (const uint16 spellId : { static_cast<uint16>(1), static_cast<uint16>(23), static_cast<uint16>(159) })
+        {
+            const auto ex = starterScrollItem(spellId);
+            if (ex != 0)
+            {
+                built.spellByItem.emplace(ex, spellId);
+            }
+        }
+    }
     if (!built.rows.empty())
     {
         book  = std::move(built);
@@ -13601,6 +13673,11 @@ auto considerScrolls(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
             continue;
         }
         if (charutils::getItemCount(PChar, row.item) > 0)
+        {
+            continue;
+        }
+        // The exclusive starter scroll teaches this spell. Do not walk off to buy another.
+        if (const auto ex = starterScrollItem(row.spell); ex != 0 && charutils::getItemCount(PChar, ex) > 0)
         {
             continue;
         }
@@ -17835,6 +17912,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.playerFollowDrop = 0;
     }
 
+    // huntFieldReady will not pick a new mob under 80% HP. A hunt focus already set still walked a
+    // spell-less mage into the next one. Drop that focus so rest() can kneel. A mob already on this
+    // bot stays, and so does a party fight: the leader's target and a real member's engage.
+    if (PTarget != nullptr && spelllessMelee(PChar) && PChar->GetHPP() < 80 && PChar->PAI != nullptr && !PChar->PAI->IsEngaged() &&
+        PTarget->GetBattleTarget() != PChar && bot.focusTarget == PTarget->id && !partyFight(PChar, PTarget))
+    {
+        bot.focusTarget = 0;
+        PTarget         = nullptr;
+    }
+
     if (PTarget != nullptr)
     {
         if (bot.gather)
@@ -17850,6 +17937,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
         }
         bot.foughtAt = tick;
+
+        // A flee keeps one away point for this mob. Any other tick drops it, so the next run
+        // starts from where the bot is standing now.
+        if (!(spelllessMelee(PChar) && !bot.withPlayer && PTarget->GetBattleTarget() == PChar &&
+              PChar->GetHPP() < kEmergencyHPP && PTarget->GetHPP() > 50))
+        {
+            bot.fleeFrom = 0;
+        }
 
         if (restInFight(bot, packets, PChar, PTarget))
         {
@@ -17907,7 +18002,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
 
         // Casters and archers hit by a link run to the tank too; melee keep swinging while the tank grabs it.
-        if (pulledHate(PChar, PTarget) || ((isCaster(PChar->GetMJob()) || isRanged(PChar)) && chasedOffTank(PChar)))
+        // A spell-less mage is the melee case: running off and turning auto-attack off is how they died.
+        if (pulledHate(PChar, PTarget) || (((isCaster(PChar->GetMJob()) && !knowsNoSpells(PChar)) || isRanged(PChar)) && chasedOffTank(PChar)))
         {
             // Hate came off the tank: stop adding to it and bring the monster back to them.
             if (PChar->PAI->IsEngaged())
@@ -17936,6 +18032,35 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 keepRange(PChar, PTarget, isRanged(PChar) ? kArcherDistance : kCasterDistance, tick);
             }
+        }
+        else if (spelllessMelee(PChar) && !bot.withPlayer && PTarget->GetBattleTarget() == PChar &&
+                 PChar->GetHPP() < kEmergencyHPP && PTarget->GetHPP() > 50)
+        {
+            // Solo, and this mob is on this bot. Break off and run to one point 25 yalms away, then
+            // rest() kneels once the mob is gone. A party fight stays: dropping it gives the claim away.
+            // The point is fixed for this mob, so the path is not asked again every tick.
+            if (bot.fleeFrom != PTarget->id)
+            {
+                const float dx  = PChar->loc.p.x - PTarget->loc.p.x;
+                const float dz  = PChar->loc.p.z - PTarget->loc.p.z;
+                const float len = std::max(0.01f, std::sqrt(dx * dx + dz * dz));
+                bot.fleeAt      = PChar->loc.p;
+                bot.fleeAt.x += dx / len * 25.0f;
+                bot.fleeAt.z += dz / len * 25.0f;
+                bot.fleeFrom = PTarget->id;
+            }
+            bot.focusTarget = 0;
+            bot.nextHunt    = tick + std::chrono::seconds(30);
+            if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+            {
+                disengage(bot, packets);
+            }
+            if (throttle(bot, 0xB3000u, PChar->id, std::chrono::seconds(30), tick))
+            {
+                ShowInfoFmt("bots: {} flees (hp {}%)", PChar->getName(), PChar->GetHPP());
+            }
+            moveToward(PChar, bot.fleeAt, 1.0f, tick);
+            return;
         }
         else if (bstClaimTick(bot, packets, PChar, PTarget, tick))
         {
