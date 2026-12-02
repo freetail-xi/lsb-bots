@@ -893,7 +893,8 @@ auto sameWord(const std::string& said, const std::string& name) -> bool
 auto namedKinds(const std::string& text, const std::map<std::string, std::string>& kinds) -> std::vector<std::string>
 {
     // The instruction's own words never name a monster ("only" is one typo from "orly").
-    static const std::set<std::string> kInstruction = { "pull", "pulls", "pulling", "only", "just", "dont", "stop", "more", "the", "and", "please", "plz", "pls" };
+    static const std::set<std::string> kInstruction = { "pull", "pulls", "pulling", "only", "just", "dont", "stop", "more", "the", "and", "please", "plz", "pls",
+                                                         "hunt", "hunting", "kill", "killing" };
     std::vector<std::string> said;
     std::ranges::copy_if(wordsOf(text), std::back_inserter(said), [](const std::string& word) { return !kInstruction.contains(word); });
     const auto saidWord = [&](const std::string& word) { return std::ranges::any_of(said, [&](const std::string& s) { return sameWord(s, word); }); };
@@ -1089,6 +1090,17 @@ auto pullChoiceText(const CCharEntity* PChar) -> std::string
     return out;
 }
 
+// The names on the "only" list, "Rock Lizard, Walking Sapling and Vulture", or empty.
+auto pullOnlyList(const CCharEntity* PChar) -> std::string
+{
+    const auto* choice = choiceFor(PChar);
+    if (choice == nullptr || choice->only.empty())
+    {
+        return {};
+    }
+    return listed(choice->only);
+}
+
 // "pull bats only", "Siege Bats and Borer Beetles ONLY", "don't pull soldiers", "pull anything": what the party's puller goes
 // for, read from the line here because the model took "bats only" for "stop pulling". The note for the bot that answers, or
 // nothing when the line isn't about what to pull. A pool bot's own line is not a request, same as the other orders.
@@ -1126,11 +1138,63 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
     }
     if (named.empty())
     {
+        // "Kost, you pull" names who pulls. It is not a list of monsters.
+        if (saysPhrase(said, { "you pull", "you're pulling", "youre pulling", "you're the puller", "youre the puller", "be the puller", "be puller",
+                               "start pulling", "pull for us", "pull for me", "somebody pull", "someone pull", "anyone pull", "anybody pull" }))
+        {
+            return std::nullopt;
+        }
+        // "pull hate" is provoke. "stop pulling and follow me" and "just cure me" are other orders.
+        // "only" and "just" on their own are not a missing monster.
+        if (saysPhrase(said, { "hate", "aggro", "stop pulling", "no more pulls", "don't pull", "dont pull", "do not pull", "i'll pull", "ill pull",
+                               "i will pull", "let me pull", "follow", "come here", "come to me", "cure", "cures", "heal", "shell", "protect", "raise",
+                               "rest", "stay", "wait here", "attack", "provoke", "voke" }))
+        {
+            return std::nullopt;
+        }
+        // "hunt lizards" when no lizard is in the zone. "nice pull" and "kill it" have no prey word left.
+        static const std::set<std::string> kFiller = {
+            "pull", "pulls", "pulling", "hunt", "hunting", "kill", "killing", "only", "just", "dont", "stop", "more", "the", "and", "or", "please", "plz", "pls",
+            "a", "an", "some", "of", "to", "for", "me", "you", "your", "youre", "re", "my", "our", "we", "us", "lets", "let", "go", "now", "here", "there", "camp",
+            "camps", "mob", "mobs", "monster", "monsters", "it", "that", "this", "them", "one", "add", "something", "anything", "can", "will", "who", "should",
+            "all", "these", "those", "on", "in", "at", "up", "out", "back", "from", "with", "is", "are", "be", "nice", "good", "great", "thanks", "thank", "wow",
+            "bad", "gg", "np", "ty", "ok", "okay", "hey",
+        };
+        const auto memberWord = [&](const std::string& word)
+        {
+            if (PSpeaker->PParty == nullptr)
+            {
+                return false;
+            }
+            for (const auto* PMember : PSpeaker->PParty->members)
+            {
+                if (PMember != nullptr && lowerCase(PMember->getName()) == word)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        bool content = false;
+        for (const auto& word : wordsOf(said))
+        {
+            if (!kFiller.contains(word) && !memberWord(word))
+            {
+                content = true;
+                break;
+            }
+        }
+        const bool prey = saysPhrase(said, { "hunt", "hunting", "kill", "killing", "pull", "pulls", "pulling" });
+        if (prey && content)
+        {
+            return "You were just told to pull something that isn't in this zone. Say you don't see it; don't claim to be pulling it.";
+        }
         return std::nullopt;
     }
 
-    const bool avoid = saysPhrase(said, { "don't pull", "dont pull", "do not pull", "stop pulling", "no more", "avoid", "skip", "leave the", "not the", "except", "but not" });
-    if (!avoid && !saysPhrase(said, { "only", "just", "pull", "pulls", "pulling", "stick to", "go for" }))
+    const bool avoid = saysPhrase(said, { "don't pull", "dont pull", "do not pull", "stop pulling", "no more", "avoid", "skip", "leave the", "not the", "except", "but not",
+                                          "don't hunt", "dont hunt", "do not hunt", "don't kill", "dont kill", "do not kill" });
+    if (!avoid && !saysPhrase(said, { "only", "just", "pull", "pulls", "pulling", "stick to", "go for", "hunt", "hunting", "kill", "killing" }))
     {
         return std::nullopt;
     }
@@ -1737,6 +1801,11 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             startSample(PChar, *pull);
             ShowInfoFmt("bots: {} is going for {} (level {}, {:.0f} yalms from camp, back in ~{:.0f}s{})", PChar->getName(), PMob->getName(), PMob->GetMLevel(),
                         distance(camp, PMob->loc.p), pull->expected * pull->pace, pull->force ? ", told to pull anyway" : "");
+            if (!pull->announced)
+            {
+                pull->announced = true;
+                callout(bot, fmt::format("pulling {}", prettyName(PMob->getName())), false);
+            }
             [[fallthrough]];
         }
         case Stage::Outbound:

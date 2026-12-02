@@ -819,6 +819,11 @@ constexpr std::string_view kRules =
     "- stop_using and resume for \"don't nuke\", \"no more sleep\", \"you can ws again\"; reset_instructions for \"back to normal\";\n"
     "  set_tank when they say who tanks.\n"
     "- A line that asks for several things (\"pro and shell\", \"stop pulling, Aldric you pull\") gets a call for each.\n"
+    "- \"hunt\", \"pull\" or \"kill\" plus a monster or family says what to pull. It is not assign_puller.\n"
+    "  \"X, you pull\" and \"you're pulling\" are assign_puller.\n"
+    "- \"who will pull\" and \"who's pulling\" are questions: no_action.\n"
+    "- A line that is only auto-translate phrases and includes Raise (\"{ Raise } { Can I have it? }\") is a raise\n"
+    "  request: no_action. Do not cast it.\n"
     "- A whole kind (\"no more songs\", \"don't nuke\") is one stop_using call naming the kind, not one per spell.\n"
     "- A summoner keeps an avatar out with keep_up (\"keep Garuda out\"); \"release\" or \"dismiss\" the avatar is stop_using pets.\n"
     "- Earlier chat is context; act on the latest line. A correction (\"no, I want X\") replaces what was asked before it.\n\n";
@@ -855,7 +860,7 @@ auto tools(const std::vector<std::string>& botNames, const std::vector<std::stri
         tool("no_action", "Nothing to do: the line isn't a request or instruction.", "", ""),
         tool("set_camp", "Make the leader's current spot the camp: the party stays there and fights monsters brought to it.", "", ""),
         tool("break_camp", "The party leaves camp and follows the leader again.", "", ""),
-        tool("assign_puller", "This bot starts pulling monsters back to camp.", fmt::format(R"("bot":{})", bot), R"("bot")"),
+        tool("assign_puller", "This bot starts pulling monsters back to camp. Not a line that names a monster to hunt, pull or kill.", fmt::format(R"("bot":{})", bot), R"("bot")"),
         tool("stop_pulling", "Nobody pulls any more, or pulls pause.", "", ""),
         tool("cast", "A bot casts a spell.",
              fmt::format(R"("bot":{},"spell":{{"type":"string"}},"target":{{"type":"string","enum":[{}]}})", bot, quoted(targets)), R"("bot","spell","target")"),
@@ -1129,6 +1134,13 @@ auto keepUp(Bot& bot, const Wanted& wanted, const KeepFor who, const uint32 memb
 // Turns the model's calls into checked orders for bots in the party.
 auto plansFor(const std::vector<ToolCall>& calls, const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::vector<OrderPlan>
 {
+    // "{ Raise } { Can I have it? }" is a raise request. A cast here lands on the wrong target.
+    if (autoTranslateRaise(text))
+    {
+        ShowInfoFmt("bots: the party brain saw a raise request on \"{}\"; not a cast", text);
+        return {};
+    }
+
     std::vector<OrderPlan> plans;
     const auto order = [&](const OrderKind kind) { return Order{ .kind = kind, .speakerId = PSpeaker->id, .expires = timer::now() + std::chrono::seconds(20) }; };
     const auto everyone = [&](const OrderKind kind, const std::string& what, const std::vector<Bot*>& who)
@@ -1179,6 +1191,14 @@ auto plansFor(const std::vector<ToolCall>& calls, const std::string& text, CChar
         }
         else if (call.name == "assign_puller")
         {
+            // "hunt lizards" names what to pull. "Kost, you pull" names who.
+            const auto said = lowered(text);
+            if (saysPhrase(said, { "hunt", "hunting", "kill", "killing" }) &&
+                !saysPhrase(said, { "you pull", "you're pulling", "youre pulling", "you're the puller", "youre the puller" }))
+            {
+                ShowInfoFmt("bots: the party brain wanted a puller on \"{}\", which names what to pull", text);
+                continue;
+            }
             // The model takes "you keep pulling hate" for pulls; a line whose only pulling is hate gets no puller.
             auto pulls = lowered(text);
             for (const std::string_view hate : { "pulling hate", "pulls hate", "pull hate", "pulled hate", "pulling aggro", "pull aggro", "pulling the hate" })

@@ -17605,7 +17605,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    if (ownMove && !subjobFocus && !bot.citizen && !company.player && !keyGather && !haremHunt && !walkHome && pull(bot, packets, PChar, PLeader, tick))
+    // A real player's party sets playerFollowParty, which clears ownMove, and think then only follows.
+    // The bot they named as puller still runs the pull loop. Everyone else keeps following.
+    const bool orderedPull = PChar->PAI != nullptr && !PChar->isDead() && PChar->PParty != nullptr && pullerOf(PChar) == PChar->id;
+    // company.player is an alliance with a real player. That used to skip the pull loop along with ownMove.
+    // The named puller still pulls. A bot with no pull order keeps the old gate.
+    if ((ownMove || orderedPull) && !subjobFocus && !bot.citizen && !(company.player && !orderedPull) && !keyGather && !haremHunt && !walkHome &&
+        pull(bot, packets, PChar, PLeader, tick))
     {
         return;
     }

@@ -33,6 +33,7 @@
 #include "map/packets/c2s/0x0b5_chat_std.h"
 #include "map/packets/c2s/0x0b6_chat_name.h"
 #include "map/party.h"
+#include "map/spell.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
 
@@ -1266,6 +1267,52 @@ auto helpingLine(const Bot& bot, const CCharEntity* PChar, const CBattleEntity* 
     return {};
 }
 
+// One line so party chat cannot contradict a camp, a puller, or a pull list a real player just set.
+auto pullFacts(const Bot& bot, const CCharEntity* PChar) -> std::string
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return {};
+    }
+    const auto pullerId = pullerOf(PChar);
+    const auto list     = pullOnlyList(PChar);
+    const auto camp     = campSpot(PChar);
+    if (pullerId == 0 && list.empty() && !camp)
+    {
+        return {};
+    }
+
+    if (pullerId == bot.charId)
+    {
+        std::string line = list.empty() ? std::string("You are the puller; pulling") : "You are the puller; pulling " + list;
+        if (camp)
+        {
+            line += fmt::format(" to camp at {:.0f},{:.0f}.", camp->x, camp->z);
+        }
+        else
+        {
+            line += " to camp.";
+        }
+        return line;
+    }
+    if (pullerId != 0)
+    {
+        std::string name = "someone";
+        if (const auto* PPuller = zoneutils::GetChar(pullerId); PPuller != nullptr && !PPuller->getName().empty())
+        {
+            name = PPuller->getName();
+        }
+        std::string line = name + " is the puller";
+        if (!list.empty())
+        {
+            line += "; pulling " + list;
+        }
+        line += " to camp. You are not the puller.";
+        return line;
+    }
+    return "Camp is set. The party stays at camp.";
+}
+
 auto describe(const Bot& bot, const bool places = false, const bool sentInvite = true) -> std::string
 {
     static constexpr std::array<const char*, 9> races = { "", "Hume", "Hume", "Elvaan", "Elvaan", "Tarutaru", "Tarutaru", "Mithra", "Galka" };
@@ -1456,6 +1503,13 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
         prompt += "\n";
         prompt += line;
     }
+    if (const auto facts = pullFacts(bot, PChar); !facts.empty())
+    {
+        prompt += "\n";
+        prompt += facts;
+    }
+    // The model copies this tic out of its own earlier lines. It is not a phrase we put in the prompt.
+    prompt += "\nNever write the words \"in hindsight\".";
     return prompt;
 }
 
@@ -1734,6 +1788,11 @@ void carryOut(const std::vector<OrderPlan>& plans, const Heard& heard);
 // Who answers a change to what gets pulled: the puller, or a bot the line names to pull, who takes over.
 auto choicePlans(const std::string& note, const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& hearing) -> std::vector<OrderPlan>
 {
+    // Nothing in the zone by that name. Don't also hand someone the pull job.
+    if (note.find("isn't in this zone") != std::string::npos)
+    {
+        return { OrderPlan{ .bot = hearing.front(), .note = note } };
+    }
     const auto puller = pullerOf(PSpeaker);
     const auto named  = std::ranges::find_if(hearing, [&](const Bot* bot) { return mentions(text, bot->name); });
     if (named != hearing.end() && (*named)->charId != puller && (puller == 0 || saysPhrase(lowerCase(text), { "pull", "pulls", "pulling" })))
@@ -1760,6 +1819,79 @@ auto pullerAnswer(const std::string& text, CCharEntity* PSpeaker, const std::vec
         return {};
     }
     return { OrderPlan{ .bot = *it, .note = pullReport((*it)->entity()) } };
+}
+
+// "Who will pull mobs to camp?" Names the current puller, or the best-suited bot volunteers and is assigned.
+auto answerWhoPulls(const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& hearing) -> bool
+{
+    if (PSpeaker == nullptr || isPoolChar(PSpeaker->id) || PSpeaker->PParty == nullptr || hearing.empty())
+    {
+        return false;
+    }
+    const auto said = lowerCase(text);
+    if (saysPhrase(said, { "hate", "aggro" }))
+    {
+        return false;
+    }
+    if (!saysPhrase(said, { "who will pull", "who's pulling", "whos pulling", "who is pulling", "who pulls", "who's the puller", "whos the puller",
+                            "who is the puller" }))
+    {
+        return false;
+    }
+
+    const auto sayFrom = [&](Bot* bot, const std::string& line)
+    {
+        if (bot != nullptr)
+        {
+            partySay(*bot, line);
+        }
+    };
+
+    const auto id = pullerOf(PSpeaker);
+    if (id != 0)
+    {
+        std::string name = "someone";
+        if (const auto* PPuller = zoneutils::GetChar(id); PPuller != nullptr && !PPuller->getName().empty())
+        {
+            name = PPuller->getName();
+        }
+        Bot* who = hearing.front();
+        for (auto* bot : hearing)
+        {
+            if (bot != nullptr && bot->charId == id)
+            {
+                who = bot;
+                break;
+            }
+        }
+        sayFrom(who, fmt::format("{} is pulling", name));
+        return true;
+    }
+
+    Bot* best = nullptr;
+    int  rank = 1000;
+    for (auto* bot : hearing)
+    {
+        auto* PChar = bot != nullptr ? bot->entity() : nullptr;
+        if (PChar == nullptr || PChar->PParty != PSpeaker->PParty)
+        {
+            continue;
+        }
+        const int r = pullerRank(PChar->GetMJob(), PChar->GetMLevel());
+        if (best == nullptr || r < rank)
+        {
+            best = bot;
+            rank = r;
+        }
+    }
+    if (best == nullptr || best->entity() == nullptr || best->entity()->PParty == nullptr)
+    {
+        return false;
+    }
+    setPuller(best->entity()->PParty->GetLeader(), best->charId);
+    const auto list = pullOnlyList(best->entity());
+    sayFrom(best, list.empty() ? fmt::format("{} pulling", best->name) : fmt::format("{} pulling: {}", best->name, list));
+    return true;
 }
 
 } // namespace
@@ -2055,6 +2187,21 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         auto*       PSpeaker = zoneutils::GetCharByName(listeners.front().heard.from);
         auto        plans    = outcome.plans;
         const auto& phrase   = listeners.front().heard.text;
+        // Handled in code. A brain cast of Raise, or assign_puller for "who will pull", does not run.
+        if (answerWhoPulls(phrase, PSpeaker, hearing))
+        {
+            continue;
+        }
+        if (autoTranslateRaise(phrase))
+        {
+            takePartyRaise(hearing, PSpeaker);
+            continue;
+        }
+        if (const auto note = pullChoice(phrase, PSpeaker))
+        {
+            carryOut(choicePlans(*note, phrase, PSpeaker, hearing), listeners.front().heard);
+            continue;
+        }
         {
             // A negated follow or stay, and "where are you from", are not those orders even if the brain said so.
             const auto t        = lowerCase(phrase);
@@ -2470,6 +2617,15 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                 if (const auto note = pullAnyway(text, PSender))
                 {
                     carryOut(choicePlans(*note, text, PSender, hearing), listeners.front().heard);
+                    continue;
+                }
+                if (answerWhoPulls(text, PSender, hearing))
+                {
+                    continue;
+                }
+                if (autoTranslateRaise(text))
+                {
+                    takePartyRaise(hearing, PSender);
                     continue;
                 }
                 if (const auto note = pullChoice(text, PSender))
@@ -3207,6 +3363,131 @@ void respond(std::vector<Listener>& listeners)
     }
 }
 
+// One short party line for an order the party will actually do. Empty when the bot is only explaining why it can't.
+auto confirmLine(const Order& order, Bot& bot) -> std::string
+{
+    switch (order.kind)
+    {
+        case OrderKind::Camp: return "camp set here";
+        case OrderKind::StopPull: return "stopped pulling";
+        case OrderKind::Pull:
+        {
+            const auto list = bot.entity() != nullptr ? pullOnlyList(bot.entity()) : std::string{};
+            return list.empty() ? fmt::format("{} pulling", bot.name) : fmt::format("{} pulling: {}", bot.name, list);
+        }
+        case OrderKind::Cast:
+        {
+            bool        cure = false;
+            std::string spell;
+            if (!order.spells.empty())
+            {
+                if (auto* PSpell = spell::GetSpell(order.spells.front()); PSpell != nullptr)
+                {
+                    spell = prettyName(PSpell->getName());
+                    const auto family = familyName(spell);
+                    cure              = family == "cure" || family == "curaga";
+                }
+            }
+            if (cure)
+            {
+                std::string who = "you";
+                if (order.targets.size() > 1)
+                {
+                    who = "everyone";
+                }
+                else if (!order.targets.empty())
+                {
+                    if (const auto* PTo = zoneutils::GetChar(order.targets.front()); PTo != nullptr && !PTo->getName().empty())
+                    {
+                        who = PTo->getName();
+                    }
+                }
+                return fmt::format("on it, healing {}", who);
+            }
+            if (!spell.empty())
+            {
+                return fmt::format("on it, {}", lowerCase(spell));
+            }
+            return "on it";
+        }
+        case OrderKind::Rest: return "resting";
+        case OrderKind::Stay: return "staying here";
+        case OrderKind::Follow: return "following";
+        case OrderKind::Attack: return "on it";
+        case OrderKind::Stop: return "stopping";
+        case OrderKind::Provoke: return "provoking";
+        case OrderKind::Assist: return "assisting";
+        case OrderKind::HeadOut: return "heading out";
+        case OrderKind::Charm: return "charming";
+        case OrderKind::Ability: return "on it";
+        default: return {};
+    }
+}
+
+// A pull-list or recall note, already applied. One canned line instead of a model reply.
+auto confirmNote(const std::string& note, Bot& bot) -> std::string
+{
+    if (note.find("isn't in this zone") != std::string::npos)
+    {
+        return "don't see that here";
+    }
+    if (note.find("told to pull anything") != std::string::npos)
+    {
+        return "pulling anything";
+    }
+    if (note.find("called back") != std::string::npos)
+    {
+        return "coming back";
+    }
+    if (note.find("pull anyway") != std::string::npos)
+    {
+        return "pulling now";
+    }
+    auto* PChar = bot.entity();
+    if (note.find("told not to pull") != std::string::npos && PChar != nullptr)
+    {
+        const auto text = pullChoiceText(PChar);
+        const auto at   = text.find("Not pulling ");
+        if (at != std::string::npos)
+        {
+            auto rest = text.substr(at + std::string("Not pulling ").size());
+            if (!rest.empty() && rest.back() == '.')
+            {
+                rest.pop_back();
+            }
+            return "not pulling " + rest;
+        }
+        return "not pulling that";
+    }
+    if (note.find("told to pull only") != std::string::npos && PChar != nullptr)
+    {
+        const auto list = pullOnlyList(PChar);
+        const auto id   = pullerOf(PChar);
+        std::string line;
+        if (id == 0)
+        {
+            // The line named what to pull. It did not name a puller, so the confirm must not invent one.
+            line = list.empty() ? std::string("pulling anything") : "pulling only " + list;
+        }
+        else
+        {
+            std::string name = bot.name;
+            if (const auto* PPuller = zoneutils::GetChar(id); PPuller != nullptr && !PPuller->getName().empty())
+            {
+                name = PPuller->getName();
+            }
+            line = list.empty() ? fmt::format("{} pulling", name) : fmt::format("{} pulling: {}", name, list);
+        }
+        if (const auto at = note.find("They're level"); at != std::string::npos)
+        {
+            line += ". ";
+            line += note.substr(at);
+        }
+        return line;
+    }
+    return {};
+}
+
 // Orders from one line: a bot given more than one does them in turn, and answers once with all of them in mind.
 void carryOut(const std::vector<OrderPlan>& plans, const Heard& heard)
 {
@@ -3246,6 +3527,73 @@ void carryOut(const std::vector<OrderPlan>& plans, const Heard& heard)
                 note += " " + outlook;
             }
         }
+    }
+
+    // One canned line from one bot, so the player sees what was understood. The model reply is the
+    // one that contradicted the order. A "can't" note still goes to the model.
+    std::string canned;
+    Bot*        who = nullptr;
+    for (const auto& plan : plans)
+    {
+        if (plan.quiet || plan.bot == nullptr)
+        {
+            continue;
+        }
+        if (plan.order)
+        {
+            // pullOutlook was appended so the model would not claim a pull. A success line would say that anyway.
+            if (plan.order->kind == OrderKind::Pull)
+            {
+                const auto told = notes.find(plan.bot);
+                if (told != notes.end() && told->second.find("don't say you're pulling") != std::string::npos)
+                {
+                    const auto at = told->second.find("right now: ");
+                    if (at != std::string::npos)
+                    {
+                        auto why = told->second.substr(at + std::string("right now: ").size());
+                        const auto stop = why.find(". Say so");
+                        if (stop != std::string::npos)
+                        {
+                            why.resize(stop);
+                        }
+                        canned = "nothing to pull: " + why;
+                    }
+                    else
+                    {
+                        canned = "nothing to pull right now";
+                    }
+                    who = plan.bot;
+                    break;
+                }
+            }
+            canned = confirmLine(*plan.order, *plan.bot);
+            if (!canned.empty())
+            {
+                who = plan.bot;
+                break;
+            }
+        }
+    }
+    if (canned.empty())
+    {
+        for (const auto& plan : plans)
+        {
+            if (plan.quiet || plan.bot == nullptr)
+            {
+                continue;
+            }
+            canned = confirmNote(plan.note, *plan.bot);
+            if (!canned.empty())
+            {
+                who = plan.bot;
+                break;
+            }
+        }
+    }
+    if (!canned.empty() && who != nullptr)
+    {
+        partySay(*who, canned);
+        return;
     }
 
     for (auto* bot : answering)
