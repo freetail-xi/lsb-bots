@@ -35,12 +35,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <unordered_map>
 #include <optional>
@@ -921,26 +923,43 @@ auto openMobFamilies() -> std::ifstream
 }
 
 // Full family names from the enum ("bat", "lizard", "sea monk"). Not the pieces of a compound:
-// "monk" from Sea Monk would make "can the monk pull" a missing monster. A failed read is not cached.
+// "monk" from Sea Monk would make "can the monk pull" a missing monster. A failed read is not cached:
+// the file is tried again after 10 minutes, and only one caller loads it at a time.
 auto familyNames() -> const std::set<std::string>&
 {
     static std::set<std::string> names;
-    static bool                  loaded = false;
-    if (loaded)
+    static const std::set<std::string> empty;
+    static std::mutex                  gate;
+    static std::atomic<bool>           loaded{ false };
+    static timer::time_point           failedAt{};
+    static bool                        warned = false;
+
+    if (loaded.load(std::memory_order_acquire))
     {
         return names;
+    }
+    const std::lock_guard lock(gate);
+    if (loaded.load(std::memory_order_relaxed))
+    {
+        return names;
+    }
+    const auto now = timer::now();
+    if (failedAt != timer::time_point{} && now < failedAt + std::chrono::minutes(10))
+    {
+        return empty;
     }
     auto in = openMobFamilies();
     if (!in)
     {
-        static bool warned = false;
+        failedAt = now;
         if (!warned)
         {
             warned = true;
             ShowWarningFmt("bots: couldn't read scripts/enum/mob_family.codegen.lua; family names stay empty until the file can be read");
         }
-        return names;
+        return empty;
     }
+    std::set<std::string> parsed;
     {
         std::string line;
         while (std::getline(in, line))
@@ -993,11 +1012,12 @@ auto familyNames() -> const std::set<std::string>&
             keep();
             if (!name.empty())
             {
-                names.insert(name);
+                parsed.insert(std::move(name));
             }
         }
     }
-    loaded = true;
+    names = std::move(parsed);
+    loaded.store(true, std::memory_order_release);
     return names;
 }
 

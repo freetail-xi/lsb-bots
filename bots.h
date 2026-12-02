@@ -2686,6 +2686,7 @@ struct Bot
     std::optional<ShopTrip>     shop;            // buying supplies or selling loot; empty when not shopping
     bool                        shopGilNoted{};  // "no gil" has already been logged for this bot
     timer::time_point           earlyBuyAt{};    // SMALL_PURSE: do not ask for the early buy again before this
+    uint32                      coreFund{};      // a fund sell covered this much; the next core scroll may spend down to the floor
     bool                        scrollHold{};    // cheap armour waits: a small-purse scroll is still the buy
     uint8                       scrollHoldJob{};
     uint8                       scrollHoldLevel{};

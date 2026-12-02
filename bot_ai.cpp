@@ -13379,9 +13379,7 @@ void noteScroll(Bot& bot, CSpell* PSpell, const uint16 zone, const timer::time_p
     ShowInfoFmt("bots: {} wants scroll {} ({})", bot.name, prettyName(PSpell->getName()), zonePlaceName(static_cast<xi::ZoneId>(zone)));
 }
 
-namespace
-{
-
+// A scroll the server refused to read, ignored until scrollSkipAt. unreadCore uses the same test.
 auto scrollSkipped(const Bot& bot, const uint16 item, const timer::time_point tick) -> bool
 {
     if (item == 0)
@@ -13397,6 +13395,9 @@ auto scrollSkipped(const Bot& bot, const uint16 item, const timer::time_point ti
     }
     return false;
 }
+
+namespace
+{
 
 void rememberScrollSkip(Bot& bot, const uint16 item, const timer::time_point tick)
 {
