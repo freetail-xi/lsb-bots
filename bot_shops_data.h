@@ -2504,6 +2504,29 @@ inline constexpr Offer kOffers[] = {
     Offer{ 2180, 240, 0, 0 },
     Offer{ 2182, 240, 0, 0 },
     Offer{ 2183, 240, 0, 0 },
+    // Regine's counter is an event menu (csid 510), so tools/build_shops.py does not emit her.
+    // White place-3 stock, then black place-3 stock. List prices are the script's.
+    Offer{ 4609, 67, 0, 0 },
+    Offer{ 4615, 1515, 0, 0 },
+    Offer{ 4622, 200, 0, 0 },
+    Offer{ 4623, 360, 0, 0 },
+    Offer{ 4624, 1100, 0, 0 },
+    Offer{ 4631, 92, 0, 0 },
+    Offer{ 4651, 244, 0, 0 },
+    Offer{ 4656, 1760, 0, 0 },
+    Offer{ 4663, 400, 0, 0 },
+    Offer{ 4767, 67, 0, 0 },
+    Offer{ 4777, 156, 0, 0 },
+    Offer{ 4762, 360, 0, 0 },
+    Offer{ 4752, 930, 0, 0 },
+    Offer{ 4757, 1760, 0, 0 },
+    Offer{ 4772, 3624, 0, 0 },
+    Offer{ 4843, 5160, 0, 0 },
+    Offer{ 4844, 4098, 0, 0 },
+    Offer{ 4845, 2500, 0, 0 },
+    Offer{ 4846, 2030, 0, 0 },
+    Offer{ 4847, 1515, 0, 0 },
+    Offer{ 4848, 7074, 0, 0 },
 };
 
 inline constexpr Vendor kVendors[] = {
@@ -2720,6 +2743,8 @@ inline constexpr Vendor kVendors[] = {
     Vendor{ 50, -76.836f, -6.000f, 140.331f, 1, 8, 23, 5, 2438, 17, "Wahraga" },
     Vendor{ 249, -36.459f, -16.000f, 76.840f, 1, 8, 23, 4, 2455, 9, "Yabby_Tanmikey" },
     Vendor{ 59, 4.986f, -2.101f, -12.026f, 1, 1, 23, 5, 2464, 9, "Yahliq" },
+    // Port San d'Oria. Hand-added: onTrigger starts event 510, and the shop opens in onEventFinish.
+    Vendor{ 232, 68.301f, -8.102f, -73.724f, 0, 0, 24, 255, 2473, 21, "Regine" },
 };
 
 } // namespace bots::shops

@@ -2220,6 +2220,7 @@ struct ShopTrip
     bool              smallPurse{}; // log "(small purse)": the purse was under the old 1000 reserve
     bool              earlyBuy{};   // SMALL_PURSE trip. One that spends nothing waits before another ask
     uint32            fundGil{};    // a sell that stops once the purse can pay this, even when the bag has room
+    bool              partyErrand{}; // a core scroll, kept while this bot is in a real player's party
 };
 
 // A Jeuno bazaar sit. Empty when the bot is not on one. Prices for the sit live in Bot::bazaarQuote.
@@ -3646,6 +3647,14 @@ auto smallPurseWeaponAny(CCharEntity* PChar, bool hereOnly) -> bool;
 auto keptScroll(CCharEntity* PChar, const CItem* PItem) -> bool;
 // One early buy while SMALL_PURSE is on. True when a trip started.
 auto shopSmallPurse(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// A core scroll already on this trip (or the sell that pays for one). A weapon buy is not one.
+// A Sage, a hunt helper, a harem bot, or a bot already on an order or a mission. An exp invite does not apply.
+auto playerHelpRole(const Bot& bot) -> bool;
+auto coreShopTrip(const Bot& bot) -> bool;
+// Start that scroll trip for a mage who just joined a real player's party. here is not applied.
+auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// One party line once the trip is running and the party exists.
+void sayCorePartyErrand(Bot& bot, CCharEntity* PChar, timer::time_point tick);
 void releaseShop(Bot& bot); // drop the trip. An early buy that spent nothing waits five minutes
 auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>; // cheapest piece for each empty armour slot, if gil allows
 void settleCharge(Bot& bot, CCharEntity* PChar);                  // a zone reload that undid a shop charge does not keep the item

@@ -19,6 +19,7 @@
 #include "common/xirand.h"
 
 #include "data/enums/item_flag.h"
+#include "data/enums/key_item.h"
 #include "data/enums/skill_type.h"
 
 #include "map/ai/ai_container.h"
@@ -238,6 +239,55 @@ auto vendorScore(CCharEntity* PChar, const shops::Vendor& vendor) -> int
     return score;
 }
 
+// Regine's shop opens from event 510's option, not from the talk. A sell cannot appraise there.
+auto menuVendor(const shops::Vendor& vendor) -> bool
+{
+    return vendor.name != nullptr && std::strcmp(vendor.name, "Regine") == 0;
+}
+
+// The route would not finish this walk: another process's zone, a missing pass, the hop cap, or no on-foot path.
+// Regine's turn-in cutscene (csid 603) completes Flyers for Regine on any option, so that bot does not go.
+auto regineQuestTurnin(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    // quest log SANDORIA is 0, FLYERS_FOR_REGINE is 16, QUEST_ACCEPTED is 1. The mask is the script's [ffr]deliveryMask.
+    if (charutils::getQuestStatus(PChar, 0, 16) != 1)
+    {
+        return false;
+    }
+    const auto mask = charutils::GetCharVar(PChar, "[ffr]deliveryMask");
+    return (static_cast<uint32>(mask) & 0x7FFFu) == 0x7FFFu;
+}
+
+auto vendorUnreached(CCharEntity* PChar, const shops::Vendor& vendor) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return true;
+    }
+    if (menuVendor(vendor) && regineQuestTurnin(PChar))
+    {
+        return true;
+    }
+    return routeShopBlocked(PChar->getZone(), static_cast<xi::ZoneId>(vendor.zone), PChar);
+}
+
+// Event 510 option 0 is her white page, option 1 the black page. Stone and the elementals are the black page.
+auto regineOption(const ShopTrip& trip) -> uint32
+{
+    for (uint8 i = 0; i < trip.count; ++i)
+    {
+        if (trip.line[i].item >= 4700)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Banish is conquest place 2: on the shelf only while that nation is not in third.
 // The generated table keeps place 3, which is always stocked. Cure, Dia, and Stone are place 3.
 constexpr uint16       kBanishScroll = 4636;
@@ -333,7 +383,7 @@ auto nationFameShop(const shops::Vendor& vendor) -> bool
         "Mjoll",             "Mono_Nchaa",      "Neigepance",     "Ness_Rugetomal",  "Nogga",
         "Nuh_Celodehki",     "Numa",            "Olaf",           "Olwyn",           "Orez-Ebrez",
         "Ostalie",           "Pahya_Lolohoiv",  "Peritrage",      "Pikini-Mikini",   "Pirvidiauce",
-        "Pohka_Chichiyowahl","Quesse",          "Raghd",          "Runito-Monito",   "Ryan",
+        "Pohka_Chichiyowahl","Quesse",          "Raghd",          "Regine",          "Runito-Monito",   "Ryan",
         "Sawyer",            "Shilah",          "Shohrun-Tuhrun", "Sororo",          "Sugandhi",
         "Taajiji",           "Taniko-Maniko",   "Tavourine",      "Thadiene",        "Toji_Mumosulah",
         "Tomasa",            "Tya_Padolih",     "Uli_Pehkowa",    "Upih_Khachla",    "Wije_Tiren",
@@ -465,7 +515,7 @@ auto nationBuyPrice(const CCharEntity* PChar, const shops::Vendor& vendor, const
     return static_cast<uint32>(scaled);
 }
 
-// Sororo and Kususu stock Banish while their nation is not third. Regine's counter is an event menu.
+// Sororo, Kususu, and Regine stock Banish while their nation is not third.
 auto banishStocked(const shops::Vendor& vendor) -> bool
 {
     const auto nation = vendorNation(vendor.zone);
@@ -474,7 +524,8 @@ auto banishStocked(const shops::Vendor& vendor) -> bool
         return false;
     }
     const bool counter = (vendor.zone == 235 && std::strcmp(vendor.name, "Sororo") == 0) ||
-                         (vendor.zone == 240 && std::strcmp(vendor.name, "Kususu") == 0);
+                         (vendor.zone == 240 && std::strcmp(vendor.name, "Kususu") == 0) ||
+                         (vendor.zone == 232 && std::strcmp(vendor.name, "Regine") == 0);
     return counter && nationRank(nation) <= 2;
 }
 
@@ -540,7 +591,7 @@ auto cheapestFishing(CCharEntity* PChar, const bool rod) -> uint16
         {
             const auto& vendor = shops::kVendors[shelf.vendor];
             const auto& offer  = shops::kOffers[shelf.offer];
-            if (!openNow(vendor) || !rankOk(PChar, offer) || offer.price >= price)
+            if (!openNow(vendor) || !rankOk(PChar, offer) || vendorUnreached(PChar, vendor) || offer.price >= price)
             {
                 continue;
             }
@@ -571,7 +622,7 @@ void sendTalk(Bot& bot, PacketSystem& packets, const CBaseEntity* PNpc)
     send(bot, packets, *packet);
 }
 
-void endEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+void endEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 option = 0)
 {
     if (PChar->currentEvent == nullptr)
     {
@@ -582,6 +633,7 @@ void endEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     auto*       end     = packet->as<GP_CLI_COMMAND_EVENTEND>();
     end->UniqueNo       = PTarget != nullptr ? PTarget->id : PChar->id;
     end->ActIndex       = PTarget != nullptr ? PTarget->targid : PChar->targid;
+    end->EndPara        = option;
     end->Mode           = static_cast<uint16_t>(GP_CLI_COMMAND_EVENTEND_MODE::End);
     end->EventNum       = static_cast<uint16_t>(PChar->getZone());
     end->EventPara      = static_cast<uint16_t>(PChar->currentEvent->eventId);
@@ -672,8 +724,14 @@ void beginTrip(Bot& bot, CCharEntity* PChar, const uint16 vendorIndex, const boo
     trip.npcName  = vendor.name;
     trip.guild    = vendor.guild != 0;
     trip.budget   = budgetOf(PChar);
-    trip.until = tick + kShopCap;
-    bot.shop   = std::move(trip);
+    trip.until    = tick + kShopCap;
+    // A cross-zone walk the hop cap already accepted was dying on the 20 minute shop cap.
+    if (PChar != nullptr && static_cast<uint16>(PChar->getZone()) != vendor.zone)
+    {
+        const auto minutes = std::max<uint32>(20u, moveHopMinutes() + 15u);
+        trip.until         = tick + std::chrono::minutes(minutes);
+    }
+    bot.shop = std::move(trip);
 }
 
 auto playerTalking(const Bot& bot) -> bool
@@ -1288,7 +1346,7 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
     {
         const auto& row = shops::kVendors[vendor];
-        if (pastShop(row.zone) || (hereOnly && static_cast<uint16>(PChar->getZone()) != row.zone))
+        if (pastShop(row.zone) || vendorUnreached(PChar, row) || (hereOnly && static_cast<uint16>(PChar->getZone()) != row.zone))
         {
             continue;
         }
@@ -1566,6 +1624,9 @@ auto buyerKey(const CCharEntity* PChar) -> uint32
     mix(PChar->profile.fame.Bastok);
     mix(PChar->profile.fame.Windurst);
     mix(PChar->profile.fame.Norg);
+    mix(charutils::hasKeyItem(PChar, xi::KeyItem::AirshipPassForKazham) ? 1u : 0u);
+    mix(charutils::hasKeyItem(PChar, xi::KeyItem::BoardingPermit) ? 1u : 0u);
+    mix(charutils::hasKeyItem(PChar, xi::KeyItem::FerryTicket) ? 1u : 0u);
     mix(static_cast<uint32>(settings::detail::generation.load(std::memory_order_relaxed)));
     return hash;
 }
@@ -1773,7 +1834,7 @@ auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, con
         {
             const auto& vendor = shops::kVendors[shelf.vendor];
             const auto& offer  = shops::kOffers[shelf.offer];
-            if (pastShop(vendor.zone) || (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone))
+            if (pastShop(vendor.zone) || vendorUnreached(PChar, vendor) || (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone))
             {
                 continue;
             }
@@ -1872,7 +1933,7 @@ auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
                 {
                     const auto& vendor = shops::kVendors[shelf.vendor];
                     const auto& offer  = shops::kOffers[shelf.offer];
-                    if (pastShop(vendor.zone) || !openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0)
+                    if (pastShop(vendor.zone) || vendorUnreached(PChar, vendor) || !openNow(vendor) || !rankOk(PChar, offer) || offer.price == 0)
                     {
                         continue;
                     }
@@ -1930,7 +1991,7 @@ auto cheapestShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint1
     // Same counter price supplyShelf returns (fame and SHOP_PRICE). The list price sent a bot to a shelf it could not pay.
     const auto take = [&](const shops::Vendor& vendor, const shops::Offer& offer)
     {
-        if (pastShop(vendor.zone) || !rankOk(PChar, offer) || offer.price == 0)
+        if (pastShop(vendor.zone) || vendorUnreached(PChar, vendor) || !rankOk(PChar, offer) || offer.price == 0)
         {
             return;
         }
@@ -1998,11 +2059,41 @@ auto supplyShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint16&
     int    bestScore = 0;
     uint32 bestPrice = 0;
     uint16 bestZone  = 0;
+    if (itemId == kBanishScroll)
+    {
+        for (const auto& row : shops::kVendors)
+        {
+            if (pastShop(row.zone) || vendorUnreached(PChar, row) || !banishStocked(row) || !openNow(row))
+            {
+                continue;
+            }
+            if (hereOnly && static_cast<uint16>(PChar->getZone()) != row.zone)
+            {
+                continue;
+            }
+            const auto score = vendorScore(PChar, row);
+            const auto pay   = nationBuyPrice(PChar, row, kBanishOffer.price);
+            if (!found || score < bestScore || (score == bestScore && pay < bestPrice))
+            {
+                found     = true;
+                bestScore = score;
+                bestPrice = pay;
+                bestZone  = row.zone;
+            }
+        }
+        if (!found)
+        {
+            return false;
+        }
+        price = bestPrice;
+        zone  = bestZone;
+        return true;
+    }
     for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
     {
         const auto& row   = shops::kVendors[vendor];
         const auto* offer = offerOn(row, itemId);
-        if (pastShop(row.zone) || offer == nullptr || !rankOk(PChar, *offer) || !openNow(row))
+        if (pastShop(row.zone) || vendorUnreached(PChar, row) || offer == nullptr || !rankOk(PChar, *offer) || !openNow(row))
         {
             continue;
         }
@@ -2049,7 +2140,7 @@ auto openPrice(CCharEntity* PChar, const uint16 itemId, const bool hereOnly) -> 
         {
             const auto& vendor = shops::kVendors[shelf.vendor];
             const auto& offer  = shops::kOffers[shelf.offer];
-            if (pastShop(vendor.zone) || (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone))
+            if (pastShop(vendor.zone) || vendorUnreached(PChar, vendor) || (hereOnly && static_cast<uint16>(PChar->getZone()) != vendor.zone))
             {
                 continue;
             }
@@ -2068,7 +2159,7 @@ auto openPrice(CCharEntity* PChar, const uint16 itemId, const bool hereOnly) -> 
     {
         for (const auto& vendor : shops::kVendors)
         {
-            if (pastShop(vendor.zone) || !banishStocked(vendor) || !openNow(vendor))
+            if (pastShop(vendor.zone) || vendorUnreached(PChar, vendor) || !banishStocked(vendor) || !openNow(vendor))
             {
                 continue;
             }
@@ -2545,7 +2636,7 @@ auto fundCoreSell(Bot& bot, CCharEntity* PChar, const uint32 need, const bool he
     for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
     {
         const auto& row = shops::kVendors[vendor];
-        if (pastShop(row.zone) || row.guild != 0 || row.count == 0)
+        if (pastShop(row.zone) || vendorUnreached(PChar, row) || menuVendor(row) || row.guild != 0 || row.count == 0)
         {
             continue;
         }
@@ -2756,6 +2847,143 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     return true;
 }
 
+auto playerHelpRole(const Bot& bot) -> bool
+{
+    if (sageBot(bot) || isSageChar(bot.charId) || huntHelpActive(bot.charId) || bot.helpMob != 0)
+    {
+        return true;
+    }
+    if (haremOn() && bot.haremBot)
+    {
+        return true;
+    }
+    return bot.order.has_value() || bot.mission.has_value();
+}
+
+auto coreScrollItem(const uint16 item) -> bool
+{
+    switch (item)
+    {
+        case 4609: // Cure
+        case 4631: // Dia
+        case 4636: // Banish
+        case 4767: // Stone
+        case 4777: // Water
+        case 4762: // Aero
+        case 4752: // Fire
+        case 4757: // Blizzard
+        case 4772: // Thunder
+            return true;
+        default:
+            return false;
+    }
+}
+
+auto coreShopTrip(const Bot& bot) -> bool
+{
+    if (!bot.shop)
+    {
+        return false;
+    }
+    // fundGil is only the sell that pays for the core scroll. Any other scroll is not this errand.
+    if (bot.shop->fundGil != 0)
+    {
+        return true;
+    }
+    for (uint8 i = 0; i < bot.shop->count; ++i)
+    {
+        if (coreScrollItem(bot.shop->line[i].item))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!smallPurseOn() || PChar == nullptr || bot.shop || bot.citizen || playerHelpRole(bot))
+    {
+        return false;
+    }
+    if (PChar->isDead() || PChar->status != xi::Status::Normal || PChar->isInEvent() || tick < bot.earlyBuyAt)
+    {
+        return false;
+    }
+    const auto core = chooseCore(bot, PChar, false, tick);
+    if (core.unread || core.spell == 0 || core.price == 0 || core.zone == 0)
+    {
+        waitEarly(bot, tick, std::chrono::minutes(1));
+        return false;
+    }
+    auto*      PSpell    = spell::GetSpell(static_cast<SpellID>(core.spell));
+    const bool poorPurse = gilOf(PChar) < kOldReserve;
+    const bool fundBuy   = bot.coreFund != 0 && core.price <= bot.coreFund;
+    const auto cap       = (poorPurse || fundBuy) ? gilAboveFloor(PChar) : earlySpend(PChar);
+    const bool canPay    = cap > 0 && core.price <= cap;
+    if (canPay)
+    {
+        const std::vector<ShopBuy> wants{ ShopBuy{ core.item, 1 } };
+        uint16                     unsold = 0;
+        if (!shopForSupplies(bot, PChar, wants, unsold, true, false, false, true, core.price) || !bot.shop)
+        {
+            waitEarly(bot, tick, std::chrono::minutes(1));
+            return false;
+        }
+    }
+    else if (!fundCoreSell(bot, PChar, core.price, false, tick))
+    {
+        waitEarly(bot, tick, std::chrono::minutes(1));
+        return false;
+    }
+    if (!bot.shop)
+    {
+        return false;
+    }
+    bot.shop->partyErrand = true;
+    stretchForeignTrip(bot, PChar, tick);
+    if (PSpell != nullptr)
+    {
+        noteScroll(bot, PSpell, core.zone, tick);
+    }
+    return true;
+}
+
+void sayCorePartyErrand(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!bot.shop || !bot.shop->partyErrand || PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return;
+    }
+    if (!throttle(bot, 0xB2100u, static_cast<uint32>(bot.shop->zone), std::chrono::minutes(30), tick))
+    {
+        return;
+    }
+    const auto  town    = zoneLabel(bot.shop->zone);
+    std::string spell   = "a spell";
+    uint16      spellId = 0;
+    for (uint8 i = 0; i < bot.shop->count; ++i)
+    {
+        if (coreScrollItem(bot.shop->line[i].item))
+        {
+            spellId = static_cast<uint16>(bot.shop->line[i].item - kScrollBase);
+            break;
+        }
+    }
+    if (spellId == 0)
+    {
+        spellId = chooseCore(bot, PChar, false, tick).spell;
+    }
+    if (spellId != 0)
+    {
+        if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId)); PSpell != nullptr)
+        {
+            spell = prettyName(PSpell->getName());
+        }
+    }
+    partySay(bot, fmt::format("No {} yet, running to {} to buy it, back soon", spell, town));
+}
+
 // A vendor who is open and will sell this item to this bot.
 auto rodVendorOk(CCharEntity* PChar, const uint16 item) -> bool
 {
@@ -2768,7 +2996,7 @@ auto rodVendorOk(CCharEntity* PChar, const uint16 item) -> bool
     {
         const auto& vendor = shops::kVendors[shelf.vendor];
         const auto& offer  = shops::kOffers[shelf.offer];
-        if (openNow(vendor) && rankOk(PChar, offer))
+        if (openNow(vendor) && rankOk(PChar, offer) && !vendorUnreached(PChar, vendor))
         {
             return true;
         }
@@ -2806,7 +3034,7 @@ auto replacementRod(CCharEntity* PChar, const uint16 broken) -> uint16
                 const auto& vendor = shops::kVendors[shelf.vendor];
                 const auto& offer  = shops::kOffers[shelf.offer];
                 const auto pay = nationBuyPrice(PChar, vendor, offer.price);
-                if (openNow(vendor) && rankOk(PChar, offer) && pay != 0 && pay < price)
+                if (openNow(vendor) && rankOk(PChar, offer) && !vendorUnreached(PChar, vendor) && pay != 0 && pay < price)
                 {
                     price = pay;
                 }
@@ -2830,7 +3058,7 @@ auto replacementRod(CCharEntity* PChar, const uint16 broken) -> uint16
             const auto& vendor = shops::kVendors[shelf.vendor];
             const auto& offer  = shops::kOffers[shelf.offer];
             const auto pay = nationBuyPrice(PChar, vendor, offer.price);
-            if (!openNow(vendor) || !rankOk(PChar, offer) || pay == 0 || pay > purse || pay >= bestPrice)
+            if (!openNow(vendor) || !rankOk(PChar, offer) || vendorUnreached(PChar, vendor) || pay == 0 || pay > purse || pay >= bestPrice)
             {
                 continue;
             }
@@ -2972,10 +3200,13 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         return false;
     }
-    // A weapon buy started while the party is idle in this town keeps going. Any other party cancels the trip.
+    // A weapon buy started while the party is idle in this town keeps going.
+    // A core-scroll errand keeps going too: the mage accepted, said so, and walks the trip.
     const bool partyTown = PChar != nullptr && bot.shop->partyTown && PChar->PParty != nullptr && PChar->loc.zone != nullptr &&
                            PChar->getZone() == bot.shop->zone;
-    if (PChar == nullptr || bot.citizen || (PChar != nullptr && PChar->isDead()) || (PChar != nullptr && PChar->PParty != nullptr && !partyTown))
+    const bool partyErrand = bot.shop->partyErrand;
+    if (PChar == nullptr || bot.citizen || (PChar != nullptr && PChar->isDead()) ||
+        (PChar != nullptr && PChar->PParty != nullptr && !partyTown && !partyErrand))
     {
         const char* why = "stopped";
         if (PChar != nullptr && PChar->PParty != nullptr)
@@ -3074,21 +3305,50 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         setSitting(bot, packets, false);
         return true;
     }
+    const bool regine = trip.npcName == "Regine";
     if (PChar->isInEvent())
     {
+        const auto eventId = PChar->currentEvent != nullptr ? PChar->currentEvent->eventId : 0;
+        if (regine)
+        {
+            // Option 0 or 1 opens the page. Option 2 would accept Flyers for Regine, so it is never sent.
+            if (eventId == 510 && trip.phase < 2)
+            {
+                endEvent(bot, packets, PChar, regineOption(trip));
+                trip.opened = true;
+                trip.phase  = 2;
+                return true;
+            }
+            if (trip.phase < 2)
+            {
+                // csid 603 completes Flyers for Regine on any option. Leave that event; do not finish it.
+                ShowInfoFmt("bots: {} stops shopping: menu", bot.name);
+                if (eventId == 510)
+                {
+                    endEvent(bot, packets, PChar);
+                }
+                releaseShop(bot);
+                return false;
+            }
+            return true;
+        }
         endEvent(bot, packets, PChar);
         return true;
     }
     if (!trip.opened)
     {
-        // Talk is what fills the shop container (or opens the guild). Buy on the next tick, once that has run.
+        // Talk is what fills a direct shop. Regine only starts event 510; the page option is the next tick.
         sendTalk(bot, packets, PNpc);
         trip.opened = true;
         trip.phase  = 1;
-        if (PChar->isInEvent())
+        if (!regine && PChar->isInEvent())
         {
             endEvent(bot, packets, PChar);
         }
+        return true;
+    }
+    if (regine && trip.phase < 2)
+    {
         return true;
     }
     if (trip.selling)
@@ -3258,7 +3518,7 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
     {
         const auto& row = shops::kVendors[vendor];
-        if (pastShop(row.zone) || row.guild != 0 || row.count == 0)
+        if (pastShop(row.zone) || vendorUnreached(PChar, row) || menuVendor(row) || row.guild != 0 || row.count == 0)
         {
             continue;
         }

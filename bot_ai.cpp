@@ -3096,6 +3096,40 @@ auto partyFighting(CCharEntity* PChar) -> bool
     return false;
 }
 
+// The bar that put them on the ground. A spell-less mage kneeling for HP must not read as an MP sit.
+void noteRestBars(Bot& bot, CCharEntity* PChar, const bool fight)
+{
+    if (bot.restNoted || PChar == nullptr)
+    {
+        return;
+    }
+    const bool lowHP   = PChar->GetHPP() < kRestHPP;
+    const bool lowMP   = PChar->GetMaxMP() > 0 && PChar->GetMPP() <= restMpPct();
+    const bool caster  = !spelllessMelee(PChar) && (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
+    const bool keepsTP = signetWorks(PChar) || PChar->health.tp == 0;
+    const bool healer  = healerBeside(PChar);
+    // Same split wantsRest uses. A fight sit is the MP line; restInFight does not look at HP.
+    const bool forHP = !fight && lowHP && (keepsTP || !healer);
+    const bool forMP = fight || (lowMP && (caster || PChar->health.tp == 0 || !healer));
+    if (forHP && forMP)
+    {
+        ShowInfoFmt("bots: {} rests (hp {}%, mp {}%)", PChar->getName(), PChar->GetHPP(), PChar->GetMPP());
+    }
+    else if (forHP)
+    {
+        ShowInfoFmt("bots: {} rests (hp {}%)", PChar->getName(), PChar->GetHPP());
+    }
+    else if (forMP)
+    {
+        ShowInfoFmt("bots: {} rests (mp {}%)", PChar->getName(), PChar->GetMPP());
+    }
+    else
+    {
+        ShowInfoFmt("bots: {} rests (ordered)", PChar->getName());
+    }
+    bot.restNoted = true;
+}
+
 // /heal when MP is at or below REST_MP_PCT, or when HP is low, once the leader has stopped. Stand when both are full.
 // Casters used to sit whenever they were missing anything, which was a rest after every cast. That is gone.
 // An avatar out is not the caster shortcut. Tanks and damage dealers low on HP rest if it costs no TP (Signet working
@@ -3194,17 +3228,7 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         }
         if (!bot.restNoted)
         {
-            // Spec line, including a low-HP sit and an order. The MP is where they knelt.
-            // A spell-less mage knelt for HP. Name that, so a full MP bar is not read as an MP sit.
-            if (spellless)
-            {
-                ShowInfoFmt("bots: {} rests (hp {}%)", PChar->getName(), PChar->GetHPP());
-            }
-            else
-            {
-                ShowInfoFmt("bots: {} rests (mp {}%)", PChar->getName(), PChar->GetMPP());
-            }
-            bot.restNoted = true;
+            noteRestBars(bot, PChar, false);
         }
         return true;
     }
@@ -3318,8 +3342,7 @@ auto restInFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEnt
         {
             if (!bot.restNoted)
             {
-                ShowInfoFmt("bots: {} rests (mp {}%)", PChar->getName(), mp);
-                bot.restNoted = true;
+                noteRestBars(bot, PChar, true);
             }
             bot.fightRest = true;
             return true;
@@ -3352,8 +3375,7 @@ auto restInFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEnt
         }
         if (!bot.restNoted)
         {
-            ShowInfoFmt("bots: {} rests (mp {}%)", PChar->getName(), mp);
-            bot.restNoted = true;
+            noteRestBars(bot, PChar, true);
         }
         bot.fightRest = true;
         return true;
@@ -14621,6 +14643,42 @@ auto usableSpot(const position_t& pos) -> bool
     return positionOk(pos) && !(pos.x == 0.0f && pos.z == 0.0f);
 }
 
+// A real player's exp party. More than 7 levels under the highest member is the server's exp cut.
+// A Sage, a helper, an order, or a mission is not an exp invite.
+auto expGapBlocks(const Bot& bot, CCharEntity* PChar, CCharEntity* PFrom) -> bool
+{
+    if (PChar == nullptr || PFrom == nullptr || isPoolChar(PFrom->id) || playerHelpRole(bot))
+    {
+        return false;
+    }
+    // Exp uses the synced level of alliance members who are in this zone. Someone in Jeuno does not cut a camp here.
+    int high = static_cast<int>(charutils::GetExpLevel(PFrom));
+    auto consider = [&](CParty* party)
+    {
+        if (party == nullptr)
+        {
+            return;
+        }
+        for (auto* member : party->members)
+        {
+            if (member == nullptr || member->loc.zone == nullptr || member->getZone() != PFrom->getZone())
+            {
+                continue;
+            }
+            high = std::max(high, static_cast<int>(charutils::GetExpLevel(member)));
+        }
+    };
+    consider(PFrom->PParty);
+    if (PFrom->PParty != nullptr && PFrom->PParty->m_PAlliance != nullptr)
+    {
+        for (auto* party : PFrom->PParty->m_PAlliance->partyList)
+        {
+            consider(party);
+        }
+    }
+    return high > static_cast<int>(charutils::GetExpLevel(PChar)) + 7;
+}
+
 // "joined a party with X (band, where)". think() and the cross-map follow each have their own name.
 void noteJoined(Bot& bot, CCharEntity* PChar, const std::string& name)
 {
@@ -14674,7 +14732,15 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     dropMissionTrip(bot);
     dropHourglassErrand(bot);
     dropBagErrand(bot);
-    releaseShop(bot);
+    // A mage still missing Cure (or Stone) keeps that walk. The party line and the trip run from think.
+    if (playerHelpRole(bot) || !coreShopTrip(bot))
+    {
+        releaseShop(bot);
+    }
+    else if (bot.shop)
+    {
+        bot.shop->partyErrand = true;
+    }
     bot.auction.reset();
     bazaarShut(bot, packets, PChar);
     clearPartyMeet(bot);
@@ -16540,6 +16606,21 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         if (cohortOk && !(casting && (activitiesOn() || interactionsOn())))
         {
+            // More than 7 levels under the party's highest member: the server cuts exp. Say so and decline
+            // before a weapon buy or a trip stop. A Sage, a helper, an order, or a mission is not this gate.
+            if (!allianceInvite)
+            {
+                if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo); expGapBlocks(bot, PChar, PFrom))
+                {
+                    if (throttle(bot, 0xE2102u, PFrom->id, std::chrono::minutes(2), tick))
+                    {
+                        tell(bot, PFrom->getName(), "I'm too low to get exp with you, sorry");
+                        ShowInfoFmt("bots: {} declines {}'s invite: level gap", bot.name, PFrom->getName());
+                    }
+                    declineInvite(bot, packets);
+                    return;
+                }
+            }
             // The price menu has to close or the bazaar icon stays hidden. The invite is accepted on the next tick.
             if (inviteCloseTrips(bot, packets, PChar, tick, true))
             {
@@ -18134,12 +18215,22 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A kneel refuses cures. act() used to return true on that refusal, so rest() never stood them.
     // While Healing, rest() decides; the cast waits until the stand has landed.
     const bool healing = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
-    if (!catching && bstUpkeep(bot, packets, PChar, tick))
+    // A core scroll for the party is the walk. Resting at camp used to drop it for the whole sit.
+    if (bot.playerFollowParty != 0 && !playerHelpRole(bot) && !bot.shop)
+    {
+        startCorePartyTrip(bot, PChar, tick);
+    }
+    const bool coreWalk = bot.shop && bot.shop->partyErrand && !playerHelpRole(bot);
+    if (coreWalk && healing)
+    {
+        setResting(bot, packets, false);
+    }
+    if (!catching && !coreWalk && bstUpkeep(bot, packets, PChar, tick))
     {
         return;
     }
-    const bool busy = !catching && !healing && (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)));
-    if (busy || (!catching && rest(bot, packets, PChar, PLeader, tick)))
+    const bool busy = !catching && !healing && !coreWalk && (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)));
+    if (busy || (!catching && !coreWalk && rest(bot, packets, PChar, PLeader, tick)))
     {
         if (bot.gather && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
         {
@@ -18147,7 +18238,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         return;
     }
-    if (healing)
+    if (healing && !coreWalk)
     {
         // A kneel with the stand packet still in flight used to return here, so the follow never started.
         // Stand only when the real leader is out of reach: another zone, or far off with no camp to rest at.
@@ -18172,6 +18263,22 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         // Following a real player ends the city mood, including a sit and the away flag.
         townRelease(bot, &packets, PChar);
+        // A mage missing its core spell keeps the walk, says so once, and comes back when the scroll is bought.
+        if (!playerHelpRole(bot))
+        {
+            if (!bot.shop)
+            {
+                startCorePartyTrip(bot, PChar, tick);
+            }
+            if (bot.shop && bot.shop->partyErrand)
+            {
+                sayCorePartyErrand(bot, PChar, tick);
+                if (onShopTrip(bot, packets, PChar, tick))
+                {
+                    return;
+                }
+            }
+        }
         walkToRealLeader(bot, packets, PChar, tick);
         return;
     }
