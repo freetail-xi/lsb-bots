@@ -1,8 +1,0 @@
-# Job SA: scaling stage (a), jobs A1 and A2 of SCALE_DESIGN.md: time the tick, then the cheap wins (2026-11-27)
-
-Module: this worktree. Server source, read only: `/home/cocien/src/server-grokbuild`. Build **A1 and A2 of `SCALE_DESIGN.md` section 6 (a)**, and read sections 1–2.
-
-1. **A1, time the sections:** behind `TICK_PROFILE` (default false), log once a minute, next to the existing `bots: tick` line, the milliseconds spent in: idle `think`, `ForEachMob` walks, `PathTo`/`FollowPath`, route planning, `settle`, party/alliance walks, DB queries made from bot code, and the zone server's own time if it can be read cheaply. Use a cheap steady clock; the profile itself must cost under 1% of the tick.
-2. **A2, the cheap wins:** an idle bot returns from `think` before any mob walk or scan; `findCamps` results are cached per zone and level band (invalidated by time, e.g. 60 s); anything else section 2 marks as O(1)-fixable. No behaviour change: same decisions, fewer repeated lookups.
-3. Also fix, from today's soak: the chars position save that can still write an out-of-range `pos_y` (one more `Query Failed … Out of range value for column 'pos_y'` with all features on). Find every bot path that sets a position (including the new GR/IQ/JU/MV/WK3 paths) and guard it with the existing bad-position check.
-Rules: work only here; don't commit; don't touch `settings/bots.lua`; add `TICK_PROFILE = false` to the example; never launch the game; the manager compiles. Write `JOB_SA_NOTES.md` (what was timed and how, each optimisation with `file:line` and the expected saving, the pos_y path found).
