@@ -47,6 +47,7 @@ class CCharEntity;
 class CParty;
 class CItem;
 class CMobEntity;
+class CSpell;
 class CPathFind;
 class CZone;
 class NavMesh;
@@ -192,7 +193,9 @@ inline auto underSoloBand(const uint32 level) -> bool
 
 // Default false. On: under the solo band, skip supply runs, sells, and the
 // farm, gather, fish, craft, bazaar, and auction rolls so the bot stays on the
-// starter hunt. A missing weapon is still bought. The Gobbiebag defer is not this switch.
+// starter hunt. A missing weapon is still bought. A missing core spell is still
+// bought, one scroll at a time, and a sell of loot or crystals is allowed when
+// that is what pays for it. The Gobbiebag defer is not this switch.
 inline auto soloFocusOn() -> bool
 {
     struct Tag;
@@ -2216,6 +2219,7 @@ struct ShopTrip
     bool              partyTown{}; // a weapon buy that may finish while a party is idle in this town
     bool              smallPurse{}; // log "(small purse)": the purse was under the old 1000 reserve
     bool              earlyBuy{};   // SMALL_PURSE trip. One that spends nothing waits before another ask
+    uint32            fundGil{};    // a sell that stops once the purse can pay this, even when the bag has room
 };
 
 // A Jeuno bazaar sit. Empty when the bot is not on one. Prices for the sit live in Bot::bazaarQuote.
@@ -2686,6 +2690,10 @@ struct Bot
     uint8                       scrollHoldJob{};
     uint8                       scrollHoldLevel{};
     timer::time_point           scrollHoldUntil{}; // that answer, cached so the spell table is not scanned every tick
+    uint16                      coreSpellId{};   // missing core spell, cached with the job and level below. 0 is none
+    uint8                       coreSpellJob{};
+    uint8                       coreSpellLevel{};
+    timer::time_point           coreSpellUntil{};
     bool                        shopNoSell{};    // the last sell could not free the bag; the purge may run
     timer::time_point           shopSellAfter{}; // a trip that would free too little waits until this
     uint64                      shopSellSeen{};  // bag fingerprint at the last "not worth it" scan (bot_shop sellFingerprint)
@@ -3644,7 +3652,12 @@ auto shopGilBudget(CCharEntity* PChar) -> uint32; // gil one buy may spend, afte
 // Cheapest vendor that stocks itemId at this bot's rank. False when none do. open is false when every one is shut.
 auto cheapestShelf(CCharEntity* PChar, uint16 itemId, uint32& price, uint16& zone, bool& open) -> bool;
 // The open vendor shopForSupplies would walk to for this one item: nearest, then cheaper. False when none are open.
-auto supplyShelf(CCharEntity* PChar, uint16 itemId, uint32& price, uint16& zone) -> bool;
+// hereOnly keeps that vendor in the zone the bot is standing in. The price is what the counter charges.
+auto supplyShelf(CCharEntity* PChar, uint16 itemId, uint32& price, uint16& zone, bool hereOnly = false) -> bool;
+// True when this job is missing a core spell a vendor sells. Cached on the bot for a minute.
+auto coreSpellMissing(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// "wants scroll", once per bot per spell per hour.
+void noteScroll(Bot& bot, CSpell* PSpell, uint16 zone, timer::time_point tick);
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the menu and drop the walk
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
