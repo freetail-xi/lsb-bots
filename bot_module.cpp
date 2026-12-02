@@ -2461,6 +2461,11 @@ class BotModule : public CPPModule
             nextPanel_ = now + std::chrono::seconds(2);
             bots::pollPanelChat(online_, *packets_);
         }
+        // Each logic tick while PANEL_GM is on. The poll itself does not read when the switch is off.
+        if (bots::panelGmOn())
+        {
+            bots::pollPanelGm();
+        }
         bots::deliverChat(online_, *packets_);
 
         // After settle, chat, and any zone-in this tick. The PC spawn list is cleared and the
