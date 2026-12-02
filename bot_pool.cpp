@@ -501,6 +501,38 @@ void ensureSchema()
                          "KEY idx_panel_queued (status, id)"
                          ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
     }
+    // Second screen. One row per real player on this map. The tick writes it only while PANEL_PLAYERS is on.
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("CREATE TABLE IF NOT EXISTS bot_panel_players ("
+                         "charid int(10) unsigned NOT NULL, "
+                         "name varchar(15) NOT NULL, "
+                         "updated int(10) unsigned NOT NULL, "
+                         "zone smallint(3) unsigned NOT NULL, "
+                         "zone_name varchar(64) NOT NULL, "
+                         "x float NOT NULL, "
+                         "y float NOT NULL, "
+                         "z float NOT NULL, "
+                         "rot tinyint(3) unsigned NOT NULL, "
+                         "mjob varchar(3) NOT NULL, "
+                         "mlvl tinyint(3) unsigned NOT NULL, "
+                         "sjob varchar(3) NOT NULL, "
+                         "slvl tinyint(3) unsigned NOT NULL, "
+                         "hp int(10) unsigned NOT NULL, "
+                         "maxhp int(10) unsigned NOT NULL, "
+                         "mp int(10) unsigned NOT NULL, "
+                         "maxmp int(10) unsigned NOT NULL, "
+                         "tp smallint(5) unsigned NOT NULL, "
+                         "target_name varchar(48) NOT NULL, "
+                         "target_hpp tinyint(3) unsigned NOT NULL, "
+                         "party json NOT NULL, "
+                         "camp json NULL, "
+                         "equip json NOT NULL, "
+                         "nearby json NOT NULL, "
+                         "PRIMARY KEY (charid), "
+                         "KEY idx_panel_players_updated (updated)"
+                         ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+    }
 }
 
 namespace

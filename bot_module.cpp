@@ -2461,6 +2461,8 @@ class BotModule : public CPPModule
             nextPanel_ = now + std::chrono::seconds(2);
             bots::pollPanelChat(online_, *packets_);
         }
+        // PANEL_PLAYERS. Returns immediately when the switch is off, and does not query when nobody is here.
+        bots::writePanelPlayers();
         bots::deliverChat(online_, *packets_);
 
         // After settle, chat, and any zone-in this tick. The PC spawn list is cleared and the

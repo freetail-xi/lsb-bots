@@ -326,6 +326,9 @@ xi.settings.bots =
     -- Operator panel outbox (bot_panel_say): a bot the operator names speaks that queued line. Test server only.
     PANEL_CHAT = false,
 
+    -- Live state for the second screen (bot_panel_players): where a real player is, their party, camp, gear, and who is nearby. Test server only.
+    PANEL_PLAYERS = false,
+
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.
     -- Default is the local llama-server (systemctl --user start lsb-chat). For a hosted API, e.g. OpenAI:
     --   LLM_URL = 'https://api.openai.com/v1/chat/completions', LLM_API_KEY = 'sk-...', LLM_MODEL = 'gpt-4o-mini'
