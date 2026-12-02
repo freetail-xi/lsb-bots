@@ -2221,6 +2221,9 @@ struct ShopTrip
     bool              earlyBuy{};   // SMALL_PURSE trip. One that spends nothing waits before another ask
     uint32            fundGil{};    // a sell that stops once the purse can pay this, even when the bag has room
     bool              partyErrand{}; // a core scroll, kept while this bot is in a real player's party
+    uint16            fundItem{};   // the scroll that sell is paying for
+    uint8             fundJob{};    // main job when the sell started. A change before it finishes drops the fund
+    uint8             fundLevel{};
 };
 
 // A Jeuno bazaar sit. Empty when the bot is not on one. Prices for the sit live in Bot::bazaarQuote.
@@ -2687,7 +2690,11 @@ struct Bot
     std::optional<ShopTrip>     shop;            // buying supplies or selling loot; empty when not shopping
     bool                        shopGilNoted{};  // "no gil" has already been logged for this bot
     timer::time_point           earlyBuyAt{};    // SMALL_PURSE: do not ask for the early buy again before this
-    uint32                      coreFund{};      // a fund sell covered this much; the next core scroll may spend down to the floor
+    uint32                      coreFund{};      // gil earmarked for coreFundItem. That scroll's buy may spend down to the floor
+    uint16                      coreFundItem{};  // the scroll the gil was raised for. Only a buy of this item clears it
+    uint8                       coreFundJob{};   // main job when the fund was raised. A job change clears it
+    uint8                       coreFundLevel{}; // main level when the fund was raised. A level change clears it
+    bool                        coreFundWatch{}; // the next shop trip must buy coreFundItem. Ending without that buy clears the fund
     bool                        scrollHold{};    // cheap armour waits: a small-purse scroll is still the buy
     uint8                       scrollHoldJob{};
     uint8                       scrollHoldLevel{};
@@ -3638,6 +3645,8 @@ auto shopCheapWeapon(CCharEntity* PChar, uint8 job, uint8 level, const xi::Skill
 // True while cheap armour must wait for a small-purse scroll, including one this purse cannot pay for yet.
 // Cached on the bot for a minute.
 auto scrollHoldsArmour(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// A core scroll is in the bag and still owed, including a temporary read refusal. A weapon or armour buy waits.
+auto coreReadWaiting(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 // The cheap weapon shopCheapWeapon would pick for this job, inside budget. 0 when none.
 // hereOnly keeps that pick in the zone they are standing in.
 auto smallPurseWeapon(CCharEntity* PChar, uint32 budget, bool hereOnly = false) -> uint16;

@@ -924,7 +924,7 @@ auto openMobFamilies() -> std::ifstream
 
 // Full family names from the enum ("bat", "lizard", "sea monk"). Not the pieces of a compound:
 // "monk" from Sea Monk would make "can the monk pull" a missing monster. A failed read is not cached:
-// the file is tried again after 10 minutes, and only one caller loads it at a time.
+// the file is tried again after 2 minutes, and only one caller loads it at a time.
 auto familyNames() -> const std::set<std::string>&
 {
     static std::set<std::string> names;
@@ -944,7 +944,7 @@ auto familyNames() -> const std::set<std::string>&
         return names;
     }
     const auto now = timer::now();
-    if (failedAt != timer::time_point{} && now < failedAt + std::chrono::minutes(10))
+    if (failedAt != timer::time_point{} && now < failedAt + std::chrono::minutes(2))
     {
         return empty;
     }
@@ -1018,6 +1018,10 @@ auto familyNames() -> const std::set<std::string>&
     }
     names = std::move(parsed);
     loaded.store(true, std::memory_order_release);
+    if (warned)
+    {
+        ShowInfoFmt("bots: family names loaded from scripts/enum/mob_family.codegen.lua");
+    }
     return names;
 }
 

@@ -949,6 +949,41 @@ void waitEarly(Bot& bot, const timer::time_point tick, const std::chrono::minute
     }
 }
 
+void clearCoreFund(Bot& bot)
+{
+    bot.coreFund      = 0;
+    bot.coreFundItem  = 0;
+    bot.coreFundJob   = 0;
+    bot.coreFundLevel = 0;
+    bot.coreFundWatch = false;
+}
+
+// `watch` is set when the gil is already in hand and the buy trip is the one that must spend it.
+// A fund sell sets it false: that sell's own end is not the trip that failed to buy.
+void noteCoreFund(Bot& bot, CCharEntity* PChar, const uint16 item, const uint32 gil, const bool watch)
+{
+    bot.coreFund      = gil;
+    bot.coreFundItem  = item;
+    bot.coreFundJob   = PChar != nullptr ? static_cast<uint8>(PChar->GetMJob()) : static_cast<uint8>(0);
+    bot.coreFundLevel = PChar != nullptr ? PChar->GetMLevel() : static_cast<uint8>(0);
+    bot.coreFundWatch = watch;
+}
+
+// A job or level change drops the earmark. The scroll it was raised for may no longer be the one.
+void dropStaleCoreFund(Bot& bot, CCharEntity* PChar)
+{
+    if (bot.coreFund == 0 && bot.coreFundItem == 0)
+    {
+        return;
+    }
+    const auto job   = PChar != nullptr ? static_cast<uint8>(PChar->GetMJob()) : static_cast<uint8>(0);
+    const auto level = PChar != nullptr ? PChar->GetMLevel() : static_cast<uint8>(0);
+    if (PChar == nullptr || job != bot.coreFundJob || level != bot.coreFundLevel)
+    {
+        clearCoreFund(bot);
+    }
+}
+
 auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 {
     auto& trip = *bot.shop;
@@ -1065,10 +1100,10 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     {
         const auto cost = before - gilOf(PChar);
         trip.spent += cost;
-        // coreFund stays set until this scroll is paid for. A trip that spends nothing leaves it for the retry.
-        if (!trip.selling && bot.coreFund != 0 && line.item > kScrollBase && line.item < static_cast<uint16>(kScrollBase + MAX_SPELL_ID))
+        // Only a buy of the scroll the fund was raised for clears it. Another scroll leaves the earmark.
+        if (!trip.selling && bot.coreFundItem != 0 && line.item == bot.coreFundItem)
         {
-            bot.coreFund = 0;
+            clearCoreFund(bot);
         }
         ShowInfoFmt("bots: {} buys {} {} from {} at {} for {}g", bot.name, qty, itemLabel(line.item), prettyName(trip.npcName),
                     zoneLabel(PChar->getZone()), cost);
@@ -1103,7 +1138,15 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     // The next buy may spend that figure. A direct buy at or above 1000 gil keeps the share.
     if (trip.fundGil != 0 && gilAboveFloor(PChar) >= trip.fundGil)
     {
-        bot.coreFund = trip.fundGil;
+        const bool same = trip.fundItem != 0 && static_cast<uint8>(PChar->GetMJob()) == trip.fundJob && PChar->GetMLevel() == trip.fundLevel;
+        if (same)
+        {
+            noteCoreFund(bot, PChar, trip.fundItem, trip.fundGil, false);
+        }
+        else
+        {
+            clearCoreFund(bot);
+        }
         if (trip.sold > 0)
         {
             ShowInfoFmt("bots: {} sells {} items to {} for {}g", bot.name, trip.sold, prettyName(trip.npcName), trip.earned);
@@ -1231,13 +1274,26 @@ auto keptScroll(CCharEntity* PChar, const CItem* PItem) -> bool
 // item, a stuck walk, the shop cap). Five minutes, then another ask.
 void releaseShop(Bot& bot)
 {
+    // The sell that just covered the scroll is not "the next trip". Its end arms the watch.
+    // Any later trip that ends without buying that scroll drops the earmark.
+    const bool fundMet = bot.shop && bot.shop->selling && bot.shop->fundGil != 0 && bot.coreFundItem != 0 && bot.coreFund == bot.shop->fundGil &&
+                         bot.coreFundItem == bot.shop->fundItem;
     endFreeRoute(bot.charId, "shop");
-    // A fund sell that earned gil is not a dry trip. The buy can start on the next tick.
-    if (bot.shop && bot.shop->earlyBuy && bot.shop->spent == 0 && bot.shop->earned == 0)
+    // A fund sell that covered the scroll is not a dry trip, even when the purse was already there and nothing sold.
+    // The buy starts on the next tick. Any other early trip that spent nothing waits.
+    if (bot.shop && bot.shop->earlyBuy && bot.shop->spent == 0 && bot.shop->earned == 0 && !fundMet)
     {
         waitEarly(bot, timer::now(), std::chrono::minutes(5));
     }
     bot.shop = std::nullopt;
+    if (fundMet)
+    {
+        bot.coreFundWatch = true;
+    }
+    else if (bot.coreFundWatch)
+    {
+        clearCoreFund(bot);
+    }
 }
 
 // LoadChar rebuilds gil from the row. A buy whose row matched memory can still come back at the old amount
@@ -1313,8 +1369,10 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     {
         budget = earlySpend(PChar);
         // The fund sell stops on gil above the floor. That buy, and a purse under 1000, may spend it.
-        // A direct buy at or above 1000 keeps SHOP_GIL_SHARE. coreFund is set only after a fund sell covered the price.
-        const bool fundBuy = bot.coreFund != 0 && spendAtLeast > 0 && spendAtLeast <= bot.coreFund;
+        // A direct buy at or above 1000 keeps SHOP_GIL_SHARE. The earmark spends only on the scroll it was raised for.
+        dropStaleCoreFund(bot, PChar);
+        const bool fundedItem = bot.coreFundItem != 0 && std::ranges::any_of(wants, [&](const ShopBuy& want) { return want.item == bot.coreFundItem; });
+        const bool fundBuy    = fundedItem && bot.coreFund != 0 && spendAtLeast > 0 && spendAtLeast <= bot.coreFund;
         if (early && spendAtLeast > budget && gilAboveFloor(PChar) >= spendAtLeast && (poorPurse || fundBuy))
         {
             budget = gilAboveFloor(PChar);
@@ -2280,11 +2338,11 @@ auto scrollHeld(Bot& bot, CCharEntity* PChar, const uint16 spellId, const timer:
     return PChar != nullptr && (charutils::hasSpell(PChar, spellId) != 0 || scrollInBag(bot, PChar, spellId, tick));
 }
 
-// False when readScroll will not use this scroll: natural magic is off, the job cannot cast it, or a refused read is still skipped.
+// False when readScroll will not use this scroll right now: a citizen, natural magic off, the job cannot cast it, or a refused read is still skipped.
 // A refused EX is skipped on its own item id. That does not veto a shop scroll of the same spell.
 auto willReadScroll(Bot& bot, CCharEntity* PChar, const uint16 spellId, const timer::time_point tick) -> bool
 {
-    if (!naturalMagicOn() || PChar == nullptr)
+    if (!naturalMagicOn() || PChar == nullptr || bot.citizen)
     {
         return false;
     }
@@ -2307,7 +2365,31 @@ auto willReadScroll(Bot& bot, CCharEntity* PChar, const uint16 spellId, const ti
     return true;
 }
 
-// A core scroll in the bag that readScroll will actually use. One it will not touch does not gate the next buy.
+// In the bag and still owed. A temporary skip makes willReadScroll false, and that skip does not unblock the next buy.
+// A permanent refusal does: a citizen, natural magic off, or a job that cannot cast it.
+auto coreReadOwed(Bot& bot, CCharEntity* PChar, const uint16 spellId, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || !castReady(PChar, spellId) || charutils::hasSpell(PChar, spellId) != 0)
+    {
+        return false;
+    }
+    if (charutils::getItemCount(PChar, static_cast<uint16>(spellId + kScrollBase)) == 0)
+    {
+        return false;
+    }
+    if (willReadScroll(bot, PChar, spellId, tick))
+    {
+        return true;
+    }
+    if (bot.citizen || !naturalMagicOn())
+    {
+        return false;
+    }
+    auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
+    return PSpell != nullptr && jobCanCast(PChar, PSpell);
+}
+
+// A core scroll in the bag that is still owed. A temporary refusal keeps it owed. A permanent one does not gate the next buy.
 auto unreadCore(Bot& bot, CCharEntity* PChar, const std::initializer_list<uint16> spells, const timer::time_point tick) -> uint16
 {
     if (PChar == nullptr)
@@ -2316,11 +2398,13 @@ auto unreadCore(Bot& bot, CCharEntity* PChar, const std::initializer_list<uint16
     }
     for (const auto spellId : spells)
     {
-        if (!castReady(PChar, spellId) || charutils::hasSpell(PChar, spellId) != 0 || !willReadScroll(bot, PChar, spellId, tick))
+        if (coreReadOwed(bot, PChar, spellId, tick))
         {
-            continue;
+            return spellId;
         }
-        if (scrollInBag(bot, PChar, spellId, tick))
+        // charCreate's EX starter scroll (shop scroll handled above) that readScroll will still use.
+        if (castReady(PChar, spellId) && charutils::hasSpell(PChar, spellId) == 0 && willReadScroll(bot, PChar, spellId, tick) &&
+            scrollInBag(bot, PChar, spellId, tick))
         {
             return spellId;
         }
@@ -2503,12 +2587,12 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
     }
     if (charutils::getItemCount(PChar, static_cast<uint16>(firstId + kScrollBase)) > 0)
     {
-        // In the bag, and readScroll will not use it. It is not owed, and it does not block a weapon or armour.
-        if (!willReadScroll(bot, PChar, firstId, tick))
+        // In the bag. A temporary refusal still owes the read. A job that cannot cast it does not block a weapon or armour.
+        if (coreReadOwed(bot, PChar, firstId, tick))
         {
-            return {};
+            return heldUnread(firstId);
         }
-        return heldUnread(firstId);
+        return {};
     }
     return priceScroll(PChar, firstId, hereOnly);
 }
@@ -2580,6 +2664,16 @@ auto scrollHoldsArmour(Bot& bot, CCharEntity* PChar, const timer::time_point tic
     return hold;
 }
 
+// A core scroll is in the bag and still owed, including one readScroll is skipping for a few minutes. Gear waits.
+auto coreReadWaiting(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!naturalMagicOn() || PChar == nullptr || bot.citizen)
+    {
+        return false;
+    }
+    return chooseCore(bot, PChar, false, tick).unread;
+}
+
 // One cheapest piece for an empty armour slot. The early buy stops after that piece.
 auto oneArmour(CCharEntity* PChar, const bool hereOnly) -> uint16
 {
@@ -2625,7 +2719,7 @@ void stretchForeignTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
 }
 
 // Sell loot and crystals until the purse can pay `need`, even when the bag is not full.
-auto fundCoreSell(Bot& bot, CCharEntity* PChar, const uint32 need, const bool here, const timer::time_point tick) -> bool
+auto fundCoreSell(Bot& bot, CCharEntity* PChar, const uint32 need, const uint16 item, const bool here, const timer::time_point tick) -> bool
 {
     if (PChar == nullptr || need == 0 || sellableSlots(bot, PChar) < 1)
     {
@@ -2665,8 +2759,11 @@ auto fundCoreSell(Bot& bot, CCharEntity* PChar, const uint32 need, const bool he
     {
         return false;
     }
-    bot.shop->fundGil  = need;
-    bot.shop->earlyBuy = true;
+    bot.shop->fundGil   = need;
+    bot.shop->fundItem  = item;
+    bot.shop->fundJob   = static_cast<uint8>(PChar->GetMJob());
+    bot.shop->fundLevel = PChar->GetMLevel();
+    bot.shop->earlyBuy  = true;
     if (here && bot.shop->zone == PChar->getZone())
     {
         bot.shop->partyTown = true;
@@ -2697,6 +2794,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     {
         return false;
     }
+    dropStaleCoreFund(bot, PChar);
     // A party stays in the town it is idle in. Walking it to another zone would leave the party.
     const bool here = PChar->PParty != nullptr;
     if (here && !inCity(PChar))
@@ -2707,8 +2805,14 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     const auto budget = earlySpend(PChar);
     const bool focus  = soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel()));
     // The core scroll comes before a weapon. An unaffordable weapon used to return here and the scroll never started.
-    const auto core    = chooseCore(bot, PChar, here, tick);
-    // An unread scroll is owed only while readScroll will use it. Natural magic off never reads, so it does not block.
+    const auto core = chooseCore(bot, PChar, here, tick);
+    // The earmark belongs to one scroll. A different core pick drops it. An empty pick (no counter this tick) does not.
+    if (bot.coreFundItem != 0 && core.item != 0 && core.item != bot.coreFundItem)
+    {
+        clearCoreFund(bot);
+    }
+    // An unread scroll is owed, including one readScroll is skipping for a few minutes.
+    // Natural magic off never reads, so that scroll is not owed and a weapon or armour may be bought.
     const bool oweCore = core.spell != 0 && (!core.unread || naturalMagicOn());
     if (core.unread)
     {
@@ -2726,9 +2830,15 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         // Under 1000 gil the share does not apply: spend gil above the floor.
         // A fund sell stops on that same figure, so the buy after it may too. At or above 1000, a direct buy keeps the share.
         const bool poorPurse = gilOf(PChar) < kOldReserve;
-        const bool fundBuy   = bot.coreFund != 0 && core.price > 0 && core.price <= bot.coreFund;
-        const auto cap       = (poorPurse || fundBuy) ? gilAboveFloor(PChar) : earlySpend(PChar);
-        const bool canPay    = cap > 0 && core.price > 0 && core.price <= cap;
+        bool       fundBuy   = bot.coreFundItem == core.item && bot.coreFund != 0 && core.price > 0 && core.price <= bot.coreFund;
+        auto       cap       = (poorPurse || fundBuy) ? gilAboveFloor(PChar) : earlySpend(PChar);
+        // Nothing left to sell, and gil above the floor covers the scroll the share will not. Buy it as if the fund sell had run.
+        if ((cap == 0 || core.price > cap) && core.price > 0 && sellableSlots(bot, PChar) < 1 && gilAboveFloor(PChar) >= core.price)
+        {
+            noteCoreFund(bot, PChar, core.item, core.price, true);
+            cap = gilAboveFloor(PChar);
+        }
+        const bool canPay = cap > 0 && core.price > 0 && core.price <= cap;
         if (canPay)
         {
             const std::vector<ShopBuy> wants{ ShopBuy{ core.item, 1 } };
@@ -2745,7 +2855,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
             }
             else if (here)
             {
-                // The trip did not stay. coreFund stays set until a scroll purchase keeps the gil.
+                // The trip did not stay, and it bought nothing. A fund waiting on this scroll is cleared with it.
                 releaseShop(bot);
                 return false;
             }
@@ -2757,7 +2867,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
             return true;
         }
         // Gil from a crystal or a drop, then the buy. One stack is enough to start; the trip stops once it covers the scroll.
-        if (core.price > 0 && fundCoreSell(bot, PChar, core.price, here, tick))
+        if (core.price > 0 && fundCoreSell(bot, PChar, core.price, core.item, here, tick))
         {
             if (PSpell != nullptr)
             {
@@ -2783,6 +2893,13 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         {
             noteNoGil(bot);
         }
+        waitEarly(bot, tick, std::chrono::minutes(1));
+        return false;
+    }
+
+    // Gil earmarked for one scroll is not spent on a weapon or armour, and that trip would drop the earmark.
+    if (bot.coreFundItem != 0)
+    {
         waitEarly(bot, tick, std::chrono::minutes(1));
         return false;
     }
@@ -3200,6 +3317,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         return false;
     }
+    dropStaleCoreFund(bot, PChar);
     // A weapon buy started while the party is idle in this town keeps going.
     // A core-scroll errand keeps going too: the mage accepted, said so, and walks the trip.
     const bool partyTown = PChar != nullptr && bot.shop->partyTown && PChar->PParty != nullptr && PChar->loc.zone != nullptr &&
