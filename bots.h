@@ -4145,12 +4145,21 @@ inline auto panelChatOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PANEL_CHAT", false); });
 }
 
+// PANEL_GM (default false). Test server only: run rows from bot_panel_gm as that character. Off, that table is not read.
+inline auto panelGmOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PANEL_GM", false); });
+}
+
 void startChat();
 void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames);
 void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, timer::time_point tick);
 void deliverChat(std::vector<Bot>& online, PacketSystem& packets);
 // One poll of bot_panel_say. No query while PANEL_CHAT is off. The send is sendPanelLine.
 void pollPanelChat(std::vector<Bot>& online, PacketSystem& packets);
+// One poll of bot_panel_gm. No query while PANEL_GM is off. The line goes through CCommandHandler::call.
+void pollPanelGm();
 auto sendPanelLine(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& text) -> bool;
 // True when deliverChat will send a line for this bot in the same tick. Chat packets are 200 ms apart.
 auto chatReplyDue(uint32 charId) -> bool;

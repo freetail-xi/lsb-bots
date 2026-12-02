@@ -326,6 +326,12 @@ xi.settings.bots =
     -- Operator panel outbox (bot_panel_say): a bot the operator names speaks that queued line. Test server only.
     PANEL_CHAT = false,
 
+    -- GM command queue (bot_panel_gm). The map runs each queued line as that online character,
+    -- through the normal !command path, so their GM level and the command's permission apply.
+    -- Test server only. false: the table is not read. An account id that is not listed is refused.
+    PANEL_GM = false,
+    PANEL_GM_ACCOUNTS = { }, -- account ids, for example { 2019 }. Empty refuses every row.
+
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.
     -- Default is the local llama-server (systemctl --user start lsb-chat). For a hosted API, e.g. OpenAI:
     --   LLM_URL = 'https://api.openai.com/v1/chat/completions', LLM_API_KEY = 'sk-...', LLM_MODEL = 'gpt-4o-mini'

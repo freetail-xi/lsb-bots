@@ -501,6 +501,23 @@ void ensureSchema()
                          "KEY idx_panel_queued (status, id)"
                          ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
     }
+    // Operator panel GM queue. The poll reads it only while PANEL_GM is on.
+    // created and done are unix seconds. command is the line without a leading !.
+    // varchar(255) so a line over 200 bytes is still visible and can be refused.
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("CREATE TABLE IF NOT EXISTS bot_panel_gm ("
+                         "id int(10) unsigned NOT NULL AUTO_INCREMENT, "
+                         "created int(10) unsigned NOT NULL DEFAULT 0, "
+                         "charname varchar(15) NOT NULL, "
+                         "command varchar(255) NOT NULL, "
+                         "status varchar(16) NOT NULL DEFAULT 'queued', "
+                         "result varchar(500) NULL, "
+                         "done int(10) unsigned NOT NULL DEFAULT 0, "
+                         "PRIMARY KEY (id), "
+                         "KEY idx_panel_gm_queued (status, id)"
+                         ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+    }
 }
 
 namespace
