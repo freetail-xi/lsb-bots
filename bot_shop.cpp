@@ -2158,8 +2158,13 @@ auto castReady(CCharEntity* PChar, const uint16 spellId) -> bool
     return req > 0 && req <= PChar->GetMLevel();
 }
 
+// readScroll's filters. Defined in bot_ai.cpp.
+auto jobCanCast(CCharEntity* PChar, CSpell* PSpell) -> bool;
+auto scrollSkipped(const Bot& bot, uint16 item, timer::time_point tick) -> bool;
+
 // The shop scroll, or charCreate's exclusive starter scroll (Cure EX, Dia EX, Stone EX).
-auto scrollInBag(CCharEntity* PChar, const uint16 spellId) -> bool
+// A refused EX, or one this job cannot cast, does not count, so the shop scroll can still be bought.
+auto scrollInBag(Bot& bot, CCharEntity* PChar, const uint16 spellId, const timer::time_point tick) -> bool
 {
     if (PChar == nullptr)
     {
@@ -2170,20 +2175,22 @@ auto scrollInBag(CCharEntity* PChar, const uint16 spellId) -> bool
         return true;
     }
     const auto ex = starterScrollItem(spellId);
-    return ex != 0 && charutils::getItemCount(PChar, ex) > 0;
+    if (ex == 0 || charutils::getItemCount(PChar, ex) == 0 || scrollSkipped(bot, ex, tick))
+    {
+        return false;
+    }
+    auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
+    return PSpell != nullptr && jobCanCast(PChar, PSpell);
 }
 
-// Known, or the scroll is already in the bag waiting to be read.
-auto scrollHeld(CCharEntity* PChar, const uint16 spellId) -> bool
+// Known, or a scroll already in the bag that readScroll will still use.
+auto scrollHeld(Bot& bot, CCharEntity* PChar, const uint16 spellId, const timer::time_point tick) -> bool
 {
-    return PChar != nullptr && (charutils::hasSpell(PChar, spellId) != 0 || scrollInBag(PChar, spellId));
+    return PChar != nullptr && (charutils::hasSpell(PChar, spellId) != 0 || scrollInBag(bot, PChar, spellId, tick));
 }
-
-// readScroll's filters. Defined in bot_ai.cpp.
-auto jobCanCast(CCharEntity* PChar, CSpell* PSpell) -> bool;
-auto scrollSkipped(const Bot& bot, uint16 item, timer::time_point tick) -> bool;
 
 // False when readScroll will not use this scroll: natural magic is off, the job cannot cast it, or a refused read is still skipped.
+// A refused EX is skipped on its own item id. That does not veto a shop scroll of the same spell.
 auto willReadScroll(Bot& bot, CCharEntity* PChar, const uint16 spellId, const timer::time_point tick) -> bool
 {
     if (!naturalMagicOn() || PChar == nullptr)
@@ -2195,7 +2202,18 @@ auto willReadScroll(Bot& bot, CCharEntity* PChar, const uint16 spellId, const ti
     {
         return false;
     }
-    return !scrollSkipped(bot, static_cast<uint16>(spellId + kScrollBase), tick);
+    const auto shop = static_cast<uint16>(spellId + kScrollBase);
+    if (scrollSkipped(bot, shop, tick))
+    {
+        return false;
+    }
+    const auto ex = starterScrollItem(spellId);
+    if (ex != 0 && (scrollSkipped(bot, ex, tick) || !jobCanCast(PChar, PSpell)))
+    {
+        // The EX is not a scroll we will read. The shop scroll still is, once it is in the bag.
+        return charutils::getItemCount(PChar, shop) > 0;
+    }
+    return true;
 }
 
 // A core scroll in the bag that readScroll will actually use. One it will not touch does not gate the next buy.
@@ -2211,7 +2229,7 @@ auto unreadCore(Bot& bot, CCharEntity* PChar, const std::initializer_list<uint16
         {
             continue;
         }
-        if (scrollInBag(PChar, spellId))
+        if (scrollInBag(bot, PChar, spellId, tick))
         {
             return spellId;
         }
@@ -2220,7 +2238,8 @@ auto unreadCore(Bot& bot, CCharEntity* PChar, const std::initializer_list<uint16
 }
 
 // Natural magic is off, and a core scroll is already in the bag. It will not be read, so it is not a reason to buy the next one.
-auto magicOffHolding(CCharEntity* PChar, const std::initializer_list<uint16> spells) -> bool
+// scrollInBag applies the same EX refusal: a skipped starter scroll does not block the shop scroll.
+auto magicOffHolding(Bot& bot, CCharEntity* PChar, const std::initializer_list<uint16> spells, const timer::time_point tick) -> bool
 {
     if (naturalMagicOn() || PChar == nullptr)
     {
@@ -2232,7 +2251,7 @@ auto magicOffHolding(CCharEntity* PChar, const std::initializer_list<uint16> spe
         {
             continue;
         }
-        if (charutils::getItemCount(PChar, static_cast<uint16>(spellId + kScrollBase)) > 0)
+        if (scrollInBag(bot, PChar, spellId, tick))
         {
             return true;
         }
@@ -2273,7 +2292,7 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
     const auto job = PChar->GetMJob();
     auto       take = [&](const uint16 spellId) -> CoreScroll
     {
-        if (!castReady(PChar, spellId) || scrollHeld(PChar, spellId))
+        if (!castReady(PChar, spellId) || scrollHeld(bot, PChar, spellId, tick))
         {
             return {};
         }
@@ -2289,11 +2308,11 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
         {
             return heldUnread(waiting);
         }
-        if (magicOffHolding(PChar, { kCure, kDia, kBanish }))
+        if (magicOffHolding(bot, PChar, { kCure, kDia, kBanish }, tick))
         {
             return {};
         }
-        if (castReady(PChar, kCure) && !scrollHeld(PChar, kCure))
+        if (castReady(PChar, kCure) && !scrollHeld(bot, PChar, kCure, tick))
         {
             return priceScroll(PChar, kCure, hereOnly);
         }
@@ -2325,13 +2344,13 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
         {
             return heldUnread(waiting);
         }
-        if (magicOffHolding(PChar, { kStone, kWater, kAero, kFire, kBliz, kThun }))
+        if (magicOffHolding(bot, PChar, { kStone, kWater, kAero, kFire, kBliz, kThun }, tick))
         {
             return {};
         }
         for (const auto spellId : { kStone, kWater, kAero, kFire, kBliz, kThun })
         {
-            if (!castReady(PChar, spellId) || scrollHeld(PChar, spellId))
+            if (!castReady(PChar, spellId) || scrollHeld(bot, PChar, spellId, tick))
             {
                 continue;
             }
@@ -2347,7 +2366,7 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
         {
             return heldUnread(waiting);
         }
-        if (magicOffHolding(PChar, { kCure, kDia }))
+        if (magicOffHolding(bot, PChar, { kCure, kDia }, tick))
         {
             return {};
         }

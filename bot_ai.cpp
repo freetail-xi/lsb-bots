@@ -2708,11 +2708,16 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
 
     const auto& snap   = crowdSnap(PChar, tick);
     const int   level  = static_cast<int>(PChar->GetMLevel());
-    const int   hiGap  = spelllessMelee(PChar) ? 0 : 1;
     const bool  weak   = spelllessMelee(PChar);
+    const int   hiGap  = weak ? 0 : 1;
     const float leeway = static_cast<float>(playerLeeway());
-    CMobEntity* best   = nullptr;
-    float       bestDist = 0.0f;
+    // linkBeside walks the mob's party. Ask it of the nearest pick, then the next, not of every row.
+    struct Candidate
+    {
+        CMobEntity* mob{};
+        float       dist{};
+    };
+    std::vector<Candidate> cands;
     for (const auto& row : snap.mobs)
     {
         if (!row.open || distance(PChar->loc.p, row.pos) > kHuntRange || holds.contains(row.id))
@@ -2730,8 +2735,9 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
         {
             continue;
         }
-        const int live = static_cast<int>(PMob->GetMLevel()) - level;
-        if (live < -6 || live > hiGap || distance(PChar->loc.p, PMob->loc.p) > kHuntRange || (weak && linkBeside(PMob)))
+        const float dist = distance(PChar->loc.p, PMob->loc.p);
+        const int   live = static_cast<int>(PMob->GetMLevel()) - level;
+        if (live < -6 || live > hiGap || dist > kHuntRange)
         {
             continue;
         }
@@ -2739,12 +2745,18 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
         {
             continue;
         }
-        const float dist = distance(PChar->loc.p, PMob->loc.p);
-        if (best == nullptr || dist < bestDist)
+        cands.push_back(Candidate{ PMob, dist });
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.dist < b.dist; });
+    CMobEntity* best = nullptr;
+    for (const auto& cand : cands)
+    {
+        if (weak && linkBeside(cand.mob))
         {
-            best     = PMob;
-            bestDist = dist;
+            continue;
         }
+        best = cand.mob;
+        break;
     }
     // The snapshot is a few seconds old. One fresh check on the mob this bot would take.
     if (best != nullptr && leaveForPlayers(PChar, best))
@@ -2805,9 +2817,14 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
     {
         toughest = 0;
     }
-    const float hunt2    = kHuntRange * kHuntRange;
-    CMobEntity* PBest    = nullptr;
-    float       best2    = 0.0f;
+    const float hunt2 = kHuntRange * kHuntRange;
+    // linkBeside walks the mob's party. One pass collects the legal prey; only the nearest is asked, then the next.
+    struct Near
+    {
+        CMobEntity* mob{};
+        float       away2{};
+    };
+    std::vector<Near> near;
     snapshotLive(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
@@ -2822,18 +2839,22 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
             }
             const int gap = PMob->GetMLevel() - level;
             if (gap < -6 || gap > toughest || PMob->isDead() || !PMob->PAI->IsSpawned() || PMob->animation == xi::Animation::Attack ||
-                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob) || (weak && linkBeside(PMob)))
+                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob))
             {
                 return;
             }
-
-            if (PBest == nullptr || away2 < best2)
-            {
-                PBest = PMob;
-                best2 = away2;
-            }
+            near.push_back(Near{ PMob, away2 });
         });
-    return PBest;
+    std::stable_sort(near.begin(), near.end(), [](const Near& a, const Near& b) { return a.away2 < b.away2; });
+    for (const auto& row : near)
+    {
+        if (weak && linkBeside(row.mob))
+        {
+            continue;
+        }
+        return row.mob;
+    }
+    return nullptr;
 }
 
 void fight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick)
@@ -3098,8 +3119,10 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         // dying and the next (still on the party, or newer than the settle) keeps the in-fight sit until 50% MP.
         bot.fightRest = false;
     }
-    const bool full    = PChar->GetHPP() == 100 && (PChar->GetMaxMP() == 0 || PChar->GetMPP() == 100);
-    const bool caster  = !spelllessMelee(PChar) && (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
+    // A spell-less mage knelt for HP. Full HP stands them; leftover MP is not a cast they are waiting on.
+    const bool spellless = spelllessMelee(PChar);
+    const bool full      = PChar->GetHPP() == 100 && (spellless || PChar->GetMaxMP() == 0 || PChar->GetMPP() == 100);
+    const bool caster    = !spellless && (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
     const bool lowHP   = PChar->GetHPP() < kRestHPP;
     const bool keepsTP = signetWorks(PChar) || PChar->health.tp == 0;
     const bool healer  = healerBeside(PChar);
@@ -3153,7 +3176,8 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
     // Losing HP stands a resting character up, so a bot draining (Sublimation charging, poison) doesn't kneel into it.
     // A member under the wake line needs the healer up, not sitting.
     const bool draining = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::SublimationActivated) || PChar->getMod(xi::Mod::REGEN_DOWN) > 0;
-    if (low && PWake == nullptr && settled && !draining && canAct(PChar))
+    // full already ignores MP for a spell-less mage. Sitting again on that same tick would kneel and stand forever.
+    if (low && !full && PWake == nullptr && settled && !draining && canAct(PChar))
     {
         // Still engaged, or still holding a target: /heal would be refused. Skip this tick.
         // The party pulling or fighting is the same guard think already applied before calling rest.
@@ -3172,7 +3196,7 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         {
             // Spec line, including a low-HP sit and an order. The MP is where they knelt.
             // A spell-less mage knelt for HP. Name that, so a full MP bar is not read as an MP sit.
-            if (spelllessMelee(PChar))
+            if (spellless)
             {
                 ShowInfoFmt("bots: {} rests (hp {}%)", PChar->getName(), PChar->GetHPP());
             }
@@ -13677,8 +13701,9 @@ auto considerScrolls(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
         {
             continue;
         }
-        // The exclusive starter scroll teaches this spell. Do not walk off to buy another.
-        if (const auto ex = starterScrollItem(row.spell); ex != 0 && charutils::getItemCount(PChar, ex) > 0)
+        // The exclusive starter scroll teaches this spell. A refused one, or one this job cannot cast, does not block the shop scroll.
+        if (const auto ex = starterScrollItem(row.spell); ex != 0 && charutils::getItemCount(PChar, ex) > 0 && !scrollSkipped(bot, ex, tick) &&
+                                                          jobCanCast(PChar, PSpell))
         {
             continue;
         }
@@ -17939,14 +17964,6 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         bot.foughtAt = tick;
 
-        // A flee keeps one away point for this mob. Any other tick drops it, so the next run
-        // starts from where the bot is standing now.
-        if (!(spelllessMelee(PChar) && !bot.withPlayer && PTarget->GetBattleTarget() == PChar &&
-              PChar->GetHPP() < kEmergencyHPP && PTarget->GetHPP() > 50))
-        {
-            bot.fleeFrom = 0;
-        }
-
         if (restInFight(bot, packets, PChar, PTarget))
         {
             return;
@@ -18033,35 +18050,6 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 keepRange(PChar, PTarget, isRanged(PChar) ? kArcherDistance : kCasterDistance, tick);
             }
-        }
-        else if (spelllessMelee(PChar) && !bot.withPlayer && PTarget->GetBattleTarget() == PChar &&
-                 PChar->GetHPP() < kEmergencyHPP && PTarget->GetHPP() > 50)
-        {
-            // Solo, and this mob is on this bot. Break off and run to one point 25 yalms away, then
-            // rest() kneels once the mob is gone. A party fight stays: dropping it gives the claim away.
-            // The point is fixed for this mob, so the path is not asked again every tick.
-            if (bot.fleeFrom != PTarget->id)
-            {
-                const float dx  = PChar->loc.p.x - PTarget->loc.p.x;
-                const float dz  = PChar->loc.p.z - PTarget->loc.p.z;
-                const float len = std::max(0.01f, std::sqrt(dx * dx + dz * dz));
-                bot.fleeAt      = PChar->loc.p;
-                bot.fleeAt.x += dx / len * 25.0f;
-                bot.fleeAt.z += dz / len * 25.0f;
-                bot.fleeFrom = PTarget->id;
-            }
-            bot.focusTarget = 0;
-            bot.nextHunt    = tick + std::chrono::seconds(30);
-            if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
-            {
-                disengage(bot, packets);
-            }
-            if (throttle(bot, 0xB3000u, PChar->id, std::chrono::seconds(30), tick))
-            {
-                ShowInfoFmt("bots: {} flees (hp {}%)", PChar->getName(), PChar->GetHPP());
-            }
-            moveToward(PChar, bot.fleeAt, 1.0f, tick);
-            return;
         }
         else if (bstClaimTick(bot, packets, PChar, PTarget, tick))
         {

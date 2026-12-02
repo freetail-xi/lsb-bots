@@ -2524,8 +2524,6 @@ struct Bot
     bool                        fightRest{};     // this sit is the in-fight one: stay down until REST_FIGHT_STAND_PCT, not until full
     uint32                      holdTarget{};    // asked to stop attacking this monster
     uint32                      focusTarget{};   // asked to attack this monster
-    uint32                      fleeFrom{};      // mob a spell-less mage is running from; 0 when it is not
-    position_t                  fleeAt{};        // the one point that run heads to. It does not move each tick
     uint32                      helpMob{};       // mob this bot answered a call for help on; 0 when it is not helping
     uint16                      helpTargid{};    // that mob's index, so the next tick can resolve it
     uint32                      helpCaller{};    // the real player who called; kept through the pass window
@@ -3772,7 +3770,7 @@ auto throttle(Bot& bot, uint32 key, uint32 targetId, timer::duration cooldown, t
 auto isTank(xi::Job job) -> bool; // PLD, WAR, NIN, RUN
 auto isCaster(xi::Job job) -> bool;
 auto knowsNoSpells(const CCharEntity* PChar) -> bool; // no spell this job can cast yet: fight in melee. A trust bit does not count
-auto spelllessMelee(const CCharEntity* PChar) -> bool; // that mage, or a RDM, with nothing to cast: prey, rest, and flee like a weak melee
+auto spelllessMelee(const CCharEntity* PChar) -> bool; // that mage, or a RDM, with nothing to cast: prey and rest like a weak melee
 auto isRanged(CCharEntity* PChar) -> bool;  // a ranger or corsair that fights with its ranged weapon
 auto canShoot(CCharEntity* PChar) -> bool;  // any job with something to fire, enough to pull with
 auto mainTank(CCharEntity* PChar) -> CBattleEntity*;

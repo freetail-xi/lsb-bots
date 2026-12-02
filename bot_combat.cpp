@@ -4106,6 +4106,23 @@ auto throttle(Bot& bot, const uint32 key, const uint32 targetId, const timer::du
     return true;
 }
 
+namespace
+{
+
+// knowsNoSpells is asked several times a tick. The key is the job, the subjob, both levels, and the
+// spell bits themselves, so a learn or a level-up misses and the GetSpell walk does not run again.
+struct NoSpellMemo
+{
+    uint8                                             job{};
+    uint8                                             sjob{};
+    uint8                                             mlv{};
+    uint8                                             slv{};
+    std::array<uint8, xi::bitset<1024>::storage_size> spells{};
+    bool                                              none{};
+};
+
+} // namespace
+
 // A mage that knows no spells yet (NATURAL_MAGIC: spells come from scrolls) has nothing to cast, so it
 // fights in melee like any other player until it learns one. Test server, Dec 2: all 124 pool BLMs sat at
 // level 1, keeping caster range with auto-attack off and never landing a hit.
@@ -4117,42 +4134,66 @@ auto knowsNoSpells(const CCharEntity* PChar) -> bool
     {
         return false;
     }
-    if (PChar->m_SpellList.none())
+    const auto job  = PChar->GetMJob();
+    const auto sjob = PChar->GetSJob();
+    const auto mlv  = PChar->GetMLevel();
+    const auto slv  = PChar->GetSLevel();
+    const auto jobU = static_cast<uint8>(job);
+    const auto subU = static_cast<uint8>(sjob);
+
+    static thread_local std::unordered_map<uint32, NoSpellMemo> memo;
+    if (const auto it = memo.find(PChar->id); it != memo.end())
     {
-        return true;
+        const auto& row = it->second;
+        if (row.job == jobU && row.sjob == subU && row.mlv == mlv && row.slv == slv && row.spells == PChar->m_SpellList.data)
+        {
+            return row.none;
+        }
     }
-    const auto job   = PChar->GetMJob();
-    const auto level = PChar->GetMLevel();
-    for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
+
+    bool none = true;
+    if (!PChar->m_SpellList.none())
     {
-        if (!PChar->m_SpellList.test(id))
+        for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
         {
-            continue;
-        }
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
-        if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST)
-        {
-            continue;
-        }
-        const auto need = PSpell->getJob(job);
-        if (need > 0 && need <= level)
-        {
-            return false;
-        }
-        if (PChar->GetSLevel() > 0 && (PSpell->getRequirements() & SPELLREQ_MAIN_JOB_ONLY) == 0)
-        {
-            const auto sub = PSpell->getJob(PChar->GetSJob());
-            if (sub > 0 && sub <= PChar->GetSLevel())
+            if (!PChar->m_SpellList.test(id))
             {
-                return false;
+                continue;
+            }
+            auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
+            if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST)
+            {
+                continue;
+            }
+            const auto need = PSpell->getJob(job);
+            if (need > 0 && need <= mlv)
+            {
+                none = false;
+                break;
+            }
+            if (slv > 0 && (PSpell->getRequirements() & SPELLREQ_MAIN_JOB_ONLY) == 0)
+            {
+                const auto sub = PSpell->getJob(sjob);
+                if (sub > 0 && sub <= slv)
+                {
+                    none = false;
+                    break;
+                }
             }
         }
     }
-    return true;
+
+    // A long-lived map of every character that ever asked. Past a few thousand, drop it and fill again.
+    if (memo.size() >= 4096 && !memo.contains(PChar->id))
+    {
+        memo.clear();
+    }
+    memo.insert_or_assign(PChar->id, NoSpellMemo{ jobU, subU, mlv, slv, PChar->m_SpellList.data, none });
+    return none;
 }
 
-// WHM, BLM, RDM, and the other casting jobs, with nothing they can cast. Prey, rest, and a lost fight
-// follow the melee lines. RDM is not isCaster, and still sits for MP until it has a spell.
+// WHM, BLM, RDM, and the other casting jobs, with nothing they can cast. Prey and rest follow the
+// melee lines, and the fight stays in melee. RDM is not isCaster, and still sits for MP until it has a spell.
 auto spelllessMelee(const CCharEntity* PChar) -> bool
 {
     if (!knowsNoSpells(PChar))
