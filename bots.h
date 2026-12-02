@@ -3743,6 +3743,7 @@ auto knowsAbility(CCharEntity* PChar, uint16 id) -> bool; // m_Abilities, or m_P
 auto throttle(Bot& bot, uint32 key, uint32 targetId, timer::duration cooldown, timer::time_point tick) -> bool;
 auto isTank(xi::Job job) -> bool; // PLD, WAR, NIN, RUN
 auto isCaster(xi::Job job) -> bool;
+auto knowsNoSpells(const CCharEntity* PChar) -> bool; // nothing learned yet: fight in melee
 auto isRanged(CCharEntity* PChar) -> bool;  // a ranger or corsair that fights with its ranged weapon
 auto canShoot(CCharEntity* PChar) -> bool;  // any job with something to fire, enough to pull with
 auto mainTank(CCharEntity* PChar) -> CBattleEntity*;

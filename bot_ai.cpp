@@ -17775,7 +17775,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         // No party: a geomancer or a white mage stands in with the club, the way a solo player does. In a party
         // each keeps caster range. Gilion (WHM 5) cast Dia and healed but never swung.
-        else if ((isCaster(PChar->GetMJob()) && !((PChar->GetMJob() == xi::Job::GEO || PChar->GetMJob() == xi::Job::WHM) && PChar->PParty == nullptr)) ||
+        else if ((isCaster(PChar->GetMJob()) && !knowsNoSpells(PChar) && !((PChar->GetMJob() == xi::Job::GEO || PChar->GetMJob() == xi::Job::WHM) && PChar->PParty == nullptr)) ||
                  isRanged(PChar))
         {
             if (PChar->PAI->IsEngaged())

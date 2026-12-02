@@ -3772,6 +3772,14 @@ auto throttle(Bot& bot, const uint32 key, const uint32 targetId, const timer::du
     return true;
 }
 
+// A mage that knows no spells yet (NATURAL_MAGIC: spells come from scrolls) has nothing to cast, so it
+// fights in melee like any other player until it learns one. Test server, Dec 2: all 124 pool BLMs sat at
+// level 1, keeping caster range with auto-attack off and never landing a hit.
+auto knowsNoSpells(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && PChar->m_SpellList.none();
+}
+
 auto isCaster(const Job job) -> bool
 {
     switch (job)
@@ -4041,7 +4049,7 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
     }
 
     // A geomancer or a white mage with no party swings the club as well as casting. In a party each stays a caster.
-    if ((!isCaster(job) || ((job == Job::GEO || job == Job::WHM) && PChar->PParty == nullptr)) && (PChar->PAI->IsEngaged() || isRanged(PChar)) &&
+    if ((!isCaster(job) || knowsNoSpells(PChar) || ((job == Job::GEO || job == Job::WHM) && PChar->PParty == nullptr)) && (PChar->PAI->IsEngaged() || isRanged(PChar)) &&
         tryWeaponSkill(bot, packets, PTarget, tick))
     {
         return true;
