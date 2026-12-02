@@ -13611,9 +13611,10 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                 ShowInfoFmt("bots: {} learns {}", bot.name, prettyName(PSpell->getName()));
             }
             releaseScrollFarm(bot, bot.learnItem, tick);
-            bot.learnSpell = 0;
-            bot.learnItem  = 0;
-            bot.learnSent  = {};
+            bot.learnSpell     = 0;
+            bot.learnItem      = 0;
+            bot.learnSent      = {};
+            bot.coreSpellUntil = {};
             return false;
         }
         const bool reading = PChar->PAI != nullptr && PChar->PAI->IsCurrentState<CItemState>();
@@ -16182,7 +16183,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     return;
                 }
             }
-            else if (smallPurseOn() && shopSmallPurse(bot, PChar, tick) && onShopTrip(bot, packets, PChar, tick))
+            // The scroll just bought is read before the next one is walked to. A party that is moving does not reach this.
+            if (readScroll(bot, packets, PChar, tick))
+            {
+                return;
+            }
+            if (smallPurseOn() && shopSmallPurse(bot, PChar, tick) && onShopTrip(bot, packets, PChar, tick))
             {
                 return;
             }
@@ -18149,8 +18155,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
 
         // A purse under the old reserve buys one early piece before a hunt. The switch off does not reach this.
-        // SOLO_FOCUS still buys the weapon. A scroll or a piece of armour is the trip this switch skips.
-        const bool purseWeaponOnly = soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel())) && mainWeaponReady(PChar);
+        // SOLO_FOCUS still buys the weapon, and one core scroll at a time. Armour stays skipped.
+        // Read the scroll already in the bag before the next core trip starts. A trip already walking is left alone.
+        // A party reads from the idle-town block above. This leader branch must not stop a party that is ready to pull.
+        if (PChar->PParty == nullptr && !bot.shop && !bot.citizen && readScroll(bot, packets, PChar, tick))
+        {
+            return;
+        }
+        const bool underFocus      = soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel()));
+        const bool purseWeaponOnly = underFocus && mainWeaponReady(PChar) && !coreSpellMissing(bot, PChar, tick);
         if (smallPurseOn() && PChar->PParty == nullptr && !bot.citizen && !purseWeaponOnly && shopSmallPurse(bot, PChar, tick))
         {
             if (bot.activity != Activity::None)
