@@ -40,6 +40,12 @@ auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
 // continent, or they already hold the item, so a search may still use an outpost, a ferry, or a warp.
 auto shipDenied(xi::ZoneId from, xi::ZoneId to, const CCharEntity* PChar) -> std::string_view;
 
+// A shop plan this character should not be given. Same zone is open. A missing Kazham pass,
+// boarding permit, or ferry ticket is closed, and so is a pair already over the hop cap.
+// Anything that is not on foot inside that cap is closed too. "ship wait" (they hold the pass)
+// stays open: the route can board.
+auto routeShopBlocked(xi::ZoneId from, xi::ZoneId to, const CCharEntity* PChar) -> bool;
+
 // A Wings of the Goddess zone. The enum slug ends in "_s" (sauromugue_champaign_s). No present-day zone does.
 auto pastZone(xi::ZoneId zone) -> bool;
 

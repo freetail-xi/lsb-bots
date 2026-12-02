@@ -1189,8 +1189,10 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     const auto cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
     const auto tie    = walk.search->warps ? static_cast<float>(moveTieSeconds()) : 0.0f;
     // A citizen trip never prices a dungeon as a road, on either leg and on every replan.
+    // A shop trip is the same: King Ranperre's Tomb and Inner Horutoto look short and then stall.
     // The 1.7 cap stays with a Jeuno home. A Bastok citizen leaving Lower Jeuno keeps the ordinary cap.
-    const bool citizen  = walk.tripWhat == "citizen";
+    const bool citizen   = walk.tripWhat == "citizen";
+    const bool noDungeon = citizen || walk.tripWhat == "shop";
     const bool jeunoCap = citizen && PChar != nullptr && jeunoCitizen(walk.tripWhat, PChar->id);
     int  loads = 0;
     int  steps = 0;
@@ -1313,8 +1315,8 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             {
                 return false;
             }
-            // Same rule as footReach: a dungeon is not a road on a citizen trip. The goal itself stays open.
-            if (citizen && dungeonZone(out.to) && out.to != walk.goal)
+            // Same rule as footReach: a dungeon is not a road on a citizen or shop trip. The goal itself stays open.
+            if (noDungeon && dungeonZone(out.to) && out.to != walk.goal)
             {
                 return false;
             }
@@ -1358,7 +1360,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             {
                 continue;
             }
-            if (citizen && dungeonZone(edge.to) && edge.to != walk.goal)
+            if (noDungeon && dungeonZone(edge.to) && edge.to != walk.goal)
             {
                 continue;
             }
@@ -6089,6 +6091,50 @@ auto walkSupplyNpc(CCharEntity* PChar, Bot* bot, PacketSystem* packets, const ti
 auto shipDenied(const xi::ZoneId from, const xi::ZoneId to, const CCharEntity* PChar) -> std::string_view
 {
     return shipGapBlock(from, to, PChar);
+}
+
+auto routeShopBlocked(const xi::ZoneId from, const xi::ZoneId to, const CCharEntity* PChar) -> bool
+{
+    if (from == to)
+    {
+        return false;
+    }
+    if (PChar == nullptr || !zoneLocal(to) || pastZone(to) || afterEra(static_cast<uint16>(to)))
+    {
+        return true;
+    }
+    if (routeHopHeld(PChar->id, from, to, timer::now()))
+    {
+        return true;
+    }
+    const auto why = shipGapReason(from, to, PChar);
+    if (why == "needs kazham airship pass" || why == "needs boarding permit" || why == "needs ferry ticket")
+    {
+        return true;
+    }
+    // They hold the pass. The route can board; the hop cap still applies once the search runs.
+    if (why == "ship wait")
+    {
+        return false;
+    }
+    // Selbina–Mhaura is not an elshimo or toau gap, so shipGapReason does not call it a ship.
+    // A bot at the dock who can board should still be offered that vendor.
+    for (const auto& ride : kRides)
+    {
+        if (static_cast<uint16>(from) != ride.from || static_cast<uint16>(to) != ride.to)
+        {
+            continue;
+        }
+        if (!holdsPass(PChar, ride.need))
+        {
+            continue;
+        }
+        if (hasTicket(PChar, ride) || (ride.gil > 0 && gilOf(PChar) >= ride.gil))
+        {
+            return false;
+        }
+    }
+    return !onFootWithinCap(from, to);
 }
 
 // One zone-line search from `from`, kept for the process. A camp pick asks this for every row in range.
