@@ -97,7 +97,8 @@ constexpr uint32 kShootKey   = 0x40000;
 constexpr uint32 kTellKey    = 0x50000;
 constexpr uint32 kKindKey    = 0x60000; // buffs on strangers, by effect
 constexpr uint32 kRaisedKey  = 0x70000;
-constexpr uint32 kItemKey    = 0x80000;
+constexpr uint32 kItemKey     = 0x80000;
+constexpr uint32 kHealSkipKey  = 0xD0000; // a cure that was not cast, by reason
 
 constexpr float kNoticeRange = 40.0f; // how far a bot notices someone it could help
 
@@ -1426,6 +1427,46 @@ auto isSquishy(const Job job) -> bool
     }
 }
 
+// One line per skipped cure, per target and reason, at most every 30s. The text is a static literal.
+auto noteHealSkip(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const uint32 why, const char* text, const timer::time_point tick) -> void
+{
+    if (PTarget == nullptr || text == nullptr)
+    {
+        return;
+    }
+    if (throttle(bot, kHealSkipKey | why, PTarget->id, std::chrono::seconds(30), tick))
+    {
+        ShowInfoFmt("bots: {} skips Cure on {} ({})", PChar->getName(), memberName(PTarget), text);
+    }
+}
+
+// Someone in this zone is under the cure line, or has asked. Dia and Paralyze wait. The real player is in the party list.
+auto cureOwed(CCharEntity* PChar, const uint8 line, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    const auto owed = [&](const CBattleEntity* PMember)
+    {
+        if (PMember == nullptr || PMember->PAI == nullptr || PMember->isDead() || PMember->getZone() != PChar->getZone())
+        {
+            return false;
+        }
+        // Farther than a bot notices, the cure is logged and not chased. Dia is not held for that walk.
+        if (distance(PChar->loc.p, PMember->loc.p) > kNoticeRange)
+        {
+            return false;
+        }
+        return PMember->GetHPP() < line || (PMember->GetHPP() < 100 && askedForCure(PMember->id, tick));
+    };
+    if (PChar->PParty == nullptr)
+    {
+        return owed(PChar);
+    }
+    return std::ranges::any_of(withTrusts(PChar), owed);
+}
+
 auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& members, const uint8 threshold, const timer::time_point tick, const bool ownParty = true) -> bool
 {
     // The party's healer cures its own party. Anyone else there cures only when that healer is busy or
@@ -1437,51 +1478,210 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
     const bool  cover    = ownParty && !main && healerUnavailable(PHealer);
     const uint8 line     = (!main && !cover) ? kDangerHPP : threshold;
     const auto  asked    = [&](const CBattleEntity* PMember) { return answers && PMember->GetHPP() < 100 && askedForCure(PMember->id, tick); };
-    const auto  urgency  = [&](const CBattleEntity* PMember) { return std::pair(PMember->GetHPP() < kEmergencyHPP ? 0 : asked(PMember) ? 1 : 2, PMember->GetHPP()); };
 
-    CBattleEntity* PWorst = nullptr;
-    for (auto* PMember : members)
+    // Own party: every living member in the zone, the real player included. Range used to drop them
+    // before the choice, so a hurt tank a few steps past 20 yalms was never a cure and never a log line.
+    std::vector<CBattleEntity*> wide;
+    const std::vector<CBattleEntity*>* watched = &members;
+    if (ownParty)
     {
-        if ((PMember->GetHPP() < line || asked(PMember)) && (PWorst == nullptr || urgency(PMember) < urgency(PWorst)))
+        for (auto* PMember : withTrusts(PChar))
         {
-            PWorst = PMember;
+            if (PMember != nullptr && PMember->PAI != nullptr && !PMember->isDead() && PMember->getZone() == PChar->getZone())
+            {
+                wide.push_back(PMember);
+            }
+        }
+        watched = &wide;
+    }
+
+    const bool engaged = PChar->PAI != nullptr && (PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr ||
+                                                   std::ranges::any_of(*watched, [](const CBattleEntity* PMember)
+                                                                       {
+                                                                           return PMember->PAI != nullptr && PMember->PAI->IsEngaged();
+                                                                       }));
+    auto*      PTank   = engaged ? mainTank(PChar) : nullptr;
+
+    // Emergency first (lowest HP%), then a cure that was asked for, then everyone else under the line
+    // (lowest HP% again). While engaged the tank wins a near tie, not a member who is far lower.
+    const auto rank = [&](const CBattleEntity* PMember)
+    {
+        const auto hpp  = PMember->GetHPP();
+        const int  band = hpp < kEmergencyHPP ? 0 : asked(PMember) ? 1 : 2;
+        const int  adj  = band == 2 && PMember == PTank ? std::max(0, static_cast<int>(hpp) - 15) : static_cast<int>(hpp);
+        return std::tuple(band, adj);
+    };
+
+    // In range first. Just past spell range is a short walk. Across the zone is a log, not a chase:
+    // a player still on the road must not pull the healer off the tank.
+    CBattleEntity*       PCast = nullptr;
+    CBattleEntity*       PWalk = nullptr;
+    CBattleEntity*       PFar  = nullptr;
+    std::tuple<int, int> castRank{};
+    std::tuple<int, int> walkRank{};
+    std::tuple<int, int> farRank{};
+    for (auto* PMember : *watched)
+    {
+        if (PMember == nullptr || (PMember->GetHPP() >= line && !asked(PMember)))
+        {
+            continue;
+        }
+        const auto r    = rank(PMember);
+        const auto away = distance(PChar->loc.p, PMember->loc.p);
+        const auto take = [&](CBattleEntity*& slot, std::tuple<int, int>& held)
+        {
+            if (slot == nullptr || r < held)
+            {
+                slot = PMember;
+                held = r;
+            }
+        };
+        if (!ownParty || away <= kSpellRange)
+        {
+            take(PCast, castRank);
+        }
+        else if (away <= kNoticeRange)
+        {
+            take(PWalk, walkRank);
+        }
+        else
+        {
+            take(PFar, farRank);
         }
     }
 
-    if (PWorst == nullptr)
+    // A worse band just outside spell range (an emergency, or a cure that was asked for) beats a
+    // softer target already in range. The caster is always in range, and a white mage under 75%
+    // must not cure itself while the tank is dying a few steps past 20 yalms. Same band stays in
+    // range so the cure actually lands. Past notice range is a log, not a chase.
+    const auto bandOf = [](const std::tuple<int, int>& ranked) { return std::get<0>(ranked); };
+    CBattleEntity* PWorst = nullptr;
+    bool           walk   = false;
+    if (PCast != nullptr && PWalk != nullptr && bandOf(walkRank) < bandOf(castRank))
+    {
+        PWorst = PWalk;
+        walk   = true;
+    }
+    else if (PCast != nullptr)
+    {
+        PWorst = PCast;
+    }
+    else if (PWalk != nullptr)
+    {
+        PWorst = PWalk;
+        walk   = true;
+    }
+    else if (PFar != nullptr)
+    {
+        noteHealSkip(bot, PChar, PFar, 1, "out of range", tick);
+        return false;
+    }
+    else
     {
         return false;
     }
+    if (walk)
+    {
+        noteHealSkip(bot, PChar, PWorst, 1, "out of range", tick);
+        walkTo(PChar, PWorst->loc.p, std::max(4.0f, kSpellRange - 4.0f), tick, "a cure");
+        return true;
+    }
 
-    // The cheapest cure that gets away with it: two casts are fine when they're in no danger, one when they are.
-    static constexpr std::array<SpellID, 4> cures  = { SpellID::Cure, SpellID::Cure_II, SpellID::Cure_III, SpellID::Cure_IV };
-    static constexpr std::array<int32, 4>   amount = { 40, 100, 220, 450 }; // rough heal per tier
+    const auto away = distance(PChar->loc.p, PWorst->loc.p);
+
+    const bool losBlocks = PChar->loc.zone != nullptr && PChar->loc.zone->CanUseMisc(xi::ZoneMisc::LosPlayerBlock) && !PChar->CanSeeTarget(PWorst);
+    if (losBlocks)
+    {
+        noteHealSkip(bot, PChar, PWorst, 2, "no line of sight", tick);
+        if (away > 6.0f)
+        {
+            walkTo(PChar, PWorst->loc.p, 4.0f, tick, "a cure");
+            return true;
+        }
+        return false;
+    }
+
+    // The cheapest cure that gets away with it. A non-emergency cast leaves the MP reserve; an emergency may spend it.
+    static constexpr std::array<SpellID, 6> cures  = { SpellID::Cure, SpellID::Cure_II, SpellID::Cure_III, SpellID::Cure_IV, SpellID::Cure_V, SpellID::Cure_VI };
+    static constexpr std::array<int32, 6>   amount = { 40, 100, 220, 450, 700, 1100 }; // rough heal per tier
+
+    const bool emergency = PWorst->GetHPP() < kEmergencyHPP;
+    const auto reserveMp = keepsCureMp(PChar) ? static_cast<int32>(PChar->GetMaxMP()) * static_cast<int32>(healerMpReserve()) / 100 : 0;
+    const auto pays      = [&](CSpell* PSpell)
+    {
+        if (PSpell == nullptr || !spell::CanUseSpell(PChar, PSpell))
+        {
+            return false;
+        }
+        const auto cost = static_cast<int32>(PSpell->getMPCost());
+        if (PChar->health.mp < cost)
+        {
+            return false;
+        }
+        return emergency || !keepsCureMp(PChar) || PChar->health.mp - cost >= reserveMp;
+    };
 
     const auto missing = PWorst->GetMaxHP() - PWorst->health.hp;
     const auto needed  = PWorst->GetHPP() >= 50 ? (missing + 1) / 2 : missing * 7 / 10;
 
-    std::size_t tier = 0;
-    while (tier + 1 < cures.size() && amount[tier] < needed)
+    std::size_t tier    = cures.size();
+    std::size_t biggest = cures.size();
+    bool        knows   = false;
+    for (std::size_t i = 0; i < cures.size(); ++i)
     {
-        ++tier;
+        auto* PSpell = spell::GetSpell(cures[i]);
+        if (PSpell == nullptr || !spell::CanUseSpell(PChar, PSpell))
+        {
+            continue;
+        }
+        knows = true;
+        if (!pays(PSpell))
+        {
+            continue;
+        }
+        if (biggest == cures.size() || amount[i] > amount[biggest])
+        {
+            biggest = i;
+        }
+        if (amount[i] >= needed && (tier == cures.size() || amount[i] < amount[tier]))
+        {
+            tier = i;
+        }
+    }
+    if (tier == cures.size())
+    {
+        tier = biggest;
+    }
+    if (tier == cures.size())
+    {
+        if (knows)
+        {
+            noteHealSkip(bot, PChar, PWorst, 3, "no MP", tick);
+        }
+        return false;
     }
 
-    // That tier, then cheaper ones, then bigger ones if those aren't available yet.
     const auto cooldown = std::chrono::seconds(3);
+    const auto castTier = [&](const std::size_t i)
+    {
+        auto* PSpell = spell::GetSpell(cures[i]);
+        return pays(PSpell) && tryCast(bot, packets, cures[i], PWorst, cooldown, tick);
+    };
     for (std::size_t i = tier + 1; i-- > 0;)
     {
-        if (tryCast(bot, packets, cures[i], PWorst, cooldown, tick))
+        if (castTier(i))
         {
             return true;
         }
     }
     for (auto i = tier + 1; i < cures.size(); ++i)
     {
-        if (tryCast(bot, packets, cures[i], PWorst, cooldown, tick))
+        if (castTier(i))
         {
             return true;
         }
     }
+    // MP was there and the cast did not go (recast). Dia stays off through cureOwed.
     return false;
 }
 
@@ -3965,6 +4165,15 @@ auto canAct(CCharEntity* PChar) -> bool
     return PChar->PAI->CanChangeState() && PController->canAct() && !PChar->StatusEffectContainer->HasPreventActionEffect();
 }
 
+// The line heal() will actually cast at. A backup only steps in at kDangerHPP while the main healer can still pay.
+auto cureLine(CCharEntity* PChar, const uint8 threshold) -> uint8
+{
+    auto*      PHealer = partyHealer(PChar);
+    const bool main    = PHealer == nullptr || PHealer == PChar;
+    const bool cover   = PHealer != nullptr && PHealer != PChar && healerUnavailable(PHealer);
+    return (!main && !cover) ? kDangerHPP : threshold;
+}
+
 auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool travelling, const timer::time_point tick) -> bool
 {
     auto* PChar = bot.entity();
@@ -3978,20 +4187,26 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
     const auto members = partyMembers(PChar);
     const auto job     = PChar->GetMJob();
 
-    // On the move out of a fight, nothing but an emergency cure.
+    // On the move out of a fight, a healer still cures at its own line. Other jobs only stop for an emergency.
     if (travelling && PTarget == nullptr)
     {
         switch (job)
         {
             case Job::WHM:
+                return heal(bot, packets, members, kWhmCureHPP, tick);
             case Job::RDM:
             case Job::SCH:
+                return heal(bot, packets, members, 60, tick);
             case Job::PLD:
                 return heal(bot, packets, members, kEmergencyHPP, tick);
             case Job::GEO:
                 return PChar->GetSJob() == Job::WHM && !partyHas(PChar, Job::WHM) && !partyHas(PChar, Job::RDM) && !partyHas(PChar, Job::SCH) &&
-                       heal(bot, packets, members, kEmergencyHPP, tick);
+                       heal(bot, packets, members, 60, tick);
             default:
+                if (PChar->GetSJob() == Job::WHM || PChar->GetSJob() == Job::RDM)
+                {
+                    return heal(bot, packets, members, kEmergencyHPP, tick);
+                }
                 return false;
         }
     }
@@ -4104,6 +4319,20 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
         }
     }
 
+    // Idle, and this caster is low on MP: sit. Buffs and enfeebles wait. A cure above already ran.
+    if (PTarget == nullptr && keepsCureMp(PChar) && wantsRest(PChar))
+    {
+        const bool fighting = PChar->PAI->IsEngaged() || PChar->GetBattleTarget() != nullptr ||
+                              (PChar->PParty != nullptr && std::ranges::any_of(withTrusts(PChar), [](const CBattleEntity* PMember)
+                                                                              {
+                                                                                  return PMember->PAI != nullptr && PMember->PAI->IsEngaged();
+                                                                              }));
+        if (!fighting)
+        {
+            return false;
+        }
+    }
+
     if (PTarget != nullptr && sleepAdds(bot, packets, PTarget, tick))
     {
         return true;
@@ -4166,11 +4395,21 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
     switch (job)
     {
         case Job::RDM:
+            // Dia and the rest of the enfeeble list wait while someone this bot would actually cure is still hurt.
+            // A red mage behind a white mage only covers kDangerHPP, so a tank at 50% does not silence it.
+            if (cureOwed(PChar, cureLine(PChar, 60), tick))
+            {
+                return false;
+            }
             return debuff(bot, packets, PTarget, tick) || (PChar->GetMPP() > 50 && nuke(bot, packets, PTarget, std::chrono::seconds(15), tick));
         case Job::BRD:
             return elegy(bot, packets, PTarget, tick);
         case Job::WHM:
-            // Dia always; Slow, Paralyze and Silence only when there's no red mage to do it and MP to spare.
+            // Dia, then Slow and Paralyze, only once HP is comfortable. A red mage owns Slow and Paralyze when one is here.
+            if (cureOwed(PChar, cureLine(PChar, kWhmCureHPP), tick))
+            {
+                return false;
+            }
             if (enfeeble(bot, packets, PTarget, StatusEffect::Dia, { SpellID::Dia_II, SpellID::Dia }, tick))
             {
                 return true;
@@ -4181,9 +4420,25 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             }
             return enfeeble(bot, packets, PTarget, StatusEffect::Slow, { SpellID::Slow }, tick) ||
                    enfeeble(bot, packets, PTarget, StatusEffect::Paralysis, { SpellID::Paralyze }, tick);
-        case Job::BLM:
         case Job::SCH:
+            // Nukes wait while someone this scholar would actually cure is still hurt.
+            if (cureOwed(PChar, cureLine(PChar, 60), tick))
+            {
+                return false;
+            }
+            return nuke(bot, packets, PTarget, std::chrono::seconds(6), tick);
         case Job::GEO:
+        {
+            // Backup /WHM cures at the red mage line. Any other cure sub only covers an emergency.
+            const bool backup = PChar->GetSJob() == Job::WHM && !partyHas(PChar, Job::WHM) && !partyHas(PChar, Job::RDM) && !partyHas(PChar, Job::SCH);
+            const bool cureSub = PChar->GetSJob() == Job::WHM || PChar->GetSJob() == Job::RDM;
+            if ((backup || cureSub) && cureOwed(PChar, cureLine(PChar, backup ? static_cast<uint8>(60) : kEmergencyHPP), tick))
+            {
+                return false;
+            }
+            return nuke(bot, packets, PTarget, std::chrono::seconds(6), tick);
+        }
+        case Job::BLM:
             return nuke(bot, packets, PTarget, std::chrono::seconds(6), tick);
         case Job::BLU:
         {
