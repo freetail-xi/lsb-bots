@@ -2693,7 +2693,7 @@ struct Bot
     bool                        shopGilNoted{};  // "no gil" has already been logged for this bot
     timer::time_point           earlyBuyAt{};    // SMALL_PURSE: do not ask for the early buy again before this
     uint32                      coreFund{};      // gil earmarked for coreFundItem. That scroll's buy may spend down to the floor
-    uint16                      coreFundItem{};  // the scroll the gil was raised for. A buy of it, a known spell, nothing owed, or 30 minutes clears it
+    uint16                      coreFundItem{};  // the scroll the gil was raised for. Cleared when that spell is known, no longer castable, no longer wanted, or after 30 minutes. A different cheaper pick does not
     uint8                       coreFundJob{};   // main job when the fund was raised. A job change clears it
     uint8                       coreFundLevel{}; // main level when the fund was raised. A level change clears it
     bool                        coreFundWatch{}; // the next shop trip must buy coreFundItem. Ending without that buy clears the fund
@@ -2708,7 +2708,7 @@ struct Bot
     uint32                      coreReadStamp{};   // unlearned scrolls in the bag when coreReadWait was cached
     timer::time_point           coreReadUntil{};
     timer::time_point           coreShelfUntil{};  // party core trip found nothing owed, or no open counter. Not earlyBuyAt
-    uint16                      coreSpellId{};   // missing core spell, cached with the job and level below. 0 is none
+    uint16                      coreSpellId{};   // owed core spell (a price and a zone, or unread in the bag). 0 is none, including an unshelved scroll
     uint8                       coreSpellJob{};
     uint8                       coreSpellLevel{};
     timer::time_point           coreSpellUntil{};

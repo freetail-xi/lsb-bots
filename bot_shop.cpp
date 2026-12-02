@@ -2529,6 +2529,49 @@ auto priceScroll(CCharEntity* PChar, const uint16 spellId, const bool hereOnly) 
     return out;
 }
 
+// The one shop scroll a job other than WHM, BLM, or RDM buys: lowest level requirement, then lowest id.
+auto firstShopSpell(CCharEntity* PChar) -> uint16
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    // The answer depends only on the job and the shop table, which do not change during a boot.
+    // A fund check must not walk every spell id on every tick.
+    const auto job  = PChar->GetMJob();
+    const auto slot = static_cast<uint8>(job);
+    static uint16 cached[256]{};
+    static uint8  ready[256]{};
+    if (ready[slot] != 0)
+    {
+        return cached[slot];
+    }
+    uint16     firstId  = 0;
+    uint8      firstReq = 255;
+    for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
+    {
+        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
+        if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST || PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+        {
+            continue;
+        }
+        const auto req = PSpell->getJob(job);
+        // 0 is "this job cannot learn it". 255 is unused. Neither is worth a shop lookup.
+        if (req == 0 || req == 255 || !shopSells(static_cast<uint16>(id + kScrollBase)))
+        {
+            continue;
+        }
+        if (firstId == 0 || req < firstReq || (req == firstReq && id < firstId))
+        {
+            firstReq = req;
+            firstId  = id;
+        }
+    }
+    cached[slot] = firstId;
+    ready[slot]  = 1;
+    return firstId;
+}
+
 // The one core scroll to buy now. Home nation wins inside supplyShelf (vendor score), then the lower counter price.
 // WHM: Cure, then the cheaper of Dia and Banish. BLM: Stone, then the next elemental. RDM: the cheaper of Cure and Dia.
 // Any other casting job: its first spell only.
@@ -2646,27 +2689,8 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
         return best.spell != 0 ? best : unshelved;
     }
 
-    uint16 firstId  = 0;
-    uint8  firstReq = 255;
-    for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
-    {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
-        if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST || PSpell->getSpellGroup() == SPELLGROUP_BLUE)
-        {
-            continue;
-        }
-        const auto req = PSpell->getJob(job);
-        if (req == 0 || !shopSells(static_cast<uint16>(id + kScrollBase)))
-        {
-            continue;
-        }
-        if (firstId == 0 || req < firstReq || (req == firstReq && id < firstId))
-        {
-            firstReq = req;
-            firstId  = id;
-        }
-    }
-    if (firstId == 0 || firstReq > PChar->GetMLevel() || charutils::hasSpell(PChar, firstId) != 0)
+    const auto firstId = firstShopSpell(PChar);
+    if (firstId == 0 || !castReady(PChar, firstId) || charutils::hasSpell(PChar, firstId) != 0)
     {
         return {};
     }
@@ -2717,18 +2741,69 @@ auto coreSpellMissing(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return bot.coreSpellId != 0;
     }
-    const auto pick     = chooseCore(bot, PChar, false, tick);
-    bot.coreSpellId     = pick.spell;
-    bot.coreSpellJob    = job;
-    bot.coreSpellLevel  = level;
-    bot.coreSpellUntil  = tick + std::chrono::minutes(1);
-    return pick.spell != 0;
+    // An unshelved scroll keeps its spell id and a price of 0. It is not owed, so a gear hold is not blocked.
+    // Unread in the bag still is. 0 in the cache is that "not owed" answer.
+    const auto pick    = chooseCore(bot, PChar, false, tick);
+    const bool owed    = pick.unread || (pick.price > 0 && pick.zone != 0);
+    bot.coreSpellId    = owed ? pick.spell : 0;
+    bot.coreSpellJob   = job;
+    bot.coreSpellLevel = level;
+    bot.coreSpellUntil = tick + std::chrono::minutes(1);
+    return owed;
 }
 
-// Expiry, a job or level change, and a spell that is now known. A live chooseCore of spell 0 too:
-// that is nothing owed. An unshelved scroll keeps its spell id, so it is not this.
-// A cached 0 is not a clear. The last walk may have missed a counter the bot is standing on now,
-// and a weapon or armour hold calls this before it spends the gil.
+// WHM buys Cure, then Dia or Banish. BLM buys the six elementals in order. RDM buys Cure or Dia.
+// Any other casting job buys only its first shop spell. A closed counter does not remove a spell from this list.
+auto coreListSpell(const xi::Job job, const uint16 spellId) -> bool
+{
+    switch (job)
+    {
+        case xi::Job::WHM:
+            return spellId == 1 || spellId == 23 || spellId == 28;
+        case xi::Job::BLM:
+            return spellId == 144 || spellId == 149 || spellId == 154 || spellId == 159 || spellId == 164 || spellId == 169;
+        case xi::Job::RDM:
+            return spellId == 1 || spellId == 23;
+        default:
+            return false;
+    }
+}
+
+// This spell is still a purchase, not whichever scroll chooseCore would pick first. In the bag, known,
+// or not one this job buys: it is not. A vendor that cannot be reached does not change the answer.
+auto coreScrollWanted(Bot& bot, CCharEntity* PChar, const uint16 spellId, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || spellId == 0 || spellId >= MAX_SPELL_ID || !learnsScrolls(PChar->GetMJob()))
+    {
+        return false;
+    }
+    if (!castReady(PChar, spellId) || charutils::hasSpell(PChar, spellId) != 0)
+    {
+        return false;
+    }
+    const auto job  = PChar->GetMJob();
+    const bool trio = job == xi::Job::WHM || job == xi::Job::BLM || job == xi::Job::RDM;
+    // Same "already have it" test chooseCore uses. The three jobs count an EX starter (scrollHeld).
+    // Any other job only looks at the shop scroll, so an EX Cure must not drop a PLD's earmark
+    // while chooseCore is still going to buy the shop scroll.
+    if (trio)
+    {
+        if (scrollInBag(bot, PChar, spellId, tick))
+        {
+            return false;
+        }
+        return coreListSpell(job, spellId);
+    }
+    if (charutils::getItemCount(PChar, static_cast<uint16>(spellId + kScrollBase)) > 0)
+    {
+        return false;
+    }
+    return spellId == firstShopSpell(PChar);
+}
+
+// Expiry, a job or level change, and a spell that is now known (dropStaleCoreFund). Also when that
+// spell is no longer castable, or its scroll is no longer one this job would buy. A cheaper different
+// pick from chooseCore, and a counter that cannot be reached, leave the gil where it is.
 void clearStaleCoreFund(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 {
     dropStaleCoreFund(bot, PChar);
@@ -2736,41 +2811,15 @@ void clearStaleCoreFund(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     {
         return;
     }
-    const auto job   = static_cast<uint8>(PChar->GetMJob());
-    const auto level = PChar->GetMLevel();
-    if (tick < bot.coreSpellUntil && bot.coreSpellJob == job && bot.coreSpellLevel == level)
-    {
-        if (bot.coreSpellId == 0)
-        {
-            return;
-        }
-        if (bot.coreFundItem > kScrollBase)
-        {
-            const auto spellId = static_cast<uint16>(bot.coreFundItem - kScrollBase);
-            if (spellId < MAX_SPELL_ID && spellId != bot.coreSpellId)
-            {
-                clearCoreFund(bot);
-            }
-        }
-        return;
-    }
-    const auto pick    = chooseCore(bot, PChar, false, tick);
-    bot.coreSpellId    = pick.spell;
-    bot.coreSpellJob   = job;
-    bot.coreSpellLevel = level;
-    bot.coreSpellUntil = tick + std::chrono::minutes(1);
-    if (pick.spell == 0)
+    if (bot.coreFundItem <= kScrollBase)
     {
         clearCoreFund(bot);
         return;
     }
-    if (bot.coreFundItem > kScrollBase)
+    const auto spellId = static_cast<uint16>(bot.coreFundItem - kScrollBase);
+    if (!coreScrollWanted(bot, PChar, spellId, tick))
     {
-        const auto spellId = static_cast<uint16>(bot.coreFundItem - kScrollBase);
-        if (spellId < MAX_SPELL_ID && spellId != pick.spell)
-        {
-            clearCoreFund(bot);
-        }
+        clearCoreFund(bot);
     }
 }
 
@@ -2995,7 +3044,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     {
         return false;
     }
-    dropStaleCoreFund(bot, PChar);
+    clearStaleCoreFund(bot, PChar, tick);
     // A party stays in the town it is idle in. Walking it to another zone would leave the party.
     const bool here = PChar->PParty != nullptr;
     if (here && !inCity(PChar))
@@ -3007,20 +3056,10 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     const bool focus  = soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel()));
     // The core scroll comes before a weapon. An unaffordable weapon used to return here and the scroll never started.
     const auto core = chooseCore(bot, PChar, here, tick);
-    // The earmark belongs to one scroll. A different core pick drops it.
-    // Spell 0 is nothing owed, including a party whose town does not stock it: a closed counter keeps the
-    // spell id and a price of 0, so the gil stays put until the spell is known, the job changes, or 30 minutes.
-    if (bot.coreFundItem != 0 && core.item != 0 && core.item != bot.coreFundItem)
-    {
-        clearCoreFund(bot);
-    }
-    if (bot.coreFundItem != 0 && core.spell == 0)
-    {
-        clearCoreFund(bot);
-    }
-    // An unread scroll is owed, including one readScroll is skipping for a few minutes.
-    // Natural magic off never reads, so that scroll is not owed and a weapon or armour may be bought.
-    const bool oweCore = core.spell != 0 && (!core.unread || naturalMagicOn());
+    // clearStaleCoreFund already dropped an earmark whose spell is known, uncastable, or no longer wanted.
+    // A different cheaper pick does not. An unshelved scroll (price 0, zone 0) is not owed. A priced
+    // counter, or an unread scroll in the bag, is. Natural magic off never reads, so that scroll is not.
+    const bool oweCore = (core.price > 0 && core.zone != 0) || (core.unread && naturalMagicOn());
     if (core.unread)
     {
         // In the bag, not learned. Read it before a weapon, armour, or the next scroll.
@@ -3234,11 +3273,13 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     {
         return false;
     }
+    // Expiry, job, level, and a learned spell. The heavier "still wanted" check waits for the shelf clock.
     dropStaleCoreFund(bot, PChar);
     if (tick < bot.coreShelfUntil)
     {
         return false;
     }
+    clearStaleCoreFund(bot, PChar, tick);
     // A job that never learns scrolls, or a mage who owes nothing, must not push earlyBuyAt. Every party
     // bot used to wait a minute here, including the ones with no scroll to buy.
     if (!learnsScrolls(PChar->GetMJob()))
@@ -3252,9 +3293,9 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     const auto core = chooseCore(bot, PChar, false, tick);
     if (core.spell == 0)
     {
-        clearCoreFund(bot);
-        // Nothing owed. Remember it here, not on earlyBuyAt, so the vendor walk is not every tick
-        // and an in-town weapon buy is not held up.
+        // Nothing this call would buy. The earmark stays when that spell is still wanted
+        // (clearStaleCoreFund). Remember the miss here, not on earlyBuyAt, so the vendor walk
+        // is not every tick and an in-town weapon buy is not held up by the clock.
         bot.coreShelfUntil = tick + std::chrono::minutes(1);
         return false;
     }
@@ -3674,27 +3715,19 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                 trip.phase  = 2;
                 return true;
             }
-            // Still inside an event. 510's page options do not complete a quest. csid 603 completes Flyers
-            // on every option, so that one is aborted instead of finished. Phase 2 used to return true forever.
-            const bool page = eventId == 510;
-            if (page)
-            {
-                endEvent(bot, packets, PChar, regineOption(trip));
-            }
-            // A page that closed can be bought. Anything still open, including csid 603, is aborted and the trip stops.
-            // Leaving phase 2 inside that event used to return true forever.
-            const bool stuck = !page || PChar->isInEvent();
-            if (PChar->isInEvent())
+            // csid 603 completes Flyers on every option. Abort only that one, the same way stopShopTrip does.
+            if (eventId == 603)
             {
                 abortOpenEvent(PChar);
-            }
-            if (trip.phase < 2 || stuck || PChar->isInEvent())
-            {
                 ShowInfoFmt("bots: {} stops shopping: menu", bot.name);
                 releaseShop(bot);
                 return false;
             }
-            return true;
+            // Any other event that opened on the way, including a 510 page that stayed open. Don't abort it
+            // and don't send an option. The trip is over; the usual event path finishes the cutscene.
+            ShowInfoFmt("bots: {} stops shopping: menu", bot.name);
+            releaseShop(bot);
+            return false;
         }
         endEvent(bot, packets, PChar);
         return true;
