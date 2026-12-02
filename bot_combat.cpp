@@ -3381,6 +3381,109 @@ auto noteRaiseShout(std::vector<Bot>& online, CCharEntity* PDead) -> bool
     return true;
 }
 
+// "{ Raise } { Can I have it? }" from a party member. The body is the speaker if they are down, else a dead
+// party member. One bot who can pay for Raise takes the call. A living speaker and a party with no corpse
+// is not a cast on whoever the model picked.
+auto takePartyRaise(const std::vector<Bot*>& hearing, CCharEntity* PSpeaker) -> bool
+{
+    if (PSpeaker == nullptr || isPoolChar(PSpeaker->id) || hearing.empty() || hearing.front() == nullptr)
+    {
+        return false;
+    }
+
+    const auto down = [](CCharEntity* PWho) -> bool
+    {
+        return PWho != nullptr && !isPoolChar(PWho->id) && PWho->PAI != nullptr && PWho->health.hp <= 0 && PWho->status != xi::Status::Disappear &&
+               PWho->m_hasRaise == 0 && PWho->loc.zone != nullptr;
+    };
+
+    CCharEntity* PDead = nullptr;
+    if (down(PSpeaker))
+    {
+        PDead = PSpeaker;
+    }
+    else if (PSpeaker->PParty != nullptr)
+    {
+        for (auto* PMember : PSpeaker->PParty->members)
+        {
+            if (auto* POther = dynamic_cast<CCharEntity*>(PMember); down(POther))
+            {
+                PDead = POther;
+                break;
+            }
+        }
+    }
+
+    auto* speaker = hearing.front();
+    if (PDead == nullptr)
+    {
+        partySay(*speaker, "nobody to raise");
+        return true;
+    }
+
+    const auto now = timer::now();
+    std::erase_if(gRaiseCalls, [&](const auto& row) { return now >= row.second.until; });
+    for (const auto& [id, call] : gRaiseCalls)
+    {
+        if (call.deadId != PDead->id)
+        {
+            continue;
+        }
+        for (auto* bot : hearing)
+        {
+            if (bot != nullptr && bot->charId == id)
+            {
+                partySay(*bot, fmt::format("raising {}", PDead->getName()));
+                return true;
+            }
+        }
+        partySay(*speaker, fmt::format("raising {}", PDead->getName()));
+        return true;
+    }
+
+    const auto rankOf = [](const Job job) -> int
+    {
+        switch (job)
+        {
+            case Job::WHM: return 0;
+            case Job::RDM: return 1;
+            case Job::SCH: return 2;
+            case Job::PLD: return 3;
+            default: return 4;
+        }
+    };
+
+    Bot*  best = nullptr;
+    int   rank = 99;
+    float away = 1.0e9f;
+    for (auto* bot : hearing)
+    {
+        auto* PChar = bot != nullptr ? bot->entity() : nullptr;
+        if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->getZone() != PDead->getZone() || !affordRaise(PChar) || gRaiseCalls.contains(bot->charId))
+        {
+            continue;
+        }
+        const int   r = rankOf(PChar->GetMJob());
+        const float d = distance(PChar->loc.p, PDead->loc.p);
+        if (best == nullptr || r < rank || (r == rank && d < away))
+        {
+            best = bot;
+            rank = r;
+            away = d;
+        }
+    }
+    if (best == nullptr)
+    {
+        partySay(*speaker, "can't raise");
+        ShowInfoFmt("bots: raise request from {} and nobody here can raise", PSpeaker->getName());
+        return true;
+    }
+    gRaiseCalls[best->charId] = RaiseCall{ PDead->id, now + std::chrono::minutes(10) };
+    partySay(*best, fmt::format("raising {}", PDead->getName()));
+    ShowInfoFmt("bots: {} takes {}'s raise request", best->name, PDead->getName());
+    return true;
+}
+
 // The body this bot agreed to raise: still dead, same zone, no raise menu up. Clears the call otherwise.
 auto raiseCallFor(const Bot& bot) -> CCharEntity*
 {

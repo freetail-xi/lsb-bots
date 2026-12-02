@@ -21,6 +21,82 @@
 namespace bots
 {
 
+// "{ Raise } { Can I have it? } (F-8)": the whole line is auto-translate phrases, plus an optional map
+// position. One of the phrases is Raise. That is a raise request, not a spell cast on whoever is named.
+auto autoTranslateRaise(const std::string& text) -> bool
+{
+    bool raise = false;
+    bool saw   = false;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (std::isspace(c) != 0)
+        {
+            ++i;
+            continue;
+        }
+        if (text[i] == '{')
+        {
+            const auto end = text.find('}', i + 1);
+            if (end == std::string::npos)
+            {
+                return false;
+            }
+            auto phrase = lowerCase(text.substr(i + 1, end - (i + 1)));
+            while (!phrase.empty() && std::isspace(static_cast<unsigned char>(phrase.front())) != 0)
+            {
+                phrase.erase(phrase.begin());
+            }
+            while (!phrase.empty() && std::isspace(static_cast<unsigned char>(phrase.back())) != 0)
+            {
+                phrase.pop_back();
+            }
+            saw = true;
+            if (phrase == "raise" || phrase == "raise ii" || phrase == "raise iii" || phrase == "arise")
+            {
+                raise = true;
+            }
+            i = end + 1;
+            continue;
+        }
+        if (text[i] == '(')
+        {
+            const auto end = text.find(')', i + 1);
+            if (end == std::string::npos)
+            {
+                return false;
+            }
+            bool letter = false;
+            bool digit  = false;
+            bool pos    = true;
+            for (const char p : text.substr(i + 1, end - (i + 1)))
+            {
+                const auto u = static_cast<unsigned char>(p);
+                if (std::isalpha(u) != 0)
+                {
+                    letter = true;
+                }
+                else if (std::isdigit(u) != 0)
+                {
+                    digit = true;
+                }
+                else if (p != '-' && std::isspace(u) == 0)
+                {
+                    pos = false;
+                }
+            }
+            if (!pos || !letter || !digit)
+            {
+                return false;
+            }
+            i = end + 1;
+            continue;
+        }
+        return false;
+    }
+    return raise && saw;
+}
+
 namespace
 {
 
@@ -94,6 +170,12 @@ struct Request
 
 auto parse(const std::string& text) -> std::optional<Request>
 {
+    // "{ Raise } ..." is a raise call, handled before this parser. Matching "raise" here cast it on the speaker.
+    if (autoTranslateRaise(text))
+    {
+        return std::nullopt;
+    }
+
     const auto t = lowered(text);
 
     // Checked in order: "heal me" is a cure, "heal up" is a rest.
@@ -105,8 +187,9 @@ auto parse(const std::string& text) -> std::optional<Request>
     {
         return Request{ OrderKind::StopPull, {}, false, "stop pulling" };
     }
+    // "who's pulling" and "who will pull" are answered in chat (the current puller, or a volunteer). They are not a new assignment.
     if (saysAny(t, { "start pulling", "pull for us", "you pull", "somebody pull", "someone pull", "anybody pull", "anyone pull", "need a puller",
-                     "who's pulling", "whos pulling", "who can pull", "can you pull", "could you pull", "will you pull", "please pull", "pull please",
+                     "who can pull", "can you pull", "could you pull", "will you pull", "please pull", "pull please",
                      "go pull", "be the puller", "you're the puller", "youre the puller", "be puller", "pull plz", "pull pls", "you're pulling", "youre pulling" }))
     {
         return Request{ OrderKind::Pull, {}, false, "pull monsters back to camp for the party" };

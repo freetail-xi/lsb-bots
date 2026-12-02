@@ -3764,6 +3764,8 @@ auto hateStatus(CCharEntity* PChar, CBattleEntity* PTarget) -> std::string;
 auto deadToRaise(CCharEntity* PChar) -> CCharEntity*;
 auto raiseShout(const std::string& lower) -> bool;                         // "raise", "rr", "raise me"...
 auto noteRaiseShout(std::vector<Bot>& online, CCharEntity* PDead) -> bool; // one free raiser in the zone takes it
+// A line of auto-translate phrases that includes Raise. One party raiser takes the body. True when the line was handled.
+auto takePartyRaise(const std::vector<Bot*>& hearing, CCharEntity* PSpeaker) -> bool;
 auto raiseCallFor(const Bot& bot) -> CCharEntity*;                         // the body this bot agreed to raise
 auto raiseCallPending(const Bot& bot) -> bool;                            // a live raise call. A stale one is dropped here, same as raiseCallFor
 // Dead real player in this party, same zone: walk to cast range, Raise, Tractor if the body is outside camp
@@ -3808,6 +3810,7 @@ void watchPull(CCharEntity* PChar); // every tick: what the pull under way is ta
 auto pullStatus(const CCharEntity* PChar) -> std::string;
 auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>; // the note to answer with, when the line says what to pull
 auto pullChoiceText(const CCharEntity* PChar) -> std::string; // "Pulling only Siege Bat." or ""
+auto pullOnlyList(const CCharEntity* PChar) -> std::string;   // "Siege Bat and Borer Beetle", or ""
 auto recallPuller(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>; // "come back": the puller's note
 auto pullAnyway(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>;   // the leader's "pull anyway": the puller's note
 auto pullOutlook(CCharEntity* PPuller) -> std::string; // why there's nothing to pull, or ""
@@ -4050,6 +4053,7 @@ auto isHeadOutLine(const std::string& text) -> bool; // "head out", "ready", and
 auto isMoveOnLine(const std::string& text) -> bool;  // "let's go" or "move": accept a camp the party was offered
 auto takeMoveOffer(const std::string& text, CCharEntity* PSpeaker) -> bool; // true when that offer was accepted
 auto parsesOrder(const std::string& text) -> bool;
+auto autoTranslateRaise(const std::string& text) -> bool; // "{ Raise } { Can I have it? } (F-8)": a raise request, not a cast
 auto suppressOrderFallback(const std::string& text) -> bool; // negated follow, or "where are you from"
 auto orderSubject(const std::string& text, OrderKind kind, CCharEntity* PSpeaker) -> CBattleEntity*;
 auto pullerRank(xi::Job job, uint8 level) -> int;
