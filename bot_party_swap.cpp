@@ -192,74 +192,6 @@ auto wordsOf(const std::string& text) -> std::vector<std::string>
     return words;
 }
 
-// "need a whm", "need whm". "need a cure" is not a job.
-// war, run, pup, and cor are also ordinary words, so those count only in capitals (WAR).
-auto needsJob(const std::string& text) -> bool
-{
-    static constexpr std::array<std::string_view, 22> abbrs = {
-        "war", "mnk", "whm", "blm", "rdm", "thf", "pld", "drk", "bst", "brd", "rng",
-        "sam", "nin", "drg", "smn", "blu", "cor", "pup", "dnc", "sch", "geo", "run",
-    };
-    struct Word
-    {
-        std::string lower;
-        bool        caps{};
-    };
-    std::vector<Word> words;
-    std::string       lower;
-    bool              caps = true;
-    const auto        flush = [&]()
-    {
-        if (!lower.empty())
-        {
-            words.push_back(Word{ lower, caps });
-        }
-        lower.clear();
-        caps = true;
-    };
-    for (const unsigned char c : text)
-    {
-        if (std::isalpha(c) || c == '\'')
-        {
-            lower.push_back(static_cast<char>(std::tolower(c)));
-            if (std::isalpha(c) && std::islower(c))
-            {
-                caps = false;
-            }
-        }
-        else
-        {
-            flush();
-        }
-    }
-    flush();
-    const auto ordinary = [](const std::string_view word)
-    {
-        return word == "war" || word == "run" || word == "pup" || word == "cor";
-    };
-    for (std::size_t i = 0; i < words.size(); ++i)
-    {
-        if (words[i].lower != "need")
-        {
-            continue;
-        }
-        for (std::size_t j = i + 1; j < words.size() && j <= i + 4; ++j)
-        {
-            const auto& word = words[j];
-            if (word.lower == "a" || word.lower == "an" || word.lower == "the" || word.lower == "one" || word.lower == "some")
-            {
-                continue;
-            }
-            if (std::ranges::find(abbrs, std::string_view(word.lower)) == abbrs.end() || (ordinary(word.lower) && !word.caps))
-            {
-                break;
-            }
-            return true;
-        }
-    }
-    return false;
-}
-
 auto saysNo(const std::vector<std::string>& words) -> bool
 {
     for (std::size_t i = 0; i < words.size(); ++i)
@@ -941,38 +873,11 @@ auto partyMakeRoomOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_MAKE_ROOM", false); });
 }
 
-// The old join words only. wantsParty (the generic invite paths) uses this, so a recruiting shout
-// ("need a WHM", "room for one more") never makes a free bot invite the recruiter, switch on or off.
-auto asksToJoinPlain(const std::string& text) -> bool
-{
-    const auto lowered = lowerCase(text);
-    static constexpr std::array<std::string_view, 11> words = {
-        "party", "pt", "group", "grp", "invite", "inv", "join", "team", "lfp", "lfg", "duo",
-    };
-    for (const auto word : words)
-    {
-        for (auto at = lowered.find(word); at != std::string::npos; at = lowered.find(word, at + 1))
-        {
-            const bool startOk = at == 0 || !std::isalpha(static_cast<unsigned char>(lowered[at - 1]));
-            const auto end     = at + word.size();
-            const bool endOk   = end >= lowered.size() || !std::isalpha(static_cast<unsigned char>(lowered[end]));
-            if (startOk && endOk)
-            {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 // Make-room only: the old words plus "room for" / "need a <job>" while PARTY_MAKE_ROOM is on.
+// wantsParty stays on the plain words, so a recruiting shout does not invite the recruiter.
 auto asksToJoin(const std::string& text) -> bool
 {
-    if (partyMakeRoomOn() && (saysPhrase(lowerCase(text), { "room for" }) || needsJob(text)))
-    {
-        return true;
-    }
-    return asksToJoinPlain(text);
+    return asksToJoinWith(text, partyMakeRoomOn());
 }
 
 auto partySwapHolds(const uint32 leaderId, const timer::time_point now) -> bool

@@ -258,10 +258,7 @@ auto wantsPearl(const std::string& text) -> bool
     return false;
 }
 
-auto wantsParty(const std::string& text) -> bool
-{
-    return asksToJoinPlain(text);
-}
+// wantsParty is bot_join_words.h: the old invite words, not "need a <job>" or "room for".
 
 // Join words a Japanese player actually types. Auto-translate braces are not these.
 auto wantsJpParty(const std::string& text) -> bool
@@ -757,7 +754,7 @@ void worker()
             std::string answer = "NONE";
             try
             {
-                const auto result  = httpPost(settingOr<std::string>("bots.LLM_URL", std::string()), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), request.body,
+                const auto result  = httpPost(llmUrl(), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), request.body,
                                               std::max(5, settingOr<int32>("bots.LLM_TIMEOUT", 30)));
                 const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), false) : std::nullopt;
                 if (content && !content->empty())
@@ -783,7 +780,7 @@ void worker()
             for (int attempt = 0; attempt < tries; ++attempt)
             {
                 const auto posted  = attempt == 0 ? request.body : withNaturalJapanese(request.body);
-                const auto result  = httpPost(settingOr<std::string>("bots.LLM_URL", std::string()), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), posted,
+                const auto result  = httpPost(llmUrl(), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), posted,
                                               std::max(5, settingOr<int32>("bots.LLM_TIMEOUT", 30)));
                 const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), request.japanese) : std::nullopt;
                 if (!content)
@@ -792,7 +789,7 @@ void worker()
                     if (timer::now() - lastWarning > std::chrono::minutes(1))
                     {
                         lastWarning = timer::now();
-                        ShowWarningFmt("bots: no reply from the chat model at {} (HTTP {}): {}", settingOr<std::string>("bots.LLM_URL", std::string()), result.status,
+                        ShowWarningFmt("bots: no reply from the chat model at {} (HTTP {}): {}", llmUrl(), result.status,
                                        result.body.substr(0, 300));
                     }
                     break;
@@ -4261,7 +4258,7 @@ void replyJpOnly(const Bot& bot, const uint8 kind, const std::string& to)
 
 auto askHuntParse(const Bot& bot, const std::string& line) -> uint32
 {
-    if (!settingOr<bool>("bots.CHAT_ENABLED", false) || settingOr<std::string>("bots.LLM_URL", std::string()).empty() || line.empty())
+    if (!settingOr<bool>("bots.CHAT_ENABLED", false) || llmUrl().empty() || line.empty())
     {
         return 0;
     }

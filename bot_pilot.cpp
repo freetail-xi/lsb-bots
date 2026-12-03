@@ -403,7 +403,7 @@ void worker()
         try
         {
             const auto timeout = std::max(5, static_cast<int>(settingOr<int32>("bots.LLM_TIMEOUT", 30)));
-            const auto reply   = httpPost(settingOr<std::string>("bots.LLM_URL", std::string()), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), job.body, timeout);
+            const auto reply   = httpPost(llmUrl(), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), job.body, timeout);
             result.status      = reply.status;
             const auto json    = reply.status == 200 ? JsonReader(reply.body, JsonDialect::Pilot).read() : std::nullopt;
             if (json)

@@ -432,7 +432,7 @@ void worker()
                 {
                     break;
                 }
-                const auto reply = httpPost(settingOr<std::string>("bots.LLM_URL", std::string()), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), job.head + more + job.tail,
+                const auto reply = httpPost(llmUrl(), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), job.head + more + job.tail,
                                             round == 0 ? timeout : static_cast<int32>(left));
                 const auto json  = reply.status == 200 ? JsonReader(reply.body, JsonDialect::Brain).read() : std::nullopt;
                 const auto* message = json && json->get("choices") && json->get("choices")->at(0) ? json->get("choices")->at(0)->get("message") : nullptr;
