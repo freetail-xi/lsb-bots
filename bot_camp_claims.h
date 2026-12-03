@@ -259,8 +259,9 @@ public:
         }
         if (it->second.stood == next)
         {
-            it->second.pending = 0;
-            it->second.gone    = false;
+            it->second.pending      = 0;
+            it->second.gone         = false;
+            it->second.arrivalGrace = false;
             return true;
         }
         if (it->second.pending == next)
@@ -272,8 +273,9 @@ public:
         {
             return false;
         }
-        it->second.pending = next;
-        it->second.gone    = false;
+        it->second.pending      = next;
+        it->second.gone         = false;
+        it->second.arrivalGrace = false;
         return true;
     }
 
@@ -285,7 +287,8 @@ public:
         {
             return;
         }
-        it->second.pending = 0;
+        it->second.pending      = 0;
+        it->second.arrivalGrace = false;
         if (it->second.stood != 0 && !resolvable(it->second.stood))
         {
             it->second.stood   = 0;
@@ -487,6 +490,24 @@ public:
         return it != holds_.end() && it->second.arrived && it->second.stood != 0;
     }
 
+    // The tick returnUntil expires while a confirm of this hold is refused. The next capped
+    // refusal clears. commit and arrive replace the hold, so a new walk starts without it.
+    auto arrivalGrace(const Owner owner) const -> bool
+    {
+        const auto it = holds_.find(owner);
+        return it != holds_.end() && it->second.arrivalGrace;
+    }
+
+    void noteArrivalGrace(const Owner owner)
+    {
+        const auto it = holds_.find(owner);
+        if (it == holds_.end())
+        {
+            return;
+        }
+        it->second.arrivalGrace = true;
+    }
+
     auto gone(const Owner owner) const -> bool
     {
         const auto it = holds_.find(owner);
@@ -521,6 +542,7 @@ private:
         std::uint32_t pending{ 0 };
         bool          arrived{ false };
         bool          gone{ false };
+        bool          arrivalGrace{ false };
     };
 
     static auto occupies(const Hold& hold, const std::uint32_t spot) -> bool
@@ -801,8 +823,10 @@ inline auto remoteLandOpen(const bool haveApproach, const bool landingBlocked) -
 }
 
 // Side effects of a head-out, applied only after this returns. Keep breaks nothing:
-// the pull stays, nothing is said, nothing is released, and the departure trigger is
-// cleared so the wait does not walk off later. Any other move may break the pull and say.
+// the pull stays, nothing is said, and nothing is released. The departure trigger is
+// cleared only when a pull is still held, so that wait does not walk off a camp.
+// A town party told to go has no pull. Clearing their request would drop it forever;
+// it stays set and the wait retries after kHeadOutWait. Any other move may break the pull and say.
 struct HeadOutcome
 {
     bool breakPull{ false };
@@ -812,11 +836,11 @@ struct HeadOutcome
     bool clearDepart{ false };
 };
 
-inline auto headOutApply(const HeadOutMove move, const bool planAnnounces, const bool outgrownGo) -> HeadOutcome
+inline auto headOutApply(const HeadOutMove move, const bool planAnnounces, const bool outgrownGo, const bool heldPull) -> HeadOutcome
 {
     if (move == HeadOutMove::Keep)
     {
-        return HeadOutcome{ false, false, false, true, true };
+        return HeadOutcome{ false, false, false, true, heldPull };
     }
     return HeadOutcome{ true, planAnnounces && outgrownGo, true, false, false };
 }
@@ -830,19 +854,26 @@ inline auto headingSaidAfter(const bool already, const bool saidNow) -> bool
 
 enum class ArrivalRefuse : std::uint8_t
 {
-    Retry, // the hold is still this spot: try the confirm again, even if the cap expires on arrival
+    Retry, // the hold is still this spot: try the confirm again
     Clear, // wipe and zero the stay. Do not confirm the spot they walked away from.
 };
 
 // A refused arrival confirm. `holdKey` is the camp key (0 is not a hold). `arrived` is the
-// party standing on the spot this tick. `capped` is returnUntil. A matching hold retries
-// when they have arrived, even on the tick the cap expires. Clear wipes, and only when the
-// hold is not this spot (or the cap expired before they arrived).
+// party standing on the spot this tick. `capped` is returnUntil. The caller only enters
+// once they have arrived, so `capped` used to be ignored and a matching hold retried every
+// tick. returnUntil stayed set, endHeadOut never ran, and keepStoodClaim never ran.
+// Inside the cap, retry. The tick the cap expires retries once. The next capped refusal
+// Clears. Clear wipes only when the camp key is not 0.
 inline auto arrivalRefuseClaim(CampClaims& claims, const CampClaims::Owner owner, const std::uint32_t want, const std::uint32_t holdKey, const bool arrived, const bool capped) -> ArrivalRefuse
 {
     const bool holdMatches = holdKey != 0 && (claims.next(owner) == want || claims.standing(owner) == want);
-    if (holdMatches && (arrived || !capped))
+    if (holdMatches && !capped)
     {
+        return ArrivalRefuse::Retry;
+    }
+    if (holdMatches && arrived && !claims.arrivalGrace(owner))
+    {
+        claims.noteArrivalGrace(owner);
         return ArrivalRefuse::Retry;
     }
     if (holdKey != 0)
@@ -890,6 +921,49 @@ inline auto deadMarkAim(const bool hasWalk, const bool hasOuting) -> DeadAim
     return (hasWalk || hasOuting) ? DeadAim::Aim : DeadAim::ClaimOnly;
 }
 
+// What noteDeadCampMarks does once the stood id is dead and the next still resolves.
+// `nextClaimed` is the claim of that next. `replacementFree` is another live spot of the row.
+// A replacement is aimed only when this key already has a camp walk or an outing.
+// ClaimOnly does not keep the claim and does not reset the dry clock: nobody is walking
+// to that spot, and clearing the clock would make the party wait a fresh dry interval.
+enum class DeadMarkAct : std::uint8_t
+{
+    Held,    // this party already holds the next
+    Kept,    // the current next was claimed; the dry clock stays
+    Aim,     // a replacement was free and a walk or an outing will take it
+    Release, // a replacement was free and nobody is walking: do not keep it, leave the dry clock due
+    Halt,    // no leader, or nothing else free
+};
+
+struct DeadMarkPlan
+{
+    DeadMarkAct act{ DeadMarkAct::Halt };
+    bool        resetDry{ false };
+    bool        leaveDryDue{ false };
+    bool        aim{ false };
+};
+
+inline auto noteDeadMarkNext(const bool leaderOnline, const bool alreadyHeld, const bool nextClaimed, const bool replacementFree, const bool hasWalk, const bool hasOuting) -> DeadMarkPlan
+{
+    if (deadMarkAfterRefuse(leaderOnline, alreadyHeld) == DeadMarkStep::Held)
+    {
+        return { DeadMarkAct::Held, false, false, false };
+    }
+    if (deadMarkAfterTry(nextClaimed) == DeadMarkStep::Walk)
+    {
+        return { DeadMarkAct::Kept, false, false, false };
+    }
+    if (!nextClaimed && deadMarkAfterRefuse(leaderOnline, alreadyHeld) == DeadMarkStep::TryAnother && replacementFree)
+    {
+        if (deadMarkAim(hasWalk, hasOuting) == DeadAim::Aim)
+        {
+            return { DeadMarkAct::Aim, true, false, true };
+        }
+        return { DeadMarkAct::Release, false, true, false };
+    }
+    return { DeadMarkAct::Halt, false, false, false };
+}
+
 enum class FeatureSync : std::uint8_t
 {
     None,  // the machine already matches the switch
@@ -910,17 +984,13 @@ inline auto featureSyncOnClaim(const bool machineOn, const bool switchOn) -> Fea
     return FeatureSync::Defer;
 }
 
-// admitClaim. Now turns the flag on, so a claim this tick sees the marks. Defer does not,
-// so an on-to-off flip in the middle of the tick does not free marks the stays still name.
-// The caller still runs the full mark reload when this returns Now.
-inline auto claimFeatureSync(CampClaims& claims, const bool switchOn) -> FeatureSync
+// admitClaim. The decision only. Now means the caller reloads marks and the off list,
+// then flips the flag (syncCampClaims). Flipping here runs reconcile before that reload
+// and drops a claim the reloaded flags would have kept. Defer does not flip, so an
+// on-to-off change in the middle of the tick does not free marks the stays still name.
+inline auto claimFeatureSync(const CampClaims& claims, const bool switchOn) -> FeatureSync
 {
-    const auto sync = featureSyncOnClaim(claims.feature(), switchOn);
-    if (sync == FeatureSync::Now)
-    {
-        claims.setFeature(switchOn);
-    }
-    return sync;
+    return featureSyncOnClaim(claims.feature(), switchOn);
 }
 
 } // namespace bots

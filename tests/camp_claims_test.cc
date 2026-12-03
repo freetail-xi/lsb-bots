@@ -524,9 +524,11 @@ void scenarioFeatureFlipSameTick()
         walk = 7;
     }
     check(walk == 0 && !claims.holds(party(1)), "feature flip", "a claim before the flip publishes no walk");
-    // The claim hook syncs off to on on this same tick. No later reconcile.
-    check(bots::claimFeatureSync(claims, true) == bots::FeatureSync::Now, "feature flip", "off to on syncs inside the claim");
-    check(claims.resolvable(7), "feature flip", "the mark resolves as soon as the flag is on");
+    // The claim hook only decides. The reload flips the flag, and this same tick can claim.
+    check(bots::claimFeatureSync(claims, true) == bots::FeatureSync::Now, "feature flip", "off to on is a decision, not a flip");
+    check(!claims.feature() && !claims.resolvable(7), "feature flip", "the decision leaves the flag off until the reload");
+    claims.setFeature(true);
+    check(claims.resolvable(7), "feature flip", "the mark resolves once the reload has flipped the flag");
     if (claims.commit(party(1), 7))
     {
         walk = 7;
@@ -575,7 +577,7 @@ void scenarioRemotePinRefused()
     check(claims.arrive(owner, 1), "remote pin", "the party still holds the old camp");
     const auto plan = bots::headOutPlan(true, false, true, false, true);
     check(plan.move == bots::HeadOutMove::RemoteLand && plan.commit && plan.announce, "remote pin", "the landing is the walk");
-    const auto side = bots::headOutApply(plan.move, plan.announce, true);
+    const auto side = bots::headOutApply(plan.move, plan.announce, true, true);
     check(side.breakPull && side.commit && side.say && !side.abandon, "remote pin", "the party leaves, and the stay is not erased");
     check(bots::commitTableClaim(claims, owner, 0, false) == bots::TableCommit::Bare && !claims.holds(owner), "remote pin", "the old hold is released because the walk is real");
     check(!bots::remoteLandOpen(true, true), "remote pin", "a blocked landing is not a walk");
@@ -599,18 +601,20 @@ void scenarioHeadOutKept()
     check(claims.arrive(owner, 1), "head-out kept", "the party holds the camp it is standing on");
     const auto plan = bots::headOutPlan(true, false, false, false, false);
     check(plan.move == bots::HeadOutMove::Keep && !plan.announce && !plan.commit, "head-out kept", "a refused pin with no place is not a move");
-    const auto after = bots::headOutApply(plan.move, plan.announce, true);
-    check(!after.breakPull && !after.say && !after.commit && after.abandon && after.clearDepart, "head-out kept", "the pull stays and the departure trigger is cleared");
+    const auto after = bots::headOutApply(plan.move, plan.announce, true, true);
+    check(!after.breakPull && !after.say && !after.commit && after.abandon && after.clearDepart, "head-out kept", "a pull stays, and its departure trigger is cleared");
+    const auto town = bots::headOutApply(plan.move, plan.announce, true, false);
+    check(town.abandon && !town.breakPull && !town.say && !town.clearDepart, "head-out kept", "a town party keeps the let's go request");
     check(claims.standing(owner) == 1, "head-out kept", "the old claim and the stay stay");
     check(bots::headOutDropsPin(plan.move), "head-out kept", "the refused pin is dropped so another row can be picked");
     const auto spot = bots::headOutPlan(true, true, false, false, false);
     check(!bots::headOutDropsPin(spot.move), "head-out kept", "a real move keeps its pin");
     check(spot.move == bots::HeadOutMove::Spot && spot.commit, "head-out kept", "a free pin still commits");
-    const auto moving = bots::headOutApply(spot.move, spot.announce, true);
+    const auto moving = bots::headOutApply(spot.move, spot.announce, true, true);
     check(moving.breakPull && moving.say && moving.commit && !moving.abandon, "head-out kept", "a real move breaks the pull only after it is chosen");
     const auto place = bots::headOutPlan(false, false, true, false, false);
     check(place.move == bots::HeadOutMove::Place && place.commit, "head-out kept", "a pin with no spot still walks");
-    const auto fallback = bots::headOutApply(bots::HeadOutMove::Place, true, true);
+    const auto fallback = bots::headOutApply(place.move, place.announce, true, true);
     check(fallback.say && fallback.breakPull && !fallback.abandon, "head-out kept", "the non-table fallback still says the party has outgrown the camp");
     check(bots::headingSaidAfter(false, true), "head-out kept", "saying the line records it");
     check(!bots::headingSaidAfter(false, false), "head-out kept", "a kept head-out does not record a line");
@@ -658,24 +662,38 @@ void scenarioArrivalConfirmRefused()
     expectInvariants(taken, "arrival confirm");
 }
 
-// Item 5. The claim is stored on the caller's key. Wiping the looked-up key does not free it.
-void scenarioOneClaimKey()
+// A confirm that keeps being refused. Inside the cap it retries. The tick the cap expires
+// retries once. The next tick clears, so the caller can end the head-out.
+void scenarioArrivalRefuseBounded()
 {
     bots::CampClaims claims;
     claims.setFeature(true);
-    addBuilt(claims, 5, 100);
-    constexpr std::uint32_t kCaller = 1;
-    constexpr std::uint32_t kLookup = 2;
-    const auto stored = bots::partyClaimOwner(kCaller, kLookup);
-    check(stored == kCaller && stored != kLookup, "one key", "the lookup is not the store key");
-    check(claims.commit(party(stored), 5), "one key", "the claim lands on the caller key");
-    claims.wipe(party(kLookup));
-    check(claims.next(party(kCaller)) == 5 && claims.crowd(5) == 1, "one key", "wiping the lookup leaves the claim");
-    check(bots::commitReleaseKey(stored, true) == 0, "one key", "a landed claim is not released");
-    check(bots::commitReleaseKey(stored, false) == kCaller, "one key", "a release uses the store key");
-    claims.wipe(party(bots::commitReleaseKey(stored, false)));
-    check(!claims.holds(party(kCaller)) && claims.crowd(5) == 0, "one key", "releasing the store key frees the spot");
-    expectInvariants(claims, "one key");
+    addBuilt(claims, 1, 100);
+    addBuilt(claims, 2, 100);
+    const auto owner = party(1);
+    check(claims.arrive(owner, 1) && claims.dryMove(owner, 2), "arrival bound", "standing on A, pending B, and the confirm keeps failing");
+    bool stayed = true;
+    for (int i = 0; i < 5; ++i)
+    {
+        const auto again = bots::arrivalRefuseClaim(claims, owner, 2, 1, true, false);
+        stayed           = stayed && again == bots::ArrivalRefuse::Retry && claims.next(owner) == 2 && claims.standing(owner) == 1;
+    }
+    check(stayed, "arrival bound", "a refusal inside the cap retries and the hold stays");
+    const auto grace = bots::arrivalRefuseClaim(claims, owner, 2, 1, true, true);
+    check(grace == bots::ArrivalRefuse::Retry && claims.next(owner) == 2 && claims.standing(owner) == 1, "arrival bound", "the tick the cap expires still retries");
+    bool cleared = false;
+    for (int i = 0; i < 8; ++i)
+    {
+        if (bots::arrivalRefuseClaim(claims, owner, 2, 1, true, true) == bots::ArrivalRefuse::Clear)
+        {
+            cleared = true;
+            break;
+        }
+    }
+    check(cleared && !claims.holds(owner), "arrival bound", "a refusal that never clears ends on the next tick");
+    const auto stuck = bots::arrivalRefuseClaim(claims, owner, 2, 1, true, true);
+    check(stuck == bots::ArrivalRefuse::Clear && !claims.holds(owner), "arrival bound", "later ticks stay cleared");
+    expectInvariants(claims, "arrival bound");
 }
 
 // Item 6. A refused next tries another live spot when a leader is online, and halts when nobody leads.
@@ -689,32 +707,34 @@ void scenarioDeadMarkNextRefused()
     const auto owner = party(1);
     check(claims.commit(party(2), 2), "dead mark next", "B is taken");
     check(!claims.commit(owner, 2), "dead mark next", "the stood-next commit is refused");
-    std::uint32_t walked = 0;
-    if (bots::deadMarkAfterRefuse(true) == bots::DeadMarkStep::TryAnother && claims.commit(owner, 3) &&
-        bots::deadMarkAfterTry(true) == bots::DeadMarkStep::Walk)
-    {
-        walked = 3;
-    }
-    check(walked == 3 && claims.next(owner) == 3, "dead mark next", "the party walks to the other live spot");
+
+    // Nobody is walking. The old chain committed the free replacement and cleared the dry clock.
+    const auto released = bots::noteDeadMarkNext(true, false, false, true, false, false);
+    check(released.act == bots::DeadMarkAct::Release && !released.resetDry && released.leaveDryDue && !released.aim, "dead mark next",
+          "nobody is walking, so the replacement is not kept and the dry clock stays due");
+    check(!claims.holds(owner), "dead mark next", "the refused party did not take the replacement");
+
+    const auto aimed = bots::noteDeadMarkNext(true, false, false, true, true, false);
+    check(aimed.act == bots::DeadMarkAct::Aim && aimed.resetDry && aimed.aim && !aimed.leaveDryDue, "dead mark next",
+          "an existing walk claims the replacement and resets the dry clock");
+    check(claims.commit(owner, 3) && claims.next(owner) == 3, "dead mark next", "the aimed replacement is the walk");
     check(claims.next(party(2)) == 2, "dead mark next", "the other party keeps B");
-    std::uint32_t left = 2;
-    if (bots::deadMarkAfterRefuse(false) == bots::DeadMarkStep::Halt)
-    {
-        left = 0;
-    }
-    check(left == 0, "dead mark next", "no leader does not leave the unclaimed walk running");
-    check(bots::deadMarkAfterTry(false) == bots::DeadMarkStep::Halt, "dead mark next", "a failed second claim halts");
-    check(bots::deadMarkAim(false, false) == bots::DeadAim::ClaimOnly, "dead mark next", "no walk and no outing does not create a camp walk");
-    check(bots::deadMarkAim(true, false) == bots::DeadAim::Aim, "dead mark next", "an existing camp walk is re-aimed");
-    check(bots::deadMarkAim(false, true) == bots::DeadAim::Aim, "dead mark next", "an outing is re-aimed");
-    const bool held = claims.next(owner) == 3;
-    std::uint32_t kept = claims.next(owner);
-    if (bots::deadMarkAfterRefuse(false, held) == bots::DeadMarkStep::Halt)
-    {
-        kept = 0;
-    }
-    check(kept == 3 && bots::deadMarkAfterRefuse(false, true) == bots::DeadMarkStep::Held, "dead mark next", "a held next stays when the leader is away");
-    check(bots::deadMarkAfterRefuse(true, true) == bots::DeadMarkStep::Held, "dead mark next", "a held next is not claimed again");
+
+    const auto outing = bots::noteDeadMarkNext(true, false, false, true, false, true);
+    check(outing.act == bots::DeadMarkAct::Aim && outing.aim, "dead mark next", "an outing is re-aimed");
+
+    const auto halted = bots::noteDeadMarkNext(false, false, false, true, true, false);
+    check(halted.act == bots::DeadMarkAct::Halt && !halted.aim && !halted.resetDry, "dead mark next", "no leader does not leave the unclaimed walk running");
+    const auto none = bots::noteDeadMarkNext(true, false, false, false, true, false);
+    check(none.act == bots::DeadMarkAct::Halt, "dead mark next", "a failed second claim halts");
+    check(bots::deadMarkAfterTry(false) == bots::DeadMarkStep::Halt, "dead mark next", "a failed claim is not a walk");
+
+    const auto keptNext = bots::noteDeadMarkNext(true, false, true, false, false, false);
+    check(keptNext.act == bots::DeadMarkAct::Kept && !keptNext.resetDry, "dead mark next", "the current next was claimed and the dry clock stays");
+
+    const auto heldAway = bots::noteDeadMarkNext(false, true, false, true, false, false);
+    check(heldAway.act == bots::DeadMarkAct::Held, "dead mark next", "a held next stays when the leader is away");
+    check(bots::noteDeadMarkNext(true, true, false, true, true, false).act == bots::DeadMarkAct::Held, "dead mark next", "a held next is not claimed again");
     expectInvariants(claims, "dead mark next");
 }
 
@@ -733,10 +753,34 @@ void scenarioFeatureSyncDirection()
     bots::CampClaims off;
     addMark(off, 7, 100);
     check(!off.resolvable(7), "feature sync", "the mark does not resolve while the flag is off");
-    check(bots::claimFeatureSync(off, true) == bots::FeatureSync::Now, "feature sync", "off to on syncs on the claim");
-    check(off.feature() && off.resolvable(7) && off.commit(party(1), 7), "feature sync", "the hook turns the flag on and the same tick can claim the mark");
+    check(bots::claimFeatureSync(off, true) == bots::FeatureSync::Now, "feature sync", "off to on asks for a sync");
+    check(!off.feature() && !off.resolvable(7), "feature sync", "the decision does not flip the flag");
+    off.setFeature(true);
+    check(off.feature() && off.resolvable(7) && off.commit(party(1), 7), "feature sync", "after the reload the same tick can claim the mark");
     check(bots::claimFeatureSync(off, true) == bots::FeatureSync::None, "feature sync", "a matching flag does nothing");
+
+    // A stale off flag still resolves while CAMP_SPOTS is off. Flipping before the reload
+    // drops the claim. The decision leaves it, and the reload then the flip keeps it.
+    bots::CampClaims early;
+    early.setFeature(false);
+    addBuilt(early, 1, 100);
+    early.setOffFlag(1, true);
+    check(early.commit(party(1), 1), "feature sync", "a stale off flag can be claimed while the switch is off");
+    early.setFeature(true);
+    check(!early.holds(party(1)), "feature sync", "flipping before the reload drops the claim");
+
+    bots::CampClaims stale;
+    stale.setFeature(false);
+    addBuilt(stale, 1, 100);
+    stale.setOffFlag(1, true);
+    check(stale.commit(party(2), 1), "feature sync", "the party holds the spot across the decision");
+    check(bots::claimFeatureSync(stale, true) == bots::FeatureSync::Now && !stale.feature() && stale.holds(party(2)), "feature sync",
+          "the decision did not flip the flag or drop the claim");
+    stale.setOffFlag(1, false);
+    stale.setFeature(true);
+    check(stale.holds(party(2)) && stale.resolvable(1), "feature sync", "reload then flip keeps the claim");
     expectInvariants(off, "feature sync");
+    expectInvariants(stale, "feature sync");
 }
 
 // Item 9. A refused spot with no cluster leaves the prey route, the claim, and the camp row alone.
@@ -945,7 +989,7 @@ int main()
     scenarioRemotePinRefused();
     scenarioHeadOutKept();
     scenarioArrivalConfirmRefused();
-    scenarioOneClaimKey();
+    scenarioArrivalRefuseBounded();
     scenarioDeadMarkNextRefused();
     scenarioFeatureSyncDirection();
     scenarioSoloStartKept();
