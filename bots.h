@@ -4082,8 +4082,9 @@ void recruitInvited(uint32 leaderId, timer::time_point now);
 // PARTY_MAKE_ROOM (default false). A full bot-led party lets one bot leave so a real player can join.
 auto partyMakeRoomOn() -> bool;
 auto asksToJoin(const std::string& text) -> bool; // the old invite words always; "room for" and "need a <job>" only while PARTY_MAKE_ROOM is on
-// True when this line was a join ask or a yes to a full-party offer, and this handled it.
-auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCharEntity* PSpeaker, uint8 kind, const std::string& text, bool offersOnly) -> bool;
+// True when this line was a join ask, or a yes or a bare no to a full-party offer, and this handled it.
+// replyOwned: a Harem or JP reply already took the line, so make-room leaves it alone.
+auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCharEntity* PSpeaker, uint8 kind, const std::string& text, bool replyOwned) -> bool;
 void partySwapMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time_point now);
 void partySwapSeek(std::vector<Bot>& online, timer::time_point now); // Seek Party flag, within 40 yalms, one offer
 // The bot who left walks away. True when this tick is that walk.
@@ -4135,13 +4136,16 @@ void buildCampSpots();
 auto campSpotsForRow(uint16 row) -> std::vector<camps::Spot>;
 auto campSpotById(uint32 id) -> std::optional<camps::Spot>;
 void rememberCampSpot(camps::Spot spot);
-// A party claim and a solo claim share the character id. A party claim is not dropped by a solo release.
+// A party claim is keyed by the party. A solo claim is keyed by the character. A solo claim does not replace a party claim.
+// Lookups never release one. sweepCampClaims does, once a tick, when that party or character is no longer in memory.
 void claimCampSpot(uint32 charId, uint32 spotId, bool party);
 void releaseSoloSpot(uint32 charId);
-void releasePartySpot(uint32 charId); // a party claim only; a solo still standing keeps the spot
-void releaseCampSpot(uint32 charId);
-auto campClaimantOnline(uint32 charId) -> bool; // a pool bot (including while zoning), a leader whose camp party is still together, or a real player GetChar can see. A stay with nobody left can be dropped.
-void retargetCampClaim(uint32 fromId, uint32 toId);
+void releasePartySpot(uint32 charId); // the party's claim, and only when this character leads it
+void releaseCampSpot(uint32 charId);  // this character's solo claim, and the party claim when they lead
+void releasePartyClaim(uint32 partyId);
+void sweepCampClaims(const std::unordered_set<uint32>& parties, const std::unordered_set<uint32>& solos);
+auto ownerPartyId(uint32 charId) -> uint32; // 0 when this character is not in a party in memory
+auto leadsItsParty(uint32 charId) -> bool;
 auto campSpotFree(uint32 spotId, uint32 selfId, bool party) -> bool;
 auto afterEra(uint16 zoneId) -> bool; // Abyssea, and zones numbered 256 and up
 auto findCamps(uint8 level) -> std::vector<Place>;

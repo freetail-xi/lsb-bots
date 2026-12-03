@@ -37,7 +37,7 @@ namespace
 {
 
 constexpr auto  kOfferFor     = std::chrono::minutes(15);
-constexpr auto  kDeclineSoon  = std::chrono::minutes(2); // a /say or /party "no" after this is not the offer
+constexpr auto  kDeclineSoon  = std::chrono::minutes(2); // a bare "no" after this is not the offer, tell or say
 constexpr auto  kSkipFor     = std::chrono::minutes(15);
 constexpr auto  kAcceptFor   = std::chrono::seconds(60);
 constexpr auto kLeaveFor   = std::chrono::seconds(30);
@@ -1007,13 +1007,23 @@ auto partySwapSkips(const uint32 charId, const uint32 leaderId, const timer::tim
     return it->second.leaderId == leaderId;
 }
 
-auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCharEntity* PSpeaker, const uint8 kind, const std::string& text, const bool offersOnly) -> bool
+// One line, one make-room result. Harem and JP replies are already owned by the caller.
+// An open offer is next: yes, or a join phrase, accepts; a short bare no soon after declines.
+// A line that is none of those, and asks to join, is a new request. Nothing else is.
+enum class RoomLine : uint8
 {
-    if (!partyMakeRoomOn() || PSpeaker == nullptr || isPoolChar(PSpeaker->id) || invitesRefused(PSpeaker->id))
-    {
-        return false;
-    }
+    None,
+    Join,
+    Accept,
+    Decline,
+};
 
+auto decideRoomLine(const std::vector<Bot*>& heard, CCharEntity* PSpeaker, const uint8 kind, const std::string& text, const bool replyOwned) -> RoomLine
+{
+    if (replyOwned || PSpeaker == nullptr)
+    {
+        return RoomLine::None;
+    }
     const auto words = wordsOf(text);
     if (const auto offered = offers.find(PSpeaker->id); offered != offers.end())
     {
@@ -1023,61 +1033,82 @@ auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCh
         }
         else if (offered->second.open && hearsLeader(heard, PSpeaker, kind, offered->second.leaderId))
         {
-            // A yes wins, so "yeah no problem" accepts. Anything else leaves the offer open.
-            // A tell any member of the leader's party hears can decline in so many words. A /say or
-            // /party line declines only when it is a short "no" soon after the offer, so "no idea
-            // where the npc is" does not.
-            const bool accept  = saysYes(words) || asksToJoin(text);
-            const bool decline = !accept && (isTell(kind) ? saysNo(words) : timer::now() <= offered->second.at + kDeclineSoon && bareNo(words));
-            if (accept || decline)
+            // A yes wins, so "yeah no problem" accepts. A join phrase to the party that offered is that reply.
+            if (saysYes(words) || asksToJoin(text))
             {
-                offered->second.open = false;
-                if (decline)
-                {
-                    if (auto* leader = findBot(online, offered->second.leaderId); leader != nullptr)
-                    {
-                        tell(*leader, PSpeaker->getName(), "Alright.");
-                    }
-                    return true;
-                }
-                auto* leader = findBot(online, offered->second.leaderId);
-                auto* PLead  = leader != nullptr ? roomLeader(*leader) : nullptr;
-                if (leader == nullptr || PLead == nullptr)
-                {
-                    return true;
-                }
-                if (PSpeaker->PParty != nullptr)
-                {
-                    tell(*leader, PSpeaker->getName(), "You're already in a party.");
-                    return true;
-                }
-                const auto span = xpWindow(PLead->PParty, PSpeaker);
-                if (!span.ok)
-                {
-                    declineLevel(*leader, PSpeaker->getName(), span);
-                    return true;
-                }
-                if (!alreadyQueued(leader->charId, PSpeaker->id))
-                {
-                    enqueue(leader->charId, Asker{ PSpeaker->id, PSpeaker->getName(), static_cast<uint8>(PSpeaker->GetMJob()) });
-                    if (partyFull(PLead->PParty))
-                    {
-                        tell(*leader, PSpeaker->getName(), "We're full, I'll make room.");
-                    }
-                }
-                return true;
+                return RoomLine::Accept;
             }
+            // Tell or say, and only a short "no" / "nah" / "no thanks", and only soon after the offer.
+            // "no idea where the moogle is" is not this.
+            const bool directed = isTell(kind) || isSay(kind) || isParty(kind);
+            if (directed && timer::now() <= offered->second.at + kDeclineSoon && bareNo(words))
+            {
+                return RoomLine::Decline;
+            }
+            return RoomLine::None;
         }
     }
+    if (!asksToJoin(text) || !(isTell(kind) || isSay(kind) || isParty(kind)))
+    {
+        return RoomLine::None;
+    }
+    return RoomLine::Join;
+}
 
-    // A queued hunt reply can still accept or decline an offer that is already open. It must not start one.
-    if (offersOnly || !asksToJoin(text))
+auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCharEntity* PSpeaker, const uint8 kind, const std::string& text, const bool replyOwned) -> bool
+{
+    if (!partyMakeRoomOn() || PSpeaker == nullptr || isPoolChar(PSpeaker->id) || invitesRefused(PSpeaker->id))
     {
         return false;
     }
-    if (!(isTell(kind) || isSay(kind) || isParty(kind)))
+
+    const auto line = decideRoomLine(heard, PSpeaker, kind, text, replyOwned);
+    if (line == RoomLine::None)
     {
         return false;
+    }
+    if (line == RoomLine::Accept || line == RoomLine::Decline)
+    {
+        const auto offered = offers.find(PSpeaker->id);
+        if (offered == offers.end() || !offered->second.open)
+        {
+            return false;
+        }
+        offered->second.open = false;
+        if (line == RoomLine::Decline)
+        {
+            if (auto* leader = findBot(online, offered->second.leaderId); leader != nullptr)
+            {
+                tell(*leader, PSpeaker->getName(), "Alright.");
+            }
+            return true;
+        }
+        auto* leader = findBot(online, offered->second.leaderId);
+        auto* PLead  = leader != nullptr ? roomLeader(*leader) : nullptr;
+        if (leader == nullptr || PLead == nullptr)
+        {
+            return true;
+        }
+        if (PSpeaker->PParty != nullptr)
+        {
+            tell(*leader, PSpeaker->getName(), "You're already in a party.");
+            return true;
+        }
+        const auto span = xpWindow(PLead->PParty, PSpeaker);
+        if (!span.ok)
+        {
+            declineLevel(*leader, PSpeaker->getName(), span);
+            return true;
+        }
+        if (!alreadyQueued(leader->charId, PSpeaker->id))
+        {
+            enqueue(leader->charId, Asker{ PSpeaker->id, PSpeaker->getName(), static_cast<uint8>(PSpeaker->GetMJob()) });
+            if (partyFull(PLead->PParty))
+            {
+                tell(*leader, PSpeaker->getName(), "We're full, I'll make room.");
+            }
+        }
+        return true;
     }
 
     const int playerLevel = static_cast<int>(PSpeaker->GetMLevel());

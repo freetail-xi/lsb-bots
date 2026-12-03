@@ -2485,9 +2485,8 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         }
 
         // A full bot party makes room for a real player. Off, or not this kind of ask: the old invite path.
-        // A JP invite is that path. A queued hunt reply must not start a second ask, but it can still
-        // accept or decline a make-room offer that is already open.
-        if (!jpQueuedInvite && PSender != nullptr && !isPoolChar(PSender->id) && partyMakeRoomOn())
+        // A Harem or JP reply already owns the line. Make-room does not take it as well.
+        if (PSender != nullptr && !isPoolChar(PSender->id) && partyMakeRoomOn())
         {
             std::vector<Bot*> heard;
             heard.reserve(listeners.size());
@@ -2498,7 +2497,8 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                     heard.push_back(listener.bot);
                 }
             }
-            if (partySwapChat(online, heard, PSender, kind, listeners.front().heard.text, huntReply == HaremHear::Queued))
+            const bool replyOwned = jpQueuedInvite || huntReply == HaremHear::Queued;
+            if (partySwapChat(online, heard, PSender, kind, listeners.front().heard.text, replyOwned))
             {
                 continue;
             }

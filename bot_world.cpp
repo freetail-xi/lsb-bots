@@ -1163,19 +1163,14 @@ struct SpawnSample
     float spread{};
 };
 
-struct SpotClaim
-{
-    uint32 spotId{};
-    bool   party{};
-};
-
 struct SpotStore
 {
     std::vector<camps::Spot>                    spots;
     std::unordered_map<uint16, std::vector<std::size_t>> byRow;
     std::unordered_map<uint32, std::size_t>     byId;
     std::unordered_set<uint16>                  snapped;
-    std::unordered_map<uint32, SpotClaim>       claims;
+    std::unordered_map<uint32, uint32>          partyClaims; // party id -> spot
+    std::unordered_map<uint32, uint32>          soloClaims;  // char id -> spot
 };
 
 auto spotStore() -> SpotStore&
@@ -1302,31 +1297,24 @@ void snapZone(SpotStore& store, const uint16 zone)
     }
 }
 
-auto crowdOf(SpotStore& store, const uint32 spotId, const uint32 selfId) -> std::pair<int, int>
+// Counts only. A gone owner is dropped by sweepCampClaims, not by a lookup.
+auto crowdOf(const SpotStore& store, const uint32 spotId, const uint32 selfId, const uint32 selfParty) -> std::pair<int, int>
 {
     int solos   = 0;
     int parties = 0;
-    for (auto it = store.claims.begin(); it != store.claims.end();)
+    for (const auto& [id, spot] : store.soloClaims)
     {
-        if (!campClaimantOnline(it->first))
-        {
-            it = store.claims.erase(it);
-            continue;
-        }
-        if (it->second.spotId != spotId || it->first == selfId)
-        {
-            ++it;
-            continue;
-        }
-        if (it->second.party)
-        {
-            ++parties;
-        }
-        else
+        if (spot == spotId && id != selfId)
         {
             ++solos;
         }
-        ++it;
+    }
+    for (const auto& [id, spot] : store.partyClaims)
+    {
+        if (spot == spotId && id != selfParty)
+        {
+            ++parties;
+        }
     }
     return { solos, parties };
 }
@@ -1702,53 +1690,58 @@ void claimCampSpot(const uint32 charId, const uint32 spotId, const bool party)
         return;
     }
     auto& store = spotStore();
-    const auto it = store.claims.find(charId);
-    if (!party && it != store.claims.end() && it->second.party)
+    if (!party)
+    {
+        // A party already standing on a spot keeps it. A solo claim does not take that key.
+        if (const auto partyId = ownerPartyId(charId); partyId != 0 && store.partyClaims.contains(partyId))
+        {
+            return;
+        }
+        store.soloClaims[charId] = spotId;
+        return;
+    }
+    const auto partyId = ownerPartyId(charId);
+    if (partyId == 0)
     {
         return;
     }
-    store.claims[charId] = SpotClaim{ spotId, party };
+    store.partyClaims[partyId] = spotId;
 }
 
 void releaseSoloSpot(const uint32 charId)
 {
-    auto& store = spotStore();
-    const auto it = store.claims.find(charId);
-    if (it != store.claims.end() && !it->second.party)
+    spotStore().soloClaims.erase(charId);
+}
+
+void releasePartyClaim(const uint32 partyId)
+{
+    if (partyId == 0)
     {
-        store.claims.erase(it);
+        return;
     }
+    spotStore().partyClaims.erase(partyId);
 }
 
 void releasePartySpot(const uint32 charId)
 {
-    auto& store = spotStore();
-    const auto it = store.claims.find(charId);
-    if (it != store.claims.end() && it->second.party)
+    if (!leadsItsParty(charId))
     {
-        store.claims.erase(it);
+        return;
     }
+    releasePartyClaim(ownerPartyId(charId));
 }
 
 void releaseCampSpot(const uint32 charId)
 {
-    spotStore().claims.erase(charId);
+    releaseSoloSpot(charId);
+    releasePartySpot(charId);
 }
 
-void retargetCampClaim(const uint32 fromId, const uint32 toId)
+void sweepCampClaims(const std::unordered_set<uint32>& parties, const std::unordered_set<uint32>& solos)
 {
     auto& store = spotStore();
-    const auto it = store.claims.find(fromId);
-    if (it == store.claims.end())
-    {
-        return;
-    }
-    const auto claim = it->second;
-    store.claims.erase(it);
-    if (toId != 0)
-    {
-        store.claims[toId] = claim;
-    }
+    std::erase_if(store.partyClaims, [&](const auto& item) { return !parties.contains(item.first); });
+    std::erase_if(store.soloClaims, [&](const auto& item) { return !solos.contains(item.first); });
 }
 
 auto campSpotFree(const uint32 spotId, const uint32 selfId, const bool party) -> bool
@@ -1757,7 +1750,8 @@ auto campSpotFree(const uint32 spotId, const uint32 selfId, const bool party) ->
     {
         return false;
     }
-    const auto [solos, parties] = crowdOf(spotStore(), spotId, selfId);
+    const auto selfParty = party ? ownerPartyId(selfId) : 0;
+    const auto [solos, parties] = crowdOf(spotStore(), spotId, selfId, selfParty);
     if (party)
     {
         return parties == 0 && solos == 0;
