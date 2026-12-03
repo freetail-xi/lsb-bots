@@ -1119,15 +1119,16 @@ class BotModule : public CPPModule
         }
     }
 
-    // One interval. A later zone-in or time-server tick does not schedule a second.
-    void startTick(Scheduler* scheduler, const bool fromPlayer)
+    // One interval. A later zone-in does not schedule a second. The time-server tick does not
+    // start it: that path has no player session, and the scheduler is not read from layout.
+    void startTick(Scheduler* scheduler)
     {
         if (!enabled_ || tickToken_ || scheduler == nullptr)
         {
             return;
         }
         scheduler_ = scheduler;
-        ShowInfoFmt("bots: tick started {}", fromPlayer ? "(player zone-in)" : "(no player yet)");
+        ShowInfo("bots: tick started (player zone-in)");
         tickToken_.emplace(scheduler_->intervalOnMainThread(kLogicUpdateInterval,
                                                             [this]()
                                                             {
@@ -1155,7 +1156,13 @@ class BotModule : public CPPModule
         {
             return;
         }
-        startTick(PChar->PSession->scheduler, true);
+        startTick(PChar->PSession->scheduler);
+    }
+
+    // Records pushes while a panel GM command is in call(), so a reused packet address is not an old reply.
+    void OnPushPacket(CCharEntity* PChar, const std::unique_ptr<CBasicPacket>& packet) override
+    {
+        bots::notePanelPush(PChar, packet.get());
     }
 
     // A real player's party invite pulls the bot out of whatever party it's in, so the invite can land.

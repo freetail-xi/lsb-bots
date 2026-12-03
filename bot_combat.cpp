@@ -3161,6 +3161,7 @@ constexpr uint32                    kAskCureKey = 0xC0000;
 // every tick, so this remembers the first one. floor is the lowest HP percent since that ask. Damage
 // lowers it, so a cure is a rise from the bottom, not from the first sample. A point or two is regen.
 // Twenty seconds with no rise of 5 and wantsRest kneels anyway. Logout drops the row.
+// The cap drops the oldest clock, not the lowest char id.
 struct CureWait
 {
     timer::time_point since{};
@@ -3178,7 +3179,15 @@ void trackCureAsk(const CCharEntity* PChar, const timer::time_point tick)
     }
     if (cureWaits.size() >= 512 && !cureWaits.contains(PChar->id))
     {
-        cureWaits.erase(cureWaits.begin());
+        auto oldest = cureWaits.begin();
+        for (auto it = cureWaits.begin(); it != cureWaits.end(); ++it)
+        {
+            if (it->second.since < oldest->second.since)
+            {
+                oldest = it;
+            }
+        }
+        cureWaits.erase(oldest);
     }
     auto&      row = cureWaits[PChar->id];
     const auto hpp = PChar->GetHPP();
@@ -4526,6 +4535,14 @@ auto cureUnanswered(const CCharEntity* PChar) -> bool
     {
         return false;
     }
+    // Asks are renewed every tick while they are still waiting. A fight, zero TP, or a healer
+    // who has been gone stops them. The old since would already be past 20s when the wait
+    // resumes, and they would kneel on the first tick. A gap inside kAskLasts keeps the clock.
+    if (!askedForCure(PChar->id, timer::now()))
+    {
+        cureWaits.erase(PChar->id);
+        return false;
+    }
     const auto hpp = PChar->GetHPP();
     if (hpp < it->second.floor)
     {
@@ -4569,7 +4586,8 @@ auto wantsRest(const CBattleEntity* PMember) -> bool
     const bool healer  = healerBeside(PChar);
     const bool waiting = spelllessMelee(PChar) && lowHP && healer && !keepsTP;
     // Drop the clock once HP is back over the line. A healer that is missing for one tick must not
-    // restart the 20s, or a busy cure would be waited out forever.
+    // restart the 20s, or a busy cure would be waited out forever. An ask that has actually stopped
+    // (a fight, no TP) is not that one tick: cureUnanswered drops it, and the next ask starts over.
     if (!spelllessMelee(PChar) || !lowHP)
     {
         cureWaits.erase(PChar->id);

@@ -3202,7 +3202,13 @@ void noteRestBars(Bot& bot, CCharEntity* PChar, const bool fight)
     const bool gaveUp = !fight && spelllessMelee(PChar) && lowHP && healer && !keepsTP && cureUnanswered(PChar);
     const bool forHP  = !fight && lowHP && (keepsTP || !healer || gaveUp);
     const bool forMP  = fight || (lowMP && (caster || PChar->health.tp == 0 || !healer));
-    if (gaveUp)
+    // gaveUp is the HP sit. Low MP on that same kneel stays in the line: a spell-less mage with
+    // TP left would otherwise read as if they sat only because the cure never came.
+    if (gaveUp && lowMP)
+    {
+        ShowInfoFmt("bots: {} rests anyway, no cure in 20s (hp {}%, mp {}%)", PChar->getName(), PChar->GetHPP(), PChar->GetMPP());
+    }
+    else if (gaveUp)
     {
         ShowInfoFmt("bots: {} rests anyway, no cure in 20s (hp {}%)", PChar->getName(), PChar->GetHPP());
     }

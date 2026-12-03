@@ -4300,6 +4300,9 @@ inline auto panelPlayersOn() -> bool
 // query when no real player is online and this map has no row of its own to drop. The startup
 // line is logged on the first call that sees the switch on.
 void writePanelPlayers();
+
+// pushPacket during the panel command. A freed address reused for the reply is not an old packet.
+void notePanelPush(CCharEntity* PChar, const CBasicPacket* packet);
 auto sendPanelLine(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& text) -> bool;
 // True when deliverChat will send a line for this bot in the same tick. Chat packets are 200 ms apart.
 auto chatReplyDue(uint32 charId) -> bool;

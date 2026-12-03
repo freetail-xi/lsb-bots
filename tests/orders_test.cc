@@ -46,6 +46,29 @@ const Case kCorpus[] = {
     { "can anybody help me", false },
     { "someone help me with the quest", true },
     { "anyone help on the leech", true },
+    // Review: current-mob pleas stay attacks. A named hunt or quest does not.
+    { "help me kill it", false },
+    { "help me with this mob", false },
+    { "help me i need help", false },
+    { "help me, help on this one", false },
+    { "lfh2", false },
+    { "help me do'", false },
+    { "help me don't", false },
+    { "help me do'nt", false },
+    { "help!", false },
+    { "help me with the Ruby quest", true },
+    { "help me get to Jeuno", true },
+    // Ten more: case, fillers, a quest word, a digit glued on the front, a named "help on".
+    { "help me kill this one", false },
+    { "help me with it", false },
+    { "help me with this mob please", false },
+    { "HELP ME KILL IT", false },
+    { "help me, i need help now", false },
+    { "someone help me kill it", false },
+    { "help me with this quest", true },
+    { "help me with the nm", true },
+    { "help on the leech", true },
+    { "2lfh", false },
 };
 
 int main()
