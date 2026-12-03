@@ -104,6 +104,9 @@ xi.settings.bots =
     -- A missing weapon is still bought. false leaves those trips as they are. The Gobbiebag
     -- defer for that same band is not this switch.
     SOLO_FOCUS           = false,
+    -- Off does no work on the tick. On: one line when a solo bot engages, casts under level 20,
+    -- picks up an add, dies, or disengages. The test server turns this on.
+    SOLO_LOG             = false,
     -- Spread fresh level-1 logins across the three nations, and use both starter zones of each.
     -- false: logins, solo hunting, and the census are unchanged. FRESH_START forces this on.
     -- A nation already holding about a third of the online level-1 bots leaves the extras in the

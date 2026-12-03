@@ -186,6 +186,11 @@ auto moveSwapHeld(CCharEntity* PChar, const xi::ZoneId dest, const char* source)
     return true;
 }
 
+void clearMoveSwap(const uint32 charId)
+{
+    swapHolds.erase(charId);
+}
+
 // Save sites that refuse a write. A live loc.p goes through repairPosition, which logs the other line.
 void noteSavePosition(const std::string& name, const uint32 charId, const position_t& pos, const uint16 zone, const char* caller)
 {
@@ -2689,6 +2694,22 @@ auto linkBeside(CMobEntity* PMob) -> bool
     return false;
 }
 
+// Too Weak through Easy Prey, and never a linker. Decent Challenge only at full HP and full MP.
+// Even Match and above is how the Stone BLMs died: +1 is Tough at these levels.
+auto lowMagePrey(CCharEntity* PChar, CMobEntity* PMob) -> bool
+{
+    if (PChar == nullptr || PMob == nullptr || linkBeside(PMob))
+    {
+        return false;
+    }
+    const auto diff = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), PMob));
+    if (diff <= static_cast<uint8>(EMobDifficulty::EasyPrey))
+    {
+        return true;
+    }
+    return diff == static_cast<uint8>(EMobDifficulty::DecentChallenge) && PChar->GetHPP() >= 100 && (PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 100);
+}
+
 // Nearest open mob in hunt range that no other bot is already walking to. The snapshot is the claim check.
 // A spell-less mage takes a mob at or below its level, and not one with a linker standing beside it.
 auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
@@ -2706,10 +2727,11 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
         }
     }
 
-    const auto& snap   = crowdSnap(PChar, tick);
-    const int   level  = static_cast<int>(PChar->GetMLevel());
-    const bool  weak   = spelllessMelee(PChar);
-    const int   hiGap  = weak ? 0 : 1;
+    const auto& snap    = crowdSnap(PChar, tick);
+    const int   level   = static_cast<int>(PChar->GetMLevel());
+    const bool  weak    = spelllessMelee(PChar);
+    const bool  lowMage = PChar->PParty == nullptr && lowLevelMage(PChar);
+    const int   hiGap   = (weak || lowMage) ? 0 : 1;
     const float leeway = static_cast<float>(playerLeeway());
     // linkBeside walks the mob's party. Ask it of the nearest pick, then the next, not of every row.
     struct Candidate
@@ -2755,6 +2777,10 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
         {
             continue;
         }
+        if (lowMage && !lowMagePrey(PChar, cand.mob))
+        {
+            continue;
+        }
         best = cand.mob;
         break;
     }
@@ -2780,6 +2806,23 @@ auto huntFieldReady(const CCharEntity* PChar) -> bool
     if ((type & (static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon))) == 0)
     {
         return false;
+    }
+    if (PChar->PParty == nullptr && lowLevelMage(PChar))
+    {
+        if (PChar->GetHPP() < kRestHPP)
+        {
+            return false;
+        }
+        // Melee-only until it can pay for an opening cast and a second one. That fight uses the HP bar.
+        if (!lowMageOpening(PChar))
+        {
+            return true;
+        }
+        if (PChar->GetHPP() < kHuntHPP)
+        {
+            return false;
+        }
+        return PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 50;
     }
     const bool spellless = spelllessMelee(PChar);
     if (PChar->GetHPP() < (spellless ? kRestHPP : kHuntHPP))
@@ -2824,7 +2867,8 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
     // +1 is Tough at low levels (exp 220). A spell-less mage dies to that. At or below is Even Match.
     int       toughest = PChar->PParty != nullptr && withTrusts(PChar).size() >= 3 ? 3 : 1;
     const bool weak    = spelllessMelee(PChar);
-    if (weak)
+    const bool lowMage = PChar->PParty == nullptr && lowLevelMage(PChar);
+    if (weak || lowMage)
     {
         toughest = 0;
     }
@@ -2860,6 +2904,10 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
     for (const auto& row : near)
     {
         if (weak && linkBeside(row.mob))
+        {
+            continue;
+        }
+        if (lowMage && !lowMagePrey(PChar, row.mob))
         {
             continue;
         }
@@ -3114,8 +3162,10 @@ void noteRestBars(Bot& bot, CCharEntity* PChar, const bool fight)
     {
         return;
     }
-    const bool lowHP   = PChar->GetHPP() < kRestHPP;
-    const bool lowMP   = PChar->GetMaxMP() > 0 && PChar->GetMPP() <= restMpPct();
+    const bool soloMage = PChar->PParty == nullptr && lowLevelMage(PChar);
+    const bool opening  = soloMage && lowMageOpening(PChar);
+    const bool lowHP    = soloMage ? (opening ? PChar->GetHPP() < kHuntHPP : PChar->GetHPP() < kRestHPP) : PChar->GetHPP() < kRestHPP;
+    const bool lowMP    = soloMage ? (opening && PChar->GetMaxMP() > 0 && PChar->GetMPP() < 50) : (PChar->GetMaxMP() > 0 && PChar->GetMPP() <= restMpPct());
     const bool caster  = !spelllessMelee(PChar) && (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
     const bool keepsTP = signetWorks(PChar) || PChar->health.tp == 0;
     const bool healer  = healerBeside(PChar);
@@ -3284,7 +3334,8 @@ auto restInFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEnt
 
     const auto job = PChar->GetMJob();
     // Nothing to cast: do not disengage and sit for MP in front of the mob. Melee stays up and swings.
-    if (spelllessMelee(PChar) || (!isCaster(job) && job != xi::Job::RDM) || PChar->PPet != nullptr || PChar->GetMaxMP() == 0 || PTarget == nullptr)
+    if (spelllessMelee(PChar) || (PChar->PParty == nullptr && lowLevelMage(PChar)) || (!isCaster(job) && job != xi::Job::RDM) || PChar->PPet != nullptr ||
+        PChar->GetMaxMP() == 0 || PTarget == nullptr)
     {
         return false;
     }
@@ -5634,7 +5685,12 @@ auto soloGaps(const CCharEntity* PChar) -> std::pair<int, int>
     }
     auto gaps = soloGaps(PChar != nullptr ? PChar->GetMJob() : xi::Job::NONE);
     // Easy prey is the levels under the bot. +1 is Tough and is what killed the spell-less BLMs.
-    if (spelllessMelee(PChar))
+    // A low mage's Decent Challenge is a level under it (gap -1). Even Match stays off the camp list.
+    if (PChar != nullptr && PChar->PParty == nullptr && lowLevelMage(PChar))
+    {
+        gaps.second = std::min(gaps.second, -1);
+    }
+    else if (spelllessMelee(PChar))
     {
         gaps.second = std::min(gaps.second, 0);
     }
@@ -15587,7 +15643,130 @@ auto inviteWeapon(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     return InviteWeapon::Accept;
 }
 
+auto conLabel(const EMobDifficulty diff) -> const char*
+{
+    switch (diff)
+    {
+        case EMobDifficulty::TooWeak:
+            return "Too Weak";
+        case EMobDifficulty::IncrediblyEasyPrey:
+            return "Incredibly Easy Prey";
+        case EMobDifficulty::EasyPrey:
+            return "Easy Prey";
+        case EMobDifficulty::DecentChallenge:
+            return "Decent Challenge";
+        case EMobDifficulty::EvenMatch:
+            return "Even Match";
+        case EMobDifficulty::Tough:
+            return "Tough";
+        case EMobDifficulty::VeryTough:
+            return "Very Tough";
+        case EMobDifficulty::IncrediblyTough:
+            return "Incredibly Tough";
+        default:
+            return "Unknown";
+    }
+}
+
+void clearSoloFight(Bot& bot)
+{
+    bot.soloMob = 0;
+    bot.soloMobName.clear();
+    bot.soloMobLv   = 0;
+    bot.soloHp      = 0;
+    bot.soloMp      = 0;
+    bot.soloCasts   = 0;
+    bot.soloAdd     = 0;
+    bot.soloAt      = {};
+}
+
+void noteSoloDisengage(Bot& bot)
+{
+    if (bot.soloMob == 0)
+    {
+        return;
+    }
+    ShowInfoFmt("bots: {} disengages {}", bot.name, bot.soloMobName);
+    clearSoloFight(bot);
+}
+
 } // namespace
+
+void noteSoloDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!soloLogOn() || PChar == nullptr || PChar->PParty != nullptr)
+    {
+        clearSoloFight(bot);
+        return;
+    }
+    if (bot.soloMob == 0 && PChar->loc.zone != nullptr)
+    {
+        snapshotHot(PChar->loc.zone, [&](CMobEntity* PMob)
+                     {
+                         if (bot.soloMob != 0 || PMob == nullptr || PMob->PAI == nullptr || PMob->GetBattleTarget() != PChar)
+                         {
+                             return;
+                         }
+                         bot.soloMob     = PMob->id;
+                         bot.soloMobName = prettyName(PMob->getName());
+                         bot.soloMobLv   = PMob->GetMLevel();
+                         bot.soloHp      = PChar->GetHPP();
+                         bot.soloMp      = PChar->GetMPP();
+                         bot.soloAt      = tick;
+                     });
+    }
+    if (bot.soloMob == 0)
+    {
+        return;
+    }
+    const auto secs = bot.soloAt == timer::time_point{} ? 0 : std::chrono::duration_cast<std::chrono::seconds>(tick - bot.soloAt).count();
+    ShowInfoFmt("bots: {} dies to {} lv {} after {} s, engaged at hp {}% mp {}%, casts {}", bot.name, bot.soloMobName, bot.soloMobLv, secs, bot.soloHp, bot.soloMp,
+                bot.soloCasts);
+    clearSoloFight(bot);
+}
+
+void noteSoloFight(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick)
+{
+    if (!soloLogOn())
+    {
+        return;
+    }
+    if (PChar == nullptr || PChar->PParty != nullptr || PTarget == nullptr || PTarget->objtype != TYPE_MOB)
+    {
+        if (PChar != nullptr && PChar->PAI != nullptr && !PChar->isDead())
+        {
+            noteSoloDisengage(bot);
+        }
+        return;
+    }
+    if (bot.soloMob != PTarget->id)
+    {
+        noteSoloDisengage(bot);
+        bot.soloMob     = PTarget->id;
+        bot.soloMobName = prettyName(PTarget->getName());
+        bot.soloMobLv   = PTarget->GetMLevel();
+        bot.soloHp      = PChar->GetHPP();
+        bot.soloMp      = PChar->GetMPP();
+        bot.soloCasts   = 0;
+        bot.soloAdd     = 0;
+        bot.soloAt      = tick;
+        const auto diff = charutils::CheckMob(PChar->GetMLevel(), PTarget);
+        ShowInfoFmt("bots: {} engages {} (lv {}, {}) hp {}% mp {}%", bot.name, bot.soloMobName, bot.soloMobLv, conLabel(diff), bot.soloHp, bot.soloMp);
+    }
+    if (bot.soloAdd != 0 || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    snapshotHot(PChar->loc.zone, [&](CMobEntity* PMob)
+                 {
+                     if (bot.soloAdd != 0 || PMob == nullptr || PMob->id == bot.soloMob || PMob->PAI == nullptr || PMob->GetBattleTarget() != PChar)
+                     {
+                         return;
+                     }
+                     bot.soloAdd = PMob->id;
+                     ShowInfoFmt("bots: {} gets an add: {}", bot.name, prettyName(PMob->getName()));
+                 });
+}
 
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
 {
@@ -15919,6 +16098,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (!bot.deathNoted)
             {
                 bot.deathNoted = true;
+                noteSoloDeath(bot, PChar, tick);
                 noteEvent(bot, fmt::format("died in {}", prettyName(PChar->loc.zone->getName())));
             }
         }
@@ -16471,8 +16651,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }();
         if (bot.shop && bot.shop->partyTown && !idle)
         {
-            ShowInfoFmt("bots: {} stops shopping: party is moving", bot.name);
-            releaseShop(bot);
+            noteShopStop(bot, "party is moving");
         }
         else if (idle && PChar->InvitePending.entity.UniqueNo == 0 && !joinRequest)
         {
@@ -17029,6 +17208,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     if (idleNow && !struck && bot.focusTarget == 0 && !company.player && PChar->PParty == nullptr && recIdle == nullptr && !bot.egFarm && !bot.zoneLoopDrop && !huntHelpActive(bot.charId))
     {
         tickprof::Span standSpan(tickprof::Part::ChkStand);
+        if (bot.shop && onShopTrip(bot, packets, PChar, tick))
+        {
+            return;
+        }
         if (!(endgameBot(bot) && (missionsOn() || hourglassOn() || playerBagsOn() || playerJobsOn())))
         {
             standIdle();
@@ -17206,10 +17389,40 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         dropMissionTrip(bot);
     }
+    // The first spell owns this tick. A nation mission or the small-purse farm runs after the scroll
+    // walk has started, or after the buy cannot start. Sevond and Mimimaka lost the walk to those.
+    // A kneel finishes first. A weapon trip already set is left for the walker further down: dropping
+    // it here rebuilt the same trip every tick, because rest() returns before that walker.
+    bool holdMission = false;
+    if (ownMove && PChar->PParty == nullptr && !bot.citizen && knowsNoSpells(PChar) && coreSpellMissing(bot, PChar, tick))
+    {
+        const bool kneeling = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
+        const bool resting  = kneeling || wantsRest(PChar);
+        if (!resting && !bot.shop && !bot.mission && !PChar->isInEvent())
+        {
+            shopSmallPurse(bot, PChar, tick);
+        }
+        if (bot.shop && coreShopTrip(bot))
+        {
+            holdMission = true;
+            if (bot.shop->started || !resting)
+            {
+                clearMoveSwap(PChar->id);
+                if (onShopTrip(bot, packets, PChar, tick))
+                {
+                    return;
+                }
+            }
+        }
+        else if (resting && !bot.shop)
+        {
+            holdMission = true;
+        }
+    }
     // A steered bot whose appetite gate is closed used to skip onMission entirely, so a nation
     // trip already in bot.mission was never dropped and pursueGoalJob would not change jobs.
     // An in-flight trip is cleared here. The gate still refuses to start a new one.
-    if (ownMove && bot.bagSeek == 0 && !(bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb)))
+    if (!holdMission && ownMove && bot.bagSeek == 0 && !(bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb)))
     {
         if (!goalMissionRuns(bot))
         {
@@ -17615,6 +17828,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             bot.bagSeek == 0 && !citizenTripActive(bot.charId) && !bot.toStarter && !routeNamed(bot.charId, "starter") &&
             !walkFight && !partyFight(PChar, PTarget) && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
         {
+            if (bot.shop && onShopTrip(bot, packets, PChar, tick))
+            {
+                return;
+            }
             standIdle();
             return;
         }
@@ -18043,7 +18260,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.orderedFocus = 0;
     }
     const bool orderedAttack = bot.orderedFocus != 0;
-    if (PTarget != nullptr && spelllessMelee(PChar) && PChar->GetHPP() < kRestHPP && !orderedAttack && PChar->PAI != nullptr && !PChar->PAI->IsEngaged() &&
+    const bool dropForRest   = (spelllessMelee(PChar) && PChar->GetHPP() < kRestHPP) || lowMageNeedsRest(PChar);
+    if (PTarget != nullptr && dropForRest && !orderedAttack && PChar->PAI != nullptr && !PChar->PAI->IsEngaged() &&
         PTarget->GetBattleTarget() != PChar && bot.focusTarget == PTarget->id && !partyFight(PChar, PTarget))
     {
         bot.focusTarget = 0;
@@ -18065,6 +18283,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
         }
         bot.foughtAt = tick;
+        noteSoloFight(bot, PChar, PTarget, tick);
 
         if (restInFight(bot, packets, PChar, PTarget))
         {
@@ -18139,6 +18358,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 PChar->PAI->PathFind->LookAt(PTarget->loc.p);
             }
         }
+        // A low mage stands in and swings. Caster range with auto-attack off never brought the mob under 95%,
+        // so the nuke never fired and the BLM died on the first pull.
+        else if (PChar->PParty == nullptr && lowLevelMage(PChar))
+        {
+            fight(bot, packets, PChar, PTarget, tick);
+        }
         // No party: a geomancer or a white mage stands in with the club, the way a solo player does. In a party
         // each keeps caster range. Gilion (WHM 5) cast Dia and healed but never swung.
         else if ((isCaster(PChar->GetMJob()) && !knowsNoSpells(PChar) && !((PChar->GetMJob() == xi::Job::GEO || PChar->GetMJob() == xi::Job::WHM) && PChar->PParty == nullptr)) ||
@@ -18165,6 +18390,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         act(bot, packets, PTarget, false, tick);
         return;
     }
+
+    noteSoloFight(bot, PChar, nullptr, tick);
 
     if (PChar->PAI->IsEngaged())
     {
@@ -18560,10 +18787,6 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         const bool purseWeaponOnly = underFocus && mainWeaponReady(PChar) && !coreSpellMissing(bot, PChar, tick);
         if (smallPurseOn() && PChar->PParty == nullptr && !bot.citizen && !purseWeaponOnly && shopSmallPurse(bot, PChar, tick))
         {
-            if (bot.activity != Activity::None)
-            {
-                stopActivity(bot, tick, "small purse");
-            }
             if (bot.shop && onShopTrip(bot, packets, PChar, tick))
             {
                 return;

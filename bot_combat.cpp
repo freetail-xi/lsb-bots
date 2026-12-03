@@ -967,6 +967,7 @@ auto tryCast(Bot& bot, PacketSystem& packets, const SpellID id, CBattleEntity* P
         claimCast(PChar, PTarget->id, claimFamily, claimFor, tick);
     }
     castSpell(bot, packets, id, PTarget);
+    noteSoloCast(bot, PChar, PSpell, PTarget);
     return true;
 }
 
@@ -4204,6 +4205,200 @@ auto spelllessMelee(const CCharEntity* PChar) -> bool
     return isCaster(job) || job == xi::Job::RDM;
 }
 
+namespace
+{
+
+// Damaging spells this job can cast right now. Stops at 3: the low-mage rule only cares about two or fewer.
+// Level is part of the key, so a level-up does not reuse the old count.
+auto offensiveSpellCount(const CCharEntity* PChar) -> int
+{
+    struct Row
+    {
+        uint8                                             job{};
+        uint8                                             mlv{};
+        std::array<uint8, xi::bitset<1024>::storage_size> spells{};
+        int                                               count{};
+    };
+    static thread_local std::unordered_map<uint32, Row> memo;
+    const auto                                          jobU = static_cast<uint8>(PChar->GetMJob());
+    const auto                                          mlv  = PChar->GetMLevel();
+    if (const auto it = memo.find(PChar->id); it != memo.end())
+    {
+        const auto& row = it->second;
+        if (row.job == jobU && row.mlv == mlv && row.spells == PChar->m_SpellList.data)
+        {
+            return row.count;
+        }
+    }
+
+    int count = 0;
+    if (!PChar->m_SpellList.none())
+    {
+        const auto job = PChar->GetMJob();
+        for (uint16 id = 1; id < MAX_SPELL_ID && count <= 2; ++id)
+        {
+            if (!PChar->m_SpellList.test(id))
+            {
+                continue;
+            }
+            auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
+            if (PSpell == nullptr || !PSpell->dealsDamage() || PSpell->getSpellGroup() == SPELLGROUP_TRUST)
+            {
+                continue;
+            }
+            const auto need = PSpell->getJob(job);
+            if (need > 0 && need <= mlv)
+            {
+                ++count;
+            }
+        }
+    }
+    if (memo.size() >= 4096 && !memo.contains(PChar->id))
+    {
+        memo.clear();
+    }
+    memo.insert_or_assign(PChar->id, Row{ jobU, mlv, PChar->m_SpellList.data, count });
+    return count;
+}
+
+auto jobCanCast(const CCharEntity* PChar, CSpell* PSpell) -> bool
+{
+    if (PChar == nullptr || PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST)
+    {
+        return false;
+    }
+    // Job level is not enough. Water is also BLM 5, and a mage who only learned Stone must not open with it.
+    const auto id = static_cast<uint16>(PSpell->getID());
+    if (id == 0 || id >= MAX_SPELL_ID || !PChar->m_SpellList.test(id))
+    {
+        return false;
+    }
+    const auto need = PSpell->getJob(PChar->GetMJob());
+    return need > 0 && need <= PChar->GetMLevel();
+}
+
+// WHM opens with Dia or Banish. BLM and RDM open with the strongest nuke they can pay for twice,
+// or once when the mob is nearly dead.
+auto openingSpell(const CCharEntity* PChar) -> CSpell*
+{
+    if (PChar == nullptr)
+    {
+        return nullptr;
+    }
+    if (PChar->GetMJob() == xi::Job::WHM)
+    {
+        for (const auto id : { SpellID::Dia_II, SpellID::Dia, SpellID::Banish_II, SpellID::Banish, SpellID::Banishga })
+        {
+            auto* PSpell = spell::GetSpell(id);
+            if (jobCanCast(PChar, PSpell))
+            {
+                return PSpell;
+            }
+        }
+        return nullptr;
+    }
+    for (const auto id : kNukes)
+    {
+        auto* PSpell = spell::GetSpell(id);
+        if (jobCanCast(PChar, PSpell))
+        {
+            return PSpell;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+// A mage who already has a spell, still learning the first few. The spell-less path is the other one.
+auto lowLevelMage(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || knowsNoSpells(PChar))
+    {
+        return false;
+    }
+    const auto job = PChar->GetMJob();
+    if (job != xi::Job::WHM && job != xi::Job::BLM && job != xi::Job::RDM)
+    {
+        return false;
+    }
+    if (PChar->GetMLevel() < 10)
+    {
+        return true;
+    }
+    return offensiveSpellCount(PChar) <= 2;
+}
+
+auto lowMageOpening(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty != nullptr || !lowLevelMage(PChar))
+    {
+        return false;
+    }
+    const auto* PSpell = openingSpell(PChar);
+    if (PSpell == nullptr)
+    {
+        return false;
+    }
+    const auto cost = static_cast<int32>(PSpell->getMPCost());
+    return cost > 0 && PChar->health.mp >= cost * 2;
+}
+
+auto lowMageNeedsRest(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty != nullptr || !lowLevelMage(PChar))
+    {
+        return false;
+    }
+    if (lowMageOpening(PChar))
+    {
+        return PChar->GetHPP() < kHuntHPP || (PChar->GetMaxMP() > 0 && PChar->GetMPP() < 50);
+    }
+    return PChar->GetHPP() < kRestHPP;
+}
+
+auto lowMageCast(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::time_point tick) -> bool
+{
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PTarget == nullptr || PChar->PParty != nullptr || !lowLevelMage(PChar))
+    {
+        return false;
+    }
+    auto* PSpell = openingSpell(PChar);
+    if (PSpell == nullptr)
+    {
+        return false;
+    }
+    const auto cost = static_cast<int32>(PSpell->getMPCost());
+    if (cost <= 0 || PChar->health.mp < cost)
+    {
+        return false;
+    }
+    // A second cast still in the pool, or the mob is low enough that this one finishes it.
+    if (PChar->health.mp < cost * 2 && PTarget->GetHPP() > 30)
+    {
+        return false;
+    }
+    return tryCast(bot, packets, static_cast<SpellID>(PSpell->getID()), PTarget, std::chrono::seconds(6), tick);
+}
+
+void noteSoloCast(Bot& bot, CCharEntity* PChar, CSpell* PSpell, CBattleEntity* PTarget)
+{
+    if (!soloLogOn() || PChar == nullptr || PSpell == nullptr || PTarget == nullptr || PChar->PParty != nullptr || PChar->GetMLevel() >= 20)
+    {
+        return;
+    }
+    if (bot.soloMob != 0 && bot.soloCasts < 255)
+    {
+        ++bot.soloCasts;
+    }
+    const auto cost  = static_cast<int32>(PSpell->getMPCost());
+    const auto after = std::max<int32>(0, PChar->health.mp - cost);
+    const auto maxMp = PChar->GetMaxMP();
+    const auto pct   = maxMp > 0 ? static_cast<int>(after * 100 / maxMp) : 0;
+    ShowInfoFmt("bots: {} casts {} on {} mp after {}%", bot.name, PSpell->getName(), prettyName(PTarget->getName()), pct);
+}
+
 auto isCaster(const Job job) -> bool
 {
     switch (job)
@@ -4243,6 +4438,15 @@ auto wantsRest(const CBattleEntity* PMember) -> bool
 {
     const auto* PChar = dynamic_cast<const CCharEntity*>(PMember);
     if (PChar == nullptr)
+    {
+        return false;
+    }
+    // A solo low mage kneels under the bar its next fight uses, then rest() keeps it down until both are full.
+    if (lowMageNeedsRest(PChar))
+    {
+        return true;
+    }
+    if (PChar->PParty == nullptr && lowLevelMage(PChar))
     {
         return false;
     }
@@ -4526,6 +4730,10 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             {
                 return false;
             }
+            if (PChar->PParty == nullptr && lowLevelMage(PChar))
+            {
+                return lowMageCast(bot, packets, PTarget, tick);
+            }
             return debuff(bot, packets, PTarget, tick) || (PChar->GetMPP() > 50 && nuke(bot, packets, PTarget, std::chrono::seconds(15), tick));
         case Job::BRD:
             return elegy(bot, packets, PTarget, tick);
@@ -4534,6 +4742,10 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             if (cureOwed(PChar, cureLine(PChar, kWhmCureHPP), tick))
             {
                 return false;
+            }
+            if (PChar->PParty == nullptr && lowLevelMage(PChar))
+            {
+                return lowMageCast(bot, packets, PTarget, tick);
             }
             if (enfeeble(bot, packets, PTarget, StatusEffect::Dia, { SpellID::Dia_II, SpellID::Dia }, tick))
             {
@@ -4564,6 +4776,10 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             return nuke(bot, packets, PTarget, std::chrono::seconds(6), tick);
         }
         case Job::BLM:
+            if (PChar->PParty == nullptr && lowLevelMage(PChar))
+            {
+                return lowMageCast(bot, packets, PTarget, tick);
+            }
             return nuke(bot, packets, PTarget, std::chrono::seconds(6), tick);
         case Job::BLU:
         {

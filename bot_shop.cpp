@@ -34,6 +34,7 @@
 #include "map/spell.h"
 #include "map/packet_system.h"
 #include "map/packets/c2s/0x01a_action.h"
+#include "map/packets/entity_update.h"
 #include "map/packets/c2s/0x05b_eventend.h"
 #include "map/packets/s2c/0x052_eventucoff.h"
 #include "map/packets/c2s/0x083_shop_buy.h"
@@ -1315,10 +1316,16 @@ void releaseShop(Bot& bot)
     // Any later trip that ends without buying that scroll drops the earmark.
     const bool fundMet = bot.shop && bot.shop->selling && bot.shop->fundGil != 0 && bot.coreFundItem != 0 && bot.coreFund == bot.shop->fundGil &&
                          bot.coreFundItem == bot.shop->fundItem;
+    const bool started = bot.shop && bot.shop->started;
+    if (started && bot.shop && !bot.shop->stopLogged)
+    {
+        ShowInfoFmt("bots: {} stops shopping: stopped", bot.name);
+    }
     endFreeRoute(bot.charId, "shop");
     // A fund sell that covered the scroll is not a dry trip, even when the purse was already there and nothing sold.
     // The buy starts on the next tick. Any other early trip that spent nothing waits.
-    if (bot.shop && bot.shop->earlyBuy && bot.shop->spent == 0 && bot.shop->earned == 0 && !fundMet)
+    // A trip that never walked does not wait: the decision was not a trip.
+    if (started && bot.shop && bot.shop->earlyBuy && bot.shop->spent == 0 && bot.shop->earned == 0 && !fundMet)
     {
         waitEarly(bot, timer::now(), std::chrono::minutes(5));
     }
@@ -1331,6 +1338,31 @@ void releaseShop(Bot& bot)
     {
         clearCoreFund(bot);
     }
+}
+
+// The walk, the zone change, or standing at the NPC. The decision in shopForSupplies is not this.
+void noteShopStart(Bot& bot, const timer::time_point tick)
+{
+    if (!bot.shop || bot.shop->started)
+    {
+        return;
+    }
+    bot.shop->started = true;
+    ShowInfoFmt("bots: {} goes shopping at {} in {}", bot.name, prettyName(bot.shop->npcName), zoneLabel(bot.shop->zone));
+    if ((bot.shop->earlyBuy || bot.shop->smallPurse) && bot.activity != Activity::None)
+    {
+        stopActivity(bot, tick, "small purse");
+    }
+}
+
+void noteShopStop(Bot& bot, const char* why)
+{
+    if (bot.shop && bot.shop->started && !bot.shop->stopLogged)
+    {
+        ShowInfoFmt("bots: {} stops shopping: {}", bot.name, why != nullptr ? why : "stopped");
+        bot.shop->stopLogged = true;
+    }
+    releaseShop(bot);
 }
 
 // LoadChar rebuilds gil from the row. A buy whose row matched memory can still come back at the old amount
@@ -1641,7 +1673,6 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
         noteNoGil(bot);
         return false;
     }
-    ShowInfoFmt("bots: {} goes shopping at {} in {}", bot.name, prettyName(trip.npcName), zoneLabel(trip.zone));
     return true;
 }
 
@@ -3018,7 +3049,6 @@ auto fundCoreSell(Bot& bot, CCharEntity* PChar, const uint32 need, const uint16 
     {
         bot.shop->partyTown = true;
     }
-    ShowInfoFmt("bots: {} goes shopping at {} in {}", bot.name, prettyName(bot.shop->npcName), zoneLabel(bot.shop->zone));
     return true;
 }
 
@@ -3627,6 +3657,45 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
     return shopForSupplies(bot, PChar, wants, unsold, false, false, false, false, atLeast);
 }
 
+// Inside the mart. kShopNear (5.5) is still at the doorway: the door is about 8 yalms from her counter.
+constexpr float kRegineNear = 4.0f;
+
+void noteRegine(Bot& bot, const uint8 code, const char* step, const int eventId, const int option, const uint32 npcId, const float dist)
+{
+    if (!soloLogOn() || step == nullptr)
+    {
+        return;
+    }
+    if (bot.shop && bot.shop->regineLog == code)
+    {
+        return;
+    }
+    if (bot.shop)
+    {
+        bot.shop->regineLog = code;
+    }
+    ShowInfoFmt("bots: {} regine {} event {} option {} npc {} dist {:.1f}", bot.name, step, eventId, option, npcId, dist);
+}
+
+// The named NPC, spawned, and not the door that shares the room. The door's script name is _6g5.
+auto regineLive(CCharEntity* PChar) -> CNpcEntity*
+{
+    if (PChar == nullptr)
+    {
+        return nullptr;
+    }
+    auto* npc = findNpc(PChar, "Regine");
+    if (npc == nullptr || npc->PAI == nullptr || !npc->PAI->IsSpawned() || npc->status != xi::Status::Normal)
+    {
+        return nullptr;
+    }
+    if (npc->look.size == static_cast<uint16>(MODEL_DOOR) || npc->packetName.rfind("Door", 0) == 0 || npc->getName() != "Regine")
+    {
+        return nullptr;
+    }
+    return npc;
+}
+
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (!bot.shop)
@@ -3651,14 +3720,12 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         {
             why = "died";
         }
-        ShowInfoFmt("bots: {} stops shopping: {}", bot.name, why);
-        releaseShop(bot);
+        noteShopStop(bot, why);
         return false;
     }
     if (tick >= bot.shop->until)
     {
-        ShowInfoFmt("bots: {} stops shopping: too long", bot.name);
-        releaseShop(bot);
+        noteShopStop(bot, "too long");
         return false;
     }
     if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
@@ -3679,15 +3746,22 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         if (PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
         {
+            if (coreShopTrip(bot))
+            {
+                clearMoveSwap(PChar->id);
+            }
             if (moveFreeOn())
             {
                 const auto step = routeFree(PChar, trip.zone, trip.spot, "shop", tick, &bot, &packets);
                 if (step == RouteMove::Failed)
                 {
-                    ShowInfoFmt("bots: {} stops shopping: no path", bot.name);
-                    releaseShop(bot);
+                    noteShopStop(bot, "no path");
                     bot.shopCrossAfter = tick + std::chrono::minutes(3);
                     return false;
+                }
+                if (step == RouteMove::Moving || step == RouteMove::Zoning || step == RouteMove::Arrived)
+                {
+                    noteShopStart(bot, tick);
                 }
                 if (step != RouteMove::Arrived)
                 {
@@ -3696,7 +3770,10 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             }
             else
             {
-                travel(PChar, trip.zone, trip.spot, "shop");
+                if (travel(PChar, trip.zone, trip.spot, "shop") == TravelResult::Moved)
+                {
+                    noteShopStart(bot, tick);
+                }
                 return true;
             }
         }
@@ -3719,10 +3796,13 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         PNpc = nullptr;
     }
-    const auto at = PNpc != nullptr ? PNpc->loc.p : trip.spot;
-    if (distance(PChar->loc.p, at) > kShopNear)
+    const bool  regine = trip.npcName == "Regine";
+    const float near   = regine ? kRegineNear : kShopNear;
+    const auto  at     = PNpc != nullptr ? PNpc->loc.p : trip.spot;
+    if (distance(PChar->loc.p, at) > near)
     {
-        walkTo(PChar, at, 4.0f, tick, trip.npcName.empty() ? "a shop" : trip.npcName.c_str(), &bot, &packets);
+        walkTo(PChar, at, regine ? kRegineNear : 4.0f, tick, trip.npcName.empty() ? "a shop" : trip.npcName.c_str(), &bot, &packets);
+        noteShopStart(bot, tick);
         return true;
     }
     if (PNpc == nullptr)
@@ -3732,6 +3812,47 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         releaseShop(bot);
         return false;
     }
+    noteShopStart(bot, tick);
+    if (regine)
+    {
+        const auto dist = distance(PChar->loc.p, PNpc->loc.p);
+        if (bot.doorWait != 0 || PChar->status != xi::Status::Normal)
+        {
+            noteRegine(bot, 1, "door", -1, -1, bot.doorWait, dist);
+            return true;
+        }
+        auto* live = regineLive(PChar);
+        if (live == nullptr || live->id != PNpc->id || PNpc->look.size == static_cast<uint16>(MODEL_DOOR))
+        {
+            noteRegine(bot, 2, "no npc", -1, -1, PNpc->id, dist);
+            if (live != nullptr)
+            {
+                trip.npcId     = live->id;
+                trip.npcTargid = live->targid;
+                walkTo(PChar, live->loc.p, kRegineNear, tick, "Regine", &bot, &packets);
+                return true;
+            }
+            // Not the door, and not Regine. One miss used to spin until the 90 minute cap.
+            if (trip.menuTalked == timer::time_point{})
+            {
+                trip.menuTalked = tick;
+            }
+            if (tick >= trip.menuTalked + std::chrono::seconds(10))
+            {
+                noteRegine(bot, 10, "give up", -1, -1, PNpc->id, dist);
+                noteShopStop(bot, "menu");
+                return false;
+            }
+            return true;
+        }
+        PNpc = live;
+        if (distance(PChar->loc.p, PNpc->loc.p) > kRegineNear)
+        {
+            noteRegine(bot, 3, "walk", -1, -1, PNpc->id, distance(PChar->loc.p, PNpc->loc.p));
+            walkTo(PChar, PNpc->loc.p, kRegineNear, tick, "Regine", &bot, &packets);
+            return true;
+        }
+    }
     PChar->PAI->PathFind->Clear();
     PChar->PAI->PathFind->LookAt(PNpc->loc.p);
     if (bot.sitting)
@@ -3739,32 +3860,34 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         setSitting(bot, packets, false);
         return true;
     }
-    const bool regine = trip.npcName == "Regine";
     if (PChar->isInEvent())
     {
         const auto eventId = PChar->currentEvent != nullptr ? PChar->currentEvent->eventId : 0;
         if (regine)
         {
+            const auto dist = distance(PChar->loc.p, PNpc->loc.p);
             // Option 0 or 1 opens the page. Option 2 would accept Flyers for Regine, so it is never sent.
             if (eventId == 510 && trip.phase < 2)
             {
-                endEvent(bot, packets, PChar, regineOption(trip));
+                const auto opt = static_cast<int>(regineOption(trip));
+                endEvent(bot, packets, PChar, static_cast<uint32>(opt));
                 trip.opened = true;
                 trip.phase  = 2;
+                noteRegine(bot, 4, "option", eventId, opt, PNpc->id, dist);
                 return true;
             }
             // csid 603 completes Flyers on every option. Abort only that one, the same way stopShopTrip does.
             if (eventId == 603)
             {
+                noteRegine(bot, 5, "flyers", eventId, -1, PNpc->id, dist);
                 abortOpenEvent(PChar);
-                ShowInfoFmt("bots: {} stops shopping: menu", bot.name);
-                releaseShop(bot);
+                noteShopStop(bot, "menu");
                 return false;
             }
             // Any other event that opened on the way, including a 510 page that stayed open. Don't abort it
             // and don't send an option. The trip is over; the usual event path finishes the cutscene.
-            ShowInfoFmt("bots: {} stops shopping: menu", bot.name);
-            releaseShop(bot);
+            noteRegine(bot, 6, "other", eventId, -1, PNpc->id, dist);
+            noteShopStop(bot, "menu");
             return false;
         }
         endEvent(bot, packets, PChar);
@@ -3772,16 +3895,29 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     if (!trip.opened)
     {
-        // Talk is what fills a direct shop. Regine only starts event 510; the page option is the next tick.
+        // Talk is what fills a direct shop. Regine's packet is handled before this returns, so event 510
+        // is already current when the talk landed.
+        const auto dist = distance(PChar->loc.p, PNpc->loc.p);
         sendTalk(bot, packets, PNpc);
         trip.opened = true;
         trip.phase  = 1;
         if (regine)
         {
+            const int ev = PChar->isInEvent() && PChar->currentEvent != nullptr ? PChar->currentEvent->eventId : -1;
+            noteRegine(bot, 7, "talk", ev, -1, PNpc->id, dist);
+            if (ev == 510)
+            {
+                const auto opt = static_cast<int>(regineOption(trip));
+                endEvent(bot, packets, PChar, static_cast<uint32>(opt));
+                trip.phase = 2;
+                noteRegine(bot, 4, "option", ev, opt, PNpc->id, dist);
+                return true;
+            }
             trip.menuTalked  = tick;
             trip.menuRetried = false;
+            return true;
         }
-        if (!regine && PChar->isInEvent())
+        if (PChar->isInEvent())
         {
             endEvent(bot, packets, PChar);
         }
@@ -3789,13 +3925,22 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     if (regine && trip.phase < 2)
     {
-        // The talk did not open event 510. One more talk after 5 s, then the trip stops.
+        const auto dist = distance(PChar->loc.p, PNpc->loc.p);
+        // Drifted back to the door. Walk in again. That is not the retry.
+        if (dist > kRegineNear)
+        {
+            noteRegine(bot, 3, "walk", -1, -1, PNpc->id, dist);
+            walkTo(PChar, PNpc->loc.p, kRegineNear, tick, "Regine", &bot, &packets);
+            return true;
+        }
         if (trip.menuTalked == timer::time_point{})
         {
             trip.menuTalked = tick;
         }
         if (tick < trip.menuTalked + std::chrono::seconds(5))
         {
+            const int ev = PChar->isInEvent() && PChar->currentEvent != nullptr ? PChar->currentEvent->eventId : -1;
+            noteRegine(bot, 8, "wait", ev, -1, PNpc->id, dist);
             return true;
         }
         if (!trip.menuRetried)
@@ -3803,10 +3948,19 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             sendTalk(bot, packets, PNpc);
             trip.menuRetried = true;
             trip.menuTalked  = tick;
+            const int ev = PChar->isInEvent() && PChar->currentEvent != nullptr ? PChar->currentEvent->eventId : -1;
+            noteRegine(bot, 9, "retry", ev, -1, PNpc->id, dist);
+            if (ev == 510)
+            {
+                const auto opt = static_cast<int>(regineOption(trip));
+                endEvent(bot, packets, PChar, static_cast<uint32>(opt));
+                trip.phase = 2;
+                noteRegine(bot, 4, "option", ev, opt, PNpc->id, dist);
+            }
             return true;
         }
-        ShowInfoFmt("bots: {} stops shopping: menu", bot.name);
-        releaseShop(bot);
+        noteRegine(bot, 10, "give up", -1, -1, PNpc->id, dist);
+        noteShopStop(bot, "menu");
         return false;
     }
     if (trip.selling)
@@ -3840,8 +3994,7 @@ void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const cha
         }
         PChar->guildShopNpc_.clean();
     }
-    ShowInfoFmt("bots: {} stops shopping: {}", bot.name, reason != nullptr ? reason : "stopped");
-    releaseShop(bot);
+    noteShopStop(bot, reason != nullptr ? reason : "stopped");
 }
 
 auto bazaarCanReach(const Bot& bot, CCharEntity* PChar) -> bool;
@@ -4018,7 +4171,6 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         bot.shopCrossAfter = tick + std::chrono::minutes(3);
         return false;
     }
-    ShowInfoFmt("bots: {} goes shopping at {} in {}", bot.name, prettyName(bot.shop->npcName), zoneLabel(bot.shop->zone));
     return true;
 }
 
