@@ -18078,6 +18078,7 @@ struct FleeTry
     timer::time_point started{};
     position_t        from{};
     bool              spent{};
+    timer::time_point lastSeen{}; // last tick this mob was on the bot (a respawn reuses the id)
 };
 
 struct FleeMemo
@@ -18165,17 +18166,23 @@ auto fleeOvermatch(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleE
             break;
         }
     }
-    // This mob already had its one attempt. Fight it. Mob ids come back on a respawn, so a spent attempt
-    // older than five minutes is a new spawn and gets its own attempt.
+    // This mob already had its one attempt. Fight it. Mob ids come back on a respawn: only when this id has
+    // been off the bot for two minutes (killed, despawned, or gone) is it a new spawn with its own attempt.
     if (attempt != nullptr && attempt->spent)
     {
-        if (tick - attempt->started < std::chrono::minutes(5))
+        const bool fresh = attempt->lastSeen != timer::time_point{} && tick - attempt->lastSeen > std::chrono::minutes(2);
+        if (!fresh)
         {
+            attempt->lastSeen = tick;
             return false;
         }
-        attempt->spent   = false;
-        attempt->started = tick;
-        attempt->from    = PChar->loc.p;
+        attempt->spent    = false;
+        attempt->started  = tick;
+        attempt->from     = PChar->loc.p;
+    }
+    if (attempt != nullptr)
+    {
+        attempt->lastSeen = tick;
     }
     if (attempt == nullptr)
     {

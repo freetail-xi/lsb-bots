@@ -1238,7 +1238,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     const auto nowCount = invCount();
     if (charge.kind != Charge::Kept && nowCount <= had)
     {
-        // No room blocks every later line. A partial stack that can take qty is not "no room".
+        // No room blocks every later line. A full bag is "no room" even with a partial stack (the server never stacks a buy).
         // One refused line does not: the rest of the list can still be bought.
         if (!stackTakes())
         {
