@@ -1320,11 +1320,24 @@ auto builtCampSpotIds() -> std::vector<std::pair<uint32, uint16>>
 namespace
 {
 
+// CAMP_SPOTS flipped since the lists were last pushed into the machine.
+void noteCampFeature()
+{
+    if (campClaims().feature() == campSpotsOn())
+    {
+        return;
+    }
+    syncCampClaims();
+}
+
 // campSpotById already applied CAMP_SPOTS, the off list, and removal. A spot it returns can be claimed.
 // A stale removed or off flag is cleared when that answer says the spot is live. An off built spot
 // stays flagged while CAMP_SPOTS is off, because the off list is ignored and the flag is still true.
 auto admitClaim(const uint32 spotId) -> bool
 {
+    // Same tick the switch flips, campSpotById already answers a GM mark. The machine's feature
+    // flag used to catch up only at the end of the tick, so that claim was refused.
+    noteCampFeature();
     const auto spot = campSpotById(spotId);
     if (!spot)
     {
@@ -1341,16 +1354,6 @@ auto admitClaim(const uint32 spotId) -> bool
         }
     }
     return claims.resolvable(spotId);
-}
-
-// CAMP_SPOTS flipped since the lists were last pushed into the machine.
-void noteCampFeature()
-{
-    if (campClaims().feature() == campSpotsOn())
-    {
-        return;
-    }
-    syncCampClaims();
 }
 
 } // namespace
@@ -1793,11 +1796,11 @@ void releaseClaimsOnSpot(const uint32 spotId)
     campClaims().releaseClaims(spotId);
 }
 
-void claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, const bool pending)
+auto claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, const bool pending) -> bool
 {
     if (charId == 0 || spotId == 0 || !admitClaim(spotId))
     {
-        return;
+        return false;
     }
     auto& claims = campClaims();
     if (!party)
@@ -1805,23 +1808,19 @@ void claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, c
         // A party already holding a spot keeps it. A solo claim does not take that key.
         if (const auto key = campKeyForParty(ownerPartyId(charId)); key != 0 && claims.holds(CampClaims::Owner::party(key)))
         {
-            return;
+            return false;
         }
         const auto owner = CampClaims::Owner::solo(charId);
         if (pending)
         {
-            claims.commit(owner, spotId);
+            return claims.commit(owner, spotId);
         }
-        else
-        {
-            claims.arrive(owner, spotId);
-        }
-        return;
+        return claims.arrive(owner, spotId);
     }
     const auto key = campKeyForParty(ownerPartyId(charId));
     if (key == 0)
     {
-        return;
+        return false;
     }
     // The leader's own solo claim on this same spot would share it with the party.
     // Drop that one claim so the spot stays one party or solos. A solo claim elsewhere stays.
@@ -1831,7 +1830,7 @@ void claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, c
     const bool soloHere = claims.standing(self) == spotId || claims.next(self) == spotId;
     if (!claims.free(spotId, owner, soloHere ? charId : 0))
     {
-        return;
+        return false;
     }
     if (soloHere)
     {
@@ -1839,12 +1838,9 @@ void claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, c
     }
     if (pending)
     {
-        claims.commit(owner, spotId);
+        return claims.commit(owner, spotId);
     }
-    else
-    {
-        claims.arrive(owner, spotId);
-    }
+    return claims.arrive(owner, spotId);
 }
 
 // The party keeps the spot it is standing on and holds nextId pending while it walks there.

@@ -427,6 +427,157 @@ void scenarioRetargetBeforeDrop()
     expectInvariants(claims, "retarget before drop");
 }
 
+// commitTable: a refused commit does not publish a walk, and the old hold is released.
+// The machine itself leaves that hold in place, which is why the caller has to wipe it.
+auto commitPin(bots::CampClaims& claims, const Owner owner, const std::uint32_t pin) -> std::uint32_t
+{
+    const bool landed = pin != 0 && claims.commit(owner, pin);
+    if (!landed || (claims.next(owner) != pin && claims.standing(owner) != pin))
+    {
+        claims.wipe(owner);
+        return 0;
+    }
+    return pin;
+}
+
+// keepStoodClaim after the walk is cut. Re-claim when the confirmed spot is not the stay's
+// spot. A refusal wipes the mismatched hold and the stay names no spot.
+auto keepStood(bots::CampClaims& claims, const Owner owner, const std::uint32_t staySpot) -> std::uint32_t
+{
+    claims.walkCut(owner);
+    if (staySpot == 0)
+    {
+        claims.wipe(owner);
+        return 0;
+    }
+    if (claims.standing(owner) != staySpot)
+    {
+        if (!claims.arrive(owner, staySpot))
+        {
+            claims.wipe(owner);
+            return 0;
+        }
+    }
+    return staySpot;
+}
+
+// mendDeadCampWalks when the stand is still live: claimNext is dryMove, and the walk id
+// is the replacement only when that returns true. Otherwise the walk is the stand.
+auto mendLiveStand(bots::CampClaims& claims, const Owner owner, const std::uint32_t replacement) -> std::uint32_t
+{
+    if (replacement != 0 && claims.dryMove(owner, replacement))
+    {
+        return replacement;
+    }
+    return claims.standing(owner);
+}
+
+void scenarioCommitRefusedNoWalk()
+{
+    bots::CampClaims claims;
+    claims.setFeature(true);
+    addBuilt(claims, 1, 100);
+    addBuilt(claims, 2, 100);
+    addBuilt(claims, 3, 100);
+    const auto leaving = party(1);
+    const auto sitting = party(2);
+    check(claims.arrive(leaving, 1), "commit refused", "party P is confirmed on A");
+    check(claims.commit(sitting, 2), "commit refused", "party Q has since claimed X");
+    // The machine refuses and does not touch P's hold. The caller must not walk, and must release A.
+    check(!claims.commit(leaving, 2), "commit refused", "commit of the taken pin is refused");
+    check(claims.standing(leaving) == 1 && claims.next(leaving) == 0, "commit refused", "the refused commit leaves the old hold");
+    const auto walked = commitPin(claims, leaving, 2);
+    check(walked == 0, "commit refused", "a refused commit publishes no walk");
+    check(!claims.holds(leaving), "commit refused", "the caller releases the spot they were leaving");
+    check(claims.crowd(1) == 0, "commit refused", "A is free for other parties");
+    check(claims.next(sitting) == 2 && claims.crowd(2) == 1, "commit refused", "Q still holds X");
+
+    // A free pin still walks, pending, and does not keep the previous spot.
+    check(claims.arrive(leaving, 1), "commit refused", "P stands on A again");
+    const auto taken = commitPin(claims, leaving, 3);
+    check(taken == 3 && claims.next(leaving) == 3 && claims.standing(leaving) == 0, "commit refused", "a free pin is the walk");
+    check(claims.crowd(1) == 0, "commit refused", "leaving A drops that claim");
+
+    // The old bug state: hold stood on A, the stay names X, and a pending next was added on arrival.
+    // The capped walk re-claims X. X is taken, so the mismatched hold goes and no walk is published.
+    claims.wipe(leaving);
+    check(claims.arrive(leaving, 1) && claims.dryMove(leaving, 3), "commit refused", "stood on A with a pending next");
+    const auto stay = keepStood(claims, leaving, 2);
+    check(stay == 0 && !claims.holds(leaving), "commit refused", "keepStood drops a hold that is not the stay");
+    check(claims.crowd(1) == 0 && claims.next(sitting) == 2, "commit refused", "A is free and Q still holds X");
+
+    // The stay's spot is free and is not the confirmed one. The re-claim lands, and it is the walk.
+    check(claims.arrive(leaving, 1) && !claims.dryMove(leaving, 2), "commit refused", "X is still Q's, so the next is not X");
+    claims.wipe(sitting);
+    check(claims.dryMove(leaving, 3), "commit refused", "a free next is pending beside A");
+    const auto moved = keepStood(claims, leaving, 3);
+    check(moved == 3 && claims.standing(leaving) == 3 && claims.next(leaving) == 0, "commit refused", "keepStood re-claims the stay spot");
+    check(claims.crowd(1) == 0, "commit refused", "the old stand is not kept");
+    expectInvariants(claims, "commit refused");
+}
+
+void scenarioDeadNextLiveStood()
+{
+    bots::CampClaims claims;
+    claims.setFeature(true);
+    addBuilt(claims, 1, 100);
+    addBuilt(claims, 2, 100);
+    addBuilt(claims, 3, 100);
+    addBuilt(claims, 4, 100);
+    const auto owner = party(1);
+    check(claims.arrive(owner, 1) && claims.dryMove(owner, 2), "dead next live stood", "confirmed on A, walking to B");
+    claims.markRemoved(2);
+    claims.walkCut(owner);
+    check(claims.standing(owner) == 1 && claims.next(owner) == 0, "dead next live stood", "the dead next is gone and the stand stays");
+    // claimNext, not commit: commit would drop the live stand.
+    const auto walked = mendLiveStand(claims, owner, 3);
+    check(walked == 3, "dead next live stood", "the replacement is claimed before the walk");
+    check(claims.standing(owner) == 1 && claims.next(owner) == 3, "dead next live stood", "A stays confirmed and C is pending");
+    check(claims.walkTarget(owner) == 3, "dead next live stood", "the walk target is the claimed next");
+
+    claims.walkCut(owner);
+    check(claims.arrive(party(2), 4), "dead next live stood", "another party takes the only other spot");
+    const auto refused = mendLiveStand(claims, owner, 4);
+    check(refused == 1, "dead next live stood", "a refused claimNext walks back to the stand");
+    check(claims.standing(owner) == 1 && claims.next(owner) == 0, "dead next live stood", "the refused next is not pending");
+    check(claims.standing(party(2)) == 4, "dead next live stood", "the other party keeps its spot");
+    expectInvariants(claims, "dead next live stood");
+}
+
+void scenarioFeatureFlipSameTick()
+{
+    bots::CampClaims claims;
+    addBuilt(claims, 1, 100);
+    addMark(claims, 7, 100);
+    check(!claims.feature(), "feature flip", "the flag starts off, which is the CAMP_SPOTS default");
+    check(!claims.resolvable(7), "feature flip", "a GM mark does not resolve while the flag is off");
+    check(claims.resolvable(1), "feature flip", "a built spot still resolves");
+    std::uint32_t walk = 0;
+    if (claims.commit(party(1), 7))
+    {
+        walk = 7;
+    }
+    check(walk == 0 && !claims.holds(party(1)), "feature flip", "a claim before the flip publishes no walk");
+    // The caller syncs the flag at the start of the claim, on this same tick. No later reconcile.
+    claims.setFeature(true);
+    check(claims.resolvable(7), "feature flip", "the mark resolves as soon as the flag is on");
+    if (claims.commit(party(1), 7))
+    {
+        walk = 7;
+    }
+    check(walk == 7 && claims.next(party(1)) == 7 && claims.standing(party(1)) == 0, "feature flip", "the same tick can claim the mark");
+    claims.setFeature(false);
+    check(!claims.resolvable(7) && !claims.holds(party(1)), "feature flip", "turning the flag off drops the mark claim");
+    walk = 0;
+    if (claims.commit(party(1), 7))
+    {
+        walk = 7;
+    }
+    check(walk == 0, "feature flip", "the mark is refused again on that same tick");
+    check(claims.commit(party(1), 1) && claims.next(party(1)) == 1, "feature flip", "a built spot is still claimed while the flag is off");
+    expectInvariants(claims, "feature flip");
+}
+
 void randomWalk()
 {
     constexpr int kSteps = 4000;
@@ -600,6 +751,9 @@ int main()
     scenarioCapsAndSweep();
     scenarioOffAndOn();
     scenarioRetargetBeforeDrop();
+    scenarioCommitRefusedNoWalk();
+    scenarioDeadNextLiveStood();
+    scenarioFeatureFlipSameTick();
     randomWalk();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
