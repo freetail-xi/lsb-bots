@@ -967,46 +967,6 @@ auto takeQuietReport() -> std::pair<uint32, uint64>
     return report;
 }
 
-// CZone::scheduler_ is protected and is a reference, so a module cannot name it or take its
-// address as a pointer-to-member. config_ is the next member. A derived class may name that one.
-// Its offset is the vptr plus the scheduler reference (ctor stores the scheduler at this+8,
-// config at this+16). A mismatch logs once and leaves the tick to a player zone-in.
-struct ZoneConfigView : CZone
-{
-    static auto configMember() -> MapConfig CZone::*
-    {
-        return &ZoneConfigView::config_;
-    }
-};
-
-auto zoneScheduler(CZone* PZone) -> Scheduler*
-{
-    if (PZone == nullptr)
-    {
-        return nullptr;
-    }
-    const auto configOff = static_cast<std::size_t>(reinterpret_cast<const unsigned char*>(&(PZone->*ZoneConfigView::configMember())) -
-                                                     reinterpret_cast<const unsigned char*>(PZone));
-    if (configOff < sizeof(void*))
-    {
-        return nullptr;
-    }
-    const auto schedOff = configOff - sizeof(void*);
-    if (schedOff != sizeof(void*))
-    {
-        static bool once = false;
-        if (!once)
-        {
-            once = true;
-            ShowErrorFmt("bots: zone scheduler layout changed (config at {})", configOff);
-        }
-        return nullptr;
-    }
-    Scheduler* scheduler = nullptr;
-    std::memcpy(&scheduler, reinterpret_cast<const unsigned char*>(PZone) + schedOff, sizeof(scheduler));
-    return scheduler;
-}
-
 } // namespace
 
 class BotModule : public CPPModule
@@ -1156,8 +1116,6 @@ class BotModule : public CPPModule
                 ShowInfoFmt("bots: {}: 0/{} online, {} 0 wearing", row.census, flagged[row.id], row.word);
             }
         }
-        // KEEP_ONLINE / EMPTY_MAX_ONLINE need the tick with nobody online. Zones are loaded by now.
-        startTickWithoutPlayer();
     }
 
     // One interval. A later zone-in or time-server tick does not schedule a second.
@@ -1176,30 +1134,8 @@ class BotModule : public CPPModule
                                                             }));
     }
 
-    // The map scheduler lives on every zone. OnInit and the time-server tick can see one with no player.
-    void startTickWithoutPlayer()
-    {
-        if (!enabled_ || tickToken_)
-        {
-            return;
-        }
-        if (!bots::settingOr<bool>("bots.KEEP_ONLINE", false) && bots::settingOr<uint32>("bots.EMPTY_MAX_ONLINE", 0) == 0)
-        {
-            return;
-        }
-        for (const auto& entry : g_PZoneList)
-        {
-            startTick(zoneScheduler(entry.second), false);
-            if (tickToken_)
-            {
-                return;
-            }
-        }
-    }
-
     // Split: stamp this port on the time-server tick, which runs with no player here.
-    // The bot tick does not, so a quiet map would otherwise look dead. The same tick is how the
-    // pool starts when KEEP_ONLINE is on and nobody has zoned in yet.
+    // The bot tick does not, so a quiet map would otherwise look dead.
     void OnTimeServerTick() override
     {
         if (!enabled_)
@@ -1207,11 +1143,11 @@ class BotModule : public CPPModule
             return;
         }
         bots::noteMapBeat();
-        startTickWithoutPlayer();
     }
 
-    // A player's session is the other way onto the scheduler. Kept for a server that is not holding
-    // an empty pool, and for the case where no zone was loaded at OnInit.
+    // The engine's scheduler is only reachable through a real player's session: LSB keeps CZone's and
+    // MapEngine's out of a module's reach, and reading them by layout would break on any LSB update.
+    // So the pool starts at the first real zone-in (on the test server, the VanaCams camera character).
     void OnCharZoneIn(CCharEntity* PChar) override
     {
         if (!enabled_ || tickToken_ || PChar == nullptr || poolIds_.contains(PChar->id) || !PChar->PSession || !PChar->PSession->scheduler)
