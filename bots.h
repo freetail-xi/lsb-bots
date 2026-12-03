@@ -2673,6 +2673,8 @@ struct Bot
     uint16                      learnSpell{};    // NATURAL_MAGIC: the spell the scroll just used should teach
     uint16                      learnItem{};     // that scroll. Read when the spell lands (drop a farm of it) and when the use is refused
     timer::time_point           learnSent{};     // when the use was sent, or the next time a read may be tried after the bot could not act
+    uint16                      scrollOwedItem{}; // a core scroll just bought. Read it before the next hunt
+    timer::time_point           scrollOwedUntil{}; // that read is retried until this, instead of a five-minute skip
     uint16                      scrollSkip[kScrollSkip]{}; // a scroll the server refused to read, ignored until scrollSkipAt
     timer::time_point           scrollSkipAt[kScrollSkip]{};
     uint16                      scrollNoted{};   // spell already logged as a scroll want

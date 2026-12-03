@@ -2765,6 +2765,35 @@ auto lowMagePrey(CCharEntity* PChar, CMobEntity* PMob) -> bool
     return lowMageHuntBar(PChar);
 }
 
+// An aggressive mob several levels up, close to this point. A solo that picks beside it dies to the add.
+auto higherAggroNear(CCharEntity* PChar, const position_t& at) -> bool
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->PParty != nullptr)
+    {
+        return false;
+    }
+    const int   level = static_cast<int>(PChar->GetMLevel());
+    const float near2 = 18.0f * 18.0f;
+    bool        hit   = false;
+    snapshotLive(PChar->loc.zone,
+        [&](CMobEntity* PMob)
+        {
+            if (hit || PMob == nullptr || PMob->PAI == nullptr || PMob->isDead() || !PMob->m_Aggro)
+            {
+                return;
+            }
+            if (static_cast<int>(PMob->GetMLevel()) - level < 3)
+            {
+                return;
+            }
+            if (distanceSquared(at, PMob->loc.p) <= near2)
+            {
+                hit = true;
+            }
+        });
+    return hit;
+}
+
 // Nearest open mob in hunt range that no other bot is already walking to. The snapshot is the claim check.
 // A spell-less mage takes a mob at or below its level, and not one with a linker standing beside it.
 auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
@@ -2838,6 +2867,10 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
             continue;
         }
         if ((weak || lowMage) && linkBeside(cand.mob))
+        {
+            continue;
+        }
+        if (higherAggroNear(PChar, cand.mob->loc.p) || higherAggroNear(PChar, PChar->loc.p))
         {
             continue;
         }
@@ -2957,6 +2990,10 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
             continue;
         }
         if ((weak || lowMage) && linkBeside(row.mob))
+        {
+            continue;
+        }
+        if (PChar->PParty == nullptr && (higherAggroNear(PChar, row.mob->loc.p) || higherAggroNear(PChar, PChar->loc.p)))
         {
             continue;
         }
@@ -9078,6 +9115,11 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
             bot.campSpotNext = 0;
             bot.campSpotId   = 0;
         }
+    }
+    if (bot.campSpotId == 0 && bot.campSpotLogged == 0 && bot.activityCamp < camps::kCamps.size())
+    {
+        ShowInfoFmt("bots: {} camps at {} row {}", bot.name, campZoneText(PChar, PChar->getZone()), static_cast<int>(bot.activityCamp) + 1);
+        bot.campSpotLogged = 0xFFFFFFFFu;
     }
     noteSoloCampArrival(bot, PChar);
     const bool fighting = bot.focusTarget != 0 || (PChar->PAI != nullptr && PChar->PAI->IsEngaged());
@@ -15334,6 +15376,18 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         return false;
     }
     forgetKnownScrolls(bot, PChar, tick);
+    const bool owed = bot.scrollOwedItem != 0 && bot.scrollOwedUntil != timer::time_point{} && tick < bot.scrollOwedUntil;
+    if (bot.scrollOwedUntil != timer::time_point{} && tick >= bot.scrollOwedUntil)
+    {
+        bot.scrollOwedItem  = 0;
+        bot.scrollOwedUntil = {};
+    }
+    // The buy leaves the vendor event up. A scroll read is refused while that event is current.
+    if (owed && PChar->isInEvent() && (PChar->currentEvent == nullptr || PChar->currentEvent->eventId != 603))
+    {
+        finishEvent(bot, packets, PChar);
+        return true;
+    }
     if (bot.learnSpell != 0)
     {
         if (charutils::hasSpell(PChar, bot.learnSpell))
@@ -15343,11 +15397,13 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                 ShowInfoFmt("bots: {} learns {}", bot.name, prettyName(PSpell->getName()));
             }
             releaseScrollFarm(bot, bot.learnItem, tick);
-            bot.learnSpell     = 0;
-            bot.learnItem      = 0;
-            bot.learnSent      = {};
-            bot.coreSpellUntil = {};
-            bot.coreReadUntil  = {};
+            bot.learnSpell      = 0;
+            bot.learnItem       = 0;
+            bot.learnSent       = {};
+            bot.scrollOwedItem  = 0;
+            bot.scrollOwedUntil = {};
+            bot.coreSpellUntil  = {};
+            bot.coreReadUntil   = {};
             return false;
         }
         const bool reading = PChar->PAI != nullptr && PChar->PAI->IsCurrentState<CItemState>();
@@ -15372,13 +15428,19 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     else if (bot.learnSent != timer::time_point{} && tick < bot.learnSent)
     {
-        return false;
+        // A core scroll bought this minute stays on the read. Returning false here let the hunt start.
+        return owed;
     }
-    if (PChar->isDead() || PChar->status != xi::Status::Normal || PChar->PAI == nullptr || PChar->PAI->IsEngaged() || PChar->isInEvent() ||
+    if (PChar->isDead() || PChar->status != xi::Status::Normal || PChar->PAI == nullptr || PChar->PAI->IsEngaged() ||
         PChar->PAI->IsCurrentState<CItemState>() || charZoning(PChar) || errandBusy(bot) || PChar->isMounted() || bot.mission || bot.hourglass ||
         bot.order)
     {
         return false;
+    }
+    // A just-bought scroll waits out the menu. Any other event still blocks the read, and the bot keeps hunting.
+    if (PChar->isInEvent())
+    {
+        return owed;
     }
 
     const auto& book = scrollBook();
@@ -15398,7 +15460,7 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
     {
         const auto* PItem = PBag->GetItem(slot);
-        if (PItem == nullptr || PItem->isBusy() || scrollSkipped(bot, PItem->getID(), tick))
+        if (PItem == nullptr || PItem->isBusy() || (scrollSkipped(bot, PItem->getID(), tick) && !(owed && PItem->getID() == bot.scrollOwedItem)))
         {
             continue;
         }
@@ -15424,8 +15486,14 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         return false;
     }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b)
+    std::sort(cands.begin(), cands.end(), [&](const Cand& a, const Cand& b)
     {
+        const bool aOwed = owed && a.item == bot.scrollOwedItem;
+        const bool bOwed = owed && b.item == bot.scrollOwedItem;
+        if (aOwed != bOwed)
+        {
+            return aOwed;
+        }
         if (a.tier != b.tier)
         {
             return a.tier < b.tier;
@@ -15438,9 +15506,9 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     if (scrollUseBlocked(PChar))
     {
-        // Not this scroll's fault. The same one is tried again once the bot can act.
-        bot.learnSent = tick + std::chrono::minutes(5);
-        return false;
+        // Not this scroll's fault. A scroll bought this minute is tried again in a moment, not in five minutes.
+        bot.learnSent = tick + (owed ? std::chrono::seconds(2) : std::chrono::minutes(5));
+        return owed;
     }
     if (PChar->PAI->PathFind != nullptr)
     {
@@ -15448,18 +15516,24 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     for (const auto& cand : cands)
     {
-        if (scrollSkipped(bot, cand.item, tick))
+        if (scrollSkipped(bot, cand.item, tick) && !(owed && cand.item == bot.scrollOwedItem))
         {
             continue;
         }
         if (scrollUseBlocked(PChar))
         {
-            bot.learnSent = tick + std::chrono::minutes(5);
-            return false;
+            bot.learnSent = tick + (owed ? std::chrono::seconds(2) : std::chrono::minutes(5));
+            return owed;
         }
         if (!useItem(bot, packets, cand.item, PChar) || !PChar->PAI->IsCurrentState<CItemState>())
         {
             // The server refused this scroll (check failed, or the item is locked). Leave the rest of the bag usable.
+            // A core scroll bought this minute is not that refusal: the menu may still be closing.
+            if (owed && cand.item == bot.scrollOwedItem)
+            {
+                bot.learnSent = tick + std::chrono::seconds(2);
+                return true;
+            }
             rememberScrollSkip(bot, cand.item, tick);
             continue;
         }
@@ -17210,8 +17284,10 @@ void noteSoloFight(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const t
         bot.soloCasts   = 0;
         bot.soloAdd     = 0;
         bot.soloAt      = tick;
-        const auto diff = charutils::CheckMob(PChar->GetMLevel(), PTarget);
-        ShowInfoFmt("bots: {} engages {} (lv {}, {}) hp {}% mp {}%", bot.name, bot.soloMobName, bot.soloMobLv, conLabel(diff), bot.soloHp, bot.soloMp);
+        const auto diff  = charutils::CheckMob(PChar->GetMLevel(), PTarget);
+        const bool aggro = PTarget->GetBattleTarget() == PChar;
+        ShowInfoFmt("bots: {} engages {} (lv {}, {}) {} hp {}% mp {}%", bot.name, bot.soloMobName, bot.soloMobLv, conLabel(diff), aggro ? "aggro" : "pick",
+                    bot.soloHp, bot.soloMp);
     }
     if (bot.soloAdd != 0 || PChar->loc.zone == nullptr)
     {
@@ -17226,6 +17302,67 @@ void noteSoloFight(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const t
                      bot.soloAdd = PMob->id;
                      ShowInfoFmt("bots: {} gets an add: {}", bot.name, prettyName(PMob->getName()));
                  });
+}
+
+// A solo already on the hate list of a much higher aggressive mob. Standing there is how the Onyx Quadav
+// kills lasted minutes. Walk away from it instead of swinging. A pick of something near the bot's level stays.
+auto fleeOvermatch(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || PChar->PParty != nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    // The swing target can be a fair mob while a much higher one is already on the hate list.
+    CMobEntity* worst = nullptr;
+    int         gap   = 0;
+    const int   level = static_cast<int>(PChar->GetMLevel());
+    const auto consider = [&](CMobEntity* PMob)
+    {
+        if (PMob == nullptr || PMob->PAI == nullptr || PMob->isDead() || PMob->GetBattleTarget() != PChar)
+        {
+            return;
+        }
+        const int  live = static_cast<int>(PMob->GetMLevel()) - level;
+        const auto diff = charutils::CheckMob(PChar->GetMLevel(), PMob);
+        if (live < 3 && diff < EMobDifficulty::VeryTough)
+        {
+            return;
+        }
+        if (worst == nullptr || live > gap)
+        {
+            worst = PMob;
+            gap   = live;
+        }
+    };
+    if (PTarget != nullptr && PTarget->objtype == TYPE_MOB)
+    {
+        consider(static_cast<CMobEntity*>(PTarget));
+    }
+    snapshotHot(PChar->loc.zone, consider);
+    if (worst == nullptr)
+    {
+        return false;
+    }
+    if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
+    }
+    if (bot.focusTarget == worst->id || (PTarget != nullptr && bot.focusTarget == PTarget->id))
+    {
+        bot.focusTarget = 0;
+    }
+    const float dx   = PChar->loc.p.x - worst->loc.p.x;
+    const float dz   = PChar->loc.p.z - worst->loc.p.z;
+    const float len  = std::max(0.01f, std::sqrt(dx * dx + dz * dz));
+    position_t  away = PChar->loc.p;
+    away.x += dx / len * 20.0f;
+    away.z += dz / len * 20.0f;
+    moveToward(PChar, away, 1.0f, tick);
+    if (throttle(bot, 0xF110u, worst->id, std::chrono::seconds(30), tick))
+    {
+        ShowInfoFmt("bots: {} flees {} (lv {}, gap {})", bot.name, prettyName(worst->getName()), worst->GetMLevel(), gap);
+    }
+    return true;
 }
 
 void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, const bool active, const timer::time_point tick)
@@ -18800,6 +18937,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             uint32               againSpot = 0;
             if (arrived && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
             {
+                if (auto* stay = stayOf(PChar->id); stay == nullptr || !stay->active || (stay->spotId == 0 && stay->spotNext == 0))
+                {
+                    if (bot.returnCamp)
+                    {
+                        ShowInfoFmt("bots: {} camps at {} {:.0f},{:.0f}", bot.name, campZoneText(PChar, bot.returnCamp->zone), bot.returnCamp->pos.x,
+                                    bot.returnCamp->pos.z);
+                    }
+                }
                 if (auto* stay = stayOf(PChar->id); stay != nullptr && stay->active && (stay->spotId != 0 || stay->spotNext != 0))
                 {
                     const uint32 want = stay->spotNext != 0 ? stay->spotNext : stay->spotId;
@@ -19802,7 +19947,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.orderedFocus = 0;
     }
     const bool orderedAttack = bot.orderedFocus != 0;
-    const bool dropForRest   = (spelllessMelee(PChar) && PChar->GetHPP() < kRestHPP) || lowMageNeedsRest(PChar);
+    // The same bar huntTarget uses. A focus set while healthy used to still engage after HP fell under it.
+    const bool dropForRest   = PChar->PParty == nullptr && PChar->loc.zone != nullptr && !huntFieldReady(PChar);
     if (PTarget != nullptr && dropForRest && !orderedAttack && PChar->PAI != nullptr && !PChar->PAI->IsEngaged() &&
         PTarget->GetBattleTarget() != PChar && bot.focusTarget == PTarget->id && !partyFight(PChar, PTarget))
     {
@@ -19845,6 +19991,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         bot.foughtAt = tick;
         noteSoloFight(bot, PChar, PTarget, tick);
+
+        if (fleeOvermatch(bot, packets, PChar, PTarget, tick))
+        {
+            return;
+        }
 
         if (restInFight(bot, packets, PChar, PTarget))
         {
