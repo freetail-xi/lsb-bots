@@ -2755,15 +2755,12 @@ auto lowMagePrey(CCharEntity* PChar, CMobEntity* PMob) -> bool
     {
         return false;
     }
-    // Stricter than the hunt bar: the Stone BLMs died taking Decent mobs at 70% HP with no MP for a second
-    // nuke. Decent needs both nukes paid for and the full hunt line; Even Match at level 1 needs the hunt line.
-    if (PChar->GetHPP() < kHuntHPP)
-    {
-        return false;
-    }
+    // Stricter than the hunt bar for Decent: the Stone BLMs died taking Decent mobs at 70% HP with no MP for a
+    // second nuke, so Decent needs both nukes paid for and the full hunt line. Even Match at level 1 uses the hunt
+    // bar itself (nothing is weaker at level 1); a stricter line there left a 70-79% mage neither hunting nor resting.
     if (decent)
     {
-        return lowMageOpening(PChar) && (PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 50);
+        return PChar->GetHPP() >= kHuntHPP && lowMageOpening(PChar) && (PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 50);
     }
     return lowMageHuntBar(PChar);
 }

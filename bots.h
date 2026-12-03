@@ -4078,7 +4078,7 @@ void recruitInvited(uint32 leaderId, timer::time_point now);
 
 // PARTY_MAKE_ROOM (default false). A full bot-led party lets one bot leave so a real player can join.
 auto partyMakeRoomOn() -> bool;
-// The old join words, for the generic invite paths (bot_party_swap.cpp).
+// The old join words. Used by wantsParty (bot_chat.cpp), the generic invite paths; defined in bot_party_swap.cpp.
 auto asksToJoinPlain(const std::string& text) -> bool;
 auto asksToJoin(const std::string& text) -> bool; // the old invite words always; "room for" and "need a <job>" only while PARTY_MAKE_ROOM is on
 // True when this line was a join ask, or a yes or a no to a full-party offer, and this handled it.
