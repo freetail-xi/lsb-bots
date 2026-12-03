@@ -1073,22 +1073,24 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
             }
         }
     }
-    // A full bag still takes qty onto a partial stack. Stop only when no held stack has the room
-    // (stack size minus what is already there) and there is no free slot for a new stack.
-    const auto stackTakes = [&]() -> bool
+    // The server never adds a bought item to an existing stack (CItemContainer::InsertItem needs a free slot),
+    // so a full bag is "no room" even with a partial stack of the same item.
+    const auto stackTakes = [&]() -> bool { return freeRoom(PChar) > 0; };
+    // Inventory only: getItemCount also counts the satchel, safe and wardrobes, which a buy never fills.
+    const auto invCount = [&]() -> uint32
     {
-        if (freeRoom(PChar) > 0)
+        uint32 n = 0;
+        if (auto* PBag = PChar->getStorage(xi::Container::Inventory); PBag != nullptr)
         {
-            return true;
-        }
-        for (const auto& row : held)
-        {
-            if (row.second < stack && static_cast<uint32>(stack) - row.second >= qty)
+            for (uint8 at = 1; at <= PBag->GetSize(); ++at)
             {
-                return true;
+                if (const auto* PHave = PBag->GetItem(at); PHave != nullptr && PHave->getID() == line.item)
+                {
+                    n += PHave->getQuantity();
+                }
             }
         }
-        return false;
+        return n;
     };
 
     if (trip.guild)
@@ -1233,7 +1235,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     {
         had += heldRow.second;
     }
-    const auto nowCount = charutils::getItemCount(PChar, line.item);
+    const auto nowCount = invCount();
     if (charge.kind != Charge::Kept && nowCount <= had)
     {
         // No room blocks every later line. A partial stack that can take qty is not "no room".
