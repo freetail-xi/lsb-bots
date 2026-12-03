@@ -4230,7 +4230,8 @@ auto builtCampSpotIds() -> std::vector<std::pair<uint32, uint16>>;
 void syncCampClaims(); // marks, the built off list, and CAMP_SPOTS, then drop claims that no longer resolve
 void releaseUnresolvedCampClaims();
 // pending: commit. Arrival confirms with pending false.
-void claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = false);
+// False: the spot is gone or full, or a solo claim lost to a party hold. The previous hold stays.
+auto claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = false) -> bool;
 auto claimNextSpot(uint32 charId, uint32 nextId) -> bool; // keep the confirmed spot; hold nextId pending until arrival
 void clearCampNext(uint32 campKey);                       // walkCut: drop the pending next; the spot underfoot stays
 void releaseClaimsOnSpot(uint32 spotId); // pending or confirmed party claims, and solo claims, whose spot is this id

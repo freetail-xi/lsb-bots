@@ -3920,11 +3920,7 @@ void retargetCamp(const uint32 oldPartyId, const uint32 newPartyId, const CCharE
     {
         key = walked;
     }
-    if (key != 0)
-    {
-        // The claim key does not change with the leader. Same key keeps the stand and the next, once.
-        campClaims().leaderHandoff(CampClaims::Owner::party(key), CampClaims::Owner::party(key));
-    }
+    // The camp key does not change with the party id. The claim stays on that key; there is no handoff.
     if (key == 0 || campKeyForParty(newPartyId) == key)
     {
         return;
@@ -4659,12 +4655,17 @@ void keepStoodClaim(CCharEntity* PChar)
         campClaims().wipe(owner);
         return;
     }
-    // Drop the pending next. A confirmed spot underfoot stays. A claim that was only the
-    // next spot is gone; take the spot the stay still names when it is free.
+    // Drop the pending next. A confirmed spot underfoot stays. Re-claim when that confirmed
+    // spot is not the one the stay names, including a hold left behind on a refused commit.
+    // A refusal drops the mismatched hold. The stay then names no spot, so nothing walks there.
     campClaims().walkCut(owner);
-    if (campClaims().standing(owner) == 0)
+    if (campClaims().standing(owner) != stood)
     {
-        claimCampSpot(PChar->id, stood, true, false);
+        if (!claimCampSpot(PChar->id, stood, true, false))
+        {
+            campClaims().wipe(owner);
+            stay->spotId = 0;
+        }
     }
 }
 
@@ -5265,17 +5266,19 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
     return cands[which].pin;
 }
 
-void commitTable(const uint32 leaderId, const TablePin& pin, CZone* PZone, const int level, const timer::time_point tick)
+// The spot id the stay holds, or 0 when the pin was refused or named no built spot.
+// A refusal releases the spot they were leaving and does not store the pin.
+auto commitTable(const uint32 leaderId, const TablePin& pin, CZone* PZone, const int level, const timer::time_point tick) -> uint32
 {
     auto* PChar = entityById(leaderId);
     if (PChar == nullptr || PChar->PParty == nullptr)
     {
-        return;
+        return 0;
     }
     const auto partyId = PChar->PParty->GetPartyID();
     if (partyId == 0)
     {
-        return;
+        return 0;
     }
     TableStay stay;
     stay.active     = true;
@@ -5283,22 +5286,28 @@ void commitTable(const uint32 leaderId, const TablePin& pin, CZone* PZone, const
     stay.lo         = pin.lo;
     stay.hi         = pin.hi;
     stay.nextCheck  = tick + moveEvery();
-    stay.spotId     = pin.spotId;
     stay.spotLogged = false;
     stay.spotDry    = {};
-    // Taken now, pending until the leader arrives, so the spot is not free for the whole walk.
-    // No built spot releases the claim. This replaces the spot they are leaving.
-    const auto key = takeCampKey(partyId);
-    if (pin.spotId != 0)
+    // Taken now, pending until the leader arrives, so a free spot is not free for the whole walk.
+    // A full spot refuses and leaves the old hold untouched. Release that hold and camp with no spot.
+    const auto key     = takeCampKey(partyId);
+    uint32     claimed = 0;
+    if (pin.spotId != 0 && claimCampSpot(leaderId, pin.spotId, true, true))
     {
-        claimCampSpot(leaderId, pin.spotId, true, true);
+        const auto owner = CampClaims::Owner::party(key);
+        if (campClaims().next(owner) == pin.spotId || campClaims().standing(owner) == pin.spotId)
+        {
+            claimed = pin.spotId;
+        }
     }
-    else
+    if (claimed == 0)
     {
         releaseCampClaim(key);
     }
+    stay.spotId = claimed;
     noteSeen(stay, PZone, level, tick);
     tableStays[key] = std::move(stay);
+    return claimed;
 }
 
 void markDepart(CCharEntity* PChar)
@@ -5695,7 +5704,8 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     }
 
     // Commit before the walk is published, so the outing is stored under the camp key and the
-    // spot is claimed while the party is still on the road.
+    // spot is claimed while the party is still on the road. A refused pin publishes no spot id.
+    uint32 outingSpot = 0;
     if (table)
     {
         const auto* prior = stayOf(PChar->id);
@@ -5703,9 +5713,40 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         {
             partySay(bot, fmt::format("We've outgrown this place, heading to {}.", campZoneText(PChar, camp->zone)));
         }
-        commitTable(PChar->id, *table, zoneutils::GetZone(table->place.zone), average, tick);
+        outingSpot = commitTable(PChar->id, *table, zoneutils::GetZone(table->place.zone), average, tick);
         ShowInfoFmt("bots: party {} camps at {} for level {} (table {}-{}, {} targets in range)", PChar->getName(), campZoneText(PChar, camp->zone), average,
                     static_cast<int>(table->lo), static_cast<int>(table->hi), table->inRange);
+        // A taken pin's place is that spot's centre. Walk to the row's cluster instead, with no spot id.
+        if (table->spotId != 0 && outingSpot == 0 && table->index < camps::kCamps.size())
+        {
+            const auto& row  = camps::kCamps[table->index];
+            const auto  zone = static_cast<xi::ZoneId>(row.zone);
+            std::optional<Place> loose;
+            if (auto* PZone = zoneutils::GetZone(zone))
+            {
+                std::vector<position_t> live;
+                snapshotLive(PZone,
+                             [&](CMobEntity* PMob)
+                             {
+                                 if (campMob(PMob, row.targets, average))
+                                 {
+                                     live.push_back(PMob->loc.p);
+                                 }
+                             });
+                if (const auto at = clusterSpot(PChar, zone, live))
+                {
+                    loose = Place{ zone, *at };
+                }
+            }
+            if (!loose)
+            {
+                // nextHeadOut was already pushed out, so this does not retry on the same tick.
+                // depart stays set: a party that is not full only enters here because of it.
+                erasePartyStay(PChar);
+                return;
+            }
+            camp = loose;
+        }
     }
     else
     {
@@ -5716,7 +5757,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     bot.returnCamp  = *camp;
     bot.returnUntil = tick + kReturnCap;
     bot.headingOut  = true;
-    publishOuting(PChar, Outing{ *camp, bot.returnUntil, table ? table->spotId : 0 });
+    publishOuting(PChar, Outing{ *camp, bot.returnUntil, outingSpot });
     if (splitMode() && !bots::zoneLocal(camp->zone))
     {
         ShowInfoFmt("bots: party {} heads to remote camp {} (map {})", PChar->getName(), static_cast<uint16>(camp->zone), zonePort(camp->zone));
@@ -6881,6 +6922,37 @@ struct SoloPin
     uint32 spotId{};
     Place  place{};
 };
+
+// A refused built spot is not a place to stand. The row's no-spot camp is the live cluster.
+auto soloLoosePlace(CCharEntity* PChar, const uint16 index, const int level, const int loGap, const int hiGap) -> std::optional<Place>
+{
+    if (PChar == nullptr || index >= camps::kCamps.size())
+    {
+        return std::nullopt;
+    }
+    const auto& row  = camps::kCamps[index];
+    const auto  zone = static_cast<xi::ZoneId>(row.zone);
+    auto*       PZone = zoneutils::GetZone(zone);
+    if (PZone == nullptr)
+    {
+        return std::nullopt;
+    }
+    std::vector<position_t> live;
+    snapshotLive(PZone,
+                 [&](CMobEntity* PMob)
+                 {
+                     if (soloMob(PMob, row.targets, level, loGap, hiGap))
+                     {
+                         live.push_back(PMob->loc.p);
+                     }
+                 });
+    const auto stood = clusterSpot(PChar, zone, live);
+    if (!stood)
+    {
+        return std::nullopt;
+    }
+    return Place{ zone, *stood };
+}
 
 auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const int hiGap, const uint16 except) -> std::optional<SoloPin>
 {
@@ -9192,14 +9264,18 @@ auto pursueBlue(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     return true;
 }
 
-void takeSoloSpot(Bot& bot, const camps::Spot& spot)
+// False leaves campSpotId, the next, and the home where they were. The caller re-picks or camps with no spot.
+auto takeSoloSpot(Bot& bot, const camps::Spot& spot) -> bool
 {
-    releaseSoloSpot(bot.charId);
+    if (!claimCampSpot(bot.charId, spot.id, false))
+    {
+        return false;
+    }
     bot.campSpotId     = spot.id;
     bot.campSpotNext   = 0;
     bot.campSpotLogged = 0;
     bot.home           = spot.center;
-    claimCampSpot(bot.charId, spot.id, false);
+    return true;
 }
 
 // Built spots keep "zone spot N (K targets)". A GM mark uses the name the GM gave it.
@@ -9317,7 +9393,42 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                     }
                     return;
                 }
-                takeSoloSpot(bot, *spot);
+                if (!takeSoloSpot(bot, *spot))
+                {
+                    // Refused at the centre. Another opening, then the spot already held, then no spot.
+                    if (const auto prey = soloPreyOf(PChar, bot.activityCamp); const auto other = pickLiveSoloSpot(PChar, bot.activityCamp, want, prey.targets, prey.lo, prey.hi))
+                    {
+                        bot.campSpotNext = other->id;
+                        bot.activitySpot = Place{ static_cast<xi::ZoneId>(other->zone), other->center };
+                        bot.preyDrySince = {};
+                        walkTo(PChar, other->center, kPreyNear, tick, "solo");
+                        return;
+                    }
+                    if (const auto held = bot.campSpotId != 0 ? campSpotById(bot.campSpotId) : std::nullopt)
+                    {
+                        bot.campSpotNext = 0;
+                        bot.activitySpot = Place{ static_cast<xi::ZoneId>(held->zone), held->center };
+                        walkTo(PChar, held->center, kPreyNear, tick, "solo");
+                        return;
+                    }
+                    releaseSoloSpot(bot.charId);
+                    bot.campSpotNext = 0;
+                    bot.campSpotId   = 0;
+                    const auto preyNow = soloPreyOf(PChar, bot.activityCamp);
+                    if (const auto loose = soloLoosePlace(PChar, bot.activityCamp, static_cast<int>(PChar->GetMLevel()), preyNow.lo, preyNow.hi))
+                    {
+                        bot.activitySpot = *loose;
+                        if (PChar->getZone() != loose->zone || distance(PChar->loc.p, loose->pos) > kPreyNear)
+                        {
+                            walkTo(PChar, loose->pos, kPreyNear, tick, "solo");
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        bot.activitySpot.reset();
+                    }
+                }
             }
             else
             {
@@ -9442,12 +9553,17 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         if (!soloOutsideGather(bot, PChar, camp->place.zone))
         {
             bot.activityCamp = camp->index;
-            bot.activitySpot = camp->place;
+            bool aimedSpot = camp->spotId == 0;
             if (camp->spotId != 0)
             {
-                if (const auto spot = campSpotById(camp->spotId))
+                const auto spot = campSpotById(camp->spotId);
+                aimedSpot = spot && takeSoloSpot(bot, *spot);
+                if (!aimedSpot)
                 {
-                    takeSoloSpot(bot, *spot);
+                    releaseSoloSpot(bot.charId);
+                    bot.campSpotId     = 0;
+                    bot.campSpotNext   = 0;
+                    bot.campSpotLogged = 0;
                 }
             }
             else
@@ -9457,8 +9573,18 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 bot.campSpotNext   = 0;
                 bot.campSpotLogged = 0;
             }
-            bot.preyDrySince = {};
-            return;
+            if (aimedSpot)
+            {
+                bot.activitySpot = camp->place;
+                bot.preyDrySince = {};
+                return;
+            }
+            if (const auto loose = soloLoosePlace(PChar, camp->index, level, gaps.first, gaps.second))
+            {
+                bot.activitySpot = *loose;
+                bot.preyDrySince = {};
+                return;
+            }
         }
     }
     stopActivity(bot, tick, "outgrown");
@@ -9770,13 +9896,19 @@ auto startSolo(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
                 dropPreyRoute(bot.charId);
                 bot.preySpot.reset();
                 bot.preyDrySince = {};
+                const auto previousCamp = bot.activityCamp;
                 bot.activityCamp = camp->index;
-                bot.activitySpot = camp->place;
+                bool aimedSpot = camp->spotId == 0;
                 if (camp->spotId != 0)
                 {
-                    if (const auto spot = campSpotById(camp->spotId))
+                    const auto spot = campSpotById(camp->spotId);
+                    aimedSpot = spot && takeSoloSpot(bot, *spot);
+                    if (!aimedSpot)
                     {
-                        takeSoloSpot(bot, *spot);
+                        releaseSoloSpot(bot.charId);
+                        bot.campSpotId     = 0;
+                        bot.campSpotNext   = 0;
+                        bot.campSpotLogged = 0;
                     }
                 }
                 else
@@ -9785,8 +9917,23 @@ auto startSolo(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
                     bot.campSpotId     = 0;
                     bot.campSpotLogged = 0;
                 }
-                beginActivity(bot, PChar, Activity::Solo, "camp under level", tick + kActivityFor);
-                return true;
+                bool started = false;
+                if (aimedSpot)
+                {
+                    bot.activitySpot = camp->place;
+                    started = true;
+                }
+                else if (const auto loose = soloLoosePlace(PChar, camp->index, level, gaps.first, gaps.second))
+                {
+                    bot.activitySpot = *loose;
+                    started = true;
+                }
+                if (started)
+                {
+                    beginActivity(bot, PChar, Activity::Solo, "camp under level", tick + kActivityFor);
+                    return true;
+                }
+                bot.activityCamp = previousCamp;
             }
         }
         if (level >= 10)
@@ -12444,27 +12591,54 @@ void mendDeadCampWalks()
             noteOutingZones();
         };
         // Another live spot of the row, not the one this walk just lost and not a return
-        // to the camp they were leaving when that next spot died.
+        // to the camp they were leaving when that next spot died. A refused claim does not
+        // publish that spot: a live stand keeps its own claim, a dead one walks only if the
+        // replacement commit lands.
         if (leader != nullptr)
         {
             if (const auto next = pickLivePartySpot(leader, stay.index, stay.spotId))
             {
-                stay.spotNext = next->id;
-                stay.seen.clear();
-                stay.spotLive = 0;
-                if (!campSpotById(stay.spotId))
+                const bool stoodDead = !campSpotById(stay.spotId);
+                bool       claimed   = false;
+                if (stoodDead)
                 {
-                    stay.spotDry = {};
-                    claimCampSpot(leader->id, next->id, true, true);
+                    claimed = claimCampSpot(leader->id, next->id, true, true);
                 }
-                aimWalk(Place{ static_cast<xi::ZoneId>(next->zone), next->center }, next->id);
-                continue;
+                else
+                {
+                    claimed = claimNextSpot(leader->id, next->id);
+                }
+                if (claimed)
+                {
+                    stay.spotNext = next->id;
+                    stay.seen.clear();
+                    stay.spotLive = 0;
+                    if (stoodDead)
+                    {
+                        stay.spotDry = {};
+                    }
+                    aimWalk(Place{ static_cast<xi::ZoneId>(next->zone), next->center }, next->id);
+                    continue;
+                }
             }
         }
         if (const auto held = stay.spotId != 0 ? campSpotById(stay.spotId) : std::nullopt)
         {
+            // Back to the spot underfoot. Drop a pending next the stay is no longer walking to.
+            if (stay.spotNext != 0)
+            {
+                clearCampNext(key);
+            }
             stay.spotNext = 0;
             aimWalk(Place{ static_cast<xi::ZoneId>(held->zone), held->center }, stay.spotId);
+            continue;
+        }
+        // The stand is dead and the new spot was refused. A next already claimed still walks.
+        const auto pendingId = campClaims().next(CampClaims::Owner::party(key));
+        if (const auto pending = pendingId != 0 ? campSpotById(pendingId) : std::nullopt)
+        {
+            stay.spotNext = pendingId;
+            aimWalk(Place{ static_cast<xi::ZoneId>(pending->zone), pending->center }, pendingId);
             continue;
         }
         // Before returnUntil is cleared. The yank walks to rec->spot the moment that timer is empty.
@@ -12543,16 +12717,63 @@ void noteDeadCampMarks()
         }
         // Walking from a dead spot to a live next. The claim is still on the dead id, and
         // the walk itself still resolves, so nothing else moves the claim onto the next spot.
+        // A refused commit drops that next from the stay. The walk must not keep an unclaimed spot.
         if (stay.spotNext != 0 && campSpotById(stay.spotNext) && gOnline != nullptr)
         {
+            bool tried   = false;
+            bool claimed = false;
             for (const auto& bot : *gOnline)
             {
                 auto* PChar = bot.entity();
                 if (PChar != nullptr && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
                     campKeyForParty(PChar->PParty->GetPartyID()) == entry.first)
                 {
-                    claimCampSpot(PChar->id, stay.spotNext, true, true);
+                    tried   = true;
+                    claimed = claimCampSpot(PChar->id, stay.spotNext, true, true);
                     break;
+                }
+            }
+            if (tried && !claimed)
+            {
+                const auto refused = stay.spotNext;
+                const auto key     = entry.first;
+                stay.spotNext = 0;
+                clearCampNext(key);
+                // The spot still resolves, so the dead-walk pass will not drop this outing.
+                // Erase it here or the party keeps walking onto a spot it does not hold.
+                const bool walkHit = campWalks.contains(key) && campWalks[key].spotId == refused;
+                bool       outingHit = false;
+                for (const auto& row : outings)
+                {
+                    if (row.second.campKey == key && row.second.spotId == refused)
+                    {
+                        outingHit = true;
+                        break;
+                    }
+                }
+                if (walkHit)
+                {
+                    campWalks.erase(key);
+                }
+                if (outingHit)
+                {
+                    std::erase_if(outings, [&](const auto& row) { return row.second.campKey == key && row.second.spotId == refused; });
+                }
+                if ((walkHit || outingHit) && gOnline != nullptr)
+                {
+                    for (auto& bot : *gOnline)
+                    {
+                        auto* PChar = bot.entity();
+                        if (PChar == nullptr || PChar->PParty == nullptr || campKeyForParty(PChar->PParty->GetPartyID()) != key)
+                        {
+                            continue;
+                        }
+                        if (bot.headingOut)
+                        {
+                            haltCampWalk(bot);
+                        }
+                    }
+                    noteOutingZones();
                 }
             }
         }
@@ -12689,13 +12910,16 @@ void noteDeadCampMarks()
                 if (const auto next = pickLiveSoloSpot(PChar, bot.activityCamp, bot.campSpotId, prey.targets, prey.lo, prey.hi))
                 {
                     // The old id must not stay. Next tick would see it as dead and halt this walk.
-                    claimCampSpot(bot.charId, next->id, false);
-                    bot.campSpotId     = next->id;
-                    bot.campSpotNext   = 0;
-                    bot.campSpotLogged = 0;
-                    bot.activitySpot   = Place{ static_cast<xi::ZoneId>(next->zone), next->center };
-                    bot.preyDrySince   = {};
-                    aimed              = true;
+                    // A refused claim leaves the id clear so the wander below runs instead.
+                    if (claimCampSpot(bot.charId, next->id, false))
+                    {
+                        bot.campSpotId     = next->id;
+                        bot.campSpotNext   = 0;
+                        bot.campSpotLogged = 0;
+                        bot.activitySpot   = Place{ static_cast<xi::ZoneId>(next->zone), next->center };
+                        bot.preyDrySince   = {};
+                        aimed              = true;
+                    }
                 }
             }
             if (!aimed)
@@ -19906,17 +20130,28 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                         }
                         if (!claimed && stay->spotId != 0 && campSpotFree(stay->spotId, PChar->id, true))
                         {
-                            stay->spotNext = 0;
                             if (const auto held = campSpotById(stay->spotId))
                             {
-                                claimCampSpot(PChar->id, stay->spotId, true, true);
-                                again     = Place{ PChar->getZone(), held->center };
-                                againSpot = stay->spotId;
+                                if (claimCampSpot(PChar->id, stay->spotId, true, true))
+                                {
+                                    stay->spotNext = 0;
+                                    again          = Place{ PChar->getZone(), held->center };
+                                    againSpot      = stay->spotId;
+                                    claimed        = true;
+                                }
+                            }
+                            else
+                            {
+                                // The id does not resolve. Keep it so the dry clock can leave.
+                                stay->spotNext = 0;
+                                claimed        = true;
                             }
                         }
                         else if (!claimed)
                         {
                             // Nothing free, and this party is not holding a spot. The old wander takes over.
+                            // A free stood spot whose claim was refused is not this branch: the stay stays,
+                            // and keepStoodClaim below drops a next the party does not hold.
                             releaseCampSpot(PChar->id);
                             stay->spotId   = 0;
                             stay->spotNext = 0;
@@ -19929,7 +20164,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                         // spotId so the dry clock, or the next pick, can leave.
                         stay->spotNext = 0;
                     }
-                    else
+                    else if (claimCampSpot(PChar->id, want, true))
                     {
                         if (want != stay->spotId)
                         {
@@ -19940,7 +20175,6 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                         }
                         stay->spotNext = 0;
                         // Taken when the party committed, pending for the walk. Arrival confirms it.
-                        claimCampSpot(PChar->id, stay->spotId, true);
                         if (const auto spot = campSpotById(stay->spotId))
                         {
                             moveCamp(PChar, spot->center);
@@ -19951,6 +20185,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                             }
                         }
                     }
+                    // A refused confirm does not move the party onto that spot and does not drop
+                    // the hold they already have. keepStoodClaim matches the stay to that hold.
                 }
             }
             // Capped, a player joined, keyGather, or any other stop short of the next spot.
