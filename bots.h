@@ -204,6 +204,14 @@ inline auto soloFocusOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SOLO_FOCUS", false); });
 }
 
+// SOLO_LOG (default false). One line for a solo engage, a cast under level 20, an add, a death, and a disengage.
+// Off, the tick reads this bool and does nothing else.
+inline auto soloLogOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SOLO_LOG", false); });
+}
+
 // Milliseconds of navmesh query shared by every bot on one think. 0 is off: queries run as before.
 inline auto pathBudgetMs() -> uint32
 {
@@ -2217,6 +2225,8 @@ struct ShopTrip
     uint32            budget{};
     uint32            spent{};
     bool              opened{};
+    bool              started{};    // the walk, the zone change, or the talk actually began. A decision alone is not a trip
+    bool              stopLogged{}; // the stop line was already written, so releaseShop does not write another
     timer::time_point until{};
     bool              partyTown{}; // a weapon buy that may finish while a party is idle in this town
     bool              smallPurse{}; // log "(small purse)": the purse was under the old 1000 reserve
@@ -2228,6 +2238,7 @@ struct ShopTrip
     uint8             fundLevel{};
     timer::time_point menuTalked{}; // Regine: when the talk that should open event 510 was sent
     bool              menuRetried{}; // the one repeat of that talk has been sent
+    uint8             regineLog{};   // last SOLO_LOG Regine step, so a wait is one line and not one per tick
 };
 
 // A Jeuno bazaar sit. Empty when the bot is not on one. Prices for the sit live in Bot::bazaarQuote.
@@ -2449,6 +2460,14 @@ struct Bot
     bool                        leaving{}; // deferred logout is waiting on the zone pass; other passes skip this bot
     timer::time_point           diedAt{};
     bool                        deathNoted{};    // this death is already a diary line
+    uint32                      soloMob{};       // SOLO_LOG: the mob this solo fight engaged. 0 when it is not logging one
+    std::string                 soloMobName;     // a copy. The mob can despawn before the death line
+    uint8                       soloMobLv{};
+    uint8                       soloHp{};        // HP percent at the engage
+    uint8                       soloMp{};        // MP percent at the engage
+    uint8                       soloCasts{};
+    uint32                      soloAdd{};       // one add already logged for this fight
+    timer::time_point           soloAt{};
     bool                        loginNoted{};    // this login is already a diary line
     bool                        loginPrepare{};  // the first gear prepare is still owed. A tick runs only a few of these
     bool                        loginSort{};     // the first inventory sort is still owed. Same budget, separate from later sorts
@@ -3712,6 +3731,8 @@ inline auto starterScrollItem(const uint16 spellId) -> uint16
     }
 }
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+// Logs the stop only after the walk started, then drops the trip.
+void noteShopStop(Bot& bot, const char* why);
 void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the menu and drop the walk
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool; // the bag purge waits while a sell can still happen
@@ -3811,6 +3832,15 @@ auto isTank(xi::Job job) -> bool; // PLD, WAR, NIN, RUN
 auto isCaster(xi::Job job) -> bool;
 auto knowsNoSpells(const CCharEntity* PChar) -> bool; // no spell this job can cast yet: fight in melee. A trust bit does not count
 auto spelllessMelee(const CCharEntity* PChar) -> bool; // that mage, or a RDM, with nothing to cast: prey and rest like a weak melee
+// WHM, BLM, or RDM who can cast, and is under level 10 or knows at most two damaging spells. Party casters are not this.
+auto lowLevelMage(const CCharEntity* PChar) -> bool;
+// That mage, alone, with enough MP to cast the opening spell and still have a second one.
+auto lowMageOpening(const CCharEntity* PChar) -> bool;
+// Alone, and under the bar the next fight uses: 80 HP and 50 MP when it will cast, otherwise 70 HP.
+auto lowMageNeedsRest(const CCharEntity* PChar) -> bool;
+auto lowMageCast(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, timer::time_point tick) -> bool;
+// SOLO_LOG cast line. No work when the switch is off.
+void noteSoloCast(Bot& bot, CCharEntity* PChar, CSpell* PSpell, CBattleEntity* PTarget);
 auto isRanged(CCharEntity* PChar) -> bool;  // a ranger or corsair that fights with its ranged weapon
 auto canShoot(CCharEntity* PChar) -> bool;  // any job with something to fire, enough to pull with
 auto mainTank(CCharEntity* PChar) -> CBattleEntity*;
@@ -3920,6 +3950,8 @@ auto travelRefused(CCharEntity* PChar, xi::ZoneId dest, const char* source) -> b
 auto errandBusy(const Bot& bot) -> bool;
 void noteMoveSwap(CCharEntity* PChar, xi::ZoneId dest, const char* source);
 auto moveSwapHeld(CCharEntity* PChar, xi::ZoneId dest, const char* source) -> bool;
+// A first-spell shop is leaving a farm zone. The minute's hold would keep the route from ever stepping.
+void clearMoveSwap(uint32 charId);
 // Walked zone lines and warps. The 30-minute drop, the follow-only hold (source "follow" still
 // crosses), and the same five-destinations counter travel() uses, including its caller census.
 auto walkZoneHeld(CCharEntity* PChar, xi::ZoneId dest, const char* source) -> bool;
