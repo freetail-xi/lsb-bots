@@ -1336,9 +1336,11 @@ void noteCampFeature()
 // stays flagged while CAMP_SPOTS is off, because the off list is ignored and the flag is still true.
 auto admitClaim(const uint32 spotId) -> bool
 {
-    // Off to on, this tick: campSpotById already answers a GM mark, and the machine has to as well.
-    // On to off is featureSyncOnClaim's Defer. The sweep at the end of the tick drops those claims
-    // after the dead-mark walks have been mended.
+    // Off to on, this tick: the decision is Now. syncCampClaims reloads marks and the off
+    // list, then flips the flag, so a claim sees the reloaded rows. Flipping first would
+    // reconcile against stale off and removed flags and drop a claim the reload would keep.
+    // On to off is Defer. The sweep at the end of the tick drops those claims after the
+    // dead-mark walks have been mended.
     if (claimFeatureSync(campClaims(), campSpotsOn()) == FeatureSync::Now)
     {
         syncCampClaims();
