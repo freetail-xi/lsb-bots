@@ -8003,7 +8003,10 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
     const auto origin = boxed ? box->center : PChar->loc.p;
     const float hunt  = boxed ? box->radius : kHuntRange;
     const float hunt2  = hunt * hunt;
-    const bool  weak   = spelllessMelee(PChar);
+    const bool  weak    = spelllessMelee(PChar);
+    // A solo low-level mage uses the same prey rule as crowdPick/huntTarget (S42A/S42C): no Decent mob
+    // without both nukes paid for, and no mob with a linker beside it. That pattern killed the Stone BLMs.
+    const bool  lowMage = PChar->PParty == nullptr && lowLevelMage(PChar);
     CMobEntity* PBest  = nullptr;
     float       best2  = 0.0f;
     std::vector<CMobEntity*> near;
@@ -8019,7 +8022,11 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
             {
                 return;
             }
-            if (weak)
+            if (lowMage && !lowMagePrey(PChar, PMob))
+            {
+                return;
+            }
+            if (weak || lowMage)
             {
                 near.push_back(PMob);
                 return;
@@ -8030,8 +8037,8 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
                 best2 = away2;
             }
         });
-    // A spell-less mage still skips a mob with a linker beside it. Ask that of the nearest, then the next.
-    if (weak)
+    // A spell-less or low-level mage still skips a mob with a linker beside it. Ask that of the nearest, then the next.
+    if (weak || lowMage)
     {
         std::ranges::sort(near, [&](const CMobEntity* a, const CMobEntity* b)
                           { return distanceSquared(origin, a->loc.p) < distanceSquared(origin, b->loc.p); });
@@ -10754,6 +10761,10 @@ void rememberPreySkip(const uint32 charId, const uint32 mobId, const timer::time
 // is already hitting this bot stays. The caller drops the focus so the next look picks another.
 auto dropStuckPrey(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick) -> bool
 {
+    if (PChar == nullptr || PTarget == nullptr)
+    {
+        return false;
+    }
     // Not stuck: the mob is on this bot or its pet, the bot already claimed it, or it is kneeling for MP mid-fight.
     const auto* PMobTarget = PTarget->GetBattleTarget();
     const bool  onUs       = PMobTarget == PChar || (PChar != nullptr && PChar->PPet != nullptr && PMobTarget == PChar->PPet);

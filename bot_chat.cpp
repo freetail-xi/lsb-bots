@@ -260,7 +260,7 @@ auto wantsPearl(const std::string& text) -> bool
 
 auto wantsParty(const std::string& text) -> bool
 {
-    return asksToJoin(text);
+    return asksToJoinPlain(text);
 }
 
 // Join words a Japanese player actually types. Auto-translate braces are not these.

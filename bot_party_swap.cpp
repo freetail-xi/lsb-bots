@@ -941,15 +941,11 @@ auto partyMakeRoomOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_MAKE_ROOM", false); });
 }
 
-auto asksToJoin(const std::string& text) -> bool
+// The old join words only. wantsParty (the generic invite paths) uses this, so a recruiting shout
+// ("need a WHM", "room for one more") never makes a free bot invite the recruiter, switch on or off.
+auto asksToJoinPlain(const std::string& text) -> bool
 {
     const auto lowered = lowerCase(text);
-    // "room for" and "need a WHM" are make-room phrases. With the switch off, wantsParty
-    // (which calls this) keeps the old word list, so a recruiting shout is not an invite.
-    if (partyMakeRoomOn() && (saysPhrase(lowered, { "room for" }) || needsJob(text)))
-    {
-        return true;
-    }
     static constexpr std::array<std::string_view, 11> words = {
         "party", "pt", "group", "grp", "invite", "inv", "join", "team", "lfp", "lfg", "duo",
     };
@@ -967,6 +963,16 @@ auto asksToJoin(const std::string& text) -> bool
         }
     }
     return false;
+}
+
+// Make-room only: the old words plus "room for" / "need a <job>" while PARTY_MAKE_ROOM is on.
+auto asksToJoin(const std::string& text) -> bool
+{
+    if (partyMakeRoomOn() && (saysPhrase(lowerCase(text), { "room for" }) || needsJob(text)))
+    {
+        return true;
+    }
+    return asksToJoinPlain(text);
 }
 
 auto partySwapHolds(const uint32 leaderId, const timer::time_point now) -> bool
