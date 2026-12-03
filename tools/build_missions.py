@@ -1267,6 +1267,7 @@ def main() -> None:
     w("};")
     w("")
     w("} // namespace bots::ms")
+    w("")
 
     out = HERE / "bot_mission_data.h"
     out.write_text("\n".join(lines) + "\n", encoding="utf8")

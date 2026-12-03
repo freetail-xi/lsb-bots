@@ -473,6 +473,16 @@ void notePathResult(const uint32 charId, const std::string_view what)
     track.result = std::string(what);
 }
 
+void clearPathResult(const uint32 charId)
+{
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || it->second.blocked)
+    {
+        return;
+    }
+    it->second.result.clear();
+}
+
 auto pathDebug(const uint32 charId) -> std::string
 {
     const auto it = gWalks.find(charId);
