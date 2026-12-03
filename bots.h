@@ -4034,6 +4034,18 @@ auto recruitLeaderIds() -> std::vector<uint32>;
 auto recruitByLeader(uint32 leaderId) -> PartyRecruit*;
 auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*; // this leader, or the party's, retargeted when the lead moves
 void recruitInvited(uint32 leaderId, timer::time_point now);
+
+// PARTY_MAKE_ROOM (default false). A full bot-led party lets one bot leave so a real player can join.
+auto partyMakeRoomOn() -> bool;
+auto asksToJoin(const std::string& text) -> bool; // the join phrases, including "room for" and "need a <job>"
+// True when this line was a join ask or a yes to a full-party offer, and this handled it.
+auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCharEntity* PSpeaker, uint8 kind, const std::string& text) -> bool;
+void partySwapMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time_point now);
+void partySwapSeek(std::vector<Bot>& online, timer::time_point now); // Seek Party flag, within 40 yalms, one offer
+// The bot who left walks away. True when this tick is that walk.
+auto partySwapTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto partySwapHolds(uint32 leaderId, timer::time_point now) -> bool;  // the open slot is waiting on a real player
+auto partySwapSkips(uint32 charId, uint32 leaderId, timer::time_point now) -> bool; // this bot just left that leader
 // True while this name was just invited, or did not accept and is inside the 10 minute hold.
 // The hold is by name and outlives the recruit. Accepting clears it.
 auto inviteCooling(const std::string& name, timer::time_point now) -> bool;

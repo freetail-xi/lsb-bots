@@ -18062,6 +18062,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
+    // Left a full party so a real player could join. The walk is theirs; the camp hunt is not.
+    if (partySwapTick(bot, packets, PChar, tick))
+    {
+        return;
+    }
+
     // A shop a cohort invite just started, in a zone with nobody watching. Standing idle below
     // used to return before the walk, so the buy never finished and the invite was declined.
     // Pool bots keep that idle stand. A mob already on this bot is fought, not walked past.
