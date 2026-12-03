@@ -167,6 +167,7 @@ constexpr float kPullLimit   = 100.0f; // and the furthest it goes, when there's
 constexpr float kCampReached = 3.0f;
 constexpr auto  kSpareTime   = std::chrono::seconds(30); // on top of the running time, for a trip's time limit
 constexpr float kCampDrift   = 20.0f; // the leader this far from camp pauses pulling
+constexpr float kSpotCampNear = 30.0f; // a pull camp farther than this from the spot center is not that spot
 constexpr uint8 kTroubleHPP  = 40;
 constexpr uint8 kLeaveAtHPP  = 10; // the monster at camp this low: the next can be pulled
 constexpr uint8 kTankPullHPP = 75; // the main tank's HP before another comes in on top of one
@@ -639,18 +640,26 @@ auto levelOf(const CCharEntity* PChar) -> int
 }
 
 // A set_camp order keeps the old 100 yalm reach around the point the player chose.
-// A built spot is used only while the leader is standing in that spot's zone.
+// A built spot boxes the pull only while the camp itself is that spot. A capped walk, or the
+// walk to the next spot, leaves the camp somewhere else and keeps kPullLimit.
 auto spotPullBoxed(const CCharEntity* PChar) -> bool
 {
-    if (PChar != nullptr && PChar->PParty != nullptr && PChar->PParty->GetLeader() != nullptr)
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() == nullptr)
     {
-        const auto it = pulls.find(PChar->PParty->GetLeader()->id);
-        if (it != pulls.end() && it->second.ordered)
-        {
-            return false;
-        }
+        return false;
     }
-    return tableSpotRadius(PChar) > 0.0f;
+    auto* PLead = PChar->PParty->GetLeader();
+    const auto it = pulls.find(PLead->id);
+    if (it == pulls.end() || it->second.ordered || PLead->loc.zone == nullptr || it->second.zone != PLead->getZone())
+    {
+        return false;
+    }
+    const auto center = tableSpotCenter(PChar);
+    if (!center)
+    {
+        return false;
+    }
+    return distance(it->second.camp, *center) <= kSpotCampNear;
 }
 
 auto spotPullReach(const CCharEntity* PChar) -> float

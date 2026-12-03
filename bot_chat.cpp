@@ -2383,6 +2383,8 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 
         // A real player who asked a JP bot to join, in Japanese, is JP-ok for 30 minutes.
         // Their own party invites when it has room. A full party asks any other JP leader, then makes room.
+        // A queued JP invite is not also a make-room on whatever other party heard the line.
+        bool jpQueuedInvite = false;
         if (jpBotsOn() && PSender != nullptr && !isPoolChar(PSender->id) &&
             std::ranges::any_of(listeners, [](const Listener& listener) { return listener.bot->jpBot; }))
         {
@@ -2414,6 +2416,7 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                     if (plan.invite)
                     {
                         jpReplyKind[asked->bot->charId] = 1;
+                        jpQueuedInvite = true;
                     }
                     else if (plan.full)
                     {
@@ -2456,8 +2459,34 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
             ShowInfoFmt("bots: {} asked not to be invited", from);
         }
 
+        // A reply to the leader who asked. A clear yes or no is local. Anything else is a normal tell.
+        // This runs before make-room, so "sure inv" is the Harem's yes and not a second invite.
+        auto huntReply = HaremHear::Miss;
+        if (isTell(kind) && PSender != nullptr && !isPoolChar(PSender->id))
+        {
+            const auto& said = listeners.front().heard.text;
+            for (const auto& listener : listeners)
+            {
+                const auto heard = haremHear(online, listener.bot->charId, from, said);
+                if (heard == HaremHear::Taken)
+                {
+                    huntReply = HaremHear::Taken;
+                    break;
+                }
+                if (heard == HaremHear::Queued)
+                {
+                    huntReply = HaremHear::Queued;
+                }
+            }
+            if (huntReply == HaremHear::Taken)
+            {
+                continue;
+            }
+        }
+
         // A full bot party makes room for a real player. Off, or not this kind of ask: the old invite path.
-        if (PSender != nullptr && !isPoolChar(PSender->id) && partyMakeRoomOn())
+        // A JP invite, or a hunt reply already queued, is that path; make-room must not start a second one.
+        if (!jpQueuedInvite && huntReply != HaremHear::Queued && PSender != nullptr && !isPoolChar(PSender->id) && partyMakeRoomOn())
         {
             std::vector<Bot*> heard;
             heard.reserve(listeners.size());
@@ -2469,18 +2498,6 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                 }
             }
             if (partySwapChat(online, heard, PSender, kind, listeners.front().heard.text))
-            {
-                continue;
-            }
-        }
-
-        // A reply to the leader who asked. A clear yes or no is local. Anything else is a normal tell.
-        if (isTell(kind) && PSender != nullptr && !isPoolChar(PSender->id))
-        {
-            const auto& said = listeners.front().heard.text;
-            const bool hunt = std::ranges::any_of(listeners, [&](const Listener& listener)
-                                                  { return haremHear(online, listener.bot->charId, from, said); });
-            if (hunt)
             {
                 continue;
             }

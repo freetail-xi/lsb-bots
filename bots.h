@@ -3400,7 +3400,15 @@ auto citizenHomeZone(uint32 charId) -> xi::ZoneId;
 
 // bot_harem.cpp. HAREM_NM off: none of this runs.
 void haremTick(sol::state& lua, timer::time_point tick); // era kings, window deaths, hunts whose leader is gone
-auto haremHear(std::vector<Bot>& online, uint32 hearer, const std::string& from, const std::string& text) -> bool;
+// Miss: not a reply to an open hunt ask. Taken: a yes or a no, the line is done.
+// Queued: an unclear reply was sent to the hunt judge. It is not also a party invite.
+enum class HaremHear : uint8
+{
+    Miss,
+    Taken,
+    Queued,
+};
+auto haremHear(std::vector<Bot>& online, uint32 hearer, const std::string& from, const std::string& text) -> HaremHear;
 void haremJudge(const std::string& from, bool yes);      // the party brain's hunt_yes / hunt_no
 auto haremAccepted(uint32 leader, const std::string& name) -> bool; // yes to this leader, so her invite skips the level band
 auto haremExpects(uint32 charId) -> bool;                // a join request during the ask is a yes
@@ -4096,7 +4104,7 @@ void claimCampSpot(uint32 charId, uint32 spotId, bool party);
 void releaseSoloSpot(uint32 charId);
 void releasePartySpot(uint32 charId); // a party claim only; a solo still standing keeps the spot
 void releaseCampSpot(uint32 charId);
-auto campClaimantOnline(uint32 charId) -> bool; // in the bot list, including while zoning. A missing bot's claim can be dropped.
+auto campClaimantOnline(uint32 charId) -> bool; // a pool bot (including while zoning), a leader who still has a camp stay, or a real player GetChar can see. A missing claim can be dropped.
 void retargetCampClaim(uint32 fromId, uint32 toId);
 auto campSpotFree(uint32 spotId, uint32 selfId, bool party) -> bool;
 auto afterEra(uint16 zoneId) -> bool; // Abyssea, and zones numbered 256 and up

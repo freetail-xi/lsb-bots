@@ -36,7 +36,8 @@ namespace bots
 namespace
 {
 
-constexpr auto  kOfferFor    = std::chrono::minutes(15);
+constexpr auto  kOfferFor     = std::chrono::minutes(15);
+constexpr auto  kDeclineSoon  = std::chrono::minutes(2); // a /say or /party "no" after this is not the offer
 constexpr auto  kSkipFor     = std::chrono::minutes(15);
 constexpr auto  kAcceptFor   = std::chrono::seconds(60);
 constexpr auto kLeaveFor   = std::chrono::seconds(30);
@@ -86,6 +87,7 @@ struct Offer
     uint32            leaderId{};
     timer::time_point until{};
     bool              open{ true };
+    timer::time_point at{}; // when the offer was made; a /say "no" only counts soon after this
 };
 
 struct SkipRow
@@ -273,6 +275,23 @@ auto saysNo(const std::vector<std::string>& words) -> bool
         }
     }
     return false;
+}
+
+// A reply to the offer, not a sentence that happens to contain "no". "no thanks" counts. "no idea" does not.
+auto bareNo(const std::vector<std::string>& words) -> bool
+{
+    if (words.empty() || words.size() > 3 || !saysNo(words))
+    {
+        return false;
+    }
+    for (const auto& word : words)
+    {
+        if (word != "no" && word != "nope" && word != "nah" && word != "thanks" && word != "thank" && word != "ty")
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 auto saysYes(const std::vector<std::string>& words) -> bool
@@ -925,7 +944,9 @@ auto partyMakeRoomOn() -> bool
 auto asksToJoin(const std::string& text) -> bool
 {
     const auto lowered = lowerCase(text);
-    if (saysPhrase(lowered, { "room for" }) || needsJob(text))
+    // "room for" and "need a WHM" are make-room phrases. With the switch off, wantsParty
+    // (which calls this) keeps the old word list, so a recruiting shout is not an invite.
+    if (partyMakeRoomOn() && (saysPhrase(lowered, { "room for" }) || needsJob(text)))
     {
         return true;
     }
@@ -1003,8 +1024,11 @@ auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCh
         else if (offered->second.open && hearsLeader(heard, PSpeaker, kind, offered->second.leaderId))
         {
             // A yes wins, so "yeah no problem" accepts. Anything else leaves the offer open.
-            const bool accept  = saysYes(words) || asksToJoin(text);
-            const bool decline = !accept && saysNo(words);
+            // A tell to the leader can decline in so many words. A /say or /party line declines only
+            // when it is a short "no" soon after the offer, so "no idea where the npc is" does not.
+            const bool accept    = saysYes(words) || asksToJoin(text);
+            const bool toLeader  = isTell(kind) && std::ranges::any_of(heard, [&](const Bot* bot) { return bot != nullptr && bot->charId == offered->second.leaderId; });
+            const bool decline   = !accept && ((toLeader && saysNo(words)) || (!isTell(kind) && timer::now() <= offered->second.at + kDeclineSoon && bareNo(words)));
             if (accept || decline)
             {
                 offered->second.open = false;
@@ -1270,7 +1294,7 @@ void partySwapSeek(std::vector<Bot>& online, const timer::time_point now)
     }
     const auto line = std::string("We're full but I can make room for you, want in?");
     tell(*best.leader, best.player->getName(), line);
-    offers[best.player->id] = Offer{ best.leader->charId, now + kOfferFor, true };
+    offers[best.player->id] = Offer{ best.leader->charId, now + kOfferFor, true, now };
     ShowInfoFmt("bots: {} offers {} a slot (full)", best.leader->name, best.player->getName());
 }
 
