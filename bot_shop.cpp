@@ -1025,6 +1025,19 @@ void dropStaleCoreFund(Bot& bot, CCharEntity* PChar)
 auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 {
     auto& trip = *bot.shop;
+    // A shop menu left open blocks the scroll read on the next tick. csid 603 completes Flyers on every option.
+    const auto closeMenu = [&]()
+    {
+        if (PChar->isInEvent() && (PChar->currentEvent == nullptr || PChar->currentEvent->eventId != 603))
+        {
+            endEvent(bot, packets, PChar);
+        }
+    };
+    const auto stopTrip = [&](const char* why)
+    {
+        closeMenu();
+        noteShopStop(bot, why);
+    };
     if (trip.guild && !openNow(shops::kVendors[trip.vendor]))
     {
         ShowInfoFmt("bots: {} skips shopping: {} is closed", bot.name, prettyName(trip.npcName));
@@ -1101,6 +1114,11 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         if (slot < 0)
         {
             ++trip.next;
+            if (trip.next >= trip.count)
+            {
+                stopTrip(trip.spent > 0 ? "bought" : "not stocking");
+                return false;
+            }
             return true;
         }
         const auto price = PChar->Container->getQuantity(static_cast<uint8>(slot));
@@ -1108,13 +1126,28 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         if (price == 0 || price > left)
         {
             ++trip.next;
+            if (trip.next >= trip.count)
+            {
+                stopTrip(trip.spent > 0 ? "bought" : (price == 0 ? "not stocking" : "can't pay"));
+                return false;
+            }
             return true;
         }
         qty = std::min<uint16>(qty, static_cast<uint16>(left / price));
         if (qty == 0)
         {
             ++trip.next;
+            if (trip.next >= trip.count)
+            {
+                stopTrip(trip.spent > 0 ? "bought" : "can't pay");
+                return false;
+            }
             return true;
+        }
+        if (freeRoom(PChar) <= 0)
+        {
+            stopTrip("no room");
+            return false;
         }
         auto  packet        = makePacket<GP_CLI_COMMAND_SHOP_BUY>();
         auto* buy           = packet->as<GP_CLI_COMMAND_SHOP_BUY>();
@@ -1145,6 +1178,24 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         }
         ShowInfoFmt("bots: {} buys {} {} from {} at {} for {}g", bot.name, qty, itemLabel(line.item), prettyName(trip.npcName),
                     zoneLabel(PChar->getZone()), cost);
+        // Cure, Dia, Banish, and the six elementals. Read within a minute; a five-minute skip used to outlast the bag.
+        switch (line.item)
+        {
+            case 4609:
+            case 4631:
+            case 4636:
+            case 4752:
+            case 4757:
+            case 4762:
+            case 4767:
+            case 4772:
+            case 4777:
+                bot.scrollOwedItem  = line.item;
+                bot.scrollOwedUntil = timer::now() + std::chrono::minutes(1);
+                break;
+            default:
+                break;
+        }
         if (trip.smallPurse)
         {
             ShowInfoFmt("bots: {} spends {} of {} on {} (small purse)", bot.name, cost, before, itemLabel(line.item));
@@ -1160,9 +1211,32 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
             }
         }
     }
+    uint32 had = 0;
+    for (const auto& heldRow : held)
+    {
+        had += heldRow.second;
+    }
+    const auto nowCount = charutils::getItemCount(PChar, line.item);
+    if (charge.kind != Charge::Kept && nowCount <= had)
+    {
+        // No room blocks every later line. One refused line does not: the rest of the list can still be bought.
+        if (freeRoom(PChar) <= 0)
+        {
+            stopTrip("no room");
+            return false;
+        }
+        ++trip.next;
+        if (trip.next >= trip.count)
+        {
+            stopTrip(charge.kind == Charge::Lost ? "didn't keep" : "didn't take");
+            return false;
+        }
+        return true;
+    }
     ++trip.next;
     if (trip.next >= trip.count)
     {
+        closeMenu();
         releaseShop(bot);
         return false;
     }
@@ -1314,7 +1388,21 @@ void releaseShop(Bot& bot)
 {
     // The sell that just covered the scroll is not "the next trip". Its end arms the watch.
     // Any later trip that ends without buying that scroll drops the earmark.
-    // The stop line is noteShopStop's. A buy that finished, or a skip that already said why, is not "stopped".
+    // Every trip ends with one stop line. noteShopStop writes it first; a buy or a silent release writes it here.
+    if (bot.shop && !bot.shop->stopLogged)
+    {
+        const char* why = "didn't buy";
+        if (bot.shop->spent > 0)
+        {
+            why = "bought";
+        }
+        else if (bot.shop->earned > 0 || bot.shop->sold > 0)
+        {
+            why = "sold";
+        }
+        ShowInfoFmt("bots: {} stops shopping: {}", bot.name, why);
+        bot.shop->stopLogged = true;
+    }
     const bool fundMet = bot.shop && bot.shop->selling && bot.shop->fundGil != 0 && bot.coreFundItem != 0 && bot.coreFund == bot.shop->fundGil &&
                          bot.coreFundItem == bot.shop->fundItem;
     const bool started = bot.shop && bot.shop->started;
@@ -3927,6 +4015,11 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         if (PChar->isInEvent())
         {
             endEvent(bot, packets, PChar);
+        }
+        // Buy on this tick. Waiting one tick left the menu closed and the packet was refused, with no stop line.
+        if (!trip.selling && PChar->Container != nullptr && PChar->Container->getExSize() > 0)
+        {
+            return buyOne(bot, packets, PChar);
         }
         return true;
     }

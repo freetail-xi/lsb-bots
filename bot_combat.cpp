@@ -621,12 +621,30 @@ auto buffLadder(const StatusEffect effect) -> std::span<const SpellID>
     }
 }
 
+// spell::CanUseSpell checks the job and the level only. The server casts through CCharEntity::CanUseSpell,
+// which also requires the spell to be learned. An unlearned Protect used to pass here, get packet-sent,
+// and never land, so the 30s throttle fired again for the whole hour.
+auto spellReady(CBattleEntity* PEntity, CSpell* PSpell) -> bool
+{
+    if (PEntity == nullptr || PSpell == nullptr)
+    {
+        return false;
+    }
+    if (auto* PChar = dynamic_cast<CCharEntity*>(PEntity))
+    {
+        // hasSpell is what the server requires. CanUseSpell also folds in the magic recast, which would
+        // make a learned Protect look unknown for the whole recast and hand the buff to someone else.
+        return charutils::hasSpell(PChar, static_cast<uint16>(PSpell->getID())) != 0 && spell::CanUseSpell(PChar, PSpell);
+    }
+    return spell::CanUseSpell(PEntity, PSpell);
+}
+
 auto knowsBuff(CCharEntity* PChar, const StatusEffect effect) -> bool
 {
     return std::ranges::any_of(buffLadder(effect), [&](const SpellID id)
                                {
                                    auto* PSpell = spell::GetSpell(id);
-                                   return PSpell != nullptr && spell::CanUseSpell(PChar, PSpell);
+                                   return spellReady(PChar, PSpell);
                                });
 }
 
@@ -648,7 +666,7 @@ auto ownerCanBuff(CBattleEntity* POwner, const StatusEffect effect) -> bool
     return std::ranges::any_of(buffLadder(effect), [&](const SpellID id)
                                {
                                    auto* PSpell = spell::GetSpell(id);
-                                   return PSpell != nullptr && spell::CanUseSpell(POwner, PSpell) && POwner->health.mp >= PSpell->getMPCost();
+                                   return spellReady(POwner, PSpell) && POwner->health.mp >= PSpell->getMPCost();
                                });
 }
 
@@ -901,7 +919,7 @@ auto tryCast(Bot& bot, PacketSystem& packets, const SpellID id, CBattleEntity* P
         return false;
     }
 
-    if (PSpell == nullptr || !spell::CanUseSpell(PChar, PSpell) || restrained(bot, PSpell) || PChar->health.mp < PSpell->getMPCost() ||
+    if (PSpell == nullptr || !spellReady(PChar, PSpell) || restrained(bot, PSpell) || PChar->health.mp < PSpell->getMPCost() ||
         PChar->PRecastContainer->HasRecast(xi::RecastType::Magic, static_cast<xi::Recast>(id), 0s) || distance(PChar->loc.p, PTarget->loc.p) > kSpellRange)
     {
         return false;
@@ -2378,8 +2396,15 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
         }
     }
 
-    if (covers && (buff(bot, packets, members, StatusEffect::Protect, { SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect }, tick) ||
-                   buff(bot, packets, members, StatusEffect::Shell, { SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell }, tick)))
+    // A low solo mage spends its nuke MP on Protect before every fight when this runs in combat.
+    // Out of combat, and only with a full MP pool. Party casters and anyone past that band keep the usual refresh.
+    bool protectNow = true;
+    if (PChar->PParty == nullptr && lowLevelMage(PChar))
+    {
+        protectNow = PTarget == nullptr && PChar->GetMaxMP() > 0 && PChar->health.mp >= PChar->GetMaxMP();
+    }
+    if (covers && protectNow && (buff(bot, packets, members, StatusEffect::Protect, { SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect }, tick) ||
+                                 buff(bot, packets, members, StatusEffect::Shell, { SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell }, tick)))
     {
         return true;
     }
