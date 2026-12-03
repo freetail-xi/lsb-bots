@@ -3157,10 +3157,60 @@ std::map<uint32, timer::time_point> cureAsks;
 constexpr auto                      kAskLasts   = std::chrono::seconds(5);
 constexpr uint32                    kAskCureKey = 0xC0000;
 
+// A spell-less mage under the HP line, next to a healer, with TP that /heal would drop. The ask is renewed
+// every tick, so this remembers the first one. floor is the lowest HP percent since that ask. Damage
+// lowers it, so a cure is a rise from the bottom, not from the first sample. A point or two is regen.
+// Twenty seconds with no rise of 5 and wantsRest kneels anyway. Logout drops the row.
+struct CureWait
+{
+    timer::time_point since{};
+    uint8             floor{ 255 };
+};
+std::map<uint32, CureWait> cureWaits;
+constexpr auto             kCureWait = std::chrono::seconds(20);
+constexpr auto             kCureRise = 5;
+
+void trackCureAsk(const CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    if (cureWaits.size() >= 512 && !cureWaits.contains(PChar->id))
+    {
+        cureWaits.erase(cureWaits.begin());
+    }
+    auto&      row = cureWaits[PChar->id];
+    const auto hpp = PChar->GetHPP();
+    if (row.since == timer::time_point{})
+    {
+        row.since = tick;
+        row.floor = hpp;
+    }
+    else if (hpp < row.floor)
+    {
+        row.floor = hpp;
+    }
+    else if (hpp >= static_cast<uint16>(row.floor) + kCureRise)
+    {
+        row.since = tick;
+        row.floor = hpp;
+    }
+}
+
 } // namespace
+
+void clearCureWait(const uint32 charId)
+{
+    cureWaits.erase(charId);
+}
 
 void askForCure(Bot& bot, const timer::time_point tick)
 {
+    if (const auto* PChar = bot.entity(); PChar != nullptr && spelllessMelee(PChar))
+    {
+        trackCureAsk(PChar, tick);
+    }
     cureAsks[bot.charId] = tick;
     if (throttle(bot, kAskCureKey, bot.charId, std::chrono::minutes(2), tick))
     {
@@ -4431,9 +4481,36 @@ auto healerBeside(const CCharEntity* PChar) -> bool
                                });
 }
 
+// True once a spell-less mage has been asking for 20s and the HP percent has not risen. The clock starts in askForCure.
+auto cureUnanswered(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || !spelllessMelee(PChar))
+    {
+        return false;
+    }
+    const auto it = cureWaits.find(PChar->id);
+    if (it == cureWaits.end() || it->second.since == timer::time_point{})
+    {
+        return false;
+    }
+    const auto hpp = PChar->GetHPP();
+    if (hpp < it->second.floor)
+    {
+        it->second.floor = hpp;
+    }
+    else if (hpp >= static_cast<uint16>(it->second.floor) + kCureRise)
+    {
+        it->second.since = timer::now();
+        it->second.floor = hpp;
+        return false;
+    }
+    return timer::now() - it->second.since >= kCureWait;
+}
+
 // Out of a fight, rest() kneels on this. willRest is the same predicate, so a pull counts the sits rest() will actually take.
 // Low HP when Signet or Sigil keeps the TP, or when nobody else can cure them. Low MP for a caster with no pet, or once TP is
-// gone, or when nobody else can cure them. An order to rest is rest()'s own flag and is not part of this.
+// gone, or when nobody else can cure them. A spell-less mage next to a healer waits 20s for that cure, then kneels anyway.
+// An order to rest is rest()'s own flag and is not part of this.
 auto wantsRest(const CBattleEntity* PMember) -> bool
 {
     const auto* PChar = dynamic_cast<const CCharEntity*>(PMember);
@@ -4457,7 +4534,15 @@ auto wantsRest(const CBattleEntity* PMember) -> bool
     const bool lowMP   = PChar->GetMaxMP() > 0 && PChar->GetMPP() <= restMpPct();
     const bool keepsTP = signetWorks(PChar) || PChar->health.tp == 0;
     const bool healer  = healerBeside(PChar);
-    return (lowHP && (keepsTP || !healer)) || (lowMP && (caster || PChar->health.tp == 0 || !healer));
+    const bool waiting = spelllessMelee(PChar) && lowHP && healer && !keepsTP;
+    // Drop the clock once HP is back over the line. A healer that is missing for one tick must not
+    // restart the 20s, or a busy cure would be waited out forever.
+    if (!spelllessMelee(PChar) || !lowHP)
+    {
+        cureWaits.erase(PChar->id);
+    }
+    const bool gaveUp = waiting && cureUnanswered(PChar);
+    return (lowHP && (keepsTP || !healer || gaveUp)) || (lowMP && (caster || PChar->health.tp == 0 || !healer));
 }
 
 // A ranger with a bow or gun and something to fire from it.

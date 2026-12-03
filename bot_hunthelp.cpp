@@ -7,6 +7,7 @@
 #include "bots.h"
 
 #include "bot_harem_data.h"
+#include "bot_order_help.h"
 #include "bot_route.h"
 
 #include "common/logging.h"
@@ -1390,7 +1391,9 @@ void noteHuntChat(std::vector<Bot>& online)
             taken.push_back(key);
             continue;
         }
-        if (isPartyKind(row.kind))
+        // Party "help me" stays an attack for planOrder. A hunt or quest request is handled here
+        // first (handleChat calls noteHuntChat before planOrder). Taken lines are pulled off heard.
+        if (isPartyKind(row.kind) && !orderHelpRequest(folded))
         {
             continue;
         }

@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <optional>
@@ -1118,6 +1119,22 @@ class BotModule : public CPPModule
         }
     }
 
+    // One interval. A later zone-in or time-server tick does not schedule a second.
+    void startTick(Scheduler* scheduler, const bool fromPlayer)
+    {
+        if (!enabled_ || tickToken_ || scheduler == nullptr)
+        {
+            return;
+        }
+        scheduler_ = scheduler;
+        ShowInfoFmt("bots: tick started {}", fromPlayer ? "(player zone-in)" : "(no player yet)");
+        tickToken_.emplace(scheduler_->intervalOnMainThread(kLogicUpdateInterval,
+                                                            [this]()
+                                                            {
+                                                                tick();
+                                                            }));
+    }
+
     // Split: stamp this port on the time-server tick, which runs with no player here.
     // The bot tick does not, so a quiet map would otherwise look dead.
     void OnTimeServerTick() override
@@ -1129,20 +1146,16 @@ class BotModule : public CPPModule
         bots::noteMapBeat();
     }
 
-    // The engine's scheduler is only reachable through a real player's session.
+    // The engine's scheduler is only reachable through a real player's session: LSB keeps CZone's and
+    // MapEngine's out of a module's reach, and reading them by layout would break on any LSB update.
+    // So the pool starts at the first real zone-in (on the test server, the VanaCams camera character).
     void OnCharZoneIn(CCharEntity* PChar) override
     {
-        if (!enabled_ || tickToken_ || poolIds_.contains(PChar->id) || !PChar->PSession || !PChar->PSession->scheduler)
+        if (!enabled_ || tickToken_ || PChar == nullptr || poolIds_.contains(PChar->id) || !PChar->PSession || !PChar->PSession->scheduler)
         {
             return;
         }
-
-        scheduler_ = PChar->PSession->scheduler;
-        tickToken_.emplace(scheduler_->intervalOnMainThread(kLogicUpdateInterval,
-                                                            [this]()
-                                                            {
-                                                                tick();
-                                                            }));
+        startTick(PChar->PSession->scheduler, true);
     }
 
     // A real player's party invite pulls the bot out of whatever party it's in, so the invite can land.
@@ -4550,6 +4563,7 @@ class BotModule : public CPPModule
             bots::endWoundsFarm(bot, timer::now(), "handoff");
         }
         bots::clearGrassAsk(bot.charId);
+        bots::clearCureWait(bot.charId);
 
         const auto prev = PChar->loc.zone != nullptr ? PChar->getZone() : dest;
         // Not Shutdown: a logout would delete the party row. Zoning keeps it for the other map.
@@ -4907,6 +4921,7 @@ class BotModule : public CPPModule
             bots::endWoundsFarm(bot, timer::now(), "logout");
         }
         bots::clearGrassAsk(bot.charId);
+        bots::clearCureWait(bot.charId);
         bots::noteLastSeen(bot);
         bots::releaseBot(bot.charId);
         {
@@ -5008,6 +5023,7 @@ class BotModule : public CPPModule
             bots::endWoundsFarm(bot, timer::now(), "logout");
         }
         bots::clearGrassAsk(bot.charId);
+        bots::clearCureWait(bot.charId);
         bots::releaseCrowdHold(bot.charId);
         bots::townRelease(bot, packets_.get(), PChar);
         // Held or not, the entry goes with the character. A stale /away is cleared at the next login.

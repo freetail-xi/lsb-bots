@@ -3862,8 +3862,10 @@ auto namedAs(const CBattleEntity* PMember, std::string_view name) -> bool;  // i
 auto signetWorks(const CBattleEntity* PEntity) -> bool; // resting heals more and costs no TP here
 auto healerBeside(const CCharEntity* PChar) -> bool;    // another living WHM, RDM, or SCH in the party
 auto wantsRest(const CBattleEntity* PMember) -> bool;   // the out-of-fight kneel rest() and willRest share
+auto cureUnanswered(const CCharEntity* PChar) -> bool;  // spell-less, asked, 20s, HP percent did not rise 5 from its floor
 auto needsCleanse(const CCharEntity* PChar, const CBattleEntity* PMember) -> bool; // a WHM ailment from that list
 void askForCure(Bot& bot, timer::time_point tick);      // the party's healer answers it first
+void clearCureWait(uint32 charId);                      // logout: the 20s clock does not carry into the next session
 auto askedForCure(uint32 charId, timer::time_point tick) -> bool;
 auto hateStatus(CCharEntity* PChar, CBattleEntity* PTarget) -> std::string;
 auto deadToRaise(CCharEntity* PChar) -> CCharEntity*;
