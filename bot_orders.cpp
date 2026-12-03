@@ -7,6 +7,7 @@
 
 #include "bots.h"
 #include "bot_kill_order.h"
+#include "bot_order_help.h"
 
 #include "map/ability.h"
 #include "map/entities/char_entity.h"
@@ -345,12 +346,14 @@ auto parse(const std::string& text, const std::vector<std::string>* names = null
         return Request{ OrderKind::Charm, {}, true, "charm the monster" };
     }
     // "help me" is an attack. "help with ..." is not: that request belongs to the help-call path.
+    // "help me with", "help me camp/farm/get to/find/do", and the hunt-help phrases are the same kind of
+    // request. They are excluded before this fallback. A "kill" that leads its own sentence still is.
     // "kill" or "attack" has to lead the sentence. A later "engage" or "get it" after a negated
     // kill sentence is not an order: parseKillOrder drops that hit. So is an "engage" or "get it" the parser
     // did not take ("don't attack, I'll get it").
     // "nice kill", "we're killing it", "kill time", and "don't kill" are chat. "stop" is still a stop, above.
     const auto killed = attackLine(t, names);
-    const bool helpMe = says(t, "help me") && !says(t, "help with");
+    const bool helpMe = says(t, "help me") && !says(t, "help with") && !orderHelpRequest(t);
     const bool engage = saysAny(t, { "engage", "get it" });
     if (killed.hit)
     {

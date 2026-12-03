@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <optional>
@@ -966,6 +967,46 @@ auto takeQuietReport() -> std::pair<uint32, uint64>
     return report;
 }
 
+// CZone::scheduler_ is protected and is a reference, so a module cannot name it or take its
+// address as a pointer-to-member. config_ is the next member. A derived class may name that one.
+// Its offset is the vptr plus the scheduler reference (ctor stores the scheduler at this+8,
+// config at this+16). A mismatch logs once and leaves the tick to a player zone-in.
+struct ZoneConfigView : CZone
+{
+    static auto configMember() -> MapConfig CZone::*
+    {
+        return &ZoneConfigView::config_;
+    }
+};
+
+auto zoneScheduler(CZone* PZone) -> Scheduler*
+{
+    if (PZone == nullptr)
+    {
+        return nullptr;
+    }
+    const auto configOff = static_cast<std::size_t>(reinterpret_cast<const unsigned char*>(&(PZone->*ZoneConfigView::configMember())) -
+                                                     reinterpret_cast<const unsigned char*>(PZone));
+    if (configOff < sizeof(void*))
+    {
+        return nullptr;
+    }
+    const auto schedOff = configOff - sizeof(void*);
+    if (schedOff != sizeof(void*))
+    {
+        static bool once = false;
+        if (!once)
+        {
+            once = true;
+            ShowErrorFmt("bots: zone scheduler layout changed (config at {})", configOff);
+        }
+        return nullptr;
+    }
+    Scheduler* scheduler = nullptr;
+    std::memcpy(&scheduler, reinterpret_cast<const unsigned char*>(PZone) + schedOff, sizeof(scheduler));
+    return scheduler;
+}
+
 } // namespace
 
 class BotModule : public CPPModule
@@ -1115,10 +1156,50 @@ class BotModule : public CPPModule
                 ShowInfoFmt("bots: {}: 0/{} online, {} 0 wearing", row.census, flagged[row.id], row.word);
             }
         }
+        // KEEP_ONLINE / EMPTY_MAX_ONLINE need the tick with nobody online. Zones are loaded by now.
+        startTickWithoutPlayer();
+    }
+
+    // One interval. A later zone-in or time-server tick does not schedule a second.
+    void startTick(Scheduler* scheduler, const bool fromPlayer)
+    {
+        if (!enabled_ || tickToken_ || scheduler == nullptr)
+        {
+            return;
+        }
+        scheduler_ = scheduler;
+        ShowInfoFmt("bots: tick started {}", fromPlayer ? "(player zone-in)" : "(no player yet)");
+        tickToken_.emplace(scheduler_->intervalOnMainThread(kLogicUpdateInterval,
+                                                            [this]()
+                                                            {
+                                                                tick();
+                                                            }));
+    }
+
+    // The map scheduler lives on every zone. OnInit and the time-server tick can see one with no player.
+    void startTickWithoutPlayer()
+    {
+        if (!enabled_ || tickToken_)
+        {
+            return;
+        }
+        if (!bots::settingOr<bool>("bots.KEEP_ONLINE", false) && bots::settingOr<uint32>("bots.EMPTY_MAX_ONLINE", 0) == 0)
+        {
+            return;
+        }
+        for (const auto& entry : g_PZoneList)
+        {
+            startTick(zoneScheduler(entry.second), false);
+            if (tickToken_)
+            {
+                return;
+            }
+        }
     }
 
     // Split: stamp this port on the time-server tick, which runs with no player here.
-    // The bot tick does not, so a quiet map would otherwise look dead.
+    // The bot tick does not, so a quiet map would otherwise look dead. The same tick is how the
+    // pool starts when KEEP_ONLINE is on and nobody has zoned in yet.
     void OnTimeServerTick() override
     {
         if (!enabled_)
@@ -1126,22 +1207,18 @@ class BotModule : public CPPModule
             return;
         }
         bots::noteMapBeat();
+        startTickWithoutPlayer();
     }
 
-    // The engine's scheduler is only reachable through a real player's session.
+    // A player's session is the other way onto the scheduler. Kept for a server that is not holding
+    // an empty pool, and for the case where no zone was loaded at OnInit.
     void OnCharZoneIn(CCharEntity* PChar) override
     {
-        if (!enabled_ || tickToken_ || poolIds_.contains(PChar->id) || !PChar->PSession || !PChar->PSession->scheduler)
+        if (!enabled_ || tickToken_ || PChar == nullptr || poolIds_.contains(PChar->id) || !PChar->PSession || !PChar->PSession->scheduler)
         {
             return;
         }
-
-        scheduler_ = PChar->PSession->scheduler;
-        tickToken_.emplace(scheduler_->intervalOnMainThread(kLogicUpdateInterval,
-                                                            [this]()
-                                                            {
-                                                                tick();
-                                                            }));
+        startTick(PChar->PSession->scheduler, true);
     }
 
     // A real player's party invite pulls the bot out of whatever party it's in, so the invite can land.
@@ -4539,6 +4616,7 @@ class BotModule : public CPPModule
             bots::endWoundsFarm(bot, timer::now(), "handoff");
         }
         bots::clearGrassAsk(bot.charId);
+        bots::clearCureWait(bot.charId);
 
         const auto prev = PChar->loc.zone != nullptr ? PChar->getZone() : dest;
         // Not Shutdown: a logout would delete the party row. Zoning keeps it for the other map.
@@ -4896,6 +4974,7 @@ class BotModule : public CPPModule
             bots::endWoundsFarm(bot, timer::now(), "logout");
         }
         bots::clearGrassAsk(bot.charId);
+        bots::clearCureWait(bot.charId);
         bots::noteLastSeen(bot);
         bots::releaseBot(bot.charId);
         {
@@ -4997,6 +5076,7 @@ class BotModule : public CPPModule
             bots::endWoundsFarm(bot, timer::now(), "logout");
         }
         bots::clearGrassAsk(bot.charId);
+        bots::clearCureWait(bot.charId);
         bots::releaseCrowdHold(bot.charId);
         bots::townRelease(bot, packets_.get(), PChar);
         // Held or not, the entry goes with the character. A stale /away is cleared at the next login.

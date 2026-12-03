@@ -412,33 +412,61 @@ auto packetMark(CCharEntity* PChar) -> PacketMark
     return mark;
 }
 
+// popPacket takes the front. What is left of the marked queue is a suffix of the mark and a
+// prefix of the list. Anything after that prefix was pushed during the call. A freed address
+// reused for that new packet is not part of the suffix, so it is kept.
+auto survivingPrefix(const std::deque<std::unique_ptr<CBasicPacket>>& list, const std::vector<uintptr_t>& ids) -> std::size_t
+{
+    const auto n     = list.size();
+    const auto m     = ids.size();
+    const auto limit = std::min(n, m);
+    std::size_t best = 0;
+    for (std::size_t k = 1; k <= limit; ++k)
+    {
+        bool same = true;
+        for (std::size_t i = 0; i < k; ++i)
+        {
+            const auto& packet = list[i];
+            if (packet == nullptr || reinterpret_cast<uintptr_t>(packet.get()) != ids[m - k + i])
+            {
+                same = false;
+                break;
+            }
+        }
+        if (same)
+        {
+            best = k;
+        }
+    }
+    return best;
+}
+
 // Chat lines pushed during the call. printToPlayer is a 0x017. A matching prefix is the packets
-// that were already queued; lines after it are new. clearPacketList frees them and the next push
-// reuses the address, so a shorter list is never matched. If that prefix is gone, every chat
-// packet still queued was pushed during the call.
+// that were already queued; lines after it are new. A shorter list still starts with the marked
+// packets that were not popped. Those are skipped. The rest, including a reused address, is new.
 auto repliesAfter(CCharEntity* PChar, const PacketMark& mark) -> std::string
 {
-    const auto& list   = PChar->getPacketList();
-    std::size_t start  = 0;
-    // A clear frees the old packets. The next push can reuse those addresses, and a shorter
-    // list is exactly that case, so it is not compared. A list that did not shrink is new
-    // only past a matching prefix; if that prefix is gone, every packet queued now is new.
-    const bool shrank = list.size() < mark.ids.size();
+    const auto& list  = PChar->getPacketList();
+    std::size_t start = 0;
+    const bool  shrank = list.size() < mark.ids.size();
     if (!shrank && !mark.ids.empty())
     {
-        bool prefix = true;
-        for (std::size_t i = 0; i < mark.ids.size(); ++i)
+        bool prefix = list.size() >= mark.ids.size();
+        for (std::size_t i = 0; prefix && i < mark.ids.size(); ++i)
         {
             if (reinterpret_cast<uintptr_t>(list[i].get()) != mark.ids[i])
             {
                 prefix = false;
-                break;
             }
         }
         if (prefix)
         {
             start = mark.ids.size();
         }
+    }
+    else if (shrank && !mark.ids.empty())
+    {
+        start = survivingPrefix(list, mark.ids);
     }
 
     std::string out;

@@ -3120,9 +3120,15 @@ void noteRestBars(Bot& bot, CCharEntity* PChar, const bool fight)
     const bool keepsTP = signetWorks(PChar) || PChar->health.tp == 0;
     const bool healer  = healerBeside(PChar);
     // Same split wantsRest uses. A fight sit is the MP line; restInFight does not look at HP.
-    const bool forHP = !fight && lowHP && (keepsTP || !healer);
-    const bool forMP = fight || (lowMP && (caster || PChar->health.tp == 0 || !healer));
-    if (forHP && forMP)
+    // A spell-less mage who waited out a busy healer is an HP sit, not an ordered one.
+    const bool gaveUp = !fight && spelllessMelee(PChar) && lowHP && healer && !keepsTP && cureUnanswered(PChar);
+    const bool forHP  = !fight && lowHP && (keepsTP || !healer || gaveUp);
+    const bool forMP  = fight || (lowMP && (caster || PChar->health.tp == 0 || !healer));
+    if (gaveUp)
+    {
+        ShowInfoFmt("bots: {} rests anyway, no cure in 20s (hp {}%)", PChar->getName(), PChar->GetHPP());
+    }
+    else if (forHP && forMP)
     {
         ShowInfoFmt("bots: {} rests (hp {}%, mp {}%)", PChar->getName(), PChar->GetHPP(), PChar->GetMPP());
     }
