@@ -6787,7 +6787,11 @@ auto routeDebug(const uint32 charId) -> std::string
 void dropRoute(const uint32 charId)
 {
     gWalks.erase(charId);
-    forgetPathTrack(charId);
+    // The path row outlives the route. forgetPathTrack is logout and handoff only: a give-up
+    // (blocked, pending, strikes, the stuck timers, the aside) has to still be there when
+    // abandonStuck reads takeStuck or a later walk asks walkBlocked. The query text is the
+    // part that belongs to the route that just ended. A give-up keeps its own reason.
+    clearPathResult(charId);
     // Arrival and an ended trip forget the denial. A stand that is still holding the goal keeps
     // its row: that path erases nothing through here.
     gShipDrop.erase(charId);

@@ -1163,11 +1163,15 @@ struct SpawnSample
     float spread{};
 };
 
-// Pending while the party is still walking, confirmed once the leader arrives. Both occupy the spot.
+// spot is pending on the first walk to a camp and confirmed once the leader is standing on it.
+// next is a second claim, always pending, on the spot they are walking to. spot stays the one
+// under their feet until they arrive. A capped or cancelled walk clears next and keeps spot.
+// Both occupy their spot.
 struct PartyClaim
 {
     uint32 spot{};
     bool   pending{ true };
+    uint32 next{};
 };
 
 struct SpotStore
@@ -1176,7 +1180,7 @@ struct SpotStore
     std::unordered_map<uint16, std::vector<std::size_t>> byRow;
     std::unordered_map<uint32, std::size_t>     byId;
     std::unordered_set<uint16>                  snapped;
-    std::unordered_map<uint32, PartyClaim>      partyClaims; // camp key -> spot
+    std::unordered_map<uint32, PartyClaim>      partyClaims; // camp key -> the spot underfoot, and maybe the next one
     std::unordered_map<uint32, uint32>          soloClaims;  // char id -> spot
 };
 
@@ -1319,7 +1323,12 @@ auto crowdOf(const SpotStore& store, const uint32 spotId, const uint32 selfId, c
     }
     for (const auto& [key, claim] : store.partyClaims)
     {
-        if (claim.spot == spotId && key != selfKey)
+        if (key == selfKey)
+        {
+            continue;
+        }
+        // One party, two spots: the one they are standing on and the one they are walking to.
+        if (claim.spot == spotId || claim.next == spotId)
         {
             ++parties;
         }
@@ -1746,7 +1755,21 @@ void releaseClaimsOnSpot(const uint32 spotId)
     }
     auto& store = spotStore();
     // Pending and confirmed claims both name the spot. Removing the mark drops either one.
-    std::erase_if(store.partyClaims, [&](const auto& item) { return item.second.spot == spotId; });
+    // A pending next on that id is cleared and the spot underfoot stays. The stood spot going
+    // drops the whole claim, including a walk that had not arrived.
+    for (auto it = store.partyClaims.begin(); it != store.partyClaims.end();)
+    {
+        if (it->second.next == spotId)
+        {
+            it->second.next = 0;
+        }
+        if (it->second.spot == spotId)
+        {
+            it = store.partyClaims.erase(it);
+            continue;
+        }
+        ++it;
+    }
     std::erase_if(store.soloClaims, [&](const auto& item) { return item.second == spotId; });
 }
 
@@ -1772,7 +1795,46 @@ void claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, c
     {
         return;
     }
-    store.partyClaims[key] = PartyClaim{ spotId, pending };
+    store.partyClaims[key] = PartyClaim{ spotId, pending, 0 };
+}
+
+// The party keeps the spot it is standing on and holds nextId pending while it walks there.
+// No confirmed spot yet: nextId is the pending claim, the same as claimCampSpot(..., true).
+void claimNextSpot(const uint32 charId, const uint32 nextId)
+{
+    if (charId == 0 || nextId == 0)
+    {
+        return;
+    }
+    const auto key = campKeyForParty(ownerPartyId(charId));
+    if (key == 0)
+    {
+        return;
+    }
+    auto& store = spotStore();
+    auto& claim = store.partyClaims[key];
+    if (claim.spot != 0 && !claim.pending && claim.spot != nextId)
+    {
+        claim.next = nextId;
+        return;
+    }
+    claim = PartyClaim{ nextId, true, 0 };
+}
+
+// The walk to the next spot was dropped. The pending claim goes. The spot underfoot stays.
+void clearCampNext(const uint32 campKey)
+{
+    if (campKey == 0)
+    {
+        return;
+    }
+    auto& claims = spotStore().partyClaims;
+    const auto it = claims.find(campKey);
+    if (it == claims.end())
+    {
+        return;
+    }
+    it->second.next = 0;
 }
 
 void releaseSoloSpot(const uint32 charId)

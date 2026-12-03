@@ -4607,6 +4607,7 @@ class BotModule : public CPPModule
         bots::clearCureWait(bot.charId);
         bots::forgetPreyState(bot.charId);
         bots::endRoute(bot.charId);
+        bots::forgetPathTrack(bot.charId);
 
         const auto prev = PChar->loc.zone != nullptr ? PChar->getZone() : dest;
         // Not Shutdown: a logout would delete the party row. Zoning keeps it for the other map.
@@ -4967,6 +4968,7 @@ class BotModule : public CPPModule
         bots::clearCureWait(bot.charId);
         bots::forgetPreyState(bot.charId);
         bots::endRoute(bot.charId);
+        bots::forgetPathTrack(bot.charId);
         bots::noteLastSeen(bot);
         bots::releaseBot(bot.charId);
         {
@@ -5071,6 +5073,7 @@ class BotModule : public CPPModule
         bots::clearCureWait(bot.charId);
         bots::forgetPreyState(bot.charId);
         bots::endRoute(bot.charId);
+        bots::forgetPathTrack(bot.charId);
         bots::releaseCrowdHold(bot.charId);
         bots::townRelease(bot, packets_.get(), PChar);
         // Held or not, the entry goes with the character. A stale /away is cleared at the next login.

@@ -3609,6 +3609,7 @@ auto pathDebug(uint32 charId) -> std::string;  // !bot: stuck state and the last
 auto routeDebug(uint32 charId) -> std::string; // !bot: the walk, a crystal detour, and how long it has stalled
 auto preyDebug(uint32 charId) -> std::string;  // !bot: the prey being closed on, or the last one given up
 void notePathResult(uint32 charId, std::string_view what);
+void clearPathResult(uint32 charId); // dropRoute: the query text only. A give-up keeps its reason.
 void castSpell(Bot& bot, PacketSystem& packets, SpellID spellId, const CBaseEntity* PTarget);
 void useAbility(Bot& bot, PacketSystem& packets, uint16 abilityId, const CBaseEntity* PTarget);
 void weaponSkill(Bot& bot, PacketSystem& packets, uint16 skillId, const CBaseEntity* PTarget);
@@ -4123,7 +4124,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, float within, timer::t
 auto takeStuck(uint32 charId) -> bool; // true once, the tick after a give-up
 auto walkBlocked(uint32 charId, const position_t& pos) -> bool; // guardWalk already gave up on this stand
 void clearStuck(uint32 charId);        // the errand was dropped; a later walk to a new place may try
-void forgetPathTrack(uint32 charId);   // logout and dropRoute: the !bot path row does not outlive the bot
+void forgetPathTrack(uint32 charId);   // logout and handoff: the path row does not outlive the bot
 // True while the pool zone-loop drop is in effect for this leader or this camp zone.
 auto zoneLoopAvoids(const Bot& bot, uint32 otherId, xi::ZoneId camp, timer::time_point now) -> bool;
 // A step to the side while a real player has been facing this bot, or empty when there is nothing to do.
@@ -4180,13 +4181,18 @@ auto builtSpotOff(uint32 spotId) -> bool;            // a built spot a GM switch
 // !botcamp. charName is the character, never an account. The lines are for that caller only.
 auto botCampLines(const std::string& charName, uint16 zone, float x, float y, float z, const std::string& line) -> std::vector<std::string>;
 // A party claim is keyed by the camp key assigned when that party commits to a table camp.
-// It is pending while they walk and confirmed when the leader arrives. campSpotFree and campSpotCrowd count both.
+// spot is pending on the first walk and confirmed when the leader arrives. While they walk from
+// a spot they are already standing on, that claim stays and claimNextSpot adds a pending claim
+// on the next spot. Arrival confirms the next one into spot. A capped or cancelled walk drops
+// the pending one and keeps spot. campSpotFree and campSpotCrowd count both.
 // A solo claim is keyed by the character. A solo claim does not replace a party claim.
 // Lookups never release one. sweepCampClaims does, once a tick, when that camp key's party
 // or that character is no longer in memory.
 // releaseClaimsOnSpot is the other release: a GM removed that spot, so every claim naming it goes.
 // pending: taken at commit. Arrival confirms by claiming again with pending false.
 void claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = false);
+void claimNextSpot(uint32 charId, uint32 nextId); // keep the confirmed spot; hold nextId pending until arrival
+void clearCampNext(uint32 campKey);                // drop the pending next claim; the spot underfoot stays
 void releaseClaimsOnSpot(uint32 spotId); // pending or confirmed party claims, and solo claims, whose spot is this id
 void dropRemovedCampSpot(uint32 runtimeId); // claims, stays, walks, and solo holds that still name a mark just removed
 void releaseSoloSpot(uint32 charId);
