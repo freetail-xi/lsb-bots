@@ -4175,8 +4175,10 @@ inline auto panelPlayersOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PANEL_PLAYERS", false); });
 }
 
-// One pass every 2 seconds. No query while PANEL_PLAYERS is off. No query when no real player
-// is online and this map has no row of its own to drop. The startup line is logged on the first call.
+// One pass every 2 seconds while PANEL_PLAYERS is on. Off, the only queries are one DELETE of
+// this map's rows at startup and one more when the switch turns off. After that cleanup, no
+// query when no real player is online and this map has no row of its own to drop. The startup
+// line is logged on the first call that sees the switch on.
 void writePanelPlayers();
 auto sendPanelLine(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& text) -> bool;
 // True when deliverChat will send a line for this bot in the same tick. Chat packets are 200 ms apart.

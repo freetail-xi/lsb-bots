@@ -2461,7 +2461,7 @@ class BotModule : public CPPModule
             nextPanel_ = now + std::chrono::seconds(2);
             bots::pollPanelChat(online_, *packets_);
         }
-        // PANEL_PLAYERS. Returns immediately when the switch is off, and does not query when nobody is here.
+        // PANEL_PLAYERS. Off, this is the startup or switch-off DELETE only. No write when nobody is here.
         bots::writePanelPlayers();
         bots::deliverChat(online_, *packets_);
 

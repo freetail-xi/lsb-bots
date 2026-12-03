@@ -1,12 +1,20 @@
 //
-// Live state for the second screen. PANEL_PLAYERS false: this file does not query.
+// Live state for the second screen. PANEL_PLAYERS false: no periodic write.
 //
 //   One row per real player on this map, upserted every 2 seconds. Pool bots are not rows.
 //   The pass is one INSERT for everyone here, then one DELETE for anyone this map last wrote
 //   who has left and for any row older than 60 seconds. A successful insert is remembered
 //   immediately, so a failed delete retries against the row that is actually in the table.
-//   No real player, and no row of ours still to drop: the pass does not query. A player in
-//   another map's row is left alone unless it is older than 60 seconds.
+//   No real player, and no row of ours still to drop: the pass does not query, once the
+//   startup delete below has run. A player in another map's row is left alone unless it is
+//   older than 60 seconds.
+//
+//   One DELETE of every row whose zone this map serves runs at startup, and again when the
+//   switch turns off. A crash with nobody online, or turning the switch off while players
+//   are here, does not leave those rows. Another map's zones are not touched.
+//
+//   A non-finite coordinate is not written. nan and inf are not JSON, and one bad value
+//   fails the whole batch. No camp leaves the key out, so MariaDB stores SQL NULL.
 //
 
 #include "bots.h"
@@ -27,6 +35,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -72,6 +81,7 @@ struct Near
     float       z{};
     uint8       hp{};
     bool        claimed{};
+    const char* owner{}; // "party", "other", or "" — literals, not a string that can move
     bool        aggro{};
 };
 
@@ -162,7 +172,7 @@ auto shownName(const CBaseEntity* entity) -> std::string
     return clip(prettyName(raw), 48);
 }
 
-// mainTank and partyHealer call isDead(), which reads PAI. A member still zoning has none.
+// partyHealer calls isDead(), which reads PAI. A member still zoning has none.
 auto rolesKnown(const CCharEntity* PChar) -> bool
 {
     if (PChar->PParty == nullptr || PChar->PAI == nullptr)
@@ -189,7 +199,8 @@ auto rolesKnown(const CCharEntity* PChar) -> bool
     return true;
 }
 
-// Puller wins when the same person is also the tank. Empty when the party has not named one.
+// Puller wins when the same person is also the tank. Empty when this party has no pool bot,
+// or the bot party state has not named that role.
 auto roleOf(const uint32 id, const uint32 pullerId, const uint32 healerId, const uint32 tankId) -> const char*
 {
     if (pullerId != 0 && id == pullerId)
@@ -207,41 +218,119 @@ auto roleOf(const uint32 id, const uint32 pullerId, const uint32 healerId, const
     return "";
 }
 
+// This party's members only. An alliance of bots beside an all-human party does not label that party.
+auto partyHasBot(const CCharEntity* PChar) -> bool
+{
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member != nullptr && member->objtype == TYPE_PC && isPoolChar(member->id))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void appendParty(std::string& out, CCharEntity* PChar, std::unordered_set<uint32>& partyIds)
 {
     partyIds.insert(PChar->id);
     out += "\"party\":[";
-    if (PChar->PParty == nullptr)
-    {
-        out += ']';
-        return;
-    }
 
-    uint32 pullerId = pullerOf(PChar);
+    // Stored bot party state only. chosenTank is the named tank, not the best paladin.
+    // partyHealer is who the party logic leans on for cures. An all-human party stays blank.
+    uint32 pullerId = 0;
     uint32 healerId = 0;
     uint32 tankId   = 0;
-    if (rolesKnown(PChar))
+    if (PChar->PParty != nullptr && partyHasBot(PChar))
     {
-        if (const auto* healer = partyHealer(PChar); healer != nullptr)
+        pullerId = pullerOf(PChar);
+        tankId   = chosenTank(PChar->PParty->GetPartyID());
+        if (rolesKnown(PChar))
         {
-            healerId = healer->id;
+            if (const auto* healer = partyHealer(PChar); healer != nullptr)
+            {
+                healerId = healer->id;
+            }
         }
-        if (const auto* tank = mainTank(PChar); tank != nullptr)
+    }
+
+    std::vector<CCharEntity*>  pcs;
+    std::vector<CTrustEntity*> trusts;
+    const auto                 takeTrust = [&](CTrustEntity* trust)
+    {
+        if (trust == nullptr || trust->status == xi::Status::Invisible || trust->status == xi::Status::Disappear)
         {
-            tankId = tank->id;
+            return;
         }
+        trusts.push_back(trust);
+    };
+    const auto takePc = [&](CBattleEntity* member)
+    {
+        if (member == nullptr || member->objtype != TYPE_PC)
+        {
+            return;
+        }
+        auto* who = static_cast<CCharEntity*>(member);
+        pcs.push_back(who);
+        for (auto* trust : who->PTrusts)
+        {
+            takeTrust(trust);
+        }
+    };
+
+    if (PChar->PParty != nullptr)
+    {
+        if (PChar->PParty->m_PAlliance != nullptr)
+        {
+            for (auto* party : PChar->PParty->m_PAlliance->partyList)
+            {
+                if (party == nullptr)
+                {
+                    continue;
+                }
+                for (auto* member : party->members)
+                {
+                    takePc(member);
+                }
+            }
+        }
+        else
+        {
+            for (auto* member : PChar->PParty->members)
+            {
+                takePc(member);
+            }
+        }
+    }
+    else
+    {
+        for (auto* trust : PChar->PTrusts)
+        {
+            takeTrust(trust);
+        }
+    }
+
+    for (const auto* who : pcs)
+    {
+        partyIds.insert(who->id);
+    }
+    for (const auto* trust : trusts)
+    {
+        partyIds.insert(trust->id);
     }
 
     std::size_t writtenMembers = 0;
     bool        first          = true;
-    const auto  one            = [&](CBattleEntity* member)
+    const auto  emit           = [&](CBattleEntity* member, const bool trust)
     {
-        if (member == nullptr || member->objtype != TYPE_PC || writtenMembers >= kPartyCap)
+        if (member == nullptr || writtenMembers >= kPartyCap)
         {
             return;
         }
-        partyIds.insert(member->id);
-        auto* who = static_cast<CCharEntity*>(member);
         if (!first)
         {
             out += ',';
@@ -250,47 +339,52 @@ void appendParty(std::string& out, CCharEntity* PChar, std::unordered_set<uint32
         ++writtenMembers;
 
         // Same zone object is not the same room: another instance, or the other person's mog, is not a distance.
-        const bool here = who->loc.zone != nullptr && who->loc.zone == PChar->loc.zone && who->PInstance == PChar->PInstance &&
-                          who->m_moghouseID == PChar->m_moghouseID;
+        // A trust has no mog house. One is not standing next to a player who is inside theirs.
+        const bool here = member->loc.zone != nullptr && member->loc.zone == PChar->loc.zone && member->PInstance == PChar->PInstance &&
+                          (trust ? !PChar->inMogHouse() : static_cast<CCharEntity*>(member)->m_moghouseID == PChar->m_moghouseID);
+        const auto name = trust ? prettyName(member->getName()) : std::string(member->getName());
         out += "{\"name\":";
-        appendQuoted(out, clip(who->getName(), 15));
+        appendQuoted(out, clip(name, 15));
         out += ",\"job\":";
-        appendQuoted(out, jobAbbrev(who->GetMJob()));
-        out += fmt::format(",\"lvl\":{},\"hp_pct\":{},\"mp_pct\":{},\"tp\":{},\"dist\":", who->GetMLevel(), who->GetHPP(), who->GetMPP(), tpOf(who->health.tp));
+        appendQuoted(out, jobAbbrev(member->GetMJob()));
+        out += fmt::format(",\"lvl\":{},\"hp_pct\":{},\"mp_pct\":{},\"tp\":{},\"dist\":", member->GetMLevel(), member->GetHPP(), member->GetMPP(),
+                           tpOf(member->health.tp));
         if (here)
         {
-            out += fmt::format("{:.1f}", distance(PChar->loc.p, who->loc.p, true));
+            const auto dist = distance(PChar->loc.p, member->loc.p, true);
+            if (std::isfinite(dist))
+            {
+                out += fmt::format("{:.1f}", dist);
+            }
+            else
+            {
+                out += "null";
+            }
         }
         else
         {
             out += "null";
         }
-        out += who != nullptr && isPoolChar(who->id) ? ",\"bot\":true" : ",\"bot\":false";
+        if (trust)
+        {
+            out += ",\"bot\":false,\"kind\":\"trust\"";
+        }
+        else
+        {
+            out += isPoolChar(member->id) ? ",\"bot\":true" : ",\"bot\":false";
+        }
         out += ",\"role\":";
-        appendQuoted(out, roleOf(who->id, pullerId, healerId, tankId));
+        appendQuoted(out, roleOf(member->id, pullerId, healerId, tankId));
         out += '}';
     };
 
-    if (PChar->PParty->m_PAlliance != nullptr)
+    for (auto* who : pcs)
     {
-        for (auto* party : PChar->PParty->m_PAlliance->partyList)
-        {
-            if (party == nullptr)
-            {
-                continue;
-            }
-            for (auto* member : party->members)
-            {
-                one(member);
-            }
-        }
+        emit(who, false);
     }
-    else
+    for (auto* trust : trusts)
     {
-        for (auto* member : PChar->PParty->members)
-        {
-            one(member);
-        }
+        emit(trust, true);
     }
     out += ']';
 }
@@ -331,10 +425,26 @@ void appendEquip(std::string& out, const CCharEntity* PChar)
     out += '}';
 }
 
-// True when anyone holds the claim: this party or another. Unclaimed is false.
-auto claimedByAnyone(const CMobEntity* PMob) -> bool
+// "party" when the claim sits on this player or their party or alliance, "other" when someone else holds it, "" when unclaimed.
+auto claimOwner(const CMobEntity* PMob, const std::unordered_set<uint32>& partyIds) -> const char*
 {
-    return PMob != nullptr && PMob->m_OwnerID.isSet();
+    if (PMob == nullptr || !PMob->m_OwnerID.isSet() || PMob->m_OwnerID.UniqueNo == 0)
+    {
+        return "";
+    }
+    return partyIds.contains(PMob->m_OwnerID.UniqueNo) ? "party" : "other";
+}
+
+// The client spawn list does not draw these. Disappear is already not spawned. Invisible, a hidden
+// name, and the untargetable flag (a worm under the ground, a stealth roam) are not targets either.
+auto clientHidden(const CBaseEntity* entity) -> bool
+{
+    return entity->status == xi::Status::Invisible || entity->status == xi::Status::Disappear;
+}
+
+auto mobHidden(const CMobEntity* PMob) -> bool
+{
+    return clientHidden(PMob) || PMob->IsNameHidden() || PMob->PAI->IsUntargetable();
 }
 
 // The mob's battle target is the player, someone in the party list, or that person's pet.
@@ -357,18 +467,18 @@ auto aggroOn(const CMobEntity* PMob, const std::unordered_set<uint32>& partyIds)
 }
 
 void consider(std::vector<Near>& near, const CCharEntity* PChar, const char* kind, const std::string& name, const position_t& pos, const uint8 hp,
-              const bool claimed, const bool aggro)
+              const char* owner, const bool aggro)
 {
-    if (kind == nullptr || name.empty())
+    if (kind == nullptr || name.empty() || owner == nullptr || !std::isfinite(pos.x) || !std::isfinite(pos.z))
     {
         return;
     }
     const auto dist = distance(PChar->loc.p, pos, true);
-    if (!(dist <= kNearYalms))
+    if (!std::isfinite(dist) || !(dist <= kNearYalms))
     {
         return;
     }
-    near.push_back(Near{ dist, kind, name, pos.x, pos.z, hp, claimed, aggro });
+    near.push_back(Near{ dist, kind, name, pos.x, pos.z, hp, owner[0] != '\0', owner, aggro });
 }
 
 void appendNearby(std::string& out, CCharEntity* PChar, const std::unordered_set<uint32>& partyIds)
@@ -388,23 +498,24 @@ void appendNearby(std::string& out, CCharEntity* PChar, const std::unordered_set
     {
         PChar->loc.zone->ForEachMobInstance(PChar, [&](CMobEntity* PMob)
         {
-            if (PMob == nullptr || PMob->PAI == nullptr || !PMob->PAI->IsSpawned() || PMob->isDead())
+            if (PMob == nullptr || PMob->PAI == nullptr || !PMob->PAI->IsSpawned() || PMob->isDead() || mobHidden(PMob))
             {
                 return;
             }
-            consider(near, PChar, "mob", shownName(PMob), PMob->loc.p, PMob->GetHPP(), claimedByAnyone(PMob), aggroOn(PMob, partyIds));
+            consider(near, PChar, "mob", shownName(PMob), PMob->loc.p, PMob->GetHPP(), claimOwner(PMob, partyIds), aggroOn(PMob, partyIds));
         });
         PChar->loc.zone->ForEachAllyInstance(PChar, [&](CMobEntity* PMob)
         {
-            if (PMob == nullptr || PMob->PAI == nullptr || !PMob->PAI->IsSpawned() || PMob->isDead())
+            if (PMob == nullptr || PMob->PAI == nullptr || !PMob->PAI->IsSpawned() || PMob->isDead() || mobHidden(PMob))
             {
                 return;
             }
-            consider(near, PChar, "mob", shownName(PMob), PMob->loc.p, PMob->GetHPP(), claimedByAnyone(PMob), aggroOn(PMob, partyIds));
+            consider(near, PChar, "ally", shownName(PMob), PMob->loc.p, PMob->GetHPP(), claimOwner(PMob, partyIds), aggroOn(PMob, partyIds));
         });
         PChar->loc.zone->ForEachNpcInstance(PChar, [&](CNpcEntity* PNpc)
         {
-            if (PNpc == nullptr || PNpc->status != xi::Status::Normal || PNpc->contentDisabled() || PNpc->PAI == nullptr || !PNpc->PAI->IsSpawned())
+            if (PNpc == nullptr || PNpc->status != xi::Status::Normal || clientHidden(PNpc) || PNpc->contentDisabled() || PNpc->PAI == nullptr ||
+                !PNpc->PAI->IsSpawned())
             {
                 return;
             }
@@ -412,7 +523,7 @@ void appendNearby(std::string& out, CCharEntity* PChar, const std::unordered_set
             {
                 return;
             }
-            consider(near, PChar, "npc", shownName(PNpc), PNpc->loc.p, 100, false, false);
+            consider(near, PChar, "npc", shownName(PNpc), PNpc->loc.p, 100, "", false);
         });
     }
 
@@ -422,12 +533,13 @@ void appendNearby(std::string& out, CCharEntity* PChar, const std::unordered_set
         {
             return;
         }
-        if (PChar->m_moghouseID != POther->m_moghouseID)
+        // The PC spawn list skips a hidden GM, and does not draw invisible or disappeared entities.
+        if (POther->m_isGMHidden || clientHidden(POther) || PChar->m_moghouseID != POther->m_moghouseID)
         {
             return;
         }
         const char* kind = isPoolChar(POther->id) ? "bot" : "pc";
-        consider(near, PChar, kind, clip(POther->getName(), 15), POther->loc.p, POther->GetHPP(), false, false);
+        consider(near, PChar, kind, clip(POther->getName(), 15), POther->loc.p, POther->GetHPP(), "", false);
     });
 
     std::sort(near.begin(), near.end(), [](const Near& a, const Near& b) { return a.dist < b.dist; });
@@ -448,14 +560,21 @@ void appendNearby(std::string& out, CCharEntity* PChar, const std::unordered_set
         appendQuoted(out, row.kind);
         out += ",\"name\":";
         appendQuoted(out, row.name);
-        out += fmt::format(",\"x\":{:.1f},\"z\":{:.1f},\"hp_pct\":{},\"claimed\":{},\"aggro\":{}}}", row.x, row.z, row.hp, row.claimed ? "true" : "false",
-                           row.aggro ? "true" : "false");
+        out += fmt::format(",\"x\":{:.1f},\"z\":{:.1f},\"hp_pct\":{},\"claimed\":{},\"owner\":", row.x, row.z, row.hp, row.claimed ? "true" : "false");
+        appendQuoted(out, row.owner != nullptr ? row.owner : "");
+        out += fmt::format(",\"aggro\":{}}}", row.aggro ? "true" : "false");
     }
     out += ']';
 }
 
 auto playerObject(CCharEntity* PChar, const uint32 updated) -> std::string
 {
+    // {:.1f} of a NaN is the text nan, which is not JSON. Skip the player; the caller logs it.
+    if (!std::isfinite(PChar->loc.p.x) || !std::isfinite(PChar->loc.p.y) || !std::isfinite(PChar->loc.p.z))
+    {
+        return {};
+    }
+
     std::string out;
     out.reserve(2048);
     const auto zone = static_cast<uint16>(PChar->getZone());
@@ -480,8 +599,9 @@ auto playerObject(CCharEntity* PChar, const uint32 updated) -> std::string
     }
 
     std::string pullerName;
-    const auto  camp = campPlace(PChar);
-    if (camp.has_value())
+    const auto  camp   = campPlace(PChar);
+    const bool  campOk = camp.has_value() && std::isfinite(camp->pos.x) && std::isfinite(camp->pos.z);
+    if (campOk)
     {
         if (const auto pullerId = pullerOf(PChar); pullerId != 0)
         {
@@ -506,15 +626,13 @@ auto playerObject(CCharEntity* PChar, const uint32 updated) -> std::string
     appendQuoted(out, targetName);
     out += fmt::format(",\"target_hpp\":{},", targetHpp);
     appendParty(out, PChar, partyIds);
-    if (camp.has_value())
+    // No key when there is no camp. JSON_TABLE's NULL ON EMPTY is SQL NULL. A JSON null in the
+    // document is the text null on MariaDB, because JSON is LONGTEXT.
+    if (campOk)
     {
         out += fmt::format(",\"camp\":{{\"x\":{:.1f},\"z\":{:.1f},\"zone\":{},\"puller\":", camp->pos.x, camp->pos.z, static_cast<uint16>(camp->zone));
         appendQuoted(out, pullerName);
         out += '}';
-    }
-    else
-    {
-        out += ",\"camp\":null";
     }
     out += ',';
     appendEquip(out, PChar);
@@ -545,7 +663,7 @@ auto insertRows(const std::vector<PlayerRow>& rows) -> bool
         "target_name, target_hpp, party, camp, equip, nearby) "
         "SELECT charid, name, updated, zone, zone_name, x, y, z, rot, "
         "mjob, mlvl, sjob, slvl, hp, maxhp, mp, maxmp, tp, "
-        "target_name, target_hpp, party, camp, equip, nearby "
+        "target_name, target_hpp, party, NULLIF(camp, 'null'), equip, nearby "
         "FROM JSON_TABLE(? , '$[*]' COLUMNS ("
         "charid INT UNSIGNED PATH '$.charid', "
         "name VARCHAR(15) PATH '$.name', "
@@ -568,7 +686,7 @@ auto insertRows(const std::vector<PlayerRow>& rows) -> bool
         "target_name VARCHAR(48) PATH '$.target_name', "
         "target_hpp TINYINT UNSIGNED PATH '$.target_hpp', "
         "party JSON PATH '$.party', "
-        "camp JSON PATH '$.camp', "
+        "camp JSON PATH '$.camp' NULL ON EMPTY, "
         "equip JSON PATH '$.equip', "
         "nearby JSON PATH '$.nearby')) AS j "
         "ON DUPLICATE KEY UPDATE "
@@ -599,14 +717,135 @@ auto deleteGone(const std::string& gone, const uint32 cutoff) -> bool
     return result != nullptr;
 }
 
+// At most one line a minute. The insert used to fail the whole batch and say nothing.
+void logPanel(timer::time_point& next, const bool asError, const char* text)
+{
+    const auto now = timer::now();
+    if (now < next)
+    {
+        return;
+    }
+    next = now + std::chrono::seconds(60);
+    if (asError)
+    {
+        ShowErrorFmt("bots: {}", text);
+    }
+    else
+    {
+        ShowWarningFmt("bots: {}", text);
+    }
+}
+
+enum class MapClean : uint8
+{
+    Done,
+    NoZones,
+    Failed,
+};
+
+// Rows whose zone this process serves. Other maps keep theirs.
+auto deleteMapRows() -> MapClean
+{
+    std::string zones = "[";
+    bool        first = true;
+    zoneutils::ForEachZone([&](CZone* PZone)
+    {
+        if (PZone == nullptr)
+        {
+            return;
+        }
+        if (!first)
+        {
+            zones += ',';
+        }
+        first = false;
+        zones += fmt::format("{}", static_cast<uint16>(PZone->GetID()));
+    });
+    if (first)
+    {
+        return MapClean::NoZones;
+    }
+    zones += ']';
+
+    BotDbTimer t;
+    const auto result = db::preparedStmt(
+        "DELETE FROM bot_panel_players WHERE zone IN ("
+        "SELECT zone FROM JSON_TABLE(? , '$[*]' COLUMNS ("
+        "zone SMALLINT UNSIGNED PATH '$')) AS z)",
+        zones);
+    return result != nullptr ? MapClean::Done : MapClean::Failed;
+}
+
 } // namespace
 
 void writePanelPlayers()
 {
-    if (!panelPlayersOn())
+    static bool              wasOn        = false;
+    static bool              zonesCleared = false;
+    static timer::time_point nextClean{};
+    static timer::time_point nextCleanLog{};
+    static timer::time_point nextInsertLog{};
+    static timer::time_point nextPosLog{};
+
+    const bool on  = panelPlayersOn();
+    const auto now = timer::now();
+
+    // Startup delete, including a process that comes up with the switch off. Retries until the
+    // zones are loaded and the statement succeeds. A later success forgets in-memory stamps
+    // because those rows are gone; this pass writes the current ones back.
+    const auto clearZones = [&]() -> bool
     {
+        if (zonesCleared || now < nextClean)
+        {
+            return zonesCleared;
+        }
+        switch (deleteMapRows())
+        {
+            case MapClean::Done:
+                zonesCleared = true;
+                written.clear();
+                return true;
+            case MapClean::NoZones:
+                nextClean = now + kPass;
+                return false;
+            case MapClean::Failed:
+                nextClean = now + kPass;
+                logPanel(nextCleanLog, true, "PANEL_PLAYERS cleanup delete failed");
+                return false;
+        }
+        return false;
+    };
+
+    if (!on)
+    {
+        if (wasOn)
+        {
+            if (now < nextClean)
+            {
+                return;
+            }
+            switch (deleteMapRows())
+            {
+                case MapClean::Done:
+                    written.clear();
+                    zonesCleared = true;
+                    wasOn        = false;
+                    break;
+                case MapClean::NoZones:
+                    nextClean = now + kPass;
+                    break;
+                case MapClean::Failed:
+                    nextClean = now + kPass;
+                    logPanel(nextCleanLog, true, "PANEL_PLAYERS cleanup delete failed");
+                    break;
+            }
+            return;
+        }
+        clearZones();
         return;
     }
+
+    wasOn = true;
 
     static bool logged = false;
     if (!logged)
@@ -616,12 +855,13 @@ void writePanelPlayers()
     }
 
     static timer::time_point next{};
-    const auto               now = timer::now();
     if (now < next)
     {
         return;
     }
     next = now + kPass;
+
+    clearZones();
 
     std::vector<uint32> ids;
     zoneutils::ForEachZone([&](CZone* PZone)
@@ -666,6 +906,11 @@ void writePanelPlayers()
         row.zone    = static_cast<uint16>(PChar->getZone());
         row.updated = updated;
         row.body    = playerObject(PChar, updated);
+        if (row.body.empty())
+        {
+            logPanel(nextPosLog, false, "PANEL_PLAYERS skipped a player with a non-finite position");
+            continue;
+        }
         rows.push_back(std::move(row));
     }
 
@@ -678,6 +923,10 @@ void writePanelPlayers()
         {
             written.insert_or_assign(row.charId, Stamp{ row.zone, row.updated });
         }
+    }
+    else
+    {
+        logPanel(nextInsertLog, true, "PANEL_PLAYERS insert failed; bot_panel_players was not updated");
     }
 
     std::string         gone = "[";
