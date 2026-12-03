@@ -83,6 +83,39 @@ struct PacketMark
     std::vector<uintptr_t> ids;
 };
 
+// Pushes during the one command repliesAfter is measuring. A matching address that was pushed
+// is a new packet sitting on a freed slot, not a survivor. Idle the rest of the time.
+struct PanelWatch
+{
+    uint32                 charId{ 0 };
+    std::vector<uintptr_t> pushed;
+};
+
+PanelWatch gPanelWatch;
+
+auto pushedDuring(const uintptr_t id) -> bool
+{
+    return std::ranges::find(gPanelWatch.pushed, id) != gPanelWatch.pushed.end();
+}
+
+struct WatchScope
+{
+    explicit WatchScope(const uint32 id)
+    {
+        gPanelWatch.charId = id;
+        gPanelWatch.pushed.clear();
+    }
+
+    ~WatchScope()
+    {
+        gPanelWatch.charId = 0;
+        gPanelWatch.pushed.clear();
+    }
+
+    WatchScope(const WatchScope&)            = delete;
+    auto operator=(const WatchScope&) -> WatchScope& = delete;
+};
+
 // Real unix seconds. earth_time::timestamp() includes the !addtime offset, and both this table
 // and bot_map_beat.beat are written from the system clock (noteMapBeat uses that clock).
 auto unixNow() -> uint32
@@ -414,7 +447,8 @@ auto packetMark(CCharEntity* PChar) -> PacketMark
 
 // popPacket takes the front. What is left of the marked queue is a suffix of the mark and a
 // prefix of the list. Anything after that prefix was pushed during the call. A freed address
-// reused for that new packet is not part of the suffix, so it is kept.
+// reused for that new packet was pushed, so it is not part of the suffix and the reply is kept.
+// The same test runs when the list grew: a popped front plus new pushes is not a full prefix.
 auto survivingPrefix(const std::deque<std::unique_ptr<CBasicPacket>>& list, const std::vector<uintptr_t>& ids) -> std::size_t
 {
     const auto n     = list.size();
@@ -427,7 +461,8 @@ auto survivingPrefix(const std::deque<std::unique_ptr<CBasicPacket>>& list, cons
         for (std::size_t i = 0; i < k; ++i)
         {
             const auto& packet = list[i];
-            if (packet == nullptr || reinterpret_cast<uintptr_t>(packet.get()) != ids[m - k + i])
+            const auto  id     = packet != nullptr ? reinterpret_cast<uintptr_t>(packet.get()) : 0;
+            if (packet == nullptr || id != ids[m - k + i] || pushedDuring(id))
             {
                 same = false;
                 break;
@@ -441,33 +476,13 @@ auto survivingPrefix(const std::deque<std::unique_ptr<CBasicPacket>>& list, cons
     return best;
 }
 
-// Chat lines pushed during the call. printToPlayer is a 0x017. A matching prefix is the packets
-// that were already queued; lines after it are new. A shorter list still starts with the marked
-// packets that were not popped. Those are skipped. The rest, including a reused address, is new.
+// Chat lines pushed during the call. printToPlayer is a 0x017. The longest prefix of the list
+// that is still a suffix of the mark, and was not pushed during the call, is the old queue.
+// Lines after it are new. A clear that reuses a freed address has no such prefix.
 auto repliesAfter(CCharEntity* PChar, const PacketMark& mark) -> std::string
 {
     const auto& list  = PChar->getPacketList();
-    std::size_t start = 0;
-    const bool  shrank = list.size() < mark.ids.size();
-    if (!shrank && !mark.ids.empty())
-    {
-        bool prefix = list.size() >= mark.ids.size();
-        for (std::size_t i = 0; prefix && i < mark.ids.size(); ++i)
-        {
-            if (reinterpret_cast<uintptr_t>(list[i].get()) != mark.ids[i])
-            {
-                prefix = false;
-            }
-        }
-        if (prefix)
-        {
-            start = mark.ids.size();
-        }
-    }
-    else if (shrank && !mark.ids.empty())
-    {
-        start = survivingPrefix(list, mark.ids);
-    }
+    const auto  start = mark.ids.empty() ? std::size_t{ 0 } : survivingPrefix(list, mark.ids);
 
     std::string out;
     std::size_t index = 0;
@@ -624,13 +639,17 @@ auto handleRow(const Row& row, const std::set<uint32>& allowed, std::set<uint32>
     }
 
     rateNote(charId, timer::now());
-    const auto mark = packetMark(live);
-    const auto ran  = CCommandHandler::call(*live->PSession->scheduler, ::lua, live, body);
     // The call can zone or drop the character. Look them up again before reading packets.
     std::string text;
-    if (auto* after = zoneutils::GetCharByName(row.charname); after != nullptr && after->id == charId && after->PSession != nullptr)
+    CommandResult ran = CommandResult::Failure;
     {
-        text = repliesAfter(after, mark);
+        [[maybe_unused]] const WatchScope watch(charId);
+        const auto       mark = packetMark(live);
+        ran                   = CCommandHandler::call(*live->PSession->scheduler, ::lua, live, body);
+        if (auto* after = zoneutils::GetCharByName(row.charname); after != nullptr && after->id == charId && after->PSession != nullptr)
+        {
+            text = repliesAfter(after, mark);
+        }
     }
     const auto* status = ran == CommandResult::Success ? "sent" : "failed";
     finish(row.id, status, text);
@@ -639,6 +658,15 @@ auto handleRow(const Row& row, const std::set<uint32>& allowed, std::set<uint32>
 }
 
 } // namespace
+
+void notePanelPush(CCharEntity* PChar, const CBasicPacket* packet)
+{
+    if (PChar == nullptr || packet == nullptr || gPanelWatch.charId == 0 || PChar->id != gPanelWatch.charId)
+    {
+        return;
+    }
+    gPanelWatch.pushed.push_back(reinterpret_cast<uintptr_t>(packet));
+}
 
 void pollPanelGm()
 {

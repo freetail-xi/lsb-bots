@@ -346,8 +346,9 @@ auto parse(const std::string& text, const std::vector<std::string>* names = null
         return Request{ OrderKind::Charm, {}, true, "charm the monster" };
     }
     // "help me" is an attack. "help with ..." is not: that request belongs to the help-call path.
-    // "help me with", "help me camp/farm/get to/find/do", and the hunt-help phrases are the same kind of
-    // request. They are excluded before this fallback. A "kill" that leads its own sentence still is.
+    // A hunt or quest ("help me with the quest", "help me camp/farm/get to/find/do", "help me kill the bats")
+    // is excluded before this fallback. "help me kill it" and "help me with this mob" stay attacks, and
+    // "need help" beside "help me" does not cancel the plea. A "kill" that leads its own sentence still is.
     // "kill" or "attack" has to lead the sentence. A later "engage" or "get it" after a negated
     // kill sentence is not an order: parseKillOrder drops that hit. So is an "engage" or "get it" the parser
     // did not take ("don't attack, I'll get it").
