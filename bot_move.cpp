@@ -465,10 +465,12 @@ auto walkBlocked(const uint32 charId, const position_t& pos) -> bool
 void notePathResult(const uint32 charId, const std::string_view what)
 {
     auto& track = trackOf(charId);
-    if (track.result != what)
+    // A give-up already wrote the reason. A later query must not replace it while the walk stays blocked.
+    if (track.blocked || track.result == what)
     {
-        track.result = std::string(what);
+        return;
     }
+    track.result = std::string(what);
 }
 
 auto pathDebug(const uint32 charId) -> std::string
@@ -499,6 +501,12 @@ void clearStuck(const uint32 charId)
     track.strikes  = 0;
     track.has      = false;
     track.snapWait = false;
+    track.result.clear();
+}
+
+void forgetPathTrack(const uint32 charId)
+{
+    gWalks.erase(charId);
 }
 
 void notePathCensus(const timer::time_point tick)

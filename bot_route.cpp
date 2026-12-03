@@ -352,7 +352,15 @@ std::map<uint32, Walk>            gWalks;
 std::map<uint32, Fallback>        gFallback;
 std::set<uint16>                  gGuideMiss; // a survival guide in this zone could not be walked to
 std::set<uint16>                  gCrystalMiss; // a home point index the mesh walk could not reach
-std::map<uint16, std::set<uint32>> gCrystalMissBy; // which bots gave that home point up; 3 different bots before it is skipped
+// Per bot, until about 10 minutes pass, they change zones, or they register that crystal.
+struct CrystalSkip
+{
+    timer::time_point at{};
+    uint16            zone{};
+};
+constexpr auto kCrystalSkipFor = std::chrono::minutes(10);
+std::map<uint16, std::map<uint32, CrystalSkip>> gCrystalMissBy;
+std::map<uint32, uint16>                        gCrystalZone; // last zone, so a zone change drops that bot's skips
 struct CityStuck
 {
     uint16            zone{};
@@ -3119,6 +3127,88 @@ void declineTouchMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     send(bot, packets, *packet);
 }
 
+void clearCrystalSkips(const uint32 charId)
+{
+    for (auto it = gCrystalMissBy.begin(); it != gCrystalMissBy.end();)
+    {
+        it->second.erase(charId);
+        if (it->second.empty())
+        {
+            it = gCrystalMissBy.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+void clearCrystalSkip(const uint32 charId, const uint16 index)
+{
+    const auto it = gCrystalMissBy.find(index);
+    if (it == gCrystalMissBy.end())
+    {
+        return;
+    }
+    it->second.erase(charId);
+    if (it->second.empty())
+    {
+        gCrystalMissBy.erase(it);
+    }
+}
+
+// A skip from another zone, or one older than about 10 minutes, is gone.
+auto crystalSkipped(CCharEntity* PChar, const uint16 index) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    const auto it = gCrystalMissBy.find(index);
+    if (it == gCrystalMissBy.end())
+    {
+        return false;
+    }
+    const auto row = it->second.find(PChar->id);
+    if (row == it->second.end())
+    {
+        return false;
+    }
+    const auto now  = timer::now();
+    const auto zone = PChar->loc.zone != nullptr ? static_cast<uint16>(PChar->getZone()) : row->second.zone;
+    if (now - row->second.at >= kCrystalSkipFor || row->second.zone != zone)
+    {
+        it->second.erase(row);
+        if (it->second.empty())
+        {
+            gCrystalMissBy.erase(it);
+        }
+        return false;
+    }
+    return true;
+}
+
+void noteCrystalZone(CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    const auto zone = static_cast<uint16>(PChar->getZone());
+    const auto it   = gCrystalZone.find(PChar->id);
+    if (it == gCrystalZone.end())
+    {
+        gCrystalZone.emplace(PChar->id, zone);
+        return;
+    }
+    if (it->second == zone)
+    {
+        return;
+    }
+    clearCrystalSkips(PChar->id);
+    it->second = zone;
+}
+
 void noteTouch(CCharEntity* PChar, Touch& touch, const bool registered)
 {
     if (touch.noted)
@@ -3134,6 +3224,7 @@ void noteTouch(CCharEntity* PChar, Touch& touch, const bool registered)
         }
         else
         {
+            clearCrystalSkip(PChar->id, touch.index);
             ShowInfoFmt("bots: {} registers home point {} in {}", PChar->getName(), touch.index, zoneLabel(PChar->getZone()));
         }
     }
@@ -3208,7 +3299,7 @@ void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
                 return;
             }
             // This bot already gave the crystal up. The next hop must not walk it again.
-            if (const auto given = gCrystalMissBy.find(index); given != gCrystalMissBy.end() && given->second.contains(PChar->id))
+            if (crystalSkipped(PChar, index))
             {
                 return;
             }
@@ -3247,20 +3338,33 @@ void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
                 return;
             }
         }
-        // Two other bots are already on this crystal. This hop takes the line.
+        // Two other bots are already walking this crystal. Standing nearby is not that.
         if (local >= 0)
         {
             int atCrystal = 0;
-            PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
-                if (atCrystal >= 2 || other == nullptr || other == PChar || other->PAI == nullptr || !isPoolChar(other->id) || other->isDead() || other->status != xi::Status::Normal)
+            for (const auto& [id, other] : gWalks)
+            {
+                if (id == PChar->id || other.touch.guide || other.touch.index != index)
                 {
-                    return;
+                    continue;
                 }
-                if (std::fabs(other->loc.p.y - PNpc->loc.p.y) < 4.0f && distance(other->loc.p, PNpc->loc.p, true) <= 8.0f)
+                if (other.touch.phase != TouchPhase::Going && other.touch.phase != TouchPhase::Waiting)
                 {
-                    ++atCrystal;
+                    continue;
                 }
-            });
+                // A logout, a handoff, or a death leaves the phase set. Only a live bot in this zone counts.
+                auto* who = zoneutils::GetChar(id);
+                if (who == nullptr || who->PAI == nullptr || who->isDead() || who->loc.zone == nullptr || who->getZone() != PChar->getZone() ||
+                    who->status != xi::Status::Normal)
+                {
+                    continue;
+                }
+                ++atCrystal;
+                if (atCrystal >= 2)
+                {
+                    break;
+                }
+            }
             if (atCrystal >= 2)
             {
                 return;
@@ -3303,11 +3407,16 @@ void missCrystal(CCharEntity* PChar, const uint16 index)
     }
     // One bot standing still in a login rush is not an unreachable crystal: skip it for everyone
     // only after three different bots gave up. This bot does not walk it again either way.
-    auto& by = gCrystalMissBy[index];
-    if (!by.insert(PChar->id).second)
+    // A skip older than about 10 minutes does not count. Changing zones drops that bot's rows.
+    const auto now  = timer::now();
+    const auto zone = PChar->loc.zone != nullptr ? static_cast<uint16>(PChar->getZone()) : static_cast<uint16>(0);
+    auto&      by   = gCrystalMissBy[index];
+    std::erase_if(by, [&](const auto& row) { return now - row.second.at >= kCrystalSkipFor; });
+    if (const auto have = by.find(PChar->id); have != by.end() && have->second.zone == zone && now - have->second.at < kCrystalSkipFor)
     {
         return;
     }
+    by[PChar->id] = CrystalSkip{ now, zone };
     ShowInfoFmt("bots: {} gives up home point {} in {} (stuck)", PChar->getName(), index, zoneLabel(PChar->getZone()));
     if (by.size() < 3 || !gCrystalMiss.insert(index).second)
     {
@@ -6678,6 +6787,7 @@ auto routeDebug(const uint32 charId) -> std::string
 void dropRoute(const uint32 charId)
 {
     gWalks.erase(charId);
+    forgetPathTrack(charId);
     // Arrival and an ended trip forget the denial. A stand that is still holding the goal keeps
     // its row: that path erases nothing through here.
     gShipDrop.erase(charId);
@@ -7096,6 +7206,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     {
         return RouteMove::Moving;
     }
+    noteCrystalZone(PChar);
     if (PChar->getZone() == zone)
     {
         if (const auto it = gWalks.find(PChar->id); it != gWalks.end() && it->second.at < it->second.hops.size())

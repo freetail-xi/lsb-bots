@@ -9,6 +9,7 @@
 #pragma once
 
 #include "bot_camps_data.h"
+#include "bot_join_words.h"
 
 #include "common/cbasetypes.h"
 #include "common/database.h"
@@ -3865,6 +3866,7 @@ auto cureUnanswered(const CCharEntity* PChar) -> bool;  // spell-less, asked, 20
 auto needsCleanse(const CCharEntity* PChar, const CBattleEntity* PMember) -> bool; // a WHM ailment from that list
 void askForCure(Bot& bot, timer::time_point tick);      // the party's healer answers it first
 void clearCureWait(uint32 charId);                      // logout: the 20s clock does not carry into the next session
+void forgetPreyState(uint32 charId);                    // logout and handoff: the approach and the skips do not carry over
 auto askedForCure(uint32 charId, timer::time_point tick) -> bool;
 auto hateStatus(CCharEntity* PChar, CBattleEntity* PTarget) -> std::string;
 auto deadToRaise(CCharEntity* PChar) -> CCharEntity*;
@@ -4078,9 +4080,8 @@ void recruitInvited(uint32 leaderId, timer::time_point now);
 
 // PARTY_MAKE_ROOM (default false). A full bot-led party lets one bot leave so a real player can join.
 auto partyMakeRoomOn() -> bool;
-// The old join words. Used by wantsParty (bot_chat.cpp), the generic invite paths; defined in bot_party_swap.cpp.
-auto asksToJoinPlain(const std::string& text) -> bool;
-auto asksToJoin(const std::string& text) -> bool; // the old invite words always; "room for" and "need a <job>" only while PARTY_MAKE_ROOM is on
+// asksToJoinPlain and wantsParty are bot_join_words.h. "room for" and "need a <job>" only while PARTY_MAKE_ROOM is on.
+auto asksToJoin(const std::string& text) -> bool;
 // True when this line was a join ask, or a yes or a no to a full-party offer, and this handled it.
 // replyOwned: a Harem or JP reply already took the line. An open offer is still accepted or declined.
 // A new join ask is not.
@@ -4122,6 +4123,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, float within, timer::t
 auto takeStuck(uint32 charId) -> bool; // true once, the tick after a give-up
 auto walkBlocked(uint32 charId, const position_t& pos) -> bool; // guardWalk already gave up on this stand
 void clearStuck(uint32 charId);        // the errand was dropped; a later walk to a new place may try
+void forgetPathTrack(uint32 charId);   // logout and dropRoute: the !bot path row does not outlive the bot
 // True while the pool zone-loop drop is in effect for this leader or this camp zone.
 auto zoneLoopAvoids(const Bot& bot, uint32 otherId, xi::ZoneId camp, timer::time_point now) -> bool;
 // A step to the side while a real player has been facing this bot, or empty when there is nothing to do.
@@ -4233,6 +4235,11 @@ struct HttpResult
     std::string body;     // the reply body, or what went wrong
 };
 auto httpPost(const std::string& url, const std::string& apiKey, const std::string& body, int timeoutSeconds) -> HttpResult;
+// The chat endpoint. Missing key is empty. One default, so the callers do not each repeat it.
+inline auto llmUrl() -> std::string
+{
+    return settingOr<std::string>("bots.LLM_URL", std::string());
+}
 
 // bot_orders.cpp
 struct OrderPlan
