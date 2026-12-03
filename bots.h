@@ -4234,8 +4234,11 @@ void syncCampClaims(); // marks, the built off list, and CAMP_SPOTS, then drop c
 void releaseUnresolvedCampClaims();
 // pending: commit. Arrival confirms with pending false.
 // False: the spot is gone or full, or a solo claim lost to a party hold. The previous hold stays.
-auto claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = false) -> bool;
-auto claimNextSpot(uint32 charId, uint32 nextId) -> bool; // keep the confirmed spot; hold nextId pending until arrival
+// Party claims are stored on campKey, the key the caller already chose. 0 refuses a party claim.
+// A solo call leaves campKey unused. soloBlockedByParty is the party-hold refusal.
+auto claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = false, uint32 campKey = 0) -> bool;
+auto claimNextSpot(uint32 charId, uint32 nextId, uint32 campKey) -> bool; // keep the confirmed spot; hold nextId pending until arrival
+auto soloBlockedByParty(uint32 charId) -> bool;                           // this character's party already holds a camp claim
 void clearCampNext(uint32 campKey);                       // walkCut: drop the pending next; the spot underfoot stays
 void releaseClaimsOnSpot(uint32 spotId); // pending or confirmed party claims, and solo claims, whose spot is this id
 void dropRemovedCampSpot(uint32 runtimeId); // claims, stays, walks, and solo holds that still name a mark just removed
