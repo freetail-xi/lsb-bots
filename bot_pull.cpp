@@ -7,9 +7,12 @@
 //   The puller picks the nearest suitable monster within reach of camp and goes once the party will be ready by the
 //   time it gets back with it (HP, MP, the fight at camp over), counting the resting, Refresh and cures in between.
 //   Suitable is the party's highest level, or its lowest member when a real player is in the party.
+//   On a table camp, a listed target at the party's average +1 to +5 is preferred, and only when these checks still pass.
 //   Ready means enough to come through a bad pull, judged by what the last few pulls took out of each member; until it
-//   has seen a couple, the fixed rest lines. It goes straight out, opens on it and runs back. Whenever it holds off it
-//   says why, once. The leader's "pull anyway" skips the waits.
+//   has seen a couple, the fixed lines. A member who is kneeling, or who will, is waited on until full when the party
+//   is out of a fight, because that sit stays down until both bars are full. The sit line only decides who kneels.
+//   It goes straight out, opens on it and runs back. Whenever it holds off it says why, once. The leader's "pull
+//   anyway" skips the waits.
 //
 
 #include "bots.h"
@@ -32,11 +35,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <numeric>
+#include <unordered_map>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -87,7 +95,10 @@ struct Pull
     EntityId              mob;
     timer::time_point     stageAt{};
     timer::time_point     deadline{};  // give up on this stage after
-    bool                  announced{}; // "Pulling X" goes out once per pull
+    bool                  announced{}; // "Pulling X - incoming!" once it is actually coming. Not the selection line.
+    uint32                selectId{};  // mob the "pulling X" line last named
+    timer::time_point     selectAt{};  // that line, not repeated inside 30s
+    bool                  ordered{};   // set_camp: a player put the camp here. autoCamp does not break it.
     EntityId              gaveUpOn;    // a monster it couldn't get, left alone for a while
     timer::time_point     gaveUpUntil{};
     timer::time_point     heldUntil{}; // called back: no new pull before this
@@ -109,6 +120,30 @@ struct Pull
 
 // By party leader.
 std::map<uint32, Pull> pulls;
+
+// Leaders camping in each zone. Rebuilt when a camp is set, moved, or dropped.
+// Lookups read the live Pull, so a puller change does not rebuild this.
+bool                                    pullZonesDirty = true;
+std::unordered_map<uint16, std::vector<uint32>> pullLeadersByZone;
+
+void notePullZones()
+{
+    pullZonesDirty = true;
+}
+
+void ensurePullZones()
+{
+    if (!pullZonesDirty)
+    {
+        return;
+    }
+    pullLeadersByZone.clear();
+    for (const auto& [id, pull] : pulls)
+    {
+        pullLeadersByZone[static_cast<uint16>(pull.zone)].push_back(id);
+    }
+    pullZonesDirty = false;
+}
 
 // What the party told the puller to go for or leave alone, by monster name as shown ("Siege Bat"). By party leader.
 struct Choice
@@ -132,6 +167,7 @@ constexpr float kPullLimit   = 100.0f; // and the furthest it goes, when there's
 constexpr float kCampReached = 3.0f;
 constexpr auto  kSpareTime   = std::chrono::seconds(30); // on top of the running time, for a trip's time limit
 constexpr float kCampDrift   = 20.0f; // the leader this far from camp pauses pulling
+constexpr float kSpotCampNear = 30.0f; // a pull camp farther than this from the spot center is not that spot
 constexpr uint8 kTroubleHPP  = 40;
 constexpr uint8 kLeaveAtHPP  = 10; // the monster at camp this low: the next can be pulled
 constexpr uint8 kTankPullHPP = 75; // the main tank's HP before another comes in on top of one
@@ -154,7 +190,9 @@ constexpr std::size_t kCostLearned = 2;    // pulls seen before going by them in
 constexpr float       kSafeHPP     = 35.0f; // nobody should come out of a bad pull lower than this
 constexpr float       kHealerSpare = 10.0f; // MP percent the healer has left after a bad pull
 constexpr float       kLeastSpread = 3.0f; // percent: the least a bad pull is assumed to take over the usual one
-constexpr uint8       kNukerPullMPP = 30;  // a BLM's MP at most: it holds nukes while the tank builds hate and rests mid-fight below this
+constexpr uint8       kRestMPP       = 60; // MP a pull waits on for someone who will not kneel, until costs are learned
+constexpr uint8       kHealerPullMPP = 85; // and for the healer, until then
+constexpr uint8       kNukerPullMPP  = 30; // a BLM's MP at most: it holds nukes while the tank builds hate and rests mid-fight below this
 
 auto leaderOfParty(const CCharEntity* PChar) -> CBattleEntity*
 {
@@ -181,7 +219,7 @@ auto inPartyOf(const CCharEntity* PChar, const CBattleEntity* PEntity) -> bool
 auto partyMobs(CCharEntity* PChar) -> std::vector<CMobEntity*>
 {
     std::vector<CMobEntity*> mobs;
-    PChar->loc.zone->ForEachMob(
+    snapshotHot(PChar->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (PMob->isAlive() && PMob->PAI->IsEngaged() && inPartyOf(PChar, PMob->GetBattleTarget()) && !beingPulled(PChar, PMob))
@@ -200,19 +238,11 @@ auto tripSeconds(CCharEntity* PChar, const Pull& pull, const CMobEntity* PMob) -
     return 2.0f * std::max(0.0f, distance(pull.camp, PMob->loc.p) - reach) / kRunSpeed + kOpenSeconds;
 }
 
-// A bot gets down to /heal at the first lull if it's a caster missing anything, or below the rest line when resting
-// costs it no TP (bot_ai.cpp rest()).
+// The out-of-fight kneel in rest() (wantsRest): at or below REST_MP_PCT, or below the HP line, on the same terms,
+// including when nobody else in the party can cure them. Casters sit for that MP without waiting out TP.
 auto willRest(const CBattleEntity* PMember) -> bool
 {
-    if (!isPoolChar(PMember->id))
-    {
-        return false;
-    }
-    const bool full   = PMember->GetHPP() == 100 && (PMember->GetMaxMP() == 0 || PMember->GetMPP() == 100);
-    const bool caster = (isCaster(PMember->GetMJob()) || PMember->GetMJob() == xi::Job::RDM) && PMember->PPet == nullptr;
-    const bool lowHP  = PMember->GetHPP() < kRestHPP;
-    const bool lowMP  = PMember->GetMaxMP() > 0 && PMember->GetMPP() < kRestMPP;
-    return !full && (caster || (lowHP && (signetWorks(PMember) || PMember->health.tp == 0)) || (lowMP && PMember->health.tp == 0));
+    return isPoolChar(PMember->id) && wantsRest(PMember);
 }
 
 struct Outlook
@@ -340,18 +370,45 @@ struct Needs
 // What a member should have when a pull gets to camp: HP to come through a bad pull above kSafeHPP; MP for a bad pull
 // for the healer (plus a reserve) and the tank, for a usual one for anyone else, and for a BLM no more than
 // kNukerPullMPP. The fixed lines until it has seen a couple of pulls.
-auto needsOf(const Pull& pull, const CBattleEntity* PMember, const bool healer, const bool tank) -> Needs
+// REST_MP_PCT only decides who kneels (willRest). A member who is kneeling, or who will, is going to full while the
+// party is out of a fight, so the pull waits for that. During a fight a magic user's sit ends at REST_FIGHT_STAND_PCT,
+// and the wait stops there. Anyone who will not kneel is not held to a line above the MP they already have: they will
+// not sit to reach the old 60 or 85, and that wait would never end.
+auto needsOf(const Pull& pull, const CBattleEntity* PMember, const bool healer, const bool tank, const float fighting = 0.0f) -> Needs
 {
     const bool nuker = PMember->GetMJob() == xi::Job::BLM && !healer && !tank;
     const auto it    = pull.costs.find(PMember->id);
-    if (it == pull.costs.end() || it->second.hp.size() < kCostLearned)
+    const bool learned = it != pull.costs.end() && it->second.hp.size() >= kCostLearned;
+    int32      mp      = healer ? kHealerPullMPP : nuker ? kNukerPullMPP : kRestMPP;
+    if (learned)
     {
-        return { tank ? kTankPullHPP : kRestHPP, healer ? kHealerPullMPP : nuker ? kNukerPullMPP : kRestMPP, false };
+        const auto& cost  = it->second;
+        const float usual = std::accumulate(cost.mp.begin(), cost.mp.end(), 0.0f) / static_cast<float>(cost.mp.size());
+        const float want  = healer ? badPull(cost.mp) + kHealerSpare : tank ? badPull(cost.mp) : nuker ? std::min<float>(usual, kNukerPullMPP) : usual;
+        mp                = std::clamp(static_cast<int32>(std::ceil(want)), 0, 100);
     }
-    const auto& cost  = it->second;
-    const float usual = std::accumulate(cost.mp.begin(), cost.mp.end(), 0.0f) / static_cast<float>(cost.mp.size());
-    const float mp    = healer ? badPull(cost.mp) + kHealerSpare : tank ? badPull(cost.mp) : nuker ? std::min<float>(usual, kNukerPullMPP) : usual;
-    return { std::clamp(static_cast<int32>(std::ceil(kSafeHPP + badPull(cost.hp))), 0, 100), std::clamp(static_cast<int32>(std::ceil(mp)), 0, 100), true };
+
+    const bool restingNow = PMember->StatusEffectContainer != nullptr && PMember->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
+    const auto job        = PMember->GetMJob();
+    const bool fightSits  = (isCaster(job) || job == xi::Job::RDM) && PMember->PPet == nullptr && PMember->GetMaxMP() > 0;
+    const auto have       = static_cast<int32>(PMember->GetMPP());
+    if (fighting > 0.0f && restingNow && fightSits)
+    {
+        // In-fight sit ends at the stand line. Past that they are up, so a wait for full would not arrive.
+        mp = std::min(mp, static_cast<int32>(restFightStandPct()));
+    }
+    else if (restingNow || willRest(PMember))
+    {
+        // Out of a fight the sit stays down until both bars are full. outlook() counts the ticks; the puller has none, so they finish first.
+        mp = 100;
+    }
+    else if (have < mp)
+    {
+        mp = have;
+    }
+
+    const auto hp = learned ? std::clamp(static_cast<int32>(std::ceil(kSafeHPP + badPull(it->second.hp))), 0, 100) : tank ? kTankPullHPP : kRestHPP;
+    return { hp, mp, learned };
 }
 
 void remember(std::vector<float>& taken, const float value)
@@ -474,7 +531,8 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
         {
             return { fmt::format("weak:{}", name), fmt::format("Waiting for {}'s weakness to wear off.", name) };
         }
-        party.push_back({ PMember, outlook(PMember, PMember == PChar, fighting, trip, tick), needsOf(pull, PMember, PMember == PHealer, PMember == PTank) });
+        party.push_back({ PMember, outlook(PMember, PMember == PChar, fighting, trip, tick),
+                          needsOf(pull, PMember, PMember == PHealer, PMember == PTank, fighting) });
     }
 
     const auto healer = std::ranges::find(party, PHealer, &Member::who);
@@ -581,6 +639,38 @@ auto levelOf(const CCharEntity* PChar) -> int
     return player ? lowest : highest;
 }
 
+// A set_camp order keeps the old 100 yalm reach around the point the player chose.
+// A built spot boxes the pull only while the camp itself is that spot. A capped walk, or the
+// walk to the next spot, leaves the camp somewhere else and keeps kPullLimit.
+auto spotPullBoxed(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() == nullptr)
+    {
+        return false;
+    }
+    auto* PLead = PChar->PParty->GetLeader();
+    const auto it = pulls.find(PLead->id);
+    if (it == pulls.end() || it->second.ordered || PLead->loc.zone == nullptr || it->second.zone != PLead->getZone())
+    {
+        return false;
+    }
+    const auto center = tableSpotCenter(PChar);
+    if (!center)
+    {
+        return false;
+    }
+    return distance(it->second.camp, *center) <= kSpotCampNear;
+}
+
+auto spotPullReach(const CCharEntity* PChar) -> float
+{
+    if (!spotPullBoxed(PChar))
+    {
+        return kPullLimit;
+    }
+    return tableSpotRadius(PChar);
+}
+
 // Why a monster can't be pulled, or nullptr when it can.
 auto unpullable(const CCharEntity* PChar, CMobEntity* PMob, const position_t& camp, const int level, const int weakest, const int toughest) -> const char*
 {
@@ -609,7 +699,8 @@ auto unpullable(const CCharEntity* PChar, CMobEntity* PMob, const position_t& ca
     {
         return "wrong level";
     }
-    if (distance(camp, PMob->loc.p) > kPullLimit)
+    const float reach = spotPullReach(PChar);
+    if (distance(camp, PMob->loc.p) > reach)
     {
         return "too far";
     }
@@ -623,24 +714,30 @@ auto toughestGap(const CCharEntity* PChar) -> int
     return size >= 5 ? 5 : size >= 3 ? 3 : 2;
 }
 
-auto pullable(const CCharEntity* PChar, CMobEntity* PMob, const position_t& camp, const int level, const int weakest = kWeakestGap) -> bool
-{
-    return unpullable(PChar, PMob, camp, level, weakest, toughestGap(PChar)) == nullptr;
-}
-
 // Another party's puller is already on this monster: its Pull still holds that target (outbound or bringing it back).
 auto takenByPuller(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
 {
     const auto* PLeader = leaderOfParty(PChar);
     const auto  skip    = PLeader != nullptr ? PLeader->id : 0;
     const auto  id      = EntityId(PMob);
-    for (const auto& [leaderId, other] : pulls)
+    ensurePullZones();
+    const auto zone = pullLeadersByZone.find(static_cast<uint16>(PMob->getZone()));
+    if (zone == pullLeadersByZone.end())
     {
-        if (leaderId == skip || other.stage == Stage::Waiting || other.zone != PMob->getZone())
+        return false;
+    }
+    for (const auto leaderId : zone->second)
+    {
+        if (leaderId == skip)
         {
             continue;
         }
-        if (other.mob == id)
+        const auto other = pulls.find(leaderId);
+        if (other == pulls.end() || other->second.stage == Stage::Waiting || other->second.zone != PMob->getZone())
+        {
+            continue;
+        }
+        if (other->second.mob == id)
         {
             return true;
         }
@@ -650,63 +747,127 @@ auto takenByPuller(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
 
 // The nearest suitable monster to camp: within 50 yalms if there is one, else within 100; near the party's level (weaker
 // only when there's nothing in the usual range); one standing alone over one that might link. Not one it just gave up on,
-// and not one another party's puller is already going for.
+// and not one another party's puller is already going for. A table camp looks at its own targets first, same checks.
 auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point tick) -> CMobEntity*
 {
     const auto& camp  = pull.camp;
     const int   level = levelOf(PChar);
-    for (const auto& [radius, weakest] : { std::pair{ kPullNear, kWeakestGap }, std::pair{ kPullNear, kFallbackGap }, std::pair{ kPullLimit, kWeakestGap },
-                                           std::pair{ kPullLimit, kFallbackGap } })
+    const float link2    = kLinkRadius * kLinkRadius;
+    const int   toughest = toughestGap(PChar); // party size; fixed for the call, so not rebuilt per candidate
+
+    // "Crowded" = another live, spawned mob within kLinkRadius. Asked of up to every candidate in up to 8 passes, so
+    // the live list is sorted by x once per call (built on first use) and each ask only looks at the mobs whose x is
+    // within kLinkRadius (+1 margin; the exact test is still distanceSquared). Lives only for this call: nothing moves
+    // or dies while it runs, so it answers exactly as walking the whole list per candidate did.
+    std::vector<std::pair<float, CMobEntity*>> byX;
+    bool                                       byXBuilt = false;
+    const auto                                 isCrowded = [&](CMobEntity* PMob) -> bool
     {
-        CMobEntity* PBest       = nullptr;
-        bool        bestCrowded = true;
-        PChar->loc.zone->ForEachMob(
-            [&](CMobEntity* PMob)
-            {
-                if (!pullable(PChar, PMob, camp, level, weakest) || distance(camp, PMob->loc.p) > radius ||
-                    (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) || takenByPuller(PChar, PMob))
-                {
-                    return;
-                }
-
-                bool crowded = false;
-                PChar->loc.zone->ForEachMob(
-                    [&](CMobEntity* POther)
-                    {
-                        crowded = crowded || (POther != PMob && POther->isAlive() && POther->PAI->IsSpawned() && distance(POther->loc.p, PMob->loc.p) < kLinkRadius);
-                    });
-
-                if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && distance(camp, PMob->loc.p) < distance(camp, PBest->loc.p)))
-                {
-                    PBest       = PMob;
-                    bestCrowded = crowded;
-                }
-            });
-        if (PBest != nullptr)
+        if (!byXBuilt)
         {
-            return PBest;
+            byXBuilt = true;
+            for (auto* POther : zoneLiveList(PChar->loc.zone))
+            {
+                if (POther != nullptr && POther->PAI != nullptr && POther->isAlive() && POther->PAI->IsSpawned())
+                {
+                    byX.emplace_back(POther->loc.p.x, POther);
+                }
+            }
+            std::sort(byX.begin(), byX.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+        const float x  = PMob->loc.p.x;
+        auto        it = std::lower_bound(byX.begin(), byX.end(), x - kLinkRadius - 1.0f, [](const auto& e, const float v) { return e.first < v; });
+        for (; it != byX.end() && it->first <= x + kLinkRadius + 1.0f; ++it)
+        {
+            if (it->second != PMob && distanceSquared(it->second->loc.p, PMob->loc.p) < link2)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const auto search = [&](const bool preferred) -> CMobEntity*
+    {
+        const bool  boxed = spotPullBoxed(PChar);
+        const float box   = boxed ? spotPullReach(PChar) : kPullNear;
+        const float far   = boxed ? box : kPullLimit;
+        const std::array<std::pair<float, int>, 4> passes{
+            std::pair{ box, kWeakestGap },
+            std::pair{ box, kFallbackGap },
+            std::pair{ far, kWeakestGap },
+            std::pair{ far, kFallbackGap },
+        };
+        const std::size_t passCount = boxed ? 2 : passes.size();
+        for (std::size_t pass = 0; pass < passCount; ++pass)
+        {
+            const auto [radius, weakest] = passes[pass];
+            CMobEntity* PBest       = nullptr;
+            bool        bestCrowded = true;
+            float       bestAway2   = 0.0f;
+            const float radius2     = radius * radius;
+            snapshotLive(PChar->loc.zone,
+                [&](CMobEntity* PMob)
+                {
+                    const float away2 = distanceSquared(camp, PMob->loc.p);
+                    // A lone best is only beaten by a closer lone mob, so a farther one is out before any check.
+                    if (away2 > radius2 || (PBest != nullptr && !bestCrowded && away2 >= bestAway2) || (preferred && !campPreferredMob(PChar, PMob)) ||
+                        !egAllowsPull(PChar, PMob) || unpullable(PChar, PMob, camp, level, weakest, toughest) != nullptr ||
+                        (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) || takenByPuller(PChar, PMob))
+                    {
+                        return;
+                    }
+
+                    const bool crowded = isCrowded(PMob);
+                    if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && away2 < bestAway2))
+                    {
+                        PBest       = PMob;
+                        bestCrowded = crowded;
+                        bestAway2   = away2;
+                    }
+                });
+            if (PBest != nullptr)
+            {
+                return PBest;
+            }
+        }
+        return nullptr;
+    };
+
+    if (tableCampActive(PChar))
+    {
+        if (auto* PMob = search(true))
+        {
+            return PMob;
         }
     }
-    return nullptr;
+    return search(false);
 }
 
 auto loosePullable(const CCharEntity* PChar, CMobEntity* PMob) -> bool
 {
     const auto* choice = choiceFor(PChar);
     return PMob->isAlive() && PMob->PAI->IsSpawned() && !PMob->PAI->IsEngaged() && !PMob->m_OwnerID.isSet() && PMob->m_Type == xi::MobType::Normal &&
-           PMob->PMaster == nullptr && !unwanted(PChar, PMob) && !leaveForPlayers(PChar, PMob) &&
+           PMob->PMaster == nullptr && !unwanted(PChar, PMob) && !leaveForPlayers(PChar, PMob) && egAllowsPull(PChar, PMob) &&
            (choice == nullptr || choice->only.empty() || asked(PChar, PMob));
 }
 
 auto nearestAny(CCharEntity* PChar, const Pull& pull) -> CMobEntity*
 {
     CMobEntity* PBest = nullptr;
-    PChar->loc.zone->ForEachMob(
+    float       best2 = 0.0f;
+    snapshotLive(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
-            if (loosePullable(PChar, PMob) && (PBest == nullptr || distance(pull.camp, PMob->loc.p) < distance(pull.camp, PBest->loc.p)))
+            const float away2 = distanceSquared(pull.camp, PMob->loc.p);
+            if (PBest != nullptr && away2 >= best2)
+            {
+                return;
+            }
+            if (loosePullable(PChar, PMob))
             {
                 PBest = PMob;
+                best2 = away2;
             }
         });
     return PBest;
@@ -771,6 +932,143 @@ auto typos(const std::string& a, const std::string& b) -> std::size_t
     return d[a.size()][b.size()];
 }
 
+// The map loads lua from ./scripts (luautils). That directory is the script root. A process whose
+// cwd is elsewhere still has the scripts next to the binary, or in a parent of the build directory.
+auto openMobFamilies() -> std::ifstream
+{
+    const std::filesystem::path rel{ "scripts/enum/mob_family.codegen.lua" };
+    std::ifstream               in{ std::filesystem::path(".") / rel };
+    if (in)
+    {
+        return in;
+    }
+    std::error_code ec;
+    auto            dir = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec)
+    {
+        return {};
+    }
+    dir = dir.parent_path();
+    for (int hop = 0; hop < 6 && !dir.empty(); ++hop)
+    {
+        std::ifstream next{ dir / rel };
+        if (next)
+        {
+            return next;
+        }
+        const auto parent = dir.parent_path();
+        if (parent == dir)
+        {
+            break;
+        }
+        dir = parent;
+    }
+    return {};
+}
+
+// Full family names from the enum ("bat", "lizard", "sea monk"). Not the pieces of a compound:
+// "monk" from Sea Monk would make "can the monk pull" a missing monster. A failed read is not cached:
+// the file is tried again after 2 minutes, and only one caller loads it at a time.
+auto familyNames() -> const std::set<std::string>&
+{
+    static std::set<std::string> names;
+    static const std::set<std::string> empty;
+    static std::mutex                  gate;
+    static std::atomic<bool>           loaded{ false };
+    static timer::time_point           failedAt{};
+    static bool                        warned = false;
+
+    if (loaded.load(std::memory_order_acquire))
+    {
+        return names;
+    }
+    const std::lock_guard lock(gate);
+    if (loaded.load(std::memory_order_relaxed))
+    {
+        return names;
+    }
+    const auto now = timer::now();
+    if (failedAt != timer::time_point{} && now < failedAt + std::chrono::minutes(2))
+    {
+        return empty;
+    }
+    auto in = openMobFamilies();
+    if (!in)
+    {
+        failedAt = now;
+        if (!warned)
+        {
+            warned = true;
+            ShowWarningFmt("bots: couldn't read scripts/enum/mob_family.codegen.lua; family names stay empty until the file can be read");
+        }
+        return empty;
+    }
+    std::set<std::string> parsed;
+    {
+        std::string line;
+        while (std::getline(in, line))
+        {
+            const auto eq = line.find('=');
+            if (eq == std::string::npos)
+            {
+                continue;
+            }
+            auto end = eq;
+            while (end > 0 && std::isspace(static_cast<unsigned char>(line[end - 1])))
+            {
+                --end;
+            }
+            auto start = end;
+            while (start > 0 && (std::isupper(static_cast<unsigned char>(line[start - 1])) || line[start - 1] == '_'))
+            {
+                --start;
+            }
+            if (start == end)
+            {
+                continue;
+            }
+            const auto raw = line.substr(start, end - start);
+            if (raw == "UNCLASSIFIED")
+            {
+                continue;
+            }
+            std::string name;
+            std::string word;
+            const auto  keep = [&]()
+            {
+                if (!word.empty())
+                {
+                    name += (name.empty() ? "" : " ") + singular(word);
+                    word.clear();
+                }
+            };
+            for (const char c : raw)
+            {
+                if (c == '_')
+                {
+                    keep();
+                }
+                else
+                {
+                    word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+            }
+            keep();
+            if (!name.empty())
+            {
+                parsed.insert(std::move(name));
+            }
+        }
+    }
+    names = std::move(parsed);
+    loaded.store(true, std::memory_order_release);
+    if (warned)
+    {
+        ShowInfoFmt("bots: family names loaded from scripts/enum/mob_family.codegen.lua");
+    }
+    return names;
+}
+
 // A word of the line against a word of a monster's name: plurals and a typo in a longer word allowed.
 auto sameWord(const std::string& said, const std::string& name) -> bool
 {
@@ -783,7 +1081,8 @@ auto sameWord(const std::string& said, const std::string& name) -> bool
 auto namedKinds(const std::string& text, const std::map<std::string, std::string>& kinds) -> std::vector<std::string>
 {
     // The instruction's own words never name a monster ("only" is one typo from "orly").
-    static const std::set<std::string> kInstruction = { "pull", "pulls", "pulling", "only", "just", "dont", "stop", "more", "the", "and", "please", "plz", "pls" };
+    static const std::set<std::string> kInstruction = { "pull", "pulls", "pulling", "only", "just", "dont", "stop", "more", "the", "and", "please", "plz", "pls",
+                                                         "hunt", "hunting", "kill", "killing" };
     std::vector<std::string> said;
     std::ranges::copy_if(wordsOf(text), std::back_inserter(said), [](const std::string& word) { return !kInstruction.contains(word); });
     const auto saidWord = [&](const std::string& word) { return std::ranges::any_of(said, [&](const std::string& s) { return sameWord(s, word); }); };
@@ -860,6 +1159,22 @@ auto pullStatus(const CCharEntity* PChar) -> std::string
 }
 
 // Naming a puller keeps the camp (only "camp here" moves it), and naming the one already pulling changes nothing.
+void moveCamp(CBattleEntity* PLeader, const position_t& pos)
+{
+    if (PLeader == nullptr)
+    {
+        return;
+    }
+    const auto it = pulls.find(PLeader->id);
+    if (it == pulls.end() || it->second.ordered)
+    {
+        return;
+    }
+    it->second.camp = pos;
+    it->second.zone = PLeader->getZone();
+    notePullZones();
+}
+
 void setPuller(CBattleEntity* PLeader, const uint32 pullerId)
 {
     if (PLeader == nullptr) // a party between leaders, e.g. right after a leading bot logs out (issue #5)
@@ -882,7 +1197,16 @@ void setPuller(CBattleEntity* PLeader, const uint32 pullerId)
     }
     else
     {
-        pulls[PLeader->id] = Pull{ .pullerId = pullerId, .zone = PLeader->getZone(), .camp = PLeader->loc.p };
+        position_t camp = PLeader->loc.p;
+        if (PLeader->objtype == TYPE_PC)
+        {
+            if (const auto center = tableSpotCenter(static_cast<CCharEntity*>(PLeader)))
+            {
+                camp = *center;
+            }
+        }
+        pulls[PLeader->id] = Pull{ .pullerId = pullerId, .zone = PLeader->getZone(), .camp = camp };
+        notePullZones();
     }
     const auto* PPuller = zoneutils::GetChar(pullerId);
     ShowInfoFmt("bots: {} is pulling for {}'s party", PPuller != nullptr ? PPuller->getName() : std::to_string(pullerId), PLeader->getName());
@@ -907,9 +1231,11 @@ void setCamp(CBattleEntity* PLeader)
     {
         return;
     }
-    auto& pull = pulls[PLeader->id];
-    pull.zone  = PLeader->getZone();
-    pull.camp  = PLeader->loc.p;
+    auto& pull   = pulls[PLeader->id];
+    pull.zone    = PLeader->getZone();
+    pull.camp    = PLeader->loc.p;
+    pull.ordered = true; // a set_camp order. autoCamp leaves this spot alone.
+    notePullZones();
     ShowInfoFmt("bots: {}'s party camps at {:.0f},{:.0f}", PLeader->getName(), pull.camp.x, pull.camp.z);
 }
 
@@ -921,6 +1247,30 @@ void breakCamp(CBattleEntity* PLeader)
     }
     pulls.erase(PLeader->id);
     choices.erase(PLeader->id);
+    notePullZones();
+}
+
+// The party is standing in some other zone than the one this pull was made for. Left in place, hasPull stays
+// true and a town party never looks for a camp to head to.
+void dropCampIfLeft(CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return;
+    }
+    auto* PLeader = PChar->PParty->GetLeader();
+    if (PLeader == nullptr || PLeader->loc.zone == nullptr)
+    {
+        return;
+    }
+    const auto it = pulls.find(PLeader->id);
+    if (it == pulls.end() || it->second.zone == PLeader->getZone())
+    {
+        return;
+    }
+    pulls.erase(it);
+    choices.erase(PLeader->id);
+    notePullZones();
 }
 
 auto pullerOf(const CCharEntity* PChar) -> uint32
@@ -953,6 +1303,17 @@ auto pullChoiceText(const CCharEntity* PChar) -> std::string
     return out;
 }
 
+// The names on the "only" list, "Rock Lizard, Walking Sapling and Vulture", or empty.
+auto pullOnlyList(const CCharEntity* PChar) -> std::string
+{
+    const auto* choice = choiceFor(PChar);
+    if (choice == nullptr || choice->only.empty())
+    {
+        return {};
+    }
+    return listed(choice->only);
+}
+
 // "pull bats only", "Siege Bats and Borer Beetles ONLY", "don't pull soldiers", "pull anything": what the party's puller goes
 // for, read from the line here because the model took "bats only" for "stop pulling". The note for the bot that answers, or
 // nothing when the line isn't about what to pull. A pool bot's own line is not a request, same as the other orders.
@@ -975,7 +1336,7 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
     }
 
     std::map<std::string, std::string> kinds; // each kind of monster in the zone, lower case to as shown
-    PSpeaker->loc.zone->ForEachMob(
+    snapshotMobs(PSpeaker->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (PMob->m_Type == xi::MobType::Normal && PMob->PMaster == nullptr)
@@ -990,11 +1351,130 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
     }
     if (named.empty())
     {
+        // "Kost, you pull" names who pulls. It is not a list of monsters.
+        if (saysPhrase(said, { "you pull", "you're pulling", "youre pulling", "you're the puller", "youre the puller", "be the puller", "be puller",
+                               "start pulling", "pull for us", "pull for me", "somebody pull", "someone pull", "anyone pull", "anybody pull" }))
+        {
+            return std::nullopt;
+        }
+        // "pull hate" is provoke. "stop pulling and follow me" and "just cure me" are other orders.
+        // "only" and "just" on their own are not a missing monster.
+        if (saysPhrase(said, { "hate", "aggro", "stop pulling", "no more pulls", "don't pull", "dont pull", "do not pull", "i'll pull", "ill pull",
+                               "i will pull", "let me pull", "follow", "come here", "come to me", "cure", "cures", "heal", "shell", "protect", "raise",
+                               "rest", "stay", "wait here", "attack", "provoke", "voke" }))
+        {
+            return std::nullopt;
+        }
+        // "hunt lizards" when no lizard is in the zone. "nice pull" and "kill it" have no prey word left.
+        static const std::set<std::string> kFiller = {
+            "pull", "pulls", "pulling", "hunt", "hunting", "kill", "killing", "only", "just", "dont", "stop", "more", "the", "and", "or", "please", "plz", "pls",
+            "a", "an", "some", "of", "to", "for", "me", "you", "your", "youre", "re", "my", "our", "we", "us", "lets", "let", "go", "now", "here", "there", "camp",
+            "camps", "mob", "mobs", "monster", "monsters", "it", "that", "this", "them", "one", "add", "something", "anything", "can", "will", "who", "should",
+            "all", "these", "those", "on", "in", "at", "up", "out", "back", "from", "with", "is", "are", "be", "nice", "good", "great", "thanks", "thank", "wow",
+            "bad", "gg", "np", "ty", "ok", "okay", "hey",
+        };
+        const auto memberWord = [&](const std::string& word)
+        {
+            if (PSpeaker->PParty == nullptr)
+            {
+                return false;
+            }
+            for (const auto* PMember : PSpeaker->PParty->members)
+            {
+                if (PMember != nullptr && lowerCase(PMember->getName()) == word)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        // "pull slower", "kill everything", "I can pull if you want" have a spare word that is not a monster.
+        // Say the monster is missing only when a leftover word is a family name, or a fuzzy hit on a mob in this zone.
+        std::vector<std::string> content;
+        for (const auto& word : wordsOf(said))
+        {
+            if (!kFiller.contains(word) && !memberWord(word))
+            {
+                content.push_back(word);
+            }
+        }
+        const bool prey = saysPhrase(said, { "hunt", "hunting", "kill", "killing", "pull", "pulls", "pulling" });
+        std::string phrase;
+        for (const auto& word : content)
+        {
+            phrase += (phrase.empty() ? "" : " ") + singular(word);
+        }
+        const auto padded = " " + phrase + " ";
+        bool       family = false;
+        for (const auto& name : familyNames())
+        {
+            if (padded.find(" " + name + " ") != std::string::npos)
+            {
+                family = true;
+                break;
+            }
+        }
+        // Shorter than 6, one typo matches a different word ("sleep" / "sheep"). Zone names only, and only the long ones.
+        const bool fuzzy = !family && std::ranges::any_of(content, [&](const std::string& word)
+                                                         {
+                                                             if (word.size() < 6)
+                                                             {
+                                                                 return false;
+                                                             }
+                                                             for (const auto& kind : kinds | std::views::keys)
+                                                             {
+                                                                 for (const auto& part : wordsOf(kind))
+                                                                 {
+                                                                     if (part.size() >= 6 && sameWord(word, part))
+                                                                     {
+                                                                         return true;
+                                                                     }
+                                                                 }
+                                                             }
+                                                             return false;
+                                                         });
+        if (prey && (family || fuzzy))
+        {
+            return "You were just told to pull something that isn't in this zone. Say you don't see it; don't claim to be pulling it.";
+        }
         return std::nullopt;
     }
 
-    const bool avoid = saysPhrase(said, { "don't pull", "dont pull", "do not pull", "stop pulling", "no more", "avoid", "skip", "leave the", "not the", "except", "but not" });
-    if (!avoid && !saysPhrase(said, { "only", "just", "pull", "pulls", "pulling", "stick to", "go for" }))
+    const bool avoid = saysPhrase(said, { "don't pull", "dont pull", "do not pull", "stop pulling", "no more", "avoid", "skip", "leave the", "not the", "except", "but not",
+                                          "don't hunt", "dont hunt", "do not hunt", "don't kill", "dont kill", "do not kill" });
+    // Pull-list wording only: "only X", "pull X", "pull only X", "hunt X for camp", "we hunt X".
+    // "just", "stick to" and "go for" were already list wording. "kill" and a bare "hunt" are not.
+    const bool listWords = saysPhrase(said, { "only", "just", "pull", "pulls", "pulling", "stick to", "go for" });
+    const bool huntWords = saysPhrase(said, { "hunt", "hunting" });
+    const bool huntCamp  = huntWords && (saysPhrase(said, { "for camp" }) || saysPhrase(said, { "we hunt", "we hunting", "we're hunting", "were hunting" }));
+    const bool killWords = saysPhrase(said, { "kill", "killing", "attack", "attacking" });
+    // "only" / "just" / "stick to" / "go for" still edit the list while a fight is up. "pull the bat" does not, when that bat is already on the party.
+    const bool lockedList = avoid || saysPhrase(said, { "only", "just", "stick to", "go for" });
+    bool       partyFight = PSpeaker->PAI != nullptr && (PSpeaker->PAI->IsEngaged() || PSpeaker->GetBattleTarget() != nullptr);
+    if (!partyFight && PSpeaker->PParty != nullptr)
+    {
+        partyFight = std::ranges::any_of(PSpeaker->PParty->members, [](const CBattleEntity* PMember)
+                                        {
+                                            return PMember != nullptr && PMember->PAI != nullptr &&
+                                                   (PMember->PAI->IsEngaged() || PMember->GetBattleTarget() != nullptr);
+                                        });
+    }
+    const auto onParty = partyMobs(PSpeaker);
+    const bool namedOnParty = std::ranges::any_of(named, [&](const std::string& kind)
+                                                 {
+                                                     return std::ranges::any_of(onParty, [&](const CMobEntity* PMob)
+                                                                                {
+                                                                                    return PMob != nullptr && prettyName(PMob->getName()) == kind;
+                                                                                });
+                                                 });
+    // "kill the bat" mid-fight, or naming a mob that is already on the party, is an attack. The brain and the keyword parser take it.
+    if (!lockedList && !huntCamp && (namedOnParty || (killWords && partyFight)))
+    {
+        return std::nullopt;
+    }
+    // Bare "hunt lizards" at camp still names what to pull. The same line during a fight does not.
+    const bool huntList = huntCamp || (huntWords && !partyFight && !namedOnParty);
+    if (!avoid && !listWords && !huntList)
     {
         return std::nullopt;
     }
@@ -1024,7 +1504,7 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
     // Pulled at any level, since they were asked for; say so if they're well above the party.
     int lowest = 255;
     int highest = 0;
-    PSpeaker->loc.zone->ForEachMob(
+    snapshotMobs(PSpeaker->loc.zone, 
         [&](CMobEntity* PMob)
         {
             if (std::ranges::contains(named, prettyName(PMob->getName())))
@@ -1122,7 +1602,7 @@ auto pullBlocker(CCharEntity* PPuller) -> std::string
     int                        total = 0;
     bool                       any   = false;
     std::map<std::string, int> reasons;
-    PPuller->loc.zone->ForEachMob(
+    snapshotMobs(PPuller->loc.zone, 
         [&](CMobEntity* PMob)
         {
             const int gap = PMob->GetMLevel() - level;
@@ -1149,7 +1629,8 @@ auto pullBlocker(CCharEntity* PPuller) -> std::string
     std::vector<std::string> parts;
     for (const auto& [why, n] : reasons)
     {
-        parts.push_back(fmt::format("{} {}", n, why == "busy or claimed" ? "claimed or already fighting" : why == "too far" ? fmt::format("more than {:.0f} yalms from camp", kPullLimit) : why));
+        const float reach = spotPullReach(PPuller);
+        parts.push_back(fmt::format("{} {}", n, why == "busy or claimed" ? "claimed or already fighting" : why == "too far" ? fmt::format("more than {:.0f} yalms from camp", reach) : why));
     }
     return fmt::format("of the {} {} here, {}", total, what, fmt::join(parts, ", "));
 }
@@ -1190,6 +1671,41 @@ auto pullReport(CCharEntity* PPuller) -> std::string
 // The caller asks once the party is together and fit; true while the party is camped.
 auto autoCamp(CCharEntity* PLeader, const bool withPlayer) -> bool
 {
+    if (PLeader == nullptr || PLeader->loc.zone == nullptr)
+    {
+        return false;
+    }
+    // A bot-only band of 10 or higher camps on its table row or at its gathering spot, not in a starter field or a nation's city.
+    // A real player's party, and a camp a set_camp order placed, stay where they were put. The caller passes
+    // withPlayer false so a puller can still be named. A farm or an errand keeps the spot it was given.
+    bool ownSpot = withPlayer;
+    if (!ownSpot && PLeader->PParty != nullptr && partyHasRealPlayer(PLeader->PParty))
+    {
+        ownSpot = true;
+    }
+    if (!ownSpot)
+    {
+        if (const auto* existing = pullFor(PLeader); existing != nullptr && existing->ordered)
+        {
+            ownSpot = true;
+        }
+        else if (const auto* rec = recruitFor(PLeader); rec != nullptr && rec->farm)
+        {
+            ownSpot = true;
+        }
+        else if (const auto* who = missionBot(PLeader->id); who != nullptr && (who->egFarm || who->egSit || who->mission || who->hourglass || who->bag))
+        {
+            ownSpot = true;
+        }
+    }
+    if (!ownSpot && !partyAtOwnCamp(PLeader) && partyBandCenter(PLeader) >= 10 && !partyStrangerZone(PLeader, PLeader->getZone()))
+    {
+        if (pullFor(PLeader) != nullptr)
+        {
+            breakCamp(PLeader);
+        }
+        return false;
+    }
     if (pullFor(PLeader) != nullptr)
     {
         return campSpot(PLeader).has_value();
@@ -1233,6 +1749,50 @@ auto campPlace(const CCharEntity* PChar) -> std::optional<Place>
         return std::nullopt;
     }
     return Place{ pull->zone, pull->camp };
+}
+
+// Another leader's camp is this spot. Same zone, within the distance a party holds. The party's own camp is not in the way.
+auto campBlocked(const xi::ZoneId zone, const position_t& pos, const uint32 exceptLeader) -> bool
+{
+    ensurePullZones();
+    const auto leaders = pullLeadersByZone.find(static_cast<uint16>(zone));
+    if (leaders == pullLeadersByZone.end())
+    {
+        return false;
+    }
+    for (const auto id : leaders->second)
+    {
+        if (id == exceptLeader)
+        {
+            continue;
+        }
+        const auto pull = pulls.find(id);
+        if (pull == pulls.end() || pull->second.zone != zone)
+        {
+            continue;
+        }
+        if (distance(pull->second.camp, pos) < 40.0f)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto partiesCamping(const xi::ZoneId zone, const uint32 exceptLeader) -> int
+{
+    ensurePullZones();
+    const auto leaders = pullLeadersByZone.find(static_cast<uint16>(zone));
+    if (leaders == pullLeadersByZone.end())
+    {
+        return 0;
+    }
+    int count = static_cast<int>(leaders->second.size());
+    if (const auto self = pulls.find(exceptLeader); self != pulls.end() && self->second.zone == zone)
+    {
+        --count;
+    }
+    return count;
 }
 
 // Where this bot's party is camped, while the leader is still there; not in towns.
@@ -1326,11 +1886,13 @@ auto noTargetReason(CCharEntity* PChar, const position_t& camp) -> std::string
     int strong  = 0;
     int claimed = 0;
     int ready   = 0;
-    PChar->loc.zone->ForEachMob(
+    const float limit  = spotPullReach(PChar);
+    const float limit2 = limit * limit;
+    snapshotLive(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
-            if (PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || distance(camp, PMob->loc.p) > kPullLimit || !PMob->isAlive() ||
-                !PMob->PAI->IsSpawned())
+            if (PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || distanceSquared(camp, PMob->loc.p) > limit2 ||
+                PMob->PAI == nullptr || !PMob->isAlive() || !PMob->PAI->IsSpawned())
             {
                 return;
             }
@@ -1530,6 +2092,14 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             startSample(PChar, *pull);
             ShowInfoFmt("bots: {} is going for {} (level {}, {:.0f} yalms from camp, back in ~{:.0f}s{})", PChar->getName(), PMob->getName(), PMob->GetMLevel(),
                         distance(camp, PMob->loc.p), pull->expected * pull->pace, pull->force ? ", told to pull anyway" : "");
+            // announced stays the "incoming!" line. This one is only "pulling X": a new mob always,
+            // the same mob again only after 30s. The opener does not say a second "Pulling X".
+            if (pull->selectId != PMob->id || pull->selectAt == timer::time_point{} || tick - pull->selectAt >= std::chrono::seconds(30))
+            {
+                pull->selectId = PMob->id;
+                pull->selectAt = tick;
+                callout(bot, fmt::format("pulling {}", prettyName(PMob->getName())), false);
+            }
             [[fallthrough]];
         }
         case Stage::Outbound:
@@ -1561,7 +2131,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             const bool trouble = !pull->force && danger(PChar);
             const char* why    = PMob == nullptr || !PMob->isAlive() || !PMob->PAI->IsSpawned()        ? "target gone"
                                  : (PMob->m_OwnerID.isSet() && !partyOwns) || PMob->PAI->IsEngaged() ? "target taken"
-                                 : !pull->force && distance(camp, PMob->loc.p) > kPullLimit + 10.0f   ? "target wandered off"
+                                 : !pull->force && distance(camp, PMob->loc.p) > spotPullReach(PChar) + 10.0f ? "target wandered off"
                                  : tick > pull->deadline                                              ? "couldn't get to it in time"
                                  : trouble                                                            ? "trouble at camp"
                                                                                                       : nullptr;
@@ -1595,7 +2165,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 {
                     return true;
                 }
-                walkTo(PChar, PMob->loc.p, reach - 1.0f, tick);
+                walkTo(PChar, PMob->loc.p, reach - 1.0f, tick, "a monster");
                 return true;
             }
 
@@ -1603,7 +2173,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             PChar->PAI->PathFind->LookAt(PMob->loc.p);
             if (range > 0.0f ? openPull(bot, packets, PMob, tick) : (engage(bot, packets, PMob), true))
             {
-                if (!pull->announced)
+                // The selection line already named this mob. "incoming!" still uses announced.
+                if (!pull->announced && pull->selectId != PMob->id)
                 {
                     pull->announced = true;
                     callout(bot, fmt::format("Pulling {}", prettyName(PMob->getName())), false);
@@ -1615,7 +2186,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         {
             // A link gets put to sleep if the puller has a sleep; either way it keeps running and the tank takes them at camp.
             std::vector<CMobEntity*> links;
-            PChar->loc.zone->ForEachMob(
+            snapshotHot(PChar->loc.zone, 
                 [&](CMobEntity* POther)
                 {
                     if (POther != PMob && POther->isAlive() && POther->GetBattleTarget() == PChar && !asleep(POther))
@@ -1659,7 +2230,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             }
             if (distance(PChar->loc.p, camp) > kCampReached)
             {
-                walkTo(PChar, camp, kCampReached - 1.0f, tick);
+                walkTo(PChar, camp, kCampReached - 1.0f, tick, "camp");
                 return true;
             }
 
