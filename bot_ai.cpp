@@ -2858,6 +2858,12 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
         cands.push_back(Candidate{ PMob, dist });
     }
     std::stable_sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.dist < b.dist; });
+    // The bot's own spot does not depend on the candidate. One scan, then give up, instead of
+    // walking the live list again for every row.
+    if (higherAggroNear(PChar, PChar->loc.p))
+    {
+        return nullptr;
+    }
     CMobEntity* best = nullptr;
     for (const auto& cand : cands)
     {
@@ -2870,7 +2876,7 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
         {
             continue;
         }
-        if (higherAggroNear(PChar, cand.mob->loc.p) || higherAggroNear(PChar, PChar->loc.p))
+        if (higherAggroNear(PChar, cand.mob->loc.p))
         {
             continue;
         }
@@ -2889,17 +2895,10 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
     return best;
 }
 
-// Outdoors or a dungeon, healthy, and not out of MP. The zone pointer is the caller's.
-// canHunt adds the null-zone check. huntTarget does not, and still does not.
-// A spell-less mage has nothing to spend MP on, so HP is the only bar, and its line is kRestHPP: it hunts at
-// or above the line rest() kneels under, so there is no band where it neither hunts nor rests.
-auto huntFieldReady(const CCharEntity* PChar) -> bool
+// HP and MP only. huntFieldReady adds the outdoors/dungeon gate. dropForRest uses this alone so a
+// battlefield, which is neither, does not look unready and drop its focus.
+auto huntBarReady(const CCharEntity* PChar) -> bool
 {
-    const auto type = static_cast<uint16>(PChar->loc.zone->GetTypeMask());
-    if ((type & (static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon))) == 0)
-    {
-        return false;
-    }
     if (PChar->PParty == nullptr && lowLevelMage(PChar))
     {
         // Same bar lowMagePrey uses for Decent Challenge, and for Even Match at level 1.
@@ -2917,6 +2916,20 @@ auto huntFieldReady(const CCharEntity* PChar) -> bool
     return PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 50;
 }
 
+// Outdoors or a dungeon, healthy, and not out of MP. The zone pointer is the caller's.
+// canHunt adds the null-zone check. huntTarget does not, and still does not.
+// A spell-less mage has nothing to spend MP on, so HP is the only bar, and its line is kRestHPP: it hunts at
+// or above the line rest() kneels under, so there is no band where it neither hunts nor rests.
+auto huntFieldReady(const CCharEntity* PChar) -> bool
+{
+    const auto type = static_cast<uint16>(PChar->loc.zone->GetTypeMask());
+    if ((type & (static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon))) == 0)
+    {
+        return false;
+    }
+    return huntBarReady(PChar);
+}
+
 // A bot on its own picks an unclaimed monster near its level and goes for it, like a player soloing.
 // A mob a real player is fighting or has claimed, or one standing within PLAYER_LEEWAY of a real player
 // outside this bot's party, is left alone. Something that attacks the bot is still fought (combatTarget).
@@ -2931,6 +2944,11 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
     bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 25));
 
     if (!huntFieldReady(PChar))
+    {
+        return nullptr;
+    }
+    // Same answer for every candidate. One scan of the live list, then no pick at all.
+    if (PChar->PParty == nullptr && higherAggroNear(PChar, PChar->loc.p))
     {
         return nullptr;
     }
@@ -2993,7 +3011,7 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
         {
             continue;
         }
-        if (PChar->PParty == nullptr && (higherAggroNear(PChar, row.mob->loc.p) || higherAggroNear(PChar, PChar->loc.p)))
+        if (PChar->PParty == nullptr && higherAggroNear(PChar, row.mob->loc.p))
         {
             continue;
         }
@@ -15381,12 +15399,7 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         bot.scrollOwedItem  = 0;
         bot.scrollOwedUntil = {};
-    }
-    // The buy leaves the vendor event up. A scroll read is refused while that event is current.
-    if (owed && PChar->isInEvent() && (PChar->currentEvent == nullptr || PChar->currentEvent->eventId != 603))
-    {
-        finishEvent(bot, packets, PChar);
-        return true;
+        bot.scrollOwedNpc   = 0;
     }
     if (bot.learnSpell != 0)
     {
@@ -15402,6 +15415,7 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             bot.learnSent       = {};
             bot.scrollOwedItem  = 0;
             bot.scrollOwedUntil = {};
+            bot.scrollOwedNpc   = 0;
             bot.coreSpellUntil  = {};
             bot.coreReadUntil   = {};
             return false;
@@ -15437,10 +15451,27 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         return false;
     }
-    // A just-bought scroll waits out the menu. Any other event still blocks the read, and the bot keeps hunting.
+    // After the mission, errand, and order guards. Only the vendor menu is closed, and only while the
+    // bought scroll is still owed. A mission cutscene and an errand stay up. Regine's 603 cannot be
+    // finished with a packet (every option completes Flyers), so it is aborted the way the shop trip does.
+    // Option 0 on csid 510 opens the page again, so that one is left for the shop trip.
     if (PChar->isInEvent())
     {
-        return owed;
+        const auto eventId = PChar->currentEvent != nullptr ? PChar->currentEvent->eventId : -1;
+        if (regineCutscene(PChar) && eventId == 603)
+        {
+            abortOpenEvent(PChar);
+        }
+        else if (owed && shopMenuToClose(PChar, bot.scrollOwedNpc))
+        {
+            finishEvent(bot, packets, PChar);
+            return true;
+        }
+        else if (PChar->isInEvent())
+        {
+            // Not the vendor's menu. Don't end it, and don't hold the tick: the bot keeps hunting.
+            return false;
+        }
     }
 
     const auto& book = scrollBook();
@@ -17284,8 +17315,12 @@ void noteSoloFight(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const t
         bot.soloCasts   = 0;
         bot.soloAdd     = 0;
         bot.soloAt      = tick;
-        const auto diff  = charutils::CheckMob(PChar->GetMLevel(), PTarget);
-        const bool aggro = PTarget->GetBattleTarget() == PChar;
+        const auto diff = charutils::CheckMob(PChar->GetMLevel(), PTarget);
+        // The bot chose this mob (a hunt focus, or an order) before the mob turned. That is a pick
+        // even once the mob's battle target is the bot. Aggro is a mob that was already on the bot
+        // and that the bot had not chosen.
+        const bool picked = bot.focusTarget == PTarget->id || bot.orderedFocus == PTarget->id;
+        const bool aggro  = !picked && PTarget->GetBattleTarget() == PChar;
         ShowInfoFmt("bots: {} engages {} (lv {}, {}) {} hp {}% mp {}%", bot.name, bot.soloMobName, bot.soloMobLv, conLabel(diff), aggro ? "aggro" : "pick",
                     bot.soloHp, bot.soloMp);
     }
@@ -17304,11 +17339,42 @@ void noteSoloFight(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const t
                  });
 }
 
+// One flee per mob. Fifteen seconds, or forty yalms, toward the camp or the nearest zone line.
+// After that the mob is fought (cures, weapon skills, rest) and this mob is not fled again.
+namespace
+{
+constexpr auto  kFleeFor   = std::chrono::seconds(15);
+constexpr float kFleeYalms = 40.0f;
+
+struct FleeTry
+{
+    uint32            mob{};
+    uint16            zone{};
+    timer::time_point started{};
+    position_t        from{};
+    bool              spent{};
+};
+
+struct FleeMemo
+{
+    uint16                 zone{};
+    std::array<FleeTry, 8> tries{};
+    uint8                  n{};
+};
+
+auto fleeMemos() -> std::unordered_map<uint32, FleeMemo>&
+{
+    static std::unordered_map<uint32, FleeMemo> memos;
+    return memos;
+}
+} // namespace
+
 // A solo already on the hate list of a much higher aggressive mob. Standing there is how the Onyx Quadav
-// kills lasted minutes. Walk away from it instead of swinging. A pick of something near the bot's level stays.
+// kills lasted minutes. One attempt to get away, then fight. An ordered attack and a call for help stay.
 auto fleeOvermatch(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick) -> bool
 {
-    if (PChar == nullptr || PChar->PParty != nullptr || PChar->loc.zone == nullptr)
+    if (PChar == nullptr || PChar->PParty != nullptr || PChar->loc.zone == nullptr || bot.orderedFocus != 0 || bot.helpMob != 0 ||
+        huntHelpActive(bot.charId))
     {
         return false;
     }
@@ -17343,6 +17409,79 @@ auto fleeOvermatch(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleE
     {
         return false;
     }
+
+    auto& memos = fleeMemos();
+    if (memos.size() >= 4096 && !memos.contains(PChar->id))
+    {
+        memos.clear();
+    }
+    auto& memo = memos[PChar->id];
+    const auto zone = static_cast<uint16>(PChar->getZone());
+    if (memo.zone != zone)
+    {
+        memo      = {};
+        memo.zone = zone;
+    }
+    FleeTry* attempt = nullptr;
+    for (uint8 i = 0; i < memo.n; ++i)
+    {
+        if (memo.tries[i].mob == worst->id)
+        {
+            attempt = &memo.tries[i];
+            break;
+        }
+    }
+    // This mob already had its one attempt. Fight it.
+    if (attempt != nullptr && attempt->spent)
+    {
+        return false;
+    }
+    if (attempt == nullptr)
+    {
+        uint8 slot = memo.n;
+        if (memo.n >= memo.tries.size())
+        {
+            // A live attempt is never overwritten. An expired one is spent, then reused. Eight mobs
+            // still inside their fifteen seconds: fight this one, and keep the eight records.
+            int free = -1;
+            for (uint8 i = 0; i < memo.n; ++i)
+            {
+                auto& row = memo.tries[i];
+                if (!row.spent && tick >= row.started + kFleeFor)
+                {
+                    row.spent = true;
+                }
+                if (free < 0 && row.spent)
+                {
+                    free = static_cast<int>(i);
+                }
+            }
+            if (free < 0)
+            {
+                return false;
+            }
+            slot = static_cast<uint8>(free);
+        }
+        else
+        {
+            ++memo.n;
+        }
+        attempt           = &memo.tries[slot];
+        attempt->mob      = worst->id;
+        attempt->zone     = zone;
+        attempt->started  = tick;
+        attempt->from     = PChar->loc.p;
+        attempt->spent    = false;
+    }
+    const bool timed = tick >= attempt->started + kFleeFor;
+    const bool far   = distance(PChar->loc.p, attempt->from) >= kFleeYalms;
+    if (timed || far)
+    {
+        attempt->spent = true;
+        ShowInfoFmt("bots: {} stops fleeing {} and fights", bot.name, prettyName(worst->getName()));
+        return false;
+    }
+
     if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
     {
         sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
@@ -17351,13 +17490,47 @@ auto fleeOvermatch(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleE
     {
         bot.focusTarget = 0;
     }
-    const float dx   = PChar->loc.p.x - worst->loc.p.x;
-    const float dz   = PChar->loc.p.z - worst->loc.p.z;
-    const float len  = std::max(0.01f, std::sqrt(dx * dx + dz * dz));
-    position_t  away = PChar->loc.p;
-    away.x += dx / len * 20.0f;
-    away.z += dz / len * 20.0f;
-    moveToward(PChar, away, 1.0f, tick);
+    // Camp when it is farther from the mob than the bot is. Otherwise the nearest zone line.
+    // Neither: a step straight away, still inside the forty yalms.
+    const float here = distance(PChar->loc.p, worst->loc.p);
+    position_t  goal{};
+    bool        aimed = false;
+    const auto considerGoal = [&](const position_t& at)
+    {
+        if (distance(at, worst->loc.p) > here + 5.0f)
+        {
+            goal  = at;
+            aimed = true;
+        }
+    };
+    if (bot.campSpotId != 0)
+    {
+        if (const auto spot = campSpotById(bot.campSpotId); spot && spot->zone == zone)
+        {
+            considerGoal(spot->center);
+        }
+    }
+    if (!aimed && bot.activitySpot && bot.activitySpot->zone == PChar->getZone())
+    {
+        considerGoal(bot.activitySpot->pos);
+    }
+    if (!aimed)
+    {
+        if (const auto line = nearestZoneLine(PChar))
+        {
+            considerGoal(*line);
+        }
+    }
+    if (!aimed)
+    {
+        const float dx = PChar->loc.p.x - worst->loc.p.x;
+        const float dz = PChar->loc.p.z - worst->loc.p.z;
+        const float len = std::max(0.01f, std::sqrt(dx * dx + dz * dz));
+        goal = PChar->loc.p;
+        goal.x += dx / len * 20.0f;
+        goal.z += dz / len * 20.0f;
+    }
+    moveToward(PChar, goal, 1.0f, tick);
     if (throttle(bot, 0xF110u, worst->id, std::chrono::seconds(30), tick))
     {
         ShowInfoFmt("bots: {} flees {} (lv {}, gap {})", bot.name, prettyName(worst->getName()), worst->GetMLevel(), gap);
@@ -17804,6 +17977,23 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         if (bot.gather && bot.gather->waiting && PChar->currentEvent->eventId != kEntryEvent)
         {
             finishGather(bot, packets, PChar, tick);
+            return;
+        }
+        // Regine's 603 completes Flyers on every option, and the packet does not close the cutscene.
+        // 510's option 0 opens the shop page again. A shop trip answers that page; a leftover page is aborted.
+        // Both numbers are Regine's in Port San d'Oria. The same ids in another zone are left on the path below.
+        // The shop trip's NPC name is not used: it stays "Regine" while the bot is in a different cutscene.
+        if (regineCutscene(PChar) && PChar->currentEvent->eventId == 603)
+        {
+            abortOpenEvent(PChar);
+            return;
+        }
+        if (regineCutscene(PChar) && PChar->currentEvent->eventId == 510)
+        {
+            if (!bot.shop || !onShopTrip(bot, packets, PChar, tick))
+            {
+                abortOpenEvent(PChar);
+            }
             return;
         }
         if (!answerEntry(bot, packets, PChar))
@@ -19947,8 +20137,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.orderedFocus = 0;
     }
     const bool orderedAttack = bot.orderedFocus != 0;
-    // The same bar huntTarget uses. A focus set while healthy used to still engage after HP fell under it.
-    const bool dropForRest   = PChar->PParty == nullptr && PChar->loc.zone != nullptr && !huntFieldReady(PChar);
+    // HP and MP only, and only in a field or a dungeon. huntFieldReady is also false in a battlefield,
+    // and that used to drop the focus every tick. A party spell-less melee still drops under kRestHPP,
+    // outside a party fight, the way it did before the solo bar.
+    const auto zoneType = PChar->loc.zone != nullptr ? static_cast<uint16>(PChar->loc.zone->GetTypeMask()) : static_cast<uint16>(0);
+    const bool field = (zoneType & (static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon))) != 0;
+    const bool dropForRest = (PChar->PParty == nullptr && field && !huntBarReady(PChar)) ||
+                             (PChar->PParty != nullptr && spelllessMelee(PChar) && PChar->GetHPP() < kRestHPP);
     if (PTarget != nullptr && dropForRest && !orderedAttack && PChar->PAI != nullptr && !PChar->PAI->IsEngaged() &&
         PTarget->GetBattleTarget() != PChar && bot.focusTarget == PTarget->id && !partyFight(PChar, PTarget))
     {

@@ -2349,6 +2349,12 @@ auto cleanse(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
     return false;
 }
 
+// Defined with the low-mage helpers. A full MP bar, or this buff plus one opening nuke, is the Shell/Protect gate.
+auto openingSpell(const CCharEntity* PChar, CBattleEntity* PTarget = nullptr) -> CSpell*;
+// MP to leave for one opening spell. WHM is Dia or Banish. BLM and RDM are the cheapest nuke they can
+// cast, even when current MP cannot pay for it twice (openingSpell returns null in that case).
+auto openingReserve(const CCharEntity* PChar) -> int32;
+
 // Refresh on anyone with MP, Regen on the tank, Protect and Shell on everyone (in a fight too), Haste on the melee.
 // One caster owns each of those. A player or trust white mage here owns it when they can cast it; a red mage or
 // scholar casts it when that mage, or the bot who would own it, cannot.
@@ -2397,16 +2403,87 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
     }
 
     // A low solo mage spends its nuke MP on Protect before every fight when this runs in combat.
-    // Out of combat, and only with a full MP pool. Party casters and anyone past that band keep the usual refresh.
-    bool protectNow = true;
-    if (PChar->PParty == nullptr && lowLevelMage(PChar))
+    // Out of combat only. Each buff has its own bar: full MP, or enough for that buff and one nuke.
+    // Shell is first. Protect used to spend the full bar, and the shared full-MP gate then never reached Shell.
+    if (covers)
     {
-        protectNow = PTarget == nullptr && PChar->GetMaxMP() > 0 && PChar->health.mp >= PChar->GetMaxMP();
-    }
-    if (covers && protectNow && (buff(bot, packets, members, StatusEffect::Protect, { SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect }, tick) ||
-                                 buff(bot, packets, members, StatusEffect::Shell, { SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell }, tick)))
-    {
-        return true;
+        const bool lowSolo = PChar->PParty == nullptr && lowLevelMage(PChar);
+        const auto shellOk = [&]()
+        {
+            if (!lowSolo)
+            {
+                return true;
+            }
+            if (PTarget != nullptr || PChar->GetMaxMP() <= 0)
+            {
+                return false;
+            }
+            if (PChar->health.mp >= PChar->GetMaxMP())
+            {
+                return true;
+            }
+            const auto reserve = openingReserve(PChar);
+            for (const auto id : { SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell })
+            {
+                auto* spell = spell::GetSpell(id);
+                if (!spellReady(PChar, spell))
+                {
+                    continue;
+                }
+                const auto cost = static_cast<int32>(spell->getMPCost());
+                if (cost > 0 && PChar->health.mp >= cost + reserve)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto protectOk = [&]()
+        {
+            if (!lowSolo)
+            {
+                return true;
+            }
+            if (PTarget != nullptr || PChar->GetMaxMP() <= 0)
+            {
+                return false;
+            }
+            if (PChar->health.mp >= PChar->GetMaxMP())
+            {
+                return true;
+            }
+            const auto reserve = openingReserve(PChar);
+            for (const auto id : { SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect })
+            {
+                auto* spell = spell::GetSpell(id);
+                if (!spellReady(PChar, spell))
+                {
+                    continue;
+                }
+                const auto cost = static_cast<int32>(spell->getMPCost());
+                if (cost > 0 && PChar->health.mp >= cost + reserve)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (lowSolo)
+        {
+            if (shellOk() && buff(bot, packets, members, StatusEffect::Shell, { SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell }, tick))
+            {
+                return true;
+            }
+            if (protectOk() && buff(bot, packets, members, StatusEffect::Protect, { SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect }, tick))
+            {
+                return true;
+            }
+        }
+        else if (buff(bot, packets, members, StatusEffect::Protect, { SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect }, tick) ||
+                 buff(bot, packets, members, StatusEffect::Shell, { SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell }, tick))
+        {
+            return true;
+        }
     }
 
     if (PTarget == nullptr || (job != Job::WHM && job != Job::RDM && job != Job::SCH))
@@ -4368,7 +4445,7 @@ auto diaAlready(CBattleEntity* PTarget) -> bool
 
 // WHM opens with Dia, then Banish once Dia is on the mob. BLM and RDM open with the strongest nuke
 // they can pay for twice. A nuke they can pay for once is only the finisher, when the mob is at 30% or under.
-auto openingSpell(const CCharEntity* PChar, CBattleEntity* PTarget = nullptr) -> CSpell*
+auto openingSpell(const CCharEntity* PChar, CBattleEntity* PTarget) -> CSpell*
 {
     if (PChar == nullptr)
     {
@@ -4418,6 +4495,34 @@ auto openingSpell(const CCharEntity* PChar, CBattleEntity* PTarget = nullptr) ->
         return once;
     }
     return nullptr;
+}
+
+auto openingReserve(const CCharEntity* PChar) -> int32
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    if (PChar->GetMJob() == xi::Job::WHM)
+    {
+        const auto* open = openingSpell(PChar, nullptr);
+        return open != nullptr ? static_cast<int32>(open->getMPCost()) : 0;
+    }
+    int32 cheapest = 0;
+    for (const auto id : kNukes)
+    {
+        auto* spell = spell::GetSpell(id);
+        if (!jobCanCast(PChar, spell))
+        {
+            continue;
+        }
+        const auto cost = static_cast<int32>(spell->getMPCost());
+        if (cost > 0 && (cheapest == 0 || cost < cheapest))
+        {
+            cheapest = cost;
+        }
+    }
+    return cheapest;
 }
 
 } // namespace
