@@ -5810,7 +5810,7 @@ auto freeErrandGoing(const Bot& bot, const CCharEntity* PChar, const std::string
         {
             return false;
         }
-        return !party || (bot.shop->partyTown && PChar->getZone() == bot.shop->zone);
+        return !party || bot.shop->wage || (bot.shop->partyTown && PChar->getZone() == bot.shop->zone);
     }
     if (why == "bazaar")
     {
@@ -20906,16 +20906,26 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         startCorePartyTrip(bot, PChar, tick);
     }
     const bool coreWalk = bot.shop && bot.shop->partyErrand && !playerHelpRole(bot);
-    if (coreWalk && healing)
+    // Start before rest. A kneel between pulls used to return and the vendor walk never began.
+    const bool wageBetween = gilWageOn() && settingOr<bool>("bots.SHOPPING", false) && PChar->PParty != nullptr && !partyHasRealPlayer(PChar->PParty) && !bot.withPlayer &&
+                             bot.playerFollowParty == 0 && !playerHelpRole(bot) && !bot.headingOut && bot.returnUntil == timer::time_point{} &&
+                             !partyBusy(PChar) && !partyFighting(PChar) && (PChar->PAI == nullptr || !PChar->PAI->IsEngaged()) && !PChar->isDead() &&
+                             !PChar->isInEvent();
+    if (wageBetween && !bot.shop)
+    {
+        shopWageIfNeeded(bot, PChar, tick);
+    }
+    const bool wageWalk = bot.shop && bot.shop->wage && !playerHelpRole(bot);
+    if ((coreWalk || wageWalk) && healing)
     {
         setResting(bot, packets, false);
     }
-    if (!catching && !coreWalk && bstUpkeep(bot, packets, PChar, tick))
+    if (!catching && !coreWalk && !wageWalk && bstUpkeep(bot, packets, PChar, tick))
     {
         return;
     }
-    const bool busy = !catching && !healing && !coreWalk && (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)));
-    if (busy || (!catching && !coreWalk && rest(bot, packets, PChar, PLeader, tick)))
+    const bool busy = !catching && !healing && !coreWalk && !wageWalk && (act(bot, packets, nullptr, travelling, tick) || (PGuide != nullptr && conceal(bot, packets, PGuide, tick)));
+    if (busy || (!catching && !coreWalk && !wageWalk && rest(bot, packets, PChar, PLeader, tick)))
     {
         if (bot.gather && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
         {
@@ -20923,7 +20933,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
         return;
     }
-    if (healing && !coreWalk)
+    if (healing && !coreWalk && !wageWalk)
     {
         // A kneel with the stand packet still in flight used to return here, so the follow never started.
         // Stand only when the real leader is out of reach: another zone, or far off with no camp to rest at.
@@ -20937,6 +20947,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             return;
         }
         setResting(bot, packets, false);
+    }
+
+    // Between pulls: the trip was started above, before rest. This is the walk. One call per tick.
+    // The leader stays in the camp zone so the party is not pulled along. A real player's party is not left.
+    if (wageBetween && bot.shop && bot.shop->wage)
+    {
+        if (PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+        {
+            setResting(bot, packets, false);
+        }
+        if (onShopTrip(bot, packets, PChar, tick))
+        {
+            return;
+        }
     }
 
     if (huntHelpActive(bot.charId))

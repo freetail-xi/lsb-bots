@@ -4969,6 +4969,7 @@ class BotModule : public CPPModule
         bots::forgetPreyState(bot.charId);
         bots::endRoute(bot.charId);
         bots::forgetPathTrack(bot.charId);
+        bots::dropWageSeller(bot.charId);
         bots::noteLastSeen(bot);
         bots::releaseBot(bot.charId);
         {
@@ -5074,6 +5075,7 @@ class BotModule : public CPPModule
         bots::forgetPreyState(bot.charId);
         bots::endRoute(bot.charId);
         bots::forgetPathTrack(bot.charId);
+        bots::dropWageSeller(bot.charId);
         bots::releaseCrowdHold(bot.charId);
         bots::townRelease(bot, packets_.get(), PChar);
         // Held or not, the entry goes with the character. A stale /away is cleared at the next login.
