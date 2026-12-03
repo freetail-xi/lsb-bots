@@ -2677,6 +2677,7 @@ struct Bot
     timer::time_point           learnSent{};     // when the use was sent, or the next time a read may be tried after the bot could not act
     uint16                      scrollOwedItem{}; // a core scroll just bought. Read it before the next hunt
     timer::time_point           scrollOwedUntil{}; // that read is retried until this, instead of a five-minute skip
+    uint32                      scrollOwedNpc{}; // the vendor that sold it. readScroll may close only that NPC's menu
     uint16                      scrollSkip[kScrollSkip]{}; // a scroll the server refused to read, ignored until scrollSkipAt
     timer::time_point           scrollSkipAt[kScrollSkip]{};
     uint16                      scrollNoted{};   // spell already logged as a scroll want
@@ -3743,6 +3744,15 @@ inline auto starterScrollItem(const uint16 spellId) -> uint16
     }
 }
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+// Drops Regine's csid 603 without onEventFinish. Every option of that cutscene completes Flyers for Regine.
+void abortOpenEvent(CCharEntity* PChar);
+// csid 510 or 603 is Regine's only when the event target is Regine, or the zone is Port San d'Oria and the
+// target is missing. A shop trip named Regine is not enough: that name stays set while the bot is elsewhere,
+// and the same numbers are other cutscenes (a chocobo fail, a porter moogle, a waters NPC).
+auto regineCutscene(const CCharEntity* PChar) -> bool;
+// The open event is the menu of the vendor that just sold the scroll (that NPC, not a mission cutscene).
+// Regine's 510 and 603 are not: option 0 reopens 510, and 603 is aborted instead.
+auto shopMenuToClose(const CCharEntity* PChar, uint32 shopNpc) -> bool;
 // Logs the stop only after the walk started, then drops the trip.
 void noteShopStop(Bot& bot, const char* why);
 void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the menu and drop the walk

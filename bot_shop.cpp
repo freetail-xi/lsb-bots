@@ -642,25 +642,6 @@ void endEvent(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 
     send(bot, packets, *packet);
 }
 
-// Leaves the event without onEventFinish. Regine's csid 603 completes Flyers for Regine on every option,
-// so that cutscene cannot be ended with a packet. This is the same release the server uses for a skipped event.
-void abortOpenEvent(CCharEntity* PChar)
-{
-    if (PChar == nullptr || PChar->currentEvent == nullptr || !PChar->isInEvent())
-    {
-        return;
-    }
-    PChar->inSequence = false;
-    PChar->pushPacket<GP_SERV_COMMAND_EVENTUCOFF>(PChar, GP_SERV_COMMAND_EVENTUCOFF_MODE::CancelEvent);
-    PChar->pushPacket<GP_SERV_COMMAND_EVENTUCOFF>(PChar, GP_SERV_COMMAND_EVENTUCOFF_MODE::EventRecvPending);
-    PChar->endCurrentEvent();
-    if (PChar->animation == xi::Animation::Event)
-    {
-        PChar->animation = xi::Animation::None;
-        PChar->updatemask |= UPDATE_HP;
-    }
-}
-
 auto findNpc(CCharEntity* PChar, const std::string& name) -> CNpcEntity*
 {
     CNpcEntity* found = nullptr;
@@ -1025,13 +1006,27 @@ void dropStaleCoreFund(Bot& bot, CCharEntity* PChar)
 auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 {
     auto& trip = *bot.shop;
-    // A shop menu left open blocks the scroll read on the next tick. csid 603 completes Flyers on every option.
+    // A shop menu left open blocks the scroll read on the next tick.
+    // csid 603 completes Flyers on every option, so it is aborted. csid 510's option 0 opens the page again.
     const auto closeMenu = [&]()
     {
-        if (PChar->isInEvent() && (PChar->currentEvent == nullptr || PChar->currentEvent->eventId != 603))
+        if (!PChar->isInEvent())
         {
-            endEvent(bot, packets, PChar);
+            return;
         }
+        const auto id = PChar->currentEvent != nullptr ? PChar->currentEvent->eventId : -1;
+        // The trip name stays "Regine" for the whole walk. Only her own cutscene is special.
+        const bool regine = regineCutscene(PChar);
+        if (regine && id == 603)
+        {
+            abortOpenEvent(PChar);
+            return;
+        }
+        if (regine && id == 510)
+        {
+            return;
+        }
+        endEvent(bot, packets, PChar);
     };
     const auto stopTrip = [&](const char* why)
     {
@@ -1041,6 +1036,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     if (trip.guild && !openNow(shops::kVendors[trip.vendor]))
     {
         ShowInfoFmt("bots: {} skips shopping: {} is closed", bot.name, prettyName(trip.npcName));
+        trip.stopLogged = true;
         releaseShop(bot);
         return false;
     }
@@ -1049,6 +1045,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         if (trip.spent == 0)
         {
             ShowInfoFmt("bots: {} skips shopping: {} is not stocking it", bot.name, prettyName(trip.npcName));
+            trip.stopLogged = true;
         }
         releaseShop(bot);
         return false;
@@ -1076,6 +1073,23 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
             }
         }
     }
+    // A full bag still takes qty onto a partial stack. Stop only when no held stack has the room
+    // (stack size minus what is already there) and there is no free slot for a new stack.
+    const auto stackTakes = [&]() -> bool
+    {
+        if (freeRoom(PChar) > 0)
+        {
+            return true;
+        }
+        for (const auto& row : held)
+        {
+            if (row.second < stack && static_cast<uint32>(stack) - row.second >= qty)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
 
     if (trip.guild)
     {
@@ -1083,6 +1097,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         {
             ShowInfoFmt("bots: {} skips shopping: {} did not open", bot.name, prettyName(trip.npcName));
             noteShutOut(bot);
+            trip.stopLogged = true;
             releaseShop(bot);
             return false;
         }
@@ -1099,6 +1114,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         {
             ShowInfoFmt("bots: {} skips shopping: {} did not open", bot.name, prettyName(trip.npcName));
             noteShutOut(bot);
+            trip.stopLogged = true;
             releaseShop(bot);
             return false;
         }
@@ -1144,7 +1160,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
             }
             return true;
         }
-        if (freeRoom(PChar) <= 0)
+        if (!stackTakes())
         {
             stopTrip("no room");
             return false;
@@ -1192,6 +1208,7 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
             case 4777:
                 bot.scrollOwedItem  = line.item;
                 bot.scrollOwedUntil = timer::now() + std::chrono::minutes(1);
+                bot.scrollOwedNpc   = trip.npcId;
                 break;
             default:
                 break;
@@ -1219,8 +1236,9 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     const auto nowCount = charutils::getItemCount(PChar, line.item);
     if (charge.kind != Charge::Kept && nowCount <= had)
     {
-        // No room blocks every later line. One refused line does not: the rest of the list can still be bought.
-        if (freeRoom(PChar) <= 0)
+        // No room blocks every later line. A partial stack that can take qty is not "no room".
+        // One refused line does not: the rest of the list can still be bought.
+        if (!stackTakes())
         {
             stopTrip("no room");
             return false;
@@ -1280,6 +1298,7 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         ShowInfoFmt("bots: {} skips shopping: {} did not open", bot.name, prettyName(trip.npcName));
         bot.shopNoSell = true;
         noteShutOut(bot);
+        trip.stopLogged = true;
         releaseShop(bot);
         return false;
     }
@@ -1313,6 +1332,7 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         else
         {
             ShowInfoFmt("bots: {} skips shopping: nothing to sell", bot.name);
+            trip.stopLogged = true;
         }
         if (freeRoom(PChar) < kBagRoom)
         {
@@ -1350,6 +1370,85 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 }
 
 } // namespace
+
+// 510 and 603 are Regine's in Port San d'Oria. Elsewhere those numbers belong to other NPCs.
+auto regineCutscene(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || !PChar->isInEvent() || PChar->currentEvent == nullptr)
+    {
+        return false;
+    }
+    const auto id = PChar->currentEvent->eventId;
+    if (id != 510 && id != 603)
+    {
+        return false;
+    }
+    const auto* target = PChar->currentEvent->targetEntity;
+    if (target != nullptr)
+    {
+        return target->getName() == "Regine";
+    }
+    return PChar->getZone() == xi::ZoneId::PortSanDoria;
+}
+
+// Leaves the event without onEventFinish. Regine's csid 603 completes Flyers for Regine on every option,
+// so that cutscene cannot be ended with a packet. This is the same release the server uses for a skipped event.
+void abortOpenEvent(CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->currentEvent == nullptr || !PChar->isInEvent())
+    {
+        return;
+    }
+    PChar->inSequence = false;
+    PChar->pushPacket<GP_SERV_COMMAND_EVENTUCOFF>(PChar, GP_SERV_COMMAND_EVENTUCOFF_MODE::CancelEvent);
+    PChar->pushPacket<GP_SERV_COMMAND_EVENTUCOFF>(PChar, GP_SERV_COMMAND_EVENTUCOFF_MODE::EventRecvPending);
+    PChar->endCurrentEvent();
+    if (PChar->animation == xi::Animation::Event)
+    {
+        PChar->animation = xi::Animation::None;
+        PChar->updatemask |= UPDATE_HP;
+    }
+}
+
+// A scroll read may end this menu. The target has to be the vendor that sold the scroll, or any
+// shop NPC this module buys from. Regine's page is not closed here: option 0 opens it again, and
+// csid 603 is aborted instead of finished.
+auto shopMenuToClose(const CCharEntity* PChar, const uint32 shopNpc) -> bool
+{
+    if (PChar == nullptr || !PChar->isInEvent() || PChar->currentEvent == nullptr)
+    {
+        return false;
+    }
+    const auto* target = PChar->currentEvent->targetEntity;
+    if (target == nullptr)
+    {
+        return false;
+    }
+    // Regine only. The same numbers in another zone are a different cutscene.
+    const auto id = PChar->currentEvent->eventId;
+    if (target->getName() == "Regine" && (id == 510 || id == 603))
+    {
+        return false;
+    }
+    // The vendor that sold this scroll. Another NPC's cutscene, even a shop NPC's quest, stays up.
+    if (shopNpc != 0)
+    {
+        return target->id == shopNpc;
+    }
+    if (target->objtype != TYPE_NPC)
+    {
+        return false;
+    }
+    const auto& name = target->getName();
+    for (const auto& vendor : shops::kVendors)
+    {
+        if (vendor.name != nullptr && name == vendor.name)
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 // A spell scroll this character has not learned. Spell id + 4608 is the scroll (Cure is 4609).
 // Job NM reads it after the merge. This job does not call addSpell. Off, nothing is kept for that.
@@ -3899,6 +3998,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         ShowInfoFmt("bots: {} skips shopping: no vendor", bot.name);
         bot.shopNoSell = true;
+        trip.stopLogged = true;
         releaseShop(bot);
         return false;
     }
@@ -3962,7 +4062,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         {
             const auto dist = distance(PChar->loc.p, PNpc->loc.p);
             // Option 0 or 1 opens the page. Option 2 would accept Flyers for Regine, so it is never sent.
-            if (eventId == 510 && trip.phase < 2)
+            if (eventId == 510 && trip.phase < 2 && regineCutscene(PChar))
             {
                 const auto opt = static_cast<int>(regineOption(trip));
                 endEvent(bot, packets, PChar, static_cast<uint32>(opt));
@@ -3972,7 +4072,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                 return true;
             }
             // csid 603 completes Flyers on every option. Abort only that one, the same way stopShopTrip does.
-            if (eventId == 603)
+            if (eventId == 603 && regineCutscene(PChar))
             {
                 noteRegine(bot, 5, "flyers", eventId, -1, PNpc->id, dist);
                 abortOpenEvent(PChar);
@@ -4000,7 +4100,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         {
             const int ev = PChar->isInEvent() && PChar->currentEvent != nullptr ? PChar->currentEvent->eventId : -1;
             noteRegine(bot, 7, "talk", ev, -1, PNpc->id, dist);
-            if (ev == 510)
+            if (ev == 510 && regineCutscene(PChar))
             {
                 const auto opt = static_cast<int>(regineOption(trip));
                 endEvent(bot, packets, PChar, static_cast<uint32>(opt));
@@ -4050,7 +4150,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             trip.menuTalked  = tick;
             const int ev = PChar->isInEvent() && PChar->currentEvent != nullptr ? PChar->currentEvent->eventId : -1;
             noteRegine(bot, 9, "retry", ev, -1, PNpc->id, dist);
-            if (ev == 510)
+            if (ev == 510 && regineCutscene(PChar))
             {
                 const auto opt = static_cast<int>(regineOption(trip));
                 endEvent(bot, packets, PChar, static_cast<uint32>(opt));
@@ -4079,8 +4179,10 @@ void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const cha
     }
     if (PChar != nullptr)
     {
-        // csid 603 completes Flyers for Regine on every option, so it is aborted. A shop menu still ends with option 0.
-        if (PChar->isInEvent() && PChar->currentEvent != nullptr && PChar->currentEvent->eventId == 603)
+        // csid 603 completes Flyers for Regine on every option, so it is aborted. csid 510's option 0
+        // opens the page again. Any other shop menu still ends with option 0. Her shop name is not
+        // enough: the same event ids in another zone belong to a different NPC.
+        if (PChar->isInEvent() && regineCutscene(PChar))
         {
             abortOpenEvent(PChar);
         }

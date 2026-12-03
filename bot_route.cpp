@@ -6741,6 +6741,49 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
 }
 } // namespace
 
+auto nearestZoneLine(const CCharEntity* PChar) -> std::optional<position_t>
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto id = static_cast<uint16>(PChar->getZone());
+    // Load first. The loop only copies a position, so a later load cannot free it.
+    loadZone(id, true);
+    if (id >= gExits.size())
+    {
+        return std::nullopt;
+    }
+    position_t chosen{};
+    float      best = 0.0f;
+    bool       found = false;
+    for (const auto ei : gExits[id])
+    {
+        if (ei >= gEdges.size())
+        {
+            continue;
+        }
+        const auto& edge = gEdges[ei];
+        // A flee that walks into a Wings of the Goddess line is not a way out.
+        if (pastZone(edge.to))
+        {
+            continue;
+        }
+        const float away = distance(PChar->loc.p, edge.origin);
+        if (!found || away < best)
+        {
+            found  = true;
+            best   = away;
+            chosen = edge.origin;
+        }
+    }
+    if (!found)
+    {
+        return std::nullopt;
+    }
+    return chosen;
+}
+
 auto onFootWithinCap(const xi::ZoneId from, const xi::ZoneId to) -> bool
 {
     if (from == to)
