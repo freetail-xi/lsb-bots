@@ -1210,7 +1210,7 @@ auto buyEligible(const Bot& bot, CCharEntity* PChar) -> bool
     {
         return false;
     }
-    const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    const auto soloBelow = settingOr<uint32>("bots.SOLO_BELOW", 10);
     if (soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow)
     {
         return false;

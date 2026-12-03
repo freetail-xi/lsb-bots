@@ -2873,9 +2873,9 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick, co
     // A pilot ask skips that roll. The rod, the bait, and a free bot still have to be there.
     if (settingOr<bool>("bots.FISH_GUIDE", false))
     {
-        if (!asked && !settings::get<bool>("bots.ACTIVITIES"))
+        if (!asked && !settingOr<bool>("bots.ACTIVITIES", true))
         {
-            const auto chance = settings::get<uint32>("bots.FISH_CHANCE");
+            const auto chance = settingOr<uint32>("bots.FISH_CHANCE", 10);
             if (xirand::GetRandomNumber<uint32>(100) >= chance)
             {
                 return false;
@@ -2893,9 +2893,9 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick, co
     }
     // The hunt-look roll. ACTIVITIES picks the trip itself, so this chance is not a second gate.
     // FISH_GUIDE already rolled it, above, so a declined guide spot is not a second roll.
-    if (!asked && !settingOr<bool>("bots.FISH_GUIDE", false) && !settings::get<bool>("bots.ACTIVITIES"))
+    if (!asked && !settingOr<bool>("bots.FISH_GUIDE", false) && !settingOr<bool>("bots.ACTIVITIES", true))
     {
-        const auto chance = settings::get<uint32>("bots.FISH_CHANCE");
+        const auto chance = settingOr<uint32>("bots.FISH_CHANCE", 10);
         if (xirand::GetRandomNumber<uint32>(100) >= chance)
         {
             return false;
@@ -3434,9 +3434,9 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
     }
     // Same as fishing: the picker is the only caller while ACTIVITIES is on.
     // A pilot ask skips the roll. The synth it can attempt is still required.
-    if (!asked && !settings::get<bool>("bots.ACTIVITIES"))
+    if (!asked && !settingOr<bool>("bots.ACTIVITIES", true))
     {
-        const auto chance = settings::get<uint32>("bots.CRAFT_CHANCE");
+        const auto chance = settingOr<uint32>("bots.CRAFT_CHANCE", 10);
         if (xirand::GetRandomNumber<uint32>(100) >= chance)
         {
             return false;

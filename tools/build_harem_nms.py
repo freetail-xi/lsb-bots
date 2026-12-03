@@ -62,10 +62,10 @@ def cpp(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def row(zone, lo, hi, hour0, hour1, out_min, repop, chance, kind, which, name, zone_name, holders, var) -> str:
+def row(zone, lo, hi, hour0, hour1, out_min, chance, kind, which, name, zone_name, holders, var) -> str:
     var_cpp = "nullptr" if not var else f'"{cpp(var)}"'
     return (
-        f'    Nm{{ {zone}, {lo}, {hi}, {hour0}, {hour1}, {out_min}, {repop}, {chance}, '
+        f'    Nm{{ {zone}, {lo}, {hi}, {hour0}, {hour1}, {out_min}, {chance}, '
         f'{kind}, {which}, "{cpp(name)}", "{cpp(zone_name)}", "{cpp(holders)}", {var_cpp} }},'
     )
 
@@ -99,7 +99,7 @@ def parse_table(ids: dict[str, int]) -> list[str]:
         out_min = minutes(out)
         repop_min = minutes(repop)
         kind = 1 if out_min >= LONG_MIN or repop_min >= LONG_MIN else 0
-        lines.append(row(ids[key], int(lo_s), int(hi_s), hour0, hour1, out_min, repop_min, percent(pct), kind, 0, name, zone_name, holders, ""))
+        lines.append(row(ids[key], int(lo_s), int(hi_s), hour0, hour1, out_min, percent(pct), kind, 0, name, zone_name, holders, ""))
     if not lines:
         raise SystemExit("no NM rows")
     return lines
@@ -127,7 +127,7 @@ def extras(ids: dict[str, int]) -> list[str]:
     for zone, lo, hi, kind, which, name, zone_name, holders, var in spec:
         if zone not in ids.values():
             raise SystemExit(f"zone id {zone} missing")
-        lines.append(row(zone, lo, hi, 255, 255, 0, 0, 0, kind, which, name, zone_name, holders, var))
+        lines.append(row(zone, lo, hi, 255, 255, 0, 0, kind, which, name, zone_name, holders, var))
     return lines
 
 
@@ -154,7 +154,6 @@ struct Nm
     uint8_t     hourStart; // 255: no Vana hour window
     uint8_t     hourEnd;
     uint16_t    outMin;
-    uint16_t    repopMin;
     uint8_t     chance;
     uint8_t     kind;
     uint8_t     which;

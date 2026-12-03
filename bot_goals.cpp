@@ -973,7 +973,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         if (step.kind == GoalKind::Level)
         {
             bot.goalLeveling = true;
-            const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+            const auto soloBelow = settingOr<uint32>("bots.SOLO_BELOW", 10);
             const auto jobLevel  = step.job < MAX_JOBTYPE ? PChar->jobs.job[step.job] : static_cast<uint8>(0);
             bot.goalSeek         = soloBelow > 0 && static_cast<uint32>(jobLevel) >= soloBelow;
         }
@@ -982,7 +982,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         if (step.kind == GoalKind::Limit && bot.lbReason == "merits" && step.level == bot.lbBlockLogged && step.job == bot.lbMeritJob)
         {
             bot.goalLeveling = true;
-            const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+            const auto soloBelow = settingOr<uint32>("bots.SOLO_BELOW", 10);
             const auto jobLevel  = step.job < MAX_JOBTYPE ? PChar->jobs.job[step.job] : static_cast<uint8>(0);
             bot.goalSeek         = soloBelow > 0 && static_cast<uint32>(jobLevel) >= soloBelow;
         }

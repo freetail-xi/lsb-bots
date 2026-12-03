@@ -421,7 +421,7 @@ void worker()
         Result result{ .id = job.id };
         try
         {
-            const auto                                       timeout  = std::max(5, settings::get<int32>("bots.LLM_TIMEOUT"));
+            const auto                                       timeout  = std::max(5, settingOr<int32>("bots.LLM_TIMEOUT", 30));
             const auto                                       deadline = timer::now() + std::chrono::seconds(timeout);
             std::string                                      more; // later rounds: the calls so far and their results
             std::vector<std::pair<std::string, std::string>> seen; // name and arguments of each call
@@ -432,7 +432,7 @@ void worker()
                 {
                     break;
                 }
-                const auto reply = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), job.head + more + job.tail,
+                const auto reply = httpPost(settingOr<std::string>("bots.LLM_URL", std::string("http://127.0.0.1:8085/v1/chat/completions")), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), job.head + more + job.tail,
                                             round == 0 ? timeout : static_cast<int32>(left));
                 const auto json  = reply.status == 200 ? JsonReader(reply.body, JsonDialect::Brain).read() : std::nullopt;
                 const auto* message = json && json->get("choices") && json->get("choices")->at(0) ? json->get("choices")->at(0)->get("message") : nullptr;
@@ -1495,7 +1495,7 @@ auto plansFor(const std::vector<ToolCall>& calls, const std::string& text, CChar
 // The model field both ask paths put in front of "messages". Empty when LLM_MODEL is empty.
 auto modelPrefix() -> std::string
 {
-    if (const auto name = settings::get<std::string>("bots.LLM_MODEL"); !name.empty())
+    if (const auto name = settingOr<std::string>("bots.LLM_MODEL", std::string{}); !name.empty())
     {
         return fmt::format(R"("model":"{}",)", llmEscape(name));
     }
@@ -1507,7 +1507,7 @@ auto brainParts(const std::string& model, const std::string& system, const std::
 {
     const auto head = fmt::format(R"({{{}"messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}})", model, llmEscape(system), llmEscape(user));
     const auto tail = fmt::format(R"(],"tools":{},"tool_choice":"required","max_tokens":{},"temperature":0}})", toolJson,
-                                  300 + std::max(0, settings::get<int32>("bots.LLM_THINK_TOKENS")));
+                                  300 + std::max(0, settingOr<int32>("bots.LLM_THINK_TOKENS", 0)));
     return { head, tail };
 }
 
@@ -1525,7 +1525,7 @@ auto enqueue(std::string head, std::string tail, Context context) -> uint64
 
 auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> uint64
 {
-    if (!settings::get<bool>("bots.LLM_ORDERS") || PSpeaker == nullptr || PSpeaker->PParty == nullptr || bots.empty())
+    if (!settingOr<bool>("bots.LLM_ORDERS", true) || PSpeaker == nullptr || PSpeaker->PParty == nullptr || bots.empty())
     {
         return 0;
     }
@@ -1572,7 +1572,7 @@ auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<
 
 void askHuntReply(const std::string& from, const std::string& text)
 {
-    if (!settings::get<bool>("bots.LLM_ORDERS") || from.empty())
+    if (!settingOr<bool>("bots.LLM_ORDERS", true) || from.empty())
     {
         return;
     }
