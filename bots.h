@@ -2226,7 +2226,7 @@ struct ShopTrip
     uint32            spent{};
     bool              opened{};
     bool              started{};    // the walk, the zone change, or the talk actually began. A decision alone is not a trip
-    bool              stopLogged{}; // the stop line was already written, so releaseShop does not write another
+    bool              stopLogged{}; // noteShopStop already wrote the stop line
     timer::time_point until{};
     bool              partyTown{}; // a weapon buy that may finish while a party is idle in this town
     bool              smallPurse{}; // log "(small purse)": the purse was under the old 1000 reserve
@@ -2237,6 +2237,7 @@ struct ShopTrip
     uint8             fundJob{};    // main job when the sell started. A change before it finishes drops the fund
     uint8             fundLevel{};
     timer::time_point menuTalked{}; // Regine: when the talk that should open event 510 was sent
+    timer::time_point regineMissing{}; // Regine could not be resolved. Not menuTalked: that clock is the talk retry
     bool              menuRetried{}; // the one repeat of that talk has been sent
     uint8             regineLog{};   // last SOLO_LOG Regine step, so a wait is one line and not one per tick
 };

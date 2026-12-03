@@ -1309,25 +1309,22 @@ auto keptScroll(CCharEntity* PChar, const CItem* PItem) -> bool
 }
 
 // A trip that bought nothing would otherwise start again on the next tick (shelf price, a missing
-// item, a stuck walk, the shop cap). Five minutes, then another ask.
+// item, a stuck walk, the shop cap). Five minutes if it walked, one minute if it never started.
 void releaseShop(Bot& bot)
 {
     // The sell that just covered the scroll is not "the next trip". Its end arms the watch.
     // Any later trip that ends without buying that scroll drops the earmark.
+    // The stop line is noteShopStop's. A buy that finished, or a skip that already said why, is not "stopped".
     const bool fundMet = bot.shop && bot.shop->selling && bot.shop->fundGil != 0 && bot.coreFundItem != 0 && bot.coreFund == bot.shop->fundGil &&
                          bot.coreFundItem == bot.shop->fundItem;
     const bool started = bot.shop && bot.shop->started;
-    if (started && bot.shop && !bot.shop->stopLogged)
-    {
-        ShowInfoFmt("bots: {} stops shopping: stopped", bot.name);
-    }
     endFreeRoute(bot.charId, "shop");
     // A fund sell that covered the scroll is not a dry trip, even when the purse was already there and nothing sold.
-    // The buy starts on the next tick. Any other early trip that spent nothing waits.
-    // A trip that never walked does not wait: the decision was not a trip.
-    if (started && bot.shop && bot.shop->earlyBuy && bot.shop->spent == 0 && bot.shop->earned == 0 && !fundMet)
+    // The buy starts on the next tick. Any other early trip that spent nothing waits, including one that
+    // never took a step: otherwise shopSmallPurse builds the same trip on the next tick.
+    if (bot.shop && (bot.shop->earlyBuy || bot.shop->smallPurse) && bot.shop->spent == 0 && bot.shop->earned == 0 && !fundMet)
     {
-        waitEarly(bot, timer::now(), std::chrono::minutes(5));
+        waitEarly(bot, timer::now(), started ? std::chrono::minutes(5) : std::chrono::minutes(1));
     }
     bot.shop = std::nullopt;
     if (fundMet)
@@ -1357,7 +1354,9 @@ void noteShopStart(Bot& bot, const timer::time_point tick)
 
 void noteShopStop(Bot& bot, const char* why)
 {
-    if (bot.shop && bot.shop->started && !bot.shop->stopLogged)
+    // A trip that never walked still logs. The 90 minute cap and a party that moved before the first
+    // step used to vanish here, then the same trip was built again on the next tick.
+    if (bot.shop && !bot.shop->stopLogged)
     {
         ShowInfoFmt("bots: {} stops shopping: {}", bot.name, why != nullptr ? why : "stopped");
         bot.shop->stopLogged = true;
@@ -3658,7 +3657,10 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
 }
 
 // Inside the mart. kShopNear (5.5) is still at the doorway: the door is about 8 yalms from her counter.
-constexpr float kRegineNear = 4.0f;
+// The walk aims closer than the talk check. walkTo already inside its radius only clears the path,
+// so a stop a fraction past the old 4.0 check (the radius it was given) used to walk again forever.
+constexpr float kRegineNear = 4.5f;
+constexpr float kRegineWalk = 3.0f;
 
 void noteRegine(Bot& bot, const uint8 code, const char* step, const int eventId, const int option, const uint32 npcId, const float dist)
 {
@@ -3801,7 +3803,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     const auto  at     = PNpc != nullptr ? PNpc->loc.p : trip.spot;
     if (distance(PChar->loc.p, at) > near)
     {
-        walkTo(PChar, at, regine ? kRegineNear : 4.0f, tick, trip.npcName.empty() ? "a shop" : trip.npcName.c_str(), &bot, &packets);
+        walkTo(PChar, at, regine ? kRegineWalk : 4.0f, tick, trip.npcName.empty() ? "a shop" : trip.npcName.c_str(), &bot, &packets);
         noteShopStart(bot, tick);
         return true;
     }
@@ -3827,17 +3829,18 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             noteRegine(bot, 2, "no npc", -1, -1, PNpc->id, dist);
             if (live != nullptr)
             {
-                trip.npcId     = live->id;
-                trip.npcTargid = live->targid;
-                walkTo(PChar, live->loc.p, kRegineNear, tick, "Regine", &bot, &packets);
+                trip.regineMissing = {};
+                trip.npcId         = live->id;
+                trip.npcTargid     = live->targid;
+                walkTo(PChar, live->loc.p, kRegineWalk, tick, "Regine", &bot, &packets);
                 return true;
             }
-            // Not the door, and not Regine. One miss used to spin until the 90 minute cap.
-            if (trip.menuTalked == timer::time_point{})
+            // Not the door, and not Regine. menuTalked is the talk retry, so a stale one must not end this.
+            if (trip.regineMissing == timer::time_point{})
             {
-                trip.menuTalked = tick;
+                trip.regineMissing = tick;
             }
-            if (tick >= trip.menuTalked + std::chrono::seconds(10))
+            if (tick >= trip.regineMissing + std::chrono::seconds(10))
             {
                 noteRegine(bot, 10, "give up", -1, -1, PNpc->id, dist);
                 noteShopStop(bot, "menu");
@@ -3845,11 +3848,12 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             }
             return true;
         }
+        trip.regineMissing = {};
         PNpc = live;
         if (distance(PChar->loc.p, PNpc->loc.p) > kRegineNear)
         {
             noteRegine(bot, 3, "walk", -1, -1, PNpc->id, distance(PChar->loc.p, PNpc->loc.p));
-            walkTo(PChar, PNpc->loc.p, kRegineNear, tick, "Regine", &bot, &packets);
+            walkTo(PChar, PNpc->loc.p, kRegineWalk, tick, "Regine", &bot, &packets);
             return true;
         }
     }
@@ -3930,7 +3934,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         if (dist > kRegineNear)
         {
             noteRegine(bot, 3, "walk", -1, -1, PNpc->id, dist);
-            walkTo(PChar, PNpc->loc.p, kRegineNear, tick, "Regine", &bot, &packets);
+            walkTo(PChar, PNpc->loc.p, kRegineWalk, tick, "Regine", &bot, &packets);
             return true;
         }
         if (trip.menuTalked == timer::time_point{})

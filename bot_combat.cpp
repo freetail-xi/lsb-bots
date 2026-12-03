@@ -4327,9 +4327,14 @@ auto jobCanCast(const CCharEntity* PChar, CSpell* PSpell) -> bool
     return need > 0 && need <= PChar->GetMLevel();
 }
 
-// WHM opens with Dia or Banish. BLM and RDM open with the strongest nuke they can pay for twice,
-// or once when the mob is nearly dead.
-auto openingSpell(const CCharEntity* PChar) -> CSpell*
+auto diaAlready(CBattleEntity* PTarget) -> bool
+{
+    return PTarget != nullptr && PTarget->StatusEffectContainer != nullptr && PTarget->StatusEffectContainer->HasStatusEffect(StatusEffect::Dia);
+}
+
+// WHM opens with Dia, then Banish once Dia is on the mob. BLM and RDM open with the strongest nuke
+// they can pay for twice. A nuke they can pay for once is only the finisher, when the mob is at 30% or under.
+auto openingSpell(const CCharEntity* PChar, CBattleEntity* PTarget = nullptr) -> CSpell*
 {
     if (PChar == nullptr)
     {
@@ -4337,8 +4342,13 @@ auto openingSpell(const CCharEntity* PChar) -> CSpell*
     }
     if (PChar->GetMJob() == xi::Job::WHM)
     {
+        const bool skipDia = diaAlready(PTarget);
         for (const auto id : { SpellID::Dia_II, SpellID::Dia, SpellID::Banish_II, SpellID::Banish, SpellID::Banishga })
         {
+            if (skipDia && (id == SpellID::Dia || id == SpellID::Dia_II))
+            {
+                continue;
+            }
             auto* PSpell = spell::GetSpell(id);
             if (jobCanCast(PChar, PSpell))
             {
@@ -4347,13 +4357,31 @@ auto openingSpell(const CCharEntity* PChar) -> CSpell*
         }
         return nullptr;
     }
+    CSpell* once = nullptr;
     for (const auto id : kNukes)
     {
         auto* PSpell = spell::GetSpell(id);
-        if (jobCanCast(PChar, PSpell))
+        if (!jobCanCast(PChar, PSpell))
+        {
+            continue;
+        }
+        const auto cost = static_cast<int32>(PSpell->getMPCost());
+        if (cost <= 0 || PChar->health.mp < cost)
+        {
+            continue;
+        }
+        if (PChar->health.mp >= cost * 2)
         {
             return PSpell;
         }
+        if (once == nullptr)
+        {
+            once = PSpell;
+        }
+    }
+    if (once != nullptr && PTarget != nullptr && PTarget->GetHPP() <= 30)
+    {
+        return once;
     }
     return nullptr;
 }
@@ -4414,7 +4442,7 @@ auto lowMageCast(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const 
     {
         return false;
     }
-    auto* PSpell = openingSpell(PChar);
+    auto* PSpell = openingSpell(PChar, PTarget);
     if (PSpell == nullptr)
     {
         return false;
@@ -4425,7 +4453,12 @@ auto lowMageCast(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const 
         return false;
     }
     // A second cast still in the pool, or the mob is low enough that this one finishes it.
+    // Dia is not cast again once it is on the mob: openingSpell has already moved on to Banish.
     if (PChar->health.mp < cost * 2 && PTarget->GetHPP() > 30)
+    {
+        return false;
+    }
+    if ((PSpell->getID() == SpellID::Dia || PSpell->getID() == SpellID::Dia_II) && diaAlready(PTarget))
     {
         return false;
     }
