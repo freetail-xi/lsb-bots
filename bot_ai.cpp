@@ -19036,8 +19036,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     if (PChar->isCharmed || PChar->PAI == nullptr)
     {
         // isDead reads PAI. 0 HP with no AI is still dead, and this return is above every onShopTrip,
-        // so the shop trip would otherwise stay up and never log "died". A charm with HP left is not that.
-        if (PChar->PAI == nullptr && PChar->health.hp <= 0 && bot.shop)
+        // so a wage trip would otherwise stay up and never log "died". A charm with HP left is not that.
+        // An ordinary buy or sell stays, as before GIL1, and resumes after the raise.
+        if (PChar->PAI == nullptr && PChar->health.hp <= 0 && bot.shop && bot.shop->wage)
         {
             noteShopStop(bot, "died");
         }
