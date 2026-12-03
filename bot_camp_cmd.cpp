@@ -7,7 +7,8 @@
 //
 // list and near count the crowd through campSpotCrowd: each solo, and one per camp key.
 // A party claim counts while it is still pending on the walk and after arrival confirms it.
-// on and off do not release a claim. remove does, including a claim that is still pending.
+// remove and off drop the claim. The spot stops resolving, and the dry clock moves whoever
+// still names it. on does not. Other map processes see the row through bot_camp_rev.
 //
 // Band when the GM does not pass one: the mobs whose spawn lies inside the radius.
 // lo = weakest min level - 5, so a bot at lo still meets that mob at the top of the
@@ -32,6 +33,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <ctime>
 #include <optional>
@@ -178,7 +180,9 @@ auto parseSpotRef(const std::string_view token) -> std::optional<SpotRef>
     if (lower.starts_with("gm-"))
     {
         const auto id = parseU32(std::string_view(lower).substr(3));
-        if (!id || *id == 0)
+        // Bit 31 is the runtime flag. A gm- id with it set is not a row id, and stripping it
+        // would make gm-2147483651 and the bare number 2147483651 name different marks.
+        if (!id || *id == 0 || *id >= kGmSpotBit)
         {
             return std::nullopt;
         }
@@ -229,26 +233,119 @@ auto tokensOf(const std::string_view line, bool& asJson) -> std::vector<std::str
     return out;
 }
 
+// Bytes in one UTF-8 code point starting at i, or 0 when the byte is not a valid lead.
+auto utf8Need(const std::string_view text, const std::size_t i) -> std::size_t
+{
+    if (i >= text.size())
+    {
+        return 0;
+    }
+    const auto lead = static_cast<unsigned char>(text[i]);
+    std::size_t need = 0;
+    if (lead < 0x80)
+    {
+        need = 1;
+    }
+    else if ((lead & 0xE0) == 0xC0 && lead >= 0xC2)
+    {
+        need = 2;
+    }
+    else if ((lead & 0xF0) == 0xE0)
+    {
+        need = 3;
+    }
+    else if ((lead & 0xF8) == 0xF0 && lead < 0xF5)
+    {
+        need = 4;
+    }
+    else
+    {
+        return 0;
+    }
+    if (i + need > text.size())
+    {
+        return 0;
+    }
+    for (std::size_t j = 1; j < need; ++j)
+    {
+        if ((static_cast<unsigned char>(text[i + j]) & 0xC0) != 0x80)
+        {
+            return 0;
+        }
+    }
+    if (need == 3)
+    {
+        const auto mid = static_cast<unsigned char>(text[i + 1]);
+        if ((lead == 0xE0 && mid < 0xA0) || (lead == 0xED && mid >= 0xA0))
+        {
+            return 0;
+        }
+    }
+    if (need == 4)
+    {
+        const auto mid = static_cast<unsigned char>(text[i + 1]);
+        if ((lead == 0xF0 && mid < 0x90) || (lead == 0xF4 && mid >= 0x90))
+        {
+            return 0;
+        }
+    }
+    return need;
+}
+
+// Keep whole code points, and drop a byte that is not valid UTF-8. The column is utf8mb4.
+auto clipUtf8(const std::string_view text, const std::size_t cap) -> std::string
+{
+    std::string out;
+    out.reserve(std::min(text.size(), cap));
+    for (std::size_t i = 0; i < text.size();)
+    {
+        const auto need = utf8Need(text, i);
+        if (need == 0)
+        {
+            ++i;
+            continue;
+        }
+        if (out.size() + need > cap)
+        {
+            break;
+        }
+        out.append(text.data() + i, need);
+        i += need;
+    }
+    return out;
+}
+
 auto jsonString(const std::string_view text) -> std::string
 {
     std::string out;
     out.reserve(text.size() + 2);
     out.push_back('"');
-    for (const unsigned char c : text)
+    for (std::size_t i = 0; i < text.size();)
     {
+        const auto c = static_cast<unsigned char>(text[i]);
         if (c == '"' || c == '\\')
         {
             out.push_back('\\');
             out.push_back(static_cast<char>(c));
+            ++i;
+            continue;
         }
-        else if (c < 0x20)
+        if (c < 0x20)
         {
             out += fmt::format("\\u{:04x}", c);
+            ++i;
+            continue;
         }
-        else
+        const auto need = utf8Need(text, i);
+        if (need == 0)
         {
-            out.push_back(static_cast<char>(c));
+            // Shift-JIS from the client, or a split code point. One replacement, then the next byte.
+            out += "\\uFFFD";
+            ++i;
+            continue;
         }
+        out.append(text.data() + i, need);
+        i += need;
     }
     out.push_back('"');
     return out;
@@ -311,37 +408,44 @@ auto cleanName(std::string_view text) -> std::string
 {
     std::string out;
     bool        gap = false;
-    for (const unsigned char c : text)
+    for (std::size_t i = 0; i < text.size();)
     {
+        const auto c = static_cast<unsigned char>(text[i]);
         if (c < 0x20)
         {
+            ++i;
             continue;
         }
         if (c == ' ')
         {
             gap = !out.empty();
+            ++i;
             continue;
+        }
+        const auto need = utf8Need(text, i);
+        if (need == 0)
+        {
+            ++i;
+            continue;
+        }
+        if (out.size() + (gap ? 1 : 0) + need > 64)
+        {
+            break;
         }
         if (gap)
         {
             out.push_back(' ');
             gap = false;
         }
-        out.push_back(static_cast<char>(c));
-        if (out.size() >= 64)
-        {
-            break;
-        }
+        out.append(text.data() + i, need);
+        i += need;
     }
     return out;
 }
 
 auto whoOf(std::string name) -> std::string
 {
-    if (name.size() > 15)
-    {
-        name.resize(15);
-    }
+    name = clipUtf8(name, 15);
     if (name.empty())
     {
         return "gm";
@@ -675,6 +779,30 @@ auto switchNote(std::vector<std::string>& lines, const bool asJson, const std::s
     pushText(lines, asJson, op, "CAMP_SPOTS is off. Bots are using the built spots only.");
 }
 
+auto campRevSeen() -> uint32&
+{
+    static uint32 rev = 0;
+    return rev;
+}
+
+auto readCampRev() -> std::optional<uint32>
+{
+    BotDbTimer t;
+    const auto rset = db::preparedStmt("SELECT rev FROM bot_camp_rev WHERE id = 1");
+    if (!rset || !rset->next())
+    {
+        return std::nullopt;
+    }
+    return rset->get<uint32>("rev");
+}
+
+// After the row write. Other map processes reload when this moves.
+void touchCampRev()
+{
+    BotDbTimer t;
+    db::preparedStmt("INSERT INTO bot_camp_rev (id, rev) VALUES (1, 1) ON DUPLICATE KEY UPDATE rev = rev + 1");
+}
+
 } // namespace
 
 auto campMarkSpots(const uint16 zone, const uint16 row, const uint8 lo, const uint8 hi) -> std::vector<camps::Spot>
@@ -703,12 +831,10 @@ auto campMarkByRuntime(const uint32 runtimeId) -> std::optional<camps::Spot>
         return std::nullopt;
     }
     const auto at = markAt(campGmDbId(runtimeId));
-    if (!at)
+    if (!at || !markList()[*at].enabled)
     {
         return std::nullopt;
     }
-    // Disabled marks still resolve. The party already there keeps the radius.
-    // campMarkSpots is what keeps the next party off a disabled mark.
     return toSpot(markList()[*at], 0);
 }
 
@@ -733,8 +859,9 @@ auto builtSpotOff(const uint32 spotId) -> bool
 
 void loadCampMarks()
 {
-    markList().clear();
-    offList().clear();
+    const auto                  before = readCampRev();
+    std::vector<Mark>           marks;
+    std::unordered_set<uint32>  offs;
     {
         BotDbTimer t;
         const auto rset = db::preparedStmt("SELECT id, zone, x, y, z, radius, lo, hi, name, enabled FROM bot_camp_spots ORDER BY id");
@@ -760,9 +887,9 @@ void loadCampMarks()
             {
                 std::swap(mark.lo, mark.hi);
             }
-            if (mark.id != 0)
+            if (mark.id != 0 && (mark.id & kGmSpotBit) == 0)
             {
-                markList().push_back(std::move(mark));
+                marks.push_back(std::move(mark));
             }
         }
     }
@@ -776,10 +903,40 @@ void loadCampMarks()
         }
         while (rset->next())
         {
-            offList().insert(rset->get<uint32>("spot_id"));
+            offs.insert(rset->get<uint32>("spot_id"));
         }
     }
+    const auto after = readCampRev();
+    // A bump between the row read and this read means the rows may already be stale.
+    // Leave the seen counter unset so the next poll loads again.
+    if (before && after && *before == *after)
+    {
+        campRevSeen() = *after;
+    }
+    else
+    {
+        campRevSeen() = 0;
+    }
+    markList() = std::move(marks);
+    offList()  = std::move(offs);
     ShowInfoFmt("bots: camp marks: {} gm, {} built off", markList().size(), offList().size());
+}
+
+void refreshCampMarks()
+{
+    const auto now = std::chrono::steady_clock::now();
+    static auto next = std::chrono::steady_clock::time_point{};
+    if (now < next)
+    {
+        return;
+    }
+    next = now + std::chrono::seconds(30);
+    const auto rev = readCampRev();
+    if (rev && *rev == campRevSeen() && campRevSeen() != 0)
+    {
+        return;
+    }
+    loadCampMarks();
 }
 
 namespace
@@ -879,6 +1036,7 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
             {
                 return note(asJson, op, "Could not save the camp spot.");
             }
+            touchCampRev();
         }
         uint32 id = 0;
         {
@@ -1082,6 +1240,7 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
                 {
                     return note(asJson, op, "Could not remove the camp spot.");
                 }
+                touchCampRev();
             }
             const auto mark = markList()[*at];
             markList().erase(markList().begin() + static_cast<std::ptrdiff_t>(*at));
@@ -1122,6 +1281,7 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
                 {
                     return note(asJson, op, "Could not save the radius.");
                 }
+                touchCampRev();
             }
             markList()[*at].radius = radius;
             const auto               spot  = lineFromMark(markList()[*at], op, zone, x, y, z);
@@ -1144,8 +1304,13 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
                 {
                     return note(asJson, op, "Could not save the camp spot.");
                 }
+                touchCampRev();
             }
             markList()[*at].enabled = enable;
+            if (!enable)
+            {
+                dropRemovedCampSpot(campGmRuntimeId(ref->id));
+            }
             const auto               spot  = lineFromMark(markList()[*at], op, zone, x, y, z);
             std::vector<std::string> lines;
             switchNote(lines, asJson, op);
@@ -1167,6 +1332,7 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
                 {
                     return note(asJson, op, "Could not save the camp spot.");
                 }
+                touchCampRev();
                 offList().erase(ref->id);
             }
         }
@@ -1177,7 +1343,9 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
             {
                 return note(asJson, op, "Could not save the camp spot.");
             }
+            touchCampRev();
             offList().insert(ref->id);
+            dropRemovedCampSpot(ref->id);
         }
         const auto               spot  = lineFromBuilt(*built, op, zone, x, y, z);
         std::vector<std::string> lines;
