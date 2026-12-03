@@ -757,7 +757,7 @@ void worker()
             std::string answer = "NONE";
             try
             {
-                const auto result  = httpPost(settingOr<std::string>("bots.LLM_URL", std::string("http://127.0.0.1:8085/v1/chat/completions")), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), request.body,
+                const auto result  = httpPost(settingOr<std::string>("bots.LLM_URL", std::string()), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), request.body,
                                               std::max(5, settingOr<int32>("bots.LLM_TIMEOUT", 30)));
                 const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), false) : std::nullopt;
                 if (content && !content->empty())
@@ -783,7 +783,7 @@ void worker()
             for (int attempt = 0; attempt < tries; ++attempt)
             {
                 const auto posted  = attempt == 0 ? request.body : withNaturalJapanese(request.body);
-                const auto result  = httpPost(settingOr<std::string>("bots.LLM_URL", std::string("http://127.0.0.1:8085/v1/chat/completions")), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), posted,
+                const auto result  = httpPost(settingOr<std::string>("bots.LLM_URL", std::string()), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), posted,
                                               std::max(5, settingOr<int32>("bots.LLM_TIMEOUT", 30)));
                 const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), request.japanese) : std::nullopt;
                 if (!content)
@@ -792,7 +792,7 @@ void worker()
                     if (timer::now() - lastWarning > std::chrono::minutes(1))
                     {
                         lastWarning = timer::now();
-                        ShowWarningFmt("bots: no reply from the chat model at {} (HTTP {}): {}", settingOr<std::string>("bots.LLM_URL", std::string("http://127.0.0.1:8085/v1/chat/completions")), result.status,
+                        ShowWarningFmt("bots: no reply from the chat model at {} (HTTP {}): {}", settingOr<std::string>("bots.LLM_URL", std::string()), result.status,
                                        result.body.substr(0, 300));
                     }
                     break;
@@ -1501,7 +1501,7 @@ auto request(const Bot& bot, const uint8 kind, const std::string& to, const bool
              const uint32 stamp = 0, const uint32 cancelStamp = 0, const uint8 jpSituation = 0) -> bool
 {
     // greet() reaches here without its own check. With chat off, nothing is queued and no worker starts.
-    if (!settingOr<bool>("bots.CHAT_ENABLED", true))
+    if (!settingOr<bool>("bots.CHAT_ENABLED", false))
     {
         return false;
     }
@@ -1900,7 +1900,7 @@ auto invitesRefused(const uint32 charId) -> bool
 
 void startChat()
 {
-    if (settingOr<bool>("bots.CHAT_ENABLED", true))
+    if (settingOr<bool>("bots.CHAT_ENABLED", false))
     {
         ensureWorker();
     }
@@ -2135,7 +2135,7 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
     // The Sages read the players' linkshell and their tells first, so HH does not answer a tell to a Sage.
     noteSageChat(online);
     noteHuntChat(online);
-    if (!settingOr<bool>("bots.CHAT_ENABLED", true))
+    if (!settingOr<bool>("bots.CHAT_ENABLED", false))
     {
         for (auto& bot : online)
         {
@@ -3710,7 +3710,7 @@ auto partyShout(const CCharEntity* PChar) -> std::string
 // and bots without a party shouting for one where real players can hear.
 void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, const timer::time_point tick)
 {
-    if (!settingOr<bool>("bots.CHAT_ENABLED", true))
+    if (!settingOr<bool>("bots.CHAT_ENABLED", false))
     {
         return;
     }
@@ -4261,7 +4261,7 @@ void replyJpOnly(const Bot& bot, const uint8 kind, const std::string& to)
 
 auto askHuntParse(const Bot& bot, const std::string& line) -> uint32
 {
-    if (!settingOr<bool>("bots.CHAT_ENABLED", true) || settingOr<std::string>("bots.LLM_URL", std::string("http://127.0.0.1:8085/v1/chat/completions")).empty() || line.empty())
+    if (!settingOr<bool>("bots.CHAT_ENABLED", false) || settingOr<std::string>("bots.LLM_URL", std::string()).empty() || line.empty())
     {
         return 0;
     }

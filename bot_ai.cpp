@@ -5967,7 +5967,7 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
 auto activitiesOn() -> bool
 {
     struct Tag;
-    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.ACTIVITIES", true); });
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.ACTIVITIES", false); });
 }
 
 // No party, not recruiting, not heading out with one, not a citizen. The census counts these even mid-event.
@@ -7703,7 +7703,7 @@ auto soloOutsideGather(const Bot& bot, const CCharEntity* PChar, const xi::ZoneI
     {
         return false;
     }
-    if (!settingOr<bool>("bots.BOT_PARTIES", true) || PChar == nullptr)
+    if (!settingOr<bool>("bots.BOT_PARTIES", false) || PChar == nullptr)
     {
         return false;
     }
@@ -19921,7 +19921,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             return;
         }
-        if (settingOr<bool>("bots.HUNT", true))
+        if (settingOr<bool>("bots.HUNT", false))
         {
             const bool looked = tick >= bot.nextHunt;
             if (auto* PPrey = huntTarget(bot, PChar, tick))
