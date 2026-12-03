@@ -264,9 +264,12 @@ public:
             it->second.arrivalGrace = false;
             return true;
         }
+        // Same pending as the walk already held. Grace belongs to the return window that
+        // noted it, not to this claim, so a later capped refusal gets its own one tick.
         if (it->second.pending == next)
         {
-            it->second.gone = false;
+            it->second.gone         = false;
+            it->second.arrivalGrace = false;
             return true;
         }
         if (!free(next, owner))
@@ -319,7 +322,8 @@ public:
         {
             return;
         }
-        const Hold moved = it->second;
+        Hold moved         = it->second;
+        moved.arrivalGrace = false;
         holds_.erase(it);
         holds_[to] = moved;
     }
@@ -491,7 +495,8 @@ public:
     }
 
     // The tick returnUntil expires while a confirm of this hold is refused. The next capped
-    // refusal clears. commit and arrive replace the hold, so a new walk starts without it.
+    // refusal clears. commit, arrive, walkCut, dryMove (including the same pending), and
+    // leaderHandoff drop it. A reset returnUntil or a new outing does too, via clearArrivalGrace.
     auto arrivalGrace(const Owner owner) const -> bool
     {
         const auto it = holds_.find(owner);
@@ -506,6 +511,17 @@ public:
             return;
         }
         it->second.arrivalGrace = true;
+    }
+
+    // returnUntil was reset, or a new outing was published. The claim stays.
+    void clearArrivalGrace(const Owner owner)
+    {
+        const auto it = holds_.find(owner);
+        if (it == holds_.end())
+        {
+            return;
+        }
+        it->second.arrivalGrace = false;
     }
 
     auto gone(const Owner owner) const -> bool
@@ -822,11 +838,38 @@ inline auto remoteLandOpen(const bool haveApproach, const bool landingBlocked) -
     return haveApproach && !landingBlocked;
 }
 
+// A kept or refused head-out. A camp or a pull clears the leave request on this attempt:
+// leaving it set makes a later head-out break a camp the party was led to. A town party
+// (neither held) keeps the request so the next kHeadOutWait can try again. The attempt
+// that makes three refusals expires it. `refusals` is how many this request has already survived.
+inline constexpr int kDepartRefusals = 3;
+
+enum class DepartRefuse : std::uint8_t
+{
+    Keep,  // town request, retries remain
+    Clear, // a camp, a pull, or the third refusal
+};
+
+inline auto departAfterRefuse(const bool heldCamp, const bool heldPull, const int refusals) -> DepartRefuse
+{
+    if (heldCamp || heldPull || refusals + 1 >= kDepartRefusals)
+    {
+        return DepartRefuse::Clear;
+    }
+    return DepartRefuse::Keep;
+}
+
+// The request already survived a refusal, and a camp or a pull is held now. Clear it
+// before this tick treats the old "let's go" as "leave the camp". A fresh request
+// (refusals == 0) is a real leave and stays set.
+inline auto departHeldClears(const bool heldCamp, const bool heldPull, const int refusals) -> bool
+{
+    return refusals > 0 && (heldCamp || heldPull);
+}
+
 // Side effects of a head-out, applied only after this returns. Keep breaks nothing:
-// the pull stays, nothing is said, and nothing is released. The departure trigger is
-// cleared only when a pull is still held, so that wait does not walk off a camp.
-// A town party told to go has no pull. Clearing their request would drop it forever;
-// it stays set and the wait retries after kHeadOutWait. Any other move may break the pull and say.
+// the pull stays, nothing is said, and nothing is released. Whether the leave request
+// is cleared is departAfterRefuse. Any other move may break the pull and say.
 struct HeadOutcome
 {
     bool breakPull{ false };
@@ -836,20 +879,14 @@ struct HeadOutcome
     bool clearDepart{ false };
 };
 
-inline auto headOutApply(const HeadOutMove move, const bool planAnnounces, const bool outgrownGo, const bool heldPull) -> HeadOutcome
+inline auto headOutApply(const HeadOutMove move, const bool planAnnounces, const bool outgrownGo, const bool heldPull, const bool heldCamp, const int refusals) -> HeadOutcome
 {
     if (move == HeadOutMove::Keep)
     {
-        return HeadOutcome{ false, false, false, true, heldPull };
+        const bool clear = departAfterRefuse(heldCamp, heldPull, refusals) == DepartRefuse::Clear;
+        return HeadOutcome{ false, false, false, true, clear };
     }
     return HeadOutcome{ true, planAnnounces && outgrownGo, true, false, false };
-}
-
-// The outgrown line was said. The flag starts false and is set here, including the
-// fallback that is not a table pin.
-inline auto headingSaidAfter(const bool already, const bool saidNow) -> bool
-{
-    return saidNow || already;
 }
 
 enum class ArrivalRefuse : std::uint8_t
@@ -931,7 +968,7 @@ enum class DeadMarkAct : std::uint8_t
     Held,    // this party already holds the next
     Kept,    // the current next was claimed; the dry clock stays
     Aim,     // a replacement was free and a walk or an outing will take it
-    Release, // a replacement was free and nobody is walking: do not keep it, leave the dry clock due
+    Release, // a replacement was free and nobody is walking: do not keep it, and make the dry clock due
     Halt,    // no leader, or nothing else free
 };
 
@@ -962,6 +999,24 @@ inline auto noteDeadMarkNext(const bool leaderOnline, const bool alreadyHeld, co
         return { DeadMarkAct::Release, false, true, false };
     }
     return { DeadMarkAct::Halt, false, false, false };
+}
+
+// Release side effects. The pending next is cut (the caller's clearCampNext is this
+// walkCut). spotNext becomes 0. The dry clock is due even when one is already running:
+// a fresh interval would wait on a spot nobody is walking to. `clockRunning` is that
+// clock; Release does not keep it.
+struct DeadNextRelease
+{
+    std::uint32_t spotNext{ 0 };
+    bool          clearNext{ false };
+    bool          dryDue{ false };
+};
+
+inline auto releaseDeadNext(CampClaims& claims, const CampClaims::Owner owner, const bool clockRunning) -> DeadNextRelease
+{
+    claims.walkCut(owner);
+    (void)clockRunning;
+    return DeadNextRelease{ 0, true, true };
 }
 
 enum class FeatureSync : std::uint8_t

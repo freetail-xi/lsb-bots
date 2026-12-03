@@ -4140,6 +4140,7 @@ auto partySwapSkips(uint32 charId, uint32 leaderId, timer::time_point now) -> bo
 // The hold is by name and outlives the recruit. Accepting clears it.
 auto inviteCooling(const std::string& name, timer::time_point now) -> bool;
 void askHeadOut(CCharEntity* PMember); // a real player's "head out": leave for a camp even under six
+void noteDepartAsked(uint32 leaderId); // a new leave request: the town-refusal count starts over
 
 // bot_move.cpp
 auto pathGuard() -> bool; // bots.PATH_GUARD, default false. Off: none of the calls below change a walk
@@ -4244,6 +4245,7 @@ auto claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = fals
 auto claimNextSpot(uint32 charId, uint32 nextId, uint32 campKey) -> bool; // keep the confirmed spot; hold nextId pending until arrival
 auto soloBlockedByParty(uint32 charId) -> bool;                           // this character's party already holds a camp claim
 void clearCampNext(uint32 campKey);                       // walkCut: drop the pending next; the spot underfoot stays
+void clearPartyArrivalGrace(CCharEntity* PChar);          // returnUntil reset or a new outing: the claim stays
 void releaseClaimsOnSpot(uint32 spotId); // pending or confirmed party claims, and solo claims, whose spot is this id
 void dropRemovedCampSpot(uint32 runtimeId); // claims, stays, walks, and solo holds that still name a mark just removed
 void releaseSoloSpot(uint32 charId);

@@ -577,7 +577,7 @@ void scenarioRemotePinRefused()
     check(claims.arrive(owner, 1), "remote pin", "the party still holds the old camp");
     const auto plan = bots::headOutPlan(true, false, true, false, true);
     check(plan.move == bots::HeadOutMove::RemoteLand && plan.commit && plan.announce, "remote pin", "the landing is the walk");
-    const auto side = bots::headOutApply(plan.move, plan.announce, true, true);
+    const auto side = bots::headOutApply(plan.move, plan.announce, true, true, false, 0);
     check(side.breakPull && side.commit && side.say && !side.abandon, "remote pin", "the party leaves, and the stay is not erased");
     check(bots::commitTableClaim(claims, owner, 0, false) == bots::TableCommit::Bare && !claims.holds(owner), "remote pin", "the old hold is released because the walk is real");
     check(!bots::remoteLandOpen(true, true), "remote pin", "a blocked landing is not a walk");
@@ -601,23 +601,32 @@ void scenarioHeadOutKept()
     check(claims.arrive(owner, 1), "head-out kept", "the party holds the camp it is standing on");
     const auto plan = bots::headOutPlan(true, false, false, false, false);
     check(plan.move == bots::HeadOutMove::Keep && !plan.announce && !plan.commit, "head-out kept", "a refused pin with no place is not a move");
-    const auto after = bots::headOutApply(plan.move, plan.announce, true, true);
+    const auto after = bots::headOutApply(plan.move, plan.announce, true, true, false, 0);
     check(!after.breakPull && !after.say && !after.commit && after.abandon && after.clearDepart, "head-out kept", "a pull stays, and its departure trigger is cleared");
-    const auto town = bots::headOutApply(plan.move, plan.announce, true, false);
+    const auto town = bots::headOutApply(plan.move, plan.announce, true, false, false, 0);
     check(town.abandon && !town.breakPull && !town.say && !town.clearDepart, "head-out kept", "a town party keeps the let's go request");
+    check(bots::departAfterRefuse(false, false, 0) == bots::DepartRefuse::Keep, "head-out kept", "the first town refusal stays");
+    check(bots::departAfterRefuse(false, false, 1) == bots::DepartRefuse::Keep, "head-out kept", "the second town refusal stays");
+    check(bots::departAfterRefuse(false, false, 2) == bots::DepartRefuse::Clear, "head-out kept", "the third town refusal expires the request");
+    const auto camped = bots::headOutApply(plan.move, plan.announce, true, false, true, 0);
+    check(camped.abandon && camped.clearDepart, "head-out kept", "a camp already held clears the request");
+    check(bots::departAfterRefuse(true, false, 0) == bots::DepartRefuse::Clear, "head-out kept", "a camp clears on the first refusal");
+    check(bots::departAfterRefuse(false, true, 0) == bots::DepartRefuse::Clear, "head-out kept", "a pull clears on the first refusal");
+    check(bots::departHeldClears(true, false, 1), "head-out kept", "a camp acquired after a refusal clears the old request");
+    check(bots::departHeldClears(false, true, 1), "head-out kept", "a pull acquired after a refusal clears the old request");
+    check(!bots::departHeldClears(true, true, 0), "head-out kept", "a fresh request at a camp is not a stale town departure");
+    check(!bots::departHeldClears(false, false, 2), "head-out kept", "still in town, the count does not clear before the attempt");
     check(claims.standing(owner) == 1, "head-out kept", "the old claim and the stay stay");
     check(bots::headOutDropsPin(plan.move), "head-out kept", "the refused pin is dropped so another row can be picked");
     const auto spot = bots::headOutPlan(true, true, false, false, false);
     check(!bots::headOutDropsPin(spot.move), "head-out kept", "a real move keeps its pin");
     check(spot.move == bots::HeadOutMove::Spot && spot.commit, "head-out kept", "a free pin still commits");
-    const auto moving = bots::headOutApply(spot.move, spot.announce, true, true);
+    const auto moving = bots::headOutApply(spot.move, spot.announce, true, true, false, 0);
     check(moving.breakPull && moving.say && moving.commit && !moving.abandon, "head-out kept", "a real move breaks the pull only after it is chosen");
     const auto place = bots::headOutPlan(false, false, true, false, false);
     check(place.move == bots::HeadOutMove::Place && place.commit, "head-out kept", "a pin with no spot still walks");
-    const auto fallback = bots::headOutApply(place.move, place.announce, true, true);
+    const auto fallback = bots::headOutApply(place.move, place.announce, true, true, false, 0);
     check(fallback.say && fallback.breakPull && !fallback.abandon, "head-out kept", "the non-table fallback still says the party has outgrown the camp");
-    check(bots::headingSaidAfter(false, true), "head-out kept", "saying the line records it");
-    check(!bots::headingSaidAfter(false, false), "head-out kept", "a kept head-out does not record a line");
 }
 
 // Item 4. A refused confirm retries or clears. It does not finish a pending hold, and it does not re-stand the old spot.
@@ -681,19 +690,39 @@ void scenarioArrivalRefuseBounded()
     check(stayed, "arrival bound", "a refusal inside the cap retries and the hold stays");
     const auto grace = bots::arrivalRefuseClaim(claims, owner, 2, 1, true, true);
     check(grace == bots::ArrivalRefuse::Retry && claims.next(owner) == 2 && claims.standing(owner) == 1, "arrival bound", "the tick the cap expires still retries");
-    bool cleared = false;
-    for (int i = 0; i < 8; ++i)
-    {
-        if (bots::arrivalRefuseClaim(claims, owner, 2, 1, true, true) == bots::ArrivalRefuse::Clear)
-        {
-            cleared = true;
-            break;
-        }
-    }
-    check(cleared && !claims.holds(owner), "arrival bound", "a refusal that never clears ends on the next tick");
+    const auto cleared = bots::arrivalRefuseClaim(claims, owner, 2, 1, true, true);
+    check(cleared == bots::ArrivalRefuse::Clear && !claims.holds(owner), "arrival bound", "the next tick clears");
     const auto stuck = bots::arrivalRefuseClaim(claims, owner, 2, 1, true, true);
     check(stuck == bots::ArrivalRefuse::Clear && !claims.holds(owner), "arrival bound", "later ticks stay cleared");
     expectInvariants(claims, "arrival bound");
+}
+
+// Grace belongs to one return window. The same pending, a handoff, and an explicit clear drop it.
+void scenarioArrivalGraceDropped()
+{
+    bots::CampClaims claims;
+    claims.setFeature(true);
+    addBuilt(claims, 1, 100);
+    addBuilt(claims, 2, 100);
+    const auto owner = party(1);
+    check(claims.arrive(owner, 1) && claims.dryMove(owner, 2), "arrival grace", "standing on A, pending B");
+    const auto grace = bots::arrivalRefuseClaim(claims, owner, 2, 1, true, true);
+    check(grace == bots::ArrivalRefuse::Retry && claims.arrivalGrace(owner), "arrival grace", "the capped tick notes grace");
+    check(claims.dryMove(owner, 2) && !claims.arrivalGrace(owner), "arrival grace", "the same pending drops grace");
+
+    const auto again = bots::arrivalRefuseClaim(claims, owner, 2, 1, true, true);
+    check(again == bots::ArrivalRefuse::Retry && claims.arrivalGrace(owner), "arrival grace", "grace can be noted again");
+    claims.leaderHandoff(owner, party(2));
+    check(!claims.holds(owner) && claims.standing(party(2)) == 1 && claims.next(party(2)) == 2 && !claims.arrivalGrace(party(2)), "arrival grace",
+          "a handoff does not carry grace");
+
+    claims.leaderHandoff(party(2), owner);
+    claims.noteArrivalGrace(owner);
+    check(claims.arrivalGrace(owner), "arrival grace", "grace noted on the owner");
+    claims.clearArrivalGrace(owner);
+    check(!claims.arrivalGrace(owner) && claims.holds(owner) && claims.next(owner) == 2, "arrival grace",
+          "a reset return or a new outing clears grace and keeps the claim");
+    expectInvariants(claims, "arrival grace");
 }
 
 // Item 6. A refused next tries another live spot when a leader is online, and halts when nobody leads.
@@ -735,6 +764,15 @@ void scenarioDeadMarkNextRefused()
     const auto heldAway = bots::noteDeadMarkNext(false, true, false, true, false, false);
     check(heldAway.act == bots::DeadMarkAct::Held, "dead mark next", "a held next stays when the leader is away");
     check(bots::noteDeadMarkNext(true, true, false, true, true, false).act == bots::DeadMarkAct::Held, "dead mark next", "a held next is not claimed again");
+
+    // The aimed next is still pending. Release cuts it. A clock that is already running is still due.
+    const auto cut = bots::releaseDeadNext(claims, owner, true);
+    check(cut.spotNext == 0 && cut.clearNext && cut.dryDue, "dead mark next", "release cuts the next and leaves the dry clock due");
+    check(claims.next(owner) == 0, "dead mark next", "the pending next is gone");
+    check(claims.arrive(owner, 1) && claims.dryMove(owner, 3), "dead mark next", "standing on A, pending the replacement");
+    const auto stood = bots::releaseDeadNext(claims, owner, false);
+    check(stood.spotNext == 0 && stood.clearNext && stood.dryDue && claims.standing(owner) == 1 && claims.next(owner) == 0, "dead mark next",
+          "the stand stays, and a clock that has not started is due too");
     expectInvariants(claims, "dead mark next");
 }
 
@@ -990,6 +1028,7 @@ int main()
     scenarioHeadOutKept();
     scenarioArrivalConfirmRefused();
     scenarioArrivalRefuseBounded();
+    scenarioArrivalGraceDropped();
     scenarioDeadMarkNextRefused();
     scenarioFeatureSyncDirection();
     scenarioSoloStartKept();

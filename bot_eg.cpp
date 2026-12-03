@@ -852,6 +852,7 @@ void releaseRun(EgRun& run, std::vector<Bot>& online, PacketSystem& packets, con
         bot.activitySpot.reset();
         bot.headingOut  = false;
         bot.returnUntil = {};
+        clearPartyArrivalGrace(bot.entity());
         bot.returnCamp.reset();
         bazaarRelease(bot.charId);
         dropOuting(bot.charId);
@@ -1134,6 +1135,7 @@ void tendCamp(EgRun& run, Bot& bot, CCharEntity* PChar, const timer::time_point 
             {
                 rec->depart = true;
                 rec->atCamp = false;
+                noteDepartAsked(PChar->id);
             }
             bot.nextHeadOut = tick;
             run.notedDry    = false;
@@ -1258,6 +1260,7 @@ auto egAct(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::tim
     {
         bot.headingOut  = false;
         bot.returnUntil = {};
+        clearPartyArrivalGrace(PChar);
         bot.returnCamp.reset();
         dropOuting(bot.charId);
         if (bot.egSit || bot.bazaar)
@@ -1285,6 +1288,7 @@ auto egAct(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::tim
         // A head-out still on the books would walk them back to the camp they just left.
         bot.headingOut  = false;
         bot.returnUntil = {};
+        clearPartyArrivalGrace(PChar);
         bot.returnCamp.reset();
         dropOuting(bot.charId);
         driveSell(*run, bot, packets, PChar, tick);
