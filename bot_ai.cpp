@@ -2772,8 +2772,8 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
 
 // Outdoors or a dungeon, healthy, and not out of MP. The zone pointer is the caller's.
 // canHunt adds the null-zone check. huntTarget does not, and still does not.
-// A spell-less mage has nothing to spend MP on, so HP is the only bar. That bar is kHuntHPP,
-// the same line that drops a hunt focus. The kneel for the band under it is rest().
+// A spell-less mage has nothing to spend MP on, so HP is the only bar, and its line is kRestHPP: it hunts at
+// or above the line rest() kneels under, so there is no band where it neither hunts nor rests.
 auto huntFieldReady(const CCharEntity* PChar) -> bool
 {
     const auto type = static_cast<uint16>(PChar->loc.zone->GetTypeMask());
@@ -2781,11 +2781,12 @@ auto huntFieldReady(const CCharEntity* PChar) -> bool
     {
         return false;
     }
-    if (PChar->GetHPP() < kHuntHPP)
+    const bool spellless = spelllessMelee(PChar);
+    if (PChar->GetHPP() < (spellless ? kRestHPP : kHuntHPP))
     {
         return false;
     }
-    if (spelllessMelee(PChar))
+    if (spellless)
     {
         return true;
     }
@@ -3165,12 +3166,6 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
     }
     // A spell-less mage knelt for HP. Full HP stands them; leftover MP is not a cast they are waiting on.
     const bool spellless = spelllessMelee(PChar);
-    // kRestHPP kneels under 70. huntFieldReady starts a hunt at kHuntHPP. The band between them used to
-    // stand: no rest, no hunt. Kneel here, and stay down until full, which is past the hunt line.
-    if (spellless && PChar->GetHPP() >= kRestHPP && PChar->GetHPP() < kHuntHPP)
-    {
-        bot.restNow = true;
-    }
     const bool full      = PChar->GetHPP() == 100 && (spellless || PChar->GetMaxMP() == 0 || PChar->GetMPP() == 100);
     const bool caster    = !spellless && (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
     const bool lowHP   = PChar->GetHPP() < kRestHPP;
@@ -18038,20 +18033,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bot.playerFollowDrop = 0;
     }
 
-    // huntFieldReady will not pick a new mob under kHuntHPP. A hunt focus already set still walked a
-    // spell-less mage into the next one. Drop it. In the band between kRestHPP and that line, kneel
-    // too: nothing else rests them there, and once down they stay down until full. Below kRestHPP,
-    // wantsRest still decides, so a healer beside them can cure without /heal wiping TP. A mob
-    // already on this bot stays, and so does a party fight.
-    if (PTarget != nullptr && spelllessMelee(PChar) && PChar->GetHPP() < kHuntHPP && PChar->PAI != nullptr && !PChar->PAI->IsEngaged() &&
+    // A spell-less mage hunts down to kRestHPP (huntFieldReady). Under it, a hunt focus already set would still
+    // walk them into the next mob: drop it, and wantsRest decides (a healer beside them may cure instead).
+    // A mob already on this bot stays, so does a party fight, and so does a player's Attack order.
+    const bool orderedAttack = bot.order.has_value() && bot.order->kind == OrderKind::Attack;
+    if (PTarget != nullptr && spelllessMelee(PChar) && PChar->GetHPP() < kRestHPP && !orderedAttack && PChar->PAI != nullptr && !PChar->PAI->IsEngaged() &&
         PTarget->GetBattleTarget() != PChar && bot.focusTarget == PTarget->id && !partyFight(PChar, PTarget))
     {
         bot.focusTarget = 0;
-        if (PChar->GetHPP() >= kRestHPP)
-        {
-            bot.restNow = true;
-        }
-        PTarget = nullptr;
+        PTarget         = nullptr;
     }
 
     if (PTarget != nullptr)

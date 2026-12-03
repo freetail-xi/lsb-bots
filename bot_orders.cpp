@@ -313,7 +313,9 @@ auto parse(const std::string& text, const std::vector<std::string>* names = null
     {
         return Request{ OrderKind::Attack, {}, true, "attack the monster", killed.needsName, killed.name };
     }
-    if (!killed.negated && (helpMe || engage))
+    // "help me" stands on its own ("I can't kill it alone, help me" is a call for help). Only the soft
+    // "engage" / "get it" fallback yields to a negated kill sentence ("don't attack, I'll get it").
+    if (helpMe || (engage && !killed.negated))
     {
         return Request{ OrderKind::Attack, {}, true, "attack the monster", false };
     }
@@ -619,9 +621,9 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
     }
 
     // Party-wide requests go to everyone asked.
-    // Attack does not: needsName false is the whole party, even when a name sits in another sentence
-    // ("Krok, nice. kill", "Krok got aggro, kill that"). needsName true is only the parser's bot
-    // ("Krok kill that"). Stop, rest, follow, and the rest still use any name anywhere in the line.
+    // Attack: a leading vocative ("Krok kill that", "hey Krok, kill that") is only that bot. Otherwise the bots
+    // named anywhere in the line ("kill that Krok", "Krok and Bob, kill that"), else the whole party.
+    // Stop, rest, follow, and the rest use any name anywhere in the line.
     if (request->kind == OrderKind::Attack || request->kind == OrderKind::Stop || request->kind == OrderKind::Rest ||
         request->kind == OrderKind::Stay || request->kind == OrderKind::Follow || request->kind == OrderKind::StopPull || request->kind == OrderKind::Camp ||
         request->kind == OrderKind::Assist)
@@ -645,6 +647,10 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
                     return {};
                 }
                 told = &attackOnly;
+            }
+            else if (!named.empty())
+            {
+                told = &named;
             }
         }
         else if (!named.empty())
