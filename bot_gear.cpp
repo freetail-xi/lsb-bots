@@ -3295,7 +3295,7 @@ auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         {
             return true;
         }
-        releaseShop(bot);
+        releaseShop(bot, "weapon");
     }
     // In the bag. One prepare puts it on. The same id is not asked again when that equip does not stay.
     if (const auto owned = ownedMain(PChar, static_cast<uint8>(PChar->GetMJob()), PChar->GetMLevel()); owned != 0)
@@ -3329,7 +3329,7 @@ auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         }
         if (bot.shop)
         {
-            releaseShop(bot);
+            releaseShop(bot, "weapon");
         }
     }
     bot.weaponTryAt = tick + std::chrono::minutes(1);

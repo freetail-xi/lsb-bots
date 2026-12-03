@@ -3,6 +3,7 @@
 //
 
 #include "bots.h"
+#include "bot_wage.h"
 #include "bot_camps_data.h"
 #include "bot_helm_data.h"
 #include "bot_harem_data.h"
@@ -5810,16 +5811,21 @@ auto freeErrandGoing(const Bot& bot, const CCharEntity* PChar, const std::string
         {
             return false;
         }
-        // A real player's party is not a wage walk. The first spell still crosses: notePlayerFollow
-        // stamps partyErrand after this check when a real player leads, and a member whose leader is
-        // still a bot has no stamp at all. The leader of a party with another PC does not keep the hold.
+        // A real player's party, and a bot already with a player, are not a wage walk. The first
+        // spell still crosses. notePlayerFollow stamps partyErrand after this check when a real
+        // player leads. A member whose leader is still a bot has no stamp. The leader of a party
+        // with another PC does not keep the hold.
+        const bool inParty = PChar->PParty != nullptr;
         const bool coreLeave = coreShopTrip(bot) && !leadsFieldParty(PChar);
-        if (bot.shop->wage && !bot.shop->partyErrand && !coreLeave && PChar->PParty != nullptr &&
-            partyHasRealPlayer(PChar->PParty))
-        {
-            return false;
-        }
-        return !party || bot.shop->wage || (bot.shop->partyTown && PChar->getZone() == bot.shop->zone);
+        WageZoneFacts zoneFacts;
+        zoneFacts.wage          = bot.shop->wage;
+        zoneFacts.partyErrand   = bot.shop->partyErrand;
+        zoneFacts.coreLeave     = coreLeave;
+        zoneFacts.partyTownSame = bot.shop->partyTown && PChar->getZone() == bot.shop->zone;
+        zoneFacts.withPlayer    = bot.withPlayer;
+        zoneFacts.inParty       = inParty;
+        zoneFacts.realPlayer    = inParty && partyHasRealPlayer(PChar->PParty);
+        return wageZoneHold(zoneFacts);
     }
     if (why == "bazaar")
     {
@@ -15169,7 +15175,7 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     stopTrips(bot, packets, PChar, tick, "stuck", stuck);
     if (bot.shop)
     {
-        releaseShop(bot);
+        releaseShop(bot, "stuck");
         bot.shopSellAfter = tick + std::chrono::minutes(3);
     }
     if (bot.preySpot)
@@ -17005,7 +17011,7 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     // (Cure, Stone, or that job's first). A later scroll is bought in town (partyTown).
     if (playerHelpRole(bot) || !coreShopTrip(bot))
     {
-        releaseShop(bot);
+        releaseShop(bot, "joined a party");
     }
     else if (bot.shop)
     {
@@ -20915,11 +20921,55 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         startCorePartyTrip(bot, PChar, tick);
     }
     const bool coreWalk = bot.shop && bot.shop->partyErrand && !playerHelpRole(bot);
+    // A wage trip in a party that has a real player ends here. wageBetween is false for that party,
+    // so the walk below never reaches onShopTrip, and a bot leader does not stamp partyErrand.
+    if (bot.shop && bot.shop->wage && PChar->PParty != nullptr)
+    {
+        const bool partyTown = bot.shop->partyTown && PChar->loc.zone != nullptr && PChar->getZone() == bot.shop->zone;
+        const bool coreLeave = coreShopTrip(bot) && !leadsFieldParty(PChar);
+        WageEndFacts end;
+        end.wage        = true;
+        end.partyErrand = bot.shop->partyErrand;
+        end.partyTown   = partyTown;
+        end.coreLeave   = coreLeave;
+        end.inParty     = true;
+        end.realPlayer  = partyHasRealPlayer(PChar->PParty);
+        if (wageEndRealParty(end))
+        {
+            const bool dead = PChar->PAI != nullptr && PChar->isDead();
+            noteShopStop(bot, dead ? "died" : "joined a party");
+        }
+    }
     // Start before rest. A kneel between pulls used to return and the vendor walk never began.
-    const bool wageBetween = gilWageOn() && settingOr<bool>("bots.SHOPPING", false) && PChar->PParty != nullptr && !partyHasRealPlayer(PChar->PParty) && !bot.withPlayer &&
-                             bot.playerFollowParty == 0 && !playerHelpRole(bot) && !bot.headingOut && bot.returnUntil == timer::time_point{} &&
-                             !partyBusy(PChar) && !partyFighting(PChar) && (PChar->PAI == nullptr || !PChar->PAI->IsEngaged()) && !PChar->isDead() &&
-                             !PChar->isInEvent();
+    // A walker already outside the camp zone pauses for its own fight, not for a pull back at camp.
+    // The fight scan stays behind the same early checks as before, so a solo never pays for it.
+    const bool wageParty = gilWageOn() && settingOr<bool>("bots.SHOPPING", false) && PChar->PParty != nullptr && !partyHasRealPlayer(PChar->PParty) && !bot.withPlayer &&
+                           bot.playerFollowParty == 0 && !playerHelpRole(bot) && !bot.headingOut && bot.returnUntil == timer::time_point{};
+    bool wagePaused = false;
+    if (wageParty)
+    {
+        bool outsideCamp = false;
+        if (PChar->loc.zone != nullptr)
+        {
+            if (const auto* lead = PChar->PParty->GetLeader(); lead != nullptr && lead != PChar && lead->loc.zone != nullptr)
+            {
+                outsideCamp = lead->getZone() != PChar->getZone();
+            }
+        }
+        WagePauseFacts pause;
+        pause.outsideCamp = outsideCamp;
+        pause.selfEngaged = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
+        pause.partyBusy   = partyBusy(PChar);
+        // isDead reads PAI. No AI pauses the walk, the same as a death.
+        pause.dead        = PChar->PAI == nullptr || PChar->isDead();
+        pause.inEvent     = PChar->isInEvent();
+        if (outsideCamp || !pause.partyBusy)
+        {
+            pause.ownZoneFight = partyFighting(PChar);
+        }
+        wagePaused = wageWalkPaused(pause);
+    }
+    const bool wageBetween = wageParty && !wagePaused;
     if (wageBetween && !bot.shop)
     {
         shopWageIfNeeded(bot, PChar, tick);

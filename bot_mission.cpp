@@ -9810,7 +9810,7 @@ void dropSide(Bot& bot, PacketSystem& packets, const timer::time_point tick, con
     // The first spell is still walking. The mission waits; dropping the shop here is how Mimimaka never bought Cure.
     if (!coreShopTrip(bot))
     {
-        releaseShop(bot);
+        releaseShop(bot, reason);
     }
     if (!missionStyle)
     {
