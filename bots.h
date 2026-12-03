@@ -3611,6 +3611,10 @@ void notePartyKeeps(CParty* PParty, const char* why);
 void forgetPartyHolds(uint32 charId);
 void sendAllianceInvite(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // 0x06E Kind Alliance, the same solicit as a party invite
 auto inspect(const Bot& bot) -> std::vector<std::string>;
+auto pathDebug(uint32 charId) -> std::string;  // !bot: stuck state and the last path result
+auto routeDebug(uint32 charId) -> std::string; // !bot: the walk, a crystal detour, and how long it has stalled
+auto preyDebug(uint32 charId) -> std::string;  // !bot: the prey being closed on, or the last one given up
+void notePathResult(uint32 charId, std::string_view what);
 void castSpell(Bot& bot, PacketSystem& packets, SpellID spellId, const CBaseEntity* PTarget);
 void useAbility(Bot& bot, PacketSystem& packets, uint16 abilityId, const CBaseEntity* PTarget);
 void weaponSkill(Bot& bot, PacketSystem& packets, uint16 skillId, const CBaseEntity* PTarget);

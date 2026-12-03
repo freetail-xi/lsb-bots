@@ -453,6 +453,8 @@ auto realMemberInZone(const CCharEntity* PChar) -> CCharEntity*
     return nullptr;
 }
 
+auto preySkipped(uint32 charId, uint32 mobId, timer::time_point tick) -> bool;
+
 namespace
 {
 
@@ -475,6 +477,23 @@ constexpr auto  kPreyDry         = std::chrono::seconds(60); // solo under SOLO_
 constexpr auto  kSpotDry         = std::chrono::minutes(3);  // a built camp spot with no fitting prey, then the next spot of the row
 constexpr auto  kPreyMove        = std::chrono::minutes(2);  // and not more often than this
 constexpr float kPreyNear        = 5.0f;                     // close enough to the new spot to start hunting again
+constexpr float kPreyFloor       = 6.0f;                     // a cliff or a bank: the mob is this far above or below
+constexpr auto  kPreyGiveUp      = std::chrono::seconds(45); // no closer, and not a floor gap: pick something else
+constexpr auto  kPreyCliff       = std::chrono::seconds(30); // the floor gap is already the reason
+constexpr auto  kPreySkipFor     = std::chrono::minutes(3);  // do not walk back to the same mob
+
+struct PreyApproach
+{
+    uint32            mob{};
+    timer::time_point since{};
+    float             dist{};
+    position_t        foot{};
+    position_t        prev{};
+    bool              hasPrev{};
+};
+
+std::unordered_map<uint32, PreyApproach>                                    gPreyApproach;
+std::unordered_map<uint32, std::vector<std::pair<uint32, timer::time_point>>> gPreySkip;
 constexpr float kGatherRange     = 80.0f;                    // a visible HELM point at least this close, or the bot does not start
 constexpr float kGatherNear      = 4.0f;                     // stand this close; the server accepts the trade out to 6
 constexpr auto  kGatherGap       = std::chrono::seconds(4);  // between trades
@@ -2805,6 +2824,10 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
         {
             continue;
         }
+        if (preySkipped(PChar->id, PMob->id, tick))
+        {
+            continue;
+        }
         cands.push_back(Candidate{ PMob, dist });
     }
     std::stable_sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.dist < b.dist; });
@@ -2921,7 +2944,7 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
             }
             const int gap = PMob->GetMLevel() - level;
             if (gap < -6 || gap > toughest || PMob->isDead() || !PMob->PAI->IsSpawned() || PMob->animation == xi::Animation::Attack ||
-                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob))
+                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob) || preySkipped(PChar->id, PMob->id, tick))
             {
                 return;
             }
@@ -7604,7 +7627,7 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
                 return;
             }
             const float away2 = distanceSquared(origin, PMob->loc.p);
-            if (away2 > hunt2 || skipMob(PChar, PMob) || !soloMob(PMob, targets, level, gaps.first, gaps.second))
+            if (away2 > hunt2 || skipMob(PChar, PMob) || preySkipped(PChar->id, PMob->id, tick) || !soloMob(PMob, targets, level, gaps.first, gaps.second))
             {
                 return;
             }
@@ -8393,7 +8416,7 @@ void runBlue(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                          return;
                      }
                      const int lv = static_cast<int>(PMob->GetMLevel());
-                     if (lv < lo || lv > hi || skipMob(PChar, PMob) || !mobTeaches(PMob, bot.blueSkill, bot.blueFamily))
+                     if (lv < lo || lv > hi || skipMob(PChar, PMob) || preySkipped(PChar->id, PMob->id, tick) || !mobTeaches(PMob, bot.blueSkill, bot.blueFamily))
                      {
                          return;
                      }
@@ -8893,6 +8916,10 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 }
             }
             else if (skipMob(PChar, PMob))
+            {
+                return;
+            }
+            if (preySkipped(PChar->id, PMob->id, tick))
             {
                 return;
             }
@@ -10307,6 +10334,119 @@ void syncCrowdHold(const Bot& bot, const CCharEntity* PChar)
 
 } // namespace
 
+auto preySkipped(const uint32 charId, const uint32 mobId, const timer::time_point tick) -> bool
+{
+    const auto it = gPreySkip.find(charId);
+    if (it == gPreySkip.end())
+    {
+        return false;
+    }
+    auto& rows = it->second;
+    std::erase_if(rows, [&](const auto& row) { return row.second <= tick; });
+    if (rows.empty())
+    {
+        gPreySkip.erase(it);
+        return false;
+    }
+    return std::ranges::any_of(rows, [&](const auto& row) { return row.first == mobId; });
+}
+
+void rememberPreySkip(const uint32 charId, const uint32 mobId, const timer::time_point tick)
+{
+    auto& rows = gPreySkip[charId];
+    std::erase_if(rows, [&](const auto& row) { return row.second <= tick || row.first == mobId; });
+    if (rows.size() >= 8)
+    {
+        rows.erase(rows.begin());
+    }
+    rows.emplace_back(mobId, tick + kPreySkipFor);
+}
+
+// A solo hunt that is not closing on its mob. A cliff or a river bank gives up sooner. A mob that
+// is already hitting this bot stays. The caller drops the focus so the next look picks another.
+auto dropStuckPrey(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || PTarget == nullptr || PChar->PParty != nullptr || bot.orderedFocus != 0 || bot.helpMob != 0 || bot.focusTarget != PTarget->id ||
+        PTarget->GetBattleTarget() == PChar)
+    {
+        gPreyApproach.erase(PChar != nullptr ? PChar->id : 0);
+        return false;
+    }
+    const auto  job          = PChar->GetMJob();
+    const bool  lowMageMelee = lowLevelMage(PChar);
+    const bool  casterStand  = !lowMageMelee && ((isCaster(job) && !knowsNoSpells(PChar) && job != xi::Job::GEO && job != xi::Job::WHM) || isRanged(PChar));
+    // keepRange treats range+3 as already in band. Inside that band the bot is fighting, not stuck.
+    const float stand        = isRanged(PChar) ? kArcherDistance : kCasterDistance;
+    const float reach        = casterStand ? stand + 3.0f : std::max(4.0f, PChar->GetMeleeRange(PTarget));
+    const float gap          = distance(PChar->loc.p, PTarget->loc.p);
+    if (gap <= reach)
+    {
+        gPreyApproach.erase(PChar->id);
+        return false;
+    }
+    auto& row = gPreyApproach[PChar->id];
+    if (row.mob != PTarget->id)
+    {
+        row         = PreyApproach{};
+        row.mob     = PTarget->id;
+        row.since   = tick;
+        row.dist    = gap;
+        row.foot    = PChar->loc.p;
+        return false;
+    }
+    const bool cliff  = std::fabs(PChar->loc.p.y - PTarget->loc.p.y) >= kPreyFloor;
+    const bool closer = row.dist - gap >= 2.0f;
+    const float moved = distance(PChar->loc.p, row.foot, true);
+    const bool walkOn = !cliff && moved >= 5.0f && (!row.hasPrev || distance(PChar->loc.p, row.prev, true) > distance(row.foot, row.prev, true));
+    if (closer || walkOn)
+    {
+        row.dist    = std::min(row.dist, gap);
+        row.prev    = row.foot;
+        row.hasPrev = true;
+        row.foot    = PChar->loc.p;
+        row.since   = tick;
+        return false;
+    }
+    if (tick - row.since < (cliff ? kPreyCliff : kPreyGiveUp))
+    {
+        return false;
+    }
+    ShowInfoFmt("bots: {} gives up {} (no path)", bot.name, prettyName(PTarget->getName()));
+    rememberPreySkip(PChar->id, PTarget->id, tick);
+    gPreyApproach.erase(PChar->id);
+    // Cleared before the later noteSoloFight(nullptr), so the give-up is the only line.
+    bot.soloMob = 0;
+    bot.soloMobName.clear();
+    bot.soloMobLv = 0;
+    bot.soloHp    = 0;
+    bot.soloMp    = 0;
+    bot.soloCasts = 0;
+    bot.soloAdd   = 0;
+    bot.soloAt    = {};
+    bot.nextHunt  = tick;
+    return true;
+}
+
+void forgetPreyApproach(const uint32 charId)
+{
+    gPreyApproach.erase(charId);
+}
+
+auto preyDebug(const uint32 charId) -> std::string
+{
+    if (const auto it = gPreyApproach.find(charId); it != gPreyApproach.end() && it->second.mob != 0)
+    {
+        const auto secs = it->second.since == timer::time_point{} ? 0 : std::chrono::duration_cast<std::chrono::seconds>(timer::now() - it->second.since).count();
+        return fmt::format("closing on {} for {}s ({:.0f} yalms)", it->second.mob, secs, it->second.dist);
+    }
+    const auto skipped = gPreySkip.find(charId);
+    if (skipped == gPreySkip.end() || skipped->second.empty())
+    {
+        return "none";
+    }
+    return fmt::format("gave up {}", skipped->second.back().first);
+}
+
 auto realMemberName(const CParty* PParty) -> std::string
 {
     const auto* PMember = namedRealMember(PParty);
@@ -10844,7 +10984,12 @@ auto moveToward(CCharEntity* PChar, const position_t& pos, const float within, c
                 }
                 if (tried == PathTry::Miss)
                 {
+                    notePathResult(PChar->id, "no path");
                     stepSafely(PChar, pos);
+                }
+                else if (tried == PathTry::Found)
+                {
+                    notePathResult(PChar->id, "path");
                 }
             }
         }
@@ -13580,6 +13725,7 @@ auto inspect(const Bot& bot) -> std::vector<std::string>
     lines.push_back(hateStatus(PChar, PTarget));
     lines.push_back(fmt::format("Heal wanted: {}; rests below {}% HP or at or below {}% MP; in a fight, below {}% until {}%",
                                 healingWanted(PChar) ? "yes" : "no", kRestHPP, restMpPct(), restFightMpPct(), restFightStandPct()));
+    lines.push_back(fmt::format("Path: {}; route: {}; prey: {}", pathDebug(PChar->id), routeDebug(PChar->id), preyDebug(PChar->id)));
     return lines;
 }
 
@@ -19227,6 +19373,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         bot.focusTarget = 0;
         PTarget         = nullptr;
+    }
+
+    // A solo hunt that has stood on a mob it cannot reach. The focus drops here, before the fight,
+    // so the hunt later in this tick can take a different one.
+    if (PTarget != nullptr && dropStuckPrey(bot, PChar, PTarget, tick))
+    {
+        bot.focusTarget = 0;
+        PTarget         = nullptr;
+    }
+    // A rest, a yield, or a dropped focus is not time spent failing to path. The clock starts over
+    // the next time this mob is the hunt.
+    if (PTarget == nullptr)
+    {
+        forgetPreyApproach(PChar->id);
     }
 
     if (PTarget != nullptr)
