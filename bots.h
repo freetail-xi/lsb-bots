@@ -2761,7 +2761,7 @@ struct Bot
     bool                        wageAfford{};    // the purse can already pay wagePrice
     timer::time_point           wageUntil{};     // that answer, cached so the shop table is not walked every tick. Cleared when the earmark is
     timer::time_point           wageReadyUntil{}; // a full bag already passed wageSellReady. The vendor walk waits out one stagger
-    timer::time_point           wageAttemptAt{};  // when that ready answer asked the wage to start. One window, then the ordinary sell runs
+    timer::time_point           wageAttemptAt{};  // when that ready answer asked the wage to start. One window, then one window of the ordinary sell, then it resets
     std::optional<BazaarTrip>   bazaar;          // a Jeuno sit, or a town-life sit; empty when not on one
     bool                        townBazaar{};    // this sit is a town-life mood, not the Jeuno trip
     bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list

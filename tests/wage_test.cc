@@ -1,7 +1,8 @@
 // GIL_WAGE decisions. Not part of the xi_map build.
 // g++ -std=c++20 -Wall -Wextra -Werror -I. tests/wage_test.cc -o /tmp/wage_test && /tmp/wage_test
 //
-// One case per FIX_GIL1R2 item. Each one is a decision 45624fb got wrong.
+// One case per FIX_GIL1R2 item, then one per FIX_GIL1R3 item. Each R2 case is a decision
+// 45624fb got wrong. Each R3 case is a decision 962c5da got wrong.
 
 #include "bot_wage.h"
 
@@ -76,21 +77,25 @@ int main()
     }
 
     // 3. A ready answer that did not start a trip inside one window falls through. Reusing it
-    //    forever used to skip the ordinary full-bag sell. The fingerprint backoff is part of
-    //    can-start, so that rescan is not itself a reason to skip.
+    //    forever used to skip the ordinary full-bag sell. The gate never sees the fingerprint:
+    //    shopSellAfter and shopSellScan are cleared just before it asks. That claim lives on
+    //    can-start, which shopWageIfNeeded does call (r3.4).
     {
-        const auto fresh = bots::wageSellGate(true, true, true, false, false, false);
-        const auto stuck = bots::wageSellGate(true, true, true, false, true, true);
-        auto       scan  = readyBaseline();
-        scan.fingerprintBackoff = true;
-        const bool ok = fresh == bots::WageSellGate::Skip && stuck == bots::WageSellGate::FallThrough && !bots::wageCanStartNow(scan);
-        check(ok, "3 one window", "elapsed ready answer falls through; fingerprint is not ready");
+        bots::WageGateFacts fresh;
+        fresh.ready = true;
+        bots::WageGateFacts stuck;
+        stuck.ready     = true;
+        stuck.attempted = true;
+        stuck.elapsed   = true;
+        const bool ok = bots::wageSellGate(fresh) == bots::WageSellGate::Skip && bots::wageSellGate(stuck) == bots::WageSellGate::FallThrough;
+        check(ok, "3 one window", "elapsed ready answer falls through");
     }
 
-    // 4. A walker already in another zone does not pause because the camp is pulling.
+    // 4. A walker already on its trip, in another zone, does not pause because the camp is pulling.
     {
         bots::WagePauseFacts facts;
         facts.outsideCamp = true;
+        facts.onWageTrip  = true;
         facts.partyBusy   = true;
         const bool away   = bots::wageWalkPaused(facts);
         facts.outsideCamp = false;
@@ -151,6 +156,123 @@ int main()
         facts.wage       = true;
         facts.withPlayer = true;
         check(!bots::wageZoneHold(facts), "8 with player", "no party, wage trip, bazaar hold drops");
+    }
+
+    // r3.1. The attempt resets when the bag has room or nothing is owed. A fall-through lasts one
+    //       window, then a ready sell opens a new one. 962c5da left FallThrough stuck, so hours
+    //       later the ordinary sell ran on the first tick.
+    {
+        const bool room  = bots::wageAttemptReset(true, true);
+        const bool owed  = bots::wageAttemptReset(false, false);
+        const bool keep  = !bots::wageAttemptReset(true, false);
+        bots::WageGateFacts expired;
+        expired.ready       = true;
+        expired.attempted   = true;
+        expired.elapsed     = true;
+        expired.fallExpired = true;
+        bots::WageGateFacts through;
+        through.ready     = true;
+        through.attempted = true;
+        through.elapsed   = true;
+        const bool gate = bots::wageSellGate(expired) == bots::WageSellGate::Skip && bots::wageSellGate(through) == bots::WageSellGate::FallThrough;
+        check(room && owed && keep && gate, "r3.1 attempt resets", "bag room and nothing owed clear; fall-through expires");
+    }
+
+    // r3.2. withPlayer and a help role end the trip. Heading out and the return do not.
+    {
+        bots::WageEndFacts with;
+        with.wage       = true;
+        with.withPlayer = true;
+        bots::WageEndFacts help;
+        help.wage     = true;
+        help.helpRole = true;
+        bots::WageEndFacts out;
+        out.wage       = true;
+        out.headingOut = true;
+        bots::WageEndFacts back;
+        back.wage      = true;
+        back.returning = true;
+        const bool ok = bots::wageEndRealParty(with) && std::string(bots::wageEndReason(with)) == "with a player" && bots::wageEndRealParty(help) &&
+                        std::string(bots::wageEndReason(help)) == "helping" && !bots::wageEndRealParty(out) && bots::wageEndReason(out) == nullptr &&
+                        !bots::wageEndRealParty(back);
+        check(ok, "r3.2 end stuck trip", "with a player and a help role end; a head-out stays");
+    }
+
+    // r3.3. Outside the camp zone, partyBusy pauses a start. It does not pause a walker already going.
+    {
+        bots::WagePauseFacts facts;
+        facts.outsideCamp = true;
+        facts.partyBusy   = true;
+        facts.onWageTrip  = false;
+        const bool start  = bots::wageWalkPaused(facts);
+        facts.onWageTrip  = true;
+        const bool walk   = bots::wageWalkPaused(facts);
+        check(start && !walk, "r3.3 start stays paused", "a trailer does not start mid camp fight");
+    }
+
+    // r3.4. The start and the hold call wageCanStartNow. A bad status blocks both. Bronze already
+    //       owned, a fight, and the stagger block the start. The hold clears those and asks again,
+    //       so a stale bronze id does not drop the pile. withPlayer blocks even with no party.
+    //       The fingerprint blocks the start shopWageIfNeeded runs.
+    {
+        auto bronze = readyBaseline();
+        bronze.bronzeInBag = true;
+        auto status = readyBaseline();
+        status.badStatus = true;
+        auto fight = readyBaseline();
+        fight.engaged = true;
+        fight.stagger = true;
+        auto player = readyBaseline();
+        player.withPlayer = true;
+        auto scan = readyBaseline();
+        scan.fingerprintBackoff = true;
+        const bool blocked = !bots::wageCanStartNow(bronze) && !bots::wageCanStartNow(status) && !bots::wageCanStartNow(bots::wageHoldFacts(status)) &&
+                             !bots::wageCanStartNow(fight) && !bots::wageCanStartNow(player) && !bots::wageCanStartNow(scan);
+        // The hold keeps the pile through a fight and through a stale bronze id. A bad status does not.
+        const bool held = bots::wageCanStartNow(bots::wageHoldFacts(fight)) && bots::wageCanStartNow(bots::wageHoldFacts(bronze));
+        check(blocked && held, "r3.4 same can-start", "a bad status does not hold; a fight and a stale bronze id do");
+    }
+
+    // r3.5. 0 HP and no AI is dead. 962c5da required PAI, so the trip never logged "died".
+    {
+        bots::WageDeadFacts dead;
+        dead.hasChar = true;
+        dead.hp      = 0;
+        bots::WageDeadFacts gone;
+        gone.hasChar    = true;
+        gone.disappear  = true;
+        bots::WageDeadFacts alive;
+        alive.hasChar = true;
+        alive.hp      = 100;
+        bots::WageDeadFacts state;
+        state.hasChar = true;
+        state.hp      = 100;
+        state.hasPai  = true;
+        state.paiDead = true;
+        const bool ok = bots::wageCharDead(dead) && bots::wageCharDead(gone) && !bots::wageCharDead(alive) && bots::wageCharDead(state);
+        check(ok, "r3.5 dead without ai", "0 hp with no AI still ends the trip");
+    }
+
+    // r3.7. Inside the reuse window, and inside the fall-through window, the gate does not ask
+    //       whether a sell is ready. The hold does not hash the bag.
+    {
+        bots::WageGateFacts reuse;
+        reuse.reuse = true;
+        reuse.ready = true;
+        bots::WageGateFacts through;
+        through.attempted = true;
+        through.elapsed   = true;
+        through.ready     = true;
+        bots::WageGateFacts fresh;
+        fresh.ready = true;
+        bots::WageScanFacts scan;
+        scan.backoff  = true;
+        scan.haveRoom = true;
+        const bool skipScan = !bots::wageScansFingerprint(scan);
+        scan.useFingerprint = true;
+        const bool ok = !bots::wageGateNeedsReady(reuse) && bots::wageSellGate(reuse) == bots::WageSellGate::Skip && !bots::wageGateNeedsReady(through) &&
+                        bots::wageGateNeedsReady(fresh) && skipScan && bots::wageScansFingerprint(scan);
+        check(ok, "r3.7 skip the scan", "reuse and fall-through do not ask; the hold does not hash");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

@@ -18332,6 +18332,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // bot its own pathfinder back, or every move after the charm reads a null PathFind.
     if (PChar->isCharmed || PChar->PAI == nullptr)
     {
+        // isDead reads PAI. 0 HP with no AI is still dead, and this return is above every onShopTrip,
+        // so the shop trip would otherwise stay up and never log "died". A charm with HP left is not that.
+        if (PChar->PAI == nullptr && PChar->health.hp <= 0 && bot.shop)
+        {
+            noteShopStop(bot, "died");
+        }
         noteStaleInvite(bot, packets, PChar, tick, "charmed");
         return;
     }
@@ -18405,6 +18411,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         if (bot.activity != Activity::None)
         {
             stopActivity(bot, tick, "died");
+        }
+        // This return is above every onShopTrip. A wage trip would sit through the raise and keep
+        // blocking the party. An ordinary buy or sell stays, and resumes after the raise.
+        if (bot.shop && bot.shop->wage)
+        {
+            noteShopStop(bot, "died");
         }
         if (bot.diedAt == timer::time_point{})
         {
@@ -20921,10 +20933,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         startCorePartyTrip(bot, PChar, tick);
     }
     const bool coreWalk = bot.shop && bot.shop->partyErrand && !playerHelpRole(bot);
-    // A wage trip in a party that has a real player ends here. wageBetween is false for that party,
-    // so the walk below never reaches onShopTrip, and a bot leader does not stamp partyErrand.
-    if (bot.shop && bot.shop->wage && PChar->PParty != nullptr)
+    // A wage trip ends here when the between-pulls walk will not run again. wageBetween is false
+    // for a real player's party, for withPlayer, and for a help role, so the walk below never
+    // reaches onShopTrip. The trip would sit, hold the purge, and block every party-mate.
+    // A head-out and the walk back are a pause. The trip resumes. A town buy and the first spell stay.
+    if (bot.shop && bot.shop->wage)
     {
+        const bool inParty   = PChar->PParty != nullptr;
         const bool partyTown = bot.shop->partyTown && PChar->loc.zone != nullptr && PChar->getZone() == bot.shop->zone;
         const bool coreLeave = coreShopTrip(bot) && !leadsFieldParty(PChar);
         WageEndFacts end;
@@ -20932,16 +20947,22 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         end.partyErrand = bot.shop->partyErrand;
         end.partyTown   = partyTown;
         end.coreLeave   = coreLeave;
-        end.inParty     = true;
-        end.realPlayer  = partyHasRealPlayer(PChar->PParty);
-        if (wageEndRealParty(end))
+        end.inParty     = inParty;
+        end.realPlayer  = inParty && partyHasRealPlayer(PChar->PParty);
+        end.withPlayer  = bot.withPlayer;
+        end.helpRole    = playerHelpRole(bot);
+        end.headingOut  = bot.headingOut;
+        end.returning   = bot.returnUntil != timer::time_point{};
+        end.dead        = PChar->PAI != nullptr && PChar->isDead();
+        if (const char* why = wageEndReason(end))
         {
-            const bool dead = PChar->PAI != nullptr && PChar->isDead();
-            noteShopStop(bot, dead ? "died" : "joined a party");
+            noteShopStop(bot, why);
         }
     }
     // Start before rest. A kneel between pulls used to return and the vendor walk never began.
-    // A walker already outside the camp zone pauses for its own fight, not for a pull back at camp.
+    // A walker already on its trip and outside the camp zone pauses for its own fight, not for a
+    // pull back at camp. A member still trailing in the previous zone is not on the trip: the camp
+    // fight still pauses, so the trip does not start mid-pull.
     // The fight scan stays behind the same early checks as before, so a solo never pays for it.
     const bool wageParty = gilWageOn() && settingOr<bool>("bots.SHOPPING", false) && PChar->PParty != nullptr && !partyHasRealPlayer(PChar->PParty) && !bot.withPlayer &&
                            bot.playerFollowParty == 0 && !playerHelpRole(bot) && !bot.headingOut && bot.returnUntil == timer::time_point{};
@@ -20956,14 +20977,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 outsideCamp = lead->getZone() != PChar->getZone();
             }
         }
+        const bool onWageTrip = bot.shop && bot.shop->wage;
         WagePauseFacts pause;
         pause.outsideCamp = outsideCamp;
+        pause.onWageTrip  = onWageTrip;
         pause.selfEngaged = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
         pause.partyBusy   = partyBusy(PChar);
         // isDead reads PAI. No AI pauses the walk, the same as a death.
-        pause.dead        = PChar->PAI == nullptr || PChar->isDead();
-        pause.inEvent     = PChar->isInEvent();
-        if (outsideCamp || !pause.partyBusy)
+        pause.dead    = PChar->PAI == nullptr || PChar->isDead();
+        pause.inEvent = PChar->isInEvent();
+        // Outside camp, partyBusy only matters when this bot is not already walking. Skip the
+        // fight scan in that case when the camp is already busy: the pause does not need it.
+        if ((outsideCamp && onWageTrip) || !pause.partyBusy)
         {
             pause.ownZoneFight = partyFighting(PChar);
         }
