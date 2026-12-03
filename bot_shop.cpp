@@ -4808,6 +4808,12 @@ auto shopWageIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
+    // A failed wage trip waits like any other: a failed early buy (earlyBuyAt, releaseShop) or a stuck or
+    // refused sell (shopSellAfter, abandonStuck). Without this the same trip restarts at the next 30 s slot.
+    if (bot.wageAfford ? tick < bot.earlyBuyAt : tick < bot.shopSellAfter)
+    {
+        return false;
+    }
 
     const auto tripStarted = [&]()
     {

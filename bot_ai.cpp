@@ -13384,7 +13384,11 @@ void setLootBots(std::vector<Bot>& online)
     sweepCampClaims(liveKeys, solos);
     // Other map processes pick up a GM edit from bot_camp_rev, then the dead-mark pass
     // drops claims and walks that still name a spot this process can no longer resolve.
-    refreshCampMarks();
+    // No database round trip on the tick thread while CAMP_SPOTS is off: the marks load when it is on.
+    if (campSpotsOn())
+    {
+        refreshCampMarks();
+    }
     noteDeadCampMarks();
 }
 

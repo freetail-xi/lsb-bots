@@ -1379,8 +1379,13 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
             }
             touchCampRev();
             offList().insert(ref->id);
-            campClaims().markOff(ref->id);
-            dropRemovedCampSpot(ref->id);
+            // With CAMP_SPOTS off the command only saves: live claims stay as they are (and the other map
+            // processes, which reload through syncCampClaims, agree). The off list applies when the switch is on.
+            if (campSpotsOn())
+            {
+                campClaims().markOff(ref->id);
+                dropRemovedCampSpot(ref->id);
+            }
         }
         const auto               spot  = lineFromBuilt(*built, op, zone, x, y, z);
         std::vector<std::string> lines;

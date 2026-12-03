@@ -4608,6 +4608,9 @@ class BotModule : public CPPModule
         bots::forgetPreyState(bot.charId);
         bots::endRoute(bot.charId);
         bots::forgetPathTrack(bot.charId);
+        // The Bot (and its ShopTrip) is destroyed here without releaseShop: a wage seller would stay listed
+        // on this process and block its party's wage trips (partyWageTaken) after it comes back.
+        bots::dropWageSeller(bot.charId);
 
         const auto prev = PChar->loc.zone != nullptr ? PChar->getZone() : dest;
         // Not Shutdown: a logout would delete the party row. Zoning keeps it for the other map.
