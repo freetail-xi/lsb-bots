@@ -431,6 +431,8 @@ void ensureStore()
     gExits.assign(MAX_ZONEID, {});
 }
 
+void rememberZoneType(uint16 id, xi::ZoneType type);
+
 // One zone's outbound lines. Same-zone lines are omitted. The file is the one LoadZoneLines reads.
 void loadZone(const uint16 id, const bool quiet = false)
 {
@@ -445,8 +447,10 @@ void loadZone(const uint16 id, const bool quiet = false)
     const auto settings = xi::data::loadZoneFile<ZoneSettingsDataset>(zone);
     if (!settings)
     {
+        rememberZoneType(id, xi::ZoneType::Unknown);
         return;
     }
+    rememberZoneType(id, settings->Type);
     for (const auto& line : settings->ZoneLines)
     {
         const auto tag = tagOf(line.Id);
@@ -492,18 +496,94 @@ auto jeunoHome(const xi::ZoneId zone) -> bool
     }
 }
 
+// While a plan is running this points at its file counter. A null pointer is an unlimited read
+// (startup footReach). A plan that is out of files gets nullopt and resumes next slice.
+int* gFileLoads = nullptr;
+
+auto zoneTypeSeen() -> std::vector<uint8>&
+{
+    static std::vector<uint8> seen;
+    return seen;
+}
+
+auto zoneTypeMasks() -> std::vector<xi::ZoneType>&
+{
+    static std::vector<xi::ZoneType> masks;
+    return masks;
+}
+
+void rememberZoneType(const uint16 id, const xi::ZoneType type)
+{
+    if (id >= MAX_ZONEID)
+    {
+        return;
+    }
+    auto& seen  = zoneTypeSeen();
+    auto& masks = zoneTypeMasks();
+    if (seen.size() != MAX_ZONEID)
+    {
+        seen.assign(MAX_ZONEID, 0);
+        masks.assign(MAX_ZONEID, xi::ZoneType::Unknown);
+    }
+    masks[id] = type;
+    seen[id]  = 1;
+}
+
+// The type bit, from the live zone or from zone.yaml. Cached. loadZone is not called: that would
+// push gEdges while a caller still holds an element. An unloaded dungeon used to look like a field,
+// so a shop still walked King Ranperre's Tomb and then stalled.
+// nullopt: the plan is out of file reads. The caller waits a slice and asks again.
+auto zoneTypeMask(const xi::ZoneId zone) -> std::optional<xi::ZoneType>
+{
+    const auto id = static_cast<uint16>(zone);
+    if (id >= MAX_ZONEID)
+    {
+        return xi::ZoneType::Unknown;
+    }
+    auto& seen  = zoneTypeSeen();
+    auto& masks = zoneTypeMasks();
+    if (seen.size() != MAX_ZONEID)
+    {
+        seen.assign(MAX_ZONEID, 0);
+        masks.assign(MAX_ZONEID, xi::ZoneType::Unknown);
+    }
+    if (seen[id] != 0)
+    {
+        return masks[id];
+    }
+    if (const auto* area = zoneutils::GetZone(zone); area != nullptr)
+    {
+        rememberZoneType(id, area->GetTypeMask());
+        return masks[id];
+    }
+    if (gFileLoads != nullptr && *gFileLoads >= kFilesPerPlan)
+    {
+        return std::nullopt;
+    }
+    if (gFileLoads != nullptr)
+    {
+        ++*gFileLoads;
+    }
+    xi::ZoneType type = xi::ZoneType::Unknown;
+    if (const auto settings = xi::data::loadZoneFile<ZoneSettingsDataset>(zone))
+    {
+        type = settings->Type;
+    }
+    rememberZoneType(id, type);
+    return type;
+}
+
 // A dungeon zone. The zone-line coordinates sit close together, so a straight line
 // prices King Ranperre's Tomb and Oldton Movalpolos as a shortcut. The walk does not finish them.
-// The mask is the zone the server already loaded. A yaml read here would push into gEdges
-// while a caller still holds an element, and it would skip the plan's file budget.
-auto dungeonZone(const xi::ZoneId zone) -> bool
+// nullopt means the type is not known yet. It is not "not a dungeon".
+auto dungeonZone(const xi::ZoneId zone) -> std::optional<bool>
 {
-    const auto* area = zoneutils::GetZone(zone);
-    if (area == nullptr)
+    const auto type = zoneTypeMask(zone);
+    if (!type)
     {
-        return false;
+        return std::nullopt;
     }
-    return (area->GetTypeMask() & xi::ZoneType::Dungeon) != xi::ZoneType::Unknown;
+    return (*type & xi::ZoneType::Dungeon) != xi::ZoneType::Unknown;
 }
 
 // Straight line out of Jeuno is 18 to 23 minutes for every nation except San d'Oria.
@@ -1196,6 +1276,18 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     const bool jeunoCap = citizen && PChar != nullptr && jeunoCitizen(walk.tripWhat, PChar->id);
     int  loads = 0;
     int  steps = 0;
+    // Type reads of zones this plan has not loaded share the file budget. Restored on every return.
+    struct RestoreLoads
+    {
+        int* saved;
+        ~RestoreLoads()
+        {
+            gFileLoads = saved;
+        }
+    };
+    RestoreLoads restore{ gFileLoads };
+    gFileLoads = &loads;
+    static_cast<void>(restore);
     bool over  = false;
     bool none  = false;
     bool done  = false;
@@ -1285,6 +1377,27 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             loadZone(zone);
             ++loads;
         }
+        // Know each door's zone type before this zone is settled. A Pending here expands it again
+        // next slice; settling first would drop the unread door.
+        if (noDungeon && zone < gExits.size())
+        {
+            for (const auto ei : gExits[zone])
+            {
+                if (ei >= gEdges.size())
+                {
+                    continue;
+                }
+                const Edge out = gEdges[ei];
+                if (out.to == walk.goal || blocksPast(out.to, walk.goal, walk.tripWhat))
+                {
+                    continue;
+                }
+                if (!dungeonZone(out.to).has_value())
+                {
+                    return PlanResult::Pending;
+                }
+            }
+        }
         search.settled[u] = 1;
         if (search.warps && !layer1)
         {
@@ -1316,7 +1429,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
                 return false;
             }
             // Same rule as footReach: a dungeon is not a road on a citizen or shop trip. The goal itself stays open.
-            if (noDungeon && dungeonZone(out.to) && out.to != walk.goal)
+            if (noDungeon && dungeonZone(out.to).value_or(false) && out.to != walk.goal)
             {
                 return false;
             }
@@ -1360,7 +1473,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
             {
                 continue;
             }
-            if (noDungeon && dungeonZone(edge.to) && edge.to != walk.goal)
+            if (noDungeon && dungeonZone(edge.to).value_or(false) && edge.to != walk.goal)
             {
                 continue;
             }
@@ -3094,6 +3207,11 @@ void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
             {
                 return;
             }
+            // This bot already gave the crystal up. The next hop must not walk it again.
+            if (const auto given = gCrystalMissBy.find(index); given != gCrystalMissBy.end() && given->second.contains(PChar->id))
+            {
+                return;
+            }
             if (holdsBit(PChar->teleport.homepoint.access, bit, set))
             {
                 return;
@@ -3117,6 +3235,36 @@ void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
         if (extra > cap)
         {
             return;
+        }
+        // Southern San d'Oria's West Ronfaure line is a floor below Home Point 1. The straight
+        // line still fits the detour cap, and the walk back up the ramp is the stuck log.
+        if (local >= 0 && std::fabs(PNpc->loc.p.y - hop.origin.y) > 4.0f)
+        {
+            const bool nearerLine  = distance(PChar->loc.p, hop.origin, true) <= distance(PChar->loc.p, PNpc->loc.p, true);
+            const bool onLineFloor = std::fabs(PChar->loc.p.y - hop.origin.y) + 1.0f < std::fabs(PChar->loc.p.y - PNpc->loc.p.y);
+            if (nearerLine || onLineFloor)
+            {
+                return;
+            }
+        }
+        // Two other bots are already on this crystal. This hop takes the line.
+        if (local >= 0)
+        {
+            int atCrystal = 0;
+            PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
+                if (atCrystal >= 2 || other == nullptr || other == PChar || other->PAI == nullptr || !isPoolChar(other->id) || other->isDead() || other->status != xi::Status::Normal)
+                {
+                    return;
+                }
+                if (std::fabs(other->loc.p.y - PNpc->loc.p.y) < 4.0f && distance(other->loc.p, PNpc->loc.p, true) <= 8.0f)
+                {
+                    ++atCrystal;
+                }
+            });
+            if (atCrystal >= 2)
+            {
+                return;
+            }
         }
         auto& best = local >= 0 ? crystal : guide;
         if (best.ok && extra >= best.extra)
@@ -3153,9 +3301,14 @@ void missCrystal(CCharEntity* PChar, const uint16 index)
     {
         return;
     }
-    // One bot standing still in a login rush is not an unreachable crystal: skip it only after three different bots gave up.
+    // One bot standing still in a login rush is not an unreachable crystal: skip it for everyone
+    // only after three different bots gave up. This bot does not walk it again either way.
     auto& by = gCrystalMissBy[index];
-    by.insert(PChar->id);
+    if (!by.insert(PChar->id).second)
+    {
+        return;
+    }
+    ShowInfoFmt("bots: {} gives up home point {} in {} (stuck)", PChar->getName(), index, zoneLabel(PChar->getZone()));
     if (by.size() < 3 || !gCrystalMiss.insert(index).second)
     {
         return;
@@ -6395,7 +6548,7 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
                 continue;
             }
             // resume() skips a dungeon door on every citizen trip. footReach is that offer.
-            if (dungeonZone(edge.to))
+            if (dungeonZone(edge.to).value_or(false))
             {
                 continue;
             }
@@ -6419,7 +6572,7 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
             {
                 continue;
             }
-            if (dungeonZone(edge.to))
+            if (dungeonZone(edge.to).value_or(false))
             {
                 continue;
             }
@@ -6502,6 +6655,24 @@ void warmFootReach()
     {
         (void)footReach(home);
     }
+}
+
+auto routeDebug(const uint32 charId) -> std::string
+{
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used)
+    {
+        return "no route";
+    }
+    const auto& walk = it->second;
+    std::string detour;
+    if (walk.touch.phase == TouchPhase::Going || walk.touch.phase == TouchPhase::Waiting)
+    {
+        detour = walk.touch.guide ? std::string(", detour to a survival guide") : fmt::format(", detour to home point {}", walk.touch.index);
+    }
+    const auto stalled = walk.progressOn ? stallSeconds(walk) : 0u;
+    return fmt::format("{} hop {}/{}{}{}", walk.tripWhat.empty() ? std::string("walk") : walk.tripWhat, walk.at + 1, walk.hops.size(), detour,
+                       stalled > 0 ? fmt::format(", stalled {}s", stalled) : std::string());
 }
 
 void dropRoute(const uint32 charId)
@@ -7274,6 +7445,21 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         }
         const auto lineIndex = planned.line;
         const Edge hop       = gEdges[lineIndex];
+        // A shop or citizen that stops gaining on this door tries another exit. The trip ends
+        // only when no other exit is left, and that end is the one "no progress" line.
+        const auto anotherExit = [&]() -> bool
+        {
+            if (walk.tripWhat != "shop" && walk.tripWhat != "citizen")
+            {
+                return false;
+            }
+            if (!takeNextLine(walk, PChar, hop, lineIndex))
+            {
+                return false;
+            }
+            walk.progressOn = false;
+            return true;
+        };
         if (PChar->getZone() == hop.to)
         {
             advanceHop(walk, {});
@@ -7469,6 +7655,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             {
                 if (progressStalled(walk, PChar, hop.origin, tick))
                 {
+                    if (anotherExit())
+                    {
+                        continue;
+                    }
                     return doFallback(walk, PChar, "no progress");
                 }
                 moveToward(PChar, hop.origin, kLineRange, tick);
@@ -7488,11 +7678,19 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         const auto label = what.empty() ? std::string_view("a zone line") : what;
         if (progressStalled(walk, PChar, walk.meshAt, tick))
         {
+            if (anotherExit())
+            {
+                continue;
+            }
             return doFallback(walk, PChar, "no progress");
         }
         const auto goal = guardWalk(PChar, walk.meshAt, kLineStand, tick, label);
         if (goal.take == WalkTake::Stop)
         {
+            if (anotherExit())
+            {
+                continue;
+            }
             if (moveFallbackSeconds() > 0)
             {
                 return doFallback(walk, PChar, "stuck");
