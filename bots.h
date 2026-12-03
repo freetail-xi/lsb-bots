@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "bot_camp_claims.h"
 #include "bot_camps_data.h"
 #include "bot_join_words.h"
 
@@ -4183,21 +4184,19 @@ auto campMarkLabel(uint32 runtimeId) -> std::string; // the mark's name, or empt
 auto builtSpotOff(uint32 spotId) -> bool;            // a built spot a GM switched off. False while CAMP_SPOTS is off
 // !botcamp. charName is the character, never an account. The lines are for that caller only.
 auto botCampLines(const std::string& charName, uint16 zone, float x, float y, float z, const std::string& line) -> std::vector<std::string>;
-// A party claim is keyed by the camp key assigned when that party commits to a table camp.
-// spot is pending on the first walk and confirmed when the leader arrives. While they walk from
-// a spot they are already standing on, that claim stays and claimNextSpot adds a pending claim
-// on the next spot. Arrival confirms the next one into spot. A capped or cancelled walk drops
-// the pending one and keeps spot. campSpotFree and campSpotCrowd count both.
-// A solo claim is keyed by the character. A solo claim does not replace a party claim.
-// Lookups never release one. sweepCampClaims does, once a tick, when that camp key's party
-// or that character is no longer in memory.
-// releaseClaimsOnSpot is the other release: a GM removed or switched off that spot, so every claim naming it goes.
-// releaseUnresolvedCampClaims does the same for every claim whose spot campSpotById will not answer.
+// Claims live in CampClaims (bot_camp_claims.h). These wrap that machine: a party owner is the
+// camp key, a solo owner is the character. A solo claim does not replace a party claim.
+// Lookups never release one. sweepCampClaims marks a missing owner gone and sweeps, once a tick.
+// releaseClaimsOnSpot drops every claim naming that id. releaseUnresolvedCampClaims does the same
+// for every claim whose spot no longer resolves.
+auto campClaims() -> CampClaims&;
+auto builtCampSpotIds() -> std::vector<std::pair<uint32, uint16>>;
+void syncCampClaims(); // marks, the built off list, and CAMP_SPOTS, then drop claims that no longer resolve
 void releaseUnresolvedCampClaims();
-// pending: taken at commit. Arrival confirms by claiming again with pending false.
+// pending: commit. Arrival confirms with pending false.
 void claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = false);
-void claimNextSpot(uint32 charId, uint32 nextId); // keep the confirmed spot; hold nextId pending until arrival
-void clearCampNext(uint32 campKey);                // drop the pending next claim; the spot underfoot stays
+auto claimNextSpot(uint32 charId, uint32 nextId) -> bool; // keep the confirmed spot; hold nextId pending until arrival
+void clearCampNext(uint32 campKey);                       // walkCut: drop the pending next; the spot underfoot stays
 void releaseClaimsOnSpot(uint32 spotId); // pending or confirmed party claims, and solo claims, whose spot is this id
 void dropRemovedCampSpot(uint32 runtimeId); // claims, stays, walks, and solo holds that still name a mark just removed
 void releaseSoloSpot(uint32 charId);

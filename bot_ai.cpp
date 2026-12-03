@@ -3902,6 +3902,11 @@ void retargetCamp(const uint32 oldPartyId, const uint32 newPartyId, const CCharE
     {
         key = walked;
     }
+    if (key != 0)
+    {
+        // The claim key does not change with the leader. Same key keeps the stand and the next, once.
+        campClaims().leaderHandoff(CampClaims::Owner::party(key), CampClaims::Owner::party(key));
+    }
     if (key == 0 || campKeyForParty(newPartyId) == key)
     {
         return;
@@ -4625,12 +4630,24 @@ void keepStoodClaim(CCharEntity* PChar)
     }
     const auto stood = stay->spotId;
     stay->spotNext   = 0;
-    if (stood != 0)
+    const auto key   = campKeyForParty(PChar->PParty->GetPartyID());
+    if (key == 0)
     {
-        claimCampSpot(PChar->id, stood, true, false);
         return;
     }
-    releaseCampClaim(campKeyForParty(PChar->PParty->GetPartyID()));
+    const auto owner = CampClaims::Owner::party(key);
+    if (stood == 0)
+    {
+        campClaims().wipe(owner);
+        return;
+    }
+    // Drop the pending next. A confirmed spot underfoot stays. A claim that was only the
+    // next spot is gone; take the spot the stay still names when it is free.
+    campClaims().walkCut(owner);
+    if (campClaims().standing(owner) == 0)
+    {
+        claimCampSpot(PChar->id, stood, true, false);
+    }
 }
 
 void erasePartyStay(CCharEntity* PChar)
@@ -5334,22 +5351,28 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
                         if (const auto next = pickLivePartySpot(PChar, stay->index, stay->spotId))
                         {
                             // The spot underfoot stays claimed. The next one is pending until they arrive.
-                            stay->spotNext   = next->id;
-                            claimNextSpot(PChar->id, next->id);
-                            stay->spotDry    = {};
-                            stay->seen.clear();
-                            if (auto* recNow = recruitFor(PChar))
+                            // A second party that took it in the same check does not start this walk.
+                            if (claimNextSpot(PChar->id, next->id))
                             {
-                                recNow->spot   = next->center;
-                                recNow->atCamp = false;
+                                stay->spotNext   = next->id;
+                                stay->spotDry    = {};
+                                stay->seen.clear();
+                                if (auto* recNow = recruitFor(PChar))
+                                {
+                                    recNow->spot   = next->center;
+                                    recNow->atCamp = false;
+                                }
+                                bot.returnCamp  = Place{ PChar->getZone(), next->center };
+                                bot.returnUntil = tick + kReturnCap;
+                                bot.headingOut  = true;
+                                publishOuting(PChar, Outing{ *bot.returnCamp, bot.returnUntil, next->id });
+                                return;
                             }
-                            bot.returnCamp  = Place{ PChar->getZone(), next->center };
-                            bot.returnUntil = tick + kReturnCap;
-                            bot.headingOut  = true;
-                            publishOuting(PChar, Outing{ *bot.returnCamp, bot.returnUntil, next->id });
-                            return;
                         }
-                        stay->outgrown = true;
+                        else
+                        {
+                            stay->outgrown = true;
+                        }
                     }
                 }
                 else
@@ -19652,14 +19675,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     const uint32 want = stay->spotNext != 0 ? stay->spotNext : stay->spotId;
                     if (!campSpotFree(want, PChar->id, true))
                     {
+                        bool claimed = false;
                         if (const auto next = pickLivePartySpot(PChar, stay->index, stay->spotId))
                         {
-                            stay->spotNext = next->id;
-                            claimNextSpot(PChar->id, next->id);
-                            again          = Place{ PChar->getZone(), next->center };
-                            againSpot      = next->id;
+                            if (claimNextSpot(PChar->id, next->id))
+                            {
+                                stay->spotNext = next->id;
+                                again          = Place{ PChar->getZone(), next->center };
+                                againSpot      = next->id;
+                                claimed        = true;
+                            }
                         }
-                        else if (stay->spotId != 0 && campSpotFree(stay->spotId, PChar->id, true))
+                        if (!claimed && stay->spotId != 0 && campSpotFree(stay->spotId, PChar->id, true))
                         {
                             stay->spotNext = 0;
                             if (const auto held = campSpotById(stay->spotId))
@@ -19669,7 +19696,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                                 againSpot = stay->spotId;
                             }
                         }
-                        else
+                        else if (!claimed)
                         {
                             // Nothing free, and this party is not holding a spot. The old wander takes over.
                             releaseCampSpot(PChar->id);

@@ -857,6 +857,28 @@ auto builtSpotOff(const uint32 spotId) -> bool
     return campSpotsOn() && offList().contains(spotId);
 }
 
+void syncCampClaims()
+{
+    auto&                          claims = campClaims();
+    std::unordered_set<uint32>     liveMarks;
+    for (const auto& mark : markList())
+    {
+        const auto id = campGmRuntimeId(mark.id);
+        claims.upsert(id, mark.zone, true);
+        claims.setRemovedFlag(id, false);
+        claims.setOffFlag(id, !mark.enabled);
+        liveMarks.insert(id);
+    }
+    for (const auto& [id, zone] : builtCampSpotIds())
+    {
+        claims.upsert(id, zone, false);
+        claims.setRemovedFlag(id, false);
+        claims.setOffFlag(id, offList().contains(id));
+    }
+    claims.dropMarksExcept(liveMarks);
+    claims.setFeature(campSpotsOn());
+}
+
 void loadCampMarks()
 {
     const auto                  before = readCampRev();
@@ -920,6 +942,7 @@ void loadCampMarks()
     markList() = std::move(marks);
     offList()  = std::move(offs);
     ShowInfoFmt("bots: camp marks: {} gm, {} built off", markList().size(), offList().size());
+    syncCampClaims();
 }
 
 void refreshCampMarks()
@@ -1071,6 +1094,7 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
         mark.name    = given;
         mark.enabled = true;
         markList().push_back(mark);
+        syncCampClaims();
         ShowInfoFmt("bots: camp spot {} added by {}", gmText(id), who);
 
         const auto spot = lineFromMark(mark, op, zone, x, y, z);
@@ -1244,6 +1268,7 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
             }
             const auto mark = markList()[*at];
             markList().erase(markList().begin() + static_cast<std::ptrdiff_t>(*at));
+            campClaims().markRemoved(campGmRuntimeId(mark.id));
             dropRemovedCampSpot(campGmRuntimeId(mark.id));
             const auto who = whoOf(charName);
             ShowInfoFmt("bots: camp spot {} removed by {}", gmText(mark.id), who);
@@ -1307,9 +1332,17 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
                 touchCampRev();
             }
             markList()[*at].enabled = enable;
+            const auto runtime = campGmRuntimeId(ref->id);
+            campClaims().upsert(runtime, markList()[*at].zone, true);
             if (!enable)
             {
-                dropRemovedCampSpot(campGmRuntimeId(ref->id));
+                campClaims().markOff(runtime);
+                dropRemovedCampSpot(runtime);
+            }
+            else
+            {
+                campClaims().setRemovedFlag(runtime, false);
+                campClaims().markOn(runtime);
             }
             const auto               spot  = lineFromMark(markList()[*at], op, zone, x, y, z);
             std::vector<std::string> lines;
@@ -1334,6 +1367,7 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
                 }
                 touchCampRev();
                 offList().erase(ref->id);
+                campClaims().markOn(ref->id);
             }
         }
         else if (!offList().contains(ref->id))
@@ -1345,6 +1379,7 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
             }
             touchCampRev();
             offList().insert(ref->id);
+            campClaims().markOff(ref->id);
             dropRemovedCampSpot(ref->id);
         }
         const auto               spot  = lineFromBuilt(*built, op, zone, x, y, z);

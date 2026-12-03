@@ -1163,25 +1163,15 @@ struct SpawnSample
     float spread{};
 };
 
-// spot is pending on the first walk to a camp and confirmed once the leader is standing on it.
-// next is a second claim, always pending, on the spot they are walking to. spot stays the one
-// under their feet until they arrive. A capped or cancelled walk clears next and keeps spot.
-// Both occupy their spot.
-struct PartyClaim
-{
-    uint32 spot{};
-    bool   pending{ true };
-    uint32 next{};
-};
-
+// Claims are CampClaims, on spotStore().claims. This file only resolves the owner and whether
+// the spot currently answers campSpotById.
 struct SpotStore
 {
     std::vector<camps::Spot>                    spots;
     std::unordered_map<uint16, std::vector<std::size_t>> byRow;
     std::unordered_map<uint32, std::size_t>     byId;
     std::unordered_set<uint16>                  snapped;
-    std::unordered_map<uint32, PartyClaim>      partyClaims; // camp key -> the spot underfoot, and maybe the next one
-    std::unordered_map<uint32, uint32>          soloClaims;  // char id -> spot
+    CampClaims                                  claims;
 };
 
 auto spotStore() -> SpotStore&
@@ -1308,32 +1298,59 @@ void snapZone(SpotStore& store, const uint16 zone)
     }
 }
 
-// Counts only. A gone owner is dropped by sweepCampClaims, not by a lookup.
-// Pending and confirmed party claims both count: the spot is taken for the whole walk.
-auto crowdOf(const SpotStore& store, const uint32 spotId, const uint32 selfId, const uint32 selfKey) -> std::pair<int, int>
+} // namespace
+
+auto campClaims() -> CampClaims&
 {
-    int solos   = 0;
-    int parties = 0;
-    for (const auto& [id, spot] : store.soloClaims)
+    return spotStore().claims;
+}
+
+auto builtCampSpotIds() -> std::vector<std::pair<uint32, uint16>>
+{
+    const auto& spots = spotStore().spots;
+    std::vector<std::pair<uint32, uint16>> out;
+    out.reserve(spots.size());
+    for (const auto& spot : spots)
     {
-        if (spot == spotId && id != selfId)
+        out.emplace_back(spot.id, spot.zone);
+    }
+    return out;
+}
+
+namespace
+{
+
+// campSpotById already applied CAMP_SPOTS, the off list, and removal. A spot it returns can be claimed.
+// A stale removed or off flag is cleared when that answer says the spot is live. An off built spot
+// stays flagged while CAMP_SPOTS is off, because the off list is ignored and the flag is still true.
+auto admitClaim(const uint32 spotId) -> bool
+{
+    const auto spot = campSpotById(spotId);
+    if (!spot)
+    {
+        return false;
+    }
+    auto& claims = campClaims();
+    claims.upsert(spot->id, spot->zone, campSpotIsGm(spot->id));
+    if (!claims.resolvable(spotId))
+    {
+        claims.setRemovedFlag(spotId, false);
+        if (claims.feature() || campSpotIsGm(spotId))
         {
-            ++solos;
+            claims.setOffFlag(spotId, false);
         }
     }
-    for (const auto& [key, claim] : store.partyClaims)
+    return claims.resolvable(spotId);
+}
+
+// CAMP_SPOTS flipped since the lists were last pushed into the machine.
+void noteCampFeature()
+{
+    if (campClaims().feature() == campSpotsOn())
     {
-        if (key == selfKey)
-        {
-            continue;
-        }
-        // One party, two spots: the one they are standing on and the one they are walking to.
-        if (claim.spot == spotId || claim.next == spotId)
-        {
-            ++parties;
-        }
+        return;
     }
-    return { solos, parties };
+    syncCampClaims();
 }
 
 } // namespace
@@ -1648,6 +1665,11 @@ void buildCampSpots()
         ShowInfoFmt("bots: camp spots {}: {} spots", campZoneLabel(zone), made);
     }
 
+    for (const auto& spot : store.spots)
+    {
+        store.claims.upsert(spot.id, spot.zone, false);
+    }
+
     const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     ShowInfoFmt("bots: camp spots ready in {:.3f}s", elapsed);
 }
@@ -1711,29 +1733,10 @@ auto campSpotById(const uint32 id) -> std::optional<camps::Spot>
 
 void releaseUnresolvedCampClaims()
 {
-    auto&                  store = spotStore();
-    std::vector<uint32>    dead;
-    dead.reserve(store.partyClaims.size() + store.soloClaims.size());
-    for (const auto& claim : store.partyClaims)
-    {
-        if (claim.second.spot != 0 && !campSpotById(claim.second.spot))
-        {
-            dead.push_back(claim.second.spot);
-        }
-    }
-    for (const auto& claim : store.soloClaims)
-    {
-        if (claim.second != 0 && !campSpotById(claim.second))
-        {
-            dead.push_back(claim.second);
-        }
-    }
-    std::sort(dead.begin(), dead.end());
-    dead.erase(std::unique(dead.begin(), dead.end()), dead.end());
-    for (const auto spot : dead)
-    {
-        releaseClaimsOnSpot(spot);
-    }
+    // The switch is read once a tick. A change pushes the mark and off lists through, which
+    // drops claims that no longer resolve. The reconcile below is the same pass when it did not.
+    noteCampFeature();
+    campClaims().reconcile();
 }
 
 auto campBuiltSpots() -> std::vector<camps::Spot>
@@ -1757,10 +1760,8 @@ auto campSpotCrowd(const uint32 spotId) -> int
     {
         return 0;
     }
-    // A camp key starts at 1, so 0 excludes nobody. Pending and confirmed claims both count, one per key.
-    // A lookup does not release anyone.
-    const auto [solos, parties] = crowdOf(spotStore(), spotId, 0, 0);
-    return solos + parties;
+    // Pending and confirmed claims both count, one per owner. A lookup does not release anyone.
+    return campClaims().crowd(spotId);
 }
 
 void rememberCampSpot(camps::Spot spot)
@@ -1769,9 +1770,11 @@ void rememberCampSpot(camps::Spot spot)
     const auto it = store.byId.find(spot.id);
     if (it != store.byId.end() && it->second < store.spots.size())
     {
+        store.claims.upsert(spot.id, spot.zone, false);
         store.spots[it->second] = std::move(spot);
         return;
     }
+    store.claims.upsert(spot.id, spot.zone, false);
     store.byId.emplace(spot.id, store.spots.size());
     store.byRow[spot.row].push_back(store.spots.size());
     store.snapped.erase(spot.zone);
@@ -1784,41 +1787,35 @@ void releaseClaimsOnSpot(const uint32 spotId)
     {
         return;
     }
-    auto& store = spotStore();
-    // Pending and confirmed claims both name the spot. Removing the mark drops either one.
     // A pending next on that id is cleared and the spot underfoot stays. The stood spot going
-    // drops the whole claim, including a walk that had not arrived.
-    for (auto it = store.partyClaims.begin(); it != store.partyClaims.end();)
-    {
-        if (it->second.next == spotId)
-        {
-            it->second.next = 0;
-        }
-        if (it->second.spot == spotId)
-        {
-            it = store.partyClaims.erase(it);
-            continue;
-        }
-        ++it;
-    }
-    std::erase_if(store.soloClaims, [&](const auto& item) { return item.second == spotId; });
+    // drops the whole claim, including a walk that had not arrived. The spot record is unchanged:
+    // remove and off set that themselves.
+    campClaims().releaseClaims(spotId);
 }
 
 void claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, const bool pending)
 {
-    if (charId == 0 || spotId == 0)
+    if (charId == 0 || spotId == 0 || !admitClaim(spotId))
     {
         return;
     }
-    auto& store = spotStore();
+    auto& claims = campClaims();
     if (!party)
     {
         // A party already holding a spot keeps it. A solo claim does not take that key.
-        if (const auto key = campKeyForParty(ownerPartyId(charId)); key != 0 && store.partyClaims.contains(key))
+        if (const auto key = campKeyForParty(ownerPartyId(charId)); key != 0 && claims.holds(CampClaims::Owner::party(key)))
         {
             return;
         }
-        store.soloClaims[charId] = spotId;
+        const auto owner = CampClaims::Owner::solo(charId);
+        if (pending)
+        {
+            claims.commit(owner, spotId);
+        }
+        else
+        {
+            claims.arrive(owner, spotId);
+        }
         return;
     }
     const auto key = campKeyForParty(ownerPartyId(charId));
@@ -1826,30 +1823,60 @@ void claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, c
     {
         return;
     }
-    store.partyClaims[key] = PartyClaim{ spotId, pending, 0 };
+    // The leader's own solo claim on this same spot would share it with the party.
+    // Drop that one claim so the spot stays one party or solos. A solo claim elsewhere stays.
+    // Other occupants still refuse the party claim, and then the solo claim stays.
+    const auto self     = CampClaims::Owner::solo(charId);
+    const auto owner    = CampClaims::Owner::party(key);
+    const bool soloHere = claims.standing(self) == spotId || claims.next(self) == spotId;
+    if (!claims.free(spotId, owner, soloHere ? charId : 0))
+    {
+        return;
+    }
+    if (soloHere)
+    {
+        claims.wipe(self);
+    }
+    if (pending)
+    {
+        claims.commit(owner, spotId);
+    }
+    else
+    {
+        claims.arrive(owner, spotId);
+    }
 }
 
 // The party keeps the spot it is standing on and holds nextId pending while it walks there.
 // No confirmed spot yet: nextId is the pending claim, the same as claimCampSpot(..., true).
-void claimNextSpot(const uint32 charId, const uint32 nextId)
+auto claimNextSpot(const uint32 charId, const uint32 nextId) -> bool
 {
-    if (charId == 0 || nextId == 0)
+    if (charId == 0 || nextId == 0 || !admitClaim(nextId))
     {
-        return;
+        return false;
     }
     const auto key = campKeyForParty(ownerPartyId(charId));
     if (key == 0)
     {
-        return;
+        return false;
     }
-    auto& store = spotStore();
-    auto& claim = store.partyClaims[key];
-    if (claim.spot != 0 && !claim.pending && claim.spot != nextId)
+    // The picker ignores the leader's own solo claim. Drop that claim when this walk takes the
+    // spot, and refuse when anyone else is already on it. A claim this party already holds is
+    // not refused: the walk is still theirs.
+    auto&       claims   = campClaims();
+    const auto  owner    = CampClaims::Owner::party(key);
+    const auto  self     = CampClaims::Owner::solo(charId);
+    const bool  soloHere = claims.standing(self) == nextId || claims.next(self) == nextId;
+    const bool  already  = claims.standing(owner) == nextId || claims.next(owner) == nextId;
+    if (!already && !claims.free(nextId, owner, soloHere ? charId : 0))
     {
-        claim.next = nextId;
-        return;
+        return false;
     }
-    claim = PartyClaim{ nextId, true, 0 };
+    if (soloHere)
+    {
+        claims.wipe(self);
+    }
+    return claims.dryMove(owner, nextId);
 }
 
 // The walk to the next spot was dropped. The pending claim goes. The spot underfoot stays.
@@ -1859,18 +1886,12 @@ void clearCampNext(const uint32 campKey)
     {
         return;
     }
-    auto& claims = spotStore().partyClaims;
-    const auto it = claims.find(campKey);
-    if (it == claims.end())
-    {
-        return;
-    }
-    it->second.next = 0;
+    campClaims().walkCut(CampClaims::Owner::party(campKey));
 }
 
 void releaseSoloSpot(const uint32 charId)
 {
-    spotStore().soloClaims.erase(charId);
+    campClaims().wipe(CampClaims::Owner::solo(charId));
 }
 
 void releaseCampClaim(const uint32 campKey)
@@ -1879,7 +1900,7 @@ void releaseCampClaim(const uint32 campKey)
     {
         return;
     }
-    spotStore().partyClaims.erase(campKey);
+    campClaims().wipe(CampClaims::Owner::party(campKey));
 }
 
 void releasePartyClaim(const uint32 partyId)
@@ -1904,9 +1925,15 @@ void releaseCampSpot(const uint32 charId)
 
 void sweepCampClaims(const std::unordered_set<uint32>& campKeys, const std::unordered_set<uint32>& solos)
 {
-    auto& store = spotStore();
-    std::erase_if(store.partyClaims, [&](const auto& item) { return !campKeys.contains(item.first); });
-    std::erase_if(store.soloClaims, [&](const auto& item) { return !solos.contains(item.first); });
+    campClaims().ownerGoneWhere([&](const CampClaims::Owner& owner)
+                                {
+                                    if (owner.kind == CampClaims::Owner::Kind::Party)
+                                    {
+                                        return !campKeys.contains(owner.id);
+                                    }
+                                    return !solos.contains(owner.id);
+                                });
+    campClaims().sweep();
 }
 
 auto campSpotFree(const uint32 spotId, const uint32 selfId, const bool party) -> bool
@@ -1915,13 +1942,10 @@ auto campSpotFree(const uint32 spotId, const uint32 selfId, const bool party) ->
     {
         return false;
     }
-    const auto selfKey = party ? campKeyForParty(ownerPartyId(selfId)) : 0;
-    const auto [solos, parties] = crowdOf(spotStore(), spotId, selfId, selfKey);
-    if (party)
-    {
-        return parties == 0 && solos == 0;
-    }
-    return parties == 0 && solos < 4;
+    // A camp key starts at 1, so a missing key excludes nobody. The leader's own solo claim
+    // does not hide the spot from the party that is about to take it.
+    const auto self = party ? CampClaims::Owner::party(campKeyForParty(ownerPartyId(selfId))) : CampClaims::Owner::solo(selfId);
+    return campClaims().free(spotId, self, party ? selfId : 0);
 }
 
 } // namespace bots
