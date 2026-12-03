@@ -577,6 +577,16 @@ void ensureSchema()
                          "PRIMARY KEY (spot_id)"
                          ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
     }
+    // One row. A GM change bumps rev. Every map process reloads marks when it moves. No IPC.
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("CREATE TABLE IF NOT EXISTS bot_camp_rev ("
+                         "id tinyint(3) unsigned NOT NULL, "
+                         "rev int(10) unsigned NOT NULL, "
+                         "PRIMARY KEY (id)"
+                         ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+        db::preparedStmt("INSERT INTO bot_camp_rev (id, rev) VALUES (1, 1) ON DUPLICATE KEY UPDATE id = id");
+    }
 }
 
 namespace

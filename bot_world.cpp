@@ -1690,10 +1690,41 @@ auto campSpotById(const uint32 id) -> std::optional<camps::Spot>
     {
         return std::nullopt;
     }
+    // A switched-off built spot does not answer. CAMP_SPOTS off ignores the off list,
+    // so those spots answer again and the built camps stay as they were at startup.
+    if (builtSpotOff(store.spots[it->second].id))
+    {
+        return std::nullopt;
+    }
     snapZone(store, store.spots[it->second].zone);
-    // A switched-off built spot still answers. The party already on it keeps the box.
-    // campSpotsForRow is what stops the next party from taking it.
     return store.spots[it->second];
+}
+
+void releaseUnresolvedCampClaims()
+{
+    auto&                  store = spotStore();
+    std::vector<uint32>    dead;
+    dead.reserve(store.partyClaims.size() + store.soloClaims.size());
+    for (const auto& claim : store.partyClaims)
+    {
+        if (claim.second.spot != 0 && !campSpotById(claim.second.spot))
+        {
+            dead.push_back(claim.second.spot);
+        }
+    }
+    for (const auto& claim : store.soloClaims)
+    {
+        if (claim.second != 0 && !campSpotById(claim.second))
+        {
+            dead.push_back(claim.second);
+        }
+    }
+    std::sort(dead.begin(), dead.end());
+    dead.erase(std::unique(dead.begin(), dead.end()), dead.end());
+    for (const auto spot : dead)
+    {
+        releaseClaimsOnSpot(spot);
+    }
 }
 
 auto campBuiltSpots() -> std::vector<camps::Spot>

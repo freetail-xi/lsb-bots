@@ -4166,12 +4166,13 @@ auto campBuiltSpots() -> std::vector<camps::Spot>; // every built spot, includin
 auto campSpotCrowd(uint32 spotId) -> int; // solos, plus pending and confirmed party claims, one per camp key
 void rememberCampSpot(camps::Spot spot);
 
-// bot_camp_cmd.cpp. Marks load once at startup and change in memory on the command that wrote them.
+// bot_camp_cmd.cpp. Loaded at startup. A command updates this process at once and bumps bot_camp_rev.
+// refreshCampMarks reloads from the DB when that counter moves, so other map processes catch up.
 void loadCampMarks();
+void refreshCampMarks();
 // Enabled marks in this zone whose band overlaps [lo, hi], as spots on `row`. Empty while CAMP_SPOTS is off.
 auto campMarkSpots(uint16 zone, uint16 row, uint8 lo, uint8 hi) -> std::vector<camps::Spot>;
-// The mark, including one that is switched off, so a party already standing there keeps its box.
-// Empty while CAMP_SPOTS is off, or when the id is not a mark.
+// An enabled mark. Empty while CAMP_SPOTS is off, when the mark is off or removed, or when the id is not a mark.
 auto campMarkByRuntime(uint32 runtimeId) -> std::optional<camps::Spot>;
 auto campMarkLabel(uint32 runtimeId) -> std::string; // the mark's name, or empty
 auto builtSpotOff(uint32 spotId) -> bool;            // a built spot a GM switched off. False while CAMP_SPOTS is off
@@ -4182,7 +4183,9 @@ auto botCampLines(const std::string& charName, uint16 zone, float x, float y, fl
 // A solo claim is keyed by the character. A solo claim does not replace a party claim.
 // Lookups never release one. sweepCampClaims does, once a tick, when that camp key's party
 // or that character is no longer in memory.
-// releaseClaimsOnSpot is the other release: a GM removed that spot, so every claim naming it goes.
+// releaseClaimsOnSpot is the other release: a GM removed or switched off that spot, so every claim naming it goes.
+// releaseUnresolvedCampClaims does the same for every claim whose spot campSpotById will not answer.
+void releaseUnresolvedCampClaims();
 // pending: taken at commit. Arrival confirms by claiming again with pending false.
 void claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = false);
 void releaseClaimsOnSpot(uint32 spotId); // pending or confirmed party claims, and solo claims, whose spot is this id
