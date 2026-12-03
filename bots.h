@@ -2762,7 +2762,8 @@ struct Bot
     uint8                       wageLevel{};     // main level then. A level change recomputes
     bool                        wageAfford{};    // the purse can already pay wagePrice
     timer::time_point           wageUntil{};     // that answer, cached so the shop table is not walked every tick. Cleared when the earmark is
-    timer::time_point           wageReadyUntil{}; // a full bag already passed wageSellState. The vendor walk waits out the stagger
+    timer::time_point           wageReadyUntil{}; // a full bag already passed wageSellReady. The vendor walk waits out one stagger
+    timer::time_point           wageAttemptAt{};  // when that ready answer asked the wage to start. One window, then the ordinary sell runs
     std::optional<BazaarTrip>   bazaar;          // a Jeuno sit, or a town-life sit; empty when not on one
     bool                        townBazaar{};    // this sit is a town-life mood, not the Jeuno trip
     bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list
@@ -3741,7 +3742,7 @@ auto leadsFieldParty(const CCharEntity* PChar) -> bool;
 auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 // One party line once the trip is running and the party exists.
 void sayCorePartyErrand(Bot& bot, CCharEntity* PChar, timer::time_point tick);
-void releaseShop(Bot& bot); // drop the trip. An early buy that spent nothing waits five minutes
+void releaseShop(Bot& bot, const char* why = nullptr); // drop the trip. why is the wage-on stop line. Off ignores it. An early buy that spent nothing waits five minutes
 auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>; // cheapest piece for each empty armour slot, if gil allows
 void settleCharge(Bot& bot, CCharEntity* PChar);                  // a zone reload that undid a shop charge does not keep the item
 auto shopGilBudget(CCharEntity* PChar) -> uint32; // gil one buy may spend, after SHOP_GIL_RESERVE and SHOP_GIL_SHARE
