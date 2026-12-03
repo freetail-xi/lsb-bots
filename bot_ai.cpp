@@ -3886,8 +3886,12 @@ auto pickCampSpot(CCharEntity* PChar, const uint16 row, const uint32 exceptId, c
             have = true;
         }
     }
-    const camps::Spot* best = nullptr;
-    float              dist = 0.0f;
+    // A GM mark is taken before any built spot at this band, even when the built spot is closer.
+    // A full mark falls through to the built spots. With no marks this is the nearest built spot.
+    const camps::Spot* bestGm    = nullptr;
+    const camps::Spot* bestBuilt = nullptr;
+    float              distGm    = 0.0f;
+    float              distBuilt = 0.0f;
     for (const auto& spot : spots)
     {
         if (spot.id == exceptId || !campSpotFree(spot.id, PChar->id, party))
@@ -3895,12 +3899,21 @@ auto pickCampSpot(CCharEntity* PChar, const uint16 row, const uint32 exceptId, c
             continue;
         }
         const float away = have ? distance(from, spot.center) : 0.0f;
-        if (best == nullptr || away < dist)
+        if (campSpotIsGm(spot.id))
         {
-            best = &spot;
-            dist = away;
+            if (bestGm == nullptr || away < distGm)
+            {
+                bestGm = &spot;
+                distGm = away;
+            }
+        }
+        else if (bestBuilt == nullptr || away < distBuilt)
+        {
+            bestBuilt = &spot;
+            distBuilt = away;
         }
     }
+    const camps::Spot* best = bestGm != nullptr ? bestGm : bestBuilt;
     // best points into spots, which dies with this function. Copy it out.
     if (best == nullptr)
     {
@@ -4452,8 +4465,15 @@ auto pickLiveSpot(const CCharEntity* PChar, CZone* PZone, const std::vector<camp
             from = approach->land;
         }
     }
-    bool  open     = false;
-    float bestAway = 0.0f;
+    // Marks with prey win before a built spot, even a closer one. A dry mark does not hide a
+    // built spot that has prey. dry is unchanged: some spot was free and none of those had prey.
+    bool                       open      = false;
+    float                      gmAway    = 0.0f;
+    float                      plainAway = 0.0f;
+    int                        gmLive    = 0;
+    int                        plainLive = 0;
+    std::optional<camps::Spot> gm;
+    std::optional<camps::Spot> plain;
     for (const auto& spot : built)
     {
         if (spot.id == exceptId || !campSpotFree(spot.id, PChar->id, party))
@@ -4474,12 +4494,31 @@ auto pickLiveSpot(const CCharEntity* PChar, CZone* PZone, const std::vector<camp
             continue;
         }
         const float away = from ? distance(*from, spot.center) : 0.0f;
-        if (!out.spot || away < bestAway)
+        if (campSpotIsGm(spot.id))
         {
-            out.spot = spot;
-            out.live = n;
-            bestAway = away;
+            if (!gm || away < gmAway)
+            {
+                gm      = spot;
+                gmLive  = n;
+                gmAway  = away;
+            }
         }
+        else if (!plain || away < plainAway)
+        {
+            plain     = spot;
+            plainLive = n;
+            plainAway = away;
+        }
+    }
+    if (gm)
+    {
+        out.spot = gm;
+        out.live = gmLive;
+    }
+    else if (plain)
+    {
+        out.spot = plain;
+        out.live = plainLive;
     }
     out.dry = open && !out.spot;
     return out;
@@ -8537,6 +8576,18 @@ void takeSoloSpot(Bot& bot, const camps::Spot& spot)
     claimCampSpot(bot.charId, spot.id, false);
 }
 
+// Built spots keep "zone spot N (K targets)". A GM mark uses the name the GM gave it.
+auto campSpotReport(const CCharEntity* PChar, const camps::Spot& spot) -> std::string
+{
+    const auto where = campZoneText(PChar, static_cast<xi::ZoneId>(spot.zone));
+    if (campSpotIsGm(spot.id))
+    {
+        const auto label = campMarkLabel(spot.id);
+        return fmt::format("{} ({})", label.empty() ? std::string("camp") : label, where);
+    }
+    return fmt::format("{} spot {} ({} targets)", where, static_cast<int>(spot.index) + 1, spot.targets);
+}
+
 void noteSoloCampArrival(Bot& bot, CCharEntity* PChar)
 {
     if (bot.campSpotId == 0 || bot.campSpotLogged == bot.campSpotId || PChar == nullptr)
@@ -8548,8 +8599,7 @@ void noteSoloCampArrival(Bot& bot, CCharEntity* PChar)
     {
         return;
     }
-    ShowInfoFmt("bots: {} camps at {} spot {} ({} targets)", bot.name, campZoneText(PChar, static_cast<xi::ZoneId>(spot->zone)),
-                static_cast<int>(spot->index) + 1, spot->targets);
+    ShowInfoFmt("bots: {} camps at {}", bot.name, campSpotReport(PChar, *spot));
     bot.campSpotLogged = bot.campSpotId;
     bot.home           = spot->center;
 }
@@ -11371,6 +11421,52 @@ auto helpKillItem(const Bot& bot, CCharEntity* PChar, CTreasurePool* PPool, cons
 
 void forgetCampHeld();
 
+// A removed mark no longer answers campSpotById. Anyone still naming it would keep the id, lose the
+// radius, and count the whole zone as prey, so the dry clock would never move them on.
+void dropRemovedCampSpot(const uint32 runtimeId)
+{
+    if (runtimeId == 0)
+    {
+        return;
+    }
+    releaseClaimsOnSpot(runtimeId);
+    if (gOnline != nullptr)
+    {
+        for (auto& bot : *gOnline)
+        {
+            if (bot.campSpotId == runtimeId)
+            {
+                bot.campSpotId     = 0;
+                bot.campSpotLogged = 0;
+            }
+            if (bot.campSpotNext == runtimeId)
+            {
+                bot.campSpotNext = 0;
+            }
+        }
+    }
+    for (auto& entry : tableStays)
+    {
+        if (entry.second.spotId == runtimeId)
+        {
+            entry.second.spotId     = 0;
+            entry.second.spotLogged = false;
+            entry.second.spotDry    = {};
+        }
+        if (entry.second.spotNext == runtimeId)
+        {
+            entry.second.spotNext = 0;
+        }
+    }
+    for (auto& entry : outings)
+    {
+        if (entry.second.spotId == runtimeId)
+        {
+            entry.second.spotId = 0;
+        }
+    }
+}
+
 void setLootBots(std::vector<Bot>& online)
 {
     gOnline      = &online;
@@ -13560,8 +13656,16 @@ auto inspect(const Bot& bot) -> std::vector<std::string>
     }
     if (const auto spot = spotId != 0 ? campSpotById(spotId) : std::nullopt)
     {
-        lines.push_back(fmt::format("Camp spot: {} spot {} ({} targets, radius {:.0f})", campZoneText(PChar, static_cast<xi::ZoneId>(spot->zone)),
-                                    static_cast<int>(spot->index) + 1, spot->targets, spot->radius));
+        if (campSpotIsGm(spot->id))
+        {
+            lines.push_back(fmt::format("Camp spot: {} ({}, radius {:.0f})", campMarkLabel(spot->id),
+                                        campZoneText(PChar, static_cast<xi::ZoneId>(spot->zone)), spot->radius));
+        }
+        else
+        {
+            lines.push_back(fmt::format("Camp spot: {} spot {} ({} targets, radius {:.0f})", campZoneText(PChar, static_cast<xi::ZoneId>(spot->zone)),
+                                        static_cast<int>(spot->index) + 1, spot->targets, spot->radius));
+        }
     }
     else
     {
@@ -18257,8 +18361,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                             moveCamp(PChar, spot->center);
                             if (!stay->spotLogged)
                             {
-                                ShowInfoFmt("bots: {} camps at {} spot {} ({} targets)", bot.name, campZoneText(PChar, PChar->getZone()),
-                                            static_cast<int>(spot->index) + 1, spot->targets);
+                                ShowInfoFmt("bots: {} camps at {}", bot.name, campSpotReport(PChar, *spot));
                                 stay->spotLogged = true;
                             }
                         }

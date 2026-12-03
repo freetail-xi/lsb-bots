@@ -8,6 +8,8 @@
 #include "bots.h"
 #include "bot_route.h"
 
+#include "map/lua/lua_base_entity.h"
+
 #include "common/database.h"
 #include "common/logging.h"
 #include "common/scheduler/scheduler.h"
@@ -1078,6 +1080,7 @@ class BotModule : public CPPModule
         bots::loadShopData();
         bots::warmFootReach();
         bots::buildCampSpots();
+        bots::loadCampMarks();
 
         // SG: the server module player_linkshell.lua asks this so a pool bot is not given the players' pearl.
         lua.set_function("BotsIsPoolChar",
@@ -1102,6 +1105,18 @@ class BotModule : public CPPModule
                          [this](const sol::optional<uint32> count)
                          {
                              return sol::as_table(rotate(count.value_or(0)));
+                         });
+        // !botcamp. The character name is all this keeps. The account is not read.
+        lua.set_function("BotsCamp",
+                         [](CLuaBaseEntity* player, const sol::optional<std::string>& line)
+                         {
+                             if (player == nullptr || player->GetBaseEntity() == nullptr || player->GetBaseEntity()->objtype != TYPE_PC)
+                             {
+                                 return sol::as_table(std::vector<std::string>{ "!botcamp needs a character." });
+                             }
+                             auto* PChar = static_cast<CCharEntity*>(player->GetBaseEntity());
+                             return sol::as_table(bots::botCampLines(PChar->getName(), static_cast<uint16>(PChar->getZone()),
+                                                                     PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z, line.value_or("")));
                          });
 
         ShowInfoFmt("bots: map {} serves {} zones, owns bots in {} of them", split.port, split.zones, split.botZones);
