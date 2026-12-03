@@ -10366,8 +10366,14 @@ void rememberPreySkip(const uint32 charId, const uint32 mobId, const timer::time
 // is already hitting this bot stays. The caller drops the focus so the next look picks another.
 auto dropStuckPrey(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick) -> bool
 {
+    // Not stuck: the mob is on this bot or its pet, the bot already claimed it, or it is kneeling for MP mid-fight.
+    const auto* PMobTarget = PTarget->GetBattleTarget();
+    const bool  onUs       = PMobTarget == PChar || (PChar != nullptr && PChar->PPet != nullptr && PMobTarget == PChar->PPet);
+    const auto* PMob       = dynamic_cast<CMobEntity*>(PTarget);
+    const bool  ours       = PChar != nullptr && PMob != nullptr && PMob->m_OwnerID.isSet() && PMob->m_OwnerID.UniqueNo == PChar->id;
+    const bool  resting    = PChar != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
     if (PChar == nullptr || PTarget == nullptr || PChar->PParty != nullptr || bot.orderedFocus != 0 || bot.helpMob != 0 || bot.focusTarget != PTarget->id ||
-        PTarget->GetBattleTarget() == PChar)
+        onUs || ours || resting)
     {
         gPreyApproach.erase(PChar != nullptr ? PChar->id : 0);
         return false;
@@ -19379,6 +19385,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // so the hunt later in this tick can take a different one.
     if (PTarget != nullptr && dropStuckPrey(bot, PChar, PTarget, tick))
     {
+        // Leave the fight too: an engage left on the skipped mob would pull the next walk back to it.
+        if (PChar->PAI != nullptr && PChar->PAI->IsEngaged() && PChar->GetBattleTarget() == PTarget)
+        {
+            sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
+        }
         bot.focusTarget = 0;
         PTarget         = nullptr;
     }
