@@ -716,7 +716,7 @@ auto loadPool() -> std::vector<PoolEntry>
             });
         }
     };
-    if (settings::get<bool>("bots.JOB_CHANGE") || freshStartOn())
+    if (settingOr<bool>("bots.JOB_CHANGE", true) || freshStartOn())
     {
         auto rset = ([&]
         {
@@ -1267,7 +1267,7 @@ auto localOnlineCap() -> uint32
 
     const auto emptyCap = settingOr<uint32>("bots.EMPTY_MAX_ONLINE", 0);
     const bool useEmpty = gEmptyHold && emptyCap > 0;
-    const auto cap      = useEmpty ? emptyCap : settings::get<uint32>("bots.MAX_ONLINE");
+    const auto cap      = useEmpty ? emptyCap : settingOr<uint32>("bots.MAX_ONLINE", 36);
     if (!split_ || allCount_ == 0)
     {
         noteCapSwitch(useEmpty, cap);

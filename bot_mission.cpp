@@ -7718,7 +7718,7 @@ auto needPiece(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
 // canChangeJob refuses for a party, a fight, or being out of town. That clears on its own. It is not an hour block.
 auto jobChangeWaits(Bot& bot, CCharEntity* PChar) -> bool
 {
-    if (!settings::get<bool>("bots.JOB_CHANGE") || PChar == nullptr)
+    if (!settingOr<bool>("bots.JOB_CHANGE", true) || PChar == nullptr)
     {
         return false;
     }
@@ -8001,7 +8001,7 @@ auto meritsShort(Bot& bot, CCharEntity* PChar, const uint8 number, const uint8 n
     if (bot.goalSteer)
     {
         bot.goalLeveling     = true;
-        const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+        const auto soloBelow = settingOr<uint32>("bots.SOLO_BELOW", 10);
         const auto job       = static_cast<uint8>(PChar->GetMJob());
         const auto jobLevel  = job < MAX_JOBTYPE ? PChar->jobs.job[job] : static_cast<uint8>(0);
         bot.goalSeek         = soloBelow > 0 && static_cast<uint32>(jobLevel) >= soloBelow;

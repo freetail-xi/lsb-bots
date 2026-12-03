@@ -299,7 +299,7 @@ void syncSessionLinkshells(CCharEntity* PChar, const bool force)
 
 void ensureLinkshell()
 {
-    const auto wanderers = settings::get<std::string>("bots.LINKSHELL");
+    const auto wanderers = settingOr<std::string>("bots.LINKSHELL", std::string("Wanderers"));
     shellId              = openShell(wanderers, kColor);
     if (lettersOnly(wanderers))
     {
@@ -457,7 +457,7 @@ void linkshellUpkeep(Bot& bot, sol::state& lua, const timer::time_point tick)
         return;
     }
 
-    const auto wanderers = settings::get<std::string>("bots.LINKSHELL");
+    const auto wanderers = settingOr<std::string>("bots.LINKSHELL", std::string("Wanderers"));
     // Same read order as the old named getters: Keystone, Yamato, Famiglia, Harem.
     std::array<std::string, 5> shellName;
     std::array<bool, 5>        wantCohort{};

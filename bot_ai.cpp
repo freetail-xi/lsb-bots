@@ -4194,12 +4194,12 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Pla
 
 auto campTableOn() -> bool
 {
-    return settings::get<bool>("bots.CAMP_TABLE");
+    return settingOr<bool>("bots.CAMP_TABLE", true);
 }
 
 auto moveEvery() -> timer::duration
 {
-    const auto seconds = settings::get<uint32>("bots.CAMP_MOVE_CHECK_SECONDS");
+    const auto seconds = settingOr<uint32>("bots.CAMP_MOVE_CHECK_SECONDS", 60);
     return std::chrono::seconds(seconds == 0 ? 60 : seconds);
 }
 
@@ -5788,7 +5788,7 @@ auto startGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick, con
     {
         return false;
     }
-    if (!asked && xirand::GetRandomNumber<uint32>(100) >= settings::get<uint32>("bots.GATHER_CHANCE"))
+    if (!asked && xirand::GetRandomNumber<uint32>(100) >= settingOr<uint32>("bots.GATHER_CHANCE", 15))
     {
         return false;
     }
@@ -5990,7 +5990,7 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
 auto activitiesOn() -> bool
 {
     struct Tag;
-    return tickMemo<Tag, bool>([] { return settings::get<bool>("bots.ACTIVITIES"); });
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.ACTIVITIES", true); });
 }
 
 // No party, not recruiting, not heading out with one, not a citizen. The census counts these even mid-event.
@@ -7108,7 +7108,7 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
     tickprof::Span spot(tickprof::Part::Spot);
     const int lo = level + loGap;
     const int hi = level + hiGap;
-    const float leeway = std::max(15.0f, static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY")));
+    const float leeway = std::max(15.0f, static_cast<float>(settingOr<uint32>("bots.PLAYER_LEEWAY", 40)));
     std::map<xi::ZoneId, std::vector<position_t>> byZone;
     for (const auto& spawn : farmSpawns(itemId))
     {
@@ -7182,7 +7182,7 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
 
 auto farmLength() -> timer::duration
 {
-    const auto minutes = settings::get<uint32>("bots.FARM_MINUTES");
+    const auto minutes = settingOr<uint32>("bots.FARM_MINUTES", 30);
     return std::chrono::minutes(minutes == 0 ? 30 : minutes);
 }
 
@@ -7726,7 +7726,7 @@ auto soloOutsideGather(const Bot& bot, const CCharEntity* PChar, const xi::ZoneI
     {
         return false;
     }
-    if (!settings::get<bool>("bots.BOT_PARTIES") || PChar == nullptr)
+    if (!settingOr<bool>("bots.BOT_PARTIES", true) || PChar == nullptr)
     {
         return false;
     }
@@ -20071,7 +20071,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
 
         // GATHERING false: the flag is read and both branches are skipped, and hunt, seek, and wander are unchanged.
-        const bool gatheringOn = settings::get<bool>("bots.GATHERING");
+        const bool gatheringOn = settingOr<bool>("bots.GATHERING", false);
         // A player's "stay" on a bot that is not piloted must not freeze the solo hunt. That bot
         // still fishes, seeks, and wanders once it is alone. Only a pilot's stay holds it here.
         const bool holdStay = pilotHoldsStay(bot);
@@ -20092,7 +20092,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             return;
         }
-        if (settings::get<bool>("bots.HUNT"))
+        if (settingOr<bool>("bots.HUNT", true))
         {
             const bool looked = tick >= bot.nextHunt;
             if (auto* PPrey = huntTarget(bot, PChar, tick))
@@ -20358,7 +20358,7 @@ auto pilotGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> 
         }
         return nullptr;
     }
-    if (!settings::get<bool>("bots.GATHERING"))
+    if (!settingOr<bool>("bots.GATHERING", false))
     {
         return "gathering is off";
     }

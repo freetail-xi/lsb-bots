@@ -46,8 +46,6 @@ constexpr auto kRoomWait   = std::chrono::seconds(10); // kick is in flight; the
 constexpr auto kEraProbe   = std::chrono::minutes(1);  // zones not on this map: don't compile the probe every tick
 constexpr int  kEraGiveUp  = 5;                        // then log the skip and stop
 constexpr int  kLevelCap   = 75;
-constexpr uint16 kJeunoLo  = 243;
-constexpr uint16 kJeunoHi  = 246;
 
 struct Ask
 {

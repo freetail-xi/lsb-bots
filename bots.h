@@ -100,7 +100,7 @@ auto settingTickMap() -> HashMap<std::string, SettingSlot<T>>&
 }
 
 // A bots.* setting, or def when the key is missing from settings/bots.lua. settings::get returns 0 for a
-// missing key, which for a wait or a range silently means "no wait". Use this for the newer keys.
+// missing key, which for a wait or a range silently means "no wait". def is the value in settings/bots.lua.example.
 // During the module tick a present key is kept, so a thousand bots do not hash the same key again.
 // A missing key is not stored: the caller that asked gets its own def, and a later caller with another def does too.
 template <typename T>
@@ -163,14 +163,14 @@ inline auto quietZonesOn() -> bool
 inline auto playerLeeway() -> uint32
 {
     struct Tag;
-    return tickMemo<Tag, uint32>([] { return settings::get<uint32>("bots.PLAYER_LEEWAY"); });
+    return tickMemo<Tag, uint32>([] { return settingOr<uint32>("bots.PLAYER_LEEWAY", 40); });
 }
 
 // Bots under this level hunt and travel as solos. 0 leaves that rule off. Read once a tick.
 inline auto soloBelowLevel() -> uint32
 {
     struct Tag;
-    return tickMemo<Tag, uint32>([] { return settings::get<uint32>("bots.SOLO_BELOW"); });
+    return tickMemo<Tag, uint32>([] { return settingOr<uint32>("bots.SOLO_BELOW", 10); });
 }
 
 // The solo floor parties already use: SOLO_BELOW, and never under 10. 0 leaves the rule off.
@@ -178,7 +178,7 @@ inline auto soloBandLevel() -> uint32
 {
     struct Tag;
     return tickMemo<Tag, uint32>([] {
-        const auto below = settings::get<uint32>("bots.SOLO_BELOW");
+        const auto below = settingOr<uint32>("bots.SOLO_BELOW", 10);
         if (below == 0)
         {
             return 0u;
@@ -1610,7 +1610,7 @@ inline auto catchUpOn() -> bool
     {
         return false;
     }
-    return settings::get<bool>("bots.CATCH_UP");
+    return settingOr<bool>("bots.CATCH_UP", true);
 }
 
 // Mission trips and the hourglass crossing walk zone lines. false keeps travel(). Needs MISSIONS.
@@ -2351,8 +2351,6 @@ struct MissionTrip
     bool              looked{};
     bool              registered{}; // 0x05C has been sent for this entrance menu
     bool              bcnmLogged{}; // the win or loss line for this entry has been printed
-    bool              acceptLogged{};
-    bool              completeLogged{};
     bool              farmNoted{};
     bool              rank{};          // crystal donation, not a mission step
     bool              yieldLogged{};   // the paused line for this trip has been printed
@@ -3391,22 +3389,17 @@ struct CohortRow
     const char* title{};
     const char* census{};
     bool        on{};
-    uint32      online{};
     std::string shell;
-    std::string home;
     uint16      color{};
-    const char* voice{};
-    bool        stayUp{};
-    bool        japanese{};
 };
 
 inline auto cohortRows() -> std::array<CohortRow, 4>
 {
     return { {
-        { 1, "keystone", "Keystone", "key bots", keyBotsOn(), keyBotsOnline(), keyLinkshell(), cohortHomeName(1), cohortColor(1), nullptr, false, false },
-        { 2, "yamato", "Yamato", "jp bots", jpBotsOn(), jpBotsOnline(), jpLinkshell(), cohortHomeName(2), cohortColor(2), kJpVoice, true, true },
-        { 3, "famiglia", "Famiglia", "famiglia bots", windyBotsOn(), windyBotsOnline(), windyLinkshell(), cohortHomeName(3), cohortColor(3), kWindyVoice, true, false },
-        { 4, "harem", "Vanadiel's Harem", "harem bots", haremOn(), haremOnline(), haremLinkshell(), cohortHomeName(4), cohortColor(4), kHaremVoice, false, false },
+        { 1, "keystone", "Keystone", "key bots", keyBotsOn(), keyLinkshell(), cohortColor(1) },
+        { 2, "yamato", "Yamato", "jp bots", jpBotsOn(), jpLinkshell(), cohortColor(2) },
+        { 3, "famiglia", "Famiglia", "famiglia bots", windyBotsOn(), windyLinkshell(), cohortColor(3) },
+        { 4, "harem", "Vanadiel's Harem", "harem bots", haremOn(), haremLinkshell(), cohortColor(4) },
     } };
 }
 
@@ -3493,7 +3486,7 @@ inline auto loginSettled(const Bot& bot) -> bool
     {
         return false;
     }
-    if (settings::get<bool>("bots.JOB_CHANGE") && !bot.jobSeenLogin)
+    if (settingOr<bool>("bots.JOB_CHANGE", true) && !bot.jobSeenLogin)
     {
         return false;
     }

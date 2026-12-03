@@ -757,8 +757,8 @@ void worker()
             std::string answer = "NONE";
             try
             {
-                const auto result  = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), request.body,
-                                              std::max(5, settings::get<int32>("bots.LLM_TIMEOUT")));
+                const auto result  = httpPost(settingOr<std::string>("bots.LLM_URL", std::string("http://127.0.0.1:8085/v1/chat/completions")), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), request.body,
+                                              std::max(5, settingOr<int32>("bots.LLM_TIMEOUT", 30)));
                 const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), false) : std::nullopt;
                 if (content && !content->empty())
                 {
@@ -783,8 +783,8 @@ void worker()
             for (int attempt = 0; attempt < tries; ++attempt)
             {
                 const auto posted  = attempt == 0 ? request.body : withNaturalJapanese(request.body);
-                const auto result  = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), posted,
-                                              std::max(5, settings::get<int32>("bots.LLM_TIMEOUT")));
+                const auto result  = httpPost(settingOr<std::string>("bots.LLM_URL", std::string("http://127.0.0.1:8085/v1/chat/completions")), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), posted,
+                                              std::max(5, settingOr<int32>("bots.LLM_TIMEOUT", 30)));
                 const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), request.japanese) : std::nullopt;
                 if (!content)
                 {
@@ -792,7 +792,7 @@ void worker()
                     if (timer::now() - lastWarning > std::chrono::minutes(1))
                     {
                         lastWarning = timer::now();
-                        ShowWarningFmt("bots: no reply from the chat model at {} (HTTP {}): {}", settings::get<std::string>("bots.LLM_URL"), result.status,
+                        ShowWarningFmt("bots: no reply from the chat model at {} (HTTP {}): {}", settingOr<std::string>("bots.LLM_URL", std::string("http://127.0.0.1:8085/v1/chat/completions")), result.status,
                                        result.body.substr(0, 300));
                     }
                     break;
@@ -1501,7 +1501,7 @@ auto request(const Bot& bot, const uint8 kind, const std::string& to, const bool
              const uint32 stamp = 0, const uint32 cancelStamp = 0, const uint8 jpSituation = 0) -> bool
 {
     // greet() reaches here without its own check. With chat off, nothing is queued and no worker starts.
-    if (!settings::get<bool>("bots.CHAT_ENABLED"))
+    if (!settingOr<bool>("bots.CHAT_ENABLED", true))
     {
         return false;
     }
@@ -1549,7 +1549,7 @@ auto request(const Bot& bot, const uint8 kind, const std::string& to, const bool
     }
     if (modelName.empty())
     {
-        modelName = settings::get<std::string>("bots.LLM_MODEL");
+        modelName = settingOr<std::string>("bots.LLM_MODEL", std::string{});
     }
     std::string model;
     if (!modelName.empty())
@@ -1558,7 +1558,7 @@ auto request(const Bot& bot, const uint8 kind, const std::string& to, const bool
     }
 
     const auto body = fmt::format(R"({{{}"messages":[{}],"max_tokens":{},"temperature":0.8,"top_p":0.9,"min_p":0.05,"presence_penalty":0.3}})", model, messages,
-                                  48 + std::max(0, settings::get<int32>("bots.LLM_THINK_TOKENS")));
+                                  48 + std::max(0, settingOr<int32>("bots.LLM_THINK_TOKENS", 0)));
 
     std::lock_guard lock(shared.mutex);
     const bool replacing = cancelStamp != 0 && std::ranges::any_of(shared.requests, [&](const Request& pending) { return pending.stamp == cancelStamp; });
@@ -1667,7 +1667,7 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
     // partyShout keeps nextChatter. This only limits lines the model wrote.
     if (isShout(reply.kind) && !reply.canned)
     {
-        const auto minutes = settings::get<uint32>("bots.CHAT_SHOUT_MINUTES");
+        const auto minutes = settingOr<uint32>("bots.CHAT_SHOUT_MINUTES", 10);
         if (minutes > 0)
         {
             const auto now = timer::now();
@@ -1900,7 +1900,7 @@ auto invitesRefused(const uint32 charId) -> bool
 
 void startChat()
 {
-    if (settings::get<bool>("bots.CHAT_ENABLED"))
+    if (settingOr<bool>("bots.CHAT_ENABLED", true))
     {
         ensureWorker();
     }
@@ -2135,7 +2135,7 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
     // The Sages read the players' linkshell and their tells first, so HH does not answer a tell to a Sage.
     noteSageChat(online);
     noteHuntChat(online);
-    if (!settings::get<bool>("bots.CHAT_ENABLED"))
+    if (!settingOr<bool>("bots.CHAT_ENABLED", true))
     {
         for (auto& bot : online)
         {
@@ -3710,13 +3710,13 @@ auto partyShout(const CCharEntity* PChar) -> std::string
 // and bots without a party shouting for one where real players can hear.
 void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, const timer::time_point tick)
 {
-    if (!settings::get<bool>("bots.CHAT_ENABLED"))
+    if (!settingOr<bool>("bots.CHAT_ENABLED", true))
     {
         return;
     }
 
-    const auto partyMinutes = settings::get<uint32>("bots.CHAT_PARTY_MINUTES");
-    const auto shoutMinutes = settings::get<uint32>("bots.CHAT_SHOUT_MINUTES");
+    const auto partyMinutes = settingOr<uint32>("bots.CHAT_PARTY_MINUTES", 4);
+    const auto shoutMinutes = settingOr<uint32>("bots.CHAT_SHOUT_MINUTES", 10);
     const auto jitter       = [](const uint32 minutes)
     {
         return std::chrono::seconds(xirand::GetRandomNumber<uint32>(minutes * 30, minutes * 90 + 1));
@@ -3796,7 +3796,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
         {
             continue;
         }
-        if (const auto lsMinutes = settings::get<uint32>("bots.CHAT_LINKSHELL_MINUTES"); lsMinutes > 0 && tick >= nextShell[shell.cohort])
+        if (const auto lsMinutes = settingOr<uint32>("bots.CHAT_LINKSHELL_MINUTES", 6); lsMinutes > 0 && tick >= nextShell[shell.cohort])
         {
             if (nextShell[shell.cohort] != timer::time_point{} && cohortHasPlayers(shell.cohort))
             {
@@ -4261,7 +4261,7 @@ void replyJpOnly(const Bot& bot, const uint8 kind, const std::string& to)
 
 auto askHuntParse(const Bot& bot, const std::string& line) -> uint32
 {
-    if (!settings::get<bool>("bots.CHAT_ENABLED") || settings::get<std::string>("bots.LLM_URL").empty() || line.empty())
+    if (!settingOr<bool>("bots.CHAT_ENABLED", true) || settingOr<std::string>("bots.LLM_URL", std::string("http://127.0.0.1:8085/v1/chat/completions")).empty() || line.empty())
     {
         return 0;
     }
@@ -4275,7 +4275,7 @@ auto askHuntParse(const Bot& bot, const std::string& line) -> uint32
     }
     const auto system = "The player said a line. If they are asking for help killing a monster, reply with only that monster's name. Otherwise reply NONE. No other words.";
     std::string model;
-    if (const auto modelName = settings::get<std::string>("bots.LLM_MODEL"); !modelName.empty())
+    if (const auto modelName = settingOr<std::string>("bots.LLM_MODEL", std::string{}); !modelName.empty())
     {
         model = fmt::format(R"("model":"{}",)", jsonEscape(modelName));
     }
