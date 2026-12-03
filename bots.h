@@ -4210,6 +4210,8 @@ void deliverChat(std::vector<Bot>& online, PacketSystem& packets);
 void pollPanelChat(std::vector<Bot>& online, PacketSystem& packets);
 // One poll of bot_panel_gm. No query while PANEL_GM is off. The line goes through CCommandHandler::call.
 void pollPanelGm();
+// pushPacket during the panel command. A freed address reused for the reply is not an old packet.
+void notePanelPush(CCharEntity* PChar, const CBasicPacket* packet);
 auto sendPanelLine(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& text) -> bool;
 // True when deliverChat will send a line for this bot in the same tick. Chat packets are 200 ms apart.
 auto chatReplyDue(uint32 charId) -> bool;

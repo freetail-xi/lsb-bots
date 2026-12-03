@@ -828,17 +828,18 @@ auto startHelp(std::vector<Bot>& online, CCharEntity* player, const uint8 kind, 
     }
 }
 
-auto tryModel(const Bot& bot, CCharEntity* player, const uint8 kind, const std::string& text, const std::string& folded, const std::vector<uint32>& heard) -> void
+// True when a model question was queued. A repeat inside the quiet window, or a full queue, is false.
+auto tryModel(const Bot& bot, CCharEntity* player, const uint8 kind, const std::string& text, const std::string& folded, const std::vector<uint32>& heard) -> bool
 {
     if (player == nullptr || !helpIntent(folded) || notAHunt(folded))
     {
-        return;
+        return false;
     }
     const auto key = fmt::format("{}:{}", player->id, folded);
     const auto now = timer::now();
     if (const auto it = gAskedModel.find(key); it != gAskedModel.end() && now < it->second)
     {
-        return;
+        return false;
     }
     if (gAskedModel.size() > 64)
     {
@@ -847,7 +848,7 @@ auto tryModel(const Bot& bot, CCharEntity* player, const uint8 kind, const std::
     const auto stamp = askHuntParse(bot, text);
     if (stamp == 0)
     {
-        return;
+        return false;
     }
     gAskedModel[key] = now + std::chrono::minutes(10);
     Pending pending;
@@ -858,6 +859,7 @@ auto tryModel(const Bot& bot, CCharEntity* player, const uint8 kind, const std::
     pending.line       = text;
     pending.heard      = heard;
     gPending.emplace(stamp, std::move(pending));
+    return true;
 }
 
 auto withCaller(const CCharEntity* who, const CCharEntity* caller) -> bool
@@ -1407,11 +1409,19 @@ void noteHuntChat(std::vector<Bot>& online)
             taken.push_back(key);
             continue;
         }
-        if (helpIntent(folded) && !notAHunt(folded) && !row.heard.empty())
+        // A request with no parsed target may still be a hunt the model can name. Party chat is
+        // also parsed by planOrder, so the line is taken after the model ask and is not answered twice.
+        // An attack plea ("help me kill it") is not a request and does not open that ask.
+        if (orderHelpRequest(folded) && helpIntent(folded) && !notAHunt(folded) && !row.heard.empty())
         {
             if (const auto bot = std::ranges::find(online, row.heard.front(), &Bot::charId); bot != online.end())
             {
-                tryModel(*bot, player, row.kind, row.text, folded, row.heard);
+                // Party chat is parsed again by planOrder. Take the line only once the model
+                // was actually asked, so a full queue does not swallow it with no reply.
+                if (tryModel(*bot, player, row.kind, row.text, folded, row.heard) && isPartyKind(row.kind))
+                {
+                    taken.push_back(key);
+                }
             }
         }
     }
