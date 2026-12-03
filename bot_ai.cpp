@@ -17378,6 +17378,15 @@ auto fleeOvermatch(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleE
     {
         return false;
     }
+    // Only in the field: a battlefield, a mission or an hourglass fight is fought where it stands.
+    {
+        const auto type = static_cast<uint16>(PChar->loc.zone->GetTypeMask());
+        const bool field = (type & (static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon))) != 0;
+        if (!field || PChar->PBattlefield != nullptr || bot.mission.has_value() || bot.hourglass.has_value())
+        {
+            return false;
+        }
+    }
     // The swing target can be a fair mob while a much higher one is already on the hate list.
     CMobEntity* worst = nullptr;
     int         gap   = 0;
@@ -17431,10 +17440,17 @@ auto fleeOvermatch(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleE
             break;
         }
     }
-    // This mob already had its one attempt. Fight it.
+    // This mob already had its one attempt. Fight it. Mob ids come back on a respawn, so a spent attempt
+    // older than five minutes is a new spawn and gets its own attempt.
     if (attempt != nullptr && attempt->spent)
     {
-        return false;
+        if (tick - attempt->started < std::chrono::minutes(5))
+        {
+            return false;
+        }
+        attempt->spent   = false;
+        attempt->started = tick;
+        attempt->from    = PChar->loc.p;
     }
     if (attempt == nullptr)
     {
@@ -17485,6 +17501,11 @@ auto fleeOvermatch(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleE
     if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
     {
         sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
+    }
+    // Kneeling: stand up first, or the bot takes hits in place.
+    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing))
+    {
+        setResting(bot, packets, false);
     }
     if (bot.focusTarget == worst->id || (PTarget != nullptr && bot.focusTarget == PTarget->id))
     {
@@ -20142,7 +20163,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // outside a party fight, the way it did before the solo bar.
     const auto zoneType = PChar->loc.zone != nullptr ? static_cast<uint16>(PChar->loc.zone->GetTypeMask()) : static_cast<uint16>(0);
     const bool field = (zoneType & (static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon))) != 0;
-    const bool dropForRest = (PChar->PParty == nullptr && field && !huntBarReady(PChar)) ||
+    // A call for help or a hunt-help fight is the caller's mob, not this bot's hunt: never dropped here.
+    const bool helping     = bot.helpMob != 0 || huntHelpActive(bot.charId);
+    const bool dropForRest = (PChar->PParty == nullptr && field && !helping && !huntBarReady(PChar)) ||
                              (PChar->PParty != nullptr && spelllessMelee(PChar) && PChar->GetHPP() < kRestHPP);
     if (PTarget != nullptr && dropForRest && !orderedAttack && PChar->PAI != nullptr && !PChar->PAI->IsEngaged() &&
         PTarget->GetBattleTarget() != PChar && bot.focusTarget == PTarget->id && !partyFight(PChar, PTarget))
