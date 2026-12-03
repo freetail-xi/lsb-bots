@@ -3836,10 +3836,13 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
                 return true;
             }
             // Not the door, and not Regine. menuTalked is the talk retry, so a stale one must not end this.
-            if (trip.regineMissing == timer::time_point{})
+            // Only an unbroken run of misses counts: a miss earlier in the trip (then a walk, a door wait, or
+            // Regine found) starts the 10 s over.
+            if (trip.regineMissing == timer::time_point{} || tick - trip.regineMissSeen > std::chrono::seconds(2))
             {
                 trip.regineMissing = tick;
             }
+            trip.regineMissSeen = tick;
             if (tick >= trip.regineMissing + std::chrono::seconds(10))
             {
                 noteRegine(bot, 10, "give up", -1, -1, PNpc->id, dist);
