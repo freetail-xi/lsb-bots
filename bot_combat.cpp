@@ -4310,7 +4310,9 @@ auto cureUnanswered(const CCharEntity* PChar) -> bool
     // Asks are renewed every tick while they are still waiting. A fight, zero TP, or a healer
     // who has been gone stops them. The old since would already be past 20s when the wait
     // resumes, and they would kneel on the first tick. A gap inside kAskLasts keeps the clock.
-    if (!askedForCure(PChar->id, timer::now()))
+    // A short gap (act() busy, trailing the leader) keeps the clock. Only an ask that has really stopped
+    // for 30 s ends it: kAskLasts alone reset the 20 s wait over and over, and the bot never knelt.
+    if (const auto asked = cureAsks.find(PChar->id); asked == cureAsks.end() || timer::now() - asked->second > std::chrono::seconds(30))
     {
         cureWaits.erase(PChar->id);
         return false;
