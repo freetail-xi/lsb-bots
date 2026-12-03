@@ -7908,7 +7908,7 @@ auto adjustedWeights(Bot& bot, CCharEntity* PChar) -> ActivityWeights
     {
         weights.auction = 0;
     }
-    // A player-book listing costs a fee up front. M1RV: broke bots (0-115 gil) took the trips and all failed on the fee.
+    // A player-book listing costs a fee up front. On the test server, broke bots (0-115 gil) took the trips and all failed on the fee.
     // A storehouse deposit pays the bot and charges nothing, so that floor does not apply.
     else if (auctionChargesFee())
     {
