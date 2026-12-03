@@ -80,7 +80,9 @@ constexpr uint16 kScrollBase = 4608; // spell id + this is the scroll. Cure is 1
 constexpr uint16 kBronzeCap  = 12448;
 constexpr uint16 kBronzeBody = 12576; // bronze harness
 constexpr uint16 kBronzeFeet = 12992; // solea
-constexpr auto   kWageSlot   = 30u;   // seconds. A bot starts a wage trip only in its own second of this window
+constexpr auto   kWageSlot      = 30u; // seconds. A bot starts a wage trip only in its own second of this window
+constexpr uint32 kWageNearShare = 10;  // same zone: the surplus must be at least a tenth of the price
+constexpr uint32 kWageFarShare  = 4;   // another zone: at least a quarter. One junk drop is not a city trip
 
 std::unordered_set<uint32> gWageSellers;
 
@@ -1278,12 +1280,17 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     // A wage sell keeps going through the surplus pile. The earmark is noted once the purse covers the
     // piece, and the buy is the next trip. A core-scroll sell without the wage stops at that figure.
     // The next buy may spend that figure. A direct buy at or above 1000 gil keeps the share.
+    // GIL_WAGE off never sets wage, so the earmark is refreshed every time, as before.
     if (trip.fundGil != 0 && gilAboveFloor(PChar) >= trip.fundGil)
     {
         const bool same = trip.fundItem != 0 && static_cast<uint8>(PChar->GetMJob()) == trip.fundJob && PChar->GetMLevel() == trip.fundLevel;
-        if (same && bot.coreFundItem != trip.fundItem)
+        // A wage trip notes the earmark once. Later stacks must not push the 30 minute clock.
+        // A different amount, or any non-wage sell, still refreshes it: fundMet compares the figures.
+        const bool skip = trip.wage && trip.fundNoted && bot.coreFundItem == trip.fundItem && bot.coreFund == trip.fundGil;
+        if (same && !skip)
         {
             noteCoreFund(bot, PChar, trip.fundItem, trip.fundGil, false);
+            trip.fundNoted = true;
         }
         else if (!same)
         {
@@ -1556,7 +1563,10 @@ void noteShopStop(Bot& bot, const char* why)
     {
         if (bot.shop->sold > 0 || bot.shop->earned > 0)
         {
-            ShowInfoFmt("bots: {} sells {} items for {} gil at {}", bot.name, bot.shop->sold, bot.shop->earned, prettyName(bot.shop->npcName));
+            // An early stop keeps its reason. A sell that finishes calls releaseShop, which has no reason.
+            const char* reason = why != nullptr && why[0] != '\0' ? why : "stopped";
+            ShowInfoFmt("bots: {} sells {} items for {} gil at {} ({})", bot.name, bot.shop->sold, bot.shop->earned,
+                        prettyName(bot.shop->npcName), reason);
         }
         else
         {
@@ -3279,6 +3289,51 @@ void stretchForeignTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     bot.shop->until = tick + std::chrono::minutes(90);
 }
 
+// Gil an NPC would pay for everything this sell would give up. Base price is the vendor figure
+// within a couple of percent (fame rank moves it by about 2.5).
+auto surplusValue(const Bot& bot, CCharEntity* PChar) -> uint32
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
+    if (PBag == nullptr)
+    {
+        return 0;
+    }
+    uint64 sum = 0;
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* PItem = PBag->GetItem(slot);
+        if (PItem == nullptr || keepItem(bot, PChar, PItem))
+        {
+            continue;
+        }
+        sum += static_cast<uint64>(PItem->getBasePrice()) * PItem->getQuantity();
+        if (sum >= 0xFFFFFFFFu)
+        {
+            return 0xFFFFFFFFu;
+        }
+    }
+    return static_cast<uint32>(sum);
+}
+
+// A same-zone walk needs a tenth of the price. A cross-zone walk needs a quarter, or the whole price.
+auto wageSaleWorth(const uint32 value, const uint32 price, const bool cross) -> bool
+{
+    if (value == 0 || price == 0)
+    {
+        return false;
+    }
+    if (value >= price)
+    {
+        return true;
+    }
+    const auto share = cross ? kWageFarShare : kWageNearShare;
+    return static_cast<uint64>(value) * share >= price;
+}
+
 // Sell loot and crystals until the purse can pay `need`, even when the bag is not full.
 auto fundCoreSell(Bot& bot, CCharEntity* PChar, const uint32 need, const uint16 item, const bool here, const timer::time_point tick) -> bool
 {
@@ -3310,8 +3365,13 @@ auto fundCoreSell(Bot& bot, CCharEntity* PChar, const uint32 need, const uint16 
     {
         return false;
     }
-    if (moveFreeOn() && tick < bot.shopCrossAfter &&
-        static_cast<uint16>(PChar->getZone()) != shops::kVendors[static_cast<uint16>(best)].zone)
+    const bool cross = static_cast<uint16>(PChar->getZone()) != shops::kVendors[static_cast<uint16>(best)].zone;
+    if (moveFreeOn() && tick < bot.shopCrossAfter && cross)
+    {
+        return false;
+    }
+    // Skipped when GIL_WAGE is off, so a fund sell of one stack is unchanged. A 3 gil drop is not a wage walk.
+    if (gilWageOn() && !wageSaleWorth(surplusValue(bot, PChar), need, cross))
     {
         return false;
     }
@@ -3428,7 +3488,8 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
             }
             return true;
         }
-        // Gil from a crystal or a drop, then the buy. One stack is enough to start; the trip stops once it covers the scroll.
+        // Gil from a crystal or a drop, then the buy. One stack is enough to start when GIL_WAGE is off.
+        // On, the pile has to be a share of the price before the walk. The trip stops once it covers the scroll.
         if (core.price > 0 && fundCoreSell(bot, PChar, core.price, core.item, here, tick))
         {
             if (PSpell != nullptr)
@@ -3524,8 +3585,9 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     if (item == 0 && poor && !focus && !oweCore)
     {
         item = oneArmour(PChar, here);
-        // A bronze piece already in the bag is not an empty slot. unpaidBronze below looks for the next one.
-        if (bronzePiece(item) && charutils::getItemCount(PChar, item) > 0)
+        // GIL_WAGE only. Off, an unworn bronze piece in the bag is still the armour buy.
+        // On, that piece is not an empty slot. unpaidBronze below looks for the next one.
+        if (gilWageOn() && bronzePiece(item) && charutils::getItemCount(PChar, item) > 0)
         {
             item = 0;
         }
@@ -4035,18 +4097,28 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     const bool partyTown = PChar != nullptr && bot.shop->partyTown && PChar->PParty != nullptr && PChar->loc.zone != nullptr &&
                            PChar->getZone() == bot.shop->zone;
     const bool partyErrand = bot.shop->partyErrand;
-    const bool wageSell    = bot.shop->wage;
-    if (PChar == nullptr || bot.citizen || (PChar != nullptr && PChar->isDead()) ||
-        (PChar != nullptr && PChar->PParty != nullptr && !partyTown && !partyErrand && !wageSell))
+    // A wage sell may leave a bot party between pulls. A real player's party ends a cross-zone one.
+    // A town buy (partyTown) and the first-spell errand still finish. coreShopTrip covers the tick
+    // before notePlayerFollow can stamp partyErrand, and a party whose leader is still a bot.
+    // The leader of a party with another PC does not take that walk: the party would follow.
+    const bool coreLeave     = coreShopTrip(bot) && !leadsFieldParty(PChar);
+    const bool wageRealParty = bot.shop->wage && !partyErrand && !partyTown && !coreLeave && PChar != nullptr && PChar->PParty != nullptr &&
+                               partyHasRealPlayer(PChar->PParty);
+    const bool wageBotParty = bot.shop->wage && !wageRealParty && PChar != nullptr && PChar->PParty != nullptr;
+    if (PChar == nullptr || bot.citizen || (PChar != nullptr && PChar->isDead()) || wageRealParty ||
+        (PChar != nullptr && PChar->PParty != nullptr && !partyTown && !partyErrand && !wageBotParty))
     {
-        const char* why = "stopped";
-        if (PChar != nullptr && PChar->PParty != nullptr)
-        {
-            why = bot.shop->partyTown ? "left the town" : "joined a party";
-        }
-        else if (PChar != nullptr && PChar->isDead())
+        const bool  dead = PChar != nullptr && PChar->isDead();
+        const char* why  = "stopped";
+        // A living non-wage party stop still says joined a party or left the town, even if the bot
+        // has also died. A wage trip the party would have kept says died, which is why it stopped.
+        if (dead && (PChar->PParty == nullptr || wageBotParty || wageRealParty))
         {
             why = "died";
+        }
+        else if (wageRealParty || (PChar != nullptr && PChar->PParty != nullptr))
+        {
+            why = !wageRealParty && bot.shop->partyTown ? "left the town" : "joined a party";
         }
         noteShopStop(bot, why);
         return false;
@@ -4412,7 +4484,7 @@ auto partyWageTaken(CCharEntity* PChar) -> bool
 }
 
 // The leader leaving the camp zone pulls the party along. A member can go. A solo leader can go.
-auto leadsFieldParty(CCharEntity* PChar) -> bool
+auto leadsFieldParty(const CCharEntity* PChar) -> bool
 {
     if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
     {
@@ -4507,6 +4579,82 @@ void refreshWage(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
             bot.wageAfford = cap > 0 && price <= cap;
         }
     }
+}
+
+// Whether a wage sell could start, ignoring the one-second stagger and "someone is already out".
+// sellable: a vendor would buy at least one stack. ready: a trip would be worth starting now.
+struct WageSell
+{
+    bool sellable{};
+    bool ready{};
+};
+
+auto wageSellState(const Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> WageSell
+{
+    WageSell out;
+    if (!gilWageOn() || !shoppingOn() || PChar == nullptr || PChar->loc.zone == nullptr || bot.citizen || bot.shop)
+    {
+        return out;
+    }
+    if (bot.wagePrice == 0 || bot.wageAfford)
+    {
+        return out;
+    }
+    // A real player's party never starts one. Fall through to the old hold.
+    if (PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty))
+    {
+        return out;
+    }
+    if (bot.fishing || bot.crafting || bot.gather || bot.bazaar || auctionBusy(bot) || bot.mission || bot.hourglass)
+    {
+        return out;
+    }
+    if (sellableSlots(bot, PChar) <= 0)
+    {
+        return out;
+    }
+    out.sellable = true;
+    const auto value = surplusValue(bot, PChar);
+    // Below a tenth, a nearer vendor is not worth it either.
+    if (!wageSaleWorth(value, bot.wagePrice, false))
+    {
+        return out;
+    }
+    int best  = -1;
+    int score = 0;
+    for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
+    {
+        const auto& row = shops::kVendors[vendor];
+        if (pastShop(row.zone) || vendorUnreached(PChar, row) || menuVendor(row) || row.guild != 0 || row.count == 0)
+        {
+            continue;
+        }
+        const auto sc = vendorScore(PChar, row);
+        if (best < 0 || sc < score)
+        {
+            best  = static_cast<int>(vendor);
+            score = sc;
+        }
+    }
+    if (best < 0)
+    {
+        return out;
+    }
+    const bool cross = static_cast<uint16>(PChar->getZone()) != shops::kVendors[static_cast<uint16>(best)].zone;
+    if (leadsFieldParty(PChar) && cross)
+    {
+        return out;
+    }
+    if (moveFreeOn() && tick < bot.shopCrossAfter && cross)
+    {
+        return out;
+    }
+    if (!wageSaleWorth(value, bot.wagePrice, cross))
+    {
+        return out;
+    }
+    out.ready = true;
+    return out;
 }
 
 auto shopWageIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
@@ -4639,6 +4787,10 @@ auto shopWageIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
+    if (!wageSaleWorth(surplusValue(bot, PChar), bot.wagePrice, cross))
+    {
+        return false;
+    }
     beginTrip(bot, PChar, static_cast<uint16>(best), true, tick);
     if (!bot.shop)
     {
@@ -4674,15 +4826,11 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         return false;
     }
     // The wage may leave a starter camp. The focus still blocks the ordinary full-bag sell below.
-    // While a scroll or bronze piece is unpaid, that sell owns the trip: the full-bag path would
-    // cancel the cross-zone walk because the solo spot is still set.
+    // An unpaid price does not. The full-bag path is skipped only once the bag is full and a wage
+    // sell can actually start (a vendor, no backoff, a pile worth the walk).
     if (gilWageOn() && shopWageIfNeeded(bot, PChar, tick))
     {
         return true;
-    }
-    if (gilWageOn() && bot.wagePrice > 0 && !bot.wageAfford)
-    {
-        return false;
     }
     // A sell walks to a city vendor and often hits the 20 minute cap. Under the focus it waits.
     if (soloFocusOn() && underSoloBand(static_cast<uint32>(PChar->GetMLevel())))
@@ -4758,6 +4906,22 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
+    // The full-bag path cancels a cross-zone walk and arms the backoff. Leave the bag for the wage
+    // only when that walk can start, including outside the stagger. Otherwise sell as before.
+    // A ready answer is reused until the stagger turns, so the vendor walk is not repeated every tick.
+    if (gilWageOn() && bot.wagePrice > 0 && !bot.wageAfford)
+    {
+        if (tick < bot.wageReadyUntil)
+        {
+            return false;
+        }
+        if (wageSellState(bot, PChar, tick).ready)
+        {
+            bot.wageReadyUntil = tick + std::chrono::seconds(kWageSlot);
+            return false;
+        }
+        bot.wageReadyUntil = {};
+    }
 
     int  best  = -1;
     int  score = 0;
@@ -4803,19 +4967,23 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
 
 auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool
 {
-    // A wage stack a vendor would buy is not deleted, including in a party. The purge only runs once
-    // the bag is nearly full, so the scan waits for that. A trip already walking keeps the bag too.
+    // A wage stack is kept when a wage sell can start now (bot party or solo, not a blocked leader,
+    // unpaid price, a pile worth the walk). A pile the wage cannot take falls through to the old hold.
+    // restock runs before think, so returning false here would delete stacks the ordinary sell still wants.
     if (gilWageOn() && shoppingOn() && PChar != nullptr && PChar->loc.zone != nullptr && !bot.citizen)
     {
-        if (bot.shop)
+        if (bot.shop && bot.shop->wage)
         {
             return true;
         }
-        const auto room = freeRoom(PChar);
-        if (room >= 0 && room < kBagRoom && !bot.shopNoSell && !bot.fishing && !bot.crafting && !bot.gather && !auctionBusy(bot) &&
-            sellableSlots(bot, PChar) > 0)
+        if (!bot.shop)
         {
-            return true;
+            const auto room = freeRoom(PChar);
+            if (room >= 0 && room < kBagRoom && !bot.shopNoSell && !bot.fishing && !bot.crafting && !bot.gather && !auctionBusy(bot) &&
+                wageSellState(bot, PChar, timer::now()).ready)
+            {
+                return true;
+            }
         }
     }
     if (!shoppingOn() || PChar == nullptr || PChar->loc.zone == nullptr || bot.citizen || PChar->PParty != nullptr)
