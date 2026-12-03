@@ -1610,7 +1610,7 @@ inline auto catchUpOn() -> bool
     {
         return false;
     }
-    return settingOr<bool>("bots.CATCH_UP", true);
+    return settingOr<bool>("bots.CATCH_UP", false);
 }
 
 // Mission trips and the hourglass crossing walk zone lines. false keeps travel(). Needs MISSIONS.
@@ -3486,7 +3486,7 @@ inline auto loginSettled(const Bot& bot) -> bool
     {
         return false;
     }
-    if (settingOr<bool>("bots.JOB_CHANGE", true) && !bot.jobSeenLogin)
+    if (settingOr<bool>("bots.JOB_CHANGE", false) && !bot.jobSeenLogin)
     {
         return false;
     }

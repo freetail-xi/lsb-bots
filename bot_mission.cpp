@@ -7718,7 +7718,7 @@ auto needPiece(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
 // canChangeJob refuses for a party, a fight, or being out of town. That clears on its own. It is not an hour block.
 auto jobChangeWaits(Bot& bot, CCharEntity* PChar) -> bool
 {
-    if (!settingOr<bool>("bots.JOB_CHANGE", true) || PChar == nullptr)
+    if (!settingOr<bool>("bots.JOB_CHANGE", false) || PChar == nullptr)
     {
         return false;
     }

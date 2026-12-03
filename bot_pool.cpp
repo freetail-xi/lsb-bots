@@ -716,7 +716,7 @@ auto loadPool() -> std::vector<PoolEntry>
             });
         }
     };
-    if (settingOr<bool>("bots.JOB_CHANGE", true) || freshStartOn())
+    if (settingOr<bool>("bots.JOB_CHANGE", false) || freshStartOn())
     {
         auto rset = ([&]
         {

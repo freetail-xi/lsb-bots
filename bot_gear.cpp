@@ -590,7 +590,7 @@ auto subJobScript(const Bot& bot, CCharEntity* PChar) -> std::string
     // JOB_CHANGE sets the sub in takeJob. SUBJOB_QUEST does not unlock here: Vera or Isacio does.
     // Once that script has set bit 0, and JOB_CHANGE is off, this is the only assign. It does not
     // setsLevel the sub up to the main. That grant stays the switch-off path.
-    if (settingOr<bool>("bots.JOB_CHANGE", true))
+    if (settingOr<bool>("bots.JOB_CHANGE", false))
     {
         return {};
     }
@@ -945,7 +945,7 @@ auto jobChangeReady(CCharEntity* PChar) -> bool
 // In a town or its home city, alone, out of combat, and not on a gather or citizen routine.
 auto canChangeJob(Bot& bot) -> bool
 {
-    if (!settingOr<bool>("bots.JOB_CHANGE", true))
+    if (!settingOr<bool>("bots.JOB_CHANGE", false))
     {
         return false;
     }
@@ -3097,7 +3097,7 @@ auto jobRollPending(Bot& bot) -> bool
 
 void reviewJob(Bot& bot)
 {
-    if (!settingOr<bool>("bots.JOB_CHANGE", true))
+    if (!settingOr<bool>("bots.JOB_CHANGE", false))
     {
         return;
     }

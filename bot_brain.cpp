@@ -432,7 +432,7 @@ void worker()
                 {
                     break;
                 }
-                const auto reply = httpPost(settingOr<std::string>("bots.LLM_URL", std::string("http://127.0.0.1:8085/v1/chat/completions")), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), job.head + more + job.tail,
+                const auto reply = httpPost(settingOr<std::string>("bots.LLM_URL", std::string()), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), job.head + more + job.tail,
                                             round == 0 ? timeout : static_cast<int32>(left));
                 const auto json  = reply.status == 200 ? JsonReader(reply.body, JsonDialect::Brain).read() : std::nullopt;
                 const auto* message = json && json->get("choices") && json->get("choices")->at(0) ? json->get("choices")->at(0)->get("message") : nullptr;
@@ -1525,7 +1525,7 @@ auto enqueue(std::string head, std::string tail, Context context) -> uint64
 
 auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> uint64
 {
-    if (!settingOr<bool>("bots.LLM_ORDERS", true) || PSpeaker == nullptr || PSpeaker->PParty == nullptr || bots.empty())
+    if (!settingOr<bool>("bots.LLM_ORDERS", false) || PSpeaker == nullptr || PSpeaker->PParty == nullptr || bots.empty())
     {
         return 0;
     }
@@ -1572,7 +1572,7 @@ auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<
 
 void askHuntReply(const std::string& from, const std::string& text)
 {
-    if (!settingOr<bool>("bots.LLM_ORDERS", true) || from.empty())
+    if (!settingOr<bool>("bots.LLM_ORDERS", false) || from.empty())
     {
         return;
     }

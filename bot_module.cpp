@@ -437,7 +437,7 @@ auto pickRole(const Roles& roles, const std::vector<bots::Bot*>& candidates, con
                 return best;
             }
             // Nobody here is that role. A bot in town may change to a job it already has, if that level fits the band.
-            if (bots::settingOr<bool>("bots.JOB_CHANGE", true))
+            if (bots::settingOr<bool>("bots.JOB_CHANGE", false))
             {
                 bots::Bot* bestChange = nullptr;
                 uint8      changeJob  = 0;
@@ -1005,7 +1005,7 @@ class BotModule : public CPPModule
     void OnInit() override
     {
         gModule  = this;
-        enabled_ = bots::settingOr<bool>("bots.ENABLED", true);
+        enabled_ = bots::settingOr<bool>("bots.ENABLED", false);
         if (!enabled_)
         {
             ShowInfo("bots: disabled (settings/bots.lua)");
@@ -1718,10 +1718,10 @@ class BotModule : public CPPModule
         };
         // Once per tick, not once per bot. SOLO_BELOW 0 leaves the active line as it was.
         const auto soloBelow        = bots::settingOr<uint32>("bots.SOLO_BELOW", 10);
-        const bool soloActive       = bots::settingOr<bool>("bots.SOLO_ACTIVE", true);
+        const bool soloActive       = bots::settingOr<bool>("bots.SOLO_ACTIVE", false);
         const bool activeEverywhere = bots::settingOr<bool>("bots.ACTIVE_EVERYWHERE", false);
         const bool crowd            = bots::crowdOn();
-        const bool jobChange        = bots::settingOr<bool>("bots.JOB_CHANGE", true);
+        const bool jobChange        = bots::settingOr<bool>("bots.JOB_CHANGE", false);
 
         // One pass per cohort per KEY_ALLIANCE_MINUTES. Invites are pending before think() accepts them.
         // The wake tick logs a duty that is still asleep before that pass tries to enter.
@@ -3026,7 +3026,7 @@ class BotModule : public CPPModule
     void formParties()
     {
         bots::tickprof::Span span(bots::tickprof::Part::Meet);
-        if (!bots::settingOr<bool>("bots.BOT_PARTIES", true))
+        if (!bots::settingOr<bool>("bots.BOT_PARTIES", false))
         {
             return;
         }
@@ -3708,7 +3708,7 @@ class BotModule : public CPPModule
     // A party already at a camp, or in a fight, still asks too. The level check is the party band, not LEVEL_WINDOW.
     void askSeekers(const timer::time_point now)
     {
-        if (!bots::settingOr<bool>("bots.INVITE_SEEKERS", true))
+        if (!bots::settingOr<bool>("bots.INVITE_SEEKERS", false))
         {
             return;
         }
