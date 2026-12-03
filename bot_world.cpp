@@ -1320,7 +1320,8 @@ auto builtCampSpotIds() -> std::vector<std::pair<uint32, uint16>>
 namespace
 {
 
-// CAMP_SPOTS flipped since the lists were last pushed into the machine.
+// Both directions. The end-of-tick sweep calls this. A claim does not: on to off waits,
+// so a think() in between does not see a mark as free while a stay still names it.
 void noteCampFeature()
 {
     if (campClaims().feature() == campSpotsOn())
@@ -1335,9 +1336,13 @@ void noteCampFeature()
 // stays flagged while CAMP_SPOTS is off, because the off list is ignored and the flag is still true.
 auto admitClaim(const uint32 spotId) -> bool
 {
-    // Same tick the switch flips, campSpotById already answers a GM mark. The machine's feature
-    // flag used to catch up only at the end of the tick, so that claim was refused.
-    noteCampFeature();
+    // Off to on, this tick: campSpotById already answers a GM mark, and the machine has to as well.
+    // On to off is featureSyncOnClaim's Defer. The sweep at the end of the tick drops those claims
+    // after the dead-mark walks have been mended.
+    if (featureSyncOnClaim(campClaims().feature(), campSpotsOn()) == FeatureSync::Now)
+    {
+        syncCampClaims();
+    }
     const auto spot = campSpotById(spotId);
     if (!spot)
     {
@@ -1796,7 +1801,17 @@ void releaseClaimsOnSpot(const uint32 spotId)
     campClaims().releaseClaims(spotId);
 }
 
-auto claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, const bool pending) -> bool
+auto soloBlockedByParty(const uint32 charId) -> bool
+{
+    if (charId == 0)
+    {
+        return false;
+    }
+    const auto key = campKeyForParty(ownerPartyId(charId));
+    return key != 0 && campClaims().holds(CampClaims::Owner::party(key));
+}
+
+auto claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, const bool pending, const uint32 campKey) -> bool
 {
     if (charId == 0 || spotId == 0 || !admitClaim(spotId))
     {
@@ -1806,7 +1821,8 @@ auto claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, c
     if (!party)
     {
         // A party already holding a spot keeps it. A solo claim does not take that key.
-        if (const auto key = campKeyForParty(ownerPartyId(charId)); key != 0 && claims.holds(CampClaims::Owner::party(key)))
+        // Every solo spot is refused, so the caller must not walk to another one.
+        if (soloBlockedByParty(charId))
         {
             return false;
         }
@@ -1817,7 +1833,9 @@ auto claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, c
         }
         return claims.arrive(owner, spotId);
     }
-    const auto key = campKeyForParty(ownerPartyId(charId));
+    // The caller's key. A second lookup can name a different party during a swap, and a
+    // check against that other key would release the wrong owner and leave this claim up.
+    const auto key = partyClaimOwner(campKey, 0);
     if (key == 0)
     {
         return false;
@@ -1845,13 +1863,13 @@ auto claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, c
 
 // The party keeps the spot it is standing on and holds nextId pending while it walks there.
 // No confirmed spot yet: nextId is the pending claim, the same as claimCampSpot(..., true).
-auto claimNextSpot(const uint32 charId, const uint32 nextId) -> bool
+auto claimNextSpot(const uint32 charId, const uint32 nextId, const uint32 campKey) -> bool
 {
     if (charId == 0 || nextId == 0 || !admitClaim(nextId))
     {
         return false;
     }
-    const auto key = campKeyForParty(ownerPartyId(charId));
+    const auto key = partyClaimOwner(campKey, 0);
     if (key == 0)
     {
         return false;
