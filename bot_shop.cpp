@@ -1489,8 +1489,9 @@ void releaseShop(Bot& bot)
 {
     // The sell that just covered the scroll is not "the next trip". Its end arms the watch.
     // Any later trip that ends without buying that scroll drops the earmark.
-    // Every trip ends with one stop line. noteShopStop writes it first; a buy or a silent release writes it here.
-    if (bot.shop && !bot.shop->stopLogged)
+    // Every started trip ends with one stop line. noteShopStop writes it first; a buy or a silent release writes it here.
+    // A trip released before its first step never logged "goes shopping", so it logs no stop either.
+    if (bot.shop && bot.shop->started && !bot.shop->stopLogged)
     {
         const char* why = "didn't buy";
         if (bot.shop->spent > 0)
