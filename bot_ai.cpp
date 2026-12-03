@@ -18036,7 +18036,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A spell-less mage hunts down to kRestHPP (huntFieldReady). Under it, a hunt focus already set would still
     // walk them into the next mob: drop it, and wantsRest decides (a healer beside them may cure instead).
     // A mob already on this bot stays, so does a party fight, and so does a player's Attack order.
-    const bool orderedAttack = bot.order.has_value() && bot.order->kind == OrderKind::Attack;
+    const bool orderedAttack = bot.orderedFocus != 0 && bot.orderedFocus == bot.focusTarget;
     if (PTarget != nullptr && spelllessMelee(PChar) && PChar->GetHPP() < kRestHPP && !orderedAttack && PChar->PAI != nullptr && !PChar->PAI->IsEngaged() &&
         PTarget->GetBattleTarget() != PChar && bot.focusTarget == PTarget->id && !partyFight(PChar, PTarget))
     {

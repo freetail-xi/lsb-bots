@@ -2530,6 +2530,7 @@ struct Bot
     bool                        fightRest{};     // this sit is the in-fight one: stay down until REST_FIGHT_STAND_PCT, not until full
     uint32                      holdTarget{};    // asked to stop attacking this monster
     uint32                      focusTarget{};   // asked to attack this monster
+    uint32                      orderedFocus{};  // the monster a player's Attack order named (the order itself is cleared at once)
     uint32                      helpMob{};       // mob this bot answered a call for help on; 0 when it is not helping
     uint16                      helpTargid{};    // that mob's index, so the next tick can resolve it
     uint32                      helpCaller{};    // the real player who called; kept through the pass window
@@ -2895,8 +2896,8 @@ constexpr int32 kGatherTools = 12;
 // Bots rest below this HP. Sitting for MP is REST_MP_PCT. That line decides who kneels; a pull does not use it as the MP it waits on.
 constexpr uint8 kRestHPP = 70;
 
-// A new hunt starts at this HP. Under it, a spell-less mage drops a hunt focus. From here down to
-// kRestHPP it also kneels, so that band is not a stand. Below kRestHPP, wantsRest still decides.
+// A new hunt starts at this HP. A spell-less mage (HP is its only bar) uses kRestHPP instead: it hunts down
+// to that line and rests under it, and under it an unengaged hunt focus is dropped.
 constexpr uint8 kHuntHPP = 80;
 
 // A member this hurt is an emergency cure. A healer who is not the one the party leans on stands for it.

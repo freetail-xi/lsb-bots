@@ -4741,8 +4741,9 @@ auto followOrder(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
         case OrderKind::Attack:
             if (PMonster != nullptr)
             {
-                bot.focusTarget = PMonster->id;
-                bot.holdTarget  = 0;
+                bot.focusTarget  = PMonster->id;
+                bot.orderedFocus = PMonster->id;
+                bot.holdTarget   = 0;
             }
             break;
         case OrderKind::Stop:

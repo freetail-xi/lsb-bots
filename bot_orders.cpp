@@ -130,6 +130,39 @@ auto saysAny(const std::string& text, const std::initializer_list<std::string_vi
     return std::ranges::any_of(phrases, [&](const std::string_view phrase) { return says(text, phrase); });
 }
 
+// "help me" that ends its sentence, or is followed only by "please"/"plz"/"out": a plea, not "help me pull".
+auto helpMeBare(const std::string& text) -> bool
+{
+    constexpr std::string_view phrase = "help me";
+    for (auto at = text.find(phrase); at != std::string::npos; at = text.find(phrase, at + 1))
+    {
+        if (at != 0 && std::isalpha(static_cast<unsigned char>(text[at - 1])))
+        {
+            continue;
+        }
+        auto i = at + phrase.size();
+        if (i < text.size() && std::isalpha(static_cast<unsigned char>(text[i])))
+        {
+            continue;
+        }
+        while (i < text.size() && text[i] == ' ')
+        {
+            ++i;
+        }
+        auto j = i;
+        while (j < text.size() && std::isalpha(static_cast<unsigned char>(text[j])))
+        {
+            ++j;
+        }
+        const auto next = std::string_view(text).substr(i, j - i);
+        if (next.empty() || next == "please" || next == "plz" || next == "out")
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // "don't follow", "dont come", "do not stay": the word after the negation is not the order.
 auto negatedPhrase(const std::string& text, const std::string_view action) -> bool
 {
@@ -303,8 +336,8 @@ auto parse(const std::string& text, const std::vector<std::string>* names = null
     }
     // "help me" is an attack. "help with ..." is not: that request belongs to the help-call path.
     // "kill" or "attack" has to lead the sentence. A later "engage" or "get it" after a negated
-    // kill sentence is not an order: parseKillOrder drops that hit. The fallback is the same gate
-    // for "help me", and for an "engage" or "get it" the parser did not take ("don't attack, I'll get it").
+    // kill sentence is not an order: parseKillOrder drops that hit. So is an "engage" or "get it" the parser
+    // did not take ("don't attack, I'll get it").
     // "nice kill", "we're killing it", "kill time", and "don't kill" are chat. "stop" is still a stop, above.
     const auto killed = attackLine(t, names);
     const bool helpMe = says(t, "help me") && !says(t, "help with");
@@ -313,9 +346,9 @@ auto parse(const std::string& text, const std::vector<std::string>* names = null
     {
         return Request{ OrderKind::Attack, {}, true, "attack the monster", killed.needsName, killed.name };
     }
-    // "help me" stands on its own ("I can't kill it alone, help me" is a call for help). Only the soft
-    // "engage" / "get it" fallback yields to a negated kill sentence ("don't attack, I'll get it").
-    if (helpMe || (engage && !killed.negated))
+    // A bare "help me" ending its sentence is a call for help even after a negation ("I can't kill it alone,
+    // help me"). "help me pull" / "help me with" after "don't kill it yet" is not; nor is a negated "engage".
+    if ((helpMe && (!killed.negated || helpMeBare(t))) || (engage && !killed.negated))
     {
         return Request{ OrderKind::Attack, {}, true, "attack the monster", false };
     }
@@ -621,9 +654,9 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
     }
 
     // Party-wide requests go to everyone asked.
-    // Attack: a leading vocative ("Krok kill that", "hey Krok, kill that") is only that bot. Otherwise the bots
-    // named anywhere in the line ("kill that Krok", "Krok and Bob, kill that"), else the whole party.
-    // Stop, rest, follow, and the rest use any name anywhere in the line.
+    // Attack: a leading vocative ("Krok kill that", "hey Krok, kill that") is only that bot. Anything else is the
+    // whole party, including a name that is not the addressee ("Krok got aggro, kill that"): when unsure, more
+    // bots help. Stop, rest, follow, and the rest use any name anywhere in the line.
     if (request->kind == OrderKind::Attack || request->kind == OrderKind::Stop || request->kind == OrderKind::Rest ||
         request->kind == OrderKind::Stay || request->kind == OrderKind::Follow || request->kind == OrderKind::StopPull || request->kind == OrderKind::Camp ||
         request->kind == OrderKind::Assist)
@@ -647,10 +680,6 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
                     return {};
                 }
                 told = &attackOnly;
-            }
-            else if (!named.empty())
-            {
-                told = &named;
             }
         }
         else if (!named.empty())
