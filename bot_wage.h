@@ -70,6 +70,14 @@ struct WageCanStart
     bool blockedLeader{}; // a field leader, and the vendor is in another zone
     bool crossBackoff{};
     bool worthCross{};
+    // shopWageIfNeeded refuses a start on these. The hold asks again with the short delays cleared.
+    bool engaged{};
+    bool dead{};
+    bool inEvent{};
+    bool noAi{};      // no PAI. isDead cannot be asked, and the start refuses.
+    bool stagger{};   // not this bot's second of the window. It only delays the start.
+    bool badStatus{}; // status is not Normal, and this is not a zone (Disappear / Shutdown).
+    bool bronzeInBag{}; // the priced bronze piece is already owned. Selling will not buy a second.
 };
 
 inline auto wageCanStartNow(const WageCanStart& facts) -> bool
@@ -86,9 +94,20 @@ inline auto wageCanStartNow(const WageCanStart& facts) -> bool
     {
         return false;
     }
-    // These keep wageBetween false for the whole trip, so refresh never runs and a cached price
-    // would hold the bag forever. A fight does not: the sell starts again between pulls.
-    if (facts.inParty && (facts.withPlayer || facts.playerFollow || facts.helpRole || facts.headingOut || facts.returning))
+    // withPlayer and a help role stop the wage walk with or without a party. A cached price would
+    // hold the bag, and a party-mate's wage stays blocked while this trip sits. A follow, a head-out,
+    // and the walk back are a party pause: a new start waits, and an existing trip resumes.
+    if (facts.withPlayer || facts.helpRole)
+    {
+        return false;
+    }
+    if (facts.inParty && (facts.playerFollow || facts.headingOut || facts.returning))
+    {
+        return false;
+    }
+    // A fight, a death, an event, a missing AI, and the stagger block this tick only.
+    // A status that is not Normal, and a bronze piece already owned, will not start later either.
+    if (facts.engaged || facts.dead || facts.inEvent || facts.noAi || facts.stagger || facts.badStatus || facts.bronzeInBag)
     {
         return false;
     }
@@ -101,6 +120,37 @@ inline auto wageCanStartNow(const WageCanStart& facts) -> bool
         return false;
     }
     return true;
+}
+
+// The purge hold. Fight, death, event, a missing AI, and the stagger delay the start. restock
+// deletes the pile if the hold follows them. A bad status still blocks: the sell will not start,
+// and a party bot has no ordinary sell to fall through to.
+// Bronze already owned blocks the start, after shopWageIfNeeded has refreshed the cached price.
+// The hold ignores that bit. restock runs before think, so the cache can still name a piece the
+// refresh is about to replace, and deleting the pile would throw away the scroll it pays for.
+inline auto wageHoldFacts(WageCanStart facts) -> WageCanStart
+{
+    facts.engaged     = false;
+    facts.dead        = false;
+    facts.inEvent     = false;
+    facts.noAi        = false;
+    facts.stagger     = false;
+    facts.bronzeInBag = false;
+    return facts;
+}
+
+// The hold passes false for the fingerprint. Hashing the bag on that path is wasted, and the
+// five-second rescan must not be what drops the pile.
+struct WageScanFacts
+{
+    bool useFingerprint{};
+    bool backoff{};
+    bool haveRoom{};
+};
+
+inline auto wageScansFingerprint(const WageScanFacts& facts) -> bool
+{
+    return facts.useFingerprint && facts.backoff && facts.haveRoom;
 }
 
 // The bag purge waits for a wage sell only when one can start now, or a wage trip is already walking.
@@ -131,7 +181,49 @@ inline auto wageHoldsPurge(const WageHoldFacts& facts) -> bool
 
 // The ordinary full-bag sell. Skip reuses one ready answer for a single window. FallThrough is that
 // window already spent with no trip started: the ordinary sell runs, and the attempt is kept so the
-// skip cannot arm itself again. Ignore is "the wage is not in the way".
+// skip cannot arm itself again inside that window. One further window later the attempt is stale
+// (fallExpired): a sell that can start opens a new window, and anything else clears it. Ignore is
+// "the wage is not in the way" and the caller clears the timers.
+// Bag room and nothing owed are stale even inside the window. The next full bag gets its own window.
+struct WageGateFacts
+{
+    bool wageOn{ true };
+    bool owes{ true };
+    bool bagRoom{};
+    bool ready{};
+    bool reuse{};
+    bool attempted{};
+    bool elapsed{};
+    bool fallExpired{}; // one window past `elapsed`. The fall-through does not stick.
+};
+
+// Clear the attempt before the ordinary-sell early returns. Those returns never reach the gate,
+// so a full bag hours later would otherwise fall through on the first tick.
+inline auto wageAttemptReset(const bool owes, const bool bagRoom) -> bool
+{
+    return !owes || bagRoom;
+}
+
+// wageSellReady is the bag scan. Reuse already decided Skip. An attempt inside its fall-through
+// window already decided FallThrough. Neither needs the scan. A stale attempt does: ready chooses
+// a new window against the ordinary sell.
+inline auto wageGateNeedsReady(const WageGateFacts& facts) -> bool
+{
+    if (!facts.wageOn || !facts.owes || facts.bagRoom)
+    {
+        return false;
+    }
+    if (facts.fallExpired)
+    {
+        return true;
+    }
+    if (facts.reuse || (facts.attempted && facts.elapsed))
+    {
+        return false;
+    }
+    return true;
+}
+
 enum class WageSellGate
 {
     Skip,
@@ -139,29 +231,38 @@ enum class WageSellGate
     Ignore,
 };
 
-inline auto wageSellGate(const bool wageOn, const bool owes, const bool ready, const bool reuse, const bool attempted, const bool elapsed) -> WageSellGate
+inline auto wageSellGate(const WageGateFacts& facts) -> WageSellGate
 {
-    if (!wageOn || !owes)
+    if (!facts.wageOn || !facts.owes || facts.bagRoom)
     {
         return WageSellGate::Ignore;
     }
-    // Checked before `ready`. A ready answer that never started a trip must not open another window.
-    if (attempted && elapsed)
+    // The fall-through lasted one window and no trip started. A sell that can start now gets a
+    // new window. One that cannot is out of the way, and the caller clears the attempt.
+    if (facts.fallExpired)
+    {
+        return facts.ready ? WageSellGate::Skip : WageSellGate::Ignore;
+    }
+    // Checked before `ready`. A ready answer that never started a trip must not open another
+    // window yet. The window above is the one that lets it try again.
+    if (facts.attempted && facts.elapsed)
     {
         return WageSellGate::FallThrough;
     }
-    if (reuse || ready)
+    if (facts.reuse || facts.ready)
     {
         return WageSellGate::Skip;
     }
     return WageSellGate::Ignore;
 }
 
-// A walker already outside the camp zone pauses for its own fight only. A pull back at camp is not
-// its fight, and must not stop the walk or hand it back to follow.
+// A walker already on its wage trip, and already outside the camp zone, pauses for its own fight
+// only. A pull back at camp is not its fight. A member still trailing in the previous zone is not
+// on the trip yet: the camp fight still pauses, so the trip does not start mid-pull.
 struct WagePauseFacts
 {
     bool outsideCamp{};
+    bool onWageTrip{};
     bool selfEngaged{};
     bool ownZoneFight{};
     bool partyBusy{};
@@ -175,15 +276,18 @@ inline auto wageWalkPaused(const WagePauseFacts& facts) -> bool
     {
         return true;
     }
-    if (facts.outsideCamp)
+    if (facts.outsideCamp && facts.onWageTrip)
     {
         return facts.selfEngaged || facts.ownZoneFight;
     }
     return facts.partyBusy || facts.selfEngaged || facts.ownZoneFight;
 }
 
-// End a wage trip in think, even when the between-pulls walk is not running. A town buy and the
-// first spell stay. coreLeave is that first spell when this bot is not the leader the party would follow.
+// End a wage trip in think when the between-pulls walk will not run again. withPlayer and a help
+// role are that end, in a party or not: the trip would sit, hold the purge, and block every
+// party-mate. A head-out and the walk back are a pause. The trip resumes, so they are not an end.
+// A real player's party is the same end. A town buy and the first spell stay. coreLeave is that
+// first spell when this bot is not the leader the party would follow.
 struct WageEndFacts
 {
     bool wage{};
@@ -192,11 +296,68 @@ struct WageEndFacts
     bool coreLeave{};
     bool inParty{};
     bool realPlayer{};
+    bool withPlayer{};
+    bool helpRole{};
+    bool headingOut{}; // a pause. Not an end. Read so a later edit that ends on it fails the test.
+    bool returning{};
+    bool dead{};
 };
 
 inline auto wageEndRealParty(const WageEndFacts& facts) -> bool
 {
-    return facts.wage && facts.inParty && facts.realPlayer && !facts.partyErrand && !facts.partyTown && !facts.coreLeave;
+    if (!facts.wage || facts.partyErrand || facts.partyTown || facts.coreLeave)
+    {
+        return false;
+    }
+    // headingOut and returning are not an end. The trip resumes when that walk finishes.
+    return facts.withPlayer || facts.helpRole || (facts.inParty && facts.realPlayer);
+}
+
+// The noteShopStop reason. Null: the trip stays. "died" only when a real player's party is why
+// the walk stopped and the bot is dead. Otherwise the party, the player, or the help role.
+inline auto wageEndReason(const WageEndFacts& facts) -> const char*
+{
+    if (!wageEndRealParty(facts))
+    {
+        return nullptr;
+    }
+    if (facts.dead && facts.inParty && facts.realPlayer)
+    {
+        return "died";
+    }
+    if (facts.inParty && facts.realPlayer)
+    {
+        return "joined a party";
+    }
+    if (facts.withPlayer)
+    {
+        return "with a player";
+    }
+    if (facts.helpRole)
+    {
+        return "helping";
+    }
+    return nullptr;
+}
+
+// onShopTrip's death test. isDead reads PAI, so a missing AI is not asked. 0 HP and Disappear
+// are still dead: with the wage off, that bot used to keep the trip instead of logging "died".
+struct WageDeadFacts
+{
+    bool hasChar{};
+    int  hp{ 1 };
+    bool disappear{};
+    bool hasPai{};
+    bool paiDead{};
+};
+
+inline auto wageCharDead(const WageDeadFacts& facts) -> bool
+{
+    if (!facts.hasChar)
+    {
+        return false;
+    }
+    return facts.hp <= 0 || facts.disappear || (facts.hasPai && facts.paiDead);
 }
 
 // The pending zone change. A wage trip that must stop does not keep the bazaar prices up.
