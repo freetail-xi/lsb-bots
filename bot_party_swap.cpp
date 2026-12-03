@@ -1007,7 +1007,7 @@ auto partySwapSkips(const uint32 charId, const uint32 leaderId, const timer::tim
     return it->second.leaderId == leaderId;
 }
 
-auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCharEntity* PSpeaker, const uint8 kind, const std::string& text) -> bool
+auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCharEntity* PSpeaker, const uint8 kind, const std::string& text, const bool offersOnly) -> bool
 {
     if (!partyMakeRoomOn() || PSpeaker == nullptr || isPoolChar(PSpeaker->id) || invitesRefused(PSpeaker->id))
     {
@@ -1024,11 +1024,11 @@ auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCh
         else if (offered->second.open && hearsLeader(heard, PSpeaker, kind, offered->second.leaderId))
         {
             // A yes wins, so "yeah no problem" accepts. Anything else leaves the offer open.
-            // A tell to the leader can decline in so many words. A /say or /party line declines only
-            // when it is a short "no" soon after the offer, so "no idea where the npc is" does not.
-            const bool accept    = saysYes(words) || asksToJoin(text);
-            const bool toLeader  = isTell(kind) && std::ranges::any_of(heard, [&](const Bot* bot) { return bot != nullptr && bot->charId == offered->second.leaderId; });
-            const bool decline   = !accept && ((toLeader && saysNo(words)) || (!isTell(kind) && timer::now() <= offered->second.at + kDeclineSoon && bareNo(words)));
+            // A tell any member of the leader's party hears can decline in so many words. A /say or
+            // /party line declines only when it is a short "no" soon after the offer, so "no idea
+            // where the npc is" does not.
+            const bool accept  = saysYes(words) || asksToJoin(text);
+            const bool decline = !accept && (isTell(kind) ? saysNo(words) : timer::now() <= offered->second.at + kDeclineSoon && bareNo(words));
             if (accept || decline)
             {
                 offered->second.open = false;
@@ -1070,7 +1070,8 @@ auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCh
         }
     }
 
-    if (!asksToJoin(text))
+    // A queued hunt reply can still accept or decline an offer that is already open. It must not start one.
+    if (offersOnly || !asksToJoin(text))
     {
         return false;
     }

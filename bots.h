@@ -4081,9 +4081,9 @@ void recruitInvited(uint32 leaderId, timer::time_point now);
 
 // PARTY_MAKE_ROOM (default false). A full bot-led party lets one bot leave so a real player can join.
 auto partyMakeRoomOn() -> bool;
-auto asksToJoin(const std::string& text) -> bool; // the join phrases, including "room for" and "need a <job>"
+auto asksToJoin(const std::string& text) -> bool; // the old invite words always; "room for" and "need a <job>" only while PARTY_MAKE_ROOM is on
 // True when this line was a join ask or a yes to a full-party offer, and this handled it.
-auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCharEntity* PSpeaker, uint8 kind, const std::string& text) -> bool;
+auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCharEntity* PSpeaker, uint8 kind, const std::string& text, bool offersOnly) -> bool;
 void partySwapMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time_point now);
 void partySwapSeek(std::vector<Bot>& online, timer::time_point now); // Seek Party flag, within 40 yalms, one offer
 // The bot who left walks away. True when this tick is that walk.
@@ -4140,7 +4140,7 @@ void claimCampSpot(uint32 charId, uint32 spotId, bool party);
 void releaseSoloSpot(uint32 charId);
 void releasePartySpot(uint32 charId); // a party claim only; a solo still standing keeps the spot
 void releaseCampSpot(uint32 charId);
-auto campClaimantOnline(uint32 charId) -> bool; // a pool bot (including while zoning), a leader who still has a camp stay, or a real player GetChar can see. A missing claim can be dropped.
+auto campClaimantOnline(uint32 charId) -> bool; // a pool bot (including while zoning), a leader whose camp party is still together, or a real player GetChar can see. A stay with nobody left can be dropped.
 void retargetCampClaim(uint32 fromId, uint32 toId);
 auto campSpotFree(uint32 spotId, uint32 selfId, bool party) -> bool;
 auto afterEra(uint16 zoneId) -> bool; // Abyssea, and zones numbered 256 and up
