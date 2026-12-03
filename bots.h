@@ -4242,6 +4242,20 @@ void deliverChat(std::vector<Bot>& online, PacketSystem& packets);
 void pollPanelChat(std::vector<Bot>& online, PacketSystem& packets);
 // One poll of bot_panel_gm. No query while PANEL_GM is off. The line goes through CCommandHandler::call.
 void pollPanelGm();
+
+// PANEL_PLAYERS (default false). Test server only: one row per real player in bot_panel_players.
+// Off, nothing is written and the table is not queried.
+inline auto panelPlayersOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PANEL_PLAYERS", false); });
+}
+
+// One pass every 2 seconds while PANEL_PLAYERS is on. Off, the only queries are one DELETE of
+// this map's rows at startup and one more when the switch turns off. After that cleanup, no
+// query when no real player is online and this map has no row of its own to drop. The startup
+// line is logged on the first call that sees the switch on.
+void writePanelPlayers();
 auto sendPanelLine(Bot& bot, PacketSystem& packets, uint8 kind, const std::string& text) -> bool;
 // True when deliverChat will send a line for this bot in the same tick. Chat packets are 200 ms apart.
 auto chatReplyDue(uint32 charId) -> bool;

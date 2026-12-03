@@ -2475,6 +2475,8 @@ class BotModule : public CPPModule
             nextPanelGm_ = now + std::chrono::seconds(1);
             bots::pollPanelGm();
         }
+        // PANEL_PLAYERS. Off, this is the startup or switch-off DELETE only. No write when nobody is here.
+        bots::writePanelPlayers();
         bots::deliverChat(online_, *packets_);
 
         // After settle, chat, and any zone-in this tick. The PC spawn list is cleared and the
