@@ -36,6 +36,10 @@ struct ZoneReach
 
 auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
 
+// Nearest outbound zone line in this zone. A flee walks toward it. Empty when the zone has none.
+// The position is a copy. The caller does not keep a pointer into the route graph.
+auto nearestZoneLine(const CCharEntity* PChar) -> std::optional<position_t>;
+
 // A pass, permit, or ferry fare this character does not have. Empty when the pair is the same
 // continent, or they already hold the item, so a search may still use an outpost, a ferry, or a warp.
 auto shipDenied(xi::ZoneId from, xi::ZoneId to, const CCharEntity* PChar) -> std::string_view;
