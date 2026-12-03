@@ -3234,7 +3234,20 @@ class BotModule : public CPPModule
                     return true;
                 }
                 const auto* PLeader = P->PParty->GetLeader();
-                return PLeader != nullptr && PLeader->id == id;
+                if (PLeader != nullptr && PLeader->id == id)
+                {
+                    return true;
+                }
+                // SetLeader replaced the party id. The bot who still holds the row is in this party.
+                if (const auto owner = findBot(id); owner != online_.end())
+                {
+                    auto* POwner = owner->entity();
+                    if (POwner != nullptr && POwner->PParty == P->PParty)
+                    {
+                        return true;
+                    }
+                }
+                return false;
             };
 
             auto holder = findBot(id);
@@ -3289,8 +3302,14 @@ class BotModule : public CPPModule
             }
             if (PChar->PParty != nullptr && rec->partyId != PChar->PParty->GetPartyID())
             {
-                rec->partyId = PChar->PParty->GetPartyID();
-                bots::noteRecruitChanged();
+                // SetLeader already replaced the party id. recruitFor moves the camp key
+                // with the row. Writing partyId alone left the stay under the id that just ended.
+                bots::recruitFor(PChar);
+                rec = bots::recruitByLeader(PChar->id);
+                if (rec == nullptr)
+                {
+                    continue;
+                }
             }
 
             const bool full = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
