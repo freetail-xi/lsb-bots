@@ -456,6 +456,57 @@ auto realMemberInZone(const CCharEntity* PChar) -> CCharEntity*
 
 auto preySkipped(uint32 charId, uint32 mobId, timer::time_point tick) -> bool;
 
+// The claim stays. Grace belonged to the return window that just ended, or to the outing
+// this call is replacing. The next capped refusal gets its own one tick.
+// Only the leader. A member whose own window ends must not wipe the grace the leader
+// just noted, or the next capped confirm retries instead of clearing.
+void clearPartyArrivalGrace(CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
+    {
+        return;
+    }
+    const auto key = campKeyForParty(PChar->PParty->GetPartyID());
+    if (key == 0)
+    {
+        return;
+    }
+    campClaims().clearArrivalGrace(CampClaims::Owner::party(key));
+}
+
+void endReturnWindow(Bot& bot, CCharEntity* PChar)
+{
+    bot.returnUntil = {};
+    clearPartyArrivalGrace(PChar);
+}
+
+// Kept or refused head-outs since this leave was asked. A new ask starts the count over.
+std::unordered_map<uint32, uint8> departRefused;
+
+void noteDepartAsked(const uint32 leaderId)
+{
+    departRefused.erase(leaderId);
+}
+
+auto departRefusalCount(const uint32 leaderId) -> int
+{
+    const auto it = departRefused.find(leaderId);
+    if (it == departRefused.end())
+    {
+        return 0;
+    }
+    return static_cast<int>(it->second);
+}
+
+void rememberDepartRefusal(const uint32 leaderId)
+{
+    auto& count = departRefused[leaderId];
+    if (count < 250)
+    {
+        ++count;
+    }
+}
+
 namespace
 {
 
@@ -3635,6 +3686,7 @@ void startReturn(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds, c
         return;
     }
     bot.returnUntil = tick + kReturnCap;
+    clearPartyArrivalGrace(PChar);
     const auto where = campZoneText(PChar, bot.returnCamp->zone);
     noteEvent(bot, fmt::format("wiped at {}, heading back", where));
     ShowInfoFmt("bots: {} is heading back to {}", PChar->getName(), where);
@@ -3674,6 +3726,8 @@ void publishOuting(CCharEntity* PChar, const Outing& outing)
     {
         return;
     }
+    // A new outing is a new return window. Grace from the walk being replaced does not carry.
+    clearPartyArrivalGrace(PChar);
     Outing stored = outing;
     stored.campKey = campKeyForChar(PChar);
     stored.arrived = false;
@@ -3718,7 +3772,7 @@ void ensureOutingZones()
     }
     outingZonesDirty = false;
 }
-std::set<uint32>               departSoon; // a player said to head out and this leader has no recruit row yet
+std::set<uint32> departSoon; // a player said to head out and this leader has no recruit row yet
 
 // The table camp this party is on, and the offer to leave it. Keyed by a camp key this module
 // assigns when the party commits. SetLeader replaces the party id; recruitFor moves partyCamp.
@@ -5324,6 +5378,7 @@ auto commitTable(const uint32 leaderId, const TablePin& pin, CZone* PZone, const
 
 void markDepart(CCharEntity* PChar)
 {
+    noteDepartAsked(PChar->id);
     if (auto* rec = recruitFor(PChar))
     {
         rec->depart = true;
@@ -5346,14 +5401,15 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
     {
         return;
     }
-    if (stay == nullptr || !stay->active)
-    {
-        if (rec != nullptr && rec->atCamp && rec->campAvg > 0 && !partyBusy(PChar) && averageLevel(PChar) >= static_cast<int>(rec->campAvg) + 3)
+        if (stay == nullptr || !stay->active)
         {
-            rec->depart = true;
+            if (rec != nullptr && rec->atCamp && rec->campAvg > 0 && !partyBusy(PChar) && averageLevel(PChar) >= static_cast<int>(rec->campAvg) + 3)
+            {
+                rec->depart = true;
+                noteDepartAsked(PChar->id);
+            }
+            return;
         }
-        return;
-    }
     if (stay->go)
     {
         return;
@@ -5537,6 +5593,30 @@ void tellCampPlan(Bot& bot, CCharEntity* PChar)
     partySay(bot, fmt::format("Camp is in {}. {} is pulling.", campZoneText(PChar, *where), PPuller->getName()));
 }
 
+// A camp this party still holds: they are marked at camp, the stay names a spot, or the
+// party claim is up. A pull is separate (hasPull). Either one ends a stale town departure.
+auto partyCampHeld(CCharEntity* PChar, const PartyRecruit* rec) -> bool
+{
+    if (rec != nullptr && rec->atCamp)
+    {
+        return true;
+    }
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (const auto* stay = stayOf(PChar->id); stay != nullptr && stay->active && (stay->spotId != 0 || stay->spotNext != 0))
+    {
+        return true;
+    }
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    const auto key = campKeyForParty(PChar->PParty->GetPartyID());
+    return key != 0 && campClaims().holds(CampClaims::Owner::party(key));
+}
+
 void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& /*botIds*/, const timer::time_point tick)
 {
     if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || bot.returnUntil != timer::time_point{})
@@ -5570,7 +5650,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
                           (rec == nullptr ? !headed.contains(PChar->id)
                                           : (!rec->farm && !rec->atCamp &&
                                              (rec->campAvg == 0 || (PChar->loc.zone != nullptr && PChar->getZone() != rec->zone))));
-    const bool depart = (rec != nullptr && rec->depart) || departSoon.contains(PChar->id) || playerGo;
+    bool depart = (rec != nullptr && rec->depart) || departSoon.contains(PChar->id) || playerGo;
     if (!full && !depart)
     {
         return;
@@ -5639,11 +5719,45 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     // A pull this party is leaving stays up until the head-out is a confirmed move. Breaking it
     // first left a Keep with no pull, and the departure trigger still set.
     dropCampIfLeft(PChar);
-    if (hasPull(PChar) && !depart)
+    const bool heldPull = hasPull(PChar);
+    const bool heldCamp = partyCampHeld(PChar, rec);
+    // A town "let's go" that already failed. Once this party holds a camp or a pull, that
+    // request is done: the next head-out would break the camp they were led to.
+    if (((rec != nullptr && rec->depart) || departSoon.contains(PChar->id)) &&
+        departHeldClears(heldCamp, heldPull, departRefusalCount(PChar->id)))
+    {
+        departSoon.erase(PChar->id);
+        if (rec != nullptr)
+        {
+            rec->depart = false;
+        }
+        departRefused.erase(PChar->id);
+        depart = playerGo;
+    }
+    // Camped, and the stale request is gone. A full party with no pull still looks for a camp.
+    // Anyone else stays: continuing here is the head-out that used to break the camp.
+    if ((heldPull || !full) && !depart)
     {
         return;
     }
-    const bool heldPull = hasPull(PChar);
+    const auto applyDepart = [&](const bool clear)
+    {
+        if (clear)
+        {
+            departSoon.erase(PChar->id);
+            if (rec != nullptr)
+            {
+                rec->depart = false;
+            }
+            departRefused.erase(PChar->id);
+            return;
+        }
+        rememberDepartRefusal(PChar->id);
+    };
+    const auto settleRefusedDepart = [&]()
+    {
+        applyDepart(departAfterRefuse(heldCamp, heldPull, departRefusalCount(PChar->id)) == DepartRefuse::Clear);
+    };
 
     const int  average = averageLevel(PChar);
     // The camp ask uses the working cap. A party past 75 needs a row in that band, not the level-75 camps.
@@ -5692,6 +5806,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         }
         releaseCampSpot(PChar->id);
         erasePartyStay(PChar);
+        settleRefusedDepart();
         ShowInfoFmt("bots: {}'s party has no camp to head to (avg {})", PChar->getName(), average);
         return;
     }
@@ -5719,6 +5834,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
             }
             releaseCampSpot(PChar->id);
             erasePartyStay(PChar);
+            settleRefusedDepart();
             return;
         }
     }
@@ -5742,15 +5858,13 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
                 // is not that walk: bestRemoteCamp skips it, and so does this fallback.
                 if (PChar->loc.zone != nullptr)
                 {
-                    const auto from = PChar->getZone();
-                    if (const auto approach = zoneReach(from, table->place.zone))
+                    const auto from     = PChar->getZone();
+                    const auto approach = zoneReach(from, table->place.zone);
+                    // An empty approach is not a landing, so campBlocked is not asked for one.
+                    const bool blocked = approach.has_value() && campBlocked(table->place.zone, approach->land, PChar->id);
+                    if (remoteLandOpen(approach.has_value(), blocked))
                     {
-                        const auto landing = approach->land;
-                        // The approach is in hand. A blocked landing is not a walk.
-                        if (!campBlocked(table->place.zone, landing, PChar->id))
-                        {
-                            land = Place{ table->place.zone, landing };
-                        }
+                        land = Place{ table->place.zone, approach->land };
                     }
                 }
             }
@@ -5779,24 +5893,14 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         const auto* prior = stayOf(PChar->id);
         const bool  outgrownGo = prior != nullptr && prior->go && !prior->headingSaid;
         const auto  plan = headOutPlan(hasSpot, claimable, remote, loose.has_value(), land.has_value());
-        const auto  side = headOutApply(plan.move, plan.announce, outgrownGo, heldPull);
+        const auto  side = headOutApply(plan.move, plan.announce, outgrownGo, heldPull, heldCamp, departRefusalCount(PChar->id));
         // Still camped. The claim and the spot stay. The stored pin does not: the next check
         // only replaces a pin that is empty or is this row, so the refused pin would be the
-        // walk again and a free row would never be chosen. The departure trigger is cleared
-        // only when a pull is still held. A town party told to go keeps the request and
-        // retries after kHeadOutWait.
-        const auto clearDeparture = [&]()
-        {
-            if (!heldPull)
-            {
-                return;
-            }
-            departSoon.erase(PChar->id);
-            if (rec != nullptr)
-            {
-                rec->depart = false;
-            }
-        };
+        // walk again and a free row would never be chosen. A camp or a pull clears the leave
+        // request. A town party keeps it, and the third refusal expires it.
+        // commitTable replaces the stay, so a headingSaid write on the stay being left is gone.
+        // The new stay is the camp they are walking to, and it has not been outgrown. The line
+        // is said from side.say once; the flag is not copied onto that stay.
         const auto parkStay = [&](const bool dropPin)
         {
             if (auto* staying = stayOf(PChar->id))
@@ -5810,53 +5914,26 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
                 }
             }
         };
-        // Recorded on the stay being left. commitTable replaces that stay, so this runs
-        // first and the new stay does not inherit the flag.
-        const auto noteOutgrown = [&]()
-        {
-            if (!side.say)
-            {
-                return;
-            }
-            if (auto* saidStay = stayOf(PChar->id))
-            {
-                saidStay->headingSaid = headingSaidAfter(saidStay->headingSaid, side.say);
-            }
-        };
         if (side.abandon)
         {
             parkStay(headOutDropsPin(plan.move));
-            if (side.clearDepart)
-            {
-                clearDeparture();
-            }
+            applyDepart(side.clearDepart);
             return;
         }
         if (plan.move == HeadOutMove::Spot)
         {
-            noteOutgrown();
             outingSpot = commitTable(PChar->id, *table, zoneutils::GetZone(table->place.zone), average, tick);
             if (outingSpot == 0)
             {
                 // The preview said the spot was free and the claim was refused. Nothing was released.
-                // Drop the refused pin. Keep a town departure so the request retries after the wait.
-                if (auto* staying = stayOf(PChar->id))
-                {
-                    staying->go          = false;
-                    staying->headingSaid = false;
-                    staying->outgrown    = false;
-                    if (storedPin)
-                    {
-                        staying->pin.reset();
-                    }
-                }
-                clearDeparture();
+                // Drop the refused pin. A town departure retries until the third refusal.
+                parkStay(true);
+                settleRefusedDepart();
                 return;
             }
         }
         else if (side.commit)
         {
-            noteOutgrown();
             // No spot, or a refused spot with a cluster or a remote landing. spot id 0 releases
             // the camp they are leaving and stores the row. The walk is not the taken centre.
             TablePin bare = *table;
@@ -5909,6 +5986,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         ShowInfoFmt("bots: party {} heads to remote camp {} (map {})", PChar->getName(), static_cast<uint16>(camp->zone), zonePort(camp->zone));
     }
     departSoon.erase(PChar->id);
+    departRefused.erase(PChar->id);
     if (rec != nullptr)
     {
         rec->campAvg = static_cast<uint8>(average);
@@ -12574,7 +12652,7 @@ auto leadsItsParty(const uint32 charId) -> bool
 void haltCampWalk(Bot& bot)
 {
     bot.returnCamp.reset();
-    bot.returnUntil = {};
+    endReturnWindow(bot, bot.entity());
     bot.headingOut = false;
     if (movePartyOn() && (routeNamed(bot.charId, "camp") || routeNamed(bot.charId, "pfollow")))
     {
@@ -12600,7 +12678,7 @@ void dropCampReturn(Bot& bot)
 {
     const bool campRoute = routeNamed(bot.charId, "camp");
     bot.returnCamp.reset();
-    bot.returnUntil = {};
+    endReturnWindow(bot, bot.entity());
     bot.headingOut  = false;
     if (campRoute && movePartyOn())
     {
@@ -12670,6 +12748,11 @@ void aimPartyWalk(const uint32 key, CCharEntity* leader, const Place& at, const 
             rec->second.spot   = at.pos;
             rec->second.atCamp = false;
         }
+    }
+    // The walk's cap was replaced. Grace from the window this aim ended does not carry.
+    if (key != 0)
+    {
+        campClaims().clearArrivalGrace(CampClaims::Owner::party(key));
     }
     noteOutingZones();
 }
@@ -13020,9 +13103,13 @@ void noteDeadCampMarks()
             }
             else if (plan.act == DeadMarkAct::Release)
             {
-                stay.spotNext = 0;
-                clearCampNext(key);
-                if (plan.leaveDryDue && stay.spotDry == timer::time_point{})
+                // walkCut drops the pending next (clearCampNext). The dry clock is stamped
+                // due even when one is already running, so the party does not wait out a
+                // fresh interval on a spot nobody is walking to.
+                const bool clockRunning = stay.spotDry != timer::time_point{};
+                const auto released     = releaseDeadNext(campClaims(), owner, clockRunning);
+                stay.spotNext           = released.spotNext;
+                if (released.dryDue)
                 {
                     stay.spotDry = timer::now() - kSpotDry - std::chrono::seconds(2);
                 }
@@ -14304,6 +14391,7 @@ void endRecruit(const uint32 leaderId, const timer::time_point now)
     recruits.erase(leaderId);
     noteRecruitChanged();
     departSoon.erase(leaderId);
+    departRefused.erase(leaderId);
     releaseSoloSpot(leaderId);
     releaseCampParty(partyId, leaderId);
     const auto minutes = bots::settingOr<uint32>("bots.PARTY_RECRUIT_MINUTES", 20);
@@ -14330,6 +14418,7 @@ void dropRecruit(const uint32 charId)
     recruits.erase(charId);
     noteRecruitChanged();
     departSoon.erase(charId);
+    departRefused.erase(charId);
     releaseSoloSpot(charId);
     if (!owns)
     {
@@ -14507,6 +14596,13 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
             auto restored       = recruits.insert(std::move(inserted.node));
             return restored.inserted ? &restored.position->second : &inserted.position->second;
         }
+        if (const auto tried = departRefused.find(oldId); tried != departRefused.end())
+        {
+            // Copy first. operator[] can rehash, and erase on that iterator would be wrong.
+            const uint8 count = tried->second;
+            departRefused.erase(oldId);
+            departRefused[PLeader->id] = count;
+        }
         // The new leader still needs the spot on their own walk. The party walk stays under the camp key.
         if (const auto walk = outings.find(oldId); walk != outings.end())
         {
@@ -14539,11 +14635,13 @@ void askHeadOut(CCharEntity* PMember)
     }
     if (auto* rec = recruitFor(PMember))
     {
+        noteDepartAsked(rec->leaderId != 0 ? rec->leaderId : PMember->id);
         rec->depart = true;
         return;
     }
     if (PMember->PParty != nullptr && PMember->PParty->GetLeader() != nullptr)
     {
+        noteDepartAsked(PMember->PParty->GetLeader()->id);
         departSoon.insert(PMember->PParty->GetLeader()->id);
     }
 }
@@ -17021,7 +17119,7 @@ void dropZoneLoop(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     bot.zoneAvoidId    = toward;
     bot.zoneAvoidCamp  = camp;
     bot.returnCamp.reset();
-    bot.returnUntil = {};
+    endReturnWindow(bot, PChar);
     bot.headingOut  = false;
     dropOuting(PChar->id);
     if (PChar->PParty != nullptr)
@@ -17546,7 +17644,7 @@ void notePlayerFollow(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
     dropRecruit(PChar->id);
     endHeadOut(bot, PChar);
     bot.returnCamp.reset();
-    bot.returnUntil = {};
+    endReturnWindow(bot, PChar);
     bot.headingOut  = false;
     dropOuting(PChar->id);
     bot.order.reset();
@@ -20491,7 +20589,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 else
                 {
                     bot.returnCamp.reset();
-                    bot.returnUntil = {};
+                    endReturnWindow(bot, PChar);
                 }
             }
         }
@@ -20680,6 +20778,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                                                !partyBusy(PChar) && averageLevel(PChar) >= static_cast<int>(rec->campAvg) + 3)
             {
                 rec->depart = true;
+                noteDepartAsked(PChar->id);
             }
         }
         else
@@ -21024,7 +21123,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             endHeadOut(bot, PChar);
             bot.nextHeadOut = tick + moveEvery();
             bot.returnCamp.reset();
-            bot.returnUntil = {};
+            endReturnWindow(bot, PChar);
             endRoute(PChar->id);
             return true;
         };
@@ -21205,7 +21304,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                         endHeadOut(bot, PChar);
                         bot.nextHeadOut = tick + moveEvery();
                         bot.returnCamp.reset();
-                        bot.returnUntil = {};
+                        endReturnWindow(bot, PChar);
                         endRoute(PChar->id);
                     }
                 }
@@ -21233,7 +21332,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                         endHeadOut(bot, PChar);
                         bot.nextHeadOut = tick + moveEvery();
                         bot.returnCamp.reset();
-                        bot.returnUntil = {};
+                        endReturnWindow(bot, PChar);
                         endRoute(PChar->id);
                     }
                 }
@@ -22253,6 +22352,7 @@ void pilotAim(Bot& bot, CCharEntity* PChar, const Place& place, const timer::tim
         bot.returnCamp     = place;
         bot.returnUntil    = tick + kReturnCap;
         bot.headingOut     = true;
+        clearPartyArrivalGrace(PChar);
         outings[PChar->id] = Outing{ place, bot.returnUntil, 0 };
         noteOutingZones();
         return;
@@ -22260,7 +22360,7 @@ void pilotAim(Bot& bot, CCharEntity* PChar, const Place& place, const timer::tim
     if (PChar->getZone() == place.zone)
     {
         bot.returnCamp.reset();
-        bot.returnUntil = {};
+        endReturnWindow(bot, PChar);
         bot.headingOut  = false;
         // ACTIVITIES off: think's own hunt pulls. A Solo activity would sit unused and block that.
         if (hunt && activitiesOn())
@@ -22274,6 +22374,7 @@ void pilotAim(Bot& bot, CCharEntity* PChar, const Place& place, const timer::tim
     bot.returnCamp  = place;
     bot.returnUntil = tick + kReturnCap;
     bot.headingOut  = true;
+    clearPartyArrivalGrace(PChar);
 }
 
 // In the camp zone the head-out flag would stop the solo activity from running.
@@ -22288,7 +22389,7 @@ void pilotDropHead(Bot& bot, CCharEntity* PChar)
         endHeadOut(bot, PChar);
     }
     bot.returnCamp.reset();
-    bot.returnUntil = {};
+    endReturnWindow(bot, PChar);
 }
 
 // A hunt or travel lease owns the walk and the solo activity until the lease ends.
@@ -22465,7 +22566,7 @@ void pilotRelease(Bot& bot, PacketSystem& packets, const timer::time_point tick)
         }
         endHeadOut(bot, PChar);
         bot.returnCamp.reset();
-        bot.returnUntil = {};
+        endReturnWindow(bot, PChar);
     }
 }
 
