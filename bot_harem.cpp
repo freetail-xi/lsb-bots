@@ -1439,34 +1439,35 @@ return 0)lua",
     releaseStale();
 }
 
-auto haremHear(std::vector<Bot>& online, const uint32 hearer, const std::string& from, const std::string& text) -> bool
+auto haremHear(std::vector<Bot>& online, const uint32 hearer, const std::string& from, const std::string& text) -> HaremHear
 {
     if (!haremNmOn())
     {
-        return false;
+        return HaremHear::Miss;
     }
     auto [leader, ask] = findAsk(from);
     if (ask == nullptr || hearer != leader)
     {
-        return false;
+        return HaremHear::Miss;
     }
     const auto kind = replyKind(fold(text));
     if (kind == 2)
     {
         ask->answer = 2;
         noteAsks();
-        return true;
+        return HaremHear::Taken;
     }
     if (kind == 1)
     {
         ask->answer = 1;
         noteAsks();
         queueYes(online, leader, ask->name);
-        return true;
+        return HaremHear::Taken;
     }
     // Unclear stays pending for the two minutes, and the tell is still a pearl or a chat line.
+    // It is not a make-room ask: "inv" in that reply must not start a second invite.
     askHuntReply(from, text);
-    return false;
+    return HaremHear::Queued;
 }
 
 void haremJudge(const std::string& from, const bool yes)
