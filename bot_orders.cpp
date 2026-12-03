@@ -162,16 +162,18 @@ auto stopLineNegated(const std::string& text) -> bool
 
 struct KillLine
 {
-    bool hit{};
-    bool needsName{}; // a party bot's name led the sentence: only that bot. "kill it" does not need a name.
+    bool        hit{};
+    bool        needsName{}; // a party bot's name led the sentence: only that bot. "kill it" does not need a name.
+    std::string name{};      // that bot, from the parser. Empty when the whole party is told.
+    bool        negated{};   // a sentence negated kill/attack. "get it" after that is not an order.
 };
 
 // Sentence, filler, and vocative rules are in bot_kill_order.h so the corpus test can compile
-// them with no server types. needsName is the vocative: only that bot. The name itself is on KillOrder.
+// them with no server types. needsName is the vocative: only that bot. The name is KillOrder.name.
 auto attackLine(const std::string& raw, const std::vector<std::string>* names) -> KillLine
 {
     const auto parsed = parseKillOrder(raw, names != nullptr ? *names : std::vector<std::string>{});
-    return KillLine{ parsed.attack, parsed.needsName };
+    return KillLine{ parsed.attack, parsed.needsName, parsed.name, parsed.negated };
 }
 
 
@@ -181,7 +183,8 @@ struct Request
     std::vector<SpellID> spells;
     bool                 onMonster{};
     const char*          what{};
-    bool                 needsName{}; // only when a bot is named in the line
+    bool                 needsName{}; // Attack: the kill parser's vocative. Pull: a name has to be in the line.
+    std::string          name{};      // that vocative, for Attack. Other kinds leave it empty.
 };
 
 auto parse(const std::string& text, const std::vector<std::string>* names = nullptr) -> std::optional<Request>
@@ -299,16 +302,18 @@ auto parse(const std::string& text, const std::vector<std::string>* names = null
         return Request{ OrderKind::Charm, {}, true, "charm the monster" };
     }
     // "help me" is an attack. "help with ..." is not: that request belongs to the help-call path.
-    // "kill" or "attack" has to lead the sentence. "engage" and "get it" stay whole-line orders.
+    // "kill" or "attack" has to lead the sentence. A later "engage" or "get it" after a negated
+    // kill sentence is not an order: parseKillOrder drops that hit. The fallback is the same gate
+    // for "help me", and for an "engage" or "get it" the parser did not take ("don't attack, I'll get it").
     // "nice kill", "we're killing it", "kill time", and "don't kill" are chat. "stop" is still a stop, above.
     const auto killed = attackLine(t, names);
     const bool helpMe = says(t, "help me") && !says(t, "help with");
     const bool engage = saysAny(t, { "engage", "get it" });
     if (killed.hit)
     {
-        return Request{ OrderKind::Attack, {}, true, "attack the monster", killed.needsName };
+        return Request{ OrderKind::Attack, {}, true, "attack the monster", killed.needsName, killed.name };
     }
-    if (helpMe || engage)
+    if (!killed.negated && (helpMe || engage))
     {
         return Request{ OrderKind::Attack, {}, true, "attack the monster", false };
     }
@@ -614,11 +619,39 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
     }
 
     // Party-wide requests go to everyone asked.
+    // Attack does not: needsName false is the whole party, even when a name sits in another sentence
+    // ("Krok, nice. kill", "Krok got aggro, kill that"). needsName true is only the parser's bot
+    // ("Krok kill that"). Stop, rest, follow, and the rest still use any name anywhere in the line.
     if (request->kind == OrderKind::Attack || request->kind == OrderKind::Stop || request->kind == OrderKind::Rest ||
         request->kind == OrderKind::Stay || request->kind == OrderKind::Follow || request->kind == OrderKind::StopPull || request->kind == OrderKind::Camp ||
         request->kind == OrderKind::Assist)
     {
-        for (auto* bot : named.empty() ? party : named)
+        std::vector<Bot*>        attackOnly;
+        const std::vector<Bot*>* told = &party;
+        if (request->kind == OrderKind::Attack)
+        {
+            if (request->needsName)
+            {
+                const auto want = lowered(request->name);
+                for (auto* bot : party)
+                {
+                    if (lowered(bot->name) == want)
+                    {
+                        attackOnly.push_back(bot);
+                    }
+                }
+                if (attackOnly.empty())
+                {
+                    return {};
+                }
+                told = &attackOnly;
+            }
+        }
+        else if (!named.empty())
+        {
+            told = &named;
+        }
+        for (auto* bot : *told)
         {
             if (PSubject == nullptr || bot->charId != PSubject->id)
             {
@@ -683,9 +716,9 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
     return plans;
 }
 
-auto parsesOrder(const std::string& text) -> bool
+auto parsesOrder(const std::string& text, const std::vector<std::string>* names) -> bool
 {
-    return parse(text).has_value();
+    return parse(text, names).has_value();
 }
 
 // A brain reply with no orders must not be re-read as one of these.

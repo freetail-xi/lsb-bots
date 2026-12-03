@@ -2220,7 +2220,7 @@ struct ShopTrip
     bool              smallPurse{}; // log "(small purse)": the purse was under the old 1000 reserve
     bool              earlyBuy{};   // SMALL_PURSE trip. One that spends nothing waits before another ask
     uint32            fundGil{};    // a sell that stops once the purse can pay this, even when the bag has room
-    bool              partyErrand{}; // a core scroll, kept while this bot is in a real player's party
+    bool              partyErrand{}; // first spell only, and only while this job can cast nothing: may leave a real player's party to buy it
     uint16            fundItem{};   // the scroll that sell is paying for
     uint8             fundJob{};    // main job when the sell started. A change before it finishes drops the fund
     uint8             fundLevel{};
@@ -2894,6 +2894,10 @@ constexpr int32 kGatherTools = 12;
 
 // Bots rest below this HP. Sitting for MP is REST_MP_PCT. That line decides who kneels; a pull does not use it as the MP it waits on.
 constexpr uint8 kRestHPP = 70;
+
+// A new hunt starts at this HP. Under it, a spell-less mage drops a hunt focus. From here down to
+// kRestHPP it also kneels, so that band is not a stand. Below kRestHPP, wantsRest still decides.
+constexpr uint8 kHuntHPP = 80;
 
 // A member this hurt is an emergency cure. A healer who is not the one the party leans on stands for it.
 constexpr uint8 kEmergencyHPP = 40;
@@ -4109,7 +4113,7 @@ auto planOrder(const std::string& text, CCharEntity* PSpeaker, const std::vector
 auto isHeadOutLine(const std::string& text) -> bool; // "head out", "ready", and the other leave-for-camp phrases
 auto isMoveOnLine(const std::string& text) -> bool;  // "let's go" or "move": accept a camp the party was offered
 auto takeMoveOffer(const std::string& text, CCharEntity* PSpeaker) -> bool; // true when that offer was accepted
-auto parsesOrder(const std::string& text) -> bool;
+auto parsesOrder(const std::string& text, const std::vector<std::string>* names = nullptr) -> bool;
 auto autoTranslateRaise(const std::string& text) -> bool; // "{ Raise } { Can I have it? } (F-8)": a raise request, not a cast
 auto suppressOrderFallback(const std::string& text) -> bool; // negated follow, or "where are you from"
 auto orderSubject(const std::string& text, OrderKind kind, CCharEntity* PSpeaker) -> CBattleEntity*;

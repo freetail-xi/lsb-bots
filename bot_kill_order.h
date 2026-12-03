@@ -1,12 +1,14 @@
 //
-// Kill / attack orders from party chat. No server types: tests/kill_orders_test.cpp compiles this
+// Kill / attack orders from party chat. No server types: tests/kill_orders_test.cc compiles this
 // header on its own. bot_orders.cpp is the only caller in the module.
 //
-// A line is an order when "kill" or "attack" leads a sentence, or the verb is "start/keep/go killing".
-// "can/could/would/will you", "you", "plz", and "hey" are a lead-in to that verb, not fillers that
-// can sit anywhere. A sentence that is only fillers plus one party bot's name is a vocative and
-// applies to the next sentence that has words. "!!" and "..." do not use it up.
-// "time" and "later" refuse the order when they are the object, or the word right after it.
+// A line is an order when "kill", "attack", "engage", or "get it" leads a sentence, or the verb is
+// "start/keep/go" plus "killing" or "attacking". "can/could/would/will you", "you", "plz", and "hey"
+// are a lead-in to that verb, not fillers that can sit anywhere. A sentence that is only fillers plus
+// one party bot's name is a vocative and applies to the next sentence that has words. "!!" and "..."
+// do not use it up. "time" and "later" refuse the order when they are the object, or the word right
+// after it. A sentence that negates kill or attack sets negated. "get it" or "engage" after that
+// is not an order. A later "kill" or "attack" still is.
 //
 
 #pragma once
@@ -24,6 +26,8 @@ struct KillOrder
     bool        attack{};
     bool        needsName{};
     std::string name{};
+    bool        negated{}; // some sentence negated kill/attack. "get it" or "engage" after that is not an order.
+    bool        soft{};    // the hit was "engage" or "get it", not "kill" or "attack". An earlier negation drops it.
 };
 
 inline auto parseKillOrder(const std::string& line, const std::vector<std::string>& names) -> KillOrder
@@ -106,9 +110,12 @@ inline auto parseKillOrder(const std::string& line, const std::vector<std::strin
     auto modal = [](const std::string_view word) { return word == "can" || word == "could" || word == "would" || word == "will"; };
     auto politeSingle = [](const std::string_view word) { return word == "you" || word == "plz" || word == "hey"; };
 
-    // "start/keep/go killing". "go kill" is the filler "go" plus "kill", not this.
+    // "start/keep/go killing" and the same with "attacking". "go kill" is the filler "go" plus "kill", not this.
     auto killingVerb = [](const std::vector<std::string_view>& words, const std::size_t i)
-    { return i + 1 < words.size() && (words[i] == "start" || words[i] == "keep" || words[i] == "go") && words[i + 1] == "killing"; };
+    {
+        return i + 1 < words.size() && (words[i] == "start" || words[i] == "keep" || words[i] == "go") &&
+               (words[i + 1] == "killing" || words[i + 1] == "attacking");
+    };
 
     // 0: not a lead-in. 1 or 2: words consumed ("you"/"plz"/"hey", or "can you"). -1: a bare modal, which is not an order.
     auto politeAt = [&](const std::vector<std::string_view>& words, const std::size_t i) -> int
@@ -248,6 +255,24 @@ inline auto parseKillOrder(const std::string& line, const std::vector<std::strin
             hit.attack = true;
             return hit;
         }
+        // "engage" and "get it" are the soft order. An earlier negation drops them in take().
+        // "let me get it" does not lead: "me" sits between the filler and the verb.
+        if (words[i] == "engage")
+        {
+            if (!objectAllowed(words, i + 1, false))
+            {
+                return {};
+            }
+            hit.attack = true;
+            hit.soft   = true;
+            return hit;
+        }
+        if (i + 1 < words.size() && words[i] == "get" && words[i + 1] == "it" && objectAllowed(words, i + 2, false))
+        {
+            hit.attack = true;
+            hit.soft   = true;
+            return hit;
+        }
         if (killingVerb(words, i) && objectAllowed(words, i + 2, true))
         {
             hit.attack = true;
@@ -295,12 +320,44 @@ inline auto parseKillOrder(const std::string& line, const std::vector<std::strin
     std::vector<std::string_view> words;
     bool                          carry = false;
     std::string                   carried;
+    bool                          lineNegated = false;
+    // "don't attack" and "no killing" are a negation of the verb, not of some other word in the line.
+    auto negatesKill = [](const std::vector<std::string_view>& sentence) -> bool
+    {
+        bool neg  = false;
+        bool verb = false;
+        for (std::size_t i = 0; i < sentence.size(); ++i)
+        {
+            if (sentence[i] == "dont" || sentence[i] == "no" || sentence[i] == "stop" || sentence[i] == "never" || sentence[i] == "cant" ||
+                sentence[i] == "cannot")
+            {
+                neg = true;
+            }
+            if (sentence[i] == "do" && i + 1 < sentence.size() && sentence[i + 1] == "not")
+            {
+                neg = true;
+            }
+            if (sentence[i] == "kill" || sentence[i] == "killing" || sentence[i] == "attack" || sentence[i] == "attacking" || sentence[i] == "engage")
+            {
+                verb = true;
+            }
+            if (sentence[i] == "get" && i + 1 < sentence.size() && sentence[i + 1] == "it")
+            {
+                verb = true;
+            }
+        }
+        return neg && verb;
+    };
     const auto take = [&]() -> KillOrder
     {
         if (words.empty())
         {
             // "!!" and "..." are sentences with no words. They do not drop the vocative.
             return {};
+        }
+        if (negatesKill(words))
+        {
+            lineNegated = true;
         }
         if (const auto name = vocativeName(words); !name.empty())
         {
@@ -315,10 +372,21 @@ inline auto parseKillOrder(const std::string& line, const std::vector<std::strin
             hit.needsName = true;
             hit.name      = carried;
         }
+        // "no killing, get it" and "never attack, engage": the soft verb is not a new order.
+        // "no killing, kill the bat" still is. The fallback in parse() sees negated either way.
+        if (hit.attack && hit.soft && lineNegated)
+        {
+            hit = {};
+        }
         // A sentence that had words uses the vocative up, hit or not. "Krok, nice. kill" is the whole party.
         carry = false;
         carried.clear();
         words.clear();
+        return hit;
+    };
+    auto withNegated = [&](KillOrder hit) -> KillOrder
+    {
+        hit.negated = lineNegated;
         return hit;
     };
 
@@ -330,7 +398,7 @@ inline auto parseKillOrder(const std::string& line, const std::vector<std::strin
         {
             if (const auto hit = take(); hit.attack)
             {
-                return hit;
+                return withNegated(hit);
             }
             ++at;
             continue;
@@ -347,7 +415,7 @@ inline auto parseKillOrder(const std::string& line, const std::vector<std::strin
         }
         words.emplace_back(std::string_view(text).substr(start, at - start));
     }
-    return take();
+    return withNegated(take());
 }
 
 } // namespace bots

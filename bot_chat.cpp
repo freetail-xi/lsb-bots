@@ -2530,7 +2530,21 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         // A line that is also an order ("where are you? come here", "where are you, cure me") keeps the order.
         // "where are you going?" to a puller is the recall order (bot_pull.cpp), not a place question.
         const bool  recall    = saysPhrase(saidLow, { "where are you going", "where you going", "where're you going" });
-        const bool  ordered   = parsesOrder(said) || recall;
+        // The same party names planOrder uses, so "Krok kill that" is an order here and not a place question.
+        std::vector<std::string> partyNames;
+        if (PSender != nullptr && PSender->PParty != nullptr)
+        {
+            for (const auto& listener : listeners)
+            {
+                auto* PMember = listener.bot->entity();
+                if (PMember != nullptr && PMember->PParty == PSender->PParty)
+                {
+                    partyNames.push_back(lowerCase(listener.bot->name));
+                }
+            }
+        }
+        const auto* orderNames = partyNames.empty() ? nullptr : &partyNames;
+        const bool  ordered    = parsesOrder(said, orderNames) || recall;
         if (whereFrom && !ordered)
         {
             respond(listeners);
@@ -2562,7 +2576,7 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                                                       return PChar != nullptr && PChar->PParty == PSender->PParty && mentions(said, listener.bot->name);
                                                   });
         const bool partyVoice  = !helpWith && (isSay(kind) || isShout(kind)) && PSender != nullptr && PSender->PParty != nullptr &&
-                                !isPoolChar(PSender->id) && (parsesOrder(said) || namesBot) &&
+                                !isPoolChar(PSender->id) && (parsesOrder(said, orderNames) || namesBot) &&
                                 std::ranges::any_of(listeners, [&](const Listener& listener)
                                                     {
                                                         auto* PChar = listener.bot->entity();
@@ -2613,7 +2627,7 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                         continue;
                     }
                 }
-                if (partyVoice && parsesOrder(text))
+                if (partyVoice && parsesOrder(text, orderNames))
                 {
                     ShowInfoFmt("bots: order {} {}", channelName(kind), text);
                 }

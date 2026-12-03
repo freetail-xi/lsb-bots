@@ -68,6 +68,20 @@ const Case kCorpus[] = {
     { "lets go kill crabs", true, false, true },
     // The vocative is used up by the next sentence that has words. "nice" is that sentence.
     { "Krok, nice. kill", true, false, true },
+    // A negated kill/attack sentence keeps a later "get it" from being an order. "get it" and
+    // "engage" on their own still are. "attacking" is the same verb form as "killing".
+    { "don't attack, I'll get it", false, false, true },
+    { "no killing, let me get it", false, false, true },
+    { "no killing, get it", false, false, true },
+    { "no killing, engage", false, false, true },
+    { "never attack, engage", false, false, true },
+    { "no killing, kill the bat", true, false, true },
+    { "get it", true, false, true },
+    { "engage", true, false, true },
+    { "start attacking", true, false, true },
+    { "keep attacking", true, false, true },
+    { "go attacking", true, false, true },
+    { "start attacking it", false, false, true },
 };
 
 auto expectText(const Case& row) -> const char*

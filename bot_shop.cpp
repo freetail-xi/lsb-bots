@@ -3242,20 +3242,51 @@ auto coreScrollItem(const uint16 item) -> bool
     }
 }
 
+// The one scroll a party errand may leave for: the job's first spell. WHM Cure, BLM Stone, RDM Cure or
+// Dia (whichever is bought first), every other job the spell firstShopSpell picks. Dia after Cure,
+// Banish, and the later elementals are not this.
+auto partyErrandScroll(CCharEntity* PChar, const uint16 item) -> bool
+{
+    if (PChar == nullptr || item <= kScrollBase)
+    {
+        return false;
+    }
+    const auto spellId = static_cast<uint16>(item - kScrollBase);
+    switch (PChar->GetMJob())
+    {
+        case xi::Job::WHM:
+            return spellId == 1;
+        case xi::Job::BLM:
+            return spellId == 159;
+        case xi::Job::RDM:
+            return spellId == 1 || spellId == 23;
+        default:
+            break;
+    }
+    const auto first = firstShopSpell(PChar);
+    return first != 0 && spellId == first;
+}
+
 auto coreShopTrip(const Bot& bot) -> bool
 {
     if (!bot.shop)
     {
         return false;
     }
-    // fundGil is only the sell that pays for the core scroll. Any other scroll is not this errand.
-    if (bot.shop->fundGil != 0)
+    auto* PChar = bot.entity();
+    // Leaving a real player's party is only for a mage that can cast nothing, and only that first
+    // scroll. A later one is bought while the party is idle in town (partyTown).
+    if (!knowsNoSpells(PChar))
+    {
+        return false;
+    }
+    if (bot.shop->fundGil != 0 && partyErrandScroll(PChar, bot.shop->fundItem))
     {
         return true;
     }
     for (uint8 i = 0; i < bot.shop->count; ++i)
     {
-        if (coreScrollItem(bot.shop->line[i].item))
+        if (partyErrandScroll(PChar, bot.shop->line[i].item))
         {
             return true;
         }
@@ -3288,6 +3319,13 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
         {
             clearCoreFund(bot);
         }
+        return false;
+    }
+    // A mage that already has a spell does not walk off. Dia, Banish, and the later elementals are
+    // bought the same way a weapon is: while the party is idle in this town (partyTown).
+    if (!knowsNoSpells(PChar))
+    {
+        bot.coreShelfUntil = tick + std::chrono::minutes(1);
         return false;
     }
     const auto core = chooseCore(bot, PChar, false, tick);

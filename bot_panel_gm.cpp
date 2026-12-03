@@ -413,23 +413,33 @@ auto packetMark(CCharEntity* PChar) -> PacketMark
 }
 
 // Chat lines pushed during the call. printToPlayer is a 0x017. A matching prefix is the packets
-// that were already queued; lines after it are new. No prefix means the list was cleared, so
-// every chat packet still queued was pushed during the call.
+// that were already queued; lines after it are new. clearPacketList frees them and the next push
+// reuses the address, so a shorter list is never matched. If that prefix is gone, every chat
+// packet still queued was pushed during the call.
 auto repliesAfter(CCharEntity* PChar, const PacketMark& mark) -> std::string
 {
-    const auto& list  = PChar->getPacketList();
-    std::size_t start = 0;
-    const auto  limit = std::min(mark.ids.size(), list.size());
-    for (; start < limit; ++start)
+    const auto& list   = PChar->getPacketList();
+    std::size_t start  = 0;
+    // A clear frees the old packets. The next push can reuse those addresses, and a shorter
+    // list is exactly that case, so it is not compared. A list that did not shrink is new
+    // only past a matching prefix; if that prefix is gone, every packet queued now is new.
+    const bool shrank = list.size() < mark.ids.size();
+    if (!shrank && !mark.ids.empty())
     {
-        if (reinterpret_cast<uintptr_t>(list[start].get()) != mark.ids[start])
+        bool prefix = true;
+        for (std::size_t i = 0; i < mark.ids.size(); ++i)
         {
-            break;
+            if (reinterpret_cast<uintptr_t>(list[i].get()) != mark.ids[i])
+            {
+                prefix = false;
+                break;
+            }
+        }
+        if (prefix)
+        {
+            start = mark.ids.size();
         }
     }
-    // start == ids.size(): the old packets are still the prefix, so new lines begin there.
-    // start == 0: the old front is gone (clearPacketList). Everything queued now was pushed
-    // during the call. A later break keeps that prefix and reads from the first new packet.
 
     std::string out;
     std::size_t index = 0;
