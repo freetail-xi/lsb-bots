@@ -438,36 +438,49 @@ void scenarioCommitRefusedNoWalk()
     const auto sitting = party(2);
     check(claims.arrive(leaving, 1), "commit refused", "party P is confirmed on A");
     check(claims.commit(sitting, 2), "commit refused", "party Q has since claimed X");
-    // The machine refuses and does not touch P's hold. The caller must not walk, and must release A.
+    // The machine refuses and does not touch P's hold. The caller must not walk and must not release A.
     check(!claims.commit(leaving, 2), "commit refused", "commit of the taken pin is refused");
     check(claims.standing(leaving) == 1 && claims.next(leaving) == 0, "commit refused", "the refused commit leaves the old hold");
-    const auto walked = bots::commitPin(claims, leaving, 2);
-    check(walked == 0, "commit refused", "a refused commit publishes no walk");
-    check(!claims.holds(leaving), "commit refused", "the caller releases the spot they were leaving");
-    check(claims.crowd(1) == 0, "commit refused", "A is free for other parties");
+    const auto walked = bots::commitTableClaim(claims, leaving, 2, true);
+    check(walked == bots::TableCommit::Refused, "commit refused", "a refused commit publishes no walk");
+    check(claims.standing(leaving) == 1 && claims.holds(leaving), "commit refused", "a refused pin does not wipe the spot they were leaving");
+    check(claims.crowd(1) == 1, "commit refused", "A stays claimed");
     check(claims.next(sitting) == 2 && claims.crowd(2) == 1, "commit refused", "Q still holds X");
 
+    // The game-side open check failed (the preview had passed). The hold still stays.
+    const auto closed = bots::commitTableClaim(claims, leaving, 3, false);
+    check(closed == bots::TableCommit::Refused && claims.standing(leaving) == 1, "commit refused", "a take the game refused does not wipe");
+
     // A free pin still walks, pending, and does not keep the previous spot.
-    check(claims.arrive(leaving, 1), "commit refused", "P stands on A again");
-    const auto taken = bots::commitPin(claims, leaving, 3);
-    check(taken == 3 && claims.next(leaving) == 3 && claims.standing(leaving) == 0, "commit refused", "a free pin is the walk");
+    const auto taken = bots::commitTableClaim(claims, leaving, 3, true);
+    check(taken == bots::TableCommit::Claimed && claims.next(leaving) == 3 && claims.standing(leaving) == 0, "commit refused", "a free pin is the walk");
     check(claims.crowd(1) == 0, "commit refused", "leaving A drops that claim");
 
+    // No spot: the move is a place or a cluster, so the old hold is released.
+    check(claims.arrive(leaving, 1), "commit refused", "P stands on A again");
+    const auto bare = bots::commitTableClaim(claims, leaving, 0, false);
+    check(bare == bots::TableCommit::Bare && !claims.holds(leaving), "commit refused", "a pin with no spot releases the old hold");
+
     // The old bug state: hold stood on A, the stay names X, and a pending next was added on arrival.
-    // The capped walk re-claims X. X is taken, so the mismatched hold goes and no walk is published.
-    claims.wipe(leaving);
+    // The walk re-claims X. X is taken, so the mismatched hold goes and no walk is published.
     check(claims.arrive(leaving, 1) && claims.dryMove(leaving, 3), "commit refused", "stood on A with a pending next");
-    const auto stay = bots::keepStood(claims, leaving, 2);
-    check(stay == 0 && !claims.holds(leaving), "commit refused", "keepStood drops a hold that is not the stay");
+    const auto stay = bots::keepStoodRepair(claims, leaving, 2, true);
+    check(stay == bots::StoodKeep::Cleared && !claims.holds(leaving), "commit refused", "keepStood drops a hold that is not the stay");
     check(claims.crowd(1) == 0 && claims.next(sitting) == 2, "commit refused", "A is free and Q still holds X");
 
     // The stay's spot is free and is not the confirmed one. The re-claim lands, and it is the walk.
     check(claims.arrive(leaving, 1) && !claims.dryMove(leaving, 2), "commit refused", "X is still Q's, so the next is not X");
     claims.wipe(sitting);
     check(claims.dryMove(leaving, 3), "commit refused", "a free next is pending beside A");
-    const auto moved = bots::keepStood(claims, leaving, 3);
-    check(moved == 3 && claims.standing(leaving) == 3 && claims.next(leaving) == 0, "commit refused", "keepStood re-claims the stay spot");
+    check(bots::standingAfterCut(claims, leaving) == 1, "commit refused", "the cut still sees the confirmed spot");
+    const auto moved = bots::keepStoodRepair(claims, leaving, 3, true);
+    check(moved == bots::StoodKeep::Reclaimed && claims.standing(leaving) == 3 && claims.next(leaving) == 0, "commit refused", "keepStood re-claims the stay spot");
     check(claims.crowd(1) == 0, "commit refused", "the old stand is not kept");
+
+    // The game-side open check failed. The mismatched hold is wiped and nothing is walked.
+    check(claims.arrive(leaving, 1), "commit refused", "P stands on A");
+    const auto blocked = bots::keepStoodRepair(claims, leaving, 3, false);
+    check(blocked == bots::StoodKeep::Cleared && !claims.holds(leaving), "commit refused", "a reclaim the game refused clears the hold");
     expectInvariants(claims, "commit refused");
 }
 
@@ -484,17 +497,15 @@ void scenarioDeadNextLiveStood()
     claims.markRemoved(2);
     claims.walkCut(owner);
     check(claims.standing(owner) == 1 && claims.next(owner) == 0, "dead next live stood", "the dead next is gone and the stand stays");
-    // claimNext, not commit: commit would drop the live stand.
-    const auto walked = bots::mendLiveStand(claims, owner, 3);
-    check(walked == 3, "dead next live stood", "the replacement is claimed before the walk");
+    // claimNextSpot is dryMove, not commit: commit would drop the live stand.
+    check(claims.dryMove(owner, 3), "dead next live stood", "the replacement is claimed before the walk");
     check(claims.standing(owner) == 1 && claims.next(owner) == 3, "dead next live stood", "A stays confirmed and C is pending");
     check(claims.walkTarget(owner) == 3, "dead next live stood", "the walk target is the claimed next");
 
     claims.walkCut(owner);
     check(claims.arrive(party(2), 4), "dead next live stood", "another party takes the only other spot");
-    const auto refused = bots::mendLiveStand(claims, owner, 4);
-    check(refused == 1, "dead next live stood", "a refused claimNext walks back to the stand");
-    check(claims.standing(owner) == 1 && claims.next(owner) == 0, "dead next live stood", "the refused next is not pending");
+    check(!claims.dryMove(owner, 4), "dead next live stood", "a refused claimNext does not take the spot");
+    check(claims.standing(owner) == 1 && claims.next(owner) == 0, "dead next live stood", "the refused next is not pending and the stand stays");
     check(claims.standing(party(2)) == 4, "dead next live stood", "the other party keeps its spot");
     expectInvariants(claims, "dead next live stood");
 }
@@ -514,7 +525,7 @@ void scenarioFeatureFlipSameTick()
     }
     check(walk == 0 && !claims.holds(party(1)), "feature flip", "a claim before the flip publishes no walk");
     // The claim hook syncs off to on on this same tick. No later reconcile.
-    check(bots::admitFeature(claims, true) == bots::FeatureSync::Now, "feature flip", "off to on syncs inside the claim");
+    check(bots::claimFeatureSync(claims, true) == bots::FeatureSync::Now, "feature flip", "off to on syncs inside the claim");
     check(claims.resolvable(7), "feature flip", "the mark resolves as soon as the flag is on");
     if (claims.commit(party(1), 7))
     {
@@ -557,13 +568,21 @@ void scenarioSoloPartyHold()
 // Item 2. A refused remote pin walks to the zone-line landing, not an empty local cluster.
 void scenarioRemotePinRefused()
 {
-    bots::HeadCarry before;
-    before.claim = true;
-    before.stay  = true;
+    bots::CampClaims claims;
+    claims.setFeature(true);
+    addBuilt(claims, 1, 100);
+    const auto owner = party(1);
+    check(claims.arrive(owner, 1), "remote pin", "the party still holds the old camp");
     const auto plan = bots::headOutPlan(true, false, true, false, true);
     check(plan.move == bots::HeadOutMove::RemoteLand && plan.commit && plan.announce, "remote pin", "the landing is the walk");
-    const auto after = bots::applyHeadOut(before, plan);
-    check(!after.claim && after.stay && after.said, "remote pin", "the party leaves, and the stay is not erased");
+    const auto side = bots::headOutApply(plan.move, plan.announce, true);
+    check(side.breakPull && side.commit && side.say && !side.abandon, "remote pin", "the party leaves, and the stay is not erased");
+    check(bots::commitTableClaim(claims, owner, 0, false) == bots::TableCommit::Bare && !claims.holds(owner), "remote pin", "the old hold is released because the walk is real");
+    check(!bots::remoteLandOpen(true, true), "remote pin", "a blocked landing is not a walk");
+    check(bots::remoteLandOpen(true, false), "remote pin", "an open landing is a walk");
+    check(!bots::remoteLandOpen(false, false), "remote pin", "no approach is not a walk");
+    const auto blocked = bots::headOutPlan(true, false, true, false, bots::remoteLandOpen(true, true));
+    check(blocked.move == bots::HeadOutMove::Keep && !blocked.commit, "remote pin", "a blocked landing keeps the camp");
     const auto nowhere = bots::headOutPlan(true, false, true, false, false);
     check(nowhere.move == bots::HeadOutMove::Keep && !nowhere.commit, "remote pin", "no landing keeps the camp");
     const auto local = bots::headOutPlan(true, false, false, true, false);
@@ -573,19 +592,28 @@ void scenarioRemotePinRefused()
 // Item 3. No fallback: do not announce, do not release, do not drop the stay.
 void scenarioHeadOutKept()
 {
-    bots::HeadCarry before;
-    before.claim = true;
-    before.stay  = true;
+    bots::CampClaims claims;
+    claims.setFeature(true);
+    addBuilt(claims, 1, 100);
+    const auto owner = party(1);
+    check(claims.arrive(owner, 1), "head-out kept", "the party holds the camp it is standing on");
     const auto plan = bots::headOutPlan(true, false, false, false, false);
     check(plan.move == bots::HeadOutMove::Keep && !plan.announce && !plan.commit, "head-out kept", "a refused pin with no place is not a move");
-    const auto after = bots::applyHeadOut(before, plan);
-    check(after.claim && after.stay && !after.said, "head-out kept", "the old claim and the stay stay");
+    const auto after = bots::headOutApply(plan.move, plan.announce, true);
+    check(!after.breakPull && !after.say && !after.commit && after.abandon && after.clearDepart, "head-out kept", "the pull stays and the departure trigger is cleared");
+    check(claims.standing(owner) == 1, "head-out kept", "the old claim and the stay stay");
     check(bots::headOutDropsPin(plan.move), "head-out kept", "the refused pin is dropped so another row can be picked");
     const auto spot = bots::headOutPlan(true, true, false, false, false);
     check(!bots::headOutDropsPin(spot.move), "head-out kept", "a real move keeps its pin");
     check(spot.move == bots::HeadOutMove::Spot && spot.commit, "head-out kept", "a free pin still commits");
+    const auto moving = bots::headOutApply(spot.move, spot.announce, true);
+    check(moving.breakPull && moving.say && moving.commit && !moving.abandon, "head-out kept", "a real move breaks the pull only after it is chosen");
     const auto place = bots::headOutPlan(false, false, true, false, false);
     check(place.move == bots::HeadOutMove::Place && place.commit, "head-out kept", "a pin with no spot still walks");
+    const auto fallback = bots::headOutApply(bots::HeadOutMove::Place, true, true);
+    check(fallback.say && fallback.breakPull && !fallback.abandon, "head-out kept", "the non-table fallback still says the party has outgrown the camp");
+    check(bots::headingSaidAfter(false, true), "head-out kept", "saying the line records it");
+    check(!bots::headingSaidAfter(false, false), "head-out kept", "a kept head-out does not record a line");
 }
 
 // Item 4. A refused confirm retries or clears. It does not finish a pending hold, and it does not re-stand the old spot.
@@ -596,38 +624,37 @@ void scenarioArrivalConfirmRefused()
     addBuilt(first, 1, 100);
     const auto owner = party(1);
     check(first.commit(owner, 1), "arrival confirm", "first walk is pending");
-    bots::StayCarry stay;
-    stay.spot = 1;
-    const auto retried = bots::applyArrivalRefuse(first, owner, 1, stay, false);
-    check(retried.walkOn && retried.spot == 1 && first.next(owner) == 1, "arrival confirm", "the first walk retries with the pending claim");
+    const auto retried = bots::arrivalRefuseClaim(first, owner, 1, 1, true, false);
+    check(retried == bots::ArrivalRefuse::Retry && first.next(owner) == 1, "arrival confirm", "the first walk retries with the pending claim");
 
     bots::CampClaims walking;
     walking.setFeature(true);
     addBuilt(walking, 1, 100);
     addBuilt(walking, 2, 100);
     check(walking.arrive(owner, 1) && walking.dryMove(owner, 2), "arrival confirm", "standing on A, pending B");
-    bots::StayCarry atNext;
-    atNext.spot   = 1;
-    atNext.next   = 2;
-    atNext.walkOn = true;
-    const auto again = bots::applyArrivalRefuse(walking, owner, 2, atNext, false);
-    check(again.walkOn && walking.next(owner) == 2 && walking.standing(owner) == 1, "arrival confirm", "a held next is not re-stood on the old spot");
+    const auto again = bots::arrivalRefuseClaim(walking, owner, 2, 1, true, false);
+    check(again == bots::ArrivalRefuse::Retry && walking.next(owner) == 2 && walking.standing(owner) == 1, "arrival confirm", "a held next is not re-stood on the old spot");
 
-    const auto capped = bots::applyArrivalRefuse(walking, owner, 2, atNext, true);
-    check(!capped.walkOn && capped.spot == 0 && capped.next == 0 && !walking.holds(owner), "arrival confirm", "a capped refusal clears the stay");
+    // The cap expires on the tick they arrive, and the hold is still B. The old rule cleared it.
+    const auto capped = bots::arrivalRefuseClaim(walking, owner, 2, 1, true, true);
+    check(capped == bots::ArrivalRefuse::Retry && walking.next(owner) == 2 && walking.standing(owner) == 1, "arrival confirm", "a capped arrival that still holds the spot retries");
 
     bots::CampClaims taken;
     taken.setFeature(true);
     addBuilt(taken, 1, 100);
     addBuilt(taken, 2, 100);
     check(taken.arrive(owner, 1) && taken.arrive(party(2), 2), "arrival confirm", "B belongs to someone else");
-    bots::StayCarry missed;
-    missed.spot   = 1;
-    missed.next   = 2;
-    missed.walkOn = true;
-    const auto cleared = bots::applyArrivalRefuse(taken, owner, 2, missed, false);
-    check(!cleared.walkOn && cleared.spot == 0 && !taken.holds(owner), "arrival confirm", "a next the party does not hold is cleared");
+    const auto cleared = bots::arrivalRefuseClaim(taken, owner, 2, 1, true, false);
+    check(cleared == bots::ArrivalRefuse::Clear && !taken.holds(owner), "arrival confirm", "a next the party does not hold is cleared");
     check(taken.standing(party(2)) == 2, "arrival confirm", "the other party keeps B");
+
+    // The camp key is 0. want matching some other owner's hold is not this party's claim.
+    bots::CampClaims other;
+    other.setFeature(true);
+    addBuilt(other, 1, 100);
+    check(other.commit(party(4), 1), "arrival confirm", "some other key holds the spot");
+    const auto noKey = bots::arrivalRefuseClaim(other, party(0), 1, 0, true, true);
+    check(noKey == bots::ArrivalRefuse::Clear && other.next(party(4)) == 1, "arrival confirm", "a missing camp key does not wipe a hold it does not own");
     expectInvariants(taken, "arrival confirm");
 }
 
@@ -677,6 +704,9 @@ void scenarioDeadMarkNextRefused()
     }
     check(left == 0, "dead mark next", "no leader does not leave the unclaimed walk running");
     check(bots::deadMarkAfterTry(false) == bots::DeadMarkStep::Halt, "dead mark next", "a failed second claim halts");
+    check(bots::deadMarkAim(false, false) == bots::DeadAim::ClaimOnly, "dead mark next", "no walk and no outing does not create a camp walk");
+    check(bots::deadMarkAim(true, false) == bots::DeadAim::Aim, "dead mark next", "an existing camp walk is re-aimed");
+    check(bots::deadMarkAim(false, true) == bots::DeadAim::Aim, "dead mark next", "an outing is re-aimed");
     const bool held = claims.next(owner) == 3;
     std::uint32_t kept = claims.next(owner);
     if (bots::deadMarkAfterRefuse(false, held) == bots::DeadMarkStep::Halt)
@@ -695,7 +725,7 @@ void scenarioFeatureSyncDirection()
     on.setFeature(true);
     addMark(on, 7, 100);
     check(on.arrive(party(1), 7), "feature sync", "the party holds the mark");
-    check(bots::admitFeature(on, false) == bots::FeatureSync::Defer, "feature sync", "on to off waits for the sweep");
+    check(bots::claimFeatureSync(on, false) == bots::FeatureSync::Defer, "feature sync", "on to off waits for the sweep");
     check(on.standing(party(1)) == 7 && on.feature(), "feature sync", "the claim-time hook did not drop the mark");
     on.setFeature(false);
     check(!on.holds(party(1)) && !on.resolvable(7), "feature sync", "the sweep still drops it");
@@ -703,30 +733,36 @@ void scenarioFeatureSyncDirection()
     bots::CampClaims off;
     addMark(off, 7, 100);
     check(!off.resolvable(7), "feature sync", "the mark does not resolve while the flag is off");
-    check(bots::featureSyncOnClaim(false, true) == bots::FeatureSync::Now, "feature sync", "off to on syncs on the claim");
-    check(bots::admitFeature(off, true) == bots::FeatureSync::Now, "feature sync", "the hook turns the flag on");
-    check(off.resolvable(7) && off.commit(party(1), 7), "feature sync", "the same tick can claim the mark");
-    check(bots::featureSyncOnClaim(true, true) == bots::FeatureSync::None, "feature sync", "a matching flag does nothing");
+    check(bots::claimFeatureSync(off, true) == bots::FeatureSync::Now, "feature sync", "off to on syncs on the claim");
+    check(off.feature() && off.resolvable(7) && off.commit(party(1), 7), "feature sync", "the hook turns the flag on and the same tick can claim the mark");
+    check(bots::claimFeatureSync(off, true) == bots::FeatureSync::None, "feature sync", "a matching flag does nothing");
     expectInvariants(off, "feature sync");
 }
 
 // Item 9. A refused spot with no cluster leaves the prey route, the claim, and the camp row alone.
 void scenarioSoloStartKept()
 {
-    bots::SoloCarry before;
-    before.spotId = 5;
-    before.camp   = 3;
-    before.prey   = true;
-    const auto kept = bots::soloStartPlan(true, false, false);
-    check(kept == bots::SoloStart::Keep, "solo start", "no spot and no cluster changes nothing");
-    const auto after = bots::soloCarryAfter(before, kept, 9, 8);
-    check(after.spotId == 5 && after.camp == 3 && after.prey, "solo start", "the prey route and the old claim stay");
-    const auto loose = bots::soloStartPlan(true, false, true);
-    check(loose == bots::SoloStart::Loose, "solo start", "a cluster starts the solo");
-    const auto moved = bots::soloCarryAfter(before, loose, 9, 8);
-    check(!moved.prey && moved.camp == 9 && moved.spotId == 0, "solo start", "a loose start drops the old spot");
-    check(bots::soloStartPlan(true, true, false) == bots::SoloStart::Spot, "solo start", "a free spot is claimed");
-    check(bots::soloStartPlan(false, false, false) == bots::SoloStart::Place, "solo start", "a camp with no spot uses its place");
+    bots::CampClaims claims;
+    claims.setFeature(true);
+    addBuilt(claims, 5, 100);
+    addBuilt(claims, 8, 100);
+    const auto who = solo(1);
+    check(claims.arrive(who, 5), "solo start", "the bot already holds a spot");
+    const auto kept = bots::soloStartClaim(claims, who, true, false, false, false);
+    check(kept == bots::SoloStart::Keep && claims.standing(who) == 5, "solo start", "no spot and no cluster leaves the claim");
+    const auto loose = bots::soloStartClaim(claims, who, true, false, false, true);
+    check(loose == bots::SoloStart::Loose && !claims.holds(who), "solo start", "a cluster releases the old spot");
+    check(claims.arrive(who, 5), "solo start", "the bot holds the spot again");
+    const auto spot = bots::soloStartClaim(claims, who, true, true, true, false);
+    check(spot == bots::SoloStart::Spot && claims.standing(who) == 5, "solo start", "a landed spot keeps the claim the take stored");
+    // The preview passed and the take was refused. A cluster is Loose. No cluster is Keep, and the claim stays.
+    const auto refusedLoose = bots::soloStartClaim(claims, who, true, true, false, true);
+    check(refusedLoose == bots::SoloStart::Loose && !claims.holds(who), "solo start", "a refused take with a live cluster walks the cluster");
+    check(claims.arrive(who, 5), "solo start", "the bot holds the spot after the loose release");
+    const auto refusedKeep = bots::soloStartClaim(claims, who, true, true, false, false);
+    check(refusedKeep == bots::SoloStart::Keep && claims.standing(who) == 5, "solo start", "a refused take with no cluster changes nothing");
+    const auto place = bots::soloStartClaim(claims, who, false, false, false, false);
+    check(place == bots::SoloStart::Place && !claims.holds(who), "solo start", "a camp with no spot releases the old claim");
 }
 
 void randomWalk()

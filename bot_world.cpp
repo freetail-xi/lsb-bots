@@ -1339,7 +1339,7 @@ auto admitClaim(const uint32 spotId) -> bool
     // Off to on, this tick: campSpotById already answers a GM mark, and the machine has to as well.
     // On to off is featureSyncOnClaim's Defer. The sweep at the end of the tick drops those claims
     // after the dead-mark walks have been mended.
-    if (featureSyncOnClaim(campClaims().feature(), campSpotsOn()) == FeatureSync::Now)
+    if (claimFeatureSync(campClaims(), campSpotsOn()) == FeatureSync::Now)
     {
         syncCampClaims();
     }
@@ -1811,6 +1811,37 @@ auto soloBlockedByParty(const uint32 charId) -> bool
     return key != 0 && campClaims().holds(CampClaims::Owner::party(key));
 }
 
+auto partySpotOpen(const uint32 charId, const uint32 spotId, const uint32 campKey) -> bool
+{
+    if (charId == 0 || spotId == 0 || !admitClaim(spotId))
+    {
+        return false;
+    }
+    // The caller's key. A second lookup can name a different party during a swap, and a
+    // check against that other key would release the wrong owner and leave this claim up.
+    const auto key = partyClaimOwner(campKey, 0);
+    if (key == 0)
+    {
+        return false;
+    }
+    // The leader's own solo claim on this same spot would share it with the party.
+    // Drop that one claim so the spot stays one party or solos. A solo claim elsewhere stays.
+    // Other occupants still refuse the party claim, and then the solo claim stays.
+    auto&       claims   = campClaims();
+    const auto  self     = CampClaims::Owner::solo(charId);
+    const auto  owner    = CampClaims::Owner::party(key);
+    const bool  soloHere = claims.standing(self) == spotId || claims.next(self) == spotId;
+    if (!claims.free(spotId, owner, soloHere ? charId : 0))
+    {
+        return false;
+    }
+    if (soloHere)
+    {
+        claims.wipe(self);
+    }
+    return true;
+}
+
 auto claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, const bool pending, const uint32 campKey) -> bool
 {
     if (charId == 0 || spotId == 0 || !admitClaim(spotId))
@@ -1833,27 +1864,11 @@ auto claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, c
         }
         return claims.arrive(owner, spotId);
     }
-    // The caller's key. A second lookup can name a different party during a swap, and a
-    // check against that other key would release the wrong owner and leave this claim up.
-    const auto key = partyClaimOwner(campKey, 0);
-    if (key == 0)
+    if (!partySpotOpen(charId, spotId, campKey))
     {
         return false;
     }
-    // The leader's own solo claim on this same spot would share it with the party.
-    // Drop that one claim so the spot stays one party or solos. A solo claim elsewhere stays.
-    // Other occupants still refuse the party claim, and then the solo claim stays.
-    const auto self     = CampClaims::Owner::solo(charId);
-    const auto owner    = CampClaims::Owner::party(key);
-    const bool soloHere = claims.standing(self) == spotId || claims.next(self) == spotId;
-    if (!claims.free(spotId, owner, soloHere ? charId : 0))
-    {
-        return false;
-    }
-    if (soloHere)
-    {
-        claims.wipe(self);
-    }
+    const auto owner = CampClaims::Owner::party(partyClaimOwner(campKey, 0));
     if (pending)
     {
         return claims.commit(owner, spotId);
