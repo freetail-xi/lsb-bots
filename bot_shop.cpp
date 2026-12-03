@@ -58,6 +58,7 @@
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace bots
@@ -76,6 +77,12 @@ constexpr uint16 kWillowRod  = 17391;
 constexpr uint16 kLugworm    = 17395;
 constexpr uint32 kOldReserve = 1000; // SHOP_GIL_RESERVE before SMALL_PURSE. A purse under this may be spent whole
 constexpr uint16 kScrollBase = 4608; // spell id + this is the scroll. Cure is 1, so the scroll is 4609
+constexpr uint16 kBronzeCap  = 12448;
+constexpr uint16 kBronzeBody = 12576; // bronze harness
+constexpr uint16 kBronzeFeet = 12992; // solea
+constexpr auto   kWageSlot   = 30u;   // seconds. A bot starts a wage trip only in its own second of this window
+
+std::unordered_set<uint32> gWageSellers;
 
 struct Shelf
 {
@@ -680,7 +687,7 @@ auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
     {
         return true;
     }
-    if (tradeKept(id) || ownsCraftMaterial(bot, id) || id == bot.wantedItem || id == bot.farmItem)
+    if (tradeKept(id) || wageKeepsCraft(bot, PChar, PItem) || id == bot.wantedItem || id == bot.farmItem)
     {
         return true;
     }
@@ -959,6 +966,8 @@ void clearCoreFund(Bot& bot)
     bot.coreFundLevel = 0;
     bot.coreFundWatch = false;
     bot.coreFundAt    = {};
+    // The minute cache would otherwise still say "buy that scroll" after the earmark is gone.
+    bot.wageUntil = {};
 }
 
 // `watch` is set when the gil is already in hand and the buy trip is the one that must spend it.
@@ -1266,32 +1275,28 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 {
     auto& trip = *bot.shop;
-    // A core-scroll sell keeps going while the bag has room, and stops once gil above the floor covers the scroll.
+    // A wage sell keeps going through the surplus pile. The earmark is noted once the purse covers the
+    // piece, and the buy is the next trip. A core-scroll sell without the wage stops at that figure.
     // The next buy may spend that figure. A direct buy at or above 1000 gil keeps the share.
     if (trip.fundGil != 0 && gilAboveFloor(PChar) >= trip.fundGil)
     {
         const bool same = trip.fundItem != 0 && static_cast<uint8>(PChar->GetMJob()) == trip.fundJob && PChar->GetMLevel() == trip.fundLevel;
-        if (same)
+        if (same && bot.coreFundItem != trip.fundItem)
         {
             noteCoreFund(bot, PChar, trip.fundItem, trip.fundGil, false);
         }
-        else
+        else if (!same)
         {
             clearCoreFund(bot);
         }
-        if (trip.sold > 0)
+        if (!trip.wage)
         {
-            ShowInfoFmt("bots: {} sells {} items to {} for {}g", bot.name, trip.sold, prettyName(trip.npcName), trip.earned);
+            releaseShop(bot);
+            return false;
         }
-        releaseShop(bot);
-        return false;
     }
-    if (trip.fundGil == 0 && freeRoom(PChar) >= kBagRoom)
+    if (!trip.wage && trip.fundGil == 0 && freeRoom(PChar) >= kBagRoom)
     {
-        if (trip.sold > 0)
-        {
-            ShowInfoFmt("bots: {} sells {} items to {} for {}g", bot.name, trip.sold, prettyName(trip.npcName), trip.earned);
-        }
         releaseShop(bot);
         return false;
     }
@@ -1327,11 +1332,7 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     }
     if (PSell == nullptr)
     {
-        if (trip.sold > 0)
-        {
-            ShowInfoFmt("bots: {} sells {} items to {} for {}g", bot.name, trip.sold, prettyName(trip.npcName), trip.earned);
-        }
-        else
+        if (trip.sold == 0)
         {
             ShowInfoFmt("bots: {} skips shopping: nothing to sell", bot.name);
             trip.stopLogged = true;
@@ -1489,22 +1490,27 @@ void releaseShop(Bot& bot)
 {
     // The sell that just covered the scroll is not "the next trip". Its end arms the watch.
     // Any later trip that ends without buying that scroll drops the earmark.
-    // Every started trip ends with one stop line. noteShopStop writes it first; a buy or a silent release writes it here.
-    // A trip released before its first step never logged "goes shopping", so it logs no stop either.
+    // Every started trip ends with one stop line. A sale is that line: "sells N items for G gil at <vendor>".
+    // noteShopStop writes a stop first; a buy or a silent release writes it here. A trip released before its
+    // first step never logged "goes shopping", so it logs no stop either.
     if (bot.shop && bot.shop->started && !bot.shop->stopLogged)
     {
-        const char* why = "didn't buy";
-        if (bot.shop->spent > 0)
+        if (bot.shop->sold > 0 || bot.shop->earned > 0)
         {
-            why = "bought";
+            ShowInfoFmt("bots: {} sells {} items for {} gil at {}", bot.name, bot.shop->sold, bot.shop->earned, prettyName(bot.shop->npcName));
         }
-        else if (bot.shop->earned > 0 || bot.shop->sold > 0)
+        else
         {
-            why = "sold";
+            const char* why = bot.shop->spent > 0 ? "bought" : "didn't buy";
+            ShowInfoFmt("bots: {} stops shopping: {}", bot.name, why);
         }
-        ShowInfoFmt("bots: {} stops shopping: {}", bot.name, why);
         bot.shop->stopLogged = true;
     }
+    if (bot.shop && bot.shop->wage)
+    {
+        bot.wageUntil = {};
+    }
+    gWageSellers.erase(bot.charId);
     const bool fundMet = bot.shop && bot.shop->selling && bot.shop->fundGil != 0 && bot.coreFundItem != 0 && bot.coreFund == bot.shop->fundGil &&
                          bot.coreFundItem == bot.shop->fundItem;
     const bool started = bot.shop && bot.shop->started;
@@ -1548,7 +1554,14 @@ void noteShopStop(Bot& bot, const char* why)
     // step used to vanish here, then the same trip was built again on the next tick.
     if (bot.shop && !bot.shop->stopLogged)
     {
-        ShowInfoFmt("bots: {} stops shopping: {}", bot.name, why != nullptr ? why : "stopped");
+        if (bot.shop->sold > 0 || bot.shop->earned > 0)
+        {
+            ShowInfoFmt("bots: {} sells {} items for {} gil at {}", bot.name, bot.shop->sold, bot.shop->earned, prettyName(bot.shop->npcName));
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} stops shopping: {}", bot.name, why != nullptr ? why : "stopped");
+        }
         bot.shop->stopLogged = true;
     }
     releaseShop(bot);
@@ -2235,33 +2248,28 @@ auto shopCheapWeapon(CCharEntity* PChar, const uint8 job, const uint8 level, con
     return result;
 }
 
-// Cheapest armour a vendor sells for each empty body slot. One trip buys what a single vendor covers.
-// The scan ignores the purse and which slots are already full: the cheapest piece is the same for
-// every bot of this job, level, and zone, and a purse that cannot pay that price cannot pay any.
-auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
+// Cheapest armour a vendor sells for each body slot, ignoring the purse and which slots are full.
+// One answer per job, level, and zone for a minute. A broke bot and a bot who can pay share it.
+auto armourPick(CCharEntity* PChar) -> ArmourPick
 {
-    tickprof::Span span(tickprof::Part::Gear);
-    std::vector<ShopBuy> wants;
+    ArmourPick pick{};
     if (PChar == nullptr)
     {
-        return wants;
+        return pick;
     }
-    const auto gil   = spendCap(PChar);
     const auto job   = static_cast<uint8>(PChar->GetMJob());
     const auto level = PChar->GetMLevel();
     const auto race  = PChar->look.race;
-    if (gil == 0 || job == 0)
+    if (job == 0)
     {
-        return wants;
+        return pick;
     }
     const ArmourKey key{ job, level, race, static_cast<uint8>(PChar->profile.nation), static_cast<uint16>(PChar->getZone()), buyerKey(PChar) };
     static std::map<ArmourKey, ShopHit<ArmourPick>> held;
-    ArmourPick pick{};
     if (const auto hit = recallShop(held, key, std::chrono::minutes(1)))
     {
-        pick = *hit;
+        return *hit;
     }
-    else
     {
         for (std::size_t index = 0; index < kArmourSlots.size(); ++index)
         {
@@ -2304,6 +2312,26 @@ auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
         }
         storeShop(held, key, pick);
     }
+    return pick;
+}
+
+// Cheapest armour a vendor sells for each empty body slot. One trip buys what a single vendor covers.
+// The scan ignores the purse and which slots are already full: the cheapest piece is the same for
+// every bot of this job, level, and zone, and a purse that cannot pay that price cannot pay any.
+auto shopCheapArmour(CCharEntity* PChar) -> std::vector<ShopBuy>
+{
+    tickprof::Span span(tickprof::Part::Gear);
+    std::vector<ShopBuy> wants;
+    if (PChar == nullptr)
+    {
+        return wants;
+    }
+    const auto gil = spendCap(PChar);
+    if (gil == 0 || static_cast<uint8>(PChar->GetMJob()) == 0)
+    {
+        return wants;
+    }
+    const auto pick = armourPick(PChar);
     for (std::size_t index = 0; index < kArmourSlots.size(); ++index)
     {
         if (PChar->getEquip(kArmourSlots[index]) != nullptr)
@@ -3031,6 +3059,16 @@ void clearStaleCoreFund(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     {
         return;
     }
+    if (bot.coreFundItem == kBronzeCap || bot.coreFundItem == kBronzeBody || bot.coreFundItem == kBronzeFeet)
+    {
+        // The bronze fund is not a scroll. Owning the piece ends it. Job, level, and the 30 minute cap
+        // already ran in dropStaleCoreFund.
+        if (charutils::getItemCount(PChar, bot.coreFundItem) > 0)
+        {
+            clearCoreFund(bot);
+        }
+        return;
+    }
     if (bot.coreFundItem <= kScrollBase)
     {
         clearCoreFund(bot);
@@ -3144,6 +3182,59 @@ auto coreReadWaiting(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     return wait;
 }
 
+auto bronzePiece(const uint16 item) -> bool
+{
+    return item == kBronzeCap || item == kBronzeBody || item == kBronzeFeet;
+}
+
+struct BronzeGap
+{
+    uint16 item{};
+    uint32 price{};
+};
+
+// The cheapest empty-slot bronze cap, harness, or solea the purse cannot pay. 0 when the next
+// piece is not one of those, or when the purse can already pay it.
+auto unpaidBronze(CCharEntity* PChar, const bool hereOnly) -> BronzeGap
+{
+    BronzeGap best{};
+    if (PChar == nullptr)
+    {
+        return best;
+    }
+    const auto cap  = spendCap(PChar);
+    const auto pick = armourPick(PChar);
+    for (std::size_t index = 0; index < kArmourSlots.size(); ++index)
+    {
+        if (PChar->getEquip(kArmourSlots[index]) != nullptr)
+        {
+            continue;
+        }
+        const auto item = pick.item[index];
+        if (!bronzePiece(item))
+        {
+            continue;
+        }
+        // In the bag already, just not worn. clearStaleCoreFund drops the fund on the same count.
+        // Buying again would be a second cap, harness, or solea.
+        if (charutils::getItemCount(PChar, item) > 0)
+        {
+            continue;
+        }
+        const auto price = openPrice(PChar, item, hereOnly);
+        if (price == 0 || price <= cap)
+        {
+            continue;
+        }
+        if (best.item == 0 || price < best.price)
+        {
+            best.item  = item;
+            best.price = price;
+        }
+    }
+    return best;
+}
+
 // One cheapest piece for an empty armour slot. The early buy stops after that piece.
 auto oneArmour(CCharEntity* PChar, const bool hereOnly) -> uint16
 {
@@ -3234,6 +3325,12 @@ auto fundCoreSell(Bot& bot, CCharEntity* PChar, const uint32 need, const uint16 
     bot.shop->fundJob   = static_cast<uint8>(PChar->GetMJob());
     bot.shop->fundLevel = PChar->GetMLevel();
     bot.shop->earlyBuy  = true;
+    // The wage sells the surplus pile, not only enough for this one price.
+    if (gilWageOn())
+    {
+        bot.shop->wage = true;
+        gWageSellers.insert(bot.charId);
+    }
     if (here && bot.shop->zone == PChar->getZone())
     {
         bot.shop->partyTown = true;
@@ -3363,6 +3460,30 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
 
     // Gil earmarked for one scroll is not spent on a weapon or armour, and that trip would drop the earmark.
+    // A bronze fund is the armour buy: spend it on that cap, harness, or solea.
+    if (gilWageOn() && bronzePiece(bot.coreFundItem) && bot.coreFund != 0 && gilAboveFloor(PChar) >= bot.coreFund)
+    {
+        const std::vector<ShopBuy> wants{ ShopBuy{ bot.coreFundItem, 1 } };
+        uint16                     unsold = 0;
+        if (!shopForSupplies(bot, PChar, wants, unsold, true, false, here, true, bot.coreFund) || !bot.shop)
+        {
+            waitEarly(bot, tick, std::chrono::minutes(1));
+            return false;
+        }
+        stretchForeignTrip(bot, PChar, tick);
+        if (here && bot.shop->zone == PChar->getZone())
+        {
+            bot.shop->partyTown = true;
+        }
+        else if (here)
+        {
+            releaseShop(bot);
+            return false;
+        }
+        bot.shop->wage = true;
+        gWageSellers.insert(bot.charId);
+        return true;
+    }
     if (bot.coreFundItem != 0)
     {
         waitEarly(bot, tick, std::chrono::minutes(1));
@@ -3403,6 +3524,20 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     if (item == 0 && poor && !focus && !oweCore)
     {
         item = oneArmour(PChar, here);
+        // A bronze piece already in the bag is not an empty slot. unpaidBronze below looks for the next one.
+        if (bronzePiece(item) && charutils::getItemCount(PChar, item) > 0)
+        {
+            item = 0;
+        }
+    }
+    if (item == 0 && gilWageOn() && poor && !focus && !oweCore)
+    {
+        const auto gap = unpaidBronze(PChar, here);
+        if (gap.item != 0 && fundCoreSell(bot, PChar, gap.price, gap.item, here, tick))
+        {
+            stretchForeignTrip(bot, PChar, tick);
+            return true;
+        }
     }
     if (item == 0)
     {
@@ -3900,8 +4035,9 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     const bool partyTown = PChar != nullptr && bot.shop->partyTown && PChar->PParty != nullptr && PChar->loc.zone != nullptr &&
                            PChar->getZone() == bot.shop->zone;
     const bool partyErrand = bot.shop->partyErrand;
+    const bool wageSell    = bot.shop->wage;
     if (PChar == nullptr || bot.citizen || (PChar != nullptr && PChar->isDead()) ||
-        (PChar != nullptr && PChar->PParty != nullptr && !partyTown && !partyErrand))
+        (PChar != nullptr && PChar->PParty != nullptr && !partyTown && !partyErrand && !wageSell))
     {
         const char* why = "stopped";
         if (PChar != nullptr && PChar->PParty != nullptr)
@@ -4254,6 +4390,277 @@ auto sellFingerprint(const Bot& bot, CCharEntity* PChar, const int room) -> uint
     return h;
 }
 
+auto wageSeller(const uint32 charId) -> bool
+{
+    return gWageSellers.contains(charId);
+}
+
+auto partyWageTaken(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member != nullptr && member->id != PChar->id && gWageSellers.contains(member->id))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The leader leaving the camp zone pulls the party along. A member can go. A solo leader can go.
+auto leadsFieldParty(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
+    {
+        return false;
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member != nullptr && member != PChar && member->objtype == TYPE_PC)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto wageWindow(const Bot& bot, const timer::time_point tick) -> bool
+{
+    const auto sec = static_cast<uint32>(std::chrono::duration_cast<std::chrono::seconds>(tick.time_since_epoch()).count());
+    return (bot.charId % kWageSlot) == (sec % kWageSlot);
+}
+
+// The next core scroll, or the next bronze piece. Cached for a minute at this purse, job, and level.
+// A learned scroll, or a cleared earmark, does not keep that answer.
+void refreshWage(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    const auto gil   = gilOf(PChar);
+    const auto job   = static_cast<uint8>(PChar->GetMJob());
+    const auto level = PChar->GetMLevel();
+    const auto learned = [&](const uint16 item) -> bool
+    {
+        if (item <= kScrollBase)
+        {
+            return false;
+        }
+        const auto spellId = static_cast<uint16>(item - kScrollBase);
+        return spellId < MAX_SPELL_ID && charutils::hasSpell(PChar, spellId) != 0;
+    };
+    const auto remember = [&]()
+    {
+        bot.wageGil   = gil;
+        bot.wageJob   = job;
+        bot.wageLevel = level;
+        bot.wageUntil = tick + std::chrono::minutes(1);
+    };
+    if (bot.coreFundItem != 0 && bot.coreFund != 0 && gilAboveFloor(PChar) >= bot.coreFund && !learned(bot.coreFundItem) &&
+        (bronzePiece(bot.coreFundItem) || bot.coreFundItem > kScrollBase))
+    {
+        bot.wageItem   = bot.coreFundItem;
+        bot.wagePrice  = bot.coreFund;
+        bot.wageAfford = true;
+        remember();
+        return;
+    }
+    if (tick < bot.wageUntil && bot.wageGil == gil && bot.wageJob == job && bot.wageLevel == level && !learned(bot.wageItem))
+    {
+        return;
+    }
+    bot.wageItem   = 0;
+    bot.wagePrice  = 0;
+    bot.wageAfford = false;
+    remember();
+
+    const bool poor = smallPurseOn() && gil < kOldReserve;
+    const auto cap  = poor ? gilAboveFloor(PChar) : earlySpend(PChar);
+    const auto core = chooseCore(bot, PChar, false, tick);
+    if (core.unread)
+    {
+        return;
+    }
+    if (core.price > 0 && core.item != 0 && core.zone != 0)
+    {
+        bot.wageItem  = core.item;
+        bot.wagePrice = core.price;
+        const bool fundBuy = bot.coreFundItem == core.item && bot.coreFund != 0 && core.price <= bot.coreFund && gilAboveFloor(PChar) >= core.price;
+        bot.wageAfford     = fundBuy || (cap > 0 && core.price <= cap);
+        return;
+    }
+    if (const auto gap = unpaidBronze(PChar, false); gap.item != 0)
+    {
+        bot.wageItem   = gap.item;
+        bot.wagePrice  = gap.price;
+        bot.wageAfford = false;
+        return;
+    }
+    if (const auto item = oneArmour(PChar, false); bronzePiece(item) && charutils::getItemCount(PChar, item) == 0)
+    {
+        const auto price = openPrice(PChar, item, false);
+        if (price != 0)
+        {
+            bot.wageItem   = item;
+            bot.wagePrice  = price;
+            bot.wageAfford = cap > 0 && price <= cap;
+        }
+    }
+}
+
+auto shopWageIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!gilWageOn() || !shoppingOn() || PChar == nullptr || bot.shop || bot.citizen)
+    {
+        return false;
+    }
+    if (PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty))
+    {
+        return false;
+    }
+    if (bot.fishing || bot.crafting || bot.gather || bot.bazaar || auctionBusy(bot) || bot.mission || bot.hourglass)
+    {
+        return false;
+    }
+    if (PChar->PAI == nullptr || PChar->PAI->IsEngaged() || PChar->isDead() || PChar->isInEvent() || PChar->status != xi::Status::Normal)
+    {
+        return false;
+    }
+    if (bot.coreFundItem != 0)
+    {
+        clearStaleCoreFund(bot, PChar, tick);
+    }
+
+    refreshWage(bot, PChar, tick);
+    if (bot.wageItem == 0 || bot.wagePrice == 0)
+    {
+        return false;
+    }
+
+    // Spread starts so a camp, and a zone of solos, do not walk out on the same tick.
+    // The bag scan waits for this: an idle camp used to price every stack on every tick.
+    if (!wageWindow(bot, tick) || partyWageTaken(PChar))
+    {
+        return false;
+    }
+    // The minute cache can still name a bronze piece that landed in the bag since. Do not sell for a second one.
+    if (bronzePiece(bot.wageItem) && charutils::getItemCount(PChar, bot.wageItem) > 0)
+    {
+        bot.wageUntil = {};
+        refreshWage(bot, PChar, tick);
+        if (bot.wageItem == 0 || bot.wagePrice == 0 || (bronzePiece(bot.wageItem) && charutils::getItemCount(PChar, bot.wageItem) > 0))
+        {
+            return false;
+        }
+    }
+
+    if (!bot.wageAfford)
+    {
+        const auto room    = freeRoom(PChar);
+        const bool backoff = tick < bot.shopSellAfter;
+        const auto print   = backoff && room >= 0 ? sellFingerprint(bot, PChar, room) : uint64{ 0 };
+        if (backoff && bot.shopSellScan != timer::time_point{} && tick < bot.shopSellScan + kSellRescan && print == bot.shopSellSeen)
+        {
+            return false;
+        }
+        const auto freeing = sellableSlots(bot, PChar);
+        if (freeing < 1)
+        {
+            if (!backoff && freeing >= 0 && room >= 0)
+            {
+                bot.shopSellAfter = tick + kSellWait;
+                bot.shopSellSeen  = sellFingerprint(bot, PChar, room);
+                bot.shopSellScan  = tick;
+            }
+            return false;
+        }
+    }
+
+    const auto tripStarted = [&]()
+    {
+        bot.shopSellAfter = {};
+        bot.shopSellScan  = {};
+    };
+
+    if (bot.wageAfford)
+    {
+        // The leader leaving the zone pulls the party. Decide that before a trip exists: releasing one
+        // that never started is an early buy, and that sets earlyBuyAt for a minute, every window.
+        const bool lead = leadsFieldParty(PChar);
+        if (lead)
+        {
+            uint32 shelfPrice = 0;
+            uint16 shelfZone  = 0;
+            if (!supplyShelf(PChar, bot.wageItem, shelfPrice, shelfZone, false) || static_cast<uint16>(PChar->getZone()) != shelfZone)
+            {
+                return false;
+            }
+        }
+        const std::vector<ShopBuy> wants{ ShopBuy{ bot.wageItem, 1 } };
+        uint16                     unsold = 0;
+        if (!shopForSupplies(bot, PChar, wants, unsold, true, false, lead, true, bot.wagePrice) || !bot.shop)
+        {
+            return false;
+        }
+        bot.shop->wage = true;
+        gWageSellers.insert(bot.charId);
+        stretchForeignTrip(bot, PChar, tick);
+        tripStarted();
+        return true;
+    }
+
+    int best  = -1;
+    int score = 0;
+    for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
+    {
+        const auto& row = shops::kVendors[vendor];
+        if (pastShop(row.zone) || vendorUnreached(PChar, row) || menuVendor(row) || row.guild != 0 || row.count == 0)
+        {
+            continue;
+        }
+        const auto sc = vendorScore(PChar, row);
+        if (best < 0 || sc < score)
+        {
+            best  = static_cast<int>(vendor);
+            score = sc;
+        }
+    }
+    if (best < 0)
+    {
+        return false;
+    }
+    const bool cross = static_cast<uint16>(PChar->getZone()) != shops::kVendors[static_cast<uint16>(best)].zone;
+    if (leadsFieldParty(PChar) && cross)
+    {
+        return false;
+    }
+    if (moveFreeOn() && tick < bot.shopCrossAfter && cross)
+    {
+        return false;
+    }
+    beginTrip(bot, PChar, static_cast<uint16>(best), true, tick);
+    if (!bot.shop)
+    {
+        return false;
+    }
+    bot.shop->wage      = true;
+    bot.shop->fundGil   = bot.wagePrice;
+    bot.shop->fundItem  = bot.wageItem;
+    bot.shop->fundJob   = static_cast<uint8>(PChar->GetMJob());
+    bot.shop->fundLevel = PChar->GetMLevel();
+    gWageSellers.insert(bot.charId);
+    stretchForeignTrip(bot, PChar, tick);
+    bot.shopSellAfter = {};
+    bot.shopSellScan  = {};
+    return true;
+}
+
+void dropWageSeller(const uint32 charId)
+{
+    gWageSellers.erase(charId);
+}
+
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     tickprof::Span errand(tickprof::Part::Errand);
@@ -4263,6 +4670,17 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     }
     if (!shoppingOn() || PChar == nullptr || bot.shop || bot.citizen || PChar->PParty != nullptr || bot.fishing || bot.crafting || bot.gather ||
         auctionBusy(bot))
+    {
+        return false;
+    }
+    // The wage may leave a starter camp. The focus still blocks the ordinary full-bag sell below.
+    // While a scroll or bronze piece is unpaid, that sell owns the trip: the full-bag path would
+    // cancel the cross-zone walk because the solo spot is still set.
+    if (gilWageOn() && shopWageIfNeeded(bot, PChar, tick))
+    {
+        return true;
+    }
+    if (gilWageOn() && bot.wagePrice > 0 && !bot.wageAfford)
     {
         return false;
     }
@@ -4278,9 +4696,13 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     }
     if (room >= kBagRoom)
     {
-        bot.shopNoSell    = false;
-        bot.shopSellAfter = {};
-        bot.shopSellScan  = {};
+        // A wage that found nothing to sell is waiting this out. Clearing it here would look again every tick.
+        if (!(gilWageOn() && tick < bot.shopSellAfter))
+        {
+            bot.shopNoSell    = false;
+            bot.shopSellAfter = {};
+            bot.shopSellScan  = {};
+        }
         return false;
     }
     // The same stacks price higher on a bazaar. Leave them for that sit; do not walk them to an NPC.
@@ -4381,6 +4803,21 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
 
 auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool
 {
+    // A wage stack a vendor would buy is not deleted, including in a party. The purge only runs once
+    // the bag is nearly full, so the scan waits for that. A trip already walking keeps the bag too.
+    if (gilWageOn() && shoppingOn() && PChar != nullptr && PChar->loc.zone != nullptr && !bot.citizen)
+    {
+        if (bot.shop)
+        {
+            return true;
+        }
+        const auto room = freeRoom(PChar);
+        if (room >= 0 && room < kBagRoom && !bot.shopNoSell && !bot.fishing && !bot.crafting && !bot.gather && !auctionBusy(bot) &&
+            sellableSlots(bot, PChar) > 0)
+        {
+            return true;
+        }
+    }
     if (!shoppingOn() || PChar == nullptr || PChar->loc.zone == nullptr || bot.citizen || PChar->PParty != nullptr)
     {
         return false;

@@ -265,6 +265,13 @@ auto claimCount(const uint8 kind, const uint32 key, const uint32 self) -> int
     return all->second - mine;
 }
 std::unordered_set<uint16>       gMats[8]; // crystal and ingredients of recipes whose main craft is this one
+// craft index, skill level 0..110, item. Recipes whose cap is within 10 of that level. GIL_WAGE keep.
+std::unordered_set<uint32>       gSoon;
+
+auto soonPack(const int craftIndex, const int level, const uint16 itemId) -> uint32
+{
+    return (static_cast<uint32>(craftIndex) << 24) | (static_cast<uint32>(level) << 16) | itemId;
+}
 
 auto itemName(const uint16 id) -> std::string
 {
@@ -2343,7 +2350,8 @@ void loadTradeData()
         }
         for (int craft = 0; craft < 8; ++craft)
         {
-            if (mainCap(recipe, static_cast<uint8>(kCraft0 + craft)) < 0)
+            const int cap = mainCap(recipe, static_cast<uint8>(kCraft0 + craft));
+            if (cap < 0)
             {
                 continue;
             }
@@ -2353,6 +2361,23 @@ void loadTradeData()
                 if (itemId != 0)
                 {
                     gMats[craft].insert(itemId);
+                }
+            }
+            // inBand is cap in [level, level + 10], so this recipe is "soon" for levels cap-10 through cap.
+            const int lo = std::max(0, cap - 10);
+            const int hi = std::min(cap, 110);
+            for (int level = lo; level <= hi; ++level)
+            {
+                if (recipe.crystal != 0)
+                {
+                    gSoon.insert(soonPack(craft, level, recipe.crystal));
+                }
+                for (const auto itemId : recipe.ingredient)
+                {
+                    if (itemId != 0)
+                    {
+                        gSoon.insert(soonPack(craft, level, itemId));
+                    }
                 }
             }
         }
@@ -2653,6 +2678,78 @@ auto ownsCraftMaterial(const Bot& bot, const uint16 itemId) -> bool
         return index >= 0 && index <= 7 && gMats[index].contains(itemId);
     };
     return listed(main) || listed(second);
+}
+
+auto soonCraftItem(const xi::SkillType craft, const int level, const uint16 itemId) -> bool
+{
+    const int index = static_cast<int>(craft) - static_cast<int>(kCraft0);
+    if (index < 0 || index > 7 || level < 0 || level > 110 || itemId == 0)
+    {
+        return false;
+    }
+    return gSoon.contains(soonPack(index, level, itemId));
+}
+
+// The first slots of this id, up to one stack. A later slot is the pile a vendor buys.
+auto keepsCrystalStack(CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (PChar == nullptr || PItem == nullptr)
+    {
+        return true;
+    }
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
+    if (PBag == nullptr)
+    {
+        return true;
+    }
+    const auto id  = PItem->getID();
+    const auto cap = std::max<uint32>(1, PItem->getStackSize());
+    uint32     before = 0;
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* row = PBag->GetItem(slot);
+        if (row == nullptr || row->getID() != id)
+        {
+            continue;
+        }
+        if (row == PItem)
+        {
+            return before < cap && before + row->getQuantity() <= cap;
+        }
+        before += row->getQuantity();
+    }
+    return true;
+}
+
+auto wageKeepsCraft(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (PItem == nullptr)
+    {
+        return false;
+    }
+    const auto id = PItem->getID();
+    if (!gilWageOn())
+    {
+        return ownsCraftMaterial(bot, id);
+    }
+    const auto [main, second] = craftsFor(bot);
+    const auto soon           = [&](const xi::SkillType craft) -> bool
+    {
+        if (craft == xi::SkillType::None || PChar == nullptr)
+        {
+            return false;
+        }
+        return soonCraftItem(craft, levelOf(PChar, static_cast<uint8>(craft)), id);
+    };
+    if (!soon(main) && !soon(second))
+    {
+        return false;
+    }
+    if (isCrystal(id))
+    {
+        return keepsCrystalStack(PChar, PItem);
+    }
+    return true;
 }
 
 void stopFishing(Bot& bot, PacketSystem& packets, const timer::time_point tick, const std::string_view reason)

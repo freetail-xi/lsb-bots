@@ -1524,6 +1524,15 @@ inline auto smallPurseOn() -> bool
     return tickMemo<Tag, bool>([] { return freshStartOn() || settingOr<bool>("bots.SMALL_PURSE", false); });
 }
 
+// Player-like gil: sell surplus crystals and junk to an NPC when the purse cannot pay the next
+// core scroll or bronze piece. false on Freetail. The test server turns it on, with SHOPPING.
+// Not forced by FRESH_START. The auction house stays off.
+inline auto gilWageOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.GIL_WAGE", false); });
+}
+
 // The card's goal list. false: think does not plan, and the job plan is unchanged.
 // On without FRESH_START it can still print GOALS_LOG_BOT. The card steers play only when both are on.
 inline auto goalsOn() -> bool
@@ -2234,6 +2243,7 @@ struct ShopTrip
     bool              smallPurse{}; // log "(small purse)": the purse was under the old 1000 reserve
     bool              earlyBuy{};   // SMALL_PURSE trip. One that spends nothing waits before another ask
     uint32            fundGil{};    // a sell that stops once the purse can pay this, even when the bag has room
+    bool              wage{};       // GIL_WAGE: sell the surplus pile, and the trip may leave a bot party between pulls
     bool              partyErrand{}; // first spell only, and only while this job can cast nothing: may leave a real player's party to buy it
     uint16            fundItem{};   // the scroll that sell is paying for
     uint8             fundJob{};    // main job when the sell started. A change before it finishes drops the fund
@@ -2744,6 +2754,13 @@ struct Bot
     uint64                      shopSellSeen{};  // bag fingerprint at the last "not worth it" scan (bot_shop sellFingerprint)
     timer::time_point           shopSellScan{};  // when that scan ran; unset once a scan says worth it or the bag has room
     timer::time_point           shopCrossAfter{}; // a cross-zone sell cancelled while a field spot or starter trip is set
+    uint16                      wageItem{};      // next core scroll or bronze piece the wage is saving for. 0 is none
+    uint32                      wagePrice{};
+    uint32                      wageGil{};       // purse when wageItem was cached. A gil change recomputes
+    uint8                       wageJob{};       // main job then. A job change recomputes
+    uint8                       wageLevel{};     // main level then. A level change recomputes
+    bool                        wageAfford{};    // the purse can already pay wagePrice
+    timer::time_point           wageUntil{};     // that answer, cached so the shop table is not walked every tick. Cleared when the earmark is
     std::optional<BazaarTrip>   bazaar;          // a Jeuno sit, or a town-life sit; empty when not on one
     bool                        townBazaar{};    // this sit is a town-life mood, not the Jeuno trip
     bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list
@@ -3679,6 +3696,9 @@ struct PlayerCraft
 
 auto playerCraft(CCharEntity* PChar, uint16 itemId) -> PlayerCraft;
 auto ownsCraftMaterial(const Bot& bot, uint16 itemId) -> bool; // an ingredient or crystal of this bot's own craft
+// GIL_WAGE off: the same as ownsCraftMaterial. On: one stack of each crystal a soon recipe uses,
+// and a non-crystal ingredient only when a recipe within 10 skill of this bot uses it.
+auto wageKeepsCraft(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool;
 void settleSupply(Bot& bot, CCharEntity* PChar, timer::time_point tick); // count a finished CRAFT_SUPPLY plan. No-op while the switch is off
 void supplyCensus(timer::time_point tick);                               // the craft-supply line, and only while the switch is on
 
@@ -3757,6 +3777,12 @@ auto shopMenuToClose(const CCharEntity* PChar, uint32 shopNpc) -> bool;
 void noteShopStop(Bot& bot, const char* why);
 void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the menu and drop the walk
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// GIL_WAGE: sell surplus, or buy the next scroll or bronze piece, when the purse cannot pay.
+// A bot party may do this between pulls. One member of a party at a time. The leader does not
+// leave the camp zone (the party would follow). True when a trip started.
+auto shopWageIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto wageSeller(uint32 charId) -> bool; // this bot is on a GIL_WAGE shop trip
+void dropWageSeller(uint32 charId);     // logout. releaseShop already erases a trip that ends
 auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool; // the bag purge waits while a sell can still happen
 
 // Jeuno bazaar. BAZAAR false leaves every one of these dormant.

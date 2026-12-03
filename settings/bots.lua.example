@@ -157,6 +157,13 @@ xi.settings.bots =
     -- job's first spell scroll, then one cheap armour piece). The share no longer blocks a 67 gil scroll.
     SMALL_PURSE      = false,
     SHOP_GIL_FLOOR   = 10, -- Gil that early buy leaves. One lugworm is 9. A few gil for a home point warp when MOVE_WARPS is on. Ignored while SMALL_PURSE is off
+    -- false on Freetail. The test server turns this on in its own bots.lua, with SHOPPING = true.
+    -- On: keep one stack of each crystal a recipe within 10 skill uses, and other ingredients only
+    -- when that skill will use them soon. Sell the rest and the junk to an NPC when the purse cannot
+    -- pay the next core scroll or bronze piece (cap, harness, solea). A bot party may send one member
+    -- between pulls. The bag purge does not delete a stack a vendor would buy. NPC prices only.
+    -- Bazaars and the auction house are not this wage. AH_ENABLED stays false. FRESH_START does not force this on.
+    GIL_WAGE         = false,
 
     -- What a bot does with no party. false keeps today's hunt, seek, and in-view gather.
     ACTIVITIES           = true,
