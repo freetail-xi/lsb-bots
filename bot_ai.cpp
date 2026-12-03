@@ -2694,11 +2694,32 @@ auto linkBeside(CMobEntity* PMob) -> bool
     return false;
 }
 
-// Too Weak through Easy Prey, and never a linker. Decent Challenge only at full HP and full MP.
-// Even Match and above is how the Stone BLMs died: +1 is Tough at these levels.
+// The HP/MP bar huntFieldReady uses for a solo low mage. Melee (the opening cast is not paid for twice)
+// hunts at kRestHPP. A cast fight hunts at kHuntHPP and 50% MP. Rest uses the same lines, so there is
+// no band where the mage neither hunts nor kneels.
+auto lowMageHuntBar(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->GetHPP() < kRestHPP)
+    {
+        return false;
+    }
+    if (!lowMageOpening(PChar))
+    {
+        return true;
+    }
+    if (PChar->GetHPP() < kHuntHPP)
+    {
+        return false;
+    }
+    return PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 50;
+}
+
+// Too Weak through Easy Prey. Decent Challenge at the hunt bar above, so a mage who is cleared to hunt
+// takes one instead of standing on it. Even Match only at level 1: nothing in the game is weaker, and
+// +1 is still Tough. The caller asks linkBeside of the row this accepts, not of every row.
 auto lowMagePrey(CCharEntity* PChar, CMobEntity* PMob) -> bool
 {
-    if (PChar == nullptr || PMob == nullptr || linkBeside(PMob))
+    if (PChar == nullptr || PMob == nullptr)
     {
         return false;
     }
@@ -2707,7 +2728,13 @@ auto lowMagePrey(CCharEntity* PChar, CMobEntity* PMob) -> bool
     {
         return true;
     }
-    return diff == static_cast<uint8>(EMobDifficulty::DecentChallenge) && PChar->GetHPP() >= 100 && (PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 100);
+    const bool decent  = diff == static_cast<uint8>(EMobDifficulty::DecentChallenge);
+    const bool evenAt1 = PChar->GetMLevel() <= 1 && diff == static_cast<uint8>(EMobDifficulty::EvenMatch);
+    if (!decent && !evenAt1)
+    {
+        return false;
+    }
+    return lowMageHuntBar(PChar);
 }
 
 // Nearest open mob in hunt range that no other bot is already walking to. The snapshot is the claim check.
@@ -2773,11 +2800,12 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
     CMobEntity* best = nullptr;
     for (const auto& cand : cands)
     {
-        if (weak && linkBeside(cand.mob))
+        // CheckMob is cheap. linkBeside walks the mob's party, so only a row this would take is asked.
+        if (lowMage && !lowMagePrey(PChar, cand.mob))
         {
             continue;
         }
-        if (lowMage && !lowMagePrey(PChar, cand.mob))
+        if ((weak || lowMage) && linkBeside(cand.mob))
         {
             continue;
         }
@@ -2809,20 +2837,8 @@ auto huntFieldReady(const CCharEntity* PChar) -> bool
     }
     if (PChar->PParty == nullptr && lowLevelMage(PChar))
     {
-        if (PChar->GetHPP() < kRestHPP)
-        {
-            return false;
-        }
-        // Melee-only until it can pay for an opening cast and a second one. That fight uses the HP bar.
-        if (!lowMageOpening(PChar))
-        {
-            return true;
-        }
-        if (PChar->GetHPP() < kHuntHPP)
-        {
-            return false;
-        }
-        return PChar->GetMaxMP() == 0 || PChar->GetMPP() >= 50;
+        // Same bar lowMagePrey uses for Decent Challenge, and for Even Match at level 1.
+        return lowMageHuntBar(PChar);
     }
     const bool spellless = spelllessMelee(PChar);
     if (PChar->GetHPP() < (spellless ? kRestHPP : kHuntHPP))
@@ -2903,11 +2919,12 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
     std::stable_sort(near.begin(), near.end(), [](const Near& a, const Near& b) { return a.away2 < b.away2; });
     for (const auto& row : near)
     {
-        if (weak && linkBeside(row.mob))
+        // CheckMob is cheap. linkBeside walks the mob's party, so only a row this would take is asked.
+        if (lowMage && !lowMagePrey(PChar, row.mob))
         {
             continue;
         }
-        if (lowMage && !lowMagePrey(PChar, row.mob))
+        if ((weak || lowMage) && linkBeside(row.mob))
         {
             continue;
         }
@@ -5685,10 +5702,12 @@ auto soloGaps(const CCharEntity* PChar) -> std::pair<int, int>
     }
     auto gaps = soloGaps(PChar != nullptr ? PChar->GetMJob() : xi::Job::NONE);
     // Easy prey is the levels under the bot. +1 is Tough and is what killed the spell-less BLMs.
-    // A low mage's Decent Challenge is a level under it (gap -1). Even Match stays off the camp list.
+    // A low mage's Decent Challenge is a level under it (gap -1). Even Match stays off the camp list,
+    // except at level 1, where nothing is weaker and a same-level camp is the only fight.
     if (PChar != nullptr && PChar->PParty == nullptr && lowLevelMage(PChar))
     {
-        gaps.second = std::min(gaps.second, -1);
+        const int cap = PChar->GetMLevel() <= 1 ? 0 : -1;
+        gaps.second   = std::min(gaps.second, cap);
     }
     else if (spelllessMelee(PChar))
     {
@@ -15680,6 +15699,21 @@ void clearSoloFight(Bot& bot)
     bot.soloAt      = {};
 }
 
+// A kill drops the target. The mob is dead or already gone; a living one is a real disengage.
+auto soloTargetDead(const uint32 id) -> bool
+{
+    if (id == 0)
+    {
+        return false;
+    }
+    auto* PMob = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(id, TYPE_MOB));
+    if (PMob == nullptr || PMob->PAI == nullptr)
+    {
+        return true;
+    }
+    return PMob->isDead() || !PMob->PAI->IsSpawned();
+}
+
 void noteSoloDisengage(Bot& bot)
 {
     if (bot.soloMob == 0)
@@ -15687,6 +15721,16 @@ void noteSoloDisengage(Bot& bot)
         return;
     }
     ShowInfoFmt("bots: {} disengages {}", bot.name, bot.soloMobName);
+    clearSoloFight(bot);
+}
+
+void noteSoloKill(Bot& bot)
+{
+    if (bot.soloMob == 0)
+    {
+        return;
+    }
+    ShowInfoFmt("bots: {} kills {}", bot.name, bot.soloMobName);
     clearSoloFight(bot);
 }
 
@@ -15735,13 +15779,28 @@ void noteSoloFight(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const t
     {
         if (PChar != nullptr && PChar->PAI != nullptr && !PChar->isDead())
         {
-            noteSoloDisengage(bot);
+            if (soloTargetDead(bot.soloMob))
+            {
+                noteSoloKill(bot);
+            }
+            else
+            {
+                noteSoloDisengage(bot);
+            }
         }
         return;
     }
     if (bot.soloMob != PTarget->id)
     {
-        noteSoloDisengage(bot);
+        // An add already on the bot is the next target. The mob that just died is a kill, not a retreat.
+        if (soloTargetDead(bot.soloMob))
+        {
+            noteSoloKill(bot);
+        }
+        else
+        {
+            noteSoloDisengage(bot);
+        }
         bot.soloMob     = PTarget->id;
         bot.soloMobName = prettyName(PTarget->getName());
         bot.soloMobLv   = PTarget->GetMLevel();
