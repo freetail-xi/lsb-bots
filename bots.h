@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "bot_camps_data.h"
+
 #include "common/cbasetypes.h"
 #include "common/database.h"
 #include "common/mmo.h"
@@ -2741,6 +2743,9 @@ struct Bot
     timer::time_point           activityMove{};  // solo and farm: earliest walk to another spot
     std::optional<Place>        activitySpot{};  // where the current activity is going
     uint16                      activityCamp{ 0xFFFF }; // kCamps index while soloing a table camp; 0xFFFF otherwise
+    uint32                      campSpotId{ 0 };        // camps::Spot this solo is standing; 0 keeps the old wander
+    uint32                      campSpotNext{ 0 };      // the next spot, claimed only once the bot is standing on it
+    uint32                      campSpotLogged{ 0 };    // that id, once the arrival line has been logged
     uint16                      wantedItem{};    // a material to farm. While CRAFT_SUPPLY is off, a failed craft stores its cheapest gap here. A farm or AH plan sets it. 0 picks one
     Supply                      supply{};        // CRAFT_SUPPLY. Not read or written while that switch is off
     uint16                      farmItem{};      // the item this farm is collecting
@@ -3858,12 +3863,15 @@ auto chosenTank(uint32 partyId) -> uint32;
 void setPuller(CBattleEntity* PLeader, uint32 pullerId);
 void stopPulling(CBattleEntity* PLeader);
 void setCamp(CBattleEntity* PLeader);
+void moveCamp(CBattleEntity* PLeader, const position_t& pos); // shift a camp the party picked; a set_camp order stays
 void breakCamp(CBattleEntity* PLeader);
 void dropCampIfLeft(CCharEntity* PChar); // a pull for a zone this leader has left, so a town party can head out
 auto campSpot(const CCharEntity* PChar) -> std::optional<position_t>;
 auto campBlocked(xi::ZoneId zone, const position_t& pos, uint32 exceptLeader) -> bool; // another party's camp is on this spot
 auto partiesCamping(xi::ZoneId zone, uint32 exceptLeader) -> int;                     // other parties' pulls in this zone
 auto tableCampActive(const CCharEntity* PChar) -> bool;                               // this party is camped on a table row
+auto tableSpotCenter(const CCharEntity* PChar) -> std::optional<position_t>;          // the built spot this party is standing, if it has one
+auto tableSpotRadius(const CCharEntity* PChar) -> float;                              // that spot's radius, or 0 when the party is on the old wander
 auto campPreferredMob(const CCharEntity* PChar, const CMobEntity* PMob) -> bool;      // a table target at the party's average +1 to +5
 auto campPlace(const CCharEntity* PChar) -> std::optional<Place>; // copy of the Pull camp; empty when the party has none
 auto beingPulled(const CCharEntity* PChar, const CBattleEntity* PMob) -> bool;
@@ -4065,6 +4073,20 @@ void notePathCensus(timer::time_point tick);
 void noteGapCensus(timer::time_point tick); // top 10 zone pairs whose route could not be planned, once an hour
 
 // bot_world.cpp
+// Built once at startup from each camp zone's mobs.yaml (spawn points and roam regions).
+// rememberCampSpot replaces a spot with the same id, or appends. That is the override a later GM command writes.
+void buildCampSpots();
+auto campSpotsForRow(uint16 row) -> std::vector<camps::Spot>;
+auto campSpotById(uint32 id) -> std::optional<camps::Spot>;
+void rememberCampSpot(camps::Spot spot);
+// A party claim and a solo claim share the character id. A party claim is not dropped by a solo release.
+void claimCampSpot(uint32 charId, uint32 spotId, bool party);
+void releaseSoloSpot(uint32 charId);
+void releasePartySpot(uint32 charId); // a party claim only; a solo still standing keeps the spot
+void releaseCampSpot(uint32 charId);
+auto campClaimantOnline(uint32 charId) -> bool; // in the bot list, including while zoning. A missing bot's claim can be dropped.
+void retargetCampClaim(uint32 fromId, uint32 toId);
+auto campSpotFree(uint32 spotId, uint32 selfId, bool party) -> bool;
 auto afterEra(uint16 zoneId) -> bool; // Abyssea, and zones numbered 256 and up
 auto findCamps(uint8 level) -> std::vector<Place>;
 auto campZoneNames(uint8 level, std::size_t count) -> std::vector<std::string>;

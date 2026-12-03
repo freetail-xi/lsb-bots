@@ -8,6 +8,8 @@
 // are not visible to camp checks: a zone that only has one used to count as unlisted.
 #pragma once
 
+#include "common/types/position.h"
+
 #include <array>
 #include <cstdint>
 #include <string_view>
@@ -22,6 +24,25 @@ struct Camp
     uint8_t  hi;
     std::string_view targets; // comma separated template names
 };
+
+// One stand inside a kCamps row. id does not move when the list is rebuilt:
+// the zone is the high 16 bits, then the kCamps index, then the spot index.
+// A later override replaces the spot with the same id, or appends a new one.
+struct Spot
+{
+    uint32_t   id{};
+    uint16_t   zone{};
+    uint16_t   row{}; // index into kCamps
+    uint8_t    index{}; // 0-3 within that row, in the order they were built
+    position_t center{};
+    float      radius{ 25.0f }; // yalms, clamped 25-80
+    uint16_t   targets{};       // target spawns inside the radius
+};
+
+inline constexpr auto spotId(const uint16_t zone, const uint16_t row, const uint8_t index) -> uint32_t
+{
+    return (static_cast<uint32_t>(zone) << 16) | (static_cast<uint32_t>(row) << 4) | static_cast<uint32_t>(index);
+}
 
 // A 76-99 band. The classic rows all start at 70 or below.
 inline constexpr auto levelcapRow(const Camp& row) -> bool

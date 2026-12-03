@@ -638,6 +638,30 @@ auto levelOf(const CCharEntity* PChar) -> int
     return player ? lowest : highest;
 }
 
+// A set_camp order keeps the old 100 yalm reach around the point the player chose.
+// A built spot is used only while the leader is standing in that spot's zone.
+auto spotPullBoxed(const CCharEntity* PChar) -> bool
+{
+    if (PChar != nullptr && PChar->PParty != nullptr && PChar->PParty->GetLeader() != nullptr)
+    {
+        const auto it = pulls.find(PChar->PParty->GetLeader()->id);
+        if (it != pulls.end() && it->second.ordered)
+        {
+            return false;
+        }
+    }
+    return tableSpotRadius(PChar) > 0.0f;
+}
+
+auto spotPullReach(const CCharEntity* PChar) -> float
+{
+    if (!spotPullBoxed(PChar))
+    {
+        return kPullLimit;
+    }
+    return tableSpotRadius(PChar);
+}
+
 // Why a monster can't be pulled, or nullptr when it can.
 auto unpullable(const CCharEntity* PChar, CMobEntity* PMob, const position_t& camp, const int level, const int weakest, const int toughest) -> const char*
 {
@@ -666,7 +690,8 @@ auto unpullable(const CCharEntity* PChar, CMobEntity* PMob, const position_t& ca
     {
         return "wrong level";
     }
-    if (distance(camp, PMob->loc.p) > kPullLimit)
+    const float reach = spotPullReach(PChar);
+    if (distance(camp, PMob->loc.p) > reach)
     {
         return "too far";
     }
@@ -755,9 +780,19 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
 
     const auto search = [&](const bool preferred) -> CMobEntity*
     {
-        for (const auto& [radius, weakest] : { std::pair{ kPullNear, kWeakestGap }, std::pair{ kPullNear, kFallbackGap }, std::pair{ kPullLimit, kWeakestGap },
-                                               std::pair{ kPullLimit, kFallbackGap } })
+        const bool  boxed = spotPullBoxed(PChar);
+        const float box   = boxed ? spotPullReach(PChar) : kPullNear;
+        const float far   = boxed ? box : kPullLimit;
+        const std::array<std::pair<float, int>, 4> passes{
+            std::pair{ box, kWeakestGap },
+            std::pair{ box, kFallbackGap },
+            std::pair{ far, kWeakestGap },
+            std::pair{ far, kFallbackGap },
+        };
+        const std::size_t passCount = boxed ? 2 : passes.size();
+        for (std::size_t pass = 0; pass < passCount; ++pass)
         {
+            const auto [radius, weakest] = passes[pass];
             CMobEntity* PBest       = nullptr;
             bool        bestCrowded = true;
             float       bestAway2   = 0.0f;
@@ -1115,6 +1150,22 @@ auto pullStatus(const CCharEntity* PChar) -> std::string
 }
 
 // Naming a puller keeps the camp (only "camp here" moves it), and naming the one already pulling changes nothing.
+void moveCamp(CBattleEntity* PLeader, const position_t& pos)
+{
+    if (PLeader == nullptr)
+    {
+        return;
+    }
+    const auto it = pulls.find(PLeader->id);
+    if (it == pulls.end() || it->second.ordered)
+    {
+        return;
+    }
+    it->second.camp = pos;
+    it->second.zone = PLeader->getZone();
+    notePullZones();
+}
+
 void setPuller(CBattleEntity* PLeader, const uint32 pullerId)
 {
     if (PLeader == nullptr) // a party between leaders, e.g. right after a leading bot logs out (issue #5)
@@ -1137,7 +1188,15 @@ void setPuller(CBattleEntity* PLeader, const uint32 pullerId)
     }
     else
     {
-        pulls[PLeader->id] = Pull{ .pullerId = pullerId, .zone = PLeader->getZone(), .camp = PLeader->loc.p };
+        position_t camp = PLeader->loc.p;
+        if (PLeader->objtype == TYPE_PC)
+        {
+            if (const auto center = tableSpotCenter(static_cast<CCharEntity*>(PLeader)))
+            {
+                camp = *center;
+            }
+        }
+        pulls[PLeader->id] = Pull{ .pullerId = pullerId, .zone = PLeader->getZone(), .camp = camp };
         notePullZones();
     }
     const auto* PPuller = zoneutils::GetChar(pullerId);
@@ -1561,7 +1620,8 @@ auto pullBlocker(CCharEntity* PPuller) -> std::string
     std::vector<std::string> parts;
     for (const auto& [why, n] : reasons)
     {
-        parts.push_back(fmt::format("{} {}", n, why == "busy or claimed" ? "claimed or already fighting" : why == "too far" ? fmt::format("more than {:.0f} yalms from camp", kPullLimit) : why));
+        const float reach = spotPullReach(PPuller);
+        parts.push_back(fmt::format("{} {}", n, why == "busy or claimed" ? "claimed or already fighting" : why == "too far" ? fmt::format("more than {:.0f} yalms from camp", reach) : why));
     }
     return fmt::format("of the {} {} here, {}", total, what, fmt::join(parts, ", "));
 }
@@ -1817,7 +1877,8 @@ auto noTargetReason(CCharEntity* PChar, const position_t& camp) -> std::string
     int strong  = 0;
     int claimed = 0;
     int ready   = 0;
-    const float limit2 = kPullLimit * kPullLimit;
+    const float limit  = spotPullReach(PChar);
+    const float limit2 = limit * limit;
     snapshotLive(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
@@ -2061,7 +2122,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             const bool trouble = !pull->force && danger(PChar);
             const char* why    = PMob == nullptr || !PMob->isAlive() || !PMob->PAI->IsSpawned()        ? "target gone"
                                  : (PMob->m_OwnerID.isSet() && !partyOwns) || PMob->PAI->IsEngaged() ? "target taken"
-                                 : !pull->force && distance(camp, PMob->loc.p) > kPullLimit + 10.0f   ? "target wandered off"
+                                 : !pull->force && distance(camp, PMob->loc.p) > spotPullReach(PChar) + 10.0f ? "target wandered off"
                                  : tick > pull->deadline                                              ? "couldn't get to it in time"
                                  : trouble                                                            ? "trouble at camp"
                                                                                                       : nullptr;

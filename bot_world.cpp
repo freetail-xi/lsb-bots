@@ -9,11 +9,16 @@
 #include "bots.h"
 
 #include "common/database.h"
+#include "common/enum_traits.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/utils.h"
 #include "common/xirand.h"
 
+#include "map/data/datasets/zones/mobs/dataset.h"
+#include "map/data/datasets/zones/regions/dataset.h"
+#include "map/data/datasets/zones/settings/dataset.h"
+#include "map/data/loader.h"
 #include "map/alliance.h"
 #include "map/ai/ai_container.h"
 #include "map/entities/char_entity.h"
@@ -26,9 +31,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <map>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace bots
@@ -1141,6 +1149,620 @@ void noteCrowdCensus(const timer::time_point now)
         const int  n1 = count(z1);
         ShowInfoFmt("bots: crowd {}: {} in starter zones ({} {}, {} {})", names[nation], n0 + n1, zoneLabel(z0), n0, zoneLabel(z1), n1);
     }
+}
+
+namespace
+{
+
+// One target spawn used while a row is clustered. spread is how far a roam region reaches past its middle.
+struct SpawnSample
+{
+    float x{};
+    float y{};
+    float z{};
+    float spread{};
+};
+
+struct SpotClaim
+{
+    uint32 spotId{};
+    bool   party{};
+};
+
+struct SpotStore
+{
+    std::vector<camps::Spot>                    spots;
+    std::unordered_map<uint16, std::vector<std::size_t>> byRow;
+    std::unordered_map<uint32, std::size_t>     byId;
+    std::unordered_set<uint16>                  snapped;
+    std::unordered_map<uint32, SpotClaim>       claims;
+};
+
+auto spotStore() -> SpotStore&
+{
+    static SpotStore store;
+    return store;
+}
+
+constexpr float kGroupReach = 55.0f; // spawns this close in the horizontal plane are one cluster
+constexpr float kFloorGap   = 12.0f; // a taller step than this is another floor, not the same camp
+constexpr float kSpotMin    = 25.0f;
+constexpr float kSpotMax    = 80.0f;
+constexpr float kLineClear  = 30.0f; // a cluster this close to a zone line loses to one that is not
+constexpr float kSnapReach  = 30.0f; // a navmesh point farther than this is not the cluster
+
+auto campZoneLabel(const xi::ZoneId zone) -> std::string
+{
+    if (auto* PZone = zoneutils::GetZone(zone))
+    {
+        const auto pretty = prettyName(PZone->getName());
+        if (!pretty.empty())
+        {
+            return pretty;
+        }
+    }
+    auto name = std::string(xi::data::EnumTraits<xi::ZoneId>::toName(zone));
+    if (name.empty())
+    {
+        return fmt::format("zone {}", static_cast<uint16>(zone));
+    }
+    for (char& c : name)
+    {
+        if (c == '_')
+        {
+            c = ' ';
+        }
+    }
+    return name;
+}
+
+auto realSpawn(const position_t& pos) -> bool
+{
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+    {
+        return false;
+    }
+    // (0,0,0) and the yaml placeholder (1,1,1) are not a place a mob stands.
+    return std::fabs(pos.x) >= 2.0f || std::fabs(pos.z) >= 2.0f;
+}
+
+auto nameFits(const std::string_view name, std::string_view targets) -> bool
+{
+    if (name.empty())
+    {
+        return false;
+    }
+    while (!targets.empty())
+    {
+        const auto cut   = targets.find(',');
+        const auto token = targets.substr(0, cut);
+        if (name == token)
+        {
+            return true;
+        }
+        if (cut == std::string_view::npos)
+        {
+            break;
+        }
+        targets.remove_prefix(cut + 1);
+    }
+    return false;
+}
+
+auto xzAway(const float x0, const float z0, const float x1, const float z1) -> float
+{
+    const float dx = x0 - x1;
+    const float dz = z0 - z1;
+    return std::sqrt(dx * dx + dz * dz);
+}
+
+auto lineDistance(const float x, const float z, const std::vector<position_t>& lines) -> float
+{
+    float best = 1000.0f;
+    for (const auto& line : lines)
+    {
+        best = std::min(best, xzAway(x, z, line.x, line.z));
+    }
+    return best;
+}
+
+// Pull a built center onto the navmesh once the zone is actually loaded. An unloaded zone is left for the next lookup.
+void snapZone(SpotStore& store, const uint16 zone)
+{
+    if (store.snapped.contains(zone))
+    {
+        return;
+    }
+    auto* PZone = zoneutils::GetZone(static_cast<xi::ZoneId>(zone));
+    if (PZone == nullptr || PZone->navMesh() == nullptr)
+    {
+        return;
+    }
+    store.snapped.insert(zone);
+    auto* mesh = PZone->navMesh();
+    for (auto& spot : store.spots)
+    {
+        if (spot.zone != zone)
+        {
+            continue;
+        }
+        if (mesh->validPosition(spot.center))
+        {
+            continue;
+        }
+        if (const auto near = mesh->findClosestValidPoint(spot.center))
+        {
+            if (distance(*near, spot.center) <= kSnapReach && charsPosOk(*near))
+            {
+                spot.center.x = near->x;
+                spot.center.y = near->y;
+                spot.center.z = near->z;
+            }
+        }
+    }
+}
+
+auto crowdOf(SpotStore& store, const uint32 spotId, const uint32 selfId) -> std::pair<int, int>
+{
+    int solos   = 0;
+    int parties = 0;
+    for (auto it = store.claims.begin(); it != store.claims.end();)
+    {
+        if (!campClaimantOnline(it->first))
+        {
+            it = store.claims.erase(it);
+            continue;
+        }
+        if (it->second.spotId != spotId || it->first == selfId)
+        {
+            ++it;
+            continue;
+        }
+        if (it->second.party)
+        {
+            ++parties;
+        }
+        else
+        {
+            ++solos;
+        }
+        ++it;
+    }
+    return { solos, parties };
+}
+
+} // namespace
+
+void buildCampSpots()
+{
+    const auto started = std::chrono::steady_clock::now();
+    auto&      store   = spotStore();
+    store.spots.clear();
+    store.byRow.clear();
+    store.byId.clear();
+    store.snapped.clear();
+
+    std::map<uint16, std::vector<uint16>> rowsByZone;
+    for (uint16 index = 0; index < camps::kCamps.size(); ++index)
+    {
+        rowsByZone[camps::kCamps[index].zone].push_back(index);
+    }
+
+    for (const auto& [zoneId, rows] : rowsByZone)
+    {
+        const auto zone = static_cast<xi::ZoneId>(zoneId);
+        const auto mobs = xi::data::loadZoneFile<xi::data::datasets::zones::mobs::Dataset>(zone);
+        const auto regions = xi::data::loadZoneFile<xi::data::datasets::zones::regions::Dataset>(zone);
+        const auto settings = xi::data::loadZoneFile<xi::data::datasets::zones::settings::Dataset>(zone);
+
+        std::unordered_map<std::string, std::pair<position_t, float>> regionAt;
+        if (regions)
+        {
+            for (const auto& region : *regions)
+            {
+                if (region.Outer.empty())
+                {
+                    continue;
+                }
+                float x = 0.0f;
+                float y = 0.0f;
+                float z = 0.0f;
+                for (const auto& corner : region.Outer)
+                {
+                    x += corner[0];
+                    y += corner[1];
+                    z += corner[2];
+                }
+                const auto n = static_cast<float>(region.Outer.size());
+                position_t mid{};
+                mid.x = x / n;
+                mid.y = y / n;
+                mid.z = z / n;
+                float spread = 0.0f;
+                for (const auto& corner : region.Outer)
+                {
+                    const float dx = corner[0] - mid.x;
+                    const float dy = corner[1] - mid.y;
+                    const float dz = corner[2] - mid.z;
+                    spread = std::max(spread, std::sqrt(dx * dx + dy * dy + dz * dz));
+                }
+                regionAt.emplace(region.Name, std::pair<position_t, float>{ mid, spread });
+            }
+        }
+
+        std::vector<position_t> lines;
+        if (settings)
+        {
+            lines.reserve(settings->ZoneLines.size());
+            for (const auto& line : settings->ZoneLines)
+            {
+                if (realSpawn(line.Origin))
+                {
+                    lines.push_back(line.Origin);
+                }
+            }
+        }
+
+        int made = 0;
+        for (const auto rowIndex : rows)
+        {
+            const auto&          row = camps::kCamps[rowIndex];
+            std::vector<SpawnSample> samples;
+            if (mobs)
+            {
+                samples.reserve(64);
+                for (const auto& spawn : mobs->Spawns)
+                {
+                    if (!spawn.Placed || spawn.TemplateName.empty())
+                    {
+                        continue;
+                    }
+                    if (!nameFits(spawn.TemplateName, row.targets) && !nameFits(spawn.Script, row.targets))
+                    {
+                        continue;
+                    }
+                    if (!spawn.Regions.empty())
+                    {
+                        float x      = 0.0f;
+                        float y      = 0.0f;
+                        float z      = 0.0f;
+                        float spread = 0.0f;
+                        int   n      = 0;
+                        for (const auto& name : spawn.Regions)
+                        {
+                            const auto it = regionAt.find(name);
+                            if (it == regionAt.end())
+                            {
+                                continue;
+                            }
+                            x += it->second.first.x;
+                            y += it->second.first.y;
+                            z += it->second.first.z;
+                            spread = std::max(spread, it->second.second);
+                            ++n;
+                        }
+                        if (n > 0)
+                        {
+                            const auto count = static_cast<float>(n);
+                            samples.push_back(SpawnSample{ x / count, y / count, z / count, spread });
+                            continue;
+                        }
+                    }
+                    if (!spawn.Route.empty())
+                    {
+                        float x = 0.0f;
+                        float y = 0.0f;
+                        float z = 0.0f;
+                        for (const auto& point : spawn.Route)
+                        {
+                            x += point.x;
+                            y += point.y;
+                            z += point.z;
+                        }
+                        const auto count = static_cast<float>(spawn.Route.size());
+                        const float cx   = x / count;
+                        const float cy   = y / count;
+                        const float cz   = z / count;
+                        float       spread = 0.0f;
+                        for (const auto& point : spawn.Route)
+                        {
+                            const float dx = point.x - cx;
+                            const float dy = point.y - cy;
+                            const float dz = point.z - cz;
+                            spread = std::max(spread, std::sqrt(dx * dx + dy * dy + dz * dz));
+                        }
+                        samples.push_back(SpawnSample{ cx, cy, cz, spread });
+                        continue;
+                    }
+                    if (realSpawn(spawn.Position))
+                    {
+                        samples.push_back(SpawnSample{ spawn.Position.x, spawn.Position.y, spawn.Position.z, 0.0f });
+                    }
+                }
+            }
+
+            std::vector<char> used(samples.size(), 0);
+            uint8             spotIndex = 0;
+            while (spotIndex < 4)
+            {
+                int   bestAt    = -1;
+                int   bestCount = 0;
+                float bestRange = 0.0f;
+                float bestLine  = 0.0f;
+                float bestX     = 0.0f;
+                float bestZ     = 0.0f;
+                bool  bestNear  = false;
+                for (std::size_t i = 0; i < samples.size(); ++i)
+                {
+                    if (used[i] != 0)
+                    {
+                        continue;
+                    }
+                    int   count = 0;
+                    float minY  = samples[i].y;
+                    float maxY  = samples[i].y;
+                    for (std::size_t j = 0; j < samples.size(); ++j)
+                    {
+                        if (used[j] != 0)
+                        {
+                            continue;
+                        }
+                        if (std::fabs(samples[j].y - samples[i].y) > kFloorGap)
+                        {
+                            continue;
+                        }
+                        if (xzAway(samples[j].x, samples[j].z, samples[i].x, samples[i].z) > kGroupReach)
+                        {
+                            continue;
+                        }
+                        ++count;
+                        minY = std::min(minY, samples[j].y);
+                        maxY = std::max(maxY, samples[j].y);
+                    }
+                    if (count <= 0)
+                    {
+                        continue;
+                    }
+                    const float range = maxY - minY;
+                    const float line  = lineDistance(samples[i].x, samples[i].z, lines);
+                    const bool  near  = line < kLineClear;
+                    bool        better = bestAt < 0;
+                    if (!better && count != bestCount)
+                    {
+                        better = count > bestCount;
+                    }
+                    else if (!better && near != bestNear)
+                    {
+                        better = !near;
+                    }
+                    else if (!better && std::fabs(range - bestRange) > 0.5f)
+                    {
+                        better = range < bestRange;
+                    }
+                    else if (!better && std::fabs(line - bestLine) > 1.0f)
+                    {
+                        better = line > bestLine;
+                    }
+                    else if (!better && samples[i].x != bestX)
+                    {
+                        better = samples[i].x < bestX;
+                    }
+                    else if (!better)
+                    {
+                        better = samples[i].z < bestZ;
+                    }
+                    if (better)
+                    {
+                        bestAt    = static_cast<int>(i);
+                        bestCount = count;
+                        bestRange = range;
+                        bestLine  = line;
+                        bestNear  = near;
+                        bestX     = samples[i].x;
+                        bestZ     = samples[i].z;
+                    }
+                }
+                if (bestAt < 0)
+                {
+                    break;
+                }
+
+                const auto& seed = samples[static_cast<std::size_t>(bestAt)];
+                float       sx   = 0.0f;
+                float       sy   = 0.0f;
+                float       sz   = 0.0f;
+                int         n    = 0;
+                for (std::size_t j = 0; j < samples.size(); ++j)
+                {
+                    if (used[j] != 0 || std::fabs(samples[j].y - seed.y) > kFloorGap)
+                    {
+                        continue;
+                    }
+                    if (xzAway(samples[j].x, samples[j].z, seed.x, seed.z) > kGroupReach)
+                    {
+                        continue;
+                    }
+                    sx += samples[j].x;
+                    sy += samples[j].y;
+                    sz += samples[j].z;
+                    ++n;
+                }
+                if (n <= 0)
+                {
+                    used[static_cast<std::size_t>(bestAt)] = 1;
+                    continue;
+                }
+                const float cx = sx / static_cast<float>(n);
+                const float cy = sy / static_cast<float>(n);
+                const float cz = sz / static_cast<float>(n);
+                float       radius = kSpotMin;
+                int         inside = 0;
+                for (std::size_t j = 0; j < samples.size(); ++j)
+                {
+                    if (used[j] != 0 || std::fabs(samples[j].y - seed.y) > kFloorGap)
+                    {
+                        continue;
+                    }
+                    if (xzAway(samples[j].x, samples[j].z, seed.x, seed.z) > kGroupReach)
+                    {
+                        continue;
+                    }
+                    const float dx   = samples[j].x - cx;
+                    const float dy   = samples[j].y - cy;
+                    const float dz   = samples[j].z - cz;
+                    const float need = std::sqrt(dx * dx + dy * dy + dz * dz) + samples[j].spread;
+                    // A roam region wider than 80 still counts. The stand covers its middle, out to the cap.
+                    radius = std::max(radius, std::min(need, kSpotMax));
+                    used[j] = 1;
+                    ++inside;
+                }
+                if (inside <= 0)
+                {
+                    used[static_cast<std::size_t>(bestAt)] = 1;
+                    continue;
+                }
+                radius = std::clamp(radius, kSpotMin, kSpotMax);
+
+                camps::Spot spot;
+                spot.id       = camps::spotId(zoneId, rowIndex, spotIndex);
+                spot.zone     = zoneId;
+                spot.row      = rowIndex;
+                spot.index    = spotIndex;
+                spot.center.x = cx;
+                spot.center.y = cy;
+                spot.center.z = cz;
+                spot.radius   = radius;
+                spot.targets  = static_cast<uint16>(std::min(inside, 65535));
+                store.byId.emplace(spot.id, store.spots.size());
+                store.byRow[rowIndex].push_back(store.spots.size());
+                store.spots.push_back(spot);
+                ++made;
+                ++spotIndex;
+            }
+        }
+        ShowInfoFmt("bots: camp spots {}: {} spots", campZoneLabel(zone), made);
+    }
+
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    ShowInfoFmt("bots: camp spots ready in {:.3f}s", elapsed);
+}
+
+auto campSpotsForRow(const uint16 row) -> std::vector<camps::Spot>
+{
+    auto& store = spotStore();
+    const auto it = store.byRow.find(row);
+    if (it == store.byRow.end() || it->second.empty())
+    {
+        return {};
+    }
+    snapZone(store, store.spots[it->second.front()].zone);
+    std::vector<camps::Spot> out;
+    out.reserve(it->second.size());
+    for (const auto index : it->second)
+    {
+        if (index < store.spots.size())
+        {
+            out.push_back(store.spots[index]);
+        }
+    }
+    return out;
+}
+
+auto campSpotById(const uint32 id) -> std::optional<camps::Spot>
+{
+    auto& store = spotStore();
+    const auto it = store.byId.find(id);
+    if (it == store.byId.end() || it->second >= store.spots.size())
+    {
+        return std::nullopt;
+    }
+    snapZone(store, store.spots[it->second].zone);
+    return store.spots[it->second];
+}
+
+void rememberCampSpot(camps::Spot spot)
+{
+    auto& store = spotStore();
+    const auto it = store.byId.find(spot.id);
+    if (it != store.byId.end() && it->second < store.spots.size())
+    {
+        store.spots[it->second] = std::move(spot);
+        return;
+    }
+    store.byId.emplace(spot.id, store.spots.size());
+    store.byRow[spot.row].push_back(store.spots.size());
+    store.snapped.erase(spot.zone);
+    store.spots.push_back(std::move(spot));
+}
+
+void claimCampSpot(const uint32 charId, const uint32 spotId, const bool party)
+{
+    if (charId == 0 || spotId == 0)
+    {
+        return;
+    }
+    auto& store = spotStore();
+    const auto it = store.claims.find(charId);
+    if (!party && it != store.claims.end() && it->second.party)
+    {
+        return;
+    }
+    store.claims[charId] = SpotClaim{ spotId, party };
+}
+
+void releaseSoloSpot(const uint32 charId)
+{
+    auto& store = spotStore();
+    const auto it = store.claims.find(charId);
+    if (it != store.claims.end() && !it->second.party)
+    {
+        store.claims.erase(it);
+    }
+}
+
+void releasePartySpot(const uint32 charId)
+{
+    auto& store = spotStore();
+    const auto it = store.claims.find(charId);
+    if (it != store.claims.end() && it->second.party)
+    {
+        store.claims.erase(it);
+    }
+}
+
+void releaseCampSpot(const uint32 charId)
+{
+    spotStore().claims.erase(charId);
+}
+
+void retargetCampClaim(const uint32 fromId, const uint32 toId)
+{
+    auto& store = spotStore();
+    const auto it = store.claims.find(fromId);
+    if (it == store.claims.end())
+    {
+        return;
+    }
+    const auto claim = it->second;
+    store.claims.erase(it);
+    if (toId != 0)
+    {
+        store.claims[toId] = claim;
+    }
+}
+
+auto campSpotFree(const uint32 spotId, const uint32 selfId, const bool party) -> bool
+{
+    if (spotId == 0)
+    {
+        return false;
+    }
+    const auto [solos, parties] = crowdOf(spotStore(), spotId, selfId);
+    if (party)
+    {
+        return parties == 0 && solos == 0;
+    }
+    return parties == 0 && solos < 4;
 }
 
 } // namespace bots

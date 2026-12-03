@@ -1076,6 +1076,7 @@ class BotModule : public CPPModule
         bots::loadTradeData();
         bots::loadShopData();
         bots::warmFootReach();
+        bots::buildCampSpots();
 
         // SG: the server module player_linkshell.lua asks this so a pool bot is not given the players' pearl.
         lua.set_function("BotsIsPoolChar",
