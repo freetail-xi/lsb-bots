@@ -130,10 +130,19 @@ auto saysAny(const std::string& text, const std::initializer_list<std::string_vi
     return std::ranges::any_of(phrases, [&](const std::string_view phrase) { return says(text, phrase); });
 }
 
-// "help me" that ends its sentence, or is followed only by "please"/"plz"/"out": a plea, not "help me pull".
+// "help me" that ends its sentence, optionally with ", please" / "plz" / "out": a plea, not "help me pull"
+// or "help me, I'm pulling".
 auto helpMeBare(const std::string& text) -> bool
 {
     constexpr std::string_view phrase = "help me";
+    const auto skip = [&](std::size_t i) {
+        while (i < text.size() && (text[i] == ' ' || text[i] == ','))
+        {
+            ++i;
+        }
+        return i;
+    };
+    const auto ends = [&](const std::size_t i) { return i >= text.size() || text[i] == '.' || text[i] == '!' || text[i] == '?'; };
     for (auto at = text.find(phrase); at != std::string::npos; at = text.find(phrase, at + 1))
     {
         if (at != 0 && std::isalpha(static_cast<unsigned char>(text[at - 1])))
@@ -145,9 +154,10 @@ auto helpMeBare(const std::string& text) -> bool
         {
             continue;
         }
-        while (i < text.size() && text[i] == ' ')
+        i = skip(i);
+        if (ends(i))
         {
-            ++i;
+            return true;
         }
         auto j = i;
         while (j < text.size() && std::isalpha(static_cast<unsigned char>(text[j])))
@@ -155,7 +165,7 @@ auto helpMeBare(const std::string& text) -> bool
             ++j;
         }
         const auto next = std::string_view(text).substr(i, j - i);
-        if (next.empty() || next == "please" || next == "plz" || next == "out")
+        if ((next == "please" || next == "plz" || next == "out") && ends(skip(j)))
         {
             return true;
         }
