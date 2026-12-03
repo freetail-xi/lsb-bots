@@ -5810,6 +5810,15 @@ auto freeErrandGoing(const Bot& bot, const CCharEntity* PChar, const std::string
         {
             return false;
         }
+        // A real player's party is not a wage walk. The first spell still crosses: notePlayerFollow
+        // stamps partyErrand after this check when a real player leads, and a member whose leader is
+        // still a bot has no stamp at all. The leader of a party with another PC does not keep the hold.
+        const bool coreLeave = coreShopTrip(bot) && !leadsFieldParty(PChar);
+        if (bot.shop->wage && !bot.shop->partyErrand && !coreLeave && PChar->PParty != nullptr &&
+            partyHasRealPlayer(PChar->PParty))
+        {
+            return false;
+        }
         return !party || bot.shop->wage || (bot.shop->partyTown && PChar->getZone() == bot.shop->zone);
     }
     if (why == "bazaar")
@@ -20915,7 +20924,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         shopWageIfNeeded(bot, PChar, tick);
     }
-    const bool wageWalk = bot.shop && bot.shop->wage && !playerHelpRole(bot);
+    // Between pulls in a bot party only. A solo still heals and rests on a wage walk.
+    // A fight clears wageBetween, so the trip pauses and act() and rest() still run.
+    const bool wageWalk = wageBetween && bot.shop && bot.shop->wage;
     if ((coreWalk || wageWalk) && healing)
     {
         setResting(bot, packets, false);

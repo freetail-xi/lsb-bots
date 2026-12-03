@@ -2243,6 +2243,7 @@ struct ShopTrip
     bool              earlyBuy{};   // SMALL_PURSE trip. One that spends nothing waits before another ask
     uint32            fundGil{};    // a sell that stops once the purse can pay this, even when the bag has room
     bool              wage{};       // GIL_WAGE: sell the surplus pile, and the trip may leave a bot party between pulls
+    bool              fundNoted{};  // this trip already refreshed the earmark once the purse covered fundGil
     bool              partyErrand{}; // first spell only, and only while this job can cast nothing: may leave a real player's party to buy it
     uint16            fundItem{};   // the scroll that sell is paying for
     uint8             fundJob{};    // main job when the sell started. A change before it finishes drops the fund
@@ -2759,6 +2760,7 @@ struct Bot
     uint8                       wageLevel{};     // main level then. A level change recomputes
     bool                        wageAfford{};    // the purse can already pay wagePrice
     timer::time_point           wageUntil{};     // that answer, cached so the shop table is not walked every tick. Cleared when the earmark is
+    timer::time_point           wageReadyUntil{}; // a full bag already passed wageSellState. The vendor walk waits out the stagger
     std::optional<BazaarTrip>   bazaar;          // a Jeuno sit, or a town-life sit; empty when not on one
     bool                        townBazaar{};    // this sit is a town-life mood, not the Jeuno trip
     bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list
@@ -3732,6 +3734,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> boo
 // A Sage, a hunt helper, a harem bot, or a bot already on an order or a mission. An exp invite does not apply.
 auto playerHelpRole(const Bot& bot) -> bool;
 auto coreShopTrip(const Bot& bot) -> bool;
+auto leadsFieldParty(const CCharEntity* PChar) -> bool;
 // Start that scroll trip for a mage who just joined a real player's party. here is not applied.
 auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 // One party line once the trip is running and the party exists.
