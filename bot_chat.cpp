@@ -260,23 +260,7 @@ auto wantsPearl(const std::string& text) -> bool
 
 auto wantsParty(const std::string& text) -> bool
 {
-    static constexpr std::array<std::string_view, 11> words = { "party", "pt", "group", "grp", "invite", "inv", "join", "team", "lfp", "lfg", "duo" };
-    const auto lowered = lower(text);
-    return std::ranges::any_of(words,
-                               [&](const std::string_view word)
-                               {
-                                   for (auto at = lowered.find(word); at != std::string::npos; at = lowered.find(word, at + 1))
-                                   {
-                                       const bool startOk = at == 0 || !std::isalpha(static_cast<unsigned char>(lowered[at - 1]));
-                                       const auto end     = at + word.size();
-                                       const bool endOk   = end >= lowered.size() || !std::isalpha(static_cast<unsigned char>(lowered[end]));
-                                       if (startOk && endOk)
-                                       {
-                                           return true;
-                                       }
-                                   }
-                                   return false;
-                               });
+    return asksToJoin(text);
 }
 
 // Join words a Japanese player actually types. Auto-translate braces are not these.
@@ -2470,6 +2454,24 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         {
             refuseInvites(PSender->id);
             ShowInfoFmt("bots: {} asked not to be invited", from);
+        }
+
+        // A full bot party makes room for a real player. Off, or not this kind of ask: the old invite path.
+        if (PSender != nullptr && !isPoolChar(PSender->id) && partyMakeRoomOn())
+        {
+            std::vector<Bot*> heard;
+            heard.reserve(listeners.size());
+            for (const auto& listener : listeners)
+            {
+                if (listener.bot != nullptr)
+                {
+                    heard.push_back(listener.bot);
+                }
+            }
+            if (partySwapChat(online, heard, PSender, kind, listeners.front().heard.text))
+            {
+                continue;
+            }
         }
 
         // A reply to the leader who asked. A clear yes or no is local. Anything else is a normal tell.

@@ -1639,6 +1639,12 @@ class BotModule : public CPPModule
             balance();
         }
 
+        if (wanted)
+        {
+            // Before formParties, so a slot just opened for a real player is not filled by a bot this pass.
+            bots::partySwapMaintain(online_, *packets_, now);
+        }
+
         if (wanted && now >= nextGrouping_)
         {
             nextGrouping_ = now + kGroupingInterval;
@@ -1650,6 +1656,7 @@ class BotModule : public CPPModule
         {
             nextSeek_ = now + std::chrono::seconds(30 + xirand::GetRandomNumber<uint32>(31));
             askSeekers(now);
+            bots::partySwapSeek(online_, now);
         }
 
         if (wanted)
@@ -3284,7 +3291,8 @@ class BotModule : public CPPModule
             }
 
             const bool full = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
-            if (full)
+            // The slot is held for a real player who was just invited. Bots refill once that wait ends.
+            if (full || bots::partySwapHolds(PChar->id, now))
             {
                 continue;
             }
@@ -3338,7 +3346,7 @@ class BotModule : public CPPModule
                 if (PCand == nullptr || candidate.leaving || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || poolErrand ||
                     bots::bstSoloer(PCand) ||
                     bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) || bots::eventSitsOut(candidate) || bots::sageFull(candidate) ||
-                    bots::inviteCooling(candidate.name, now) ||
+                    bots::partySwapSkips(candidate.charId, PChar->id, now) || bots::inviteCooling(candidate.name, now) ||
                     PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
                     bots::recruitByLeader(candidate.charId) != nullptr || pending.contains(candidate.name) ||
                     !bots::fitsBand(rec->center, lo, hi, static_cast<int>(PCand->GetMLevel())))
