@@ -604,16 +604,32 @@ inline auto commitReleaseKey(const std::uint32_t storeKey, const bool claimed) -
     return claimed ? 0u : storeKey;
 }
 
-// What commitTable does once it has been told to commit. A refused pin wipes that owner
-// and publishes no walk. The head-out plan below decides whether commitTable runs at all.
-inline auto commitPin(CampClaims& claims, const CampClaims::Owner owner, const std::uint32_t pin) -> std::uint32_t
+// What commitTable stores. A named pin is committed only when the game-side open check
+// passed. A refusal leaves the previous hold and publishes no walk. A pin with no spot
+// (a place, a cluster, or a remote landing) releases the old hold; the caller is already
+// committed to that walk.
+enum class TableCommit : std::uint8_t
 {
-    if (pin != 0 && claims.commit(owner, pin))
+    Claimed, // pin is the pending walk
+    Bare,    // no spot: the old hold was released
+    Refused, // named pin refused: the old hold is untouched
+};
+
+inline auto commitTableClaim(CampClaims& claims, const CampClaims::Owner owner, const std::uint32_t pin, const bool admitted) -> TableCommit
+{
+    if (pin == 0)
     {
-        return pin;
+        if (owner.id != 0)
+        {
+            claims.wipe(owner);
+        }
+        return TableCommit::Bare;
     }
-    claims.wipe(owner);
-    return 0;
+    if (admitted && claims.commit(owner, pin))
+    {
+        return TableCommit::Claimed;
+    }
+    return TableCommit::Refused;
 }
 
 enum class StoodFix : std::uint8_t
@@ -638,35 +654,47 @@ inline auto stoodFix(const std::uint32_t standing, const std::uint32_t staySpot)
     return StoodFix::Match;
 }
 
-inline auto keepStood(CampClaims& claims, const CampClaims::Owner owner, const std::uint32_t staySpot) -> std::uint32_t
+// What walkCut leaves as the confirmed spot. A confirmed spot that no longer resolves is gone,
+// the same as walkCut clearing it. keepStoodClaim reads this before it admits the stay spot,
+// so a match does not wipe the leader's solo claim.
+inline auto standingAfterCut(const CampClaims& claims, const CampClaims::Owner owner) -> std::uint32_t
+{
+    const auto stood = claims.standing(owner);
+    if (stood != 0 && !claims.resolvable(stood))
+    {
+        return 0;
+    }
+    return stood;
+}
+
+enum class StoodKeep : std::uint8_t
+{
+    Match,     // the confirmed spot is the stay
+    Reclaimed, // the stay spot was confirmed
+    Cleared,   // the hold was wiped; the caller zeros the stay spot
+};
+
+// keepStoodClaim. `canReclaim` is the game-side open check for the stay spot. A false answer,
+// or an arrive that does not land, wipes a hold that is not the stay.
+inline auto keepStoodRepair(CampClaims& claims, const CampClaims::Owner owner, const std::uint32_t staySpot, const bool canReclaim) -> StoodKeep
 {
     claims.walkCut(owner);
     switch (stoodFix(claims.standing(owner), staySpot))
     {
     case StoodFix::Wipe:
         claims.wipe(owner);
-        return 0;
+        return StoodKeep::Cleared;
     case StoodFix::Reclaim:
-        if (!claims.arrive(owner, staySpot))
+        if (canReclaim && claims.arrive(owner, staySpot))
         {
-            claims.wipe(owner);
-            return 0;
+            return StoodKeep::Reclaimed;
         }
-        return staySpot;
+        claims.wipe(owner);
+        return StoodKeep::Cleared;
     case StoodFix::Match:
-        return staySpot;
+        return StoodKeep::Match;
     }
-    return staySpot;
-}
-
-// A live stand whose next spot died. dryMove keeps the stand. A refusal walks back to it.
-inline auto mendLiveStand(CampClaims& claims, const CampClaims::Owner owner, const std::uint32_t replacement) -> std::uint32_t
-{
-    if (replacement != 0 && claims.dryMove(owner, replacement))
-    {
-        return replacement;
-    }
-    return claims.standing(owner);
+    return StoodKeep::Match;
 }
 
 // A solo claim was refused. A party that already holds a camp key refuses every solo spot,
@@ -684,48 +712,38 @@ inline auto soloRefuseAfter(const bool partyHoldsKey) -> SoloAfterRefuse
 
 enum class SoloStart : std::uint8_t
 {
-    Spot,  // the built spot can be claimed
+    Spot,  // the take landed; the caller walks the spot
     Place, // the camp named no spot; its place is the camp
     Loose, // the spot was refused and the row still has a live cluster
     Keep,  // refused, and no cluster: change nothing
 };
 
-inline auto soloStartPlan(const bool namedSpot, const bool spotClaimable, const bool hasLoose) -> SoloStart
+// startSolo. `previewOk` is the free check. `claimLanded` is takeSoloSpot. A preview that
+// passes and a take that fails is not Spot: a live cluster is Loose, and no cluster is Keep.
+// Keep does not wipe. Place and Loose release the solo claim. The caller applies the walk.
+inline auto soloStartClaim(CampClaims& claims, const CampClaims::Owner owner, const bool namedSpot, const bool previewOk, const bool claimLanded, const bool hasLoose) -> SoloStart
 {
+    SoloStart plan = SoloStart::Keep;
     if (!namedSpot)
     {
-        return SoloStart::Place;
+        plan = SoloStart::Place;
     }
-    if (spotClaimable)
+    else if (previewOk && claimLanded)
     {
-        return SoloStart::Spot;
+        plan = SoloStart::Spot;
     }
-    if (hasLoose)
+    else if (hasLoose)
     {
-        return SoloStart::Loose;
+        plan = SoloStart::Loose;
     }
-    return SoloStart::Keep;
-}
-
-// Prey route, spot id, and camp row. Keep returns the state it was given.
-struct SoloCarry
-{
-    std::uint32_t spotId{ 0 };
-    std::uint32_t camp{ 0 };
-    bool          prey{ false };
-};
-
-inline auto soloCarryAfter(const SoloCarry before, const SoloStart plan, const std::uint32_t newCamp, const std::uint32_t newSpot) -> SoloCarry
-{
-    if (plan == SoloStart::Keep)
+    if (plan == SoloStart::Place || plan == SoloStart::Loose)
     {
-        return before;
+        if (owner.id != 0)
+        {
+            claims.wipe(owner);
+        }
     }
-    SoloCarry out;
-    out.prey   = false;
-    out.camp   = newCamp;
-    out.spotId = plan == SoloStart::Spot ? newSpot : 0;
-    return out;
+    return plan;
 }
 
 enum class HeadOutMove : std::uint8_t
@@ -775,65 +793,63 @@ inline auto headOutDropsPin(const HeadOutMove move) -> bool
     return move == HeadOutMove::Keep;
 }
 
-struct HeadCarry
+// A remote zone-line landing is a walk only when the approach exists and that landing is
+// not blocked. bestRemoteCamp skips the same landing. A blocked one is not hasLand.
+inline auto remoteLandOpen(const bool haveApproach, const bool landingBlocked) -> bool
 {
-    bool said{ false };
-    bool claim{ false };
-    bool stay{ false };
+    return haveApproach && !landingBlocked;
+}
+
+// Side effects of a head-out, applied only after this returns. Keep breaks nothing:
+// the pull stays, nothing is said, nothing is released, and the departure trigger is
+// cleared so the wait does not walk off later. Any other move may break the pull and say.
+struct HeadOutcome
+{
+    bool breakPull{ false };
+    bool say{ false };
+    bool commit{ false };
+    bool abandon{ false };
+    bool clearDepart{ false };
 };
 
-// Keep leaves the party as it was. Any other move may announce and replaces the stay.
-// A fallback drops the old spot claim. A landed spot claim keeps a hold.
-inline auto applyHeadOut(const HeadCarry state, const HeadOutPlan& plan) -> HeadCarry
+inline auto headOutApply(const HeadOutMove move, const bool planAnnounces, const bool outgrownGo) -> HeadOutcome
 {
-    if (plan.move == HeadOutMove::Keep)
+    if (move == HeadOutMove::Keep)
     {
-        return state;
+        return HeadOutcome{ false, false, false, true, true };
     }
-    HeadCarry out = state;
-    out.said      = plan.announce;
-    out.claim     = plan.move == HeadOutMove::Spot;
-    out.stay      = true;
-    return out;
+    return HeadOutcome{ true, planAnnounces && outgrownGo, true, false, false };
+}
+
+// The outgrown line was said. The flag starts false and is set here, including the
+// fallback that is not a table pin.
+inline auto headingSaidAfter(const bool already, const bool saidNow) -> bool
+{
+    return saidNow || already;
 }
 
 enum class ArrivalRefuse : std::uint8_t
 {
-    Retry, // the hold is still this spot and the walk is not capped: try the confirm again
+    Retry, // the hold is still this spot: try the confirm again, even if the cap expires on arrival
     Clear, // wipe and zero the stay. Do not confirm the spot they walked away from.
 };
 
-// A refused arrival confirm is handled here. keepStood is the capped-walk repair, and it
-// re-claims the stay spot, which is the wrong spot when the party is standing on the next one.
-inline auto arrivalOnConfirmRefuse(const bool capped, const bool holdMatchesWant) -> ArrivalRefuse
+// A refused arrival confirm. `holdKey` is the camp key (0 is not a hold). `arrived` is the
+// party standing on the spot this tick. `capped` is returnUntil. A matching hold retries
+// when they have arrived, even on the tick the cap expires. Clear wipes, and only when the
+// hold is not this spot (or the cap expired before they arrived).
+inline auto arrivalRefuseClaim(CampClaims& claims, const CampClaims::Owner owner, const std::uint32_t want, const std::uint32_t holdKey, const bool arrived, const bool capped) -> ArrivalRefuse
 {
-    if (!capped && holdMatchesWant)
+    const bool holdMatches = holdKey != 0 && (claims.next(owner) == want || claims.standing(owner) == want);
+    if (holdMatches && (arrived || !capped))
     {
         return ArrivalRefuse::Retry;
     }
-    return ArrivalRefuse::Clear;
-}
-
-struct StayCarry
-{
-    std::uint32_t spot{ 0 };
-    std::uint32_t next{ 0 };
-    bool          walkOn{ false };
-};
-
-inline auto applyArrivalRefuse(CampClaims& claims, const CampClaims::Owner owner, const std::uint32_t want, StayCarry stay, const bool capped) -> StayCarry
-{
-    const bool holdMatches = want != 0 && (claims.next(owner) == want || claims.standing(owner) == want);
-    if (arrivalOnConfirmRefuse(capped, holdMatches) == ArrivalRefuse::Retry)
+    if (holdKey != 0)
     {
-        stay.walkOn = true;
-        return stay;
+        claims.wipe(owner);
     }
-    claims.wipe(owner);
-    stay.spot   = 0;
-    stay.next   = 0;
-    stay.walkOn = false;
-    return stay;
+    return ArrivalRefuse::Clear;
 }
 
 enum class DeadMarkStep : std::uint8_t
@@ -860,6 +876,20 @@ inline auto deadMarkAfterTry(const bool claimed) -> DeadMarkStep
     return claimed ? DeadMarkStep::Walk : DeadMarkStep::Halt;
 }
 
+// A replacement for a dead mark is claimed either way. The walk record is rewritten only
+// when this key already has a camp walk or an outing. Creating one here leaves a stale
+// campWalks entry until the return cap.
+enum class DeadAim : std::uint8_t
+{
+    Aim,
+    ClaimOnly,
+};
+
+inline auto deadMarkAim(const bool hasWalk, const bool hasOuting) -> DeadAim
+{
+    return (hasWalk || hasOuting) ? DeadAim::Aim : DeadAim::ClaimOnly;
+}
+
 enum class FeatureSync : std::uint8_t
 {
     None,  // the machine already matches the switch
@@ -880,9 +910,10 @@ inline auto featureSyncOnClaim(const bool machineOn, const bool switchOn) -> Fea
     return FeatureSync::Defer;
 }
 
-// The claim-time hook. Now applies the switch (off to on). Defer does not, so an on-to-off
-// flip in the middle of the tick does not free marks the stays still name.
-inline auto admitFeature(CampClaims& claims, const bool switchOn) -> FeatureSync
+// admitClaim. Now turns the flag on, so a claim this tick sees the marks. Defer does not,
+// so an on-to-off flip in the middle of the tick does not free marks the stays still name.
+// The caller still runs the full mark reload when this returns Now.
+inline auto claimFeatureSync(CampClaims& claims, const bool switchOn) -> FeatureSync
 {
     const auto sync = featureSyncOnClaim(claims.feature(), switchOn);
     if (sync == FeatureSync::Now)

@@ -4207,6 +4207,9 @@ void releaseUnresolvedCampClaims();
 // False: the spot is gone or full, or a solo claim lost to a party hold. The previous hold stays.
 // Party claims are stored on campKey, the key the caller already chose. 0 refuses a party claim.
 // A solo call leaves campKey unused. soloBlockedByParty is the party-hold refusal.
+// The party may take this spot: it admits, the key is real, and the spot is free once the
+// leader's own solo claim on it is set aside. Does not commit or arrive.
+auto partySpotOpen(uint32 charId, uint32 spotId, uint32 campKey) -> bool;
 auto claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = false, uint32 campKey = 0) -> bool;
 auto claimNextSpot(uint32 charId, uint32 nextId, uint32 campKey) -> bool; // keep the confirmed spot; hold nextId pending until arrival
 auto soloBlockedByParty(uint32 charId) -> bool;                           // this character's party already holds a camp claim
