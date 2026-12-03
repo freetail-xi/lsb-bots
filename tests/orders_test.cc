@@ -14,6 +14,11 @@ struct Case
 };
 
 const Case kCorpus[] = {
+    { "help me kill it guys", false },
+    { "help me kill it quick", false },
+    { "help me kill these", false },
+    { "help me kill it! we do the quest after", false },
+    { "help me kill the bats for the quest", true },
     { "help me", false },
     { "help me!", false },
     { "help me please", false },

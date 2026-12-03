@@ -1412,7 +1412,8 @@ void noteHuntChat(std::vector<Bot>& online)
         // A request with no parsed target may still be a hunt the model can name. Party chat is
         // also parsed by planOrder, so the line is taken after the model ask and is not answered twice.
         // An attack plea ("help me kill it") is not a request and does not open that ask.
-        if (orderHelpRequest(folded) && helpIntent(folded) && !notAHunt(folded) && !row.heard.empty())
+        // Only party lines pass through orderHelpRequest: say, shout and tell help asks go to the model as before.
+        if ((!isPartyKind(row.kind) || orderHelpRequest(folded)) && helpIntent(folded) && !notAHunt(folded) && !row.heard.empty())
         {
             if (const auto bot = std::ranges::find(online, row.heard.front(), &Bot::charId); bot != online.end())
             {

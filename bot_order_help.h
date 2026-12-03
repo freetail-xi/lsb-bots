@@ -42,6 +42,9 @@ inline auto orderHelpMobWord(const std::string_view word) -> bool
     static constexpr std::string_view words[] = {
         "it", "this", "that", "him", "her", "them", "mob", "one", "guy", "thing",
         "please", "plz", "pls", "the", "a", "an", "all", "now",
+        // Fillers and plurals players add to a fight call.
+        "guys", "guy", "these", "those", "ones", "mobs", "things", "quick", "fast", "lol", "too", "here",
+        "already", "asap", "pl0x", "plox", "ty", "thanks", "thx", "me", "us",
     };
     for (const auto known : words)
     {
@@ -68,10 +71,16 @@ inline auto orderHelpOnlyMob(const std::string& line, const std::string_view phr
             continue;
         }
         matched = true;
+        // Only this sentence: "help me kill it! we need to do the Ruby quest after" is still the fight.
         for (std::size_t i = end; i < line.size();)
         {
             while (i < line.size() && !orderHelpWordChar(static_cast<unsigned char>(line[i])))
             {
+                if (line[i] == '.' || line[i] == '!' || line[i] == '?' || line[i] == ';')
+                {
+                    i = line.size();
+                    break;
+                }
                 ++i;
             }
             if (i >= line.size())
