@@ -4242,8 +4242,12 @@ auto pickCampSpot(CCharEntity* PChar, const uint16 row, const uint32 exceptId, c
             have = true;
         }
     }
-    const camps::Spot* best = nullptr;
-    float              dist = 0.0f;
+    // A GM mark is taken before any built spot at this band, even when the built spot is closer.
+    // A full mark falls through to the built spots. With no marks this is the nearest built spot.
+    const camps::Spot* bestGm    = nullptr;
+    const camps::Spot* bestBuilt = nullptr;
+    float              distGm    = 0.0f;
+    float              distBuilt = 0.0f;
     for (const auto& spot : spots)
     {
         if (spot.id == exceptId || !campSpotFree(spot.id, PChar->id, party))
@@ -4251,12 +4255,21 @@ auto pickCampSpot(CCharEntity* PChar, const uint16 row, const uint32 exceptId, c
             continue;
         }
         const float away = have ? distance(from, spot.center) : 0.0f;
-        if (best == nullptr || away < dist)
+        if (campSpotIsGm(spot.id))
         {
-            best = &spot;
-            dist = away;
+            if (bestGm == nullptr || away < distGm)
+            {
+                bestGm = &spot;
+                distGm = away;
+            }
+        }
+        else if (bestBuilt == nullptr || away < distBuilt)
+        {
+            bestBuilt = &spot;
+            distBuilt = away;
         }
     }
+    const camps::Spot* best = bestGm != nullptr ? bestGm : bestBuilt;
     // best points into spots, which dies with this function. Copy it out.
     if (best == nullptr)
     {
@@ -4701,6 +4714,14 @@ void noteSeen(TableStay& stay, CZone* PZone, const int level, const timer::time_
     }
     const auto targets = camps::kCamps[stay.index].targets;
     const auto box     = stay.spotId != 0 ? campSpotById(stay.spotId) : std::nullopt;
+    // A removed mark, or any mark while CAMP_SPOTS is off, does not resolve. Counting every
+    // target in the zone would keep the party here. An empty look is what the dry clock moves on.
+    if (stay.spotId != 0 && !box)
+    {
+        stay.seen.clear();
+        stay.spotLive = 0;
+        return;
+    }
     int        live    = 0;
     snapshotLive(PZone,
         [&](CMobEntity* PMob)
@@ -4850,8 +4871,15 @@ auto pickLiveSpot(const CCharEntity* PChar, CZone* PZone, const std::vector<camp
             from = approach->land;
         }
     }
-    bool  open     = false;
-    float bestAway = 0.0f;
+    // Marks with prey win before a built spot, even a closer one. A dry mark does not hide a
+    // built spot that has prey. dry is unchanged: some spot was free and none of those had prey.
+    bool                       open      = false;
+    float                      gmAway    = 0.0f;
+    float                      plainAway = 0.0f;
+    int                        gmLive    = 0;
+    int                        plainLive = 0;
+    std::optional<camps::Spot> gm;
+    std::optional<camps::Spot> plain;
     for (const auto& spot : built)
     {
         if (spot.id == exceptId || !campSpotFree(spot.id, PChar->id, party))
@@ -4872,12 +4900,31 @@ auto pickLiveSpot(const CCharEntity* PChar, CZone* PZone, const std::vector<camp
             continue;
         }
         const float away = from ? distance(*from, spot.center) : 0.0f;
-        if (!out.spot || away < bestAway)
+        if (campSpotIsGm(spot.id))
         {
-            out.spot = spot;
-            out.live = n;
-            bestAway = away;
+            if (!gm || away < gmAway)
+            {
+                gm      = spot;
+                gmLive  = n;
+                gmAway  = away;
+            }
         }
+        else if (!plain || away < plainAway)
+        {
+            plain     = spot;
+            plainLive = n;
+            plainAway = away;
+        }
+    }
+    if (gm)
+    {
+        out.spot = gm;
+        out.live = gmLive;
+    }
+    else if (plain)
+    {
+        out.spot = plain;
+        out.live = plainLive;
     }
     out.prey = std::move(prey);
     out.dry  = open && !out.spot;
@@ -5155,9 +5202,15 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
                         if (const auto next = pickLivePartySpot(PChar, stay->index, stay->spotId))
                         {
                             // The claim stays on the spot they are standing on until they arrive.
+                            // A mark that no longer resolves has nothing to stay on, so the next spot
+                            // is taken now, pending, for the walk.
                             stay->spotNext   = next->id;
                             stay->spotDry    = {};
                             stay->seen.clear();
+                            if (!campSpotById(stay->spotId))
+                            {
+                                claimCampSpot(PChar->id, next->id, true, true);
+                            }
                             if (auto* recNow = recruitFor(PChar))
                             {
                                 recNow->spot   = next->center;
@@ -7995,6 +8048,12 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
     }
     const auto targets = charmed ? std::string_view{} : camps::kCamps[bot.activityCamp].targets;
     const auto box    = bot.campSpotId != 0 ? campSpotById(bot.campSpotId) : std::nullopt;
+    // A removed mark, or any mark while CAMP_SPOTS is off, does not resolve. A hunt from where
+    // the bot stands would count as prey and clear the dry clock, so this look is empty.
+    if (bot.campSpotId != 0 && !box)
+    {
+        return false;
+    }
     // A spot left over from another zone is not this hunt. Measure from where the bot stands.
     const bool boxed  = box && PChar->loc.zone != nullptr && PChar->getZone() == static_cast<xi::ZoneId>(box->zone);
     const auto origin = boxed ? box->center : PChar->loc.p;
@@ -8958,6 +9017,18 @@ void takeSoloSpot(Bot& bot, const camps::Spot& spot)
     claimCampSpot(bot.charId, spot.id, false);
 }
 
+// Built spots keep "zone spot N (K targets)". A GM mark uses the name the GM gave it.
+auto campSpotReport(const CCharEntity* PChar, const camps::Spot& spot) -> std::string
+{
+    const auto where = campZoneText(PChar, static_cast<xi::ZoneId>(spot.zone));
+    if (campSpotIsGm(spot.id))
+    {
+        const auto label = campMarkLabel(spot.id);
+        return fmt::format("{} ({})", label.empty() ? std::string("camp") : label, where);
+    }
+    return fmt::format("{} spot {} ({} targets)", where, static_cast<int>(spot.index) + 1, spot.targets);
+}
+
 void noteSoloCampArrival(Bot& bot, CCharEntity* PChar)
 {
     if (bot.campSpotId == 0 || bot.campSpotLogged == bot.campSpotId || PChar == nullptr)
@@ -8969,8 +9040,7 @@ void noteSoloCampArrival(Bot& bot, CCharEntity* PChar)
     {
         return;
     }
-    ShowInfoFmt("bots: {} camps at {} spot {} ({} targets)", bot.name, campZoneText(PChar, static_cast<xi::ZoneId>(spot->zone)),
-                static_cast<int>(spot->index) + 1, spot->targets);
+    ShowInfoFmt("bots: {} camps at {}", bot.name, campSpotReport(PChar, *spot));
     bot.campSpotLogged = bot.campSpotId;
     bot.home           = spot->center;
 }
@@ -11969,6 +12039,82 @@ auto leadsItsParty(const uint32 charId) -> bool
     return PChar != nullptr && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar;
 }
 
+// A GM id that campSpotById will not answer: the mark was removed, or CAMP_SPOTS is off.
+// The stay keeps the id so the dry clock still runs. noteSeen treats that look as empty,
+// and a clock that has not started is already due, so the party takes another spot of the row.
+void noteDeadCampMarks()
+{
+    for (auto& entry : tableStays)
+    {
+        auto& stay = entry.second;
+        const bool deadNext = stay.spotNext != 0 && campSpotIsGm(stay.spotNext) && !campSpotById(stay.spotNext);
+        const bool deadId   = stay.spotId != 0 && campSpotIsGm(stay.spotId) && !campSpotById(stay.spotId);
+        if (deadNext)
+        {
+            stay.spotNext = 0;
+        }
+        if (!deadId)
+        {
+            continue;
+        }
+        stay.seen.clear();
+        stay.spotLive = 0;
+        if (stay.spotNext == 0 && stay.spotDry == timer::time_point{})
+        {
+            // The move check compares this with the tick, which was taken before now.
+            stay.spotDry = timer::now() - kSpotDry - std::chrono::seconds(2);
+        }
+    }
+    for (auto& entry : outings)
+    {
+        if (entry.second.spotId != 0 && campSpotIsGm(entry.second.spotId) && !campSpotById(entry.second.spotId))
+        {
+            entry.second.spotId = 0;
+        }
+    }
+    // The party walk outlives the leader's copy. A member who joins later would copy the dead id back.
+    for (auto& entry : campWalks)
+    {
+        if (entry.second.spotId != 0 && campSpotIsGm(entry.second.spotId) && !campSpotById(entry.second.spotId))
+        {
+            entry.second.spotId = 0;
+        }
+    }
+    if (gOnline == nullptr)
+    {
+        return;
+    }
+    for (auto& bot : *gOnline)
+    {
+        if (bot.campSpotId == 0 || !campSpotIsGm(bot.campSpotId) || campSpotById(bot.campSpotId))
+        {
+            continue;
+        }
+        if (bot.campSpotNext != 0 && campSpotIsGm(bot.campSpotNext) && !campSpotById(bot.campSpotNext))
+        {
+            bot.campSpotNext = 0;
+        }
+        if (bot.preyDrySince == timer::time_point{})
+        {
+            // The move check compares this with the tick, which was taken before now.
+            bot.preyDrySince = timer::now() - kSpotDry - std::chrono::seconds(2);
+        }
+    }
+}
+
+// A removed mark no longer answers campSpotById. The claim goes now, so list and near drop it.
+// The stay and the solo keep the id. Clearing it would skip the dry clock. noteDeadCampMarks
+// makes that clock due, and a look at a spot that does not resolve finds no prey.
+void dropRemovedCampSpot(const uint32 runtimeId)
+{
+    if (runtimeId == 0)
+    {
+        return;
+    }
+    releaseClaimsOnSpot(runtimeId);
+    noteDeadCampMarks();
+}
+
 void setLootBots(std::vector<Bot>& online)
 {
     gOnline      = &online;
@@ -11985,6 +12131,7 @@ void setLootBots(std::vector<Bot>& online)
         }
     }
     // The only release of a claim whose party or solo owner is gone. Not a side effect of a lookup.
+    // Removing a mark releases that spot's claims on its own; this sweep does not.
     std::unordered_set<uint32> parties;
     std::unordered_set<uint32> solos;
     for (const auto& bot : online)
@@ -12026,6 +12173,8 @@ void setLootBots(std::vector<Bot>& online)
     std::erase_if(campWalks, [&](const auto& row) { return !liveKeys.contains(row.first); });
     noteOutingZones();
     sweepCampClaims(liveKeys, solos);
+    // A mark the switch turned off still has its id on the stay. The dry clock moves that party.
+    noteDeadCampMarks();
 }
 
 auto tickBots() -> std::vector<Bot>*
@@ -14240,8 +14389,16 @@ auto inspect(const Bot& bot) -> std::vector<std::string>
     }
     if (const auto spot = spotId != 0 ? campSpotById(spotId) : std::nullopt)
     {
-        lines.push_back(fmt::format("Camp spot: {} spot {} ({} targets, radius {:.0f})", campZoneText(PChar, static_cast<xi::ZoneId>(spot->zone)),
-                                    static_cast<int>(spot->index) + 1, spot->targets, spot->radius));
+        if (campSpotIsGm(spot->id))
+        {
+            lines.push_back(fmt::format("Camp spot: {} ({}, radius {:.0f})", campMarkLabel(spot->id),
+                                        campZoneText(PChar, static_cast<xi::ZoneId>(spot->zone)), spot->radius));
+        }
+        else
+        {
+            lines.push_back(fmt::format("Camp spot: {} spot {} ({} targets, radius {:.0f})", campZoneText(PChar, static_cast<xi::ZoneId>(spot->zone)),
+                                        static_cast<int>(spot->index) + 1, spot->targets, spot->radius));
+        }
     }
     else
     {
@@ -18845,8 +19002,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                             moveCamp(PChar, spot->center);
                             if (!stay->spotLogged)
                             {
-                                ShowInfoFmt("bots: {} camps at {} spot {} ({} targets)", bot.name, campZoneText(PChar, PChar->getZone()),
-                                            static_cast<int>(spot->index) + 1, spot->targets);
+                                ShowInfoFmt("bots: {} camps at {}", bot.name, campSpotReport(PChar, *spot));
                                 stay->spotLogged = true;
                             }
                         }

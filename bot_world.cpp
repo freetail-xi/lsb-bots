@@ -1646,26 +1646,44 @@ void buildCampSpots()
 auto campSpotsForRow(const uint16 row) -> std::vector<camps::Spot>
 {
     auto& store = spotStore();
-    const auto it = store.byRow.find(row);
-    if (it == store.byRow.end() || it->second.empty())
-    {
-        return {};
-    }
-    snapZone(store, store.spots[it->second.front()].zone);
     std::vector<camps::Spot> out;
-    out.reserve(it->second.size());
-    for (const auto index : it->second)
+    const auto it = store.byRow.find(row);
+    if (it != store.byRow.end() && !it->second.empty())
     {
-        if (index < store.spots.size())
+        snapZone(store, store.spots[it->second.front()].zone);
+        out.reserve(it->second.size());
+        for (const auto index : it->second)
         {
+            if (index >= store.spots.size())
+            {
+                continue;
+            }
+            // Off is a GM override. With the switch off, the built list is the one startup built.
+            if (builtSpotOff(store.spots[index].id))
+            {
+                continue;
+            }
             out.push_back(store.spots[index]);
         }
+    }
+    if (campSpotsOn() && row < camps::kCamps.size())
+    {
+        const auto& band = camps::kCamps[row];
+        auto marks = campMarkSpots(band.zone, row, band.lo, band.hi);
+        // Marks take the spot ahead of a built one at this band. The picker still prefers them
+        // when a built spot is closer: distance alone would not.
+        marks.insert(marks.end(), out.begin(), out.end());
+        return marks;
     }
     return out;
 }
 
 auto campSpotById(const uint32 id) -> std::optional<camps::Spot>
 {
+    if (campSpotIsGm(id))
+    {
+        return campMarkByRuntime(id);
+    }
     auto& store = spotStore();
     const auto it = store.byId.find(id);
     if (it == store.byId.end() || it->second >= store.spots.size())
@@ -1673,7 +1691,36 @@ auto campSpotById(const uint32 id) -> std::optional<camps::Spot>
         return std::nullopt;
     }
     snapZone(store, store.spots[it->second].zone);
+    // A switched-off built spot still answers. The party already on it keeps the box.
+    // campSpotsForRow is what stops the next party from taking it.
     return store.spots[it->second];
+}
+
+auto campBuiltSpots() -> std::vector<camps::Spot>
+{
+    auto& store = spotStore();
+    std::unordered_set<uint16> zones;
+    for (const auto& spot : store.spots)
+    {
+        zones.insert(spot.zone);
+    }
+    for (const auto zone : zones)
+    {
+        snapZone(store, zone);
+    }
+    return store.spots;
+}
+
+auto campSpotCrowd(const uint32 spotId) -> int
+{
+    if (spotId == 0)
+    {
+        return 0;
+    }
+    // A camp key starts at 1, so 0 excludes nobody. Pending and confirmed claims both count, one per key.
+    // A lookup does not release anyone.
+    const auto [solos, parties] = crowdOf(spotStore(), spotId, 0, 0);
+    return solos + parties;
 }
 
 void rememberCampSpot(camps::Spot spot)
@@ -1689,6 +1736,18 @@ void rememberCampSpot(camps::Spot spot)
     store.byRow[spot.row].push_back(store.spots.size());
     store.snapped.erase(spot.zone);
     store.spots.push_back(std::move(spot));
+}
+
+void releaseClaimsOnSpot(const uint32 spotId)
+{
+    if (spotId == 0)
+    {
+        return;
+    }
+    auto& store = spotStore();
+    // Pending and confirmed claims both name the spot. Removing the mark drops either one.
+    std::erase_if(store.partyClaims, [&](const auto& item) { return item.second.spot == spotId; });
+    std::erase_if(store.soloClaims, [&](const auto& item) { return item.second == spotId; });
 }
 
 void claimCampSpot(const uint32 charId, const uint32 spotId, const bool party, const bool pending)

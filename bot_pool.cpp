@@ -550,6 +550,33 @@ void ensureSchema()
                          "KEY idx_panel_players_updated (updated)"
                          ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
     }
+    // GM camp marks. One-time rows stay here. modules/ SQL does not create this.
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("CREATE TABLE IF NOT EXISTS bot_camp_spots ("
+                         "id int(10) unsigned NOT NULL AUTO_INCREMENT, "
+                         "zone smallint(3) unsigned NOT NULL, "
+                         "x float NOT NULL, "
+                         "y float NOT NULL, "
+                         "z float NOT NULL, "
+                         "radius float NOT NULL, "
+                         "lo tinyint(3) unsigned NOT NULL, "
+                         "hi tinyint(3) unsigned NOT NULL, "
+                         "name varchar(64) NOT NULL, "
+                         "created_by varchar(15) NOT NULL, "
+                         "created int(10) unsigned NOT NULL, "
+                         "enabled tinyint(1) unsigned NOT NULL DEFAULT 1, "
+                         "PRIMARY KEY (id)"
+                         ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+    }
+    // Built spots a GM switched off. Absent means on, which is how the spots were built.
+    {
+        bots::BotDbTimer t;
+        db::preparedStmt("CREATE TABLE IF NOT EXISTS bot_camp_built_off ("
+                         "spot_id int(10) unsigned NOT NULL, "
+                         "PRIMARY KEY (spot_id)"
+                         ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+    }
 }
 
 namespace

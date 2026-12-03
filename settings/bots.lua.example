@@ -94,6 +94,9 @@ xi.settings.bots =
     BOT_PARTIES          = true, -- Unpartied bots in a zone with real players start a party and recruit up to six, then head to a camp
     CAMP_TABLE           = true, -- Parties camp from the level table and move on as they level. false keeps the old camp pick
     CAMP_MOVE_CHECK_SECONDS = 60, -- Seconds between move-on checks, besides the one right after a kill
+    -- GM marks from !botcamp, and !botcamp off on a built spot. false: bots keep the built camp spots
+    -- and ignore both. The commands still save. The test server turns this on in its own bots.lua.
+    CAMP_SPOTS           = false,
     PARTY_LEVEL_SPREAD   = 3,  -- Levels. Every member stays within this of the leader's level when the party started (highest minus lowest at most twice this). Invites use it
     PARTY_RECRUIT_MINUTES = 20, -- A party still short of 6 after this long disbands, and that leader waits this long before starting another. 0 never disbands
     -- A full bot-led party (the leader is a bot) makes one bot leave so a real player in the XP band can join.

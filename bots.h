@@ -4129,20 +4129,64 @@ auto asideStep(CCharEntity* PChar, timer::time_point tick) -> std::optional<posi
 void notePathCensus(timer::time_point tick);
 void noteGapCensus(timer::time_point tick); // top 10 zone pairs whose route could not be planned, once an hour
 
+// CAMP_SPOTS (default false). GM marks from !botcamp, and the off switch on a built spot.
+// False: bots keep the built spots and ignore both. The commands still save. Read again each tick.
+inline auto campSpotsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CAMP_SPOTS", false); });
+}
+
+// A GM mark's claim id. Built ids are (zone << 16) | (row << 4) | index, and zone ids sit under 1024,
+// so the top bit is free. The text a GM types is "gm-<n>", the row id in bot_camp_spots.
+inline constexpr uint32 kGmSpotBit = 0x80000000u;
+
+inline auto campSpotIsGm(const uint32 id) -> bool
+{
+    return (id & kGmSpotBit) != 0;
+}
+
+inline auto campGmDbId(const uint32 id) -> uint32
+{
+    return id & ~kGmSpotBit;
+}
+
+inline auto campGmRuntimeId(const uint32 dbId) -> uint32
+{
+    return dbId == 0 ? 0u : (kGmSpotBit | dbId);
+}
+
 // bot_world.cpp
 // Built once at startup from each camp zone's mobs.yaml (spawn points and roam regions).
-// rememberCampSpot replaces a spot with the same id, or appends. That is the override a later GM command writes.
+// rememberCampSpot replaces a built spot with the same id, or appends one. GM marks are a separate list.
 void buildCampSpots();
 auto campSpotsForRow(uint16 row) -> std::vector<camps::Spot>;
 auto campSpotById(uint32 id) -> std::optional<camps::Spot>;
+auto campBuiltSpots() -> std::vector<camps::Spot>; // every built spot, including one a GM has switched off
+auto campSpotCrowd(uint32 spotId) -> int; // solos, plus pending and confirmed party claims, one per camp key
 void rememberCampSpot(camps::Spot spot);
+
+// bot_camp_cmd.cpp. Marks load once at startup and change in memory on the command that wrote them.
+void loadCampMarks();
+// Enabled marks in this zone whose band overlaps [lo, hi], as spots on `row`. Empty while CAMP_SPOTS is off.
+auto campMarkSpots(uint16 zone, uint16 row, uint8 lo, uint8 hi) -> std::vector<camps::Spot>;
+// The mark, including one that is switched off, so a party already standing there keeps its box.
+// Empty while CAMP_SPOTS is off, or when the id is not a mark.
+auto campMarkByRuntime(uint32 runtimeId) -> std::optional<camps::Spot>;
+auto campMarkLabel(uint32 runtimeId) -> std::string; // the mark's name, or empty
+auto builtSpotOff(uint32 spotId) -> bool;            // a built spot a GM switched off. False while CAMP_SPOTS is off
+// !botcamp. charName is the character, never an account. The lines are for that caller only.
+auto botCampLines(const std::string& charName, uint16 zone, float x, float y, float z, const std::string& line) -> std::vector<std::string>;
 // A party claim is keyed by the camp key assigned when that party commits to a table camp.
-// It is pending while they walk and confirmed when the leader arrives. campSpotFree counts both.
+// It is pending while they walk and confirmed when the leader arrives. campSpotFree and campSpotCrowd count both.
 // A solo claim is keyed by the character. A solo claim does not replace a party claim.
 // Lookups never release one. sweepCampClaims does, once a tick, when that camp key's party
 // or that character is no longer in memory.
+// releaseClaimsOnSpot is the other release: a GM removed that spot, so every claim naming it goes.
 // pending: taken at commit. Arrival confirms by claiming again with pending false.
 void claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = false);
+void releaseClaimsOnSpot(uint32 spotId); // pending or confirmed party claims, and solo claims, whose spot is this id
+void dropRemovedCampSpot(uint32 runtimeId); // claims, stays, walks, and solo holds that still name a mark just removed
 void releaseSoloSpot(uint32 charId);
 void releasePartySpot(uint32 charId); // the party's claim, and only when this character leads it
 void releaseCampSpot(uint32 charId);  // this character's solo claim, and the party claim when they lead
