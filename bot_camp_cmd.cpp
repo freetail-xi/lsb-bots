@@ -5,6 +5,10 @@
 // and pickers take a free mark before a built spot of that row. CAMP_SPOTS false
 // leaves the built list alone. The rows stay in bot_camp_spots either way.
 //
+// list and near count the crowd through campSpotCrowd: each solo, and one per camp key.
+// A party claim counts while it is still pending on the walk and after arrival confirms it.
+// on and off do not release a claim. remove does, including a claim that is still pending.
+//
 // Band when the GM does not pass one: the mobs whose spawn lies inside the radius.
 // lo = weakest min level - 5, so a bot at lo still meets that mob at the top of the
 // party window (L+1..L+5). hi = strongest max level - 1, so a bot at hi still has

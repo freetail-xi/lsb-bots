@@ -93,45 +93,6 @@ def parse_npcs(server: Path, zones: dict[str, int]) -> dict[tuple[int, str], lis
     return found
 
 
-def parse_mobs(server: Path, zones: dict[str, int], zone_name: str, scripts: list[str]) -> list[dict]:
-    zone = zones[snake(zone_name)]
-    path = server / "data/zones" / zone_name / "mobs.yaml"
-    text = path.read_text("utf8", errors="replace")
-    want = set(scripts)
-    out = []
-    current = None
-    for line in text.splitlines():
-        ident = re.match(r"^  (\d+):\s*$", line)
-        if ident:
-            if current and current.get("script") in want and "x" in current:
-                current["id"] = int(current["id"])
-                out.append(current)
-            current = {"id": ident.group(1)}
-            continue
-        if current is None:
-            continue
-        script = re.match(r"\s+script:\s+(\S+)", line)
-        if script:
-            current["script"] = script.group(1)
-            continue
-        template = re.match(r"\s+template:\s+(\S+)", line)
-        if template and "script" not in current:
-            current["script"] = template.group(1)
-            continue
-        at = re.match(r"\s+at:\s+\[\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)", line)
-        if at:
-            current["x"] = float(at.group(1))
-            current["y"] = float(at.group(2))
-            current["z"] = float(at.group(3))
-    if current and current.get("script") in want and "x" in current:
-        current["id"] = int(current["id"])
-        out.append(current)
-    if len(out) != len(scripts):
-        raise SystemExit(f"{path} mobs {scripts} resolved to {[row.get('script') for row in out]}")
-    # File order is the spawn order. The battlefield lists Fodderchief then the next two ids.
-    out.sort(key=lambda row: row["id"])
-    return out
-
 
 def parse_items(server: Path) -> dict[str, int]:
     text = read(server, "scripts/enum/item.lua")
@@ -455,13 +416,6 @@ def main() -> None:
     expect(read(server, "scripts/zones/Dangruf_Wadi/Zone.lua"), r"player:startEvent\(10\)", "dangruf area 1")
     expect(read(server, "scripts/zones/Windurst_Waters/Zone.lua"), r"registerCuboidTriggerArea\(1,", "waters area")
 
-    mobs = parse_mobs(
-        server,
-        zones,
-        "ghelsba_outpost",
-        ["Fodderchief_Vokdek", "Sureshot_Snatgat", "Strongarm_Zodvad"],
-    )
-
     axe = item("ORCISH_AXE")
     scales = item("ORCISH_MAIL_SCALES")
     head = item("QUADAV_FETICH_HEAD")
@@ -537,33 +491,11 @@ def main() -> None:
     w(f"constexpr uint16_t kItemFetichTorso = {torso};")
     w(f"constexpr uint16_t kItemFetichArms = {arms};")
     w(f"constexpr uint16_t kItemFetichLegs = {legs};")
-    w(f"constexpr uint16_t kKiReport = {ki_report};")
-    w(f"constexpr uint16_t kKiBlue = {ki_blue};")
-    w(f"constexpr uint16_t kKiRed = {ki_red};")
-    w(f"constexpr uint16_t kKiOrb = {ki_orb};")
-    w(f"constexpr uint16_t kKiHut = {ki_hut};")
-    w(f"constexpr uint16_t kKiFood = {ki_food};")
-    w(f"constexpr uint16_t kKiDrink = {ki_drink};")
-    w(f"constexpr uint16_t kKiCharm = {ki_charm};")
-    w(f"constexpr uint16_t kItemSword = {sword};")
-    w(f"constexpr uint16_t kItemFaded = {faded};")
-    w(f"constexpr uint16_t kItemSand = {sand};")
     w(f"constexpr uint16_t kItemGravel = {gravel};")
     w(f"constexpr uint16_t kItemPick = {pick};")
     w(f"constexpr uint16_t kItemShield = {shield};")
     w(f"constexpr uint16_t kItemKnife = {knife};")
-    w(f"constexpr uint16_t kKiCert = {ki_cert};")
-    w(f"constexpr uint16_t kKiCrystalReport = {ki_cl};")
-    w(f"constexpr uint16_t kKiMonocle = {ki_monocle};")
-    w(f"constexpr uint16_t kKiCoral = {ki_coral};")
-    w(f"constexpr uint16_t kKiHideout = {ki_hideout};")
-    w(f"constexpr uint16_t kKiShield = {ki_shield};")
-    w(f"constexpr uint16_t kKiSwordOff = {ki_sword_off};")
-    w(f"constexpr uint16_t kKiDull = {ki_dull};")
     w(f"constexpr uint16_t kKiDark = {ki_dark};")
-    w(f"constexpr uint16_t kKiLetter = {ki_letter};")
-    w(f"constexpr uint16_t kKiDavoi = {ki_davoi};")
-    w(f"constexpr uint16_t kKiDelkfutt = {ki_delkfutt};")
     w(f"constexpr uint16_t kKiOpti = {ki_opti};")
     w(f"constexpr uint16_t kKiAura = {ki_aura};")
     w(f"constexpr uint16_t kKiOra = {ki_ora};")
@@ -575,24 +507,11 @@ def main() -> None:
     w("constexpr uint8_t kQuestJeuno = 3; // xi.questLog.JEUNO")
     w("constexpr uint8_t kQuestBead1 = 31; // Mysteries of Beadeaux I")
     w("constexpr uint8_t kQuestBead2 = 32; // Mysteries of Beadeaux II")
-    w(f"constexpr uint16_t kKiBurnt = {ki_burnt};")
-    w(f"constexpr uint16_t kKiFragment = {ki_fragment};")
-    w(f"constexpr uint16_t kKiMessageWindy = {ki_msg_w};")
-    w(f"constexpr uint16_t kKiSummons = {ki_summons};")
     w(f"constexpr uint16_t kItemKey = {item_key};")
-    w(f"constexpr uint16_t kZonePalborough = {zone_id('Palborough_Mines')};")
-    w(f"constexpr uint16_t kZoneGiddeus = {zone_id('Giddeus')};")
-    w(f"constexpr uint16_t kZoneHeavens = {zone_id('Heavens_Tower')};")
-    w(f"constexpr uint16_t kZoneGhelsba = {zone_id('Ghelsba_Outpost')};")
-    w(f"constexpr uint16_t kZoneDangruf = {zone_id('Dangruf_Wadi')};")
-    w(f"constexpr uint16_t kZoneSaruta = {zone_id('East_Sarutabaruta')};")
-    w(f"constexpr uint16_t kZoneWaters = {zone_id('Windurst_Waters')};")
     w("constexpr uint16_t kEntryEvent = 32000;")
     w("constexpr uint16_t kWinEvent = 32001;")
     w("// BattlefieldMission:onEventFinishWin does not read the option. The mission's 32001 handler does not either.")
     w("constexpr uint32_t kWinOption = 0;")
-    w("// Menu index 0, arena 1. Low nibble is the arena, bits 4-8 are the menu index.")
-    w("constexpr uint32_t kEntryOption = 1;")
     w("")
     w("enum class Kind : uint8_t")
     w("{")
@@ -687,14 +606,6 @@ def main() -> None:
     w("    float    z;")
     w("    uint16_t cs;")
     w("    uint16_t cs2;")
-    w("};")
-    w("")
-    w("struct BcnmMob")
-    w("{")
-    w("    uint32_t id;")
-    w("    float    x;")
-    w("    float    y;")
-    w("    float    z;")
     w("};")
     w("")
     w("inline constexpr Guard kGuards[] = {")
@@ -1353,19 +1264,11 @@ def main() -> None:
         )
     w("};")
     w("")
-    w("inline constexpr BcnmMob kSaveMobs[] = {")
-    for mob in mobs:
-        w(f"    {{{mob['id']}u, {f3(mob['x'])}, {f3(mob['y'])}, {f3(mob['z'])}}},")
-    w("};")
-    w("")
     w("inline constexpr Gizmo kFossilRocks[] = {")
     for row in fossils:
         w(f"    {{{row['id']}u, {row['zone']}, {f3(row['x'])}, {f3(row['y'])}, {f3(row['z'])}, 0, 0}},")
     w("};")
     w("")
-    w(f"constexpr uint32_t kNmZhuu = {zhuu_id}u;")
-    w(f"constexpr uint32_t kNmEyy = {eyy_id}u;")
-    w(f"constexpr uint32_t kNmVatgit = {vat_id}u;")
     w("")
     w("} // namespace bots::ms")
     w("")

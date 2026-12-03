@@ -331,7 +331,7 @@ auto adventurerGroup(const xi::ZoneId zone) -> const char*
 
 void speak(Bot& bot, Routine& routine, CCharEntity* PChar, const timer::time_point tick)
 {
-    const auto minutes = settings::get<uint32>("bots.CITIZEN_SAY_MINUTES");
+    const auto minutes = settingOr<uint32>("bots.CITIZEN_SAY_MINUTES", 4);
     if (minutes == 0 || routine.nextSay == timer::time_point{} || tick < routine.nextSay || !playerWithin(PChar, 30.0f))
     {
         return;
@@ -923,7 +923,7 @@ auto skippedNpc(const std::string& name) -> bool
 
 auto citizenIds(const std::vector<PoolEntry>& pool) -> std::set<uint32>
 {
-    const auto          count = settings::get<uint32>("bots.CITIZENS");
+    const auto          count = settingOr<uint32>("bots.CITIZENS", 0);
     std::set<uint32>    ids;
     if (count == 0 || pool.empty())
     {
@@ -950,7 +950,7 @@ void bindCitizenHomes(const std::vector<PoolEntry>& pool)
 {
     citizenHomes.clear();
     const auto ids   = citizenIds(pool);
-    const auto city  = static_cast<xi::ZoneId>(settings::get<uint32>("bots.CITIZEN_ZONE"));
+    const auto city  = static_cast<xi::ZoneId>(settingOr<uint32>("bots.CITIZEN_ZONE", 230));
     const auto jeuno = static_cast<xi::ZoneId>(245);
     std::vector<uint32> sorted(ids.begin(), ids.end());
     std::ranges::sort(sorted);
@@ -968,7 +968,7 @@ auto citizenHomeZone(const uint32 charId) -> xi::ZoneId
     {
         return it->second;
     }
-    return static_cast<xi::ZoneId>(settings::get<uint32>("bots.CITIZEN_ZONE"));
+    return static_cast<xi::ZoneId>(settingOr<uint32>("bots.CITIZEN_ZONE", 230));
 }
 
 void placeCitizen(const uint32 charId)
@@ -1171,7 +1171,7 @@ void citizenAct(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     }
     if (routine.nextSay == timer::time_point{})
     {
-        if (const auto minutes = settings::get<uint32>("bots.CITIZEN_SAY_MINUTES"); minutes > 0)
+        if (const auto minutes = settingOr<uint32>("bots.CITIZEN_SAY_MINUTES", 4); minutes > 0)
         {
             routine.nextSay = tick + std::chrono::seconds(xirand::GetRandomNumber<uint32>(20, minutes * 60 + 1) + (bot.charId % 47));
         }

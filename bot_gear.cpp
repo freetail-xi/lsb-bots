@@ -590,7 +590,7 @@ auto subJobScript(const Bot& bot, CCharEntity* PChar) -> std::string
     // JOB_CHANGE sets the sub in takeJob. SUBJOB_QUEST does not unlock here: Vera or Isacio does.
     // Once that script has set bit 0, and JOB_CHANGE is off, this is the only assign. It does not
     // setsLevel the sub up to the main. That grant stays the switch-off path.
-    if (settings::get<bool>("bots.JOB_CHANGE"))
+    if (settingOr<bool>("bots.JOB_CHANGE", false))
     {
         return {};
     }
@@ -945,7 +945,7 @@ auto jobChangeReady(CCharEntity* PChar) -> bool
 // In a town or its home city, alone, out of combat, and not on a gather or citizen routine.
 auto canChangeJob(Bot& bot) -> bool
 {
-    if (!settings::get<bool>("bots.JOB_CHANGE"))
+    if (!settingOr<bool>("bots.JOB_CHANGE", false))
     {
         return false;
     }
@@ -1258,7 +1258,7 @@ void markJobChange(Bot& bot, CCharEntity* PChar)
     bot.weaponTryAt    = {};
     bot.weaponFellBack = false;
     bot.armourTried    = false;
-    const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    const auto soloBelow = settingOr<uint32>("bots.SOLO_BELOW", 10);
     const bool starter   = soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow && PChar->loc.zone != nullptr &&
                     !inStartingArea(PChar->getZone());
     // PLAYER_ITEMS buys a weapon and cheap armour before that walk. Off, the old leave-town path is unchanged.
@@ -3039,7 +3039,7 @@ auto partyJob(Bot& bot, const uint8 role, const int center, const int lo, const 
         return 0;
     }
 
-    const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+    const auto soloBelow = settingOr<uint32>("bots.SOLO_BELOW", 10);
     const auto current   = static_cast<uint8>(PChar->GetMJob());
     uint8      bestJob   = 0;
     int        bestRank  = -1;
@@ -3097,7 +3097,7 @@ auto jobRollPending(Bot& bot) -> bool
 
 void reviewJob(Bot& bot)
 {
-    if (!settings::get<bool>("bots.JOB_CHANGE"))
+    if (!settingOr<bool>("bots.JOB_CHANGE", false))
     {
         return;
     }
@@ -3149,7 +3149,7 @@ void reviewJob(Bot& bot)
     const auto homeLevel     = storedLevel(PChar, bot.plan.home);
     const auto supportLevel  = storedLevel(PChar, bot.plan.support);
     const auto half          = static_cast<uint8>(homeLevel / 2);
-    const auto soloBelow     = settings::get<uint32>("bots.SOLO_BELOW");
+    const auto soloBelow     = settingOr<uint32>("bots.SOLO_BELOW", 10);
     const bool levelingSub   = !bot.plan.neverChange && current == bot.plan.support && bot.plan.support != bot.plan.home && supportLevel < half;
 
     // Stay on the support job until it is at least half the home job. A level under SOLO_BELOW still goes to a starting area.
@@ -3375,7 +3375,7 @@ auto holdForWeapon(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
             }
         }
         bot.armGear = false;
-        const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+        const auto soloBelow = settingOr<uint32>("bots.SOLO_BELOW", 10);
         if (soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) < soloBelow && PChar->loc.zone != nullptr && !inStartingArea(PChar->getZone()))
         {
             bot.toStarter = true;

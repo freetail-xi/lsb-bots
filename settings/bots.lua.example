@@ -8,7 +8,7 @@ xi.settings = xi.settings or {}
 
 xi.settings.bots =
 {
-    ENABLED        = true,
+    ENABLED        = true, -- false: the module stays off and no bot logs in
     MAX_ONLINE     = 36,  -- Bots online at once while real players are connected; those in a zone with no real player stand idle
     -- This process's pool ceiling, citizens included. 0 keeps today's rule: MAX_ONLINE on one
     -- map, or that number shared by how many zones this process serves. Cohort bots stay outside
@@ -178,13 +178,13 @@ xi.settings.bots =
     BAZAAR             = false,
     BAZAAR_MARKUP      = 4,   -- Times BaseSell when the item has no completed auction_house sales
     BAZAAR_SIT_MINUTES = 120, -- How long the bot sits after pricing, or until the bazaar is empty
-    BAZAAR_MESSAGE     = "Selling.",
+    BAZAAR_MESSAGE     = "Selling.", -- Comment shown on the bazaar
 
     -- Idle bots in a city. false keeps today's stand and the short stroll between NPCs.
     -- On: a free bot walks between landmarks, sits AFK, or bazaars something it already owns.
     TOWN_LIFE       = false,
     TOWN_WALK_PCT   = 55, -- share of the mood roll
-    TOWN_AFK_PCT    = 25,
+    TOWN_AFK_PCT    = 25, -- share of the mood roll that sits
     TOWN_BAZAAR_PCT = 20, -- only a bot with something the pricer would list; otherwise walk or AFK
     TOWN_BAZAAR_MAX = 1,  -- bots on one bazaar tile
 
@@ -215,7 +215,7 @@ xi.settings.bots =
     -- With PLAYER_ITEMS on, a missed bid is not granted.
     -- Turn on AH_BUY, then one buy switch at a time: materials, ammo, then gear.
     AH_ENABLED            = false,
-    AH_SELL               = true,
+    AH_SELL               = true, -- Deposits and listings. false: no sale trip even when AH_ENABLED is on
     AH_BUY                = false, -- Master switch for bids. Off, or AH_ENABLED off, sends no Bid
     AH_BUY_MATS           = false, -- One stack of wantedItem, and only when this bot cannot farm it
     AH_BUY_AMMO           = false, -- One stack of the planned ammo. PLAYER_ITEMS off: restock grants one if the bid does not. On: it does not
@@ -224,7 +224,7 @@ xi.settings.bots =
     AH_LISTINGS_PER_ITEM  = 3,  -- Player book: open bot listings of one item. Singles and stacks are counted apart
     AH_LISTINGS_TOTAL     = 400, -- Player book: open bot listings of every item. Past this, a trip collects and does not post
     AH_PLAYER_RESERVE     = 1,  -- Left unbought. Player book: real-player listings. Storehouse: stock of that item and form
-    AH_TRIPS_PER_MINUTE   = 4,
+    AH_TRIPS_PER_MINUTE   = 4, -- How many auction trips may start in one minute
     AH_TRIP_MINUTES       = 30, -- Rest after a trip, per bot
     AH_KEEP               = 3,  -- Held back from listing for the bot's craft, wanted item, and crystals
     AH_NPC_FACTOR         = 10, -- Player book: no-history list price, times BaseSell, times the quantity. The storehouse uses its own table
@@ -235,7 +235,7 @@ xi.settings.bots =
     AH_GIL_RESERVE        = 10000, -- A bid will not leave the bot under this much gil
     AH_BUY_BUDGET         = 50000, -- Gil one trip may spend on bids
     AH_FEE_RESERVE        = 1000, -- Player book: do not list if gil after the fee would sit under this. Not used for a storehouse deposit
-    AH_CENSUS_MINUTES     = 10,
+    AH_CENSUS_MINUTES     = 10, -- Minutes between auction-house census reads
 
     INVITE_SEEKERS       = true, -- A bot party at a camp, or in a fight, tells one seeking player it has room for, then invites. A tell of "no invites" stops that until restart
 
@@ -309,7 +309,7 @@ xi.settings.bots =
     HNM_CAMP             = false, -- Harem may camp Fafnir, Adamantoise, or Behemoth when that window is open, any hour, one small party. A real player camping or claiming it is left alone. Also turns on pop tells and drop reservations for those kings ("tell me when Fafnir's up", "reserve Ridill")
     KEY_SCHEDULE         = 'sat 14:00 dynamis; tue 20:00 sky; thu 20:00 sky', -- day, 24h time, sky|sea|dynamis. A bad string logs once and this week is used
     JP_SCHEDULE          = 'sun 08:00 dynamis; wed 08:00 sea; fri 08:00 sky', -- 08:00 server local is a JP evening on an Eastern host
-    WINDY_SCHEDULE       = 'mon 20:00 sky; wed 20:00 dynamis; sat 19:00 sea',
+    WINDY_SCHEDULE       = 'mon 20:00 sky; wed 20:00 dynamis; sat 19:00 sea', -- day, 24h time, sky|sea|dynamis. Same form as KEY_SCHEDULE
     HAREM_SCHEDULE       = 'wed 14:00 nm; fri 20:00 nm; sun 19:00 nm', -- nm or hunt. While EVENT_SCHEDULE is on, a new EG_FARM party forms only Tue/Thu/Sat 20:00 (no separate string)
     DYNA_HOURGLASS         = false, -- Key bots earn a Prismatic Hourglass in game: the vial cutscene, then the goblin trade. Needs KEY_BOTS and DYNAMIS
     DYNA_HOURGLASS_AT_ONCE = 2, -- How many of those errands may run at once, so a Keystone party is not emptied
@@ -323,6 +323,11 @@ xi.settings.bots =
     MOVE_SERVICES          = false, -- On that walk, rent a chocobo or pay an outpost teleporter the bot has unlocked. FRESH_START forces this on. The licence quest runs once when a route wanted a chocobo
     MOVE_FREE              = false, -- Hunting, roaming, fishing, crafting, shop, bazaar, auction, and the Dynamis entry zone walk zone lines. FRESH_START forces this on. balance and placeAt stay where they are
     MOVE_PARTY             = false, -- Party follow, the recruit yank, a camp head-out and the wipe return, and the starter yank walk zone lines. FRESH_START forces this on
+    MOVE_TIE_SECONDS       = 60, -- Two routes this close, in seconds, are the same trip: take the one that spends less gil
+    MOVE_DETOUR_MINUTES    = 2,  -- Extra minutes a registration may add to the current hop
+    MOVE_HOP_MINUTES       = 30, -- A mission walk longer than this is not started. 0 is treated as 1
+    MOVE_PLANS_PER_TICK    = 8,  -- How many route searches may start on one think. 0 is treated as 1
+    MOVE_PLAN_MS           = 2,  -- Milliseconds of route search per think. 0 is treated as 1, and it also counts toward PATH_BUDGET_MS when that is set
     MOVE_FALLBACK_SECONDS  = 60, -- Seconds without progress before that walk warps or takes one instant hop. 0 leaves a failed walk as a stop
     MISSION_RANK           = false, -- After rank 2, key bots trade crystals to the home gate guard until the next mission's rank bar. Needs MISSIONS
     MISSION_RANK_FARM_MINUTES = 60, -- Minutes to hunt for a crystal before a key bot goes back to normal play for an hour
@@ -349,7 +354,7 @@ xi.settings.bots =
     --   LLM_URL = 'https://api.openai.com/v1/chat/completions', LLM_API_KEY = 'sk-...', LLM_MODEL = 'gpt-4o-mini'
     -- An API key here is a secret: keep this file private (chmod 600).
     CHAT_ENABLED = true,
-    LLM_URL      = 'http://127.0.0.1:8085/v1/chat/completions',
+    LLM_URL      = 'http://127.0.0.1:8085/v1/chat/completions', -- OpenAI-style chat completions endpoint
     LLM_API_KEY  = '', -- sent as "Authorization: Bearer <key>" when set
     LLM_MODEL    = '', -- required by hosted APIs; llama-server ignores it
     LLM_TIMEOUT  = 30, -- seconds

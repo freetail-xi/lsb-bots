@@ -100,7 +100,7 @@ auto settingTickMap() -> HashMap<std::string, SettingSlot<T>>&
 }
 
 // A bots.* setting, or def when the key is missing from settings/bots.lua. settings::get returns 0 for a
-// missing key, which for a wait or a range silently means "no wait". Use this for the newer keys.
+// missing key, which for a wait or a range silently means "no wait". def is the value in settings/bots.lua.example.
 // During the module tick a present key is kept, so a thousand bots do not hash the same key again.
 // A missing key is not stored: the caller that asked gets its own def, and a later caller with another def does too.
 template <typename T>
@@ -163,14 +163,14 @@ inline auto quietZonesOn() -> bool
 inline auto playerLeeway() -> uint32
 {
     struct Tag;
-    return tickMemo<Tag, uint32>([] { return settings::get<uint32>("bots.PLAYER_LEEWAY"); });
+    return tickMemo<Tag, uint32>([] { return settingOr<uint32>("bots.PLAYER_LEEWAY", 40); });
 }
 
 // Bots under this level hunt and travel as solos. 0 leaves that rule off. Read once a tick.
 inline auto soloBelowLevel() -> uint32
 {
     struct Tag;
-    return tickMemo<Tag, uint32>([] { return settings::get<uint32>("bots.SOLO_BELOW"); });
+    return tickMemo<Tag, uint32>([] { return settingOr<uint32>("bots.SOLO_BELOW", 10); });
 }
 
 // The solo floor parties already use: SOLO_BELOW, and never under 10. 0 leaves the rule off.
@@ -178,7 +178,7 @@ inline auto soloBandLevel() -> uint32
 {
     struct Tag;
     return tickMemo<Tag, uint32>([] {
-        const auto below = settings::get<uint32>("bots.SOLO_BELOW");
+        const auto below = settingOr<uint32>("bots.SOLO_BELOW", 10);
         if (below == 0)
         {
             return 0u;
@@ -1610,7 +1610,7 @@ inline auto catchUpOn() -> bool
     {
         return false;
     }
-    return settings::get<bool>("bots.CATCH_UP");
+    return settingOr<bool>("bots.CATCH_UP", false);
 }
 
 // Mission trips and the hourglass crossing walk zone lines. false keeps travel(). Needs MISSIONS.
@@ -2351,8 +2351,6 @@ struct MissionTrip
     bool              looked{};
     bool              registered{}; // 0x05C has been sent for this entrance menu
     bool              bcnmLogged{}; // the win or loss line for this entry has been printed
-    bool              acceptLogged{};
-    bool              completeLogged{};
     bool              farmNoted{};
     bool              rank{};          // crystal donation, not a mission step
     bool              yieldLogged{};   // the paused line for this trip has been printed
@@ -3391,22 +3389,17 @@ struct CohortRow
     const char* title{};
     const char* census{};
     bool        on{};
-    uint32      online{};
     std::string shell;
-    std::string home;
     uint16      color{};
-    const char* voice{};
-    bool        stayUp{};
-    bool        japanese{};
 };
 
 inline auto cohortRows() -> std::array<CohortRow, 4>
 {
     return { {
-        { 1, "keystone", "Keystone", "key bots", keyBotsOn(), keyBotsOnline(), keyLinkshell(), cohortHomeName(1), cohortColor(1), nullptr, false, false },
-        { 2, "yamato", "Yamato", "jp bots", jpBotsOn(), jpBotsOnline(), jpLinkshell(), cohortHomeName(2), cohortColor(2), kJpVoice, true, true },
-        { 3, "famiglia", "Famiglia", "famiglia bots", windyBotsOn(), windyBotsOnline(), windyLinkshell(), cohortHomeName(3), cohortColor(3), kWindyVoice, true, false },
-        { 4, "harem", "Vanadiel's Harem", "harem bots", haremOn(), haremOnline(), haremLinkshell(), cohortHomeName(4), cohortColor(4), kHaremVoice, false, false },
+        { 1, "keystone", "Keystone", "key bots", keyBotsOn(), keyLinkshell(), cohortColor(1) },
+        { 2, "yamato", "Yamato", "jp bots", jpBotsOn(), jpLinkshell(), cohortColor(2) },
+        { 3, "famiglia", "Famiglia", "famiglia bots", windyBotsOn(), windyLinkshell(), cohortColor(3) },
+        { 4, "harem", "Vanadiel's Harem", "harem bots", haremOn(), haremLinkshell(), cohortColor(4) },
     } };
 }
 
@@ -3493,7 +3486,7 @@ inline auto loginSettled(const Bot& bot) -> bool
     {
         return false;
     }
-    if (settings::get<bool>("bots.JOB_CHANGE") && !bot.jobSeenLogin)
+    if (settingOr<bool>("bots.JOB_CHANGE", false) && !bot.jobSeenLogin)
     {
         return false;
     }
@@ -3611,6 +3604,10 @@ void notePartyKeeps(CParty* PParty, const char* why);
 void forgetPartyHolds(uint32 charId);
 void sendAllianceInvite(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // 0x06E Kind Alliance, the same solicit as a party invite
 auto inspect(const Bot& bot) -> std::vector<std::string>;
+auto pathDebug(uint32 charId) -> std::string;  // !bot: stuck state and the last path result
+auto routeDebug(uint32 charId) -> std::string; // !bot: the walk, a crystal detour, and how long it has stalled
+auto preyDebug(uint32 charId) -> std::string;  // !bot: the prey being closed on, or the last one given up
+void notePathResult(uint32 charId, std::string_view what);
 void castSpell(Bot& bot, PacketSystem& packets, SpellID spellId, const CBaseEntity* PTarget);
 void useAbility(Bot& bot, PacketSystem& packets, uint16 abilityId, const CBaseEntity* PTarget);
 void weaponSkill(Bot& bot, PacketSystem& packets, uint16 skillId, const CBaseEntity* PTarget);
@@ -4082,8 +4079,9 @@ void recruitInvited(uint32 leaderId, timer::time_point now);
 // PARTY_MAKE_ROOM (default false). A full bot-led party lets one bot leave so a real player can join.
 auto partyMakeRoomOn() -> bool;
 auto asksToJoin(const std::string& text) -> bool; // the old invite words always; "room for" and "need a <job>" only while PARTY_MAKE_ROOM is on
-// True when this line was a join ask, or a yes or a bare no to a full-party offer, and this handled it.
-// replyOwned: a Harem or JP reply already took the line, so make-room leaves it alone.
+// True when this line was a join ask, or a yes or a no to a full-party offer, and this handled it.
+// replyOwned: a Harem or JP reply already took the line. An open offer is still accepted or declined.
+// A new join ask is not.
 auto partySwapChat(std::vector<Bot>& online, const std::vector<Bot*>& heard, CCharEntity* PSpeaker, uint8 kind, const std::string& text, bool replyOwned) -> bool;
 void partySwapMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time_point now);
 void partySwapSeek(std::vector<Bot>& online, timer::time_point now); // Seek Party flag, within 40 yalms, one offer
@@ -4163,7 +4161,7 @@ void buildCampSpots();
 auto campSpotsForRow(uint16 row) -> std::vector<camps::Spot>;
 auto campSpotById(uint32 id) -> std::optional<camps::Spot>;
 auto campBuiltSpots() -> std::vector<camps::Spot>; // every built spot, including one a GM has switched off
-auto campSpotCrowd(uint32 spotId) -> int;          // claims on this spot: each solo, and one per party
+auto campSpotCrowd(uint32 spotId) -> int; // solos, plus pending and confirmed party claims, one per camp key
 void rememberCampSpot(camps::Spot spot);
 
 // bot_camp_cmd.cpp. Marks load once at startup and change in memory on the command that wrote them.
@@ -4177,17 +4175,23 @@ auto campMarkLabel(uint32 runtimeId) -> std::string; // the mark's name, or empt
 auto builtSpotOff(uint32 spotId) -> bool;            // a built spot a GM switched off. False while CAMP_SPOTS is off
 // !botcamp. charName is the character, never an account. The lines are for that caller only.
 auto botCampLines(const std::string& charName, uint16 zone, float x, float y, float z, const std::string& line) -> std::vector<std::string>;
-// A party claim is keyed by the party. A solo claim is keyed by the character. A solo claim does not replace a party claim.
-// Lookups never release one. sweepCampClaims does, once a tick, when that party or character is no longer in memory.
+// A party claim is keyed by the camp key assigned when that party commits to a table camp.
+// It is pending while they walk and confirmed when the leader arrives. campSpotFree and campSpotCrowd count both.
+// A solo claim is keyed by the character. A solo claim does not replace a party claim.
+// Lookups never release one. sweepCampClaims does, once a tick, when that camp key's party
+// or that character is no longer in memory.
 // releaseClaimsOnSpot is the other release: a GM removed that spot, so every claim naming it goes.
-void claimCampSpot(uint32 charId, uint32 spotId, bool party);
-void releaseClaimsOnSpot(uint32 spotId); // party claims and solo claims whose spot is this id
-void dropRemovedCampSpot(uint32 runtimeId); // claims, stays, and solo holds that still name a mark just removed
+// pending: taken at commit. Arrival confirms by claiming again with pending false.
+void claimCampSpot(uint32 charId, uint32 spotId, bool party, bool pending = false);
+void releaseClaimsOnSpot(uint32 spotId); // pending or confirmed party claims, and solo claims, whose spot is this id
+void dropRemovedCampSpot(uint32 runtimeId); // claims, stays, walks, and solo holds that still name a mark just removed
 void releaseSoloSpot(uint32 charId);
 void releasePartySpot(uint32 charId); // the party's claim, and only when this character leads it
 void releaseCampSpot(uint32 charId);  // this character's solo claim, and the party claim when they lead
-void releasePartyClaim(uint32 partyId);
-void sweepCampClaims(const std::unordered_set<uint32>& parties, const std::unordered_set<uint32>& solos);
+void releaseCampClaim(uint32 campKey);
+void releasePartyClaim(uint32 partyId); // the claim stored for this party's camp key
+void sweepCampClaims(const std::unordered_set<uint32>& campKeys, const std::unordered_set<uint32>& solos);
+auto campKeyForParty(uint32 partyId) -> uint32; // 0 when this party has not committed to a table camp
 auto ownerPartyId(uint32 charId) -> uint32; // 0 when this character is not in a party in memory
 auto leadsItsParty(uint32 charId) -> bool;
 auto campSpotFree(uint32 spotId, uint32 selfId, bool party) -> bool;

@@ -18,33 +18,11 @@ constexpr uint16_t kItemFetichHead = 606;
 constexpr uint16_t kItemFetichTorso = 607;
 constexpr uint16_t kItemFetichArms = 608;
 constexpr uint16_t kItemFetichLegs = 609;
-constexpr uint16_t kKiReport = 1;
-constexpr uint16_t kKiBlue = 3;
-constexpr uint16_t kKiRed = 4;
-constexpr uint16_t kKiOrb = 28;
-constexpr uint16_t kKiHut = 157;
-constexpr uint16_t kKiFood = 17;
-constexpr uint16_t kKiDrink = 18;
-constexpr uint16_t kKiCharm = 112;
-constexpr uint16_t kItemSword = 16535;
-constexpr uint16_t kItemFaded = 613;
-constexpr uint16_t kItemSand = 599;
 constexpr uint16_t kItemGravel = 597;
 constexpr uint16_t kItemPick = 605;
 constexpr uint16_t kItemShield = 12298;
 constexpr uint16_t kItemKnife = 16509;
-constexpr uint16_t kKiCert = 65;
-constexpr uint16_t kKiCrystalReport = 12;
-constexpr uint16_t kKiMonocle = 88;
-constexpr uint16_t kKiCoral = 68;
-constexpr uint16_t kKiHideout = 67;
-constexpr uint16_t kKiShield = 32;
-constexpr uint16_t kKiSwordOff = 31;
-constexpr uint16_t kKiDull = 33;
 constexpr uint16_t kKiDark = 34;
-constexpr uint16_t kKiLetter = 30;
-constexpr uint16_t kKiDavoi = 237;
-constexpr uint16_t kKiDelkfutt = 1111;
 constexpr uint16_t kKiOpti = 14;
 constexpr uint16_t kKiAura = 15;
 constexpr uint16_t kKiOra = 16;
@@ -56,24 +34,11 @@ constexpr uint16_t kItemShell = 494;
 constexpr uint8_t kQuestJeuno = 3; // xi.questLog.JEUNO
 constexpr uint8_t kQuestBead1 = 31; // Mysteries of Beadeaux I
 constexpr uint8_t kQuestBead2 = 32; // Mysteries of Beadeaux II
-constexpr uint16_t kKiBurnt = 73;
-constexpr uint16_t kKiFragment = 74;
-constexpr uint16_t kKiMessageWindy = 71;
-constexpr uint16_t kKiSummons = 158;
 constexpr uint16_t kItemKey = 549;
-constexpr uint16_t kZonePalborough = 143;
-constexpr uint16_t kZoneGiddeus = 145;
-constexpr uint16_t kZoneHeavens = 242;
-constexpr uint16_t kZoneGhelsba = 140;
-constexpr uint16_t kZoneDangruf = 191;
-constexpr uint16_t kZoneSaruta = 116;
-constexpr uint16_t kZoneWaters = 238;
 constexpr uint16_t kEntryEvent = 32000;
 constexpr uint16_t kWinEvent = 32001;
 // BattlefieldMission:onEventFinishWin does not read the option. The mission's 32001 handler does not either.
 constexpr uint32_t kWinOption = 0;
-// Menu index 0, arena 1. Low nibble is the arena, bits 4-8 are the menu index.
-constexpr uint32_t kEntryOption = 1;
 
 enum class Kind : uint8_t
 {
@@ -167,14 +132,6 @@ struct Gizmo
     float    z;
     uint16_t cs;
     uint16_t cs2;
-};
-
-struct BcnmMob
-{
-    uint32_t id;
-    float    x;
-    float    y;
-    float    z;
 };
 
 inline constexpr Guard kGuards[] = {
@@ -735,12 +692,6 @@ inline constexpr Gizmo kOuterGizmos[] = {
     {17572255u, 194, 542.020f, -3.293f, -702.004f, 63, 51},
 };
 
-inline constexpr BcnmMob kSaveMobs[] = {
-    {17350662u, -188.703f, -10.048f, 45.326f},
-    {17350663u, -188.164f, -10.554f, 55.693f},
-    {17350664u, -177.171f, -10.006f, 50.070f},
-};
-
 inline constexpr Gizmo kFossilRocks[] = {
     {17588738u, 198, 39.739f, 19.024f, 211.796f, 0, 0},
     {17588739u, 198, -85.317f, 18.466f, -27.883f, 0, 0},
@@ -751,10 +702,6 @@ inline constexpr Gizmo kFossilRocks[] = {
     {17588744u, 198, 49.065f, 18.860f, 152.476f, 0, 0},
     {17588745u, 198, 8.624f, 18.864f, -8.882f, 0, 0},
 };
-
-constexpr uint32_t kNmZhuu = 17371143u;
-constexpr uint32_t kNmEyy = 17371142u;
-constexpr uint32_t kNmVatgit = 17350665u;
 
 } // namespace bots::ms
 

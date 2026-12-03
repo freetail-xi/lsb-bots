@@ -225,6 +225,7 @@ struct WalkTrack
     bool              blocked{};
     position_t        blockedAt{};
     bool              pending{};
+    std::string       result; // last path result: path, no path, stuck, off mesh
     uint32            watchId{};
     position_t        watchAt{};
     timer::time_point watchSince{};
@@ -461,6 +462,35 @@ auto walkBlocked(const uint32 charId, const position_t& pos) -> bool
     return track.blocked && sameFlat(track.blockedAt, pos, 2.0f);
 }
 
+void notePathResult(const uint32 charId, const std::string_view what)
+{
+    auto& track = trackOf(charId);
+    if (track.result != what)
+    {
+        track.result = std::string(what);
+    }
+}
+
+auto pathDebug(const uint32 charId) -> std::string
+{
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end())
+    {
+        return "idle";
+    }
+    const auto& track = it->second;
+    if (track.blocked)
+    {
+        return fmt::format("gave up {} ({})", track.what, track.result.empty() ? std::string("stuck") : track.result);
+    }
+    if (!track.has)
+    {
+        return track.result.empty() ? std::string("idle") : track.result;
+    }
+    return fmt::format("to {}{}{}", track.what, track.strikes > 0 ? ", repath" : "",
+                       track.result.empty() || track.result == "path" ? "" : fmt::format(", {}", track.result));
+}
+
 void clearStuck(const uint32 charId)
 {
     auto& track    = trackOf(charId);
@@ -548,6 +578,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
             track.blocked   = true;
             track.blockedAt = pos;
             track.pending   = true;
+            track.result    = "off mesh";
             ++gGaveUp;
             clearPath(PChar);
             return {};
@@ -603,6 +634,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
             track.blocked   = true;
             track.blockedAt = pos;
             track.pending   = true;
+            track.result    = "off mesh";
             ++gGaveUp;
             clearPath(PChar);
             return {};
@@ -676,6 +708,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
             track.blockedAt = track.requested;
             track.pending   = true;
             track.strikes   = 0;
+            track.result    = "stuck";
             ++gGaveUp;
             clearPath(PChar);
             return {};

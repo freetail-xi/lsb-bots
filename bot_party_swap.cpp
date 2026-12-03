@@ -37,7 +37,7 @@ namespace
 {
 
 constexpr auto  kOfferFor     = std::chrono::minutes(15);
-constexpr auto  kDeclineSoon  = std::chrono::minutes(2); // a bare "no" after this is not the offer, tell or say
+constexpr auto  kDeclineSoon  = std::chrono::minutes(2); // a /say or /party "no" after this is not the offer. A tell has no limit.
 constexpr auto  kSkipFor     = std::chrono::minutes(15);
 constexpr auto  kAcceptFor   = std::chrono::seconds(60);
 constexpr auto kLeaveFor   = std::chrono::seconds(30);
@@ -1007,9 +1007,10 @@ auto partySwapSkips(const uint32 charId, const uint32 leaderId, const timer::tim
     return it->second.leaderId == leaderId;
 }
 
-// One line, one make-room result. Harem and JP replies are already owned by the caller.
-// An open offer is next: yes, or a join phrase, accepts; a short bare no soon after declines.
-// A line that is none of those, and asks to join, is a new request. Nothing else is.
+// One line, one make-room result. An open offer is first: yes accepts, a tell "no" declines
+// with no time limit, and a short bare no soon after declines a say or party line.
+// replyOwned blocks a new join, and a join phrase used as the yes, when a Harem or JP reply
+// already owns the line. A line that is none of those, and asks to join, is a new request.
 enum class RoomLine : uint8
 {
     None,
@@ -1020,7 +1021,7 @@ enum class RoomLine : uint8
 
 auto decideRoomLine(const std::vector<Bot*>& heard, CCharEntity* PSpeaker, const uint8 kind, const std::string& text, const bool replyOwned) -> RoomLine
 {
-    if (replyOwned || PSpeaker == nullptr)
+    if (PSpeaker == nullptr)
     {
         return RoomLine::None;
     }
@@ -1033,22 +1034,25 @@ auto decideRoomLine(const std::vector<Bot*>& heard, CCharEntity* PSpeaker, const
         }
         else if (offered->second.open && hearsLeader(heard, PSpeaker, kind, offered->second.leaderId))
         {
-            // A yes wins, so "yeah no problem" accepts. A join phrase to the party that offered is that reply.
-            if (saysYes(words) || asksToJoin(text))
+            // A yes wins, so "yeah no problem" accepts, even when a hunt reply is queued.
+            // A join phrase is that yes only when nothing else already owns the line.
+            const bool yes = saysYes(words);
+            if (yes || (!replyOwned && asksToJoin(text)))
             {
                 return RoomLine::Accept;
             }
-            // Tell or say, and only a short "no" / "nah" / "no thanks", and only soon after the offer.
-            // "no idea where the moogle is" is not this.
-            const bool directed = isTell(kind) || isSay(kind) || isParty(kind);
-            if (directed && timer::now() <= offered->second.at + kDeclineSoon && bareNo(words))
+            // A tell declines on "no" / "nah" / "no thanks" with no clock, including "no thanks, I'm fine".
+            // A say or party line declines only on a short bare no soon after the offer, so
+            // "no idea where the moogle is" said nearby is not this.
+            const bool decline = isTell(kind) ? saysNo(words) : timer::now() <= offered->second.at + kDeclineSoon && bareNo(words);
+            if (decline)
             {
                 return RoomLine::Decline;
             }
             return RoomLine::None;
         }
     }
-    if (!asksToJoin(text) || !(isTell(kind) || isSay(kind) || isParty(kind)))
+    if (replyOwned || !asksToJoin(text) || !(isTell(kind) || isSay(kind) || isParty(kind)))
     {
         return RoomLine::None;
     }

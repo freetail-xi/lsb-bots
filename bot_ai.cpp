@@ -105,6 +105,7 @@ namespace bots
 {
 
 auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*;
+void noteRecruitChanged();
 void applyMeetZones(PartyRecruit& rec, const CCharEntity* PChar);
 auto partyCampMatches(int level, xi::ZoneId zone) -> bool;
 
@@ -453,6 +454,8 @@ auto realMemberInZone(const CCharEntity* PChar) -> CCharEntity*
     return nullptr;
 }
 
+auto preySkipped(uint32 charId, uint32 mobId, timer::time_point tick) -> bool;
+
 namespace
 {
 
@@ -475,6 +478,23 @@ constexpr auto  kPreyDry         = std::chrono::seconds(60); // solo under SOLO_
 constexpr auto  kSpotDry         = std::chrono::minutes(3);  // a built camp spot with no fitting prey, then the next spot of the row
 constexpr auto  kPreyMove        = std::chrono::minutes(2);  // and not more often than this
 constexpr float kPreyNear        = 5.0f;                     // close enough to the new spot to start hunting again
+constexpr float kPreyFloor       = 6.0f;                     // a cliff or a bank: the mob is this far above or below
+constexpr auto  kPreyGiveUp      = std::chrono::seconds(45); // no closer, and not a floor gap: pick something else
+constexpr auto  kPreyCliff       = std::chrono::seconds(30); // the floor gap is already the reason
+constexpr auto  kPreySkipFor     = std::chrono::minutes(3);  // do not walk back to the same mob
+
+struct PreyApproach
+{
+    uint32            mob{};
+    timer::time_point since{};
+    float             dist{};
+    position_t        foot{};
+    position_t        prev{};
+    bool              hasPrev{};
+};
+
+std::unordered_map<uint32, PreyApproach>                                    gPreyApproach;
+std::unordered_map<uint32, std::vector<std::pair<uint32, timer::time_point>>> gPreySkip;
 constexpr float kGatherRange     = 80.0f;                    // a visible HELM point at least this close, or the bot does not start
 constexpr float kGatherNear      = 4.0f;                     // stand this close; the server accepts the trade out to 6
 constexpr auto  kGatherGap       = std::chrono::seconds(4);  // between trades
@@ -2805,6 +2825,10 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
         {
             continue;
         }
+        if (preySkipped(PChar->id, PMob->id, tick))
+        {
+            continue;
+        }
         cands.push_back(Candidate{ PMob, dist });
     }
     std::stable_sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.dist < b.dist; });
@@ -2921,7 +2945,7 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
             }
             const int gap = PMob->GetMLevel() - level;
             if (gap < -6 || gap > toughest || PMob->isDead() || !PMob->PAI->IsSpawned() || PMob->animation == xi::Animation::Attack ||
-                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob))
+                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob) || preySkipped(PChar->id, PMob->id, tick))
             {
                 return;
             }
@@ -3545,15 +3569,21 @@ void startReturn(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds, c
 
 // A camp a bot-only party in town is walking to. Each walker keeps a copy, so a leader arriving
 // (and erasing their own entry) does not take the spot id off someone still crossing the zone.
+// The party's own copy is campWalks, keyed by the camp key. remoteGoing counts that, once per party.
 // spotId is set only when this walk was started for that built spot. A pilot point, a farm, or an errand stays 0.
 struct Outing
 {
     Place             place{};
     timer::time_point until{};
     uint32            spotId{};
+    uint32            campKey{}; // 0 when this walk is not a table camp
+    bool              arrived{}; // the leader has reached the spot; the party is no longer "going"
 };
 
-std::map<uint32, Outing>       outings;
+std::map<uint32, Outing> outings;   // char id -> this walker's copy
+std::map<uint32, Outing> campWalks; // camp key -> the party's walk
+
+auto campKeyForChar(const CCharEntity* PChar) -> uint32;
 
 bool                                          outingZonesDirty = true;
 std::unordered_map<uint16, std::vector<uint32>> outingLeadersByZone;
@@ -3571,8 +3601,15 @@ void publishOuting(CCharEntity* PChar, const Outing& outing)
     {
         return;
     }
-    outings[PChar->id] = outing;
-    if (outing.spotId != 0 && PChar->PParty != nullptr)
+    Outing stored = outing;
+    stored.campKey = campKeyForChar(PChar);
+    stored.arrived = false;
+    outings[PChar->id] = stored;
+    if (stored.campKey != 0)
+    {
+        campWalks[stored.campKey] = stored;
+    }
+    if (stored.spotId != 0 && PChar->PParty != nullptr)
     {
         for (auto* member : PChar->PParty->members)
         {
@@ -3585,9 +3622,11 @@ void publishOuting(CCharEntity* PChar, const Outing& outing)
             {
                 continue;
             }
-            it->second.spotId = outing.spotId;
-            it->second.place  = outing.place;
-            it->second.until  = outing.until;
+            it->second.spotId  = stored.spotId;
+            it->second.place   = stored.place;
+            it->second.until   = stored.until;
+            it->second.campKey = stored.campKey;
+            it->second.arrived = false;
         }
     }
     noteOutingZones();
@@ -3608,7 +3647,8 @@ void ensureOutingZones()
 }
 std::set<uint32>               departSoon; // a player said to head out and this leader has no recruit row yet
 
-// The table camp this party is on, and the offer to leave it. Keyed by the party, so a new leader does not move it.
+// The table camp this party is on, and the offer to leave it. Keyed by a camp key this module
+// assigns when the party commits. SetLeader replaces the party id; recruitFor moves partyCamp.
 constexpr uint16 kNoTable = 0xFFFF;
 constexpr uint8  kMoveReady = 50; // HP and MP before a party walks to the next camp
 constexpr auto   kSeenFor   = std::chrono::minutes(5);
@@ -3679,6 +3719,217 @@ void ensureRecruitShape()
     }
 }
 
+// Party id -> camp key. SetLeader replaces m_PartyID, so the key is what stays, claims, and the
+// party walk are stored under. recruitFor moves this row when it sees the leader change.
+// campKeyForParty is defined outside this block so other files can call it. This map is visible there.
+std::unordered_map<uint32, uint32> partyCamp;
+uint32                             nextCampKey = 1;
+
+auto entityById(uint32 charId) -> CCharEntity*;
+
+auto campKeyForChar(const CCharEntity* PChar) -> uint32
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return 0;
+    }
+    return campKeyForParty(PChar->PParty->GetPartyID());
+}
+
+// The spot id this party's walk was started for, if a member still has the copy.
+auto campKeyOnParty(const CCharEntity* PChar) -> uint32
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return 0;
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member == nullptr)
+        {
+            continue;
+        }
+        const auto it = outings.find(member->id);
+        if (it == outings.end() || it->second.campKey == 0)
+        {
+            continue;
+        }
+        if (tableStays.contains(it->second.campKey) || campWalks.contains(it->second.campKey))
+        {
+            return it->second.campKey;
+        }
+    }
+    return 0;
+}
+
+void eraseCampRecords(const uint32 key)
+{
+    if (key == 0)
+    {
+        return;
+    }
+    tableStays.erase(key);
+    campWalks.erase(key);
+    releaseCampClaim(key);
+}
+
+// Drop the stay, the claim, and the party walk for this key, and every party id that pointed at it.
+void dropCampKey(const uint32 key)
+{
+    if (key == 0)
+    {
+        return;
+    }
+    for (auto it = partyCamp.begin(); it != partyCamp.end();)
+    {
+        if (it->second == key)
+        {
+            it = partyCamp.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    eraseCampRecords(key);
+    noteOutingZones();
+}
+
+void forgetCamp(const uint32 partyId)
+{
+    if (partyId == 0)
+    {
+        return;
+    }
+    const auto it = partyCamp.find(partyId);
+    if (it == partyCamp.end())
+    {
+        return;
+    }
+    const auto key = it->second;
+    partyCamp.erase(it);
+    eraseCampRecords(key);
+    noteOutingZones();
+}
+
+// Point newPartyId at the camp this party already holds. The old party id stops naming it.
+void retargetCamp(const uint32 oldPartyId, const uint32 newPartyId, const CCharEntity* PChar)
+{
+    if (newPartyId == 0 || oldPartyId == newPartyId)
+    {
+        return;
+    }
+    uint32 key = 0;
+    if (oldPartyId != 0)
+    {
+        if (const auto it = partyCamp.find(oldPartyId); it != partyCamp.end())
+        {
+            key = it->second;
+        }
+    }
+    if (const auto walked = campKeyOnParty(PChar); walked != 0)
+    {
+        key = walked;
+    }
+    if (key == 0 || campKeyForParty(newPartyId) == key)
+    {
+        return;
+    }
+    for (auto it = partyCamp.begin(); it != partyCamp.end();)
+    {
+        if (it->second == key)
+        {
+            it = partyCamp.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    if (const auto clash = partyCamp.find(newPartyId); clash != partyCamp.end() && clash->second != key)
+    {
+        eraseCampRecords(clash->second);
+        partyCamp.erase(clash);
+    }
+    partyCamp.emplace(newPartyId, key);
+}
+
+// A party with no recruit row still has the key on a member's walk. Point the current party id at it.
+void bindCampFromParty(const CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return;
+    }
+    const auto partyId = PChar->PParty->GetPartyID();
+    if (partyId == 0 || campKeyForParty(partyId) != 0)
+    {
+        return;
+    }
+    const auto key = campKeyOnParty(PChar);
+    if (key == 0)
+    {
+        return;
+    }
+    retargetCamp(0, partyId, PChar);
+}
+
+auto takeCampKey(const uint32 partyId) -> uint32
+{
+    if (partyId == 0)
+    {
+        return 0;
+    }
+    if (const auto have = campKeyForParty(partyId); have != 0)
+    {
+        return have;
+    }
+    auto key = nextCampKey++;
+    if (key == 0)
+    {
+        key = nextCampKey++;
+    }
+    partyCamp.emplace(partyId, key);
+    return key;
+}
+
+// The recruit row learned a new party id. Move the camp with it.
+void adoptPartyId(PartyRecruit& rec, const uint32 newId, const CCharEntity* PChar)
+{
+    if (newId != 0 && rec.partyId != newId)
+    {
+        retargetCamp(rec.partyId, newId, PChar);
+        rec.partyId = newId;
+        noteRecruitChanged();
+    }
+    if (newId != 0 && campKeyForParty(newId) == 0)
+    {
+        bindCampFromParty(PChar);
+    }
+}
+
+// End of a recruit or a dropped camp. The cached party id can be the one from before SetLeader.
+void releaseCampParty(const uint32 partyId, const uint32 charId)
+{
+    if (partyId != 0 && campKeyForParty(partyId) != 0)
+    {
+        forgetCamp(partyId);
+        return;
+    }
+    if (const auto* PChar = entityById(charId); PChar != nullptr)
+    {
+        if (const auto live = campKeyForChar(PChar); live != 0 && PChar->PParty != nullptr)
+        {
+            forgetCamp(PChar->PParty->GetPartyID());
+            return;
+        }
+        if (const auto walked = campKeyOnParty(PChar); walked != 0)
+        {
+            dropCampKey(walked);
+        }
+    }
+}
+
 // By invitee name, so a new recruit (this leader or another) does not ask a no-show again.
 // inviteAskedAt is the send time. It becomes a hold only when they never accept.
 // inviteSide is the cohort at send time: 0 waits 10 minutes, a cohort waits 1.
@@ -3713,6 +3964,11 @@ void endHeadOut(Bot& bot, CCharEntity* PChar)
     {
         return;
     }
+    uint32 key = 0;
+    if (const auto own = outings.find(PChar->id); own != outings.end())
+    {
+        key = own->second.campKey;
+    }
     const auto* PLead = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
     if (PLead != nullptr && PLead != PChar)
     {
@@ -3720,8 +3976,23 @@ void endHeadOut(Bot& bot, CCharEntity* PChar)
         {
             bot.nextHeadOut = it->second.until;
         }
+        else if (key != 0)
+        {
+            if (const auto it = campWalks.find(key); it != campWalks.end())
+            {
+                bot.nextHeadOut = it->second.until;
+            }
+        }
     }
     outings.erase(PChar->id);
+    // The leader arriving ends "a party is walking there". Members still crossing keep their own copy.
+    if (key != 0 && PLead == PChar)
+    {
+        if (const auto it = campWalks.find(key); it != campWalks.end())
+        {
+            it->second.arrived = true;
+        }
+    }
     noteOutingZones();
     bot.headingOut = false;
     // Arrived in the zone the camp was picked in. Further recruits travel here, and the party keeps fighting.
@@ -3748,28 +4019,46 @@ void joinOuting(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds*/
     {
         return;
     }
-    const auto it = outings.find(PLead->id);
-    if (it == outings.end())
+    // The party walk outlives the leader's own entry. A member still crossing reads that.
+    const Outing* src = nullptr;
+    if (const auto key = campKeyForParty(PChar->PParty->GetPartyID()); key != 0)
+    {
+        if (const auto it = campWalks.find(key); it != campWalks.end())
+        {
+            src = &it->second;
+        }
+    }
+    const auto leadWalk = outings.find(PLead->id);
+    if (src == nullptr && leadWalk != outings.end())
+    {
+        src = &leadWalk->second;
+    }
+    if (src == nullptr)
     {
         return;
     }
-    if (tick >= it->second.until)
+    const Outing copied = *src;
+    if (copied.until != timer::time_point{} && tick >= copied.until)
     {
-        outings.erase(it);
+        if (copied.campKey != 0)
+        {
+            campWalks.erase(copied.campKey);
+        }
+        outings.erase(PLead->id);
         noteOutingZones();
         return;
     }
     // A remote camp has to be copied before the leader hands off, or the member never walks and then leaves.
-    const bool remoteOuting = splitMode() && !zoneLocal(it->second.place.zone);
+    const bool remoteOuting = splitMode() && !zoneLocal(copied.place.zone);
     if (!remoteOuting && bot.nextHeadOut > tick)
     {
         return;
     }
     // Own copy of the spot. The leader's entry is erased when the leader arrives, and this walk is still going.
-    outings[PChar->id] = it->second;
+    outings[PChar->id] = copied;
     noteOutingZones();
-    bot.returnCamp  = it->second.place;
-    bot.returnUntil = it->second.until;
+    bot.returnCamp  = copied.place;
+    bot.returnUntil = copied.until;
     bot.headingOut  = true;
 }
 
@@ -3870,37 +4159,64 @@ auto listedCamp(const uint16 zone, const int level = -1) -> bool
 }
 
 // Parties on this map already walking to a remote zone. Pulls never include that zone, so the outing is the crowd.
-// Each walker keeps a copy of the leader's outing. Those copies are one party, and this party's own copies do not count.
+// One camp key is one party. Member copies of that walk are not parties.
 auto remoteGoing(const xi::ZoneId zone, const uint32 exceptLeader) -> int
 {
-    const auto now = timer::now();
     ensureOutingZones();
-    const auto leaders = outingLeadersByZone.find(static_cast<uint16>(zone));
-    if (leaders == outingLeadersByZone.end())
+    const auto now = timer::now();
+    if (auto* PExcept = entityById(exceptLeader); PExcept != nullptr)
     {
-        return 0;
+        recruitFor(PExcept);
     }
-    const auto skipParty = ownerPartyId(exceptLeader);
-    std::unordered_set<uint32> parties;
-    for (const auto id : leaders->second)
+    const auto selfKey = campKeyForChar(entityById(exceptLeader));
+    int        n       = 0;
+    std::unordered_set<uint32> seen;
+    const auto countKey = [&](const uint32 key, const Outing& outing)
     {
-        const auto outing = outings.find(id);
-        if (outing == outings.end() || outing->second.place.zone != zone)
+        if (key == 0 || key == selfKey || outing.arrived || outing.place.zone != zone)
         {
-            continue;
+            return;
         }
-        if (outing->second.until != timer::time_point{} && now >= outing->second.until)
+        if (outing.until != timer::time_point{} && now >= outing.until)
         {
-            continue;
+            return;
         }
-        const auto partyId = ownerPartyId(id);
-        if (partyId == 0 || partyId == skipParty)
+        if (seen.insert(key).second)
         {
-            continue;
+            ++n;
         }
-        parties.insert(partyId);
+    };
+    for (const auto& [key, outing] : campWalks)
+    {
+        countKey(key, outing);
     }
-    return static_cast<int>(parties.size());
+    for (const auto& [id, outing] : outings)
+    {
+        if (outing.campKey != 0)
+        {
+            // The leader arriving marks the party walk, not the copies. Those copies are not another party.
+            if (const auto walk = campWalks.find(outing.campKey); walk != campWalks.end() && walk->second.arrived)
+            {
+                continue;
+            }
+            countKey(outing.campKey, outing);
+            continue;
+        }
+        if (id == exceptLeader || outing.place.zone != zone)
+        {
+            continue;
+        }
+        if (outing.until != timer::time_point{} && now >= outing.until)
+        {
+            continue;
+        }
+        if (ownerPartyId(id) != 0 && !leadsItsParty(id))
+        {
+            continue;
+        }
+        ++n;
+    }
+    return n;
 }
 
 // The built spot of this row with room, nearest to where this character enters the zone.
@@ -4187,43 +4503,64 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Pla
 
 auto campTableOn() -> bool
 {
-    return settings::get<bool>("bots.CAMP_TABLE");
+    return settingOr<bool>("bots.CAMP_TABLE", true);
 }
 
 auto moveEvery() -> timer::duration
 {
-    const auto seconds = settings::get<uint32>("bots.CAMP_MOVE_CHECK_SECONDS");
+    const auto seconds = settingOr<uint32>("bots.CAMP_MOVE_CHECK_SECONDS", 60);
     return std::chrono::seconds(seconds == 0 ? 60 : seconds);
 }
 
 auto entityById(uint32 charId) -> CCharEntity*;
 
-// The stay follows the party the character is in now, not the id they had when the row was written.
+// The stay follows the camp key. recruitFor moves partyCamp onto the party id this character has now.
 auto stayOf(const uint32 charId) -> TableStay*
 {
-    const auto* PChar = entityById(charId);
+    auto* PChar = entityById(charId);
     if (PChar == nullptr || PChar->PParty == nullptr)
     {
         return nullptr;
     }
-    const auto partyId = PChar->PParty->GetPartyID();
-    if (partyId == 0)
+    // One lookup must not re-enter while the move is in progress.
+    static bool syncing = false;
+    if (!syncing)
+    {
+        syncing = true;
+        recruitFor(PChar);
+        syncing = false;
+    }
+    const auto key = campKeyForParty(PChar->PParty->GetPartyID());
+    if (key == 0)
     {
         return nullptr;
     }
-    const auto it = tableStays.find(partyId);
+    const auto it = tableStays.find(key);
     return it == tableStays.end() ? nullptr : &it->second;
 }
 
 void erasePartyStay(CCharEntity* PChar)
 {
-    if (PChar == nullptr || PChar->PParty == nullptr)
+    if (PChar == nullptr)
     {
         return;
     }
-    if (const auto partyId = PChar->PParty->GetPartyID(); partyId != 0)
+    if (PChar->PParty != nullptr)
     {
-        tableStays.erase(partyId);
+        if (const auto partyId = PChar->PParty->GetPartyID(); partyId != 0 && campKeyForParty(partyId) != 0)
+        {
+            forgetCamp(partyId);
+            return;
+        }
+    }
+    if (const auto walked = campKeyOnParty(PChar); walked != 0)
+    {
+        dropCampKey(walked);
+        return;
+    }
+    if (const auto it = outings.find(PChar->id); it != outings.end() && it->second.campKey != 0)
+    {
+        dropCampKey(it->second.campKey);
     }
 }
 
@@ -4278,6 +4615,13 @@ auto refreshCampStand(Bot& bot, CCharEntity* PChar) -> float
     if (const auto outing = outings.find(PChar->id); outing != outings.end() && outing->second.place.zone == bot.returnCamp->zone)
     {
         outing->second.place.pos = spot->center;
+        if (outing->second.campKey != 0)
+        {
+            if (const auto party = campWalks.find(outing->second.campKey); party != campWalks.end() && party->second.place.zone == bot.returnCamp->zone)
+            {
+                party->second.place.pos = spot->center;
+            }
+        }
     }
     if (PChar->loc.zone == nullptr || PChar->getZone() != bot.returnCamp->zone)
     {
@@ -4373,6 +4717,14 @@ void noteSeen(TableStay& stay, CZone* PZone, const int level, const timer::time_
     }
     const auto targets = camps::kCamps[stay.index].targets;
     const auto box     = stay.spotId != 0 ? campSpotById(stay.spotId) : std::nullopt;
+    // A removed mark, or any mark while CAMP_SPOTS is off, does not resolve. Counting every
+    // target in the zone would keep the party here. An empty look is what the dry clock moves on.
+    if (stay.spotId != 0 && !box)
+    {
+        stay.seen.clear();
+        stay.spotLive = 0;
+        return;
+    }
     int        live    = 0;
     snapshotLive(PZone,
         [&](CMobEntity* PMob)
@@ -4770,10 +5122,19 @@ void commitTable(const uint32 leaderId, const TablePin& pin, CZone* PZone, const
     stay.spotId     = pin.spotId;
     stay.spotLogged = false;
     stay.spotDry    = {};
-    // The claim is taken on arrival. The walk does not keep the spot they are leaving.
-    releasePartyClaim(partyId);
+    // Taken now, pending until the leader arrives, so the spot is not free for the whole walk.
+    // No built spot releases the claim. This replaces the spot they are leaving.
+    const auto key = takeCampKey(partyId);
+    if (pin.spotId != 0)
+    {
+        claimCampSpot(leaderId, pin.spotId, true, true);
+    }
+    else
+    {
+        releaseCampClaim(key);
+    }
     noteSeen(stay, PZone, level, tick);
-    tableStays[partyId] = std::move(stay);
+    tableStays[key] = std::move(stay);
 }
 
 void markDepart(CCharEntity* PChar)
@@ -4793,7 +5154,7 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
     {
         return;
     }
-    // recruitFor moves the table row when the lead changes. Read the stay after that.
+    // recruitFor moves partyCamp when the lead changes. The stay stays under the camp key. Read it after that.
     auto* rec  = recruitFor(PChar);
     auto* stay = stayOf(PChar->id);
     if (rec != nullptr && rec->farm)
@@ -4844,9 +5205,15 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
                         if (const auto next = pickLivePartySpot(PChar, stay->index, stay->spotId))
                         {
                             // The claim stays on the spot they are standing on until they arrive.
+                            // A mark that no longer resolves has nothing to stay on, so the next spot
+                            // is taken now, pending, for the walk.
                             stay->spotNext   = next->id;
                             stay->spotDry    = {};
                             stay->seen.clear();
+                            if (!campSpotById(stay->spotId))
+                            {
+                                claimCampSpot(PChar->id, next->id, true, true);
+                            }
                             if (auto* recNow = recruitFor(PChar))
                             {
                                 recNow->spot   = next->center;
@@ -5162,6 +5529,25 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         }
     }
 
+    // Commit before the walk is published, so the outing is stored under the camp key and the
+    // spot is claimed while the party is still on the road.
+    if (table)
+    {
+        const auto* prior = stayOf(PChar->id);
+        if (prior != nullptr && prior->go && !prior->headingSaid)
+        {
+            partySay(bot, fmt::format("We've outgrown this place, heading to {}.", campZoneText(PChar, camp->zone)));
+        }
+        commitTable(PChar->id, *table, zoneutils::GetZone(table->place.zone), average, tick);
+        ShowInfoFmt("bots: party {} camps at {} for level {} (table {}-{}, {} targets in range)", PChar->getName(), campZoneText(PChar, camp->zone), average,
+                    static_cast<int>(table->lo), static_cast<int>(table->hi), table->inRange);
+    }
+    else
+    {
+        releaseCampSpot(PChar->id);
+        erasePartyStay(PChar);
+    }
+
     bot.returnCamp  = *camp;
     bot.returnUntil = tick + kReturnCap;
     bot.headingOut  = true;
@@ -5183,22 +5569,6 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         // The gathering towns were stored from the level the party started at. A party that
         // has since left that band has to invite from the new one.
         applyMeetZones(*rec, PChar);
-    }
-    if (table)
-    {
-        const auto* prior = stayOf(PChar->id);
-        if (prior != nullptr && prior->go && !prior->headingSaid)
-        {
-            partySay(bot, fmt::format("We've outgrown this place, heading to {}.", campZoneText(PChar, camp->zone)));
-        }
-        commitTable(PChar->id, *table, zoneutils::GetZone(table->place.zone), average, tick);
-        ShowInfoFmt("bots: party {} camps at {} for level {} (table {}-{}, {} targets in range)", PChar->getName(), campZoneText(PChar, camp->zone), average,
-                    static_cast<int>(table->lo), static_cast<int>(table->hi), table->inRange);
-    }
-    else
-    {
-        releaseCampSpot(PChar->id);
-        erasePartyStay(PChar);
     }
     if (!farmParty)
     {
@@ -5807,7 +6177,7 @@ auto startGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick, con
     {
         return false;
     }
-    if (!asked && xirand::GetRandomNumber<uint32>(100) >= settings::get<uint32>("bots.GATHER_CHANCE"))
+    if (!asked && xirand::GetRandomNumber<uint32>(100) >= settingOr<uint32>("bots.GATHER_CHANCE", 15))
     {
         return false;
     }
@@ -6009,7 +6379,7 @@ auto onGatherTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
 auto activitiesOn() -> bool
 {
     struct Tag;
-    return tickMemo<Tag, bool>([] { return settings::get<bool>("bots.ACTIVITIES"); });
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.ACTIVITIES", false); });
 }
 
 // No party, not recruiting, not heading out with one, not a citizen. The census counts these even mid-event.
@@ -7127,7 +7497,7 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
     tickprof::Span spot(tickprof::Part::Spot);
     const int lo = level + loGap;
     const int hi = level + hiGap;
-    const float leeway = std::max(15.0f, static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY")));
+    const float leeway = std::max(15.0f, static_cast<float>(settingOr<uint32>("bots.PLAYER_LEEWAY", 40)));
     std::map<xi::ZoneId, std::vector<position_t>> byZone;
     for (const auto& spawn : farmSpawns(itemId))
     {
@@ -7201,7 +7571,7 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
 
 auto farmLength() -> timer::duration
 {
-    const auto minutes = settings::get<uint32>("bots.FARM_MINUTES");
+    const auto minutes = settingOr<uint32>("bots.FARM_MINUTES", 30);
     return std::chrono::minutes(minutes == 0 ? 30 : minutes);
 }
 
@@ -7681,6 +8051,12 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
     }
     const auto targets = charmed ? std::string_view{} : camps::kCamps[bot.activityCamp].targets;
     const auto box    = bot.campSpotId != 0 ? campSpotById(bot.campSpotId) : std::nullopt;
+    // A removed mark, or any mark while CAMP_SPOTS is off, does not resolve. A hunt from where
+    // the bot stands would count as prey and clear the dry clock, so this look is empty.
+    if (bot.campSpotId != 0 && !box)
+    {
+        return false;
+    }
     // A spot left over from another zone is not this hunt. Measure from where the bot stands.
     const bool boxed  = box && PChar->loc.zone != nullptr && PChar->getZone() == static_cast<xi::ZoneId>(box->zone);
     const auto origin = boxed ? box->center : PChar->loc.p;
@@ -7698,7 +8074,7 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
                 return;
             }
             const float away2 = distanceSquared(origin, PMob->loc.p);
-            if (away2 > hunt2 || skipMob(PChar, PMob) || !soloMob(PMob, targets, level, gaps.first, gaps.second))
+            if (away2 > hunt2 || skipMob(PChar, PMob) || preySkipped(PChar->id, PMob->id, tick) || !soloMob(PMob, targets, level, gaps.first, gaps.second))
             {
                 return;
             }
@@ -7745,7 +8121,7 @@ auto soloOutsideGather(const Bot& bot, const CCharEntity* PChar, const xi::ZoneI
     {
         return false;
     }
-    if (!settings::get<bool>("bots.BOT_PARTIES") || PChar == nullptr)
+    if (!settingOr<bool>("bots.BOT_PARTIES", false) || PChar == nullptr)
     {
         return false;
     }
@@ -8487,7 +8863,7 @@ void runBlue(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                          return;
                      }
                      const int lv = static_cast<int>(PMob->GetMLevel());
-                     if (lv < lo || lv > hi || skipMob(PChar, PMob) || !mobTeaches(PMob, bot.blueSkill, bot.blueFamily))
+                     if (lv < lo || lv > hi || skipMob(PChar, PMob) || preySkipped(PChar->id, PMob->id, tick) || !mobTeaches(PMob, bot.blueSkill, bot.blueFamily))
                      {
                          return;
                      }
@@ -8998,6 +9374,10 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 }
             }
             else if (skipMob(PChar, PMob))
+            {
+                return;
+            }
+            if (preySkipped(PChar->id, PMob->id, tick))
             {
                 return;
             }
@@ -10412,6 +10792,136 @@ void syncCrowdHold(const Bot& bot, const CCharEntity* PChar)
 
 } // namespace
 
+auto preySkipped(const uint32 charId, const uint32 mobId, const timer::time_point tick) -> bool
+{
+    const auto it = gPreySkip.find(charId);
+    if (it == gPreySkip.end())
+    {
+        return false;
+    }
+    auto& rows = it->second;
+    std::erase_if(rows, [&](const auto& row) { return row.second <= tick; });
+    if (rows.empty())
+    {
+        gPreySkip.erase(it);
+        return false;
+    }
+    return std::ranges::any_of(rows, [&](const auto& row) { return row.first == mobId; });
+}
+
+void rememberPreySkip(const uint32 charId, const uint32 mobId, const timer::time_point tick)
+{
+    auto& rows = gPreySkip[charId];
+    std::erase_if(rows, [&](const auto& row) { return row.second <= tick || row.first == mobId; });
+    if (rows.size() >= 8)
+    {
+        rows.erase(rows.begin());
+    }
+    rows.emplace_back(mobId, tick + kPreySkipFor);
+}
+
+// A solo hunt that is not closing on its mob. A cliff or a river bank gives up sooner. A mob that
+// is already hitting this bot stays. The caller drops the focus so the next look picks another.
+auto dropStuckPrey(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick) -> bool
+{
+    // Not stuck: the mob is on this bot or its pet, the bot already claimed it, or it is kneeling for MP mid-fight.
+    const auto* PMobTarget = PTarget->GetBattleTarget();
+    const bool  onUs       = PMobTarget == PChar || (PChar != nullptr && PChar->PPet != nullptr && PMobTarget == PChar->PPet);
+    const auto* PMob       = dynamic_cast<CMobEntity*>(PTarget);
+    const bool  ours       = PChar != nullptr && PMob != nullptr && PMob->m_OwnerID.isSet() && PMob->m_OwnerID.UniqueNo == PChar->id;
+    const bool  resting    = PChar != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
+    if (PChar == nullptr || PTarget == nullptr || PChar->PParty != nullptr || bot.orderedFocus != 0 || bot.helpMob != 0 || bot.focusTarget != PTarget->id ||
+        onUs || ours || resting)
+    {
+        gPreyApproach.erase(PChar != nullptr ? PChar->id : 0);
+        return false;
+    }
+    const auto  job          = PChar->GetMJob();
+    const bool  lowMageMelee = lowLevelMage(PChar);
+    const bool  casterStand  = !lowMageMelee && ((isCaster(job) && !knowsNoSpells(PChar) && job != xi::Job::GEO && job != xi::Job::WHM) || isRanged(PChar));
+    // keepRange treats range+3 as already in band. Inside that band the bot is fighting, not stuck.
+    const float stand        = isRanged(PChar) ? kArcherDistance : kCasterDistance;
+    const float reach        = casterStand ? stand + 3.0f : std::max(4.0f, PChar->GetMeleeRange(PTarget));
+    const float gap          = distance(PChar->loc.p, PTarget->loc.p);
+    if (gap <= reach)
+    {
+        gPreyApproach.erase(PChar->id);
+        return false;
+    }
+    auto& row = gPreyApproach[PChar->id];
+    if (row.mob != PTarget->id)
+    {
+        row         = PreyApproach{};
+        row.mob     = PTarget->id;
+        row.since   = tick;
+        row.dist    = gap;
+        row.foot    = PChar->loc.p;
+        return false;
+    }
+    const bool cliff  = std::fabs(PChar->loc.p.y - PTarget->loc.p.y) >= kPreyFloor;
+    const bool closer = row.dist - gap >= 2.0f;
+    const float moved = distance(PChar->loc.p, row.foot, true);
+    const bool walkOn = !cliff && moved >= 5.0f && (!row.hasPrev || distance(PChar->loc.p, row.prev, true) > distance(row.foot, row.prev, true));
+    if (closer || walkOn)
+    {
+        row.dist    = std::min(row.dist, gap);
+        row.prev    = row.foot;
+        row.hasPrev = true;
+        row.foot    = PChar->loc.p;
+        row.since   = tick;
+        return false;
+    }
+    if (tick - row.since < (cliff ? kPreyCliff : kPreyGiveUp))
+    {
+        return false;
+    }
+    ShowInfoFmt("bots: {} gives up {} (no path)", bot.name, prettyName(PTarget->getName()));
+    rememberPreySkip(PChar->id, PTarget->id, tick);
+    gPreyApproach.erase(PChar->id);
+    // Cleared before the later noteSoloFight(nullptr), so the give-up is the only line.
+    bot.soloMob = 0;
+    bot.soloMobName.clear();
+    bot.soloMobLv = 0;
+    bot.soloHp    = 0;
+    bot.soloMp    = 0;
+    bot.soloCasts = 0;
+    bot.soloAdd   = 0;
+    bot.soloAt    = {};
+    bot.nextHunt  = tick;
+    return true;
+}
+
+void forgetPreyApproach(const uint32 charId)
+{
+    gPreyApproach.erase(charId);
+}
+
+auto preyDebug(const uint32 charId) -> std::string
+{
+    if (const auto it = gPreyApproach.find(charId); it != gPreyApproach.end() && it->second.mob != 0)
+    {
+        const auto secs = it->second.since == timer::time_point{} ? 0 : std::chrono::duration_cast<std::chrono::seconds>(timer::now() - it->second.since).count();
+        return fmt::format("closing on {} for {}s ({:.0f} yalms)", it->second.mob, secs, it->second.dist);
+    }
+    const auto skipped = gPreySkip.find(charId);
+    if (skipped == gPreySkip.end() || skipped->second.empty())
+    {
+        return "none";
+    }
+    return fmt::format("gave up {}", skipped->second.back().first);
+}
+
+// The party-id map lives with the stays. This is the name other files call.
+auto campKeyForParty(const uint32 partyId) -> uint32
+{
+    if (partyId == 0)
+    {
+        return 0;
+    }
+    const auto it = partyCamp.find(partyId);
+    return it == partyCamp.end() ? 0 : it->second;
+}
+
 auto realMemberName(const CParty* PParty) -> std::string
 {
     const auto* PMember = namedRealMember(PParty);
@@ -10949,7 +11459,12 @@ auto moveToward(CCharEntity* PChar, const position_t& pos, const float within, c
                 }
                 if (tried == PathTry::Miss)
                 {
+                    notePathResult(PChar->id, "no path");
                     stepSafely(PChar, pos);
+                }
+                else if (tried == PathTry::Found)
+                {
+                    notePathResult(PChar->id, "path");
                 }
             }
         }
@@ -11516,8 +12031,72 @@ auto leadsItsParty(const uint32 charId) -> bool
     return PChar != nullptr && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar;
 }
 
-// A removed mark no longer answers campSpotById. Anyone still naming it would keep the id, lose the
-// radius, and count the whole zone as prey, so the dry clock would never move them on.
+// A GM id that campSpotById will not answer: the mark was removed, or CAMP_SPOTS is off.
+// The stay keeps the id so the dry clock still runs. noteSeen treats that look as empty,
+// and a clock that has not started is already due, so the party takes another spot of the row.
+void noteDeadCampMarks()
+{
+    for (auto& entry : tableStays)
+    {
+        auto& stay = entry.second;
+        const bool deadNext = stay.spotNext != 0 && campSpotIsGm(stay.spotNext) && !campSpotById(stay.spotNext);
+        const bool deadId   = stay.spotId != 0 && campSpotIsGm(stay.spotId) && !campSpotById(stay.spotId);
+        if (deadNext)
+        {
+            stay.spotNext = 0;
+        }
+        if (!deadId)
+        {
+            continue;
+        }
+        stay.seen.clear();
+        stay.spotLive = 0;
+        if (stay.spotNext == 0 && stay.spotDry == timer::time_point{})
+        {
+            // The move check compares this with the tick, which was taken before now.
+            stay.spotDry = timer::now() - kSpotDry - std::chrono::seconds(2);
+        }
+    }
+    for (auto& entry : outings)
+    {
+        if (entry.second.spotId != 0 && campSpotIsGm(entry.second.spotId) && !campSpotById(entry.second.spotId))
+        {
+            entry.second.spotId = 0;
+        }
+    }
+    // The party walk outlives the leader's copy. A member who joins later would copy the dead id back.
+    for (auto& entry : campWalks)
+    {
+        if (entry.second.spotId != 0 && campSpotIsGm(entry.second.spotId) && !campSpotById(entry.second.spotId))
+        {
+            entry.second.spotId = 0;
+        }
+    }
+    if (gOnline == nullptr)
+    {
+        return;
+    }
+    for (auto& bot : *gOnline)
+    {
+        if (bot.campSpotId == 0 || !campSpotIsGm(bot.campSpotId) || campSpotById(bot.campSpotId))
+        {
+            continue;
+        }
+        if (bot.campSpotNext != 0 && campSpotIsGm(bot.campSpotNext) && !campSpotById(bot.campSpotNext))
+        {
+            bot.campSpotNext = 0;
+        }
+        if (bot.preyDrySince == timer::time_point{})
+        {
+            // The move check compares this with the tick, which was taken before now.
+            bot.preyDrySince = timer::now() - kSpotDry - std::chrono::seconds(2);
+        }
+    }
+}
+
+// A removed mark no longer answers campSpotById. The claim goes now, so list and near drop it.
+// The stay and the solo keep the id. Clearing it would skip the dry clock. noteDeadCampMarks
+// makes that clock due, and a look at a spot that does not resolve finds no prey.
 void dropRemovedCampSpot(const uint32 runtimeId)
 {
     if (runtimeId == 0)
@@ -11525,41 +12104,7 @@ void dropRemovedCampSpot(const uint32 runtimeId)
         return;
     }
     releaseClaimsOnSpot(runtimeId);
-    if (gOnline != nullptr)
-    {
-        for (auto& bot : *gOnline)
-        {
-            if (bot.campSpotId == runtimeId)
-            {
-                bot.campSpotId     = 0;
-                bot.campSpotLogged = 0;
-            }
-            if (bot.campSpotNext == runtimeId)
-            {
-                bot.campSpotNext = 0;
-            }
-        }
-    }
-    for (auto& entry : tableStays)
-    {
-        if (entry.second.spotId == runtimeId)
-        {
-            entry.second.spotId     = 0;
-            entry.second.spotLogged = false;
-            entry.second.spotDry    = {};
-        }
-        if (entry.second.spotNext == runtimeId)
-        {
-            entry.second.spotNext = 0;
-        }
-    }
-    for (auto& entry : outings)
-    {
-        if (entry.second.spotId == runtimeId)
-        {
-            entry.second.spotId = 0;
-        }
-    }
+    noteDeadCampMarks();
 }
 
 void setLootBots(std::vector<Bot>& online)
@@ -11569,7 +12114,15 @@ void setLootBots(std::vector<Bot>& online)
     rebuildBotIndex();
     // Zone AI between ticks can build the real-player list a tick early. Drop it so this tick collects again.
     clearRealPlayers();
-    // A claim whose party or solo owner is gone is released here, once a tick. Not a side effect of a lookup.
+    // Move camp keys onto the party ids this tick can see, before anything is released.
+    for (auto& bot : online)
+    {
+        if (auto* PChar = bot.entity())
+        {
+            recruitFor(PChar);
+        }
+    }
+    // The only release of a claim whose party or solo owner is gone. Not a side effect of a lookup.
     // Removing a mark releases that spot's claims on its own; this sweep does not.
     std::unordered_set<uint32> parties;
     std::unordered_set<uint32> solos;
@@ -11585,8 +12138,35 @@ void setLootBots(std::vector<Bot>& online)
             }
         }
     }
-    std::erase_if(tableStays, [&](const auto& row) { return !parties.contains(row.first); });
-    sweepCampClaims(parties, solos);
+    std::unordered_set<uint32> liveKeys;
+    for (const auto& [partyId, key] : partyCamp)
+    {
+        if (parties.contains(partyId))
+        {
+            liveKeys.insert(key);
+        }
+    }
+    for (auto it = partyCamp.begin(); it != partyCamp.end();)
+    {
+        if (parties.contains(it->first))
+        {
+            ++it;
+            continue;
+        }
+        const auto key    = it->second;
+        const bool orphan = !liveKeys.contains(key);
+        it = partyCamp.erase(it);
+        if (orphan)
+        {
+            eraseCampRecords(key);
+        }
+    }
+    std::erase_if(tableStays, [&](const auto& row) { return !liveKeys.contains(row.first); });
+    std::erase_if(campWalks, [&](const auto& row) { return !liveKeys.contains(row.first); });
+    noteOutingZones();
+    sweepCampClaims(liveKeys, solos);
+    // A mark the switch turned off still has its id on the stay. The dry clock moves that party.
+    noteDeadCampMarks();
 }
 
 auto tickBots() -> std::vector<Bot>*
@@ -12053,6 +12633,11 @@ auto takeMoveOffer(const std::string& text, CCharEntity* PSpeaker) -> bool
 
 void dropOuting(const uint32 charId)
 {
+    uint32 key = 0;
+    if (const auto it = outings.find(charId); it != outings.end())
+    {
+        key = it->second.campKey;
+    }
     outings.erase(charId);
     noteOutingZones();
     // A member dropping their own walk does not drop the party's camp. The leader does.
@@ -12062,10 +12647,14 @@ void dropOuting(const uint32 charId)
         return;
     }
     const auto partyId = ownerPartyId(charId);
-    releasePartyClaim(partyId);
-    if (partyId != 0)
+    if (partyId != 0 && campKeyForParty(partyId) != 0)
     {
-        tableStays.erase(partyId);
+        forgetCamp(partyId);
+        return;
+    }
+    if (key != 0)
+    {
+        dropCampKey(key);
     }
 }
 
@@ -12580,14 +13169,8 @@ void beginRecruit(CCharEntity* PLeader, const timer::time_point now)
     rec.nextInvite = now;
     applyMeetZones(rec, PLeader);
     recruits[PLeader->id] = rec;
-    releasePartySpot(PLeader->id);
-    if (PLeader->PParty != nullptr)
-    {
-        if (const auto partyId = PLeader->PParty->GetPartyID(); partyId != 0)
-        {
-            tableStays.erase(partyId);
-        }
-    }
+    releaseSoloSpot(PLeader->id);
+    releaseCampParty(PLeader->PParty != nullptr ? PLeader->PParty->GetPartyID() : 0, PLeader->id);
     noteRecruitChanged();
 }
 
@@ -12604,12 +13187,8 @@ void endRecruit(const uint32 leaderId, const timer::time_point now)
     recruits.erase(leaderId);
     noteRecruitChanged();
     departSoon.erase(leaderId);
-    releaseCampSpot(leaderId);
-    releasePartyClaim(partyId);
-    if (partyId != 0)
-    {
-        tableStays.erase(partyId);
-    }
+    releaseSoloSpot(leaderId);
+    releaseCampParty(partyId, leaderId);
     const auto minutes = bots::settingOr<uint32>("bots.PARTY_RECRUIT_MINUTES", 20);
     leadCooldown[leaderId] = now + std::chrono::minutes(minutes == 0 ? 1 : minutes);
 }
@@ -12639,11 +13218,7 @@ void dropRecruit(const uint32 charId)
     {
         return;
     }
-    releasePartyClaim(partyId);
-    if (partyId != 0)
-    {
-        tableStays.erase(partyId);
-    }
+    releaseCampParty(partyId, charId);
 }
 
 auto leaderCooling(const uint32 charId, const timer::time_point now) -> bool
@@ -12713,12 +13288,7 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
         {
             if (PChar->PParty != nullptr)
             {
-                const auto id = PChar->PParty->GetPartyID();
-                if (it->second.partyId != id)
-                {
-                    it->second.partyId = id;
-                    noteRecruitChanged();
-                }
+                adoptPartyId(it->second, PChar->PParty->GetPartyID(), PChar);
             }
             return &it->second;
         }
@@ -12730,6 +13300,18 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
 
     const auto partyId = PChar->PParty->GetPartyID();
     auto*      PLeader = PChar->PParty->GetLeader();
+    // SetLeader replaces the party id, so the row is also the one whose owner is still in this party.
+    const auto ownerInParty = [&](const uint32 rowLeader) -> bool
+    {
+        for (const auto* member : PChar->PParty->members)
+        {
+            if (member != nullptr && member->id == rowLeader)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
     // Smallest leader key that is this party or this leader. The map walk used to find that row.
     ensureRecruitShape();
     auto pick = recruits.end();
@@ -12762,9 +13344,24 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
         }
         const bool sameParty = it->second.partyId != 0 && it->second.partyId == partyId;
         const bool sameLead  = PLeader != nullptr && it->first == PLeader->id;
-        return sameParty || sameLead;
+        const bool held      = it->second.partyId != 0 && ownerInParty(it->first);
+        return sameParty || sameLead || held;
     };
-    if (!matches(pick))
+    // A leader who already has a row must not hide the camp row still stored under the previous leader.
+    auto heldCamp = recruits.end();
+    for (auto it = recruits.begin(); it != recruits.end(); ++it)
+    {
+        if (it->second.partyId != 0 && it->second.partyId != partyId && ownerInParty(it->first))
+        {
+            heldCamp = it;
+            break;
+        }
+    }
+    if (heldCamp != recruits.end())
+    {
+        pick = heldCamp;
+    }
+    else if (!matches(pick))
     {
         pick = recruits.end();
         for (auto it = recruits.begin(); it != recruits.end(); ++it)
@@ -12778,18 +13375,26 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
     }
     if (pick == recruits.end())
     {
+        bindCampFromParty(PChar);
         return nullptr;
     }
     auto it = pick;
     if (PLeader != nullptr && it->first != PLeader->id && PChar->id == PLeader->id)
     {
-        const auto oldId = it->first;
-        auto       node  = recruits.extract(it);
+        const auto oldId    = it->first;
+        const auto oldParty = it->second.partyId;
+        auto       node     = recruits.extract(it);
         node.key()             = PLeader->id;
         node.mapped().leaderId = PLeader->id;
         node.mapped().partyId  = partyId;
         auto inserted          = recruits.insert(std::move(node));
         noteRecruitChanged();
+        // The camp key does not change. Only the party id that names it does.
+        retargetCamp(oldParty, partyId, PChar);
+        if (campKeyForParty(partyId) == 0)
+        {
+            bindCampFromParty(PChar);
+        }
         if (!inserted.inserted)
         {
             // That leader already has a row. Put this party back on its old key.
@@ -12797,23 +13402,19 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
             auto restored       = recruits.insert(std::move(inserted.node));
             return restored.inserted ? &restored.position->second : &inserted.position->second;
         }
-        // The stay and the claim are the party's. The new leader still needs the spot on their own walk.
-        if (const auto it = outings.find(oldId); it != outings.end())
+        // The new leader still needs the spot on their own walk. The party walk stays under the camp key.
+        if (const auto walk = outings.find(oldId); walk != outings.end())
         {
             const auto have = outings.find(PLeader->id);
             if (have == outings.end() || have->second.spotId == 0)
             {
-                outings[PLeader->id] = it->second;
+                outings[PLeader->id] = walk->second;
             }
             noteOutingZones();
         }
         return &inserted.position->second;
     }
-    if (it->second.partyId != partyId)
-    {
-        it->second.partyId = partyId;
-        noteRecruitChanged();
-    }
+    adoptPartyId(it->second, partyId, PChar);
     return &it->second;
 }
 
@@ -13802,6 +14403,7 @@ auto inspect(const Bot& bot) -> std::vector<std::string>
     lines.push_back(hateStatus(PChar, PTarget));
     lines.push_back(fmt::format("Heal wanted: {}; rests below {}% HP or at or below {}% MP; in a fight, below {}% until {}%",
                                 healingWanted(PChar) ? "yes" : "no", kRestHPP, restMpPct(), restFightMpPct(), restFightStandPct()));
+    lines.push_back(fmt::format("Path: {}; route: {}; prey: {}", pathDebug(PChar->id), routeDebug(PChar->id), preyDebug(PChar->id)));
     return lines;
 }
 
@@ -18385,6 +18987,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                             stay->seen.clear();
                         }
                         stay->spotNext = 0;
+                        // Taken when the party committed, pending for the walk. Arrival confirms it.
                         claimCampSpot(PChar->id, stay->spotId, true);
                         if (const auto spot = campSpotById(stay->spotId))
                         {
@@ -19355,6 +19958,25 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         PTarget         = nullptr;
     }
 
+    // A solo hunt that has stood on a mob it cannot reach. The focus drops here, before the fight,
+    // so the hunt later in this tick can take a different one.
+    if (PTarget != nullptr && dropStuckPrey(bot, PChar, PTarget, tick))
+    {
+        // Leave the fight too: an engage left on the skipped mob would pull the next walk back to it.
+        if (PChar->PAI != nullptr && PChar->PAI->IsEngaged() && PChar->GetBattleTarget() == PTarget)
+        {
+            sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
+        }
+        bot.focusTarget = 0;
+        PTarget         = nullptr;
+    }
+    // A rest, a yield, or a dropped focus is not time spent failing to path. The clock starts over
+    // the next time this mob is the hunt.
+    if (PTarget == nullptr)
+    {
+        forgetPreyApproach(PChar->id);
+    }
+
     if (PTarget != nullptr)
     {
         if (bot.gather)
@@ -20007,7 +20629,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
 
         // GATHERING false: the flag is read and both branches are skipped, and hunt, seek, and wander are unchanged.
-        const bool gatheringOn = settings::get<bool>("bots.GATHERING");
+        const bool gatheringOn = settingOr<bool>("bots.GATHERING", false);
         // A player's "stay" on a bot that is not piloted must not freeze the solo hunt. That bot
         // still fishes, seeks, and wanders once it is alone. Only a pilot's stay holds it here.
         const bool holdStay = pilotHoldsStay(bot);
@@ -20028,7 +20650,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             return;
         }
-        if (settings::get<bool>("bots.HUNT"))
+        if (settingOr<bool>("bots.HUNT", false))
         {
             const bool looked = tick >= bot.nextHunt;
             if (auto* PPrey = huntTarget(bot, PChar, tick))
@@ -20294,7 +20916,7 @@ auto pilotGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> 
         }
         return nullptr;
     }
-    if (!settings::get<bool>("bots.GATHERING"))
+    if (!settingOr<bool>("bots.GATHERING", false))
     {
         return "gathering is off";
     }

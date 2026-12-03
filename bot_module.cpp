@@ -439,7 +439,7 @@ auto pickRole(const Roles& roles, const std::vector<bots::Bot*>& candidates, con
                 return best;
             }
             // Nobody here is that role. A bot in town may change to a job it already has, if that level fits the band.
-            if (settings::get<bool>("bots.JOB_CHANGE"))
+            if (bots::settingOr<bool>("bots.JOB_CHANGE", false))
             {
                 bots::Bot* bestChange = nullptr;
                 uint8      changeJob  = 0;
@@ -1007,7 +1007,7 @@ class BotModule : public CPPModule
     void OnInit() override
     {
         gModule  = this;
-        enabled_ = settings::get<bool>("bots.ENABLED");
+        enabled_ = bots::settingOr<bool>("bots.ENABLED", false);
         if (!enabled_)
         {
             ShowInfo("bots: disabled (settings/bots.lua)");
@@ -1426,7 +1426,7 @@ class BotModule : public CPPModule
             }
         }
 
-        const auto grace  = std::chrono::seconds(settings::get<uint32>("bots.LOGOUT_GRACE"));
+        const auto grace  = std::chrono::seconds(bots::settingOr<uint32>("bots.LOGOUT_GRACE", 180));
         // KEEP_ONLINE (test servers): the pool stays logged in with no real player on, so overnight watches keep running.
         static const bool keepOnline = bots::settingOr<bool>("bots.KEEP_ONLINE", false);
         const bool        seenPlayer = lastRealPlayer_ != timer::time_point{};
@@ -1557,7 +1557,7 @@ class BotModule : public CPPModule
         }
         else if (sideShort(on) && !sideOver(on) && now >= nextLogin_)
         {
-            nextLogin_ = now + std::chrono::seconds(settings::get<uint32>("bots.LOGIN_INTERVAL"));
+            nextLogin_ = now + std::chrono::seconds(bots::settingOr<uint32>("bots.LOGIN_INTERVAL", 8));
             loginNext();
         }
         else if (sideOver(on) && now >= nextLogout_)
@@ -1599,7 +1599,7 @@ class BotModule : public CPPModule
         if (sagesOn && wanted && sagesHere < std::min<std::size_t>(bots::sageBotsOnline(), sageRows) && now >= nextSageLogin_ &&
             (!bots::splitMode() || bots::zoneLocal(static_cast<xi::ZoneId>(245))))
         {
-            nextSageLogin_ = now + std::chrono::seconds(settings::get<uint32>("bots.LOGIN_INTERVAL"));
+            nextSageLogin_ = now + std::chrono::seconds(bots::settingOr<uint32>("bots.LOGIN_INTERVAL", 8));
             loginSage();
         }
 
@@ -1607,7 +1607,7 @@ class BotModule : public CPPModule
         // steer after every rotation. One login per LOGIN_INTERVAL; ordinary placement (it is a pool bot).
         if (bots::orbPilotOn() && wanted && now >= nextPilotLogin_)
         {
-            nextPilotLogin_ = now + std::chrono::seconds(settings::get<uint32>("bots.LOGIN_INTERVAL"));
+            nextPilotLogin_ = now + std::chrono::seconds(bots::settingOr<uint32>("bots.LOGIN_INTERVAL", 8));
             for (const auto& entry : pool_)
             {
                 if (entry.charId != 0 && bots::pilotNamed(entry.name) && available(entry) && placeAndLogin(entry))
@@ -1621,7 +1621,7 @@ class BotModule : public CPPModule
         // SG: each endgame shell's leader is in the players' shell, so it stays on too. Its own cohort placement.
         if (bots::sageBotsOn() && wanted && now >= nextLeaderLogin_)
         {
-            nextLeaderLogin_ = now + std::chrono::seconds(settings::get<uint32>("bots.LOGIN_INTERVAL"));
+            nextLeaderLogin_ = now + std::chrono::seconds(bots::settingOr<uint32>("bots.LOGIN_INTERVAL", 8));
             for (const auto& entry : pool_)
             {
                 if (entry.charId != 0 && bots::shellLeader(entry.charId) && available(entry) && placeAndLogin(entry))
@@ -1700,7 +1700,7 @@ class BotModule : public CPPModule
             sendDueInvites(now);
         }
 
-        if (const auto minutes = settings::get<uint32>("bots.ROTATE_MINUTES"); wanted && minutes > 0 && now >= nextRotate_)
+        if (const auto minutes = bots::settingOr<uint32>("bots.ROTATE_MINUTES", 20); wanted && minutes > 0 && now >= nextRotate_)
         {
             if (nextRotate_ != timer::time_point{})
             {
@@ -1732,11 +1732,11 @@ class BotModule : public CPPModule
             }
         };
         // Once per tick, not once per bot. SOLO_BELOW 0 leaves the active line as it was.
-        const auto soloBelow        = settings::get<uint32>("bots.SOLO_BELOW");
-        const bool soloActive       = settings::get<bool>("bots.SOLO_ACTIVE");
-        const bool activeEverywhere = settings::get<bool>("bots.ACTIVE_EVERYWHERE");
+        const auto soloBelow        = bots::settingOr<uint32>("bots.SOLO_BELOW", 10);
+        const bool soloActive       = bots::settingOr<bool>("bots.SOLO_ACTIVE", false);
+        const bool activeEverywhere = bots::settingOr<bool>("bots.ACTIVE_EVERYWHERE", false);
         const bool crowd            = bots::crowdOn();
-        const bool jobChange        = settings::get<bool>("bots.JOB_CHANGE");
+        const bool jobChange        = bots::settingOr<bool>("bots.JOB_CHANGE", false);
 
         // One pass per cohort per KEY_ALLIANCE_MINUTES. Invites are pending before think() accepts them.
         // The wake tick logs a duty that is still asleep before that pass tries to enter.
@@ -2560,7 +2560,7 @@ class BotModule : public CPPModule
             }
         }
 
-        const auto soloBelow  = settings::get<uint32>("bots.SOLO_BELOW");
+        const auto soloBelow  = bots::settingOr<uint32>("bots.SOLO_BELOW", 10);
         // FRESH_START never places from the card level. A level under SOLO_BELOW still uses soloPlace below.
         const auto campChance = bots::freshStartOn() ? 0u : bots::settingOr<uint32>("bots.CAMP_CHANCE", 70);
         if (soloBelow > 0 && chosen.level < soloBelow)
@@ -2835,7 +2835,7 @@ class BotModule : public CPPModule
             playerLevels.insert(player.level);
         }
         // Prefer a pool level within LEVEL_WINDOW of someone online. Balance uses the same window. Invites use PARTY_LEVEL_SPREAD.
-        const auto window = static_cast<int>(settings::get<uint32>("bots.LEVEL_WINDOW"));
+        const auto window = static_cast<int>(bots::settingOr<uint32>("bots.LEVEL_WINDOW", 10));
         const auto nearPlayer = [&](const bots::PoolEntry& entry)
         {
             return std::ranges::any_of(playerLevels, [&](const uint8 level) { return std::abs(static_cast<int>(entry.level) - static_cast<int>(level)) <= window; });
@@ -3041,7 +3041,7 @@ class BotModule : public CPPModule
     void formParties()
     {
         bots::tickprof::Span span(bots::tickprof::Part::Meet);
-        if (!settings::get<bool>("bots.BOT_PARTIES"))
+        if (!bots::settingOr<bool>("bots.BOT_PARTIES", false))
         {
             return;
         }
@@ -3085,8 +3085,8 @@ class BotModule : public CPPModule
         const auto now              = timer::now();
         const auto minutes          = bots::settingOr<uint32>("bots.PARTY_RECRUIT_MINUTES", 20);
         const auto occupied         = bots::occupiedZones();
-        const bool activeEverywhere = settings::get<bool>("bots.ACTIVE_EVERYWHERE");
-        const auto soloBelow        = settings::get<uint32>("bots.SOLO_BELOW");
+        const bool activeEverywhere = bots::settingOr<bool>("bots.ACTIVE_EVERYWHERE", false);
+        const auto soloBelow        = bots::settingOr<uint32>("bots.SOLO_BELOW", 10);
 
         // Owner rule: no bot parties (and no LFP) under 10. SOLO_BELOW can only raise that floor.
         const auto leveling = [&](const auto level) { return static_cast<uint32>(level) < std::max<uint32>(soloBelow, 10); };
@@ -3269,7 +3269,20 @@ class BotModule : public CPPModule
                     return true;
                 }
                 const auto* PLeader = P->PParty->GetLeader();
-                return PLeader != nullptr && PLeader->id == id;
+                if (PLeader != nullptr && PLeader->id == id)
+                {
+                    return true;
+                }
+                // SetLeader replaced the party id. The bot who still holds the row is in this party.
+                if (const auto owner = findBot(id); owner != online_.end())
+                {
+                    auto* POwner = owner->entity();
+                    if (POwner != nullptr && POwner->PParty == P->PParty)
+                    {
+                        return true;
+                    }
+                }
+                return false;
             };
 
             auto holder = findBot(id);
@@ -3324,8 +3337,14 @@ class BotModule : public CPPModule
             }
             if (PChar->PParty != nullptr && rec->partyId != PChar->PParty->GetPartyID())
             {
-                rec->partyId = PChar->PParty->GetPartyID();
-                bots::noteRecruitChanged();
+                // SetLeader already replaced the party id. recruitFor moves the camp key
+                // with the row. Writing partyId alone left the stay under the id that just ended.
+                bots::recruitFor(PChar);
+                rec = bots::recruitByLeader(PChar->id);
+                if (rec == nullptr)
+                {
+                    continue;
+                }
             }
 
             const bool full = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
@@ -3723,7 +3742,7 @@ class BotModule : public CPPModule
     // A party already at a camp, or in a fight, still asks too. The level check is the party band, not LEVEL_WINDOW.
     void askSeekers(const timer::time_point now)
     {
-        if (!settings::get<bool>("bots.INVITE_SEEKERS"))
+        if (!bots::settingOr<bool>("bots.INVITE_SEEKERS", false))
         {
             return;
         }
@@ -3970,7 +3989,7 @@ class BotModule : public CPPModule
     // citizenIds(pool_), worked out again only when CITIZENS or the pool changes. The pool is loaded once in OnInit.
     auto citizenSet() -> const std::set<uint32>&
     {
-        const std::tuple key{ settings::get<uint32>("bots.CITIZENS"), pool_.size() };
+        const std::tuple key{ bots::settingOr<uint32>("bots.CITIZENS", 0), pool_.size() };
         if (citizensKey_ != key)
         {
             citizens_    = bots::citizenIds(pool_);
@@ -3983,7 +4002,7 @@ class BotModule : public CPPModule
     // pass with the same values would write the same map. A reload that changes one binds again.
     void bindHomes()
     {
-        const std::tuple key{ settings::get<uint32>("bots.CITIZENS"), settings::get<uint32>("bots.CITIZEN_ZONE"), bots::citizenJeuno(), pool_.size() };
+        const std::tuple key{ bots::settingOr<uint32>("bots.CITIZENS", 0), bots::settingOr<uint32>("bots.CITIZEN_ZONE", 230), bots::citizenJeuno(), pool_.size() };
         if (homesKey_ != key)
         {
             bots::bindCitizenHomes(pool_);
@@ -4043,17 +4062,17 @@ class BotModule : public CPPModule
     // Keeps a few free bots in every zone a real player is in: log one in there, or bring one over from an empty zone.
     void balance()
     {
-        const auto wantedPerZone = settings::get<uint32>("bots.BOTS_PER_PLAYER_ZONE");
+        const auto wantedPerZone = bots::settingOr<uint32>("bots.BOTS_PER_PLAYER_ZONE", 10);
         if (wantedPerZone == 0)
         {
             return;
         }
 
-        const auto window   = static_cast<int>(settings::get<uint32>("bots.LEVEL_WINDOW"));
-        const auto leeway   = static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY"));
+        const auto window   = static_cast<int>(bots::settingOr<uint32>("bots.LEVEL_WINDOW", 10));
+        const auto leeway   = static_cast<float>(bots::settingOr<uint32>("bots.PLAYER_LEEWAY", 40));
         const auto zones    = bots::playerZones(poolIds_);
         const auto& citizens = citizenSet();
-        const auto soloBelow = settings::get<uint32>("bots.SOLO_BELOW");
+        const auto soloBelow = bots::settingOr<uint32>("bots.SOLO_BELOW", 10);
         // A bot under SOLO_BELOW is out leveling. Don't log it into a player's zone or haul it out of a starting area.
         const auto leveling = [&](const auto level) { return soloBelow > 0 && static_cast<uint32>(level) < soloBelow; };
         bindHomes();
@@ -4728,13 +4747,13 @@ class BotModule : public CPPModule
     // A missing key reads as 0. That would stall the queue forever, so the documented defaults stand in.
     auto logoutPerTick() const -> uint32
     {
-        const auto setting = settings::get<uint32>("bots.LOGOUT_PER_TICK");
+        const auto setting = bots::settingOr<uint32>("bots.LOGOUT_PER_TICK", 2);
         return setting == 0 ? 2 : setting;
     }
 
     auto logoutBudget() const -> std::chrono::milliseconds
     {
-        const auto setting = settings::get<uint32>("bots.LOGOUT_BUDGET_MS");
+        const auto setting = bots::settingOr<uint32>("bots.LOGOUT_BUDGET_MS", 50);
         return std::chrono::milliseconds(setting == 0 ? 50 : setting);
     }
 
@@ -5123,8 +5142,8 @@ class BotModule : public CPPModule
     // Inclusive minutes in [SESSION_MIN, SESSION_MAX]. Null when SESSION_MAX is 0 (sessions off).
     auto sessionMinutes() const -> std::optional<uint32>
     {
-        auto lo = settings::get<uint32>("bots.SESSION_MIN");
-        auto hi = settings::get<uint32>("bots.SESSION_MAX");
+        auto lo = bots::settingOr<uint32>("bots.SESSION_MIN", 20);
+        auto hi = bots::settingOr<uint32>("bots.SESSION_MAX", 120);
         if (hi == 0)
         {
             return std::nullopt;

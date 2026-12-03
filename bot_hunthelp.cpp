@@ -886,7 +886,7 @@ auto otherCamper(const CCharEntity* self, const CMobEntity* mob, const CCharEnti
     {
         return false;
     }
-    const float leeway = std::max(15.0f, static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY")));
+    const float leeway = std::max(15.0f, static_cast<float>(settingOr<uint32>("bots.PLAYER_LEEWAY", 40)));
     for (const auto id : realPlayerIds(self->getZone()))
     {
         auto* other = zone->GetCharByID(id);
@@ -1693,7 +1693,7 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         {
             disengage(bot, packets);
         }
-        const float leeway = std::max(15.0f, static_cast<float>(settings::get<uint32>("bots.PLAYER_LEEWAY")));
+        const float leeway = std::max(15.0f, static_cast<float>(settingOr<uint32>("bots.PLAYER_LEEWAY", 40)));
         if (distance(PChar->loc.p, camp.pos) < leeway)
         {
             float dx = PChar->loc.p.x - camp.pos.x;

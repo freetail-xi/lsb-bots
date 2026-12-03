@@ -403,7 +403,7 @@ void worker()
         try
         {
             const auto timeout = std::max(5, static_cast<int>(settingOr<int32>("bots.LLM_TIMEOUT", 30)));
-            const auto reply   = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), job.body, timeout);
+            const auto reply   = httpPost(settingOr<std::string>("bots.LLM_URL", std::string()), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), job.body, timeout);
             result.status      = reply.status;
             const auto json    = reply.status == 200 ? JsonReader(reply.body, JsonDialect::Pilot).read() : std::nullopt;
             if (json)
@@ -1141,7 +1141,7 @@ auto leaseEnded(Pilot& pilot, const Bot& bot, const CCharEntity* PChar, const ti
 void keepHunt(Bot& bot, CCharEntity* PChar, Pilot& pilot, const timer::time_point tick)
 {
     // ACTIVITIES off: think's hunt pulls. Re-aiming would call the camp picker on a timer.
-    if (!settings::get<bool>("bots.ACTIVITIES") || pilot.lease.kind != LeaseKind::Hunt || PChar->PParty != nullptr || PChar->isDead())
+    if (!settingOr<bool>("bots.ACTIVITIES", false) || pilot.lease.kind != LeaseKind::Hunt || PChar->PParty != nullptr || PChar->isDead())
     {
         return;
     }
@@ -1334,7 +1334,7 @@ auto modelName() -> std::string
     auto name = orbPilotModel();
     if (name.empty())
     {
-        name = settings::get<std::string>("bots.LLM_MODEL");
+        name = settingOr<std::string>("bots.LLM_MODEL", std::string{});
     }
     return name;
 }
