@@ -7,83 +7,90 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <map>
+#include <utility>
 #include <vector>
 
 namespace bots
 {
 
-// How long a meet search may own the bot before it is treated as no route.
-// The hop window after a refusal is the caller's: this is only the silent wait.
-inline constexpr int kMeetShortWaitSec = 180;
+// Three failed walks, then the meet gives up. 225ec8d parks it for the hop window;
+// MEET_FIX travel()s instead, so the bot does not stay in town.
+inline constexpr int kPartyMeetFails = 3;
 
-enum class MeetRoute : std::uint8_t
+// MEET_FIX: this long with no hop list in hand, and the meet travel()s.
+// The module never refuses a meet on its own clock; this is the only clock, and it moves the bot.
+inline constexpr std::int64_t kMeetNoHopSec = 10 * 60;
+
+// A gap this long between two visits to the walk (a fight, a shop trip, a cutscene) is not
+// time spent waiting on the route. The no-hop clock starts again.
+inline constexpr std::int64_t kMeetGapSec = 60;
+
+// One failed party walk (routeToZone returned Failed) under MOVE_PARTY.
+enum class MeetFail : std::uint8_t
 {
-    Ok = 0, // a hop list, or a search that should still be started
-    OverCap,
-    NoRoute,
-    Closed,
-    Pending, // a search is in hand and has not produced a hop
+    Retry = 0, // stand out the 60s closed hold and walk again
+    HoldDeny,  // a hop deny is recorded: hold the meet until it ends
+    Park,      // MEET_FIX off: third failure, hold the meet for MOVE_HOP_MINUTES
+    Travel,    // MEET_FIX on: third failure, travel() instead of parking
 };
 
-enum class MeetAction : std::uint8_t
+// `fails` counts this failure. Same counting and deny hold as 225ec8d.
+// Only the third failure differs: MEET_FIX travels where 225ec8d parked.
+inline auto decideMeetFail(const bool meetFix, const bool hopDeny, const int fails) -> MeetFail
 {
-    Legacy = 0, // MEET_FIX off: the caller keeps today's walk
-    StartWalk,
-    Refuse,
+    if (hopDeny)
+    {
+        return MeetFail::HoldDeny;
+    }
+    if (fails < kPartyMeetFails)
+    {
+        return MeetFail::Retry;
+    }
+    return meetFix ? MeetFail::Travel : MeetFail::Park;
+}
+
+// No-hop clock for one meet assignment. `progress` is a hop list in hand or a voyage under way.
+// Any search (first, or a re-search mid-walk) only counts from the last progress, and it is
+// never refused: the answer is true when the meet should travel() instead of standing.
+struct MeetHopClock
+{
+    std::int64_t since{}; // last progress, or when the wait started; 0 is not running
+    std::int64_t seen{};  // last visit
 };
 
-struct MeetFacts
+inline auto meetNoHopDue(MeetHopClock& clock, const std::int64_t nowSec, const bool progress) -> bool
 {
-    MeetRoute route{ MeetRoute::Ok };
-    bool      meetFix{};
-    bool      warpsOn{};
-    bool      warpsTried{}; // the over-cap answer already considered warps
-    bool      stepping{};   // a hop list is already in hand
-    int       waitedSec{};
-    int       shortSec{ kMeetShortWaitSec };
-};
+    const std::int64_t now = nowSec > 0 ? nowSec : 1;
+    const bool         gap = clock.seen <= 0 || now < clock.seen || now - clock.seen >= kMeetGapSec;
+    clock.seen             = now;
+    if (progress || gap || clock.since <= 0 || now < clock.since)
+    {
+        clock.since = now;
+        return false;
+    }
+    return now - clock.since >= kMeetNoHopSec;
+}
 
-struct MeetChoice
+// Why a meet is not walking yet. Logged once per change as "meet waiting: <reason>".
+// nullptr: nothing to say (walking, riding, or no search in hand).
+inline auto meetWaitWhy(const bool stepping, const bool deck, const bool closedHold, const bool searching, const bool served) -> const char*
 {
-    MeetAction  action{ MeetAction::Legacy };
-    const char* reason{}; // set on Refuse
-};
-
-// route ok starts a walk. Over the hop cap refuses, unless warps are on and this
-// answer has not tried them yet. No route and a closed trip refuse. A search that
-// is still pending keeps going until shortSec, then refuses.
-inline auto decideMeet(const MeetFacts& facts) -> MeetChoice
-{
-    if (!facts.meetFix)
+    if (stepping || deck)
     {
-        return { MeetAction::Legacy, nullptr };
+        return nullptr;
     }
-    if (facts.stepping || facts.route == MeetRoute::Ok)
+    if (closedHold)
     {
-        return { MeetAction::StartWalk, nullptr };
+        return "closed hold";
     }
-    if (facts.route == MeetRoute::OverCap)
+    if (searching)
     {
-        if (facts.warpsOn && !facts.warpsTried)
-        {
-            return { MeetAction::StartWalk, nullptr };
-        }
-        return { MeetAction::Refuse, "over the hop cap" };
+        return served ? "route search" : "search queue";
     }
-    if (facts.route == MeetRoute::NoRoute)
-    {
-        return { MeetAction::Refuse, "no route" };
-    }
-    if (facts.route == MeetRoute::Closed)
-    {
-        return { MeetAction::Refuse, "closed trip" };
-    }
-    if (facts.route == MeetRoute::Pending && facts.waitedSec < facts.shortSec)
-    {
-        return { MeetAction::StartWalk, nullptr };
-    }
-    return { MeetAction::Refuse, "no route" };
+    return nullptr;
 }
 
 // Seconds after the first "no vendor" before that item is asked again.
@@ -119,181 +126,35 @@ inline auto vendorSkipOn(const bool meetFix, const bool rankChanged, const bool 
     return meetFix && !rankChanged && backedOff;
 }
 
-// Short-wait clock for one meet search. `started` 0 means the clock is not running.
-// Stepping (hops in hand) or a new search generation restarts it.
-// A search that already produced a hop is not timed: a replan must not inherit the first tick.
-struct MeetClock
+// No-vendor notes over the cap. Rows past their 6 hours go first, then the oldest notes,
+// until the table is back at the cap. The row just written is the newest and stays,
+// so the other bots' backoffs do not all reset at once.
+inline void trimVendorRows(std::map<std::uint64_t, std::int64_t>& rows, const std::size_t cap, const std::int64_t nowSec)
 {
-    std::int64_t  started{};
-    std::uint32_t gen{};
-    bool          sawHop{};
-};
-
-inline auto advanceMeetClock(MeetClock& clock, const std::int64_t nowSec, const bool stepping, const bool searching, const std::uint32_t gen) -> int
-{
-    if (stepping)
+    if (rows.size() <= cap)
     {
-        clock.sawHop  = true;
-        clock.started = 0;
-        if (gen != 0)
-        {
-            clock.gen = gen;
-        }
-        return 0;
+        return;
     }
-    if (!searching || gen == 0)
+    for (auto it = rows.begin(); it != rows.end();)
     {
-        clock.started = 0;
-        clock.gen     = 0;
-        clock.sawHop  = false;
-        return 0;
+        it = vendorBackedOff(it->second, nowSec) ? std::next(it) : rows.erase(it);
     }
-    const bool same = clock.gen == gen;
-    if (!same || clock.started <= 0)
+    if (rows.size() <= cap)
     {
-        if (!same)
-        {
-            clock.sawHop = false;
-        }
-        clock.gen = gen;
-        if (clock.sawHop)
-        {
-            clock.started = 0;
-            return 0;
-        }
-        clock.started = nowSec > 0 ? nowSec : 1;
-        return 0;
+        return;
     }
-    if (clock.sawHop)
+    std::vector<std::pair<std::int64_t, std::uint64_t>> byAge;
+    byAge.reserve(rows.size());
+    for (const auto& [key, at] : rows)
     {
-        return 0;
+        byAge.emplace_back(at, key);
     }
-    if (nowSec < clock.started)
+    const auto drop = rows.size() - cap;
+    std::nth_element(byAge.begin(), byAge.begin() + static_cast<std::ptrdiff_t>(drop), byAge.end());
+    for (std::size_t i = 0; i < drop; ++i)
     {
-        return 0;
+        rows.erase(byAge[i].second);
     }
-    const auto waited = nowSec - clock.started;
-    return waited > 100000 ? 100000 : static_cast<int>(waited);
 }
-
-// Where 225ec8d called travel(). A closed MOVE_PARTY walk does not.
-// A missing pass with no walk switch does not. Everything else still does:
-// no zone line (Dynamis, Sky, Sea), warps off, a failed warp search, the MOVE_MISSIONS
-// branch, and a hop deny seen before that walk.
-struct MeetTravelFacts
-{
-    bool moveParty{};
-    bool moveMissions{};
-    bool canWalk{};
-    bool shipBlock{};
-    bool warpsOn{};
-    bool hopHeld{};
-    bool searchFailed{};
-    bool pendingTimedOut{};
-};
-
-inline auto meetTravels(const MeetTravelFacts& facts) -> bool
-{
-    if (facts.moveParty && facts.canWalk)
-    {
-        return false;
-    }
-    if (facts.shipBlock && !facts.moveMissions)
-    {
-        return false;
-    }
-    if (!facts.canWalk)
-    {
-        return true;
-    }
-    if (facts.hopHeld && !facts.moveParty)
-    {
-        return true;
-    }
-    if (facts.moveMissions && (facts.searchFailed || facts.pendingTimedOut || facts.hopHeld))
-    {
-        return true;
-    }
-    return !facts.moveParty && !facts.moveMissions;
-}
-
-// A finished party search. Over the hop cap holds until the deny already recorded.
-// The word is failRoute's reason. "closed trip" is not a stand-in for it.
-enum class MeetHold : std::uint8_t
-{
-    FreshWindow = 0,
-    DenyUntil,
-};
-
-struct MeetFailFacts
-{
-    bool        overCap{};
-    bool        denyUntil{};
-    const char* failWhy{};
-};
-
-struct MeetFailChoice
-{
-    MeetHold    hold{ MeetHold::FreshWindow };
-    const char* reason{ "no route" };
-};
-
-inline auto decideMeetFail(const MeetFailFacts& facts) -> MeetFailChoice
-{
-    const char* why = facts.failWhy != nullptr && facts.failWhy[0] != '\0' ? facts.failWhy : nullptr;
-    if (facts.overCap)
-    {
-        return { facts.denyUntil ? MeetHold::DenyUntil : MeetHold::FreshWindow, why != nullptr ? why : "over the hop cap" };
-    }
-    return { MeetHold::FreshWindow, why != nullptr ? why : "no route" };
-}
-
-// A meet search needs one of the reserved slices when the shared window is full,
-// or when the path budget is already spent while that window is still open.
-inline auto meetReserve(const bool windowFull, const bool budgetOver) -> bool
-{
-    return windowFull || budgetOver;
-}
-
-// True when this search asked on the previous tick. A row left over from a shop, a fight,
-// a cutscene, or a bot that did not think does not keep a reserved slice.
-inline auto meetShown(const std::int64_t seenTick, const std::int64_t prevTick) -> bool
-{
-    return prevTick != 0 && seenTick == prevTick;
-}
-
-// Oldest `asked` first, then lowest id. Not the order the bots happen to think.
-struct MeetCandidate
-{
-    std::uint32_t id{};
-    std::int64_t  asked{};
-};
-
-inline auto chooseMeetSlices(const std::vector<MeetCandidate>& rows, const int cap) -> std::vector<std::uint32_t>
-{
-    std::vector<MeetCandidate> ordered = rows;
-    std::sort(ordered.begin(), ordered.end(), [](const MeetCandidate& a, const MeetCandidate& b) {
-        if (a.asked != b.asked)
-        {
-            return a.asked < b.asked;
-        }
-        return a.id < b.id;
-    });
-    std::vector<std::uint32_t> ids;
-    if (cap <= 0)
-    {
-        return ids;
-    }
-    const auto n = std::min(ordered.size(), static_cast<std::size_t>(cap));
-    ids.reserve(n);
-    for (std::size_t i = 0; i < n; ++i)
-    {
-        ids.push_back(ordered[i].id);
-    }
-    return ids;
-}
-
-// A search that did not get one of those slices. Not "no route".
-inline constexpr const char* kMeetQueueReason = "meet waiting: search queue";
 
 } // namespace bots

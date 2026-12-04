@@ -1,11 +1,14 @@
 // Party-meet and no-vendor decisions. Not part of the xi_map build.
 // g++ -std=c++20 -Wall -Wextra -Werror -I. tests/meet_test.cc -o /tmp/meet_test && /tmp/meet_test
+//
+// Each MEET-R2 case notes what 293e5c8 did. Those cases fail on that logic.
 
 #include "bot_meet.h"
 
+#include <cstdint>
 #include <iostream>
+#include <map>
 #include <string>
-#include <vector>
 
 int gFailed = 0;
 int gPassed = 0;
@@ -22,239 +25,182 @@ void check(const bool ok, const char* name, const std::string& detail)
     std::cout << "FAIL  " << name << "  " << detail << "\n";
 }
 
-auto reasonOf(const bots::MeetChoice& choice) -> std::string
+auto whyOf(const char* why) -> std::string
 {
-    return choice.reason != nullptr ? choice.reason : "";
+    return why != nullptr ? why : "";
+}
+
+// Visit the walk every `every` seconds from `from` to `to` (inclusive) with no progress.
+// True if the clock said travel() at any visit before `to`; `last` gets the answer at `to`.
+auto waitNoHop(bots::MeetHopClock& clock, const std::int64_t from, const std::int64_t to, const std::int64_t every, bool& last) -> bool
+{
+    bool early = false;
+    for (std::int64_t t = from; t <= to; t += every)
+    {
+        const bool due = bots::meetNoHopDue(clock, t, false);
+        if (t < to && due)
+        {
+            early = true;
+        }
+        last = due;
+    }
+    return early;
 }
 
 int main()
 {
-    // 1. A route that is inside the cap starts the walk.
+    // 1. A failed MOVE_PARTY walk keeps 225ec8d's three tries. 293e5c8 refused the meet on the
+    //    first failure under MEET_FIX (refuseFailed, because meetTravels was false for MOVE_PARTY).
+    //    The third failure travel()s under MEET_FIX and parks with it off. A hop deny holds either way.
     {
-        bots::MeetFacts facts;
-        facts.meetFix = true;
-        facts.route   = bots::MeetRoute::Ok;
-        const auto choice = bots::decideMeet(facts);
-        check(choice.action == bots::MeetAction::StartWalk && choice.reason == nullptr, "1 route ok", "starts the walk");
+        const bool one   = bots::decideMeetFail(true, false, 1) == bots::MeetFail::Retry;
+        const bool two   = bots::decideMeetFail(true, false, 2) == bots::MeetFail::Retry;
+        const bool three = bots::decideMeetFail(true, false, 3) == bots::MeetFail::Travel;
+        const bool off1  = bots::decideMeetFail(false, false, 1) == bots::MeetFail::Retry;
+        const bool off3  = bots::decideMeetFail(false, false, 3) == bots::MeetFail::Park;
+        const bool deny  = bots::decideMeetFail(true, true, 1) == bots::MeetFail::HoldDeny &&
+                          bots::decideMeetFail(false, true, 0) == bots::MeetFail::HoldDeny;
+        check(one && two && three && off1 && off3 && deny, "1 fail count", "retry, retry, then travel (on) or park (off); a hop deny holds");
     }
 
-    // 2. Over the hop cap, and warps were already in the search, refuses. Warps that have not
-    //    been tried yet are still a route.
+    // 2. A search that has no hop yet is never refused on a clock. 293e5c8 refused it at 180s
+    //    ("no route", or "meet waiting: search queue" while still queued). Now it waits, and
+    //    travel()s once ten minutes pass with no hop.
     {
-        bots::MeetFacts over;
-        over.meetFix    = true;
-        over.route      = bots::MeetRoute::OverCap;
-        over.warpsOn    = false;
-        over.warpsTried = true;
-        const auto bare = bots::decideMeet(over);
-        over.warpsOn    = true;
-        over.warpsTried = false;
-        const auto warp = bots::decideMeet(over);
-        over.warpsTried = true;
-        const auto tried = bots::decideMeet(over);
-        const bool ok    = bare.action == bots::MeetAction::Refuse && reasonOf(bare) == "over the hop cap" &&
-                        warp.action == bots::MeetAction::StartWalk &&
-                        tried.action == bots::MeetAction::Refuse && reasonOf(tried) == "over the hop cap";
-        check(ok, "2 over cap", "refuse unless warps are still unused");
+        bots::MeetHopClock clock;
+        bool       at180 = true;
+        const bool early180 = waitNoHop(clock, 1'000, 1'000 + 180, 1, at180);
+        bool       at599 = true;
+        const bool early599 = waitNoHop(clock, 1'181, 1'000 + bots::kMeetNoHopSec - 1, 1, at599);
+        const bool at600    = bots::meetNoHopDue(clock, 1'000 + bots::kMeetNoHopSec, false);
+        check(!early180 && !at180 && !early599 && !at599 && at600, "2 no short wait", "no refusal at 180s; travel() at 600s with no hop");
     }
 
-    // 3. No zone line, ship, or warp refuses. The bot does not stand on it.
+    // 3. A bot that thinks every other tick (AWAY_THINK_EVERY=2, about 0.8s) keeps its wait.
+    //    293e5c8 dropped its queue row between thinks, re-joined it as new every think, and
+    //    refused the meet at 180s. Now visits a second or two apart are one wait.
     {
-        bots::MeetFacts facts;
-        facts.meetFix = true;
-        facts.route   = bots::MeetRoute::NoRoute;
-        const auto choice = bots::decideMeet(facts);
-        check(choice.action == bots::MeetAction::Refuse && reasonOf(choice) == "no route", "3 no route", "refuses");
+        bots::MeetHopClock clock;
+        bool       at300 = true;
+        const bool early = waitNoHop(clock, 5'000, 5'300, 2, at300);
+        bool       at600 = false;
+        waitNoHop(clock, 5'302, 5'000 + bots::kMeetNoHopSec, 2, at600);
+        check(!early && !at300 && at600, "3 slow thinker", "visits two seconds apart: no refusal, travel() at 600s");
     }
 
-    // 4. A closed trip that already failed refuses. It does not sit out the hop window.
+    // 4. A re-search mid-walk is timed from the last hop, and never refused. 293e5c8 cleared
+    //    sawHop on a new search generation and refused at 180s after a ferry landing.
     {
-        bots::MeetFacts facts;
-        facts.meetFix = true;
-        facts.route   = bots::MeetRoute::Closed;
-        const auto choice = bots::decideMeet(facts);
-        check(choice.action == bots::MeetAction::Refuse && reasonOf(choice) == "closed trip", "4 closed trip", "refuses");
+        bots::MeetHopClock clock;
+        bool       last = false;
+        waitNoHop(clock, 1'000, 1'100, 1, last);
+        for (std::int64_t t = 1'101; t <= 1'500; ++t)
+        {
+            (void)bots::meetNoHopDue(clock, t, true); // hops in hand, walking
+        }
+        bool       at180 = true;
+        const bool early = waitNoHop(clock, 1'501, 1'500 + 180, 1, at180);
+        bool       before = true;
+        waitNoHop(clock, 1'681, 1'500 + bots::kMeetNoHopSec - 1, 1, before);
+        const bool due = bots::meetNoHopDue(clock, 1'500 + bots::kMeetNoHopSec, false);
+        check(!early && !at180 && !before && due, "4 mid-walk search", "the clock restarts on every hop; a re-search waits, then travel()s");
     }
 
-    // 5. A search with no hop yet keeps the short wait, then refuses. A hop list is a walk
-    //    even when the clock is past that wait. The switch off does not take the new answer.
+    // 5. A voyage clears the hop list. The caller passes it as progress, so a long ride never travels.
     {
-        bots::MeetFacts facts;
-        facts.meetFix  = true;
-        facts.route    = bots::MeetRoute::Pending;
-        facts.shortSec = bots::kMeetShortWaitSec;
-        facts.waitedSec = bots::kMeetShortWaitSec - 1;
-        const auto wait = bots::decideMeet(facts);
-        facts.waitedSec = bots::kMeetShortWaitSec;
-        const auto late = bots::decideMeet(facts);
-        facts.stepping  = true;
-        const auto step = bots::decideMeet(facts);
-        facts.stepping  = false;
-        facts.meetFix   = false;
-        facts.route     = bots::MeetRoute::OverCap;
-        const auto off  = bots::decideMeet(facts);
-        const bool ok   = wait.action == bots::MeetAction::StartWalk &&
-                        late.action == bots::MeetAction::Refuse && reasonOf(late) == "no route" &&
-                        step.action == bots::MeetAction::StartWalk &&
-                        off.action == bots::MeetAction::Legacy;
-        check(ok, "5 pending", "short wait, then no route; a hop list still walks");
+        bots::MeetHopClock clock;
+        bool any = false;
+        for (std::int64_t t = 1; t <= 3 * bots::kMeetNoHopSec; ++t)
+        {
+            any = any || bots::meetNoHopDue(clock, t, true);
+        }
+        check(!any, "5 voyage", "deck wait is progress");
     }
 
-    // 6. The first "no vendor" is not backed off. The next ask inside 6 hours is. The same
+    // 6. A fight, a shop trip, or a cutscene between two visits is not time waiting on the route.
+    {
+        bots::MeetHopClock clock;
+        bool last = false;
+        waitNoHop(clock, 1'000, 1'000 + 500, 1, last);
+        const std::int64_t back = 1'000 + 500 + bots::kMeetGapSec; // away a full gap
+        bool       after = true;
+        const bool early = waitNoHop(clock, back, back + bots::kMeetNoHopSec - 1, 1, after);
+        const bool due   = bots::meetNoHopDue(clock, back + bots::kMeetNoHopSec, false);
+        check(!last && !early && !after && due, "6 gap", "the wait starts again after a gap");
+    }
+
+    // 7. The waiting line says why. 293e5c8 reused "meet waiting: search queue" as a refusal reason;
+    //    nothing refuses on it now, and the reasons are the wait itself.
+    {
+        const bool queue  = whyOf(bots::meetWaitWhy(false, false, false, true, false)) == "search queue";
+        const bool search = whyOf(bots::meetWaitWhy(false, false, false, true, true)) == "route search";
+        const bool hold   = whyOf(bots::meetWaitWhy(false, false, true, false, false)) == "closed hold";
+        const bool walk   = bots::meetWaitWhy(true, false, false, true, true) == nullptr;
+        const bool deck   = bots::meetWaitWhy(false, true, false, false, false) == nullptr;
+        const bool none   = bots::meetWaitWhy(false, false, false, false, false) == nullptr;
+        check(queue && search && hold && walk && deck && none, "7 wait reason", "search queue / route search / closed hold; nothing while walking");
+    }
+
+    // 8. The first "no vendor" is not backed off. The next ask inside 6 hours is. The same
     //    item is asked again once that window has passed.
     {
-        const auto now = static_cast<std::int64_t>(1'000'000);
+        const auto now   = static_cast<std::int64_t>(1'000'000);
         const bool first = !bots::vendorBackedOff(0, now);
         const bool held  = bots::vendorBackedOff(now, now + bots::kNoVendorBackoffSec - 1);
         const bool again = !bots::vendorBackedOff(now, now + bots::kNoVendorBackoffSec);
         const bool skew  = !bots::vendorBackedOff(now + 10, now);
-        check(first && held && again && skew, "6 no vendor", "6h backoff, then the want may be asked");
+        check(first && held && again && skew, "8 no vendor", "6h backoff, then the want may be asked");
     }
 
-    // 7. The short wait restarts when the walk has hops or a new search starts.
-    //    A clock that stays on the first tick refuses a replan, a warp landing, an escape, and a shop.
+    // 9. MEET_FIX off does not skip the vendor scan. A rank change clears a skip that was on.
     {
-        bots::MeetClock clock;
-        const int begun = bots::advanceMeetClock(clock, 1'000, false, true, 1);
-        const int pending = bots::advanceMeetClock(clock, 1'000 + bots::kMeetShortWaitSec - 1, false, true, 1);
-        bots::MeetFacts facts;
-        facts.meetFix   = true;
-        facts.route     = bots::MeetRoute::Pending;
-        facts.shortSec  = bots::kMeetShortWaitSec;
-        facts.waitedSec = pending;
-        const auto still = bots::decideMeet(facts);
-        facts.waitedSec  = bots::advanceMeetClock(clock, 1'000 + bots::kMeetShortWaitSec, false, true, 1);
-        const auto late  = bots::decideMeet(facts);
-
-        bots::MeetClock walked;
-        bots::advanceMeetClock(walked, 1'000, false, true, 1);
-        bots::advanceMeetClock(walked, 1'500, true, false, 1);
-        const int replanned = bots::advanceMeetClock(walked, 1'000 + bots::kMeetShortWaitSec + 50, false, true, 2);
-        const int sameHop   = bots::advanceMeetClock(walked, 9'000, false, true, 1);
-        // The stepping call above was gen 1. Rebuild a clock that saw a hop on gen 1 and then kept that search.
-        bots::MeetClock held;
-        bots::advanceMeetClock(held, 1'000, true, false, 1);
-        const int produced = bots::advanceMeetClock(held, 1'000 + bots::kMeetShortWaitSec + 500, false, true, 1);
-
-        bots::MeetClock shop;
-        bots::advanceMeetClock(shop, 1'000, false, true, 4);
-        bots::advanceMeetClock(shop, 1'100, false, true, 4);
-        bots::advanceMeetClock(shop, 1'000 + bots::kMeetShortWaitSec, false, false, 0);
-        const int afterShop = bots::advanceMeetClock(shop, 1'000 + bots::kMeetShortWaitSec + 10, false, true, 4);
-
-        const bool ok = begun == 0 && pending == bots::kMeetShortWaitSec - 1 &&
-                        still.action == bots::MeetAction::StartWalk &&
-                        late.action == bots::MeetAction::Refuse && reasonOf(late) == "no route" &&
-                        replanned == 0 && sameHop == 0 && produced == 0 && afterShop == 0;
-        check(ok, "7 short clock", "restarts on hops, a new search, and a shop; a hop is not timed");
-    }
-
-    // 8. MEET_FIX off does not skip the vendor scan. A rank change clears a skip that was on.
-    {
-        const auto now   = static_cast<std::int64_t>(1'000'000);
-        const bool noted = bots::vendorBackedOff(now, now + 10);
-        const bool off   = !bots::vendorSkipOn(false, false, noted);
-        const bool on    = bots::vendorSkipOn(true, false, noted);
-        const bool craft = bots::vendorRankChanged(3, 1, 4, 1);
-        const bool nation = bots::vendorRankChanged(3, 1, 3, 2);
-        const bool same  = !bots::vendorRankChanged(3, 1, 3, 1);
+        const auto now     = static_cast<std::int64_t>(1'000'000);
+        const bool noted   = bots::vendorBackedOff(now, now + 10);
+        const bool off     = !bots::vendorSkipOn(false, false, noted);
+        const bool on      = bots::vendorSkipOn(true, false, noted);
+        const bool craft   = bots::vendorRankChanged(3, 1, 4, 1);
+        const bool nation  = bots::vendorRankChanged(3, 1, 3, 2);
+        const bool same    = !bots::vendorRankChanged(3, 1, 3, 1);
         const bool cleared = !bots::vendorSkipOn(true, true, noted);
         const bool fresh   = !bots::vendorSkipOn(true, false, false);
         // Three-way tie, every place reads as third. After the break one nation stays third and Banish is back on another shelf.
-        const auto tied  = bots::nationRankWord(3, 3, 3);
-        const auto broke = bots::nationRankWord(1, 2, 3);
+        const auto tied   = bots::nationRankWord(3, 3, 3);
+        const auto broke  = bots::nationRankWord(1, 2, 3);
         const bool banish = bots::vendorRankChanged(5, tied, 5, broke);
-        check(off && on && craft && nation && same && cleared && fresh && banish, "8 vendor gate", "skip only while MEET_FIX is on and the rank held");
+        check(off && on && craft && nation && same && cleared && fresh && banish, "9 vendor gate", "skip only while MEET_FIX is on and the rank held");
     }
 
-    // 9. travel() stays the fallback wherever it moved the bot before MEET_FIX.
+    // 10. Over the cap, the oldest notes go, not the whole table. 293e5c8 cleared every row
+    //     (the one just written too), so every bot logged "no vendor" again at once.
     {
-        bots::MeetTravelFacts noLine;
-        noLine.canWalk = false;
-        noLine.warpsOn = false;
-        const bool zone = bots::meetTravels(noLine);
-        noLine.warpsOn = true;
-        noLine.searchFailed = true;
-        const bool warpMiss = bots::meetTravels(noLine);
-        noLine.searchFailed    = false;
-        noLine.pendingTimedOut = false;
-        const bool pendingLine = bots::meetTravels(noLine);
+        constexpr std::size_t cap = 4096;
+        const std::int64_t    now = 1'000'000;
+        std::map<std::uint64_t, std::int64_t> rows;
+        for (std::uint64_t k = 0; k < cap; ++k)
+        {
+            rows[k + 1] = now - 5'000 + static_cast<std::int64_t>(k); // all inside 6 hours, key 1 oldest
+        }
+        rows[99'999] = now; // the note just written
+        bots::trimVendorRows(rows, cap, now);
+        const bool size   = rows.size() == cap;
+        const bool newest = rows.contains(99'999);
+        const bool oldest = !rows.contains(1);
+        const bool kept   = rows.contains(2) && rows.contains(cap);
 
-        bots::MeetTravelFacts mission;
-        mission.moveMissions = true;
-        mission.canWalk      = true;
-        mission.searchFailed = true;
-        const bool missions = bots::meetTravels(mission);
-        mission.searchFailed = false;
-        mission.hopHeld      = true;
-        const bool hop = bots::meetTravels(mission);
+        // An expired row goes before any live one.
+        std::map<std::uint64_t, std::int64_t> mixed;
+        for (std::uint64_t k = 0; k < cap; ++k)
+        {
+            mixed[k + 1] = now - 100 + static_cast<std::int64_t>(k % 50);
+        }
+        mixed[7] = now - bots::kNoVendorBackoffSec - 5; // expired
+        mixed[99'999] = now;
+        bots::trimVendorRows(mixed, cap, now);
+        const bool expired = mixed.size() == cap && !mixed.contains(7) && mixed.contains(99'999);
 
-        bots::MeetTravelFacts pre;
-        pre.canWalk = false;
-        pre.hopHeld = true;
-        const bool preHop = bots::meetTravels(pre);
-
-        bots::MeetTravelFacts party;
-        party.moveParty     = true;
-        party.canWalk       = true;
-        party.searchFailed  = true;
-        const bool closed = !bots::meetTravels(party);
-
-        bots::MeetTravelFacts ship;
-        ship.shipBlock = true;
-        ship.canWalk   = true;
-        const bool pass = !bots::meetTravels(ship);
-
-        check(zone && warpMiss && pendingLine && missions && hop && preHop && closed && pass, "9 travel fallback", "no zone line, warps off, missions, and a precheck hop deny still travel");
-    }
-
-    // 10. A spent path budget still grants a meet slice. The oldest ask is served, not the first bot in the list.
-    {
-        const bool budget = bots::meetReserve(false, true);
-        const bool full   = bots::meetReserve(true, false);
-        const bool open   = !bots::meetReserve(false, false);
-        std::vector<bots::MeetCandidate> rows{
-            { 1, 500 },
-            { 2, 400 },
-            { 3, 300 },
-            { 4, 200 },
-            { 5, 100 },
-            { 9, 100 },
-        };
-        const auto got = bots::chooseMeetSlices(rows, 4);
-        const bool oldest = got.size() == 4 && got[0] == 5 && got[1] == 9 && got[2] == 4 && got[3] == 3;
-        const auto none = bots::chooseMeetSlices(rows, 0);
-        const bool showed = bots::meetShown(100, 100);
-        const bool idle   = !bots::meetShown(100, 200);
-        const bool first  = !bots::meetShown(100, 0);
-        check(budget && full && open && oldest && none.empty() && showed && idle && first, "10 meet slices", "budget-over grants; oldest asked, then lowest id");
-    }
-
-    // 11. Over the hop cap holds the deny that is already recorded. The word is failRoute's, not "closed trip".
-    {
-        bots::MeetFailFacts over;
-        over.overCap   = true;
-        over.denyUntil = true;
-        over.failWhy   = "over the hop cap";
-        const auto held = bots::decideMeetFail(over);
-        over.failWhy = nullptr;
-        const auto bare = bots::decideMeetFail(over);
-        bots::MeetFailFacts missed;
-        missed.failWhy = "no path";
-        const auto path = bots::decideMeetFail(missed);
-        missed.failWhy = "no zone line";
-        const auto line = bots::decideMeetFail(missed);
-        const bool ok = held.hold == bots::MeetHold::DenyUntil && reasonOf({ bots::MeetAction::Refuse, held.reason }) == "over the hop cap" &&
-                        bare.hold == bots::MeetHold::DenyUntil && reasonOf({ bots::MeetAction::Refuse, bare.reason }) == "over the hop cap" &&
-                        path.hold == bots::MeetHold::FreshWindow && reasonOf({ bots::MeetAction::Refuse, path.reason }) == "no path" &&
-                        reasonOf({ bots::MeetAction::Refuse, line.reason }) == "no zone line";
-        check(ok, "11 fail reason", "over cap keeps the deny; the route reason is not rewritten");
-    }
-
-    // 12. A search that never got a slice is the queue, not "no route".
-    {
-        const bool word = std::string(bots::kMeetQueueReason) == "meet waiting: search queue";
-        check(word, "12 queue reason", "starved searches keep their own reason");
+        std::map<std::uint64_t, std::int64_t> under{ { 1, now } };
+        bots::trimVendorRows(under, cap, now);
+        check(size && newest && oldest && kept && expired && under.size() == 1, "10 vendor cap", "evict the oldest down to the cap; keep the newest");
     }
 
     if (gFailed != 0)

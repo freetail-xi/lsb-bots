@@ -330,8 +330,11 @@ xi.settings.bots =
     MOVE_SERVICES          = false, -- On that walk, rent a chocobo or pay an outpost teleporter the bot has unlocked. FRESH_START forces this on. The licence quest runs once when a route wanted a chocobo
     MOVE_FREE              = false, -- Hunting, roaming, fishing, crafting, shop, bazaar, auction, and the Dynamis entry zone walk zone lines. FRESH_START forces this on. balance and placeAt stay where they are
     MOVE_PARTY             = false, -- Party follow, the recruit yank, a camp head-out and the wipe return, and the starter yank walk zone lines. FRESH_START forces this on
-    -- false: a meet that never gets a route search stands until logout, and a finished refusal still waits out MOVE_HOP_MINUTES.
-    -- true: the meet takes a route, warps included when MOVE_WARPS is on, or logs one refusal and does something else. The test server turns this on.
+    -- false: a party meet whose route search never gets a plan slot stands until logout with no log line.
+    -- true: the meet logs "meet waiting: <reason>" and "meet walk starts", keeps the three tries and the 60s closed hold,
+    -- and travel()s (the instant move) after the third failed walk or ten minutes with no hop. It is never refused on a timer.
+    -- Both: a hop-cap deny holds the meet until that deny ends, and a missing ship pass holds it for MOVE_HOP_MINUTES.
+    -- true also backs off a "no vendor" want for 6 hours. The test server turns this on.
     MEET_FIX               = false,
     MOVE_TIE_SECONDS       = 60, -- Two routes this close, in seconds, are the same trip: take the one that spends less gil
     MOVE_DETOUR_MINUTES    = 2,  -- Extra minutes a registration may add to the current hop

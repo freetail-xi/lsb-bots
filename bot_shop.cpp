@@ -1720,28 +1720,10 @@ void noteRow(std::map<uint64_t, int64_t>& rows, const uint32 charId, const uint1
     {
         return;
     }
-    rows[vendorKey(charId, item)] = nowSec();
-    if (rows.size() <= 4096)
-    {
-        return;
-    }
     const auto now = nowSec();
-    for (auto it = rows.begin(); it != rows.end();)
-    {
-        if (!vendorBackedOff(it->second, now))
-        {
-            it = rows.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
-    }
-    // Still over the cap: drop the rows. The next ask logs once and starts a new 6 hours.
-    if (rows.size() > 4096)
-    {
-        rows.clear();
-    }
+    rows[vendorKey(charId, item)] = now;
+    // Over the cap: expired rows, then the oldest notes, go. Not the whole table, or every bot logs again at once.
+    trimVendorRows(rows, 4096, now);
 }
 
 // No shelf anywhere. The next shopForSupplies skips the scan for 6 hours.
@@ -2045,7 +2027,12 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
             const bool gate  = meetFixOn();
             uint16     id    = 0;
             bool       shelf = false;
-            if (unsold != 0 && (!gate || !wantBackedOff(bot.charId, unsold)))
+            if (!gate)
+            {
+                // 225ec8d's line, every shop slot.
+                id = unsold != 0 ? unsold : wants.front().item;
+            }
+            else if (unsold != 0 && !wantBackedOff(bot.charId, unsold))
             {
                 id    = unsold;
                 shelf = true;
@@ -2054,7 +2041,7 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
             {
                 for (const auto cand : nobody)
                 {
-                    if (cand != 0 && (!gate || !wantBackedOff(bot.charId, cand)))
+                    if (cand != 0 && !wantBackedOff(bot.charId, cand))
                     {
                         id    = cand;
                         shelf = true;
@@ -2062,7 +2049,7 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
                     }
                 }
             }
-            if (id == 0 && !wants.empty() && (!gate || !logBackedOff(bot.charId, wants.front().item)))
+            if (id == 0 && !wants.empty() && !logBackedOff(bot.charId, wants.front().item))
             {
                 id = wants.front().item;
             }

@@ -1700,8 +1700,9 @@ inline auto movePartyOn() -> bool
 }
 
 // A party meet whose route search never gets a plan slot used to own the tick until logout,
-// with no walk line and no refusal. On: that search is given a slice, and a miss logs once
-// and clears the meet so another activity can run. Off leaves the meet as it is.
+// with no walk line and no refusal. On: the meet logs why it is waiting, keeps 225ec8d's three
+// tries and closed hold, and travel()s after the third failure or ten minutes with no hop.
+// It never refuses a meet on its own clock. Off is 225ec8d's meet apart from log lines.
 inline auto meetFixOn() -> bool
 {
     struct Tag;
@@ -3677,10 +3678,8 @@ auto routeDeckWait(uint32 charId) -> bool; // on a ferry, airship, or pirate dec
 auto routeClosedHeld(uint32 charId, timer::time_point tick) -> bool; // the 60s stand after a failed closed trip is still running
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
 auto routeNamed(uint32 charId, std::string_view what) -> bool; // that walk's caller name, when one is in progress
-auto routeSearchGen(uint32 charId) -> uint32;                   // generation of the search in hand; 0 when none is running
-auto routeMeetServed(uint32 charId) -> bool;                    // that search was given a plan slice
-auto routeFailWhy(uint32 charId) -> std::string;                // failRoute's reason for the attempt that just returned Failed
-void noteMeetAsked(uint32 charId, timer::time_point asked);     // oldest-first order for a party-meet search
+auto routeSearching(uint32 charId) -> bool;                     // a route search is still running for that walk
+auto routeMeetServed(uint32 charId) -> bool;                    // that search has had a plan slot at least once
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();
