@@ -1,0 +1,496 @@
+//
+// Who an unpartied bot may choose to attack, and the mobs it will not pick again
+// right after one of them killed it. SAFE_SOLO_PICKS off: each function that takes
+// `safe` returns the answer from before that gate. No server types: tests/solo_pick_test.cc
+// compiles this on its own. The hunt applies it; a party pull does not.
+//
+
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace bots
+{
+
+// Same order as EMobDifficulty. CheckMob's uint8 is passed straight through.
+enum class SoloCon : std::uint8_t
+{
+    TooWeak = 0,
+    IncrediblyEasyPrey,
+    EasyPrey,
+    DecentChallenge,
+    EvenMatch,
+    Tough,
+    VeryTough,
+    IncrediblyTough,
+};
+
+// An unpartied bot that was not told to attack stops at Even Match.
+// Tough is one level up on the experience table (base exp 220) through level 75,
+// and a level 10 against a level 13 is still only Tough (260). Very Tough is 350.
+// A party, or an attack order, is not this gate.
+inline auto soloConAllowed(const std::uint8_t con, const bool party, const bool ordered) -> bool
+{
+    if (party || ordered)
+    {
+        return true;
+    }
+    return con <= static_cast<std::uint8_t>(SoloCon::EvenMatch);
+}
+
+// SAFE_SOLO_PICKS off is the old answer for every function below. The switch lives in settings;
+// these functions only see the bool, so the header test can lock the off path.
+
+// crowdPick's high side. Off: +1, or 0 when the caller already treats the mob as weak.
+// On: 0. This pick is only the unpartied starter hunt.
+inline auto crowdPickHi(const bool weakOrLowMage, const bool safe) -> int
+{
+    if (!safe)
+    {
+        return weakOrLowMage ? 0 : 1;
+    }
+    return 0;
+}
+
+// huntTarget's high side before the spell-less and low-mage force to 0.
+// Off: +3 for a party of three or more, otherwise +1, including an unpartied bot.
+// On: +3 for that large party, +1 for a smaller party, 0 unpartied.
+inline auto huntToughest(const bool party, const bool bigParty, const bool safe) -> int
+{
+    if (party && bigParty)
+    {
+        return 3;
+    }
+    if (!party && safe)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+// The Even Match cap for a caller that is about to pick a mob. soloGaps does not use this.
+// Off, or a party: the high side it was given. On and unpartied: stop at 0.
+// A high side that is already negative (a low mage above level 1) stays tighter.
+inline auto pickingHi(const int hi, const bool unpartied, const bool safe) -> int
+{
+    if (safe && unpartied)
+    {
+        return std::min(hi, 0);
+    }
+    return hi;
+}
+
+// Who takes that cap. A den, a solo start, and seeking send the bot to a place
+// the hunt then picks from, so they use the same high side as the hunt.
+// Weights, supply, auction, grass, and the farm window stay wide: a +1 there
+// is still a supply decision, and the farm fight keeps the window it walked in on.
+// 16ad477 left Den, SoloStart, and Seeking wide, so the hunt arrived and swung at nothing.
+enum class GapCaller : std::uint8_t
+{
+    Weights = 0,
+    Supply,
+    Auction,
+    GrassAsk,
+    GrassStart,
+    FarmStart,
+    FarmHunt,
+    Den,
+    SoloStart,
+    Seeking,
+    Hunt,
+};
+
+inline constexpr auto usesPickCap(const GapCaller caller) -> bool
+{
+    switch (caller)
+    {
+        case GapCaller::Den:
+        case GapCaller::SoloStart:
+        case GapCaller::Seeking:
+        case GapCaller::Hunt:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// A charmed pet's high side. Off: +2. On: 0 when the bot is unpartied, +2 in a party.
+inline auto charmedHi(const bool unpartied, const bool safe) -> int
+{
+    if (safe && unpartied)
+    {
+        return 0;
+    }
+    return 2;
+}
+
+// An attack order counts only when it names this mob. Focus 0 is not an order,
+// and a pending order for a different mob does not open the gate.
+inline auto orderedThisMob(const std::uint32_t orderedFocus, const std::uint32_t mobId) -> bool
+{
+    return mobId != 0 && orderedFocus == mobId;
+}
+
+// The pick gate. Off: every mob is allowed, which is the path before this gate existed.
+// On: a party, or an order for this mob, is allowed. An NM name skips the con check
+// and still loses to the death book. Anything else stops at Even Match, and a death-book name is refused.
+inline auto preyPickOk(const bool safe, const bool party, const bool orderedThis, const std::uint8_t con, const bool avoided, const bool nmNamed) -> bool
+{
+    if (!safe || party || orderedThis)
+    {
+        return true;
+    }
+    if (avoided)
+    {
+        return false;
+    }
+    if (nmNamed)
+    {
+        return true;
+    }
+    return soloConAllowed(con, false, false);
+}
+
+// Camp and spot lists. Off: a death-book name still counts as prey. On: it does not.
+inline auto campPreyCounts(const bool safe, const bool avoided) -> bool
+{
+    return !safe || !avoided;
+}
+
+// Where a death-book name is refused. Only the plain unpartied solo hunt:
+// its live pick (huntTarget, crowdPick, huntCamp's per-mob pick) and the
+// cluster pickSoloCamp / runSolo stand on for that same hunt.
+// The farm start, a farm fight, blue, seeking, supply, the auction, crafting,
+// selling, missions, and both grass paths do not read it. 2dfadcf still read
+// it on the farm start and the craft farm fight, so one death stopped a
+// supply farm and left an NM camp standing on the placeholders it needed.
+enum class BookCaller : std::uint8_t
+{
+    CanFarm = 0,
+    SupplyZone,
+    Auction,
+    Craft,
+    Sell,
+    Mission,
+    GrassAsk,
+    GrassStart,
+    FarmStart,
+    FarmHunt,
+    GrassFight,
+    LivePick,
+    Blue,
+    Seeking,
+    SoloCluster,
+};
+
+inline constexpr auto readsDeathBook(const BookCaller caller) -> bool
+{
+    switch (caller)
+    {
+        case BookCaller::LivePick:
+        case BookCaller::SoloCluster:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// soloMob already asked for this mob. A later prey check or the cluster list
+// must not ask again. 2dfadcf folded the names and walked the book twice.
+inline constexpr auto askDeathBook(const BookCaller caller, const bool alreadyAsked) -> bool
+{
+    return readsDeathBook(caller) && !alreadyAsked;
+}
+
+// The cluster stands on positions. soloMob folded a booked name once, when the
+// book is on and this bot has rows. Copying the packet and script names onto
+// the list was the 2dfadcf cost, including the switch-off path that never read them.
+// lookOn and holds are the old decision; the list does not keep the names either way.
+inline constexpr auto copyClusterNames(const bool lookOn, const bool holds) -> bool
+{
+    (void)lookOn;
+    (void)holds;
+    return false;
+}
+
+// Folds of one mob's names on a path that is allowed to read. Off, or a bot
+// with no rows: none. On: one, inside soloMob or the live pick. Never two.
+inline constexpr auto foldsPerMob(const bool lookOn, const bool holds) -> int
+{
+    if (!lookOn || !holds)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+// farmSpawns stores a placeholder and its NM under the same item. The farm
+// fight does not read the book, so a booked placeholder is still killed.
+// 2dfadcf refused it and the NM camp wandered until the timer.
+inline constexpr auto farmKillsBookedPlaceholder(const bool booked) -> bool
+{
+    return !booked || !readsDeathBook(BookCaller::FarmHunt);
+}
+
+// A plain unpartied death clears the hunt focus only while the switch is on.
+inline auto clearHuntFocus(const bool safe, const bool party, const bool ordered, const bool help, const bool charmAsk, const bool mission, const bool hourglass) -> bool
+{
+    return safe && !party && !ordered && !help && !charmAsk && !mission && !hourglass;
+}
+
+// The death book is written only while the switch is on, and never for a party.
+inline auto rememberDeath(const bool safe, const bool party) -> bool
+{
+    return safe && !party;
+}
+
+// Which fight to write. The killer (last attacker) is the only name when it
+// resolves. The battle target, the logged solo mob, and hot mobs are the
+// fallback, and the hunt focus only when those named nothing. 2dfadcf also
+// wrote the battle target after the killer had already resolved, so a safe
+// camp was booked beside the add that landed the hit.
+enum class DeathSource : std::uint8_t
+{
+    Killer = 0,
+    Battle,
+    Solo,
+    Hot,
+    Focus,
+};
+
+inline constexpr auto noteDeathSource(const DeathSource source, const bool killerResolved, const bool fallbackNamed) -> bool
+{
+    if (killerResolved)
+    {
+        return source == DeathSource::Killer;
+    }
+    if (source == DeathSource::Focus)
+    {
+        return !fallbackNamed;
+    }
+    return source != DeathSource::Killer;
+}
+
+// How long a death keeps that mob's name out of this bot's picks in that zone.
+inline constexpr auto kSoloDeathFor = std::chrono::minutes(30);
+
+// Process-wide book. Tests build their own with a smaller cap.
+inline constexpr std::size_t kSoloDeathCap = 2048; // ~700 bots online: rows must outlive 30 min
+
+// How many names were folded and how many book walks a lookup did.
+// nameAvoided leaves both at 0 when this bot has no rows. One mob is one walk.
+struct SoloLookup
+{
+    std::size_t norms{ 0 };
+    std::size_t scans{ 0 };
+};
+
+inline auto soloLookup() -> SoloLookup&
+{
+    static SoloLookup stats;
+    return stats;
+}
+
+// "Onyx Quadav" and "Onyx_Quadav" are the same key. The whole name, not the
+// species: an Amethyst Quadav is not an Onyx Quadav.
+inline auto soloDeathName(const std::string_view raw) -> std::string
+{
+    ++soloLookup().norms;
+    std::string out;
+    out.reserve(raw.size());
+    bool spaced = false;
+    for (const char ch : raw)
+    {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c == '_' || c == '-' || std::isspace(c) != 0)
+        {
+            if (!out.empty() && !spaced)
+            {
+                out.push_back(' ');
+                spaced = true;
+            }
+            continue;
+        }
+        out.push_back(static_cast<char>(std::tolower(c)));
+        spaced = false;
+    }
+    while (!out.empty() && out.back() == ' ')
+    {
+        out.pop_back();
+    }
+    return out;
+}
+
+// One bot, one zone, one mob name. Oldest row drops when the book is full.
+// Expired rows are dropped on the next remember, so a full book of old deaths
+// does not block a new one.
+class SoloDeaths
+{
+public:
+    explicit SoloDeaths(const std::size_t cap = kSoloDeathCap)
+    : cap_(cap == 0 ? 1 : cap)
+    {
+    }
+
+    // False when the name is empty or the bot is 0, so a blank label is not "found".
+    auto remember(const uint32_t bot, const uint16_t zone, const std::string_view name, const std::chrono::steady_clock::time_point now) -> bool
+    {
+        const auto key = soloDeathName(name);
+        if (bot == 0 || key.empty())
+        {
+            return false;
+        }
+        std::erase_if(rows_, [&](const Row& row) { return row.until <= now; });
+        const auto it = std::ranges::find_if(rows_, [&](const Row& row) { return row.bot == bot && row.zone == zone && row.name == key; });
+        const auto until = now + kSoloDeathFor;
+        if (it != rows_.end())
+        {
+            Row kept = std::move(*it);
+            rows_.erase(it);
+            kept.until = until;
+            rows_.push_back(std::move(kept));
+        }
+        else
+        {
+            if (rows_.size() >= cap_)
+            {
+                rows_.erase(rows_.begin());
+            }
+            rows_.push_back(Row{ bot, zone, key, until });
+        }
+        reindex();
+        return true;
+    }
+
+    // One walk for both keys. An empty key is skipped. The second key is skipped
+    // when it folds to the same name as the first, so one mob is not scanned twice.
+    auto avoidsKeys(const uint32_t bot, const uint16_t zone, const std::string_view packetKey, const std::string_view scriptKey, const std::chrono::steady_clock::time_point now) const -> bool
+    {
+        if (bot == 0)
+        {
+            return false;
+        }
+        const bool left  = !packetKey.empty();
+        const bool right = !scriptKey.empty() && scriptKey != packetKey;
+        if (!left && !right)
+        {
+            return false;
+        }
+        ++soloLookup().scans;
+        return std::ranges::any_of(rows_, [&](const Row& row)
+                                   { return row.bot == bot && row.zone == zone && row.until > now && ((left && row.name == packetKey) || (right && row.name == scriptKey)); });
+    }
+
+    auto avoids(const uint32_t bot, const uint16_t zone, const std::string_view name, const std::chrono::steady_clock::time_point now) const -> bool
+    {
+        const auto key = soloDeathName(name);
+        if (bot == 0 || key.empty())
+        {
+            return false;
+        }
+        return avoidsKeys(bot, zone, key, std::string_view{}, now);
+    }
+
+    // Rows this bot still has, including ones that have not been purged yet.
+    // Zero is the early return: a camp walk does not fold names or scan the book.
+    auto rowsFor(const uint32_t bot) const -> uint32_t
+    {
+        const auto it = std::ranges::find_if(bots_, [&](const BotRows& row) { return row.bot == bot; });
+        return it == bots_.end() ? 0u : it->n;
+    }
+
+    auto holds(const uint32_t bot) const -> bool
+    {
+        return rowsFor(bot) != 0;
+    }
+
+    auto size() const -> std::size_t
+    {
+        return rows_.size();
+    }
+
+    auto cap() const -> std::size_t
+    {
+        return cap_;
+    }
+
+private:
+    struct Row
+    {
+        uint32_t                              bot{};
+        uint16_t                              zone{};
+        std::string                           name;
+        std::chrono::steady_clock::time_point until{};
+    };
+
+    struct BotRows
+    {
+        uint32_t bot{};
+        uint32_t n{};
+    };
+
+    // Counts follow the rows that are still stored, including ones past their time
+    // that the next remember has not purged. A bot missing here has nothing to scan.
+    void reindex()
+    {
+        bots_.clear();
+        for (const auto& row : rows_)
+        {
+            const auto it = std::ranges::find_if(bots_, [&](const BotRows& have) { return have.bot == row.bot; });
+            if (it == bots_.end())
+            {
+                bots_.push_back(BotRows{ row.bot, 1 });
+            }
+            else
+            {
+                ++it->n;
+            }
+        }
+    }
+
+    std::size_t          cap_;
+    std::vector<Row>     rows_;
+    std::vector<BotRows> bots_;
+};
+
+inline auto soloDeathBook() -> SoloDeaths&
+{
+    static SoloDeaths book;
+    return book;
+}
+
+// Camp and spot choice. on is false when the switch is off or the bot is in a party,
+// and then the name check does not read the book.
+struct DeathLook
+{
+    bool                                  on{ false };
+    std::uint32_t                         bot{ 0 };
+    std::chrono::steady_clock::time_point tick{};
+};
+
+inline auto nameAvoided(const DeathLook& look, const std::uint16_t zone, const std::string_view packet, const std::string_view script) -> bool
+{
+    if (!look.on || look.bot == 0)
+    {
+        return false;
+    }
+    const auto& book = soloDeathBook();
+    // No rows for this bot: do not fold either name and do not walk the book.
+    if (!book.holds(look.bot))
+    {
+        return false;
+    }
+    const auto packetKey = soloDeathName(packet);
+    const auto scriptKey = packet == script ? packetKey : soloDeathName(script);
+    return book.avoidsKeys(look.bot, zone, packetKey, scriptKey, look.tick);
+}
+
+} // namespace bots

@@ -114,6 +114,15 @@ xi.settings.bots =
     -- Off does no work on the tick. On: one line when a solo bot engages, casts under level 20,
     -- picks up an add, dies, or disengages. The test server turns this on.
     SOLO_LOG             = false,
+    -- On: an unpartied hunt picks Even Match or easier, and for 30 minutes skips a mob name
+    -- that killed that bot in that zone. A blue den, a solo camp, and seeking use that same
+    -- cap, so the bot is not walked to a spot the hunt will not take. A farm keeps the old
+    -- level window. The death book is read only by the solo hunt: its live pick and its camp,
+    -- spot and cluster choice. Farms, blue dens, seeking, supply, auction, crafting, selling and
+    -- missions never read it.
+    -- An order for that mob, a party, and an NM's con are not gated.
+    -- false is the old windows and no death book. The test server turns this on.
+    SAFE_SOLO_PICKS      = false,
     -- Spread fresh level-1 logins across the three nations, and use both starter zones of each.
     -- false: logins, solo hunting, and the census are unchanged. FRESH_START forces this on.
     -- A nation already holding about a third of the online level-1 bots leaves the extras in the

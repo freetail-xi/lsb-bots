@@ -214,6 +214,15 @@ inline auto soloLogOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SOLO_LOG", false); });
 }
 
+// SAFE_SOLO_PICKS (default false). On: an unpartied pick stops at Even Match, and a mob name
+// that killed this bot in that zone is skipped for 30 minutes. Off: the windows and the
+// death path from before that gate. A missing key stays off, so an older bots.lua is unchanged.
+inline auto safeSoloPicksOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SAFE_SOLO_PICKS", false); });
+}
+
 // Milliseconds of navmesh query shared by every bot on one think. 0 is off: queries run as before.
 inline auto pathBudgetMs() -> uint32
 {
