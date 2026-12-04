@@ -3635,14 +3635,15 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::t
 auto missionHoldsEntry(CCharEntity* PChar) -> bool;
 // SAFE_SOLO_PICKS (S4142R): the farm leg's cap. capped (missionFarmCapped) keeps only droppers at
 // Even Match or easier for this bot; tooHard names the first dropper the cap left out. nullptr or
-// capped false: the pick from before the cap.
+// capped false: the pick from before the cap. S415 R2: also no dropper with a linking camp member, an NM
+// booked within 50 yalms, or a higher aggressive mob beside it; tooHard then ends in " (links)" and the like.
 struct MissionFarmLook
 {
     bool        capped{};
     std::string tooHard;
 };
 auto missionFarmSpot(CCharEntity* PChar, uint16 itemId, MissionFarmLook* look = nullptr) -> std::optional<MissionFarmSpot>;
-// The capped leg's check on the mob it is about to focus. Not capped: true.
+// The capped leg's check on the mob it is about to focus (the same checks as the pick). Not capped: true.
 auto missionFarmMobOk(CCharEntity* PChar, CBattleEntity* PMob, bool capped) -> bool;
 // Same index as missionFarmSpot. A living mob in preferZone wins, then any living drop, then a spawn in that zone.
 auto farmSpotPrefer(CCharEntity* PChar, uint16 itemId, uint16 preferZone) -> std::optional<MissionFarmSpot>;

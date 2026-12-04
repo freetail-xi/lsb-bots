@@ -2852,17 +2852,16 @@ auto lowMagePrey(CCharEntity* PChar, CMobEntity* PMob) -> bool
     return lowMageHuntBar(PChar);
 }
 
-// An aggressive mob several levels up, close to this point. A solo that picks beside it dies to the add.
-auto higherAggroNear(CCharEntity* PChar, const position_t& at) -> bool
+// An aggressive mob several levels over `level`, close to this point in that zone.
+auto higherAggroAt(CZone* PZone, const int level, const position_t& at) -> bool
 {
-    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->PParty != nullptr)
+    if (PZone == nullptr)
     {
         return false;
     }
-    const int   level = static_cast<int>(PChar->GetMLevel());
     const float near2 = 18.0f * 18.0f;
     bool        hit   = false;
-    snapshotLive(PChar->loc.zone,
+    snapshotLive(PZone,
         [&](CMobEntity* PMob)
         {
             if (hit || PMob == nullptr || PMob->PAI == nullptr || PMob->isDead() || !PMob->m_Aggro)
@@ -2879,6 +2878,16 @@ auto higherAggroNear(CCharEntity* PChar, const position_t& at) -> bool
             }
         });
     return hit;
+}
+
+// An aggressive mob several levels up, close to this point. A solo that picks beside it dies to the add.
+auto higherAggroNear(CCharEntity* PChar, const position_t& at) -> bool
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->PParty != nullptr)
+    {
+        return false;
+    }
+    return higherAggroAt(PChar->loc.zone, static_cast<int>(PChar->GetMLevel()), at);
 }
 
 static_assert(static_cast<uint8>(EMobDifficulty::EvenMatch) == static_cast<uint8>(SoloCon::EvenMatch));
@@ -12446,21 +12455,42 @@ auto moveToward(CCharEntity* PChar, const position_t& pos, const float within, c
     return { deferred, queried };
 }
 
-// A field mob that drops this item, ignoring the solo level window. The current zone wins. Otherwise the first
-// loaded field spawn this process actually runs. No zone is walked to find one: the farm index is the cache.
-auto missionFarmMobOk(CCharEntity* PChar, CBattleEntity* PMob, const bool capped) -> bool
+// S415 R2: the capped leg's whole check on one dropper: the con cap, then the NM book, a camp member that
+// would link, and a higher aggressive mob beside it (bot_solo_pick.h missionFarmRisk). Not capped: Ok.
+auto missionFarmRiskOf(CCharEntity* PChar, CBattleEntity* PMob, const bool capped) -> FarmSpotRisk
 {
     if (!capped)
     {
-        return true;
+        return FarmSpotRisk::Ok;
     }
     if (PChar == nullptr || PMob == nullptr)
     {
-        return false;
+        return FarmSpotRisk::TooHard;
     }
-    return missionFarmConOk(true, static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), PMob)));
+    FarmSpotFacts facts;
+    facts.capped = true;
+    facts.con    = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), PMob));
+    if (!missionFarmConOk(true, facts.con))
+    {
+        return missionFarmRisk(facts);
+    }
+    auto* mob = dynamic_cast<CMobEntity*>(PMob);
+    if (mob != nullptr && mob->loc.zone != nullptr)
+    {
+        facts.nmNear      = nmDangerBook().near(static_cast<uint16>(mob->getZone()), mob->loc.p.x, mob->loc.p.z, timer::now());
+        facts.linker      = !facts.nmNear && linkBeside(mob);
+        facts.higherAggro = !facts.nmNear && !facts.linker && higherAggroAt(mob->loc.zone, static_cast<int>(PChar->GetMLevel()), mob->loc.p);
+    }
+    return missionFarmRisk(facts);
 }
 
+auto missionFarmMobOk(CCharEntity* PChar, CBattleEntity* PMob, const bool capped) -> bool
+{
+    return missionFarmRiskOf(PChar, PMob, capped) == FarmSpotRisk::Ok;
+}
+
+// A field mob that drops this item, ignoring the solo level window. The current zone wins. Otherwise the first
+// loaded field spawn this process actually runs. No zone is walked to find one: the farm index is the cache.
 auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId, MissionFarmLook* look) -> std::optional<MissionFarmSpot>
 {
     if (PChar == nullptr || itemId == 0)
@@ -12493,11 +12523,13 @@ auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId, MissionFarmLook* l
             {
                 continue;
             }
-            if (!missionFarmMobOk(PChar, mob, true))
+            // S415 R2: Even Match is not enough on its own: a linking camp, an NM's beat, or a higher
+            // aggressive mob beside the dropper passes it over too. The first refusal names the line's mob.
+            if (const auto risk = missionFarmRiskOf(PChar, mob, true); risk != FarmSpotRisk::Ok)
             {
                 if (look->tooHard.empty())
                 {
-                    look->tooHard = prettyName(spawn.name);
+                    look->tooHard = prettyName(spawn.name) + farmSpotRiskNote(risk);
                 }
                 continue;
             }

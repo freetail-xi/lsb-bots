@@ -3,8 +3,10 @@
 // When a party walk's 60s no-progress clock is running.
 // No server types: tests/recruit_test.cc compiles this header alone.
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <vector>
 
 namespace bots
 {
@@ -152,6 +154,125 @@ void stepOnRebase(Clock& walk, const float distToLine, const Pos& at)
 inline auto standResnap(const bool standSet, const bool sameLine, const bool snappedFar, const float flatToLine, const float nearYalms) -> bool
 {
     return standSet && sameLine && snappedFar && flatToLine <= nearYalms;
+}
+
+// S415 R2. "No stand" judged from far away is not final either. lineStandPoint keeps the stand within 8 yalms of the
+// bot's height, so from 500 yalms across a field (12-27 yalms lower or higher than the line) it is None almost always.
+// That None is judged once more when the bot is within nearYalms; one re-judge per hop (the caller clears judgedFar).
+inline auto noStandResnap(const bool noneSet, const bool sameLine, const bool judgedFar, const float flatToLine, const float nearYalms) -> bool
+{
+    return noneSet && sameLine && judgedFar && flatToLine <= nearYalms;
+}
+
+// S415 R2. The walk to a far line with no stand plans its own route on the navmesh. The navmesh search
+// (Detour, 2048 nodes) gives up on a far goal behind a hill or a ravine and returns a "partial" path to the
+// node nearest the goal in a straight line: a dead end. Every re-query from there returns the same dead end,
+// so the bot stands still until the 60 s clock fails the walk (the log showed many bots stalled at the same
+// point: West Ronfaure -335,-24,-142 for z2sc, Batallia x 43-51 for z2x0, Meriphataud -438.8,-9.2,190.4).
+// Full:    the forward search reached the goal.
+// Reverse: the forward search was partial; the search from the goal back to the bot reached the bot.
+// Joined:  both were partial; a third search joined their two ends.
+// Partial: no full route: the forward partial path, as before (the clock still fails it).
+enum class FarRoute : std::uint8_t
+{
+    None = 0,
+    Full,
+    Reverse,
+    Joined,
+    Partial,
+};
+
+inline auto farRouteKind(const bool fwdOk, const bool fwdPartial, const bool revOk, const bool revPartial, const bool midOk, const bool midPartial) -> FarRoute
+{
+    if (fwdOk && !fwdPartial)
+    {
+        return FarRoute::Full;
+    }
+    if (revOk && !revPartial)
+    {
+        return FarRoute::Reverse;
+    }
+    if (fwdOk && revOk && midOk && !midPartial)
+    {
+        return FarRoute::Joined;
+    }
+    return fwdOk ? FarRoute::Partial : FarRoute::None;
+}
+
+inline constexpr auto farRouteLabel(const FarRoute kind) -> const char*
+{
+    switch (kind)
+    {
+        case FarRoute::Full: return "full";
+        case FarRoute::Reverse: return "reverse";
+        case FarRoute::Joined: return "joined";
+        case FarRoute::Partial: return "partial";
+        case FarRoute::None: break;
+    }
+    return "none";
+}
+
+// The walking order of a route. fwd: points from the bot (start excluded). mid: from fwd's end to rev's end.
+// rev: points of the search from the goal (goal excluded), so its last point is near the bot side; it is
+// walked backwards and the goal appended. Reverse uses rev alone, Joined all three, Full and Partial fwd alone.
+template <typename Pos>
+auto farRoutePoints(const FarRoute kind, const std::vector<Pos>& fwd, const std::vector<Pos>& mid, const std::vector<Pos>& rev, const Pos& goal) -> std::vector<Pos>
+{
+    std::vector<Pos> out;
+    if (kind == FarRoute::Full || kind == FarRoute::Partial)
+    {
+        return fwd;
+    }
+    if (kind == FarRoute::None)
+    {
+        return out;
+    }
+    if (kind == FarRoute::Joined)
+    {
+        out.insert(out.end(), fwd.begin(), fwd.end());
+        out.insert(out.end(), mid.begin(), mid.end());
+    }
+    for (auto it = rev.rbegin(); it != rev.rend(); ++it)
+    {
+        out.push_back(*it);
+    }
+    out.push_back(goal);
+    return out;
+}
+
+// Where a walker on the route picks up again (after a fight, a pause, or the end of one leg): the point nearest
+// the bot at or after `from`, or the one after it once the bot is already closer to the next point than that
+// point is (it is on the segment between them). -1: nothing within maxYalms (flat), so plan again.
+template <typename Pos>
+auto farRouteResume(const std::vector<Pos>& route, const std::size_t from, const Pos& at, const float maxYalms) -> long
+{
+    const auto flat2 = [](const Pos& a, const Pos& b) -> float
+    {
+        const float dx = a.x - b.x;
+        const float dz = a.z - b.z;
+        return dx * dx + dz * dz;
+    };
+    long  best  = -1;
+    float bestD = maxYalms * maxYalms;
+    for (std::size_t i = from; i < route.size(); ++i)
+    {
+        const float d = flat2(route[i], at);
+        if (d <= bestD)
+        {
+            bestD = d;
+            best  = static_cast<long>(i);
+        }
+    }
+    if (best < 0)
+    {
+        return -1;
+    }
+    const auto next = static_cast<std::size_t>(best) + 1;
+    if (next < route.size() && flat2(at, route[next]) < flat2(route[static_cast<std::size_t>(best)], route[next]))
+    {
+        return static_cast<long>(next);
+    }
+    return best;
 }
 
 // S415 R1. A party walk that stalled at a line takes one other line to the same zone per trip before it fails.

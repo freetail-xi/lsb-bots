@@ -454,6 +454,105 @@ inline auto missionFarmHardSayDue(std::string& last, const std::string_view mob)
     return true;
 }
 
+// S415 R2. The con cap alone still sent L10 bots into Palborough Mines for Bastok 1-3's fetiches. With
+// Onyx Quadav (lv 13-15, Tough) refused, the capped pick became an Amber Quadav (lv 3-10, Even Match or
+// easier). Every Amber Quadav spawns in a linking camp of two or three: a Young Quadav (WAR), an Amber
+// Quadav (BLM), often an Amethyst Quadav (WHM), at the same level in the same region. Pulling the Amber
+// pulled the camp, so a L10 WAR fought three Even Matches and died to "easy" mobs. Qu'Vho Deathhurler
+// (notorious, lv ~17, aggressive) roams the same tunnels, and the NM book was not read by this leg.
+// A capped farm leg now passes over a dropper that:
+//   - is above Even Match (TooHard, the S4142R cap);
+//   - stands within the NM book's reach of a spot where an NM hit or killed an unpartied bot (NmNear);
+//   - has a roaming camp member that would link (Links; linkBeside, TryLink's own test);
+//   - has an aggressive mob 3+ levels over the bot within 18 yalms (AggroNear; higherAggroNear).
+// Not capped (switch off, a party, a job/subjob/limit-break runner): Ok, nothing is read.
+enum class FarmSpotRisk : std::uint8_t
+{
+    Ok = 0,
+    TooHard,
+    NmNear,
+    Links,
+    AggroNear,
+};
+
+struct FarmSpotFacts
+{
+    bool         capped{};
+    std::uint8_t con{};
+    bool         nmNear{};
+    bool         linker{};
+    bool         higherAggro{};
+};
+
+inline auto missionFarmRisk(const FarmSpotFacts& f) -> FarmSpotRisk
+{
+    if (!f.capped)
+    {
+        return FarmSpotRisk::Ok;
+    }
+    if (!missionFarmConOk(true, f.con))
+    {
+        return FarmSpotRisk::TooHard;
+    }
+    if (f.nmNear)
+    {
+        return FarmSpotRisk::NmNear;
+    }
+    if (f.linker)
+    {
+        return FarmSpotRisk::Links;
+    }
+    if (f.higherAggro)
+    {
+        return FarmSpotRisk::AggroNear;
+    }
+    return FarmSpotRisk::Ok;
+}
+
+// What "mission farm too hard solo: <mob>" adds after the name. Empty for the con cap (the old line).
+inline constexpr auto farmSpotRiskNote(const FarmSpotRisk risk) -> const char*
+{
+    switch (risk)
+    {
+        case FarmSpotRisk::NmNear: return " (NM near)";
+        case FarmSpotRisk::Links: return " (links)";
+        case FarmSpotRisk::AggroNear: return " (aggro near)";
+        case FarmSpotRisk::Ok:
+        case FarmSpotRisk::TooHard: break;
+    }
+    return "";
+}
+
+// S415 R2. A nation-mission battlefield an unpartied bot would enter alone. Save the Children (San d'Oria 1-3,
+// Ghelsba Outpost) is Fodderchief Vokdek lv 8, Sureshot Snatgat lv 6 and Strongarm Zodvad lv 6 at once:
+// unpartied L6-10 bots entered with minPlayers 1 and died. Refused with the switch on, unpartied, not a job,
+// subjob, or limit-break runner (their fights have their own rules), below the circle's solo floor.
+// floor 0: no floor. Off: never refused (the entry before this round).
+inline auto soloBattlefieldRefused(const bool safe, const bool party, const bool runner, const int level, const int floor) -> bool
+{
+    return safe && !party && !runner && floor > 0 && level < floor;
+}
+
+// The solo floor per nation battlefield, by the arena's battlefield id and zone. A level the fight is
+// Too Weak to Easy Prey at, so one bot survives three adds; a fight built for a party of its cap is
+// party-only below 75. Unknown circles (the job, subjob and limit-break rows) have no floor.
+inline constexpr auto soloBattlefieldFloor(const std::uint16_t bcnmId, const std::uint16_t zone) -> int
+{
+    if (bcnmId == 32 && zone == 140) // save the children, Ghelsba Outpost (enemies lv 6-8)
+    {
+        return 15;
+    }
+    if ((bcnmId == 0 && zone == 139) || (bcnmId == 64 && zone == 144) || (bcnmId == 96 && zone == 146)) // rank 2 Horlais / Waughroon / Balgas
+    {
+        return 40;
+    }
+    if ((bcnmId == 512 && zone == 206) || (bcnmId == 160 && zone == 165)) // rank 5 Qu'Bia, the Shadow Lord
+    {
+        return 75;
+    }
+    return 0;
+}
+
 // Camp and spot lists. Off: a death-book name still counts as prey. On: it does not.
 inline auto campPreyCounts(const bool safe, const bool avoided) -> bool
 {

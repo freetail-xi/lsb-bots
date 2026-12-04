@@ -201,6 +201,52 @@ auto main() -> int
     check(!bots::stallRetryOk(false, false, true), "not a party walk (shop and citizen use anotherExit)");
     check(!bots::stallRetryOk(true, false, false), "no other line: the walk fails as before");
 
+    // S415 R2: a far None is judged again near the line; the far walk's own route.
+    check(bots::noStandResnap(true, true, true, 55.0f, 60.0f), "a None judged far is judged again within 60");
+    check(!bots::noStandResnap(true, true, true, 500.0f, 60.0f), "not from 500 yalms");
+    check(!bots::noStandResnap(true, true, false, 30.0f, 60.0f), "a None judged near is final");
+    check(!bots::noStandResnap(false, true, true, 30.0f, 60.0f), "a stand is standResnap's");
+    check(!bots::noStandResnap(true, false, true, 30.0f, 60.0f), "another line's None is not this one");
+    {
+        using bots::FarRoute;
+        check(bots::farRouteKind(true, false, false, false, false, false) == FarRoute::Full, "forward reached the line");
+        check(bots::farRouteKind(true, true, true, false, false, false) == FarRoute::Reverse, "forward partial, reverse reached the bot");
+        check(bots::farRouteKind(false, false, true, false, false, false) == FarRoute::Reverse, "no forward path, reverse reached the bot");
+        check(bots::farRouteKind(true, true, true, true, true, false) == FarRoute::Joined, "both partial, the ends joined");
+        check(bots::farRouteKind(true, true, true, true, true, true) == FarRoute::Partial, "nothing joined: the forward partial");
+        check(bots::farRouteKind(true, true, false, false, false, false) == FarRoute::Partial, "no reverse: the forward partial");
+        check(bots::farRouteKind(false, false, false, false, false, false) == FarRoute::None, "no path at all");
+        check(std::string(bots::farRouteLabel(FarRoute::Joined)) == "joined", "route label");
+
+        struct P
+        {
+            float x{};
+            float y{};
+            float z{};
+            auto operator==(const P&) const -> bool = default;
+        };
+        const std::vector<P> fwd{ { 10, 0, 0 }, { 20, 0, 0 } };
+        const std::vector<P> mid{ { 30, 0, 5 }, { 40, 0, 5 } };
+        const std::vector<P> rev{ { 90, 0, 0 }, { 60, 0, 0 }, { 45, 0, 5 } }; // from the goal (100) back toward the bot
+        const P              goal{ 100, 0, 0 };
+        check(bots::farRoutePoints(FarRoute::Full, fwd, mid, rev, goal) == fwd, "full: the forward path");
+        check(bots::farRoutePoints(FarRoute::Partial, fwd, mid, rev, goal) == fwd, "partial: the forward path");
+        check(bots::farRoutePoints(FarRoute::None, fwd, mid, rev, goal).empty(), "none: no route");
+        const std::vector<P> back{ { 45, 0, 5 }, { 60, 0, 0 }, { 90, 0, 0 }, { 100, 0, 0 } };
+        check(bots::farRoutePoints(FarRoute::Reverse, fwd, mid, rev, goal) == back, "reverse: walked backwards, goal last");
+        const std::vector<P> joined{ { 10, 0, 0 }, { 20, 0, 0 }, { 30, 0, 5 }, { 40, 0, 5 }, { 45, 0, 5 }, { 60, 0, 0 }, { 90, 0, 0 }, { 100, 0, 0 } };
+        check(bots::farRoutePoints(FarRoute::Joined, fwd, mid, rev, goal) == joined, "joined: forward, middle, reverse backwards, goal");
+
+        const std::vector<P> route{ { 0, 0, 0 }, { 10, 0, 0 }, { 20, 0, 0 }, { 30, 0, 0 } };
+        check(bots::farRouteResume(route, 0, P{ 0, 0, 1 }, 30.0f) == 0, "beside the first point: that point");
+        check(bots::farRouteResume(route, 0, P{ 14, 0, 1 }, 30.0f) == 2, "between 1 and 2, nearer 2's side: on to 2");
+        check(bots::farRouteResume(route, 0, P{ 11, 0, 0 }, 30.0f) == 2, "just past 1: on to 2");
+        check(bots::farRouteResume(route, 0, P{ 9, 0, 0 }, 30.0f) == 1, "short of 1: to 1");
+        check(bots::farRouteResume(route, 2, P{ 0, 0, 0 }, 30.0f) == 2, "never behind the current leg");
+        check(bots::farRouteResume(route, 0, P{ 15, 0, 80 }, 30.0f) == -1, "off the route: plan again");
+        check(bots::farRouteResume(route, 0, P{ 31, 0, 0 }, 30.0f) == 3, "at the end: the last point");
+    }
+
     if (gFailed != 0)
     {
         std::cerr << gFailed << " failed, " << gPassed << " passed\n";

@@ -701,6 +701,47 @@ int main()
         }
     }
 
+    // S415 R2: the capped mission farm leg passes over a linking camp, an NM's beat, or a higher aggro beside it;
+    // an unpartied nation-mission battlefield needs its solo floor.
+    {
+        using bots::FarmSpotFacts;
+        using bots::FarmSpotRisk;
+        using bots::missionFarmRisk;
+        using bots::SoloCon;
+        const auto even = static_cast<std::uint8_t>(SoloCon::EvenMatch);
+        const auto weak = static_cast<std::uint8_t>(SoloCon::TooWeak);
+        const auto tough = static_cast<std::uint8_t>(SoloCon::Tough);
+        bool ok = missionFarmRisk(FarmSpotFacts{ true, even, false, false, false }) == FarmSpotRisk::Ok;
+        ok = ok && missionFarmRisk(FarmSpotFacts{ true, tough, false, false, false }) == FarmSpotRisk::TooHard; // Onyx at L10
+        ok = ok && missionFarmRisk(FarmSpotFacts{ true, even, false, true, false }) == FarmSpotRisk::Links;    // Amber in its camp
+        ok = ok && missionFarmRisk(FarmSpotFacts{ true, weak, false, true, false }) == FarmSpotRisk::Links;    // even a Too Weak camp
+        ok = ok && missionFarmRisk(FarmSpotFacts{ true, even, true, true, false }) == FarmSpotRisk::NmNear;    // Qu'Vho's beat first
+        ok = ok && missionFarmRisk(FarmSpotFacts{ true, even, false, false, true }) == FarmSpotRisk::AggroNear;
+        ok = ok && missionFarmRisk(FarmSpotFacts{ true, tough, true, true, true }) == FarmSpotRisk::TooHard;   // the con cap is read first
+        ok = ok && missionFarmRisk(FarmSpotFacts{ false, tough, true, true, true }) == FarmSpotRisk::Ok;       // not capped: as before
+        ok = ok && std::string(bots::farmSpotRiskNote(FarmSpotRisk::TooHard)).empty();
+        ok = ok && std::string(bots::farmSpotRiskNote(FarmSpotRisk::Links)) == " (links)";
+        ok = ok && std::string(bots::farmSpotRiskNote(FarmSpotRisk::NmNear)) == " (NM near)";
+        ok = ok && std::string(bots::farmSpotRiskNote(FarmSpotRisk::AggroNear)) == " (aggro near)";
+        using bots::soloBattlefieldFloor;
+        using bots::soloBattlefieldRefused;
+        ok = ok && soloBattlefieldFloor(32, 140) == 15; // save the children
+        ok = ok && soloBattlefieldFloor(64, 144) == 40 && soloBattlefieldFloor(0, 139) == 40 && soloBattlefieldFloor(96, 146) == 40;
+        ok = ok && soloBattlefieldFloor(160, 165) == 75 && soloBattlefieldFloor(512, 206) == 75;
+        ok = ok && soloBattlefieldFloor(32, 139) == 0; // another arena's id 32 is not Ghelsba's
+        ok = ok && soloBattlefieldRefused(true, false, false, 9, 15);
+        ok = ok && !soloBattlefieldRefused(true, false, false, 15, 15); // at the floor
+        ok = ok && !soloBattlefieldRefused(false, false, false, 9, 15); // switch off
+        ok = ok && !soloBattlefieldRefused(true, true, false, 9, 15);   // a party
+        ok = ok && !soloBattlefieldRefused(true, false, true, 9, 15);   // a job, subjob or limit-break runner
+        ok = ok && !soloBattlefieldRefused(true, false, false, 9, 0);   // no floor
+        if (!ok)
+        {
+            fail("mission farm risk / battlefield floor");
+            ++failed;
+        }
+    }
+
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";

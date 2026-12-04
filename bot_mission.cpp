@@ -3318,6 +3318,21 @@ auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         return false;
     }
+    // SAFE_SOLO_PICKS (S415 R2): an unpartied nation-mission bot does not walk into a battlefield below its solo
+    // floor (Save the Children: three orc NMs lv 6-8 at once). The step fails like a farm too hard solo: stopTrip
+    // and the 5/10/20/40-minute backoff, so the bot levels or joins a party and comes back.
+    if (const int floor = soloBattlefieldFloor(circle->bcnmId, circle->zone);
+        soloBattlefieldRefused(safeSoloPicksOn(), PChar->PParty != nullptr, trip.job || trip.subjob || trip.lb, static_cast<int>(PChar->GetMLevel()), floor))
+    {
+        static std::map<uint32, uint16> floorSaid;
+        if (const auto said = floorSaid.find(bot.charId); said == floorSaid.end() || said->second != circle->bcnmId + 1)
+        {
+            floorSaid[bot.charId] = static_cast<uint16>(circle->bcnmId + 1);
+            ShowInfoFmt("bots: {} mission battlefield too hard solo: {} (lv {} < {}, needs a party)", bot.name, circle->name, static_cast<int>(PChar->GetMLevel()), floor);
+        }
+        stopTrip(bot, tick, "battlefield too hard solo");
+        return true;
+    }
     if (lossesFull(bot, circle->bcnmId, tick))
     {
         if (bot.mission && bot.mission->lb && bot.lbStop.empty())
