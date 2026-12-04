@@ -283,7 +283,7 @@ inline constexpr auto noteDeathSource(const DeathSource source, const bool kille
 inline constexpr auto kSoloDeathFor = std::chrono::minutes(30);
 
 // Process-wide book. Tests build their own with a smaller cap.
-inline constexpr std::size_t kSoloDeathCap = 256;
+inline constexpr std::size_t kSoloDeathCap = 2048; // ~700 bots online: rows must outlive 30 min
 
 // How many names were folded and how many book walks a lookup did.
 // nameAvoided leaves both at 0 when this bot has no rows. One mob is one walk.
