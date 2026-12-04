@@ -122,13 +122,18 @@ struct Pull
 // By party leader.
 std::map<uint32, Pull> pulls;
 
-// PARTY_GATHER, by party leader: when the clock started, and the last k/N said.
+// PARTY_GATHER, by party leader: when the clock started, and the last k/N said. done: the gate
+// already let a pull through since this heading; later pulls at the camp do not wait.
+// Stamped at every heading even with the switch off (read only when on). noteCampHeading prunes.
 struct GatherClock
 {
     timer::time_point since{};
     GatherSaid        said;
     bool              lateSaid{};
+    bool              done{};
 };
+// A clock this old whose leader holds no pull is dropped at the next heading.
+constexpr auto kGatherClockStale = std::chrono::minutes(30);
 std::map<uint32, GatherClock> gatherClocks;
 
 // Members of this party standing in the camp zone within kGatherRange of the camp, alive. The leader counts.
@@ -2060,7 +2065,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 const int  need   = gatherNeed(size);
                 const int  here   = membersAtCamp(PChar, pull->zone, camp);
                 const auto waited = std::chrono::duration_cast<std::chrono::seconds>(tick - clock.since);
-                const auto step   = gatherStep(true, exempt, size, here, waited);
+                // Only the first pull after the heading waits: done is set once this lets one through.
+                const auto step   = gatherGate(true, clock.done, exempt, size, here, waited);
                 if (step == GatherStep::Wait)
                 {
                     if (gatherSayDue(clock.said, here, need))
@@ -2310,11 +2316,15 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
 
 void noteCampHeading(const uint32 leaderId, const timer::time_point tick)
 {
-    if (!partyGatherOn() || leaderId == 0)
+    if (leaderId == 0)
     {
         return;
     }
-    gatherClocks[leaderId] = GatherClock{ tick, GatherSaid{}, false };
+    // Stamped with the switch off too (only read when on), so turning it on mid-camp sees the real
+    // heading. A leader with no pull and a stale clock (party gone, camp broken) is dropped here.
+    std::erase_if(gatherClocks, [&](const auto& entry)
+                  { return entry.first != leaderId && !pulls.contains(entry.first) && tick - entry.second.since >= kGatherClockStale; });
+    gatherClocks[leaderId] = GatherClock{ tick, GatherSaid{}, false, false };
 }
 
 } // namespace bots

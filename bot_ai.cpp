@@ -4530,7 +4530,12 @@ struct RemoteCamp
     uint16 targets{};
 };
 
-auto bestRemoteCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex) -> std::optional<RemoteCamp>
+auto leavingMeetTown(const CCharEntity* PLeader) -> bool;
+
+// why (optional): PARTY_GATHER's reason for the camp returned, from the remote list. With the switch
+// on and the party leaving its meet town, a present-day remote camp beats a [S] one; only [S] fits:
+// it stays. Off: the ranking is 54082621's and why is Off.
+auto bestRemoteCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex, PastCampWhy* why = nullptr) -> std::optional<RemoteCamp>
 {
     tickprof::Span camp(tickprof::Part::Camp);
     if (!splitMode() || PLeader == nullptr || PLeader->loc.zone == nullptr)
@@ -4586,6 +4591,9 @@ auto bestRemoteCamp(CCharEntity* PLeader, const int level, const uint16 exceptIn
         const int going = remoteGoing(zone, PLeader->id);
         ranked.push_back(Ranked{ RemoteCamp{ Place{ zone, stood }, approach->hops, grow, index, row.lo, row.hi, spotId, targets }, going, score });
     }
+    const bool gather  = partyGatherOn();
+    const auto listWhy = preferPresentRows(gather, gather && leavingMeetTown(PLeader), ranked,
+                                           [](const Ranked& r) { return pastZone(r.camp.place.zone); });
     if (ranked.empty())
     {
         return std::nullopt;
@@ -4607,6 +4615,10 @@ auto bestRemoteCamp(CCharEntity* PLeader, const int level, const uint16 exceptIn
     if (ranked.size() >= 2 && ranked[1].going == ranked[0].going && ranked[1].score - ranked[0].score <= kRemoteHopWeight)
     {
         which = xirand::GetRandomNumber<std::size_t>(2);
+    }
+    if (why != nullptr)
+    {
+        *why = returnedCampWhy(listWhy, gather && pastZone(ranked[which].camp.place.zone));
     }
     return ranked[which].camp;
 }
@@ -4665,29 +4677,12 @@ auto leavingMeetTown(const CCharEntity* PLeader) -> bool
 }
 
 // Drops the [S] zones from a camp list when PARTY_GATHER is on, the party is leaving its meet
-// town, and a present-day camp is also on the list. zoneOf reads a row's zone. Off: untouched.
+// town, and a present-day camp is also on the list. zoneOf reads a row's zone. Off: untouched, Off.
 template <typename T, typename ZoneOf>
-void preferPresentCamps(const CCharEntity* PLeader, std::vector<T>& rows, ZoneOf zoneOf)
+auto preferPresentCamps(const CCharEntity* PLeader, std::vector<T>& rows, ZoneOf zoneOf) -> PastCampWhy
 {
-    auto& why = lastPastCampWhy();
-    why       = PastCampWhy::Off;
-    if (!partyGatherOn())
-    {
-        return;
-    }
-    int past = 0;
-    for (const auto& row : rows)
-    {
-        if (pastZone(zoneOf(row)))
-        {
-            ++past;
-        }
-    }
-    why = pastCampWhy(true, leavingMeetTown(PLeader), past, static_cast<int>(rows.size()) - past);
-    if (dropPastCamps(why))
-    {
-        std::erase_if(rows, [&](const T& row) { return pastZone(zoneOf(row)); });
-    }
+    const bool on = partyGatherOn();
+    return preferPresentRows(on, on && leavingMeetTown(PLeader), rows, [&](const T& row) { return pastZone(zoneOf(row)); });
 }
 
 auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Place>
@@ -4702,13 +4697,15 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Pla
             open.push_back(camp);
         }
     }
-    // PARTY_GATHER, leaving the meet town: a present-day camp beats a [S] one. Off: unchanged.
-    preferPresentCamps(PLeader, open, [](const Place& row) { return row.zone; });
+    auto& why = lastPastCampWhy();
+    why       = PastCampWhy::Off;
     const auto partyLevel = static_cast<int>(level);
     // One map never asks. Split: a local mob camp wins while its table row still covers the level.
+    // The coverage test reads the whole local list, before PARTY_GATHER drops any [S] camp.
     if (open.empty() || (splitMode() && !localRowCovers(open, partyLevel)))
     {
-        if (const auto remote = bestRemoteCamp(PLeader, partyLevel, kNoTable))
+        // PARTY_GATHER: the remote pick prefers a present-day camp too, and names its own reason.
+        if (const auto remote = bestRemoteCamp(PLeader, partyLevel, kNoTable, &why))
         {
             return remote->place;
         }
@@ -4717,6 +4714,10 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Pla
             return std::nullopt;
         }
     }
+    // PARTY_GATHER, leaving the meet town: a present-day camp beats a [S] one. Off: unchanged.
+    // Whatever camp inZone returns below comes from this list: present-day when [S] was dropped,
+    // [S] when only [S] fit, and the reason says the same.
+    why = preferPresentCamps(PLeader, open, [](const Place& row) { return row.zone; });
 
     const auto inZone = [&](const xi::ZoneId zone) -> std::optional<Place>
     {
@@ -5412,7 +5413,8 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
         cands.push_back(Cand{ pin, partiesCamping(zone, PLeader->id), grow, travel });
     }
     // Not in the list above: the zone is not loaded here. Used when no local row still covers the level.
-    const auto remote = splitMode() ? bestRemoteCamp(PLeader, level, exceptIndex) : std::nullopt;
+    auto       remoteWhy = PastCampWhy::Off;
+    const auto remote    = splitMode() ? bestRemoteCamp(PLeader, level, exceptIndex, &remoteWhy) : std::nullopt;
     const auto remotePin = [&]() -> std::optional<TablePin>
     {
         if (!remote)
@@ -5429,11 +5431,15 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
         return pin;
     };
     // PARTY_GATHER, leaving the meet town: a present-day row beats a [S] one. Off: unchanged.
-    preferPresentCamps(PLeader, cands, [](const Cand& cand) { return cand.pin.place.zone; });
+    // No local row: the remote pick applied the same preference and names its own reason.
+    auto& why = lastPastCampWhy();
+    why       = PastCampWhy::Off;
     if (cands.empty())
     {
+        why = remoteWhy;
         return remotePin();
     }
+    why = preferPresentCamps(PLeader, cands, [](const Cand& cand) { return cand.pin.place.zone; });
 
     std::ranges::stable_sort(cands, [](const Cand& a, const Cand& b)
                              {

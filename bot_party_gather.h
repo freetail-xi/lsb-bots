@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <vector>
 
 namespace bots
 {
@@ -50,6 +51,24 @@ inline auto gatherStep(const bool on, const bool exempt, const int partySize, co
         return GatherStep::Late;
     }
     return GatherStep::Wait;
+}
+
+// The gate holds only the first pull after a heading ("heading to camp", "heads to a new camp", or
+// a wipe's "heading back"; each clears done). Once it lets a pull through (enough at camp, Late, or
+// exempt), done is set and later pulls at that camp do not wait: a member dying mid-camp does not
+// stall the party. Off: Pull, done untouched.
+inline auto gatherGate(const bool on, bool& done, const bool exempt, const int partySize, const int atCamp, const std::chrono::seconds waited) -> GatherStep
+{
+    if (!on || done)
+    {
+        return GatherStep::Pull;
+    }
+    const auto step = gatherStep(true, exempt, partySize, atCamp, waited);
+    if (step != GatherStep::Wait)
+    {
+        done = true;
+    }
+    return step;
 }
 
 // "waits for the party (k/N at camp)" once per change of k or N. A fresh clock starts at -1/-1.
@@ -105,6 +124,46 @@ inline auto pastCampWhy(const bool on, const bool atMeetTown, const int pastCamp
 inline auto dropPastCamps(const PastCampWhy why) -> bool
 {
     return why == PastCampWhy::PresentFits;
+}
+
+// One candidate list (the local camps, or the remote ones): drops its [S] rows when pastCampWhy
+// says so and returns that reason. isPast reads a row. Off: the list is untouched.
+template <typename T, typename IsPast>
+auto preferPresentRows(const bool on, const bool atMeetTown, std::vector<T>& rows, IsPast isPast) -> PastCampWhy
+{
+    if (!on)
+    {
+        return PastCampWhy::Off;
+    }
+    int past = 0;
+    for (const auto& row : rows)
+    {
+        if (isPast(row))
+        {
+            ++past;
+        }
+    }
+    const auto why = pastCampWhy(true, atMeetTown, past, static_cast<int>(rows.size()) - past);
+    if (dropPastCamps(why))
+    {
+        std::erase_if(rows, [&](const T& row) { return isPast(row); });
+    }
+    return why;
+}
+
+// The reason logged for the camp a pick returned, from the reason of the list it came from.
+// A silent list reason (Off, NotMeetTown) stays silent. A returned [S] camp is "only [S] camps fit".
+inline auto returnedCampWhy(const PastCampWhy listWhy, const bool returnedPast) -> PastCampWhy
+{
+    if (listWhy == PastCampWhy::Off || listWhy == PastCampWhy::NotMeetTown)
+    {
+        return listWhy;
+    }
+    if (returnedPast)
+    {
+        return PastCampWhy::OnlyPast;
+    }
+    return listWhy == PastCampWhy::PresentFits ? PastCampWhy::PresentFits : PastCampWhy::NoPast;
 }
 
 inline constexpr auto pastCampText(const PastCampWhy why) -> const char*
