@@ -117,16 +117,64 @@ int main()
         check(!any, "5 voyage", "deck wait is progress");
     }
 
-    // 6. A fight, a shop trip, or a cutscene between two visits is not time waiting on the route.
+    // 6. A fight, a shop trip, or a slow think between two visits does not restart the wait.
+    //    a2a7dc7 restarted it after a 60 s gap, so a bot visited every 90 s never travelled
+    //    (sync41.4: 48 travels from 424 waiting bots in an hour). The clock is wall time since
+    //    the assignment, and a bot visited every 90 s travels at ten minutes.
     {
         bots::MeetHopClock clock;
-        bool last = false;
-        waitNoHop(clock, 1'000, 1'000 + 500, 1, last);
-        const std::int64_t back = 1'000 + 500 + bots::kMeetGapSec; // away a full gap
-        bool       after = true;
-        const bool early = waitNoHop(clock, back, back + bots::kMeetNoHopSec - 1, 1, after);
-        const bool due   = bots::meetNoHopDue(clock, back + bots::kMeetNoHopSec, false);
-        check(!last && !early && !after && due, "6 gap", "the wait starts again after a gap");
+        bots::meetClockStart(clock, 1'000);
+        bool       before = true;
+        bool       early  = false;
+        for (std::int64_t t = 1'090; t < 1'000 + bots::kMeetNoHopSec; t += 90)
+        {
+            const bool due = bots::meetNoHopDue(clock, t, false);
+            early          = early || due;
+            before         = due;
+        }
+        // 1'090 + 6 * 90 = 1'630 is the first visit at or past ten minutes.
+        const bool due = bots::meetNoHopDue(clock, 1'630, false);
+        // A full gap away (a fight) and back is still the same wait.
+        bots::MeetHopClock gap;
+        bots::meetClockStart(gap, 2'000);
+        (void)bots::meetNoHopDue(gap, 2'010, false);
+        const bool afterGap = bots::meetNoHopDue(gap, 2'000 + bots::kMeetNoHopSec, false);
+        check(!early && !before && due && afterGap, "6 gap", "visits 90 s apart: travel() at the first visit past 600 s; a gap does not restart");
+    }
+
+    // 6b. The clock runs from the assignment, not from the first visit. A bot whose first visit is
+    //     already ten minutes after the assignment (a shop trip owned it) travels on that visit.
+    {
+        bots::MeetHopClock clock;
+        bots::meetClockStart(clock, 5'000);
+        const bool late = bots::meetNoHopDue(clock, 5'000 + bots::kMeetNoHopSec, false);
+        bots::MeetHopClock fresh; // no start (the row a2a7dc7 left at {}): the first visit starts it
+        const bool first = !bots::meetNoHopDue(fresh, 9'000, false) && bots::meetNoHopDue(fresh, 9'000 + bots::kMeetNoHopSec, false);
+        check(late && first, "6b assignment", "the wait counts from the assignment");
+    }
+
+    // 6c. Three minutes with the reason "search queue" travels. Visits 90 s apart still count.
+    //     Another reason, or walking, stops the count; a new queue wait starts again.
+    {
+        bots::MeetHopClock clock;
+        bots::meetClockStart(clock, 1'000);
+        const bool q0   = !bots::meetQueueDue(clock, 1'000, true);
+        const bool q90  = !bots::meetQueueDue(clock, 1'090, true);
+        const bool q179 = !bots::meetQueueDue(clock, 1'179, true);
+        const bool q180 = bots::meetQueueDue(clock, 1'000 + bots::kMeetQueueSec, true);
+
+        bots::MeetHopClock served;
+        (void)bots::meetQueueDue(served, 1'000, true);
+        const bool left  = !bots::meetQueueDue(served, 1'100, false); // got a slot: "route search"
+        const bool again = !bots::meetQueueDue(served, 1'200, true) && !bots::meetQueueDue(served, 1'379, true) &&
+                           bots::meetQueueDue(served, 1'380, true);
+        // The queue clock does not move the no-hop clock.
+        bots::MeetHopClock both;
+        bots::meetClockStart(both, 1'000);
+        (void)bots::meetQueueDue(both, 1'000, true);
+        (void)bots::meetQueueDue(both, 1'100, false);
+        const bool noHopKept = bots::meetNoHopDue(both, 1'000 + bots::kMeetNoHopSec, false);
+        check(q0 && q90 && q179 && q180 && left && again && noHopKept, "6c search queue", "three minutes in the queue travel()s; leaving the queue resets only that count");
     }
 
     // 7. The waiting line says why. 293e5c8 reused "meet waiting: search queue" as a refusal reason;

@@ -4,6 +4,7 @@
 #include "bot_solo_pick.h"
 
 #include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <string>
 
@@ -465,6 +466,59 @@ int main()
         if (!nameAvoided(goblin, 5, "Goblin_Thug", "Goblin Thug") || nameAvoided(goblin, 5, "Onyx Quadav", "Onyx_Quadav"))
         {
             fail("killer-only booking wrong");
+            ++failed;
+        }
+    }
+
+    // The engage-point guard (S414R). sync41.4 logged "engages Onyx Quadav (lv 14, Tough) pick" for
+    // L10 bots: a focus that no capped picker chose (a party's +1/+3 pick the party breaking left in
+    // place) reached the fight. On, unpartied, unordered, the bot's own focus, not yet on the bot:
+    // Tough and above are refused, Even Match and below are not.
+    {
+        const auto con = [](const SoloCon c) { return static_cast<std::uint8_t>(c); };
+        bots::ToughPickFacts pick;
+        pick.safe  = true;
+        pick.focus = true;
+        bool ok    = true;
+        for (const auto c : { SoloCon::TooWeak, SoloCon::IncrediblyEasyPrey, SoloCon::EasyPrey, SoloCon::DecentChallenge, SoloCon::EvenMatch })
+        {
+            pick.con = con(c);
+            ok       = ok && !bots::refuseToughPick(pick);
+        }
+        for (const auto c : { SoloCon::Tough, SoloCon::VeryTough, SoloCon::IncrediblyTough })
+        {
+            pick.con = con(c);
+            ok       = ok && bots::refuseToughPick(pick);
+        }
+        // Each exemption alone keeps an Incredibly Tough fight (Genienne's Old Quadav).
+        pick.con       = con(SoloCon::IncrediblyTough);
+        const auto off = [&](bool bots::ToughPickFacts::*field, const bool value)
+        {
+            auto f   = pick;
+            f.*field = value;
+            return !bots::refuseToughPick(f);
+        };
+        ok = ok && off(&bots::ToughPickFacts::safe, false) && off(&bots::ToughPickFacts::party, true) && off(&bots::ToughPickFacts::ordered, true) &&
+             off(&bots::ToughPickFacts::focus, false) && off(&bots::ToughPickFacts::onBot, true) && off(&bots::ToughPickFacts::helping, true) &&
+             off(&bots::ToughPickFacts::scripted, true) && off(&bots::ToughPickFacts::company, true) && off(&bots::ToughPickFacts::farm, true);
+        // The switch off refuses nothing, at any con, with any facts: a2a7dc7 had no guard.
+        auto offAll = pick;
+        offAll.safe = false;
+        for (std::uint8_t c = 0; c <= con(SoloCon::IncrediblyTough); ++c)
+        {
+            offAll.con = c;
+            ok         = ok && !bots::refuseToughPick(offAll);
+        }
+        // The guard and the pick gate agree on the line: what preyPickOk lets an unpartied hunt take,
+        // the guard keeps, and what it refuses, the guard refuses.
+        for (std::uint8_t c = 0; c <= con(SoloCon::IncrediblyTough); ++c)
+        {
+            pick.con = c;
+            ok       = ok && (bots::refuseToughPick(pick) == !preyPickOk(true, false, false, c, false, false));
+        }
+        if (!ok)
+        {
+            fail("engage guard decision wrong");
             ++failed;
         }
     }

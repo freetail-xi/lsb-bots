@@ -14401,7 +14401,7 @@ struct MeetGiveUp
     uint8             fails{};
     timer::time_point until{};
     bool              startLogged{}; // one "meet walk starts" per assignment
-    MeetHopClock      noHop{};       // MEET_FIX: time with no hop list in hand. Ten minutes travel()s.
+    MeetHopClock      noHop{};       // MEET_FIX: wall time with no hop list in hand (ten minutes travel()s), and in the search queue (three)
     const char*       waitWhy{};     // MEET_FIX: the "meet waiting:" reason already logged; a literal
 };
 
@@ -14447,6 +14447,11 @@ void setPartyMeet(Bot& bot, const Place& spot)
     give.startLogged = false;
     give.noHop       = {};
     give.waitWhy     = nullptr;
+    // MEET_FIX: the no-hop clock runs from the assignment, not from the first visit to the walk.
+    if (meetFixOn())
+    {
+        meetClockStart(give.noHop, static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(timer::now().time_since_epoch()).count()));
+    }
     if (auto* PChar = bot.entity())
     {
         ShowInfoFmt("bots: {} heads to {} to form a party (level {})", bot.name, campZoneText(PChar, spot.zone), static_cast<int>(PChar->GetMLevel()));
@@ -18344,7 +18349,8 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     {
         ShowInfoFmt("bots: {} meet travels: {}", bot.name, why);
         give.fails = 0;
-        give.noHop = {}; // a travel() that does not land waits another ten minutes, not one think
+        // A travel() that does not land waits another ten minutes, not one think.
+        meetClockStart(give.noHop, static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(tick.time_since_epoch()).count()));
         endRoute(bot.charId);
         travel(PChar, spot.zone, spot.pos, "party");
     };
@@ -18380,8 +18386,9 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
             ShowInfoFmt("bots: {} meet waiting: {}", bot.name, why);
         }
         // No pass for the ship: travel() would be the teleport onto the other continent that 225ec8d avoids.
-        const auto nowSec = std::chrono::duration_cast<std::chrono::seconds>(tick.time_since_epoch()).count();
-        if (meetNoHopDue(give.noHop, static_cast<std::int64_t>(nowSec), stepping || deck))
+        const auto nowSec  = static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(tick.time_since_epoch()).count());
+        const bool queueAt = meetQueueDue(give.noHop, nowSec, why != nullptr && std::string_view(why) == "search queue");
+        if (meetNoHopDue(give.noHop, nowSec, stepping || deck))
         {
             if (shipBlock)
             {
@@ -18391,6 +18398,13 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
                 return false;
             }
             meetTravel("no hop in 10 minutes");
+            return true;
+        }
+        // Three minutes with no plan slot. A ship-blocked pair waits for the ten-minute park above:
+        // travel() there is the teleport across the sea.
+        if (queueAt && !shipBlock)
+        {
+            meetTravel("search queue");
             return true;
         }
         return false;
@@ -19223,6 +19237,41 @@ auto fleeOvermatch(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleE
     {
         ShowInfoFmt("bots: {} flees {} (lv {}, gap {})", bot.name, prettyName(worst->getName()), worst->GetMLevel(), gap);
     }
+    return true;
+}
+
+// SAFE_SOLO_PICKS: the last check before an unpartied bot's own focus becomes the fight (and the
+// SOLO_LOG "engages" line). refuseToughPick holds the rule. The con is the engage line's own:
+// CheckMob(bot level, mob). A refused mob is skipped by the hunt for kPreySkipFor, so the next
+// look takes another instead of the same one every 8-25 s. Off: false before anything is read.
+auto dropToughPick(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const bool helping, const timer::time_point tick) -> bool
+{
+    if (!safeSoloPicksOn() || PChar == nullptr || PTarget == nullptr || PTarget->objtype != TYPE_MOB)
+    {
+        return false;
+    }
+    auto*          PMob = static_cast<CMobEntity*>(PTarget);
+    const auto*    PHit = PMob->GetBattleTarget();
+    ToughPickFacts facts;
+    facts.safe     = true;
+    facts.party    = PChar->PParty != nullptr;
+    facts.ordered  = orderedThisMob(bot.orderedFocus, PMob->id);
+    facts.focus    = bot.focusTarget == PMob->id;
+    facts.onBot    = PHit != nullptr && (PHit == PChar || (PChar->PPet != nullptr && PHit == PChar->PPet));
+    facts.helping  = helping;
+    facts.scripted = bot.mission.has_value() || bot.hourglass.has_value() || PChar->PBattlefield != nullptr;
+    facts.company  = bot.withPlayer || bot.playerFollowParty != 0;
+    facts.farm     = bot.activity == Activity::Farm;
+    const auto diff = charutils::CheckMob(PChar->GetMLevel(), PMob);
+    facts.con       = static_cast<uint8>(diff);
+    if (!refuseToughPick(facts))
+    {
+        return false;
+    }
+    const auto name = prettyName(PMob->getName());
+    ShowInfoFmt("bots: {} skips {} ({}, safe picks)", bot.name, name, conLabel(diff));
+    rememberPreySkip(PChar->id, PMob->id, name, tick);
+    bot.nextHunt = tick;
     return true;
 }
 
@@ -21940,6 +21989,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     if (PTarget != nullptr && dropStuckPrey(bot, PChar, PTarget, tick))
     {
         // Leave the fight too: an engage left on the skipped mob would pull the next walk back to it.
+        if (PChar->PAI != nullptr && PChar->PAI->IsEngaged() && PChar->GetBattleTarget() == PTarget)
+        {
+            sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
+        }
+        bot.focusTarget = 0;
+        PTarget         = nullptr;
+    }
+    // SAFE_SOLO_PICKS: an unpartied, unordered focus at Tough or above is refused here, before the
+    // engage line, whichever path set it. A focus a party chose and the party breaking left in place
+    // reached this fight with no cap at all.
+    if (PTarget != nullptr && dropToughPick(bot, PChar, PTarget, helping, tick))
+    {
         if (PChar->PAI != nullptr && PChar->PAI->IsEngaged() && PChar->GetBattleTarget() == PTarget)
         {
             sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);

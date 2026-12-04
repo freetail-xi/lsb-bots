@@ -159,6 +159,40 @@ inline auto preyPickOk(const bool safe, const bool party, const bool orderedThis
     return soloConAllowed(con, false, false);
 }
 
+// The last check before an unpartied bot starts a fight on its own focus (think, just before
+// the SOLO_LOG "engages" line). Every picker is capped already; this catches a focus that
+// reached the fight without one: a focus chosen while the bot was still in a party (+1, or +3
+// for a party of three) that the party breaking left in place, or any picker a later change adds.
+// Same con as the engage line: CheckMob(bot level, mob).
+// Not refused: the switch off (a2a7dc7), a party, an attack order for this mob, a mob that is
+// not the focus (combatTarget's self-defence pick), a mob already on the bot or its pet
+// (refusing that fight does not stop it; fleeOvermatch is the answer), a call for help or a hunt
+// help (a real player's mob), a mission, hourglass, or battlefield fight, a real player's company,
+// and the farm, which keeps the window it walked in on (runFarm: capping that fight alone walks
+// the bot to a Tough spawn and then stops the trip as "no mob").
+struct ToughPickFacts
+{
+    bool         safe{};
+    bool         party{};
+    bool         ordered{};
+    bool         focus{};    // the target is bot.focusTarget
+    bool         onBot{};    // the mob's battle target is this bot or its pet
+    bool         helping{};  // call for help, or hunt help
+    bool         scripted{}; // mission, hourglass, battlefield
+    bool         company{};  // with a real player
+    bool         farm{};     // Activity::Farm
+    std::uint8_t con{};
+};
+
+inline auto refuseToughPick(const ToughPickFacts& f) -> bool
+{
+    if (!f.safe || f.party || f.ordered || !f.focus || f.onBot || f.helping || f.scripted || f.company || f.farm)
+    {
+        return false;
+    }
+    return f.con >= static_cast<std::uint8_t>(SoloCon::Tough);
+}
+
 // Camp and spot lists. Off: a death-book name still counts as prey. On: it does not.
 inline auto campPreyCounts(const bool safe, const bool avoided) -> bool
 {

@@ -24,9 +24,9 @@ inline constexpr int kPartyMeetFails = 3;
 // The module never refuses a meet on its own clock; this is the only clock, and it moves the bot.
 inline constexpr std::int64_t kMeetNoHopSec = 10 * 60;
 
-// A gap this long between two visits to the walk (a fight, a shop trip, a cutscene) is not
-// time spent waiting on the route. The no-hop clock starts again.
-inline constexpr std::int64_t kMeetGapSec = 60;
+// MEET_FIX: this long with the reason still "search queue" (the search never got a plan slot),
+// and the meet travel()s. The owner wants the bot out of town; the instant move is acceptable.
+inline constexpr std::int64_t kMeetQueueSec = 3 * 60;
 
 // One failed party walk (routeToZone returned Failed) under MOVE_PARTY.
 enum class MeetFail : std::uint8_t
@@ -53,25 +53,50 @@ inline auto decideMeetFail(const bool meetFix, const bool hopDeny, const int fai
 }
 
 // No-hop clock for one meet assignment. `progress` is a hop list in hand or a voyage under way.
-// Any search (first, or a re-search mid-walk) only counts from the last progress, and it is
-// never refused: the answer is true when the meet should travel() instead of standing.
+// Wall time since the assignment (meetClockStart) or the last progress. A gap between two visits
+// (a fight, a shop trip, a slow think) does not restart it: a2a7dc7 restarted it after 60 s, and
+// a bot that was away that long between visits never reached ten minutes. Any search is never
+// refused: the answer is true when the meet should travel() instead of standing.
 struct MeetHopClock
 {
-    std::int64_t since{}; // last progress, or when the wait started; 0 is not running
-    std::int64_t seen{};  // last visit
+    std::int64_t since{};  // last progress, or when the meet was assigned; 0 is not running
+    std::int64_t queued{}; // when the reason became "search queue"; 0 is not in the queue
 };
+
+// The assignment starts the clock, before the first visit.
+inline void meetClockStart(MeetHopClock& clock, const std::int64_t nowSec)
+{
+    clock       = {};
+    clock.since = nowSec > 0 ? nowSec : 1;
+}
 
 inline auto meetNoHopDue(MeetHopClock& clock, const std::int64_t nowSec, const bool progress) -> bool
 {
     const std::int64_t now = nowSec > 0 ? nowSec : 1;
-    const bool         gap = clock.seen <= 0 || now < clock.seen || now - clock.seen >= kMeetGapSec;
-    clock.seen             = now;
-    if (progress || gap || clock.since <= 0 || now < clock.since)
+    if (progress || clock.since <= 0 || now < clock.since)
     {
         clock.since = now;
         return false;
     }
     return now - clock.since >= kMeetNoHopSec;
+}
+
+// True once the reason has been "search queue" for kMeetQueueSec of wall time. Any other reason,
+// or none (walking, riding), stops that count; a gap between visits does not.
+inline auto meetQueueDue(MeetHopClock& clock, const std::int64_t nowSec, const bool inQueue) -> bool
+{
+    const std::int64_t now = nowSec > 0 ? nowSec : 1;
+    if (!inQueue)
+    {
+        clock.queued = 0;
+        return false;
+    }
+    if (clock.queued <= 0 || now < clock.queued)
+    {
+        clock.queued = now;
+        return false;
+    }
+    return now - clock.queued >= kMeetQueueSec;
 }
 
 // Why a meet is not walking yet. Logged once per change as "meet waiting: <reason>".
