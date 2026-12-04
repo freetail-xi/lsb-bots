@@ -11552,6 +11552,7 @@ void kickFromParty(Bot& bot, PacketSystem& packets, const CCharEntity* PVictim)
 }
 
 // Lowest level bot who is not the leader. On a tie, the one furthest down the member list, who joined last.
+// The lowest level pool bot that is not the leader; the newest seat breaks a tie. The make-room lines say "lowest level".
 auto spareBot(CCharEntity* PChar) -> CCharEntity*
 {
     if (PChar == nullptr || PChar->PParty == nullptr)
@@ -20617,7 +20618,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     kickFromParty(bot, packets, PDrop);
                     if (PAsk != nullptr)
                     {
-                        ShowInfoFmt("bots: {} makes room for {}", bot.name, PAsk->getName());
+                        ShowInfoFmt("bots: {} makes room for {}: {} leaves (lowest level)", bot.name, PAsk->getName(), PDrop->getName());
                     }
                 }
             }
@@ -20668,7 +20669,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 kickFromParty(bot, packets, PDrop);
                 jpHoldRoom(bot.charId, name);
-                ShowInfoFmt("bots: {} makes room for {}", bot.name, name);
+                ShowInfoFmt("bots: {} makes room for {}: {} leaves (lowest level)", bot.name, name, PDrop->getName());
                 ShowInfoFmt("bots: jp {} waits for a slot ({})", name, bot.name);
             }
             else
@@ -20705,7 +20706,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 kickFromParty(bot, packets, PDrop);
                 haremHoldRoom(bot.charId, name);
-                ShowInfoFmt("bots: {} makes room for {}", bot.name, name);
+                ShowInfoFmt("bots: {} makes room for {}: {} leaves (lowest level)", bot.name, name, PDrop->getName());
                 ShowInfoFmt("bots: harem {} waits for a slot ({})", name, bot.name);
             }
             else
@@ -21688,8 +21689,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
         // A citizen trip is exempt too, or routeToZone never advances through an empty field.
         // A starter walk is exempt for the same reason. Inside the goal zone the route is already finished, so toStarter counts.
+        // So is every party walk (pfollow, recruit, camp, the meet): standIdle's Clear() froze a member mid-route in an
+        // empty field with no stuck, no-progress, or fallback line, because routeToZone never ran to arm the clock.
         if (ownMove && !virtueBack && !active && !keyGather && !holdGather && !bot.partyMeet && !haremHunt && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
-            bot.bagSeek == 0 && !citizenTripActive(bot.charId) && !bot.toStarter && !routeNamed(bot.charId, "starter") &&
+            bot.bagSeek == 0 && !citizenTripActive(bot.charId) && !bot.toStarter && !partyRouteOn(bot.charId) &&
             !walkFight && !partyFight(PChar, PTarget) && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
         {
             if (bot.shop && onShopTrip(bot, packets, PChar, tick))

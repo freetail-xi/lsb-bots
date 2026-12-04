@@ -99,6 +99,13 @@ xi.settings.bots =
     CAMP_SPOTS           = false,
     PARTY_LEVEL_SPREAD   = 3,  -- Levels. Every member stays within this of the leader's level when the party started (highest minus lowest at most twice this). Invites use it
     PARTY_RECRUIT_MINUTES = 20, -- A party still short of 6 after this long disbands, and that leader waits this long before starting another. 0 never disbands
+    -- When a leader fills seats: the camp zone, then one zone line, then two, then farther.
+    -- No route, or an on-foot walk over MOVE_HOP_MINUTES, is never invited. Inside one band the
+    -- job mix decides as before; a tie goes to a bot already walking to this band's meet
+    -- (with MEET_FIX also one already waiting in a meet zone), then the higher level.
+    -- false keeps today's invite: same zone, then a bot at the meet or already walking there from anywhere.
+    -- The test server turns this on in its own bots.lua.
+    RECRUIT_NEAR          = false,
     -- A full bot-led party (the leader is a bot) makes one bot leave so a real player in the XP band can join.
     -- The player asks in a tell, or in /say or /party within 30 yalms, or stands within 40 with Seek Party on.
     -- false leaves a full party as it is. The test server turns this on.

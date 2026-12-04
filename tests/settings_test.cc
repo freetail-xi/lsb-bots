@@ -223,6 +223,16 @@ auto main() -> int
         return 1;
     }
 
+    // Switches the module must keep in the example by name, read or not.
+    for (const char* key : { "RECRUIT_NEAR", "MEET_FIX", "MOVE_HOP_MINUTES", "MOVE_FALLBACK_SECONDS" })
+    {
+        if (!example.contains(key))
+        {
+            std::cerr << "settings/bots.lua.example lacks " << key << "\n";
+            return 1;
+        }
+    }
+
     std::set<std::string> read;
     int files = 0;
     for (const auto& entry : fs::recursive_directory_iterator(root))

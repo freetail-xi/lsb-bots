@@ -7,6 +7,7 @@
 //
 
 #include "bots.h"
+#include "bot_recruit.h"
 #include "bot_route.h"
 
 #include "common/logging.h"
@@ -69,11 +70,18 @@ struct Active
     Asker             asker;
     uint32            leaverId{};
     std::string       leaverName;
+    std::string       reason; // newest, duplicate job WAR, same role, on an errand
     bool              said{};
     bool              left{};
     bool              invited{};
     timer::time_point leftAt{};
     timer::time_point invitedAt{};
+};
+
+struct LeaveChoice
+{
+    Bot*        bot{};
+    std::string reason;
 };
 
 struct Room
@@ -428,12 +436,12 @@ auto alreadyQueued(const uint32 leaderId, const uint32 playerId) -> bool
     return it != rooms.end() && queued(it->second, playerId);
 }
 
-auto pickLeaver(std::vector<Bot>& online, CCharEntity* leader, const uint8 playerJob) -> Bot*
+auto pickLeaver(std::vector<Bot>& online, CCharEntity* leader, const uint8 playerJob) -> LeaveChoice
 {
     auto* party = leader->PParty;
     if (party == nullptr)
     {
-        return nullptr;
+        return {};
     }
     const auto want     = static_cast<xi::Job>(playerJob);
     const auto wantRole = roleOf(want);
@@ -529,7 +537,31 @@ auto pickLeaver(std::vector<Bot>& online, CCharEntity* leader, const uint8 playe
             bestScore = score;
         }
     }
-    return best;
+    if (best == nullptr || best->entity() == nullptr)
+    {
+        return {};
+    }
+    auto*      who  = best->entity();
+    const auto job  = who->GetMJob();
+    const auto role = roleOf(job);
+    LeaveWhy   why;
+    why.sameJob  = job == want;
+    why.sameRole = !why.sameJob && role == wantRole;
+    why.errand   = hasErrand(*best);
+    for (auto* other : party->members)
+    {
+        auto* mate = dynamic_cast<CCharEntity*>(other);
+        if (mate == nullptr || mate->id == who->id || mate->PAI == nullptr || mate->isDead())
+        {
+            continue;
+        }
+        why.dupJob  = why.dupJob || mate->GetMJob() == job;
+        why.dupRole = why.dupRole || roleOf(mate->GetMJob()) == role;
+    }
+    LeaveChoice choice;
+    choice.bot    = best;
+    choice.reason = leaveReason(why, jobAbbr(static_cast<uint8>(job)));
+    return choice;
 }
 
 auto leaveLine() -> const char*
@@ -714,7 +746,8 @@ auto advance(Room& room, Bot& leader, CCharEntity* PLeader, PacketSystem& packet
                 ShowInfoFmt("bots: {} invites {} into the open slot", leader.name, room.active->asker.name);
                 return false;
             }
-            auto* leaver = pickLeaver(online, PLeader, asker.job);
+            auto choice = pickLeaver(online, PLeader, asker.job);
+            auto* leaver = choice.bot;
             if (leaver == nullptr || leaver->entity() == nullptr)
             {
                 ShowInfoFmt("bots: {} cannot make room for {}", leader.name, asker.name);
@@ -725,6 +758,7 @@ auto advance(Room& room, Bot& leader, CCharEntity* PLeader, PacketSystem& packet
             active.asker      = std::move(asker);
             active.leaverId   = leaver->charId;
             active.leaverName = leaver->name;
+            active.reason     = std::move(choice.reason);
             partySay(*leaver, leaveLine());
             active.said = true;
             room.active = std::move(active);
@@ -767,7 +801,8 @@ auto advance(Room& room, Bot& leader, CCharEntity* PLeader, PacketSystem& packet
         active.leftAt = now;
         noteSkip(leaver->charId, leader.charId, now);
         noteAway(*leaver, PLeave, leader.charId, now);
-        ShowInfoFmt("bots: {} makes room for {} ({}): {} leaves", leader.name, active.asker.name, jobAbbr(active.asker.job), leaver->name);
+        const auto why = active.reason.empty() ? std::string("newest") : active.reason;
+        ShowInfoFmt("bots: {} makes room for {} ({}): {} leaves ({})", leader.name, active.asker.name, jobAbbr(active.asker.job), leaver->name, why);
         return false;
     }
 

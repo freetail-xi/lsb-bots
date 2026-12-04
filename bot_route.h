@@ -123,6 +123,9 @@ auto routeSupply(CCharEntity* PChar, Bot* bot, PacketSystem* packets, timer::tim
 // The supply run is not walking this tick. Drops an armed event option so a later menu is not answered with it.
 void clearSupplyRun(uint32 charId);
 
+// A pfollow, follow, recruit, camp, party, or starter walk is in progress.
+auto partyRouteOn(uint32 charId) -> bool;
+
 // Selbina's ticket event stays open while the bot is still outside the dock line.
 // One step toward the dock. True means the caller must not end the event yet.
 auto routeRideHold(CCharEntity* PChar, timer::time_point tick) -> bool;

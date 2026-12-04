@@ -1728,6 +1728,14 @@ inline auto meetFixOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.MEET_FIX", false); });
 }
 
+// Fill seats from the camp zone, then one zone line, then two. A route over
+// MOVE_HOP_MINUTES, or no route, is not invited. false keeps the meet-zone yank.
+inline auto recruitNearOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.RECRUIT_NEAR", false); });
+}
+
 // Two routes this close, in seconds, are the same trip: take the one that spends less gil.
 inline auto moveTieSeconds() -> uint32
 {
