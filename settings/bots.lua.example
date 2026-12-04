@@ -137,6 +137,13 @@ xi.settings.bots =
     -- login queue for a few minutes, then they log in anyway. Below SOLO_BELOW they hunt with no
     -- real player in the zone, spread across the camps, and do not all claim one mob.
     CROWD                = false,
+    -- Keep solo hunters, and one bot party where a party can camp, in the low field zones.
+    -- false: no check, and login, seeking, and party meets are unchanged. The test server turns this on.
+    -- A check runs every 60-120 seconds and sends at most 8 bots who are idle, seeking, or standing in a city.
+    -- ZONE_PRESENCE_FLOORS replaces solo floors, "zone=count,..." (100=4). Empty uses the built-in table.
+    -- Party floors stay the built-in ones. A mission, an errand, a shop trip, a real player's party, and a camp claim are left alone.
+    ZONE_PRESENCE        = false,
+    ZONE_PRESENCE_FLOORS = "",
 
     -- /heal. Casters sit at or below REST_MP_PCT (and for low HP, as before) and stay down until both are full.
     -- There is no switch back to resting after every cast. The party's healer stands early below REST_HEALER_WAKE_PCT.

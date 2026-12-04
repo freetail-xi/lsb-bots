@@ -309,7 +309,8 @@ enum class Part : uint8_t
     ChkStruck, // underAttack, including the zone's one mob walk when this bot is first
     ChkStand,  // the idle stand, and the endgame switches that can refuse it
     ChkLate, // the second idle stand, after the walks
-    Count,   // not a bucket. One past the last part, so an array indexed by Part has this many slots
+    Presence, // ZONE_PRESENCE check. Off, the tick does not open this span
+    Count,    // not a bucket. One past the last part, so an array indexed by Part has this many slots
 };
 
 inline constexpr auto kParts = static_cast<std::size_t>(Part::Count);
@@ -429,6 +430,7 @@ inline constexpr MinuteField kMinute[] = {
     { "body", MinuteSrc::Part, Part::Body, MinuteTail::None },
     { "upkeep", MinuteSrc::Part, Part::Upkeep, MinuteTail::None },
     { "meet", MinuteSrc::Part, Part::Meet, MinuteTail::None },
+    { "presence", MinuteSrc::Part, Part::Presence, MinuteTail::None },
     { "review", MinuteSrc::Part, Part::Review, MinuteTail::None },
     { "prepare", MinuteSrc::Part, Part::Prepare, MinuteTail::None },
     { "wear", MinuteSrc::Part, Part::Wear, MinuteTail::None },
@@ -505,6 +507,11 @@ inline auto minuteClause(const Ms& ms) -> std::string
     for (const auto& field : kMinute)
     {
         const auto n = value(field);
+        // ZONE_PRESENCE off never opens this span. A zero is left out, so the line reads as it did before.
+        if (field.src == MinuteSrc::Part && field.part == Part::Presence && n <= 0.0)
+        {
+            continue;
+        }
         switch (field.tail)
         {
             case MinuteTail::None:
@@ -1476,6 +1483,14 @@ inline auto crowdOn() -> bool
 {
     struct Tag;
     return tickMemo<Tag, bool>([] { return freshStartOn() || settingOr<bool>("bots.CROWD", false); });
+}
+
+// ZONE_PRESENCE (default false). Keep a floor of hunters in the low field zones.
+// Off, the check does not run and login, seeking, and party meets stay as they were.
+inline auto zonePresenceOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.ZONE_PRESENCE", false); });
 }
 
 // Pool bots (key_bot 0) walk nation missions, the card's job unlocks, and Gobbiebag.
@@ -2817,6 +2832,8 @@ struct Bot
     timer::time_point           activityMove{};  // solo and farm: earliest walk to another spot
     std::optional<Place>        activitySpot{};  // where the current activity is going
     uint16                      activityCamp{ 0xFFFF }; // kCamps index while soloing a table camp; 0xFFFF otherwise
+    uint16                      presenceZone{};  // ZONE_PRESENCE fill. 0 unless that switch sent this bot. Cleared when the activity stops
+    bool                        presenceParty{}; // on arrival in presenceZone, seed a bot party if one is still wanted
     uint32                      campSpotId{ 0 };        // camps::Spot this solo is standing; 0 keeps the old wander
     uint32                      campSpotNext{ 0 };      // the next spot, claimed only once the bot is standing on it
     uint32                      campSpotLogged{ 0 };    // that id, once the arrival line has been logged
@@ -4314,6 +4331,18 @@ auto regionNation(xi::ZoneId zone) -> std::optional<uint8>; // 0 San d'Oria, 1 B
 auto starterNation(xi::ZoneId zone, uint8 home) -> uint8; // regionNation, or home when this zone is Jeuno or anywhere else
 auto otherStartingZone(uint8 nation, xi::ZoneId here) -> std::optional<xi::ZoneId>; // the nation's other starting zone; nation >= 3 uses the pair `here` is in
 auto soloPlace(uint8 level, uint8 nation) -> std::optional<Place>; // a spot in that nation's starting zones; nation >= 3 uses all six
+
+// ZONE_PRESENCE. presenceMaintain is the 60-120s check. presenceLogin is the CAMP_CHANCE placement.
+// presenceArm starts the walk once the character is in the world. All three return immediately when the switch is off.
+struct PresenceLogin
+{
+    uint16 zone{};
+    bool   party{};
+};
+void presenceMaintain(std::vector<Bot>& online, timer::time_point now);
+auto presenceLogin(uint8 level, uint8 nation, const std::vector<Bot>& online) -> PresenceLogin;
+auto presencePlace(uint16 zone, uint8 level, uint32 charId, bool party) -> std::optional<Place>; // a camp in that zone. null when a solo claim is refused
+auto presenceArm(Bot& bot, CCharEntity* PChar, uint16 zone, bool party, timer::time_point now) -> bool;
 auto starterSpotExists(uint8 level, uint8 nation) -> bool; // soloPlace would find a camp. Cached per level and nation; no navmesh
 // CROWD: the lighter of that nation's two starter zones, then a spawn with fewer bots nearby.
 // stay is kept when it is not heavier by more than one. from, when staying, prefers a spawn past hunt range.
