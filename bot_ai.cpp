@@ -6623,8 +6623,9 @@ auto soloGaps(const CCharEntity* PChar) -> std::pair<int, int>
     return gaps;
 }
 
-// soloGaps, then the Even Match cap, and only for a caller that is about to pick a mob.
-// Weights, supply, auction, grass asks, and den choice stay on soloGaps.
+// soloGaps, then the Even Match cap. The hunt uses it, and so do the den, the solo
+// start, and seeking: those three send the bot somewhere the hunt then picks from.
+// Weights, supply, auction, grass, and the farm window stay on soloGaps.
 auto soloPickGaps(const CCharEntity* PChar) -> std::pair<int, int>
 {
     auto gaps = soloGaps(PChar);
@@ -8684,7 +8685,8 @@ auto blueBestDen(CCharEntity* PChar, const uint16 spellId, const camps::Camp* pa
         return std::nullopt;
     }
     const int  level = static_cast<int>(PChar->GetMLevel());
-    const auto gaps  = soloGaps(PChar);
+    // Same high side runBlue hunts with. A den whose band sits above Even Match is not a trip.
+    const auto gaps  = usesPickCap(GapCaller::Den) ? soloPickGaps(PChar) : soloGaps(PChar);
     const int  soloLo = std::max(1, level + gaps.first);
     const int  soloHi = level + gaps.second;
 
@@ -9438,6 +9440,10 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     const auto gaps  = soloGaps(PChar);
     const int  lo    = level + gaps.first;
     const int  hi    = level + gaps.second;
+    // A craft farm skips a name that killed this bot. The wounds grass farm does not:
+    // every Crane Fly shares that name, so the skip would end the trip as "no mob"
+    // and the mission would hold the step for an hour.
+    const bool farmBook = grass ? readsDeathBook(BookCaller::GrassFight) : readsDeathBook(BookCaller::FarmHunt);
     // Gausebit is the Crane Fly drop. A bot above those flies still kills them. One below the
     // high side does not: grassKillable kept that bot from being stood here.
     // An NM or its placeholders (HH) count when nmLevelOk; an ordinary mob uses the solo window.
@@ -9518,9 +9524,9 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 return;
             }
             // The level window already accepted this mob, including a +1 that checks Tough.
-            // The con gate is not applied again. The death book still is: passing the skip
-            // the way an NM name does refuses a book name and allows the rest.
-            if (!unpartiedPreyOk(PChar, PMob, orderedThisMob(bot.orderedFocus, PMob->id), tick, true))
+            // The con gate is not applied again. The death book still is on a craft farm:
+            // passing the skip the way an NM name does refuses a book name and allows the rest.
+            if (farmBook && !unpartiedPreyOk(PChar, PMob, orderedThisMob(bot.orderedFocus, PMob->id), tick, true))
             {
                 return;
             }
@@ -9550,7 +9556,8 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
             continue;
         }
         // The live pick already refuses this name. Do not walk the camp over to it.
-        if (farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, tick))
+        // The grass fight leaves the name in: the ask and the start do not read the book either.
+        if (farmBook && farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, tick))
         {
             continue;
         }
@@ -9698,7 +9705,8 @@ void runSeeking(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
 auto startSolo(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     const int  level = static_cast<int>(PChar->GetMLevel());
-    const auto gaps  = soloGaps(PChar);
+    // Same high side huntCamp fights with, so a camp of only +1 or +2 mobs is not a start.
+    const auto gaps  = usesPickCap(GapCaller::SoloStart) ? soloPickGaps(PChar) : soloGaps(PChar);
     // A job JC just started is under SOLO_BELOW and belongs in a starting area. Party camps start at Valkurm, level 10.
     // A level-1 job is not sent there.
     const auto soloBelow = soloBelowLevel();
@@ -9784,7 +9792,12 @@ auto startFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
         {
             continue;
         }
-        const auto place = pickFarmPlace(PChar, item, level, gaps.first, gaps.second, deathLook(PChar, tick));
+        DeathLook look;
+        if constexpr (readsDeathBook(BookCaller::FarmStart))
+        {
+            look = deathLook(PChar, tick);
+        }
+        const auto place = pickFarmPlace(PChar, item, level, gaps.first, gaps.second, look);
         if (!place)
         {
             continue;
@@ -9875,7 +9888,8 @@ auto startSeeking(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
             return true;
         }
         const int  level = static_cast<int>(PChar->GetMLevel());
-        const auto gaps  = soloGaps(PChar);
+        // Same high side the solo hunt uses. A spot the hunt will not take is not a place to stand.
+        const auto gaps  = usesPickCap(GapCaller::Seeking) ? soloPickGaps(PChar) : soloGaps(PChar);
         if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF, deathLook(PChar, tick)))
         {
             if (!soloOutsideGather(bot, PChar, camp->place.zone))
@@ -11306,6 +11320,8 @@ auto gausebitFlies(CCharEntity* PChar) -> int
     {
         return -1;
     }
+    // The death book is not read here. startGausebitFarm uses the same answer, so a fly
+    // death does not make the ask say killable and the start then fail.
     const int  level = static_cast<int>(PChar->GetMLevel());
     const auto gaps  = soloGaps(PChar);
     const int  hi    = level + gaps.second;
@@ -11361,10 +11377,14 @@ auto startGausebitFarm(Bot& bot, CCharEntity* PChar, const uint8 goal, const tim
         {
             continue;
         }
-        // The high side stays soloGaps. A fly that killed this bot is not a place to stand.
-        if (farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, tick))
+        // gausebitFlies does not read the book. Filtering here and not there made one fly
+        // death fail this start, and the mission then held the grass step for an hour.
+        if constexpr (readsDeathBook(BookCaller::GrassStart))
         {
-            continue;
+            if (farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, tick))
+            {
+                continue;
+            }
         }
         positions.push_back(spawn.pos);
     }
@@ -12513,6 +12533,7 @@ auto politeEmote(const xi::Emote emote) -> bool
 }
 
 // True when a farm trip could walk to a loaded mob that drops it. The window is the one startFarm uses.
+// A name in the death book still counts. Supply, the auction, crafting, and selling do not change after a death.
 // No such mob means the auction house may buy the ingredient instead.
 auto canFarmItem(CCharEntity* PChar, const uint16 itemId) -> bool
 {
@@ -12532,10 +12553,13 @@ auto canFarmItem(CCharEntity* PChar, const uint16 itemId) -> bool
         }
         if ((spawn.nm && nmLevelOk(level, spawn)) || (!spawn.nm && spawnFits(spawn, lo, hi)))
         {
-            // The level window is soloGaps. A name in the death book is not a farm, so supply can use another source.
-            if (farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, timer::now()))
+            // The level window is soloGaps. The death book is not: one death must not move this to the auction.
+            if constexpr (readsDeathBook(BookCaller::CanFarm))
             {
-                continue;
+                if (farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, timer::now()))
+                {
+                    continue;
+                }
             }
             return true;
         }
@@ -12622,7 +12646,13 @@ auto farmSupplyZone(CCharEntity* PChar, const uint16 itemId) -> std::optional<xi
     }
     const int  level = static_cast<int>(PChar->GetMLevel());
     const auto gaps  = soloGaps(PChar);
-    const auto place = pickFarmPlace(PChar, itemId, level, gaps.first, gaps.second, deathLook(PChar, timer::now()));
+    // Supply asks where the farm would stand. A death does not move that zone.
+    DeathLook look;
+    if constexpr (readsDeathBook(BookCaller::SupplyZone))
+    {
+        look = deathLook(PChar, timer::now());
+    }
+    const auto place = pickFarmPlace(PChar, itemId, level, gaps.first, gaps.second, look);
     if (!place)
     {
         return std::nullopt;

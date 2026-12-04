@@ -88,6 +88,40 @@ inline auto pickingHi(const int hi, const bool unpartied, const bool safe) -> in
     return hi;
 }
 
+// Who takes that cap. A den, a solo start, and seeking send the bot to a place
+// the hunt then picks from, so they use the same high side as the hunt.
+// Weights, supply, auction, grass, and the farm window stay wide: a +1 there
+// is still a supply decision, and the farm fight keeps the window it walked in on.
+// 16ad477 left Den, SoloStart, and Seeking wide, so the hunt arrived and swung at nothing.
+enum class GapCaller : std::uint8_t
+{
+    Weights = 0,
+    Supply,
+    Auction,
+    GrassAsk,
+    GrassStart,
+    FarmStart,
+    FarmHunt,
+    Den,
+    SoloStart,
+    Seeking,
+    Hunt,
+};
+
+inline constexpr auto usesPickCap(const GapCaller caller) -> bool
+{
+    switch (caller)
+    {
+        case GapCaller::Den:
+        case GapCaller::SoloStart:
+        case GapCaller::Seeking:
+        case GapCaller::Hunt:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // A charmed pet's high side. Off: +2. On: 0 when the bot is unpartied, +2 in a party.
 inline auto charmedHi(const bool unpartied, const bool safe) -> int
 {
@@ -131,6 +165,41 @@ inline auto campPreyCounts(const bool safe, const bool avoided) -> bool
     return !safe || !avoided;
 }
 
+// Where a death-book name is refused. Only the farm start, a craft farm's fight,
+// and the live camp and hunt picks. Supply, the auction, crafting, selling,
+// missions, both grass paths, and the wounds grass fight do not read it.
+// The grass ask, the grass start, and the grass fight agree. 16ad477 filtered
+// canFarmItem, the supply zone, the grass start, and the grass fight, so a fly
+// death held the mission step for an hour and a crafting death changed the auction.
+enum class BookCaller : std::uint8_t
+{
+    CanFarm = 0,
+    SupplyZone,
+    Auction,
+    Craft,
+    Sell,
+    Mission,
+    GrassAsk,
+    GrassStart,
+    FarmStart,
+    FarmHunt,
+    GrassFight,
+    LivePick,
+};
+
+inline constexpr auto readsDeathBook(const BookCaller caller) -> bool
+{
+    switch (caller)
+    {
+        case BookCaller::FarmStart:
+        case BookCaller::FarmHunt:
+        case BookCaller::LivePick:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // A plain unpartied death clears the hunt focus only while the switch is on.
 inline auto clearHuntFocus(const bool safe, const bool party, const bool ordered, const bool help, const bool charmAsk, const bool mission, const bool hourglass) -> bool
 {
@@ -149,10 +218,25 @@ inline constexpr auto kSoloDeathFor = std::chrono::minutes(30);
 // Process-wide book. Tests build their own with a smaller cap.
 inline constexpr std::size_t kSoloDeathCap = 256;
 
+// How many names were folded and how many book walks a lookup did.
+// nameAvoided leaves both at 0 when this bot has no rows. One mob is one walk.
+struct SoloLookup
+{
+    std::size_t norms{ 0 };
+    std::size_t scans{ 0 };
+};
+
+inline auto soloLookup() -> SoloLookup&
+{
+    static SoloLookup stats;
+    return stats;
+}
+
 // "Onyx Quadav" and "Onyx_Quadav" are the same key. The whole name, not the
 // species: an Amethyst Quadav is not an Onyx Quadav.
 inline auto soloDeathName(const std::string_view raw) -> std::string
 {
+    ++soloLookup().norms;
     std::string out;
     out.reserve(raw.size());
     bool spaced = false;
@@ -205,13 +289,35 @@ public:
             rows_.erase(it);
             kept.until = until;
             rows_.push_back(std::move(kept));
-            return;
         }
-        if (rows_.size() >= cap_)
+        else
         {
-            rows_.erase(rows_.begin());
+            if (rows_.size() >= cap_)
+            {
+                rows_.erase(rows_.begin());
+            }
+            rows_.push_back(Row{ bot, zone, key, until });
         }
-        rows_.push_back(Row{ bot, zone, key, until });
+        reindex();
+    }
+
+    // One walk for both keys. An empty key is skipped. The second key is skipped
+    // when it folds to the same name as the first, so one mob is not scanned twice.
+    auto avoidsKeys(const uint32_t bot, const uint16_t zone, const std::string_view packetKey, const std::string_view scriptKey, const std::chrono::steady_clock::time_point now) const -> bool
+    {
+        if (bot == 0)
+        {
+            return false;
+        }
+        const bool left  = !packetKey.empty();
+        const bool right = !scriptKey.empty() && scriptKey != packetKey;
+        if (!left && !right)
+        {
+            return false;
+        }
+        ++soloLookup().scans;
+        return std::ranges::any_of(rows_, [&](const Row& row)
+                                   { return row.bot == bot && row.zone == zone && row.until > now && ((left && row.name == packetKey) || (right && row.name == scriptKey)); });
     }
 
     auto avoids(const uint32_t bot, const uint16_t zone, const std::string_view name, const std::chrono::steady_clock::time_point now) const -> bool
@@ -221,7 +327,20 @@ public:
         {
             return false;
         }
-        return std::ranges::any_of(rows_, [&](const Row& row) { return row.bot == bot && row.zone == zone && row.name == key && row.until > now; });
+        return avoidsKeys(bot, zone, key, std::string_view{}, now);
+    }
+
+    // Rows this bot still has, including ones that have not been purged yet.
+    // Zero is the early return: a camp walk does not fold names or scan the book.
+    auto rowsFor(const uint32_t bot) const -> uint32_t
+    {
+        const auto it = std::ranges::find_if(bots_, [&](const BotRows& row) { return row.bot == bot; });
+        return it == bots_.end() ? 0u : it->n;
+    }
+
+    auto holds(const uint32_t bot) const -> bool
+    {
+        return rowsFor(bot) != 0;
     }
 
     auto size() const -> std::size_t
@@ -237,14 +356,40 @@ public:
 private:
     struct Row
     {
-        uint32_t                            bot{};
-        uint16_t                            zone{};
-        std::string                         name;
+        uint32_t                              bot{};
+        uint16_t                              zone{};
+        std::string                           name;
         std::chrono::steady_clock::time_point until{};
     };
 
-    std::size_t       cap_;
-    std::vector<Row>  rows_;
+    struct BotRows
+    {
+        uint32_t bot{};
+        uint32_t n{};
+    };
+
+    // Counts follow the rows that are still stored, including ones past their time
+    // that the next remember has not purged. A bot missing here has nothing to scan.
+    void reindex()
+    {
+        bots_.clear();
+        for (const auto& row : rows_)
+        {
+            const auto it = std::ranges::find_if(bots_, [&](const BotRows& have) { return have.bot == row.bot; });
+            if (it == bots_.end())
+            {
+                bots_.push_back(BotRows{ row.bot, 1 });
+            }
+            else
+            {
+                ++it->n;
+            }
+        }
+    }
+
+    std::size_t          cap_;
+    std::vector<Row>     rows_;
+    std::vector<BotRows> bots_;
 };
 
 inline auto soloDeathBook() -> SoloDeaths&
@@ -269,7 +414,14 @@ inline auto nameAvoided(const DeathLook& look, const std::uint16_t zone, const s
         return false;
     }
     const auto& book = soloDeathBook();
-    return book.avoids(look.bot, zone, packet, look.tick) || book.avoids(look.bot, zone, script, look.tick);
+    // No rows for this bot: do not fold either name and do not walk the book.
+    if (!book.holds(look.bot))
+    {
+        return false;
+    }
+    const auto packetKey = soloDeathName(packet);
+    const auto scriptKey = packet == script ? packetKey : soloDeathName(script);
+    return book.avoidsKeys(look.bot, zone, packetKey, scriptKey, look.tick);
 }
 
 } // namespace bots

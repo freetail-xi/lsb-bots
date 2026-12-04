@@ -16,7 +16,9 @@ using bots::nameAvoided;
 using bots::orderedThisMob;
 using bots::pickingHi;
 using bots::preyPickOk;
+using bots::readsDeathBook;
 using bots::rememberDeath;
+using bots::usesPickCap;
 
 namespace
 {
@@ -207,6 +209,166 @@ int main()
             fail(std::string(row.fn));
             ++failed;
         }
+    }
+
+    // Item 1. 16ad477 left the den, startSolo, and seeking on the wide soloGaps high side
+    // (+2 for BLU). The hunt caps that at Even Match, so a den of levels 21-22 was chosen
+    // and then never fought. The chooser has to use the capped side. Weights, supply,
+    // auction, grass, and the farm window stay wide. Switch off stays wide too.
+    using bots::GapCaller;
+    const int level = 20;
+    const int wide  = 2;
+    const int cap   = pickingHi(wide, true, true);
+    const auto hiOf = [cap, wide](const GapCaller caller) { return usesPickCap(caller) ? cap : wide; };
+    const auto overlaps = [](const int lo, const int hi, const int wantLo, const int wantHi) { return hi >= wantLo && lo <= wantHi; };
+    const int  wantLo   = level - 1;
+    if (cap != 0 || pickingHi(wide, true, false) != wide || pickingHi(wide, false, true) != wide)
+    {
+        fail("pick cap was not Even Match for an unpartied bot with the switch on");
+        ++failed;
+    }
+    if (overlaps(21, 22, wantLo, level + hiOf(GapCaller::Den)))
+    {
+        fail("blue den of +1/+2 still counts");
+        ++failed;
+    }
+    if (level + 1 <= level + hiOf(GapCaller::SoloStart))
+    {
+        fail("startSolo accepted a +1 camp");
+        ++failed;
+    }
+    if (level + 1 <= level + hiOf(GapCaller::Seeking))
+    {
+        fail("startSeeking accepted a +1 camp");
+        ++failed;
+    }
+    if (hiOf(GapCaller::Hunt) != cap || overlaps(21, 22, wantLo, level + hiOf(GapCaller::Hunt)))
+    {
+        fail("hunt high side is not the chooser's cap");
+        ++failed;
+    }
+    const GapCaller wideCallers[] = { GapCaller::Weights, GapCaller::Supply, GapCaller::Auction, GapCaller::GrassAsk, GapCaller::GrassStart, GapCaller::FarmStart, GapCaller::FarmHunt };
+    for (const auto caller : wideCallers)
+    {
+        if (hiOf(caller) != wide)
+        {
+            fail("wide window was capped");
+            ++failed;
+        }
+    }
+
+    // Items 2 and 3. 16ad477 let the book into canFarmItem, the supply zone, and the grass
+    // start. One death then changed the auction, supply, crafting, and selling, and a fly
+    // death made the grass start fail while the ask still said the flies were killable.
+    using bots::BookCaller;
+    const BookCaller keptOut[] = {
+        BookCaller::CanFarm,    BookCaller::SupplyZone, BookCaller::Auction,   BookCaller::Craft,
+        BookCaller::Sell,       BookCaller::Mission,    BookCaller::GrassAsk,  BookCaller::GrassStart,
+        BookCaller::GrassFight,
+    };
+    for (const auto caller : keptOut)
+    {
+        if (readsDeathBook(caller))
+        {
+            fail("death book read outside a mob pick");
+            ++failed;
+        }
+    }
+    const BookCaller keptIn[] = { BookCaller::FarmStart, BookCaller::FarmHunt, BookCaller::LivePick };
+    for (const auto caller : keptIn)
+    {
+        if (!readsDeathBook(caller))
+        {
+            fail("death book left the farm or the live pick");
+            ++failed;
+        }
+    }
+    if (readsDeathBook(BookCaller::GrassAsk) != readsDeathBook(BookCaller::GrassStart))
+    {
+        fail("grass ask and start disagree");
+        ++failed;
+    }
+
+    // Item 4. 16ad477 folded both names and walked the book twice per mob, including a bot
+    // with no rows. An empty book does neither. One mob is one walk, and a repeated raw
+    // name is folded once.
+    bots::SoloDeaths indexed(2);
+    if (indexed.holds(1) || indexed.rowsFor(1) != 0)
+    {
+        fail("empty book holds a bot");
+        ++failed;
+    }
+    indexed.remember(1, 4, "Bee", t0);
+    indexed.remember(1, 4, "Bee", t0 + std::chrono::minutes(1));
+    if (!indexed.holds(1) || indexed.rowsFor(1) != 1 || indexed.size() != 1)
+    {
+        fail("refresh duplicated a row");
+        ++failed;
+    }
+    indexed.remember(1, 4, "Ant", t0 + std::chrono::minutes(1));
+    if (indexed.rowsFor(1) != 2)
+    {
+        fail("second name was not counted");
+        ++failed;
+    }
+    indexed.remember(2, 4, "Cat", t0 + std::chrono::minutes(1) + bots::kSoloDeathFor);
+    if (indexed.holds(1) || indexed.rowsFor(1) != 0 || !indexed.holds(2) || indexed.rowsFor(2) != 1)
+    {
+        fail("holds stayed after the only rows expired");
+        ++failed;
+    }
+    bots::SoloDeaths tiny(1);
+    tiny.remember(1, 1, "a", t0);
+    tiny.remember(2, 1, "b", t0);
+    if (tiny.holds(1) || !tiny.holds(2))
+    {
+        fail("holds kept an evicted bot");
+        ++failed;
+    }
+
+    bots::soloDeathBook().remember(42, 9, "Onyx Quadav", t0);
+    bots::DeathLook look;
+    look.on   = true;
+    look.bot  = 42;
+    look.tick = t0;
+    bots::soloLookup() = {};
+    if (!nameAvoided(look, 9, "Rock Lizard", "Onyx_Quadav") || bots::soloLookup().norms != 2 || bots::soloLookup().scans != 1)
+    {
+        fail("script name took two book walks");
+        ++failed;
+    }
+    bots::soloLookup() = {};
+    if (nameAvoided(look, 9, "Adamantoise", "Adamantoise") || bots::soloLookup().norms != 1 || bots::soloLookup().scans != 1)
+    {
+        fail("same name was folded twice");
+        ++failed;
+    }
+    bots::soloLookup() = {};
+    if (nameAvoided(look, 9, "Onyx Quadav", "Onyx_Quadav") != true || bots::soloLookup().scans != 1)
+    {
+        fail("folded pair was walked twice");
+        ++failed;
+    }
+    bots::DeathLook empty;
+    empty.on   = true;
+    empty.bot  = 4242;
+    empty.tick = t0;
+    bots::soloLookup() = {};
+    if (nameAvoided(empty, 9, "Onyx Quadav", "Onyx_Quadav") || bots::soloLookup().norms != 0 || bots::soloLookup().scans != 0)
+    {
+        fail("empty book still folded names");
+        ++failed;
+    }
+    bots::soloDeathBook().remember(78, 3, "Ant", t0 + bots::kSoloDeathFor);
+    bots::DeathLook gone;
+    gone.on   = true;
+    gone.bot  = 7;
+    gone.tick = t0 + bots::kSoloDeathFor;
+    bots::soloLookup() = {};
+    if (bots::soloDeathBook().holds(7) || nameAvoided(gone, 108, "Onyx Quadav", "Onyx_Quadav") || bots::soloLookup().norms != 0)
+    {
+        fail("expired bot still walked the book");
+        ++failed;
     }
 
     if (failed != 0)

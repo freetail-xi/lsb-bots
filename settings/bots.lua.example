@@ -112,10 +112,12 @@ xi.settings.bots =
     -- picks up an add, dies, or disengages. The test server turns this on.
     SOLO_LOG             = false,
     -- On: an unpartied hunt picks Even Match or easier, and for 30 minutes skips a mob name
-    -- that killed that bot in that zone. The cap is on the hunt, the solo camp, and the blue hunt.
-    -- A farm keeps the old level window, so the mob a supply trip walked to is one it will fight.
-    -- The death book still skips that name on the farm. Weights, supply, auction, and grass asks
-    -- stay as they were. An order for that mob, a party, and an NM's con are not gated.
+    -- that killed that bot in that zone. A blue den, a solo camp, and seeking use that same
+    -- cap, so the bot is not walked to a spot the hunt will not take. A farm keeps the old
+    -- level window. The death book is on a craft farm's start and fight, and on the live picks.
+    -- The Chocobo's Wounds grass farm does not read it, so one fly death does not hold that step.
+    -- Weights, supply, auction, crafting, selling, and the grass ask and start stay as they were.
+    -- An order for that mob, a party, and an NM's con are not gated.
     -- false is the old windows and no death book. The test server turns this on.
     SAFE_SOLO_PICKS      = false,
     -- Spread fresh level-1 logins across the three nations, and use both starter zones of each.
