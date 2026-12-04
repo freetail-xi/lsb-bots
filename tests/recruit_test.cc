@@ -5,6 +5,7 @@
 #include "bot_recruit.h"
 #include "bot_stall.h"
 
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -27,86 +28,97 @@ void check(const bool ok, const char* name)
     std::cout << "FAIL  " << name << "\n";
 }
 
-using bots::RecruitCand;
-using bots::RecruitNeed;
-using bots::RecruitSeat;
-
-auto cand(const int hops, const bool onFoot, const bool toMeet, const RecruitSeat seat, const int rank, const int level) -> RecruitCand
-{
-    return RecruitCand{ hops, onFoot, toMeet, seat, rank, level };
-}
-
 } // namespace
 
 auto main() -> int
 {
-    check(bots::recruitRouteOk(0, false), "camp zone needs no route");
-    check(!bots::recruitRouteOk(-1, false), "no route is not invited");
-    check(!bots::recruitRouteOk(-1, true), "a timed guess without a line is not a route");
-    check(bots::recruitRouteOk(1, true), "one zone line inside the hop cap is invited");
-    check(bots::recruitRouteOk(2, true), "two zone lines inside the hop cap are invited");
-    check(!bots::recruitRouteOk(1, false), "a neighbour whose walk is over MOVE_HOP_MINUTES is not invited");
-    check(!bots::recruitRouteOk(3, false), "three lines over the hop cap are not invited");
-    check(bots::recruitRouteOk(6, true), "a longer route inside the hop cap is invited");
-
     check(bots::recruitToMeet(true, false, false), "walking to the meet is heading there");
     check(!bots::recruitToMeet(false, true, false), "waiting at the meet needs MEET_FIX");
     check(bots::recruitToMeet(false, true, true), "MEET_FIX: waiting at the meet counts");
     check(!bots::recruitToMeet(false, false, true), "an idle bot elsewhere is not heading to the meet");
 
-    check(bots::recruitRankKey(0, false) < bots::recruitRankKey(1, true), "camp before a neighbour");
-    check(bots::recruitRankKey(1, true) < bots::recruitRankKey(1, false), "meet walker before an idle neighbour");
-    check(bots::recruitRankKey(1, false) < bots::recruitRankKey(2, true), "one line before two");
-    check(bots::recruitRankKey(2, false) < bots::recruitRankKey(5, true), "two lines before a long route");
+    // pickRole's tie-break (bot_module.cpp better()): rank, then the meet, then level.
+    check(bots::recruitBetter(5, 3, false, true, false, true, 10, 40), "higher tank or healer rank wins before the meet");
+    check(bots::recruitBetter(1, 2, true, true, false, true, 10, 40), "lower puller rank wins before the meet");
+    check(bots::recruitBetter(2, 2, true, true, true, false, 12, 40), "meet walker wins a rank tie over a higher level");
+    check(!bots::recruitBetter(2, 2, true, false, true, false, 12, 40), "RECRUIT_NEAR off: the meet is not asked, level decides");
+    check(bots::recruitBetter(2, 2, false, true, true, true, 20, 12), "both heading to the meet: higher level");
+    check(!bots::recruitBetter(2, 2, false, true, false, false, 12, 12), "a full tie keeps the one seen first");
 
-    const RecruitNeed need{ true, true, true };
-    const std::vector<RecruitCand> party = {
-        cand(0, true, false, RecruitSeat::Damage, 1, 13),
-        cand(1, true, false, RecruitSeat::Tank, 3, 14),
-        cand(2, true, true, RecruitSeat::Healer, 2, 15),
-        cand(8, false, true, RecruitSeat::Healer, 9, 15),
-    };
-    check(bots::pickRecruit(party, need) == 0, "camp damage before a tank one zone away");
+    // Busy, non-idle, and held bots are not pulled across lines (efe05da took a crafter 3 lines out).
+    check(bots::recruitFarOk(0, true, false, true), "the camp zone keeps its own gate");
+    check(!bots::recruitFarOk(3, true, true, false), "a crafting bot three lines out is not invited");
+    check(!bots::recruitFarOk(1, false, false, false), "a fighting or resting neighbour is not invited");
+    check(!bots::recruitFarOk(1, false, true, true), "a neighbour held by its own zone's party is not invited");
+    check(bots::recruitFarOk(2, false, true, false), "an idle free neighbour is invited");
+    check(!bots::recruitFarOk(-1, false, true, false), "no walk inside the cap is not invited");
 
-    const std::vector<RecruitCand> band = {
-        cand(1, true, false, RecruitSeat::Damage, 4, 20),
-        cand(1, true, true, RecruitSeat::Damage, 4, 12),
-        cand(1, true, false, RecruitSeat::Tank, 1, 11),
-        cand(0, true, false, RecruitSeat::Damage, 9, 30),
-    };
-    // Camp damage is nearer, so the tank in the next band waits.
-    check(bots::pickRecruit(band, need) == 3, "nearest band wins over a better job farther out");
+    // Bands: nearest first, zone id order inside, camp and unreached zones left out.
+    const auto bands = bots::recruitBands({ { 140, 2 }, { 103, 1 }, { 9, -1 }, { 102, 1 }, { 105, 0 }, { 200, 5 }, { 101, 1 } });
+    check(bands.size() == 3, "three bands beyond the camp");
+    check(bands.size() == 3 && bands[0].hops == 1 && bands[1].hops == 2 && bands[2].hops == 5, "bands nearest first");
+    check(!bands.empty() && bands[0].zones == std::vector<std::uint16_t>{ 101, 102, 103 }, "zones inside a band in id order");
+    const auto again = bots::recruitBands({ { 102, 1 }, { 101, 1 }, { 103, 1 }, { 200, 5 }, { 140, 2 } });
+    check(!again.empty() && again[0].zones == bands[0].zones, "the same zones in another hash order give the same band");
 
-    const std::vector<RecruitCand> roles = {
-        cand(0, true, false, RecruitSeat::Damage, 5, 18),
-        cand(0, true, true, RecruitSeat::Tank, 1, 10),
-        cand(0, true, false, RecruitSeat::Healer, 2, 16),
-        cand(0, true, false, RecruitSeat::Support, 1, 17),
-    };
-    check(bots::pickRecruit(roles, need) == 1, "tank before healer, support, and damage");
-    check(bots::pickRecruit(roles, RecruitNeed{ false, true, true }) == 2, "healer once the tank seat is full");
-    check(bots::pickRecruit(roles, RecruitNeed{ false, false, false }) == 0, "damage once the special seats are full");
+    // Lazy: a band that fills stops the walk; nothing farther is built.
+    int built = 0;
+    const int filled = bots::recruitFirstBand(bands, [&](const bots::RecruitBand& band) {
+        ++built;
+        return band.hops == 2;
+    });
+    check(filled == 2 && built == 2, "the five-line band is never built once two lines filled");
+    built = 0;
+    check(bots::recruitFirstBand(bands, [&](const bots::RecruitBand&) { ++built; return false; }) == -1 && built == 3, "nothing fills: -1");
 
-    const std::vector<RecruitCand> meet = {
-        cand(2, true, false, RecruitSeat::Healer, 2, 40),
-        cand(2, true, true, RecruitSeat::Healer, 2, 12),
+    // Equal fills come out in char id order whatever order online_ had.
+    struct One
+    {
+        std::uint32_t id;
+        int           level;
     };
-    check(bots::pickRecruit(meet, RecruitNeed{ false, true, false }) == 1, "meet walker wins the same seat");
+    std::vector<One> band{ { 9, 20 }, { 3, 20 }, { 7, 20 } };
+    bots::recruitSortById(band, [](const One& one) { return one.id; });
+    check(band[0].id == 3 && band[1].id == 7 && band[2].id == 9, "a band is sorted by char id");
 
-    const std::vector<RecruitCand> closed = {
-        cand(-1, false, true, RecruitSeat::Tank, 9, 75),
-        cand(4, false, true, RecruitSeat::Tank, 9, 75),
-        cand(1, false, true, RecruitSeat::Tank, 9, 75),
-    };
-    check(bots::pickRecruit(closed, need) == -1, "no route and over the cap invite nobody");
+    // Stale battle targets (efe05da called a pet's or an alliance member's fight stale).
+    using bots::TargetSeen;
+    check(!bots::staleTarget(TargetSeen{}), "no target is not stale");
+    check(bots::staleTarget(TargetSeen{ .foe = true, .foeDead = true }), "a dead mob is stale");
+    check(bots::staleTarget(TargetSeen{ .foe = true, .onNobody = true }), "a mob fighting nobody is stale");
+    check(!bots::staleTarget(TargetSeen{ .foe = true, .onSelf = true }), "a mob on this bot is a fight");
+    check(!bots::staleTarget(TargetSeen{ .foe = true, .onParty = true }), "a mob on a party member is a fight");
+    check(!bots::staleTarget(TargetSeen{ .foe = true, .onAlliance = true }), "a mob on an alliance member is a fight");
+    check(!bots::staleTarget(TargetSeen{ .foe = true, .onOurPet = true }), "a mob on our BST pet, avatar, or wyvern is a fight");
+    check(bots::staleTarget(TargetSeen{ .foe = true }), "a mob on a stranger is stale");
+
+    // The clock restarts after routeToZone was not called for a while (a fight that skipped it).
+    check(bots::stallResumeRestarts(true, 120000, 400), "a two-minute gap restarts the clock");
+    check(!bots::stallResumeRestarts(true, 400, 400), "every-tick calls keep the clock");
+    check(!bots::stallResumeRestarts(true, 5000, 400), "five seconds is not a gap");
+    check(!bots::stallResumeRestarts(false, 120000, 400), "no clock, nothing to restart");
+    check(!bots::stallResumeRestarts(true, 6000, 6000), "AWAY_THINK_EVERY 15: the normal cadence is not a gap");
+    check(bots::stallResumeRestarts(true, 13000, 6000), "two missed slow thinks are a gap");
+
+    // The empty-zone idle stand: only a live party walk is exempt.
+    check(bots::partyWalkActive("pfollow", true, true, true, false), "a member walking pfollow is exempt");
+    check(!bots::partyWalkActive("pfollow", true, false, true, false), "kicked mid-pfollow: the leftover walk stands idle");
+    check(!bots::partyWalkActive("recruit", true, true, true, true), "a walk already in its goal zone is over");
+    check(!bots::partyWalkActive("recruit", false, true, true, false), "an unused walk is not live");
+    check(!bots::partyWalkActive("shop", true, true, true, false), "a shop walk is not a party walk");
+
+    // Step-on stays in charge once started (efe05da handed back to guardWalk past 5 yalms and paced).
+    check(bots::stepOnNow(true, false, true), "a party walk at the stand steps on");
+    check(bots::stepOnNow(true, true, false), "already stepping on: keeps stepping past 5 yalms from the stand");
+    check(!bots::stepOnNow(true, false, false), "not at the stand yet: guardWalk walks there");
+    check(!bots::stepOnNow(false, true, true), "a shop walk never steps on");
 
     using bots::LeaveWhy;
     check(bots::leaveReason(LeaveWhy{ .sameJob = true, .sameRole = true, .errand = true }, "THF") == "duplicate job THF", "same job as the asker");
-    check(bots::leaveReason(LeaveWhy{ .sameRole = true, .dupJob = true }, "WAR") == "same role as the asker", "asker's role outranks a duplicate job");
-    check(bots::leaveReason(LeaveWhy{ .errand = true, .dupJob = true }, "MNK") == "on an errand", "errand outranks a duplicate");
-    check(bots::leaveReason(LeaveWhy{ .dupJob = true, .dupRole = true }, "WAR") == "duplicate job WAR", "another member on that job");
-    check(bots::leaveReason(LeaveWhy{ .dupRole = true }, "PLD") == "duplicate role", "another member on that role");
-    check(bots::leaveReason(LeaveWhy{}, "WHM") == "newest", "newest is the remaining reason");
+    check(bots::leaveReason(LeaveWhy{ .sameRole = true, .dupRole = true }, "WAR") == "same role as the asker", "asker's role outranks a duplicate role");
+    check(bots::leaveReason(LeaveWhy{ .errand = true, .dupRole = true }, "MNK") == "on an errand", "errand outranks a duplicate");
+    check(bots::leaveReason(LeaveWhy{ .dupRole = true }, "WAR") == "duplicate role", "another member on that job or role: pickLeaver scores the role");
+    check(bots::leaveReason(LeaveWhy{}, "THF") == "lowest level", "nothing else applies: lowest level (THF11 among 13s), not newest");
 
     check(bots::stallArms("recruit", 60), "recruit arms the stall clock");
     check(bots::stallArms("pfollow", 60), "pfollow arms the stall clock");

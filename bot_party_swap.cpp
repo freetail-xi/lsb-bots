@@ -70,7 +70,7 @@ struct Active
     Asker             asker;
     uint32            leaverId{};
     std::string       leaverName;
-    std::string       reason; // newest, duplicate job WAR, same role, on an errand
+    std::string       reason; // duplicate job WAR, same role as the asker, on an errand, duplicate role, lowest level
     bool              said{};
     bool              left{};
     bool              invited{};
@@ -555,7 +555,6 @@ auto pickLeaver(std::vector<Bot>& online, CCharEntity* leader, const uint8 playe
         {
             continue;
         }
-        why.dupJob  = why.dupJob || mate->GetMJob() == job;
         why.dupRole = why.dupRole || roleOf(mate->GetMJob()) == role;
     }
     LeaveChoice choice;
@@ -801,7 +800,7 @@ auto advance(Room& room, Bot& leader, CCharEntity* PLeader, PacketSystem& packet
         active.leftAt = now;
         noteSkip(leaver->charId, leader.charId, now);
         noteAway(*leaver, PLeave, leader.charId, now);
-        const auto why = active.reason.empty() ? std::string("newest") : active.reason;
+        const auto why = active.reason.empty() ? std::string("lowest level") : active.reason;
         ShowInfoFmt("bots: {} makes room for {} ({}): {} leaves ({})", leader.name, active.asker.name, jobAbbr(active.asker.job), leaver->name, why);
         return false;
     }

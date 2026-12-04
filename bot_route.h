@@ -56,6 +56,10 @@ auto pastZone(xi::ZoneId zone) -> bool;
 // On-foot zone lines only, priced the way the planner prices them, inside the hop cap
 // with a margin. Ships and passes are not in this answer. warmFootReach fills the citizen homes at startup.
 auto onFootWithinCap(xi::ZoneId from, xi::ZoneId to) -> bool;
+// RECRUIT_NEAR: zone lines on the on-foot walk between the camp and `at`, priced as onFootWithinCap
+// but with dungeons open and no landing spot needed. 0 is the camp, -1 is no walk inside
+// MOVE_HOP_MINUTES. Cached per camp zone, searched from the camp (zone lines are two-way).
+auto recruitFootHops(xi::ZoneId camp, xi::ZoneId at) -> int;
 void warmFootReach();
 
 // An up-front plan from `from` to `zone` was already over the hop cap. True until that window ends.
@@ -123,8 +127,9 @@ auto routeSupply(CCharEntity* PChar, Bot* bot, PacketSystem* packets, timer::tim
 // The supply run is not walking this tick. Drops an armed event option so a later menu is not answered with it.
 void clearSupplyRun(uint32 charId);
 
-// A pfollow, follow, recruit, camp, party, or starter walk is in progress.
-auto partyRouteOn(uint32 charId) -> bool;
+// A pfollow, follow, recruit, camp, party, or starter walk is live: the bot is in a party and has not
+// reached the walk's goal zone. A finished or abandoned record left in the walk table is not.
+auto partyRouteOn(const CCharEntity* PChar) -> bool;
 
 // Selbina's ticket event stays open while the bot is still outside the dock line.
 // One step toward the dock. True means the caller must not end the event yet.

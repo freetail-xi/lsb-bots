@@ -318,6 +318,9 @@ struct Walk
     timer::time_point       progressAt{};
     timer::time_point       progressCheck{};
     timer::time_point       stallNotedAt{}; // progressAt of the stand that already logged "stalled at"
+    bool                    stepOn{};       // a party walk is stepping on from the snapped stand toward the line
+    uint32                  stepOnLine{};   // ...for this line index
+    std::size_t             stepOnHop{static_cast<std::size_t>(-1)}; // ...and this hop
     float                   progressDist{};
     position_t              progressPos{}; // where the stall clock last saw the bot moving
     position_t              progressPrev{}; // where the window before this one started
@@ -1174,6 +1177,37 @@ auto forEachLink(const Search& search, const uint16 node, Fn&& fn) -> bool
         const auto* link = linkOn(search, at);
         return link != nullptr && fn(*link);
     });
+}
+
+// How often a bot away from players thinks: AWAY_THINK_EVERY logic ticks of 400 ms.
+auto thinkCadenceMs() -> int64
+{
+    return static_cast<int64>(awayThinkEvery()) * 400;
+}
+
+// For the "stalled at" line when the current hop is not a zone line.
+auto hopWord(const HopKind kind) -> std::string_view
+{
+    switch (kind)
+    {
+        case HopKind::Line:
+            return "a zone line";
+        case HopKind::Home:
+            return "a home point";
+        case HopKind::Guide:
+            return "a survival guide";
+        case HopKind::Spell:
+            return "a warp spell";
+        case HopKind::Ride:
+            return "a ride";
+        case HopKind::Exit:
+            return "a dungeon exit";
+        case HopKind::Chocobo:
+            return "a chocobo";
+        case HopKind::Outpost:
+            return "an outpost";
+    }
+    return "a hop";
 }
 
 auto warpKind(const HopKind kind) -> bool
@@ -6364,7 +6398,7 @@ auto walkSupplyNpc(CCharEntity* PChar, Bot* bot, PacketSystem* packets, const ti
 
 // One line per stand: the clock's start (progressAt) names the stand. A later stall at the
 // same line, after the bot moved again, logs again.
-void logPartyStall(Walk& walk, CCharEntity* PChar, const std::string& tag)
+void logPartyStall(Walk& walk, CCharEntity* PChar, const std::string_view tag)
 {
     if (PChar == nullptr || !partyWalkLabel(walk.tripWhat))
     {
@@ -6580,26 +6614,36 @@ namespace
 // A plan in the last fifth of the cap still turns back on the wall clock.
 constexpr float kFootSlack = 1.25f;
 
-auto footReach(const xi::ZoneId from) -> const std::vector<float>&
+// dist: seconds on foot from `from` (over the cap when unreached). hops: zone lines on that walk, -1 unreached.
+struct FootRows
+{
+    std::vector<float> dist;
+    std::vector<int>   hops;
+};
+
+// dungeons: a recruit walk may cross a dungeon (Ranguemont Pass from Beaucedine). Citizen and shop
+// plans keep the default, which skips every edge into one.
+auto footReach(const xi::ZoneId from, const bool dungeons = false) -> const FootRows&
 {
     struct Key
     {
         uint16 zone{};
         uint32 minutes{};
+        bool   dungeons{};
         auto   operator<(const Key& other) const -> bool
         {
-            return zone < other.zone || (zone == other.zone && minutes < other.minutes);
+            return std::tie(zone, minutes, dungeons) < std::tie(other.zone, other.minutes, other.dungeons);
         }
     };
-    static std::map<Key, std::vector<float>> cache;
-    static const std::vector<float>          none;
-    const auto                               start   = static_cast<uint16>(from);
-    const auto                               minutes = moveHopMinutes();
+    static std::map<Key, FootRows> cache;
+    static const FootRows          none;
+    const auto                     start   = static_cast<uint16>(from);
+    const auto                     minutes = moveHopMinutes();
     if (start >= MAX_ZONEID)
     {
         return none;
     }
-    const Key key{ start, minutes };
+    const Key key{ start, minutes, dungeons };
     if (const auto it = cache.find(key); it != cache.end())
     {
         return it->second;
@@ -6610,10 +6654,12 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
     const float             slack = jeuno ? kJeunoSlack : kFootSlack;
     const float             inf   = cap + 1.0f;
     std::vector<float>      dist(MAX_ZONEID, inf);
+    std::vector<int>        lines(MAX_ZONEID, -1);
     std::vector<position_t> entry(MAX_ZONEID);
     std::vector<int32>      via(MAX_ZONEID, -1);
     std::vector<uint8>      settled(MAX_ZONEID, 0);
-    dist[start] = 0.0f;
+    dist[start]  = 0.0f;
+    lines[start] = 0;
 
     loadZone(start, true);
     float cross = 0.0f;
@@ -6686,7 +6732,7 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
                 continue;
             }
             // resume() skips a dungeon door on every citizen trip. footReach is that offer.
-            if (dungeonZone(edge.to).value_or(false))
+            if (!dungeons && dungeonZone(edge.to).value_or(false))
             {
                 continue;
             }
@@ -6710,7 +6756,7 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
             {
                 continue;
             }
-            if (dungeonZone(edge.to).value_or(false))
+            if (!dungeons && dungeonZone(edge.to).value_or(false))
             {
                 continue;
             }
@@ -6760,12 +6806,13 @@ auto footReach(const xi::ZoneId from) -> const std::vector<float>&
             if (nextCost < dist[next] && nextCost * slack <= cap)
             {
                 dist[next]  = nextCost;
+                lines[next] = lines[zoneId] + 1;
                 entry[next] = edge.destination;
                 via[next]   = static_cast<int32>(ei);
             }
         }
     }
-    const auto placed = cache.emplace(key, std::move(dist));
+    const auto placed = cache.emplace(key, FootRows{ std::move(dist), std::move(lines) });
     return placed.first->second;
 }
 } // namespace
@@ -6820,9 +6867,25 @@ auto onFootWithinCap(const xi::ZoneId from, const xi::ZoneId to) -> bool
         return true;
     }
     const auto  id   = static_cast<uint16>(to);
-    const auto& dist = footReach(from);
+    const auto& dist = footReach(from).dist;
     const float cap  = static_cast<float>(moveHopMinutes()) * 60.0f;
     return id < dist.size() && dist[id] <= cap;
+}
+
+auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at) -> int
+{
+    if (camp == at)
+    {
+        return 0;
+    }
+    const auto  id   = static_cast<uint16>(at);
+    const auto& rows = footReach(camp, true);
+    const float cap  = static_cast<float>(moveHopMinutes()) * 60.0f;
+    if (id >= rows.dist.size() || id >= rows.hops.size() || rows.dist[id] > cap)
+    {
+        return -1;
+    }
+    return rows.hops[id];
 }
 
 void warmFootReach()
@@ -6999,10 +7062,21 @@ auto routeNamed(const uint32 charId, const std::string_view what) -> bool
     return it != gWalks.end() && it->second.tripWhat == what;
 }
 
-auto partyRouteOn(const uint32 charId) -> bool
+auto partyRouteOn(const CCharEntity* PChar) -> bool
 {
-    const auto it = gWalks.find(charId);
-    return it != gWalks.end() && partyWalkLabel(it->second.tripWhat);
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    const auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end())
+    {
+        return false;
+    }
+    const auto& walk    = it->second;
+    const bool  goalSet = walk.goal != xi::ZoneId::Unknown;
+    const bool  inGoal  = goalSet && PChar->loc.zone != nullptr && PChar->getZone() == walk.goal;
+    return partyWalkActive(walk.tripWhat, walk.used, PChar->PParty != nullptr, goalSet, inGoal);
 }
 
 auto routeTouchMenu(const CCharEntity* PChar) -> bool
@@ -7331,39 +7405,83 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     const bool realFollowWalk = (what == "pfollow" || what == "follow") && bot != nullptr && bot->playerFollowParty != 0;
     if (paused(PChar, realFollowWalk))
     {
-        // A mob on this bot, or on a party member, is a fight, and the walk waits for it as before.
-        // Stale: a dead mob, or one fighting nobody, or nobody in this party.
-        auto*       PFoe  = PChar->PAI != nullptr && !PChar->isDead() && !PChar->PAI->IsEngaged() ? PChar->GetBattleTarget() : nullptr;
-        const auto* POn   = PFoe != nullptr ? PFoe->GetBattleTarget() : nullptr;
-        const bool  stale = PFoe != nullptr && (PFoe->isDead() || POn == nullptr ||
-                                               (POn != PChar && (PChar->PParty == nullptr || POn->PParty != PChar->PParty)));
+        // A mob on this bot, a party or alliance member, or a pet of theirs is a fight, and the walk waits for it as before.
+        // Stale: a dead mob, or one fighting nobody, or nobody of ours.
+        auto*       PFoe = PChar->PAI != nullptr && !PChar->isDead() && !PChar->PAI->IsEngaged() ? PChar->GetBattleTarget() : nullptr;
+        const auto* POn  = PFoe != nullptr ? PFoe->GetBattleTarget() : nullptr;
+        const auto  ours = [&](const CBattleEntity* PWho) -> std::pair<bool, bool>
+        {
+            // {same party, same alliance}
+            if (PWho == nullptr || PChar->PParty == nullptr || PWho->PParty == nullptr)
+            {
+                return { false, false };
+            }
+            const bool party    = PWho->PParty == PChar->PParty;
+            const bool alliance = !party && PChar->PParty->m_PAlliance != nullptr && PWho->PParty->m_PAlliance == PChar->PParty->m_PAlliance;
+            return { party, alliance };
+        };
+        TargetSeen seen;
+        seen.foe = PFoe != nullptr;
+        if (PFoe != nullptr)
+        {
+            seen.foeDead  = PFoe->isDead();
+            seen.onNobody = POn == nullptr;
+            if (POn != nullptr)
+            {
+                seen.onSelf                        = POn == PChar;
+                std::tie(seen.onParty, seen.onAlliance) = ours(POn);
+                if (const auto* PMaster = POn->PMaster; PMaster != nullptr && POn != PMaster)
+                {
+                    const auto [party, alliance] = ours(PMaster);
+                    seen.onOurPet                = PMaster == PChar || party || alliance;
+                }
+            }
+        }
+        const bool stale = staleTarget(seen);
+        auto       found = gWalks.find(PChar->id);
         if (!stale && partyWalkLabel(what))
         {
             // A real fight is not a stall. Without this, the first tick after a fight at the stand
             // would count the whole fight against the walk.
-            if (const auto it = gWalks.find(PChar->id); it != gWalks.end() && it->second.progressOn)
+            if (found != gWalks.end() && found->second.progressOn)
             {
-                it->second.progressAt = tick;
+                found->second.progressAt = tick;
             }
         }
-        if (stale && stallArms(what, moveFallbackSeconds()))
+        // A leftover target pauses every hop kind the same way: a zone line, a home point, a guide,
+        // a chocobo, an outpost, a ride. The bot is not moving, so the clock is time alone.
+        if (stale && stallArms(what, moveFallbackSeconds()) && found != gWalks.end() && found->second.used && found->second.tripWhat == what &&
+            found->second.at < found->second.hops.size())
         {
-            if (const auto it = gWalks.find(PChar->id); it != gWalks.end() && it->second.used && it->second.tripWhat == what &&
-                                                        it->second.at < it->second.hops.size() && it->second.hops[it->second.at].kind == HopKind::Line)
+            auto& walk = found->second;
+            const auto gapMs = std::chrono::duration_cast<std::chrono::milliseconds>(tick - walk.routeTick).count();
+            if (!walk.progressOn || walk.progressHop != walk.at)
             {
-                auto&      walk      = it->second;
-                const auto lineIndex = walk.hops[walk.at].line;
-                if (lineIndex < gEdges.size())
+                walk.progressHop     = walk.at;
+                walk.progressOn      = true;
+                walk.progressAt      = tick;
+                walk.progressCheck   = tick;
+                // Unknown target here. The first walking tick after the pause resets the clock.
+                walk.progressDist    = std::numeric_limits<float>::max();
+                walk.progressPos     = PChar->loc.p;
+                walk.progressHasPrev = false;
+            }
+            else if (stallResumeRestarts(true, gapMs, thinkCadenceMs()))
+            {
+                walk.progressAt = tick;
+            }
+            walk.routeTick     = tick;
+            const auto elapsed = static_cast<uint32>(std::chrono::duration_cast<std::chrono::seconds>(tick - walk.progressAt).count());
+            if (stallDue(true, false, elapsed, moveFallbackSeconds()))
+            {
+                const auto& now = walk.hops[walk.at];
+                std::string tag = std::string(hopWord(now.kind));
+                if (now.kind == HopKind::Line && now.line < gEdges.size())
                 {
-                    walk.routeTick = tick;
-                    const Edge hop = gEdges[lineIndex];
-                    const auto& at = walk.meshOk ? walk.meshAt : hop.origin;
-                    if (progressStalled(walk, PChar, at, tick, walk.meshOk))
-                    {
-                        logPartyStall(walk, PChar, hop.tag);
-                        return doFallback(walk, PChar, "no progress");
-                    }
+                    tag = gEdges[now.line].tag;
                 }
+                logPartyStall(walk, PChar, tag);
+                return doFallback(walk, PChar, "no progress");
             }
         }
         return RouteMove::Moving;
@@ -7417,6 +7535,16 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     if (spotSet(goalAt) && !keptGoal)
     {
         walk.goalAt = goalAt;
+    }
+    // A party walk that was not driven for a while (a fight path that returns before routeToZone)
+    // restarts its clock, or the first tick back would count that whole gap as standing still.
+    if (walk.progressOn && partyWalkLabel(what.empty() ? std::string_view(walk.tripWhat) : what) &&
+        stallResumeRestarts(true, std::chrono::duration_cast<std::chrono::milliseconds>(tick - walk.routeTick).count(), thinkCadenceMs()))
+    {
+        walk.progressAt      = tick;
+        walk.progressCheck   = tick;
+        walk.progressPos     = PChar->loc.p;
+        walk.progressHasPrev = false;
     }
     walk.routeBot     = bot;
     walk.routePackets = packets;
@@ -7872,6 +8000,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             {
                 walk.meshSet  = true;
                 walk.meshLine = lineIndex;
+                walk.stepOn   = false;
                 if (at.take == MeshTake::Point)
                 {
                     walk.meshOk = true;
@@ -7920,7 +8049,21 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         }
 
         const auto label = what.empty() ? std::string_view("a zone line") : what;
-        if (progressStalled(walk, PChar, walk.meshAt, tick, true))
+        // The snapped stand can sit up to kLineRange from the line, and guardWalk stops kLineStand short
+        // of it: a bot on the far side then stood just outside kLineRange forever. A party walk steps on
+        // toward the line itself, and keeps stepping on until this hop ends: handing back to guardWalk
+        // once the path wandered past 5 yalms from the stand paced the bot between the two forever.
+        // While stepping on, the clock measures against the line. If the mesh will not take it there,
+        // the clock fires.
+        const bool stepping = walk.stepOn && walk.stepOnLine == lineIndex && walk.stepOnHop == walk.at;
+        if (stepOnNow(partyWalkLabel(walk.tripWhat), stepping, distance(PChar->loc.p, walk.meshAt, true) <= kLineStand + 1.0f))
+        {
+            walk.stepOn     = true;
+            walk.stepOnLine = lineIndex;
+            walk.stepOnHop  = walk.at;
+        }
+        const bool stepOnLine = walk.stepOn && walk.stepOnLine == lineIndex && walk.stepOnHop == walk.at;
+        if (progressStalled(walk, PChar, stepOnLine ? hop.origin : walk.meshAt, tick, true))
         {
             if (anotherExit())
             {
@@ -7929,10 +8072,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             logPartyStall(walk, PChar, hop.tag);
             return doFallback(walk, PChar, "no progress");
         }
-        // The snapped stand can sit up to kLineRange from the line, and guardWalk stops kLineStand short
-        // of it: a bot on the far side then stood just outside kLineRange forever. A party walk steps on
-        // toward the line itself. If the mesh will not take it there, the stall clock above fires.
-        if (partyWalkLabel(walk.tripWhat) && distance(PChar->loc.p, walk.meshAt, true) <= kLineStand + 1.0f)
+        if (stepOnLine)
         {
             moveToward(PChar, hop.origin, kLineRange - 1.0f, tick);
             return RouteMove::Moving;

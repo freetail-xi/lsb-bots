@@ -100,7 +100,9 @@ xi.settings.bots =
     PARTY_LEVEL_SPREAD   = 3,  -- Levels. Every member stays within this of the leader's level when the party started (highest minus lowest at most twice this). Invites use it
     PARTY_RECRUIT_MINUTES = 20, -- A party still short of 6 after this long disbands, and that leader waits this long before starting another. 0 never disbands
     -- When a leader fills seats: the camp zone, then one zone line, then two, then farther.
-    -- No route, or an on-foot walk over MOVE_HOP_MINUTES, is never invited. Inside one band the
+    -- No route, or an on-foot walk over MOVE_HOP_MINUTES (dungeons count as on foot), is never invited.
+    -- A bot outside the camp zone must be idle and not busy (shop, craft, fishing, auction, bazaar,
+    -- an activity or an errand). Inside one band the
     -- job mix decides as before; a tie goes to a bot already walking to this band's meet
     -- (with MEET_FIX also one already waiting in a meet zone), then the higher level.
     -- false keeps today's invite: same zone, then a bot at the meet or already walking there from anywhere.

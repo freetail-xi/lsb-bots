@@ -397,43 +397,29 @@ auto pickRole(const Roles& roles, const std::vector<bots::Bot*>& candidates, con
     {
         auto* PCharA = a->entity();
         auto* PCharB = b->entity();
+        int   ra     = 0;
+        int   rb     = 0;
+        bool  lower  = false;
         if (slot == Slot::Healer)
         {
-            const int ra = healerRank(PCharA->GetMJob());
-            const int rb = healerRank(PCharB->GetMJob());
-            if (ra != rb)
-            {
-                return ra > rb;
-            }
+            ra = healerRank(PCharA->GetMJob());
+            rb = healerRank(PCharB->GetMJob());
         }
         else if (slot == Slot::Tank)
         {
-            const int ra = tankScore(PCharA->GetMJob());
-            const int rb = tankScore(PCharB->GetMJob());
-            if (ra != rb)
-            {
-                return ra > rb;
-            }
+            ra = tankScore(PCharA->GetMJob());
+            rb = tankScore(PCharB->GetMJob());
         }
         else
         {
-            const int ra = bots::pullerRank(PCharA->GetMJob(), PCharA->GetMLevel());
-            const int rb = bots::pullerRank(PCharB->GetMJob(), PCharB->GetMLevel());
-            if (ra != rb)
-            {
-                return ra < rb;
-            }
+            ra    = bots::pullerRank(PCharA->GetMJob(), PCharA->GetMLevel());
+            rb    = bots::pullerRank(PCharB->GetMJob(), PCharB->GetMLevel());
+            lower = true;
         }
-        if (preferMeet)
-        {
-            const bool am = meetWalker(a);
-            const bool bm = meetWalker(b);
-            if (am != bm)
-            {
-                return am;
-            }
-        }
-        return PCharA->GetMLevel() > PCharB->GetMLevel();
+        // Rank, then (RECRUIT_NEAR) heading to the meet, then level. meetWalker is only asked on a rank tie.
+        const bool tie = ra == rb && preferMeet;
+        return bots::recruitBetter(ra, rb, lower, preferMeet, tie && meetWalker(a), tie && meetWalker(b), static_cast<int>(PCharA->GetMLevel()),
+                                   static_cast<int>(PCharB->GetMLevel()));
     };
 
     for (const auto slot : slots)
@@ -3140,6 +3126,14 @@ class BotModule : public CPPModule
             }
             return PChar->status == xi::Status::Normal && !PChar->isDead();
         };
+        // A shop, fishing, crafting, auction, or bazaar trip, an activity, or an errand. formParties keeps the meet off
+        // these; RECRUIT_NEAR does not pull them across zone lines.
+        const auto busyBot = [](const bots::Bot& bot) -> bool
+        {
+            return bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.activity == bots::Activity::Farm ||
+                   bot.activity == bots::Activity::Gather || bot.activity == bots::Activity::Fish || bot.activity == bots::Activity::Craft ||
+                   bot.activity == bots::Activity::Bazaar || bot.activity == bots::Activity::Auction || bot.mission || bot.hourglass || bot.bag;
+        };
 
         // char id, and the online_ order of bots standing in a zone or walking to one.
         // Pool parties only consider the camp zone and that party's meet zones.
@@ -3239,6 +3233,32 @@ class BotModule : public CPPModule
                 }
             }
             return false;
+        };
+
+        // RECRUIT_NEAR: whether a bot outside the camp zone can be pulled across zone lines at all. The leader-free
+        // half of the gate, worked out once per pass per bot instead of once per leader: idle, not busy, not held by
+        // a party recruiting in its own zone (that zone is not the asking camp, so the asking leader never counts).
+        std::vector<int8> farMemo;
+        const auto        farFree = [&](const std::size_t i) -> bool
+        {
+            if (farMemo.empty())
+            {
+                farMemo.assign(online_.size(), -1);
+            }
+            if (i >= farMemo.size())
+            {
+                return false;
+            }
+            if (farMemo[i] < 0)
+            {
+                const auto& candidate = online_[i];
+                auto*       PCand     = candidate.entity();
+                const bool  gone = PCand == nullptr || candidate.leaving || candidate.citizen || candidate.egFarm || candidate.withPlayer || PCand->PParty != nullptr ||
+                                  PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal ||
+                                  bots::recruitByLeader(candidate.charId) != nullptr;
+                farMemo[i] = !gone && bots::recruitFarOk(1, busyBot(candidate), idle(candidate), held(candidate, 0)) ? 1 : 0;
+            }
+            return farMemo[i] == 1;
         };
 
         std::set<std::string> pending;
@@ -3471,8 +3491,9 @@ class BotModule : public CPPModule
 
             std::vector<bots::Bot*> same;
             std::vector<bots::Bot*> far;
-            // hops -> candidates. RECRUIT_NEAR only. The map walks the nearest band first.
-            std::map<int, std::vector<bots::Bot*>> nearBands;
+            // RECRUIT_NEAR: zones beyond the camp, nearest first. Their candidates are built only when the
+            // nearer bands could not fill the seat.
+            std::vector<bots::RecruitBand> nearBands;
             const auto consider = [&](bots::Bot& candidate)
             {
                 if (eligible(candidate, false))
@@ -3486,84 +3507,38 @@ class BotModule : public CPPModule
             };
             // Below 10 a cohort party only looks at bots already in its zone.
             // From 10 every party, city groups included, only needs the camp zone or its meet zones.
-            // RECRUIT_NEAR ranks every zone that has a route: camp, then one line, then two, then farther
-            // only while the on-foot walk is inside MOVE_HOP_MINUTES.
+            // RECRUIT_NEAR ranks every zone with an on-foot walk to the camp inside MOVE_HOP_MINUTES (dungeons
+            // included): camp, then one line, then two, then farther.
             const bool nearOn    = bots::recruitNearOn();
             const bool localOnly = bots::botCohort(*bot) != 0 && bots::partyBandCenter(PChar) < 10;
             if (nearOn && !localOnly)
             {
-                std::map<uint16, int>  hopCache;
-                std::map<uint16, bool> footCache;
-                const auto hopsFor = [&](const xi::ZoneId zone) -> int
+                // The camp band. It is also partyFrom's pool below when the leader has no party yet.
+                if (const auto at = atZone.find(static_cast<uint16>(rec->zone)); at != atZone.end())
                 {
-                    const auto key = static_cast<uint16>(zone);
-                    if (const auto it = hopCache.find(key); it != hopCache.end())
+                    for (const auto i : at->second)
                     {
-                        return it->second;
+                        if (i < online_.size() && freeAgent(online_[i]) && online_[i].entity()->getZone() == rec->zone)
+                        {
+                            same.push_back(&online_[i]);
+                        }
                     }
-                    // From the camp: one breadth-first search per camp zone, cached for the process,
-                    // instead of one per candidate zone. Zone lines are two-way.
-                    int hops = -1;
-                    if (zone == rec->zone)
-                    {
-                        hops = 0;
-                    }
-                    else if (const auto reach = bots::zoneReach(rec->zone, zone))
-                    {
-                        hops = reach->hops;
-                    }
-                    hopCache.emplace(key, hops);
-                    return hops;
-                };
-                const auto footFor = [&](const xi::ZoneId zone) -> bool
+                }
+                // Below 10 stays in the zone.
+                if (bots::partyBandCenter(PChar) >= 10)
                 {
-                    const auto key = static_cast<uint16>(zone);
-                    if (const auto it = footCache.find(key); it != footCache.end())
+                    std::vector<bots::RecruitZone> zones;
+                    zones.reserve(atZone.size());
+                    for (const auto& [key, idxs] : atZone)
                     {
-                        return it->second;
+                        (void)idxs;
+                        const auto zone = static_cast<xi::ZoneId>(key);
+                        if (zone != rec->zone)
+                        {
+                            zones.push_back(bots::RecruitZone{ key, bots::recruitFootHops(rec->zone, zone) });
+                        }
                     }
-                    const bool ok = bots::onFootWithinCap(rec->zone, zone);
-                    footCache.emplace(key, ok);
-                    return ok;
-                };
-                for (const auto& [key, idxs] : atZone)
-                {
-                    const auto zone = static_cast<xi::ZoneId>(key);
-                    const int  hops = hopsFor(zone);
-                    const bool foot = hops > 0 && footFor(zone);
-                    if (!bots::recruitRouteOk(hops, foot))
-                    {
-                        continue;
-                    }
-                    for (const auto i : idxs)
-                    {
-                        if (i >= online_.size())
-                        {
-                            continue;
-                        }
-                        auto& candidate = online_[i];
-                        if (!freeAgent(candidate))
-                        {
-                            continue;
-                        }
-                        auto* PCand = candidate.entity();
-                        if (hops == 0)
-                        {
-                            if (PCand->getZone() == rec->zone)
-                            {
-                                same.push_back(&candidate);
-                                nearBands[0].push_back(&candidate);
-                            }
-                            continue;
-                        }
-                        // Below 10 stays in the zone. A neighbour still has to be idle, and a party
-                        // already standing with them keeps them.
-                        if (bots::partyBandCenter(PChar) < 10 || PCand->getZone() == rec->zone || !idle(candidate) || held(candidate, PChar->id))
-                        {
-                            continue;
-                        }
-                        nearBands[hops].push_back(&candidate);
-                    }
+                    nearBands = bots::recruitBands(std::move(zones));
                 }
             }
             else if (localOnly)
@@ -3641,17 +3616,39 @@ class BotModule : public CPPModule
             }
             if (pick == nullptr && nearOn && !localOnly)
             {
-                // pickRecruit's order: nearest band, then the job mix, meet walkers on a tie.
-                for (auto& [hops, band] : nearBands)
+                // Nearest band first: the camp, then one line, then two, then farther. Inside a band the job
+                // mix, then a bot heading to the meet, then level; char id order breaks what is left.
+                const auto pickFrom = [&](std::vector<bots::Bot*> band) -> bool
                 {
-                    (void)hops;
+                    bots::recruitSortById(band, [](const bots::Bot* one) { return one->charId; });
                     auto narrowed = nearLeader(&*bot, band, rec->center, lo, hi);
                     std::erase(narrowed, &*bot);
                     pick = pickRole(folded, narrowed, static_cast<int>(rec->center), lo, hi, true, rec->meetTown, rec->meetDoor, rec->meetDoor2);
-                    if (pick != nullptr)
+                    return pick != nullptr;
+                };
+                if (!pickFrom(same))
+                {
+                    (void)bots::recruitFirstBand(nearBands, [&](const bots::RecruitBand& band) -> bool
                     {
-                        break;
-                    }
+                        std::vector<bots::Bot*> cands;
+                        for (const auto key : band.zones)
+                        {
+                            const auto at = atZone.find(key);
+                            if (at == atZone.end())
+                            {
+                                continue;
+                            }
+                            for (const auto i : at->second)
+                            {
+                                // The cheap per-pass gate first, then this leader's own.
+                                if (i < online_.size() && farFree(i) && freeAgent(online_[i]))
+                                {
+                                    cands.push_back(&online_[i]);
+                                }
+                            }
+                        }
+                        return pickFrom(std::move(cands));
+                    });
                 }
             }
             else if (pick == nullptr)
@@ -3734,10 +3731,7 @@ class BotModule : public CPPModule
                 const auto meet   = bots::partyMeetFor(level, nation, PChar->getZone());
                 if (!bots::partyMeetZone(PChar->getZone(), meet))
                 {
-                    const bool busy = bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.activity == bots::Activity::Farm ||
-                                      bot.activity == bots::Activity::Gather || bot.activity == bots::Activity::Fish || bot.activity == bots::Activity::Craft ||
-                                      bot.activity == bots::Activity::Bazaar || bot.activity == bots::Activity::Auction || bot.mission || bot.hourglass ||
-                                      bot.bag;
+                    const bool busy = busyBot(bot);
                     // This process does not run that town. travel() there would repeat every tick.
                     // An errand owns its route. Drop a meet a previous pass set, without endRoute.
                     const bool remote = bots::splitMode() && !bots::zoneLocal(meet.spot.zone);

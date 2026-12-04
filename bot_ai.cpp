@@ -21689,10 +21689,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A free bot with ACTIVITIES keeps its activity in an empty zone, the way SOLO_ACTIVE does for the starting areas.
         // A citizen trip is exempt too, or routeToZone never advances through an empty field.
         // A starter walk is exempt for the same reason. Inside the goal zone the route is already finished, so toStarter counts.
-        // So is every party walk (pfollow, recruit, camp, the meet): standIdle's Clear() froze a member mid-route in an
-        // empty field with no stuck, no-progress, or fallback line, because routeToZone never ran to arm the clock.
+        // So is a live party walk (pfollow, recruit, camp, the meet) of a bot still in that party: standIdle's Clear() froze
+        // a member mid-route in an empty field with no stuck, no-progress, or fallback line, because routeToZone never ran
+        // to arm the clock. A leftover walk record (kicked, disbanded, already in the goal zone) still stands idle.
         if (ownMove && !virtueBack && !active && !keyGather && !holdGather && !bot.partyMeet && !haremHunt && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
-            bot.bagSeek == 0 && !citizenTripActive(bot.charId) && !bot.toStarter && !partyRouteOn(bot.charId) &&
+            bot.bagSeek == 0 && !citizenTripActive(bot.charId) && !bot.toStarter && !routeNamed(bot.charId, "starter") && !partyRouteOn(PChar) &&
             !walkFight && !partyFight(PChar, PTarget) && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
         {
             if (bot.shop && onShopTrip(bot, packets, PChar, tick))
