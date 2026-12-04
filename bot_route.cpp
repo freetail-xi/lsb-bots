@@ -7054,9 +7054,11 @@ auto partyRouteOn(const CCharEntity* PChar, const timer::time_point tick) -> boo
     const auto& walk    = it->second;
     const bool  goalSet = walk.goal != xi::ZoneId::Unknown;
     const bool  inGoal  = goalSet && PChar->loc.zone != nullptr && PChar->getZone() == walk.goal;
-    const bool  driven  = walk.routeTick != timer::time_point{} &&
-                          walkDrivenRecently(std::chrono::duration_cast<std::chrono::milliseconds>(tick - walk.routeTick).count(), thinkCadenceMs());
-    return partyWalkActive(walk.tripWhat, walk.used, PChar->PParty != nullptr, goalSet, inGoal, driven);
+    // No recency term: the member's follow() runs after the idle-stand gate, so a walk paused by a fight,
+    // a rest or a cast would never be driven again once it went stale (the efe05da freeze). In a party,
+    // a goal not yet reached and a used record already reject kicked, disbanded and arrived walks.
+    (void)tick;
+    return partyWalkActive(walk.tripWhat, walk.used, PChar->PParty != nullptr, goalSet, inGoal, true);
 }
 
 auto routeTouchMenu(const CCharEntity* PChar) -> bool
