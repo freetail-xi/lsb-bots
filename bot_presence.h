@@ -762,9 +762,10 @@ inline auto plan(const PlanIn& in) -> std::vector<Assign>
     return out;
 }
 
-// What arming one row did. Bot: this bot can't go there (route, its own claim, cold search); the bot is
-// held for that zone for the rest of the call. Zone: nobody can go there now (every built spot taken, a party
-// camping, no place to stand); the zone is closed for that kind of send for the rest of the call, no bot held.
+// What arming one row did. Bot: this bot can't go there (route, its own claim, cold search, no place to stand
+// at its level); the bot is held for that zone for the rest of the call. Zone: nobody can go there now (every
+// built spot taken, a party camping, the zone not running on this map); the zone is closed for that kind of
+// send for the rest of the call, no bot held.
 enum class ArmResult : uint8_t
 {
     Sent,
@@ -783,7 +784,8 @@ inline auto armResult(const ArmResult result) -> ArmResult
 }
 
 // A zone-wide refusal. A solo refusal closes the zone to solos (a party seed may still stand there);
-// a party refusal had no place to stand at all, so the zone is shut.
+// a party refusal is zone-wide only when nobody can stand there (zone not running here), so the zone is shut.
+// A party seed refused for its own level is ArmResult::Bot and leaves the zone open to solos.
 inline void closeZone(ZoneHave& zone, const bool party)
 {
     if (party)
@@ -794,6 +796,15 @@ inline void closeZone(ZoneHave& zone, const bool party)
     {
         zone.claimRefused = true;
     }
+}
+
+// presencePoint found no place to stand. The stand depends on the bot's level (the kCamps row for that level,
+// else findCamps(level), which keeps only mobs near that level), so an unsuitable level - an L10 for a 1-10
+// starter field, a floor with no kCamps row, a party row with no built spots - is that bot's refusal: it is
+// held and the next bot is tried. Only a zone not running on this map is nobody's. Solo and party alike.
+inline auto noPlaceResult(const bool zoneLoaded) -> ArmResult
+{
+    return zoneLoaded ? ArmResult::Bot : ArmResult::Zone;
 }
 
 inline auto zoneClosed(const ZoneHave& zone, const bool party) -> bool

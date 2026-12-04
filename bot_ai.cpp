@@ -23682,7 +23682,7 @@ enum class PresenceArm : uint8
 {
     Sent,
     Refused, // held for kHoldMinutes on that bot and zone
-    Full,    // nobody can go there now: every built spot taken, a party camping, no place to stand. Zone closed for the check, no hold
+    Full,    // nobody can go there now: every built spot taken, a party camping, zone not running here. Zone closed for the check, no hold
     Cold,    // the on-foot search from here is not cached and this check's budget is spent. Not held
 };
 
@@ -23830,8 +23830,14 @@ auto presenceTry(Bot& bot, CCharEntity* PChar, const uint16 zone, const bool par
     {
         return PresenceArm::Sent;
     }
-    // allowed() found no place to stand in the zone. A failed claim or begin is this bot's.
-    return ops.spot ? PresenceArm::Refused : PresenceArm::Full;
+    // A failed claim or begin is this bot's. allowed() found no place to stand: presencePoint is by level (camp row,
+    // else findCamps(level)), so that is this bot's too unless the zone is not running here (noPlaceResult).
+    if (ops.spot)
+    {
+        return PresenceArm::Refused;
+    }
+    const bool loaded = zoneutils::GetZone(dest) != nullptr;
+    return bots::presence::noPlaceResult(loaded) == bots::presence::ArmResult::Zone ? PresenceArm::Full : PresenceArm::Refused;
 }
 
 } // namespace

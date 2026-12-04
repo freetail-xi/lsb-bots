@@ -722,6 +722,88 @@ void testFixR2()
     check(bots::presence::routeGate(true, false, budget, [] { return false; }) == bots::presence::RouteGate::Refused, "R2-4 over the hop cap is refused");
 }
 
+// R3: presencePoint finds a stand by the bot's level, so "no place to stand" for a loaded zone is that bot's refusal.
+void testFixR3()
+{
+    using bots::presence::ArmResult;
+    check(bots::presence::noPlaceResult(true) == ArmResult::Bot, "FR3 no stand at this level is per bot");
+    check(bots::presence::noPlaceResult(false) == ArmResult::Zone, "FR3 a zone not running here is zone-wide");
+
+    // West Ronfaure (1-10) one short. The L10 is picked first (lower id) and has no stand at its level; the L4 does.
+    std::vector<bots::presence::BotFact> pair{ botAt(1, 10, 0, 230), botAt(2, 4, 0, 230) };
+    bots::presence::ZoneHave west{ 100, 5, 0, false, false };
+    bots::presence::PlanIn   in;
+    in.enabled = true;
+    in.have    = &west;
+    in.haveN   = 1;
+    in.bots    = pair.data();
+    in.botN    = pair.size();
+    // The same answer presenceTry gives once presencePoint(zone, level) is empty in a loaded zone.
+    auto byLevel = [](const bots::presence::Assign& row) { return row.level >= 10 ? bots::presence::noPlaceResult(true) : ArmResult::Sent; };
+    check(bots::presence::plan(in).front().id == 1, "FR3 the L10 is the first pick for the starter");
+    std::vector<uint32_t> tried;
+    const auto sent = bots::presence::planSends(in,
+                                                [&](const bots::presence::Assign& row)
+                                                {
+                                                    tried.push_back(row.id);
+                                                    return byLevel(row);
+                                                });
+    check(tried.size() == 2 && tried[0] == 1 && tried[1] == 2, "FR3 the L10 is tried once, then the L4", std::to_string(tried.size()) + " tries");
+    check(sent.size() == 1 && sent[0].id == 2 && sent[0].zone == 100 && !west.claimRefused && !west.shut,
+          "FR3 the L10 is held and the next round sends the L4; the zone stays open");
+
+    // Before R3 the same refusal closed the zone: nobody was sent and the L10 was picked first again next check.
+    const auto old = bots::presence::planSends(in, [](const bots::presence::Assign& row) { return row.level >= 10 ? ArmResult::Zone : ArmResult::Sent; });
+    check(old.empty(), "FR3 (contrast) a zone-wide answer for a level refusal starves the floor");
+
+    // Next check: the L10's hold (presenceRefused) is in its mask, so the plan goes straight to the L4.
+    pair[0].held = bots::presence::floorBit(100);
+    const auto next = bots::presence::plan(in);
+    check(next.size() == 1 && next[0].id == 2, "FR3 the held L10 is skipped at the next check");
+    pair[0].held = 0;
+
+    // A party seed with no stand at its level (no built spots in its row, no findCamps camp) holds that bot only:
+    // the zone is not shut, so a solo still goes there.
+    std::vector<bots::presence::BotFact> dunesPool{ botAt(1, 12, 0, 230), botAt(2, 14, 0, 230), botAt(3, 15, 0, 230) };
+    bots::presence::ZoneHave dunes{ 103, 2, 0, false, false };
+    bots::presence::PlanIn   din;
+    din.enabled    = true;
+    din.botParties = true;
+    din.cap        = 2;
+    din.have       = &dunes;
+    din.haveN      = 1;
+    din.bots       = dunesPool.data();
+    din.botN       = dunesPool.size();
+    int partyTries = 0;
+    const auto dSent = bots::presence::planSends(din,
+                                                 [&](const bots::presence::Assign& row)
+                                                 {
+                                                     if (row.party)
+                                                     {
+                                                         ++partyTries;
+                                                         return bots::presence::noPlaceResult(true);
+                                                     }
+                                                     return ArmResult::Sent;
+                                                 });
+    bool soloDunes = !dSent.empty();
+    for (const auto& row : dSent)
+    {
+        soloDunes = soloDunes && row.zone == 103 && !row.party;
+    }
+    check(partyTries >= 1 && soloDunes, "FR3 a party seed refused for its level leaves the zone open to solos",
+          std::to_string(dSent.size()) + " sent, " + std::to_string(partyTries) + " party tries");
+
+    // A zone not running here still shuts it for the party and the solos.
+    int dTries = 0;
+    const auto shutSent = bots::presence::planSends(din,
+                                                    [&](const bots::presence::Assign& row)
+                                                    {
+                                                        ++dTries;
+                                                        return row.party ? bots::presence::noPlaceResult(false) : ArmResult::Sent;
+                                                    });
+    check(shutSent.empty() && dTries == 1, "FR3 a zone-wide party refusal shuts the zone", std::to_string(dTries) + " tries");
+}
+
 } // namespace
 
 int main()
@@ -738,6 +820,7 @@ int main()
     testArmOrder();
     testCoolingAndCold();
     testFixR2();
+    testFixR3();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }
