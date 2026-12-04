@@ -128,8 +128,8 @@ auto routeSupply(CCharEntity* PChar, Bot* bot, PacketSystem* packets, timer::tim
 void clearSupplyRun(uint32 charId);
 
 // A pfollow, follow, recruit, camp, party, or starter walk is live: the bot is in a party and has not
-// reached the walk's goal zone. A finished or abandoned record left in the walk table is not.
-auto partyRouteOn(const CCharEntity* PChar) -> bool;
+// reached the walk's goal zone, and routeToZone drove it recently. A finished or abandoned record left in the walk table is not.
+auto partyRouteOn(const CCharEntity* PChar, timer::time_point tick) -> bool;
 
 // Selbina's ticket event stays open while the bot is still outside the dock line.
 // One step toward the dock. True means the caller must not end the event yet.

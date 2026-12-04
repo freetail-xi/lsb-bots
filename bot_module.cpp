@@ -3640,8 +3640,17 @@ class BotModule : public CPPModule
                             }
                             for (const auto i : at->second)
                             {
-                                // The cheap per-pass gate first, then this leader's own.
-                                if (i < online_.size() && farFree(i) && freeAgent(online_[i]))
+                                // The level test first (most of a far zone is out of band), then the per-pass gate, then this leader's own.
+                                if (i >= online_.size())
+                                {
+                                    continue;
+                                }
+                                const auto* PLevel = online_[i].entity();
+                                if (PLevel == nullptr || !bots::fitsBand(rec->center, lo, hi, static_cast<int>(PLevel->GetMLevel())))
+                                {
+                                    continue;
+                                }
+                                if (farFree(i) && freeAgent(online_[i]))
                                 {
                                     cands.push_back(&online_[i]);
                                 }

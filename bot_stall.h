@@ -15,8 +15,8 @@ inline auto partyWalkLabel(const std::string_view what) -> bool
     return what == "pfollow" || what == "follow" || what == "recruit" || what == "camp" || what == "party" || what == "starter";
 }
 
-// MOVE_FALLBACK_SECONDS 0 arms nothing. Every party label arms while it is on: a walk paused by a
-// leftover battle target, and a bot standing on the snapped zone-line stand, both keep the clock.
+// MOVE_FALLBACK_SECONDS 0 arms nothing. Every party label arms while it is on: a bot standing on the
+// snapped zone-line stand keeps the clock. (A leftover battle target is cleared, not clocked: pauseStep.)
 inline auto stallArms(const std::string_view label, const std::uint32_t fallbackSeconds) -> bool
 {
     return fallbackSeconds > 0 && partyWalkLabel(label);
@@ -78,22 +78,48 @@ inline auto staleTarget(const TargetSeen& seen) -> bool
     return !(seen.onSelf || seen.onParty || seen.onAlliance || seen.onOurPet);
 }
 
+// What routeToZone does with a paused walk. A stale target is cleared and the walk goes on this
+// same tick: no clock, so a dead deck mob cannot pull a bot off a ferry and a walk with no record
+// yet cannot freeze. Anything else (engaged, dead, a real fight) waits as before.
+enum class PauseStep
+{
+    Wait,
+    ClearAndWalk,
+};
+
+inline auto pauseStep(const TargetSeen& seen) -> PauseStep
+{
+    return staleTarget(seen) ? PauseStep::ClearAndWalk : PauseStep::Wait;
+}
+
 // routeToZone was not called for a while (a fight path, a rest, a menu that returns first).
 // The clock restarts: that gap is not time spent standing at the line. thinkMs is how often this
 // bot thinks (AWAY_THINK_EVERY x 400 ms): a slow-thinking bot's normal cadence is never a gap, or
 // the clock would restart on every call and never fire.
+inline auto stallGapMs(const std::int64_t thinkMs) -> std::int64_t
+{
+    return thinkMs * 2 > 5000 ? thinkMs * 2 : 5000;
+}
+
 inline auto stallResumeRestarts(const bool clockOn, const std::int64_t gapMs, const std::int64_t thinkMs) -> bool
 {
-    const std::int64_t gap = thinkMs * 2 > 5000 ? thinkMs * 2 : 5000;
-    return clockOn && gapMs > gap;
+    return clockOn && gapMs > stallGapMs(thinkMs);
+}
+
+// routeToZone drove this walk within two of the bot's think slots (never under 5 s, so a lagging
+// server tick or one skipped think does not drop a walk that is still being driven).
+inline auto walkDrivenRecently(const std::int64_t gapMs, const std::int64_t thinkMs) -> bool
+{
+    return gapMs >= 0 && gapMs <= stallGapMs(thinkMs);
 }
 
 // The late empty-zone idle stand lets a party walk run only while it is a live one: the bot is in
-// a party, the walk is in use, and its goal zone is not where the bot already stands. A finished
-// or abandoned walk stays in gWalks (a member kicked mid-pfollow, a party that disbanded).
-inline auto partyWalkActive(const std::string_view label, const bool used, const bool inParty, const bool goalSet, const bool inGoalZone) -> bool
+// a party, the walk is in use, it was driven recently, and its goal zone is not where the bot
+// already stands. A finished or abandoned walk stays in gWalks (a member kicked mid-pfollow, a
+// party that disbanded, a walk its caller stopped driving).
+inline auto partyWalkActive(const std::string_view label, const bool used, const bool inParty, const bool goalSet, const bool inGoalZone, const bool drivenRecently) -> bool
 {
-    return partyWalkLabel(label) && used && inParty && goalSet && !inGoalZone;
+    return partyWalkLabel(label) && used && inParty && goalSet && !inGoalZone && drivenRecently;
 }
 
 // A party walk that reached the snapped stand steps on toward the line. Once started for this
@@ -102,6 +128,23 @@ inline auto partyWalkActive(const std::string_view label, const bool used, const
 inline auto stepOnNow(const bool partyWalk, const bool alreadyStepping, const bool atStand) -> bool
 {
     return partyWalk && (alreadyStepping || atStand);
+}
+
+// The tick the step-on first latches for a hop. The clock's distance was measured against the
+// snapped stand; from here it measures against the line, so its baseline moves to the line too.
+inline auto stepOnLatches(const bool partyWalk, const bool alreadyStepping, const bool atStand) -> bool
+{
+    return !alreadyStepping && stepOnNow(partyWalk, alreadyStepping, atStand);
+}
+
+// Re-base the no-progress baseline (distance, last moving spot, previous window) to the line.
+// progressAt is kept: the time already stood at the stand still counts.
+template <typename Clock, typename Pos>
+void stepOnRebase(Clock& walk, const float distToLine, const Pos& at)
+{
+    walk.progressDist    = distToLine;
+    walk.progressPos     = at;
+    walk.progressHasPrev = false;
 }
 
 } // namespace bots

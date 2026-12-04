@@ -1185,31 +1185,6 @@ auto thinkCadenceMs() -> int64
     return static_cast<int64>(awayThinkEvery()) * 400;
 }
 
-// For the "stalled at" line when the current hop is not a zone line.
-auto hopWord(const HopKind kind) -> std::string_view
-{
-    switch (kind)
-    {
-        case HopKind::Line:
-            return "a zone line";
-        case HopKind::Home:
-            return "a home point";
-        case HopKind::Guide:
-            return "a survival guide";
-        case HopKind::Spell:
-            return "a warp spell";
-        case HopKind::Ride:
-            return "a ride";
-        case HopKind::Exit:
-            return "a dungeon exit";
-        case HopKind::Chocobo:
-            return "a chocobo";
-        case HopKind::Outpost:
-            return "an outpost";
-    }
-    return "a hop";
-}
-
 auto warpKind(const HopKind kind) -> bool
 {
     return kind == HopKind::Home || kind == HopKind::Guide || kind == HopKind::Spell;
@@ -6623,16 +6598,18 @@ struct FootRows
 
 // dungeons: a recruit walk may cross a dungeon (Ranguemont Pass from Beaucedine). Citizen and shop
 // plans keep the default, which skips every edge into one.
-auto footReach(const xi::ZoneId from, const bool dungeons = false) -> const FootRows&
+// pastOpen: [S] zones are walkable (a recruit for a camp that is itself in the past).
+auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pastOpen = false) -> const FootRows&
 {
     struct Key
     {
         uint16 zone{};
         uint32 minutes{};
         bool   dungeons{};
+        bool   pastOpen{};
         auto   operator<(const Key& other) const -> bool
         {
-            return std::tie(zone, minutes, dungeons) < std::tie(other.zone, other.minutes, other.dungeons);
+            return std::tie(zone, minutes, dungeons, pastOpen) < std::tie(other.zone, other.minutes, other.dungeons, other.pastOpen);
         }
     };
     static std::map<Key, FootRows> cache;
@@ -6643,7 +6620,7 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false) -> const Foot
     {
         return none;
     }
-    const Key key{ start, minutes, dungeons };
+    const Key key{ start, minutes, dungeons, pastOpen };
     if (const auto it = cache.find(key); it != cache.end())
     {
         return it->second;
@@ -6727,7 +6704,7 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false) -> const Foot
                 continue;
             }
             const Edge edge = gEdges[ei];
-            if (pastZone(edge.to))
+            if (!pastOpen && pastZone(edge.to))
             {
                 continue;
             }
@@ -6752,7 +6729,7 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false) -> const Foot
             }
             const Edge edge = gEdges[ei];
             // A present-day town is not reached by walking into a [S] zone. resume() skips the same edges.
-            if (pastZone(edge.to))
+            if (!pastOpen && pastZone(edge.to))
             {
                 continue;
             }
@@ -6879,7 +6856,8 @@ auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at) -> int
         return 0;
     }
     const auto  id   = static_cast<uint16>(at);
-    const auto& rows = footReach(camp, true);
+    // A camp in the past is walked through [S] zones (blocksPast lets a recruit for it cross them).
+    const auto& rows = footReach(camp, true, pastZone(camp));
     const float cap  = static_cast<float>(moveHopMinutes()) * 60.0f;
     if (id >= rows.dist.size() || id >= rows.hops.size() || rows.dist[id] > cap)
     {
@@ -7062,7 +7040,7 @@ auto routeNamed(const uint32 charId, const std::string_view what) -> bool
     return it != gWalks.end() && it->second.tripWhat == what;
 }
 
-auto partyRouteOn(const CCharEntity* PChar) -> bool
+auto partyRouteOn(const CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (PChar == nullptr)
     {
@@ -7076,7 +7054,9 @@ auto partyRouteOn(const CCharEntity* PChar) -> bool
     const auto& walk    = it->second;
     const bool  goalSet = walk.goal != xi::ZoneId::Unknown;
     const bool  inGoal  = goalSet && PChar->loc.zone != nullptr && PChar->getZone() == walk.goal;
-    return partyWalkActive(walk.tripWhat, walk.used, PChar->PParty != nullptr, goalSet, inGoal);
+    const bool  driven  = walk.routeTick != timer::time_point{} &&
+                          walkDrivenRecently(std::chrono::duration_cast<std::chrono::milliseconds>(tick - walk.routeTick).count(), thinkCadenceMs());
+    return partyWalkActive(walk.tripWhat, walk.used, PChar->PParty != nullptr, goalSet, inGoal, driven);
 }
 
 auto routeTouchMenu(const CCharEntity* PChar) -> bool
@@ -7401,12 +7381,13 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     // Decided from the caller, not the stored walk: the first tick has no walk yet, and the old rule
     // would stand there before one was ever made.
     // A fight still pauses the walk. A leftover battle target, with auto-attack off, used to pause a
-    // recruit or pfollow forever: routeToZone returned here and the stall clock never armed.
+    // recruit or pfollow forever: routeToZone returned here and nothing ever cleared it.
     const bool realFollowWalk = (what == "pfollow" || what == "follow") && bot != nullptr && bot->playerFollowParty != 0;
     if (paused(PChar, realFollowWalk))
     {
         // A mob on this bot, a party or alliance member, or a pet of theirs is a fight, and the walk waits for it as before.
-        // Stale: a dead mob, or one fighting nobody, or nobody of ours.
+        // Stale: a dead mob, or one fighting nobody, or nobody of ours. That target is dropped and the walk goes on
+        // this tick. No clock: a dead deck mob cannot pull a bot off a ferry, and a walk with no record yet cannot freeze.
         auto*       PFoe = PChar->PAI != nullptr && !PChar->isDead() && !PChar->PAI->IsEngaged() ? PChar->GetBattleTarget() : nullptr;
         const auto* POn  = PFoe != nullptr ? PFoe->GetBattleTarget() : nullptr;
         const auto  ours = [&](const CBattleEntity* PWho) -> std::pair<bool, bool>
@@ -7428,7 +7409,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             seen.onNobody = POn == nullptr;
             if (POn != nullptr)
             {
-                seen.onSelf                        = POn == PChar;
+                seen.onSelf                             = POn == PChar;
                 std::tie(seen.onParty, seen.onAlliance) = ours(POn);
                 if (const auto* PMaster = POn->PMaster; PMaster != nullptr && POn != PMaster)
                 {
@@ -7437,54 +7418,31 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 }
             }
         }
-        const bool stale = staleTarget(seen);
-        auto       found = gWalks.find(PChar->id);
-        if (!stale && partyWalkLabel(what))
+        if (pauseStep(seen) == PauseStep::Wait)
         {
-            // A real fight is not a stall. Without this, the first tick after a fight at the stand
-            // would count the whole fight against the walk.
-            if (found != gWalks.end() && found->second.progressOn)
+            // A real fight is not a stall, and the walk is still being driven (the idle-stand exemption
+            // reads routeTick). Without this, the first tick after a fight at the stand would count the
+            // whole fight against the walk.
+            if (const auto found = gWalks.find(PChar->id); found != gWalks.end() && found->second.used && partyWalkLabel(what) && found->second.tripWhat == what)
             {
-                found->second.progressAt = tick;
-            }
-        }
-        // A leftover target pauses every hop kind the same way: a zone line, a home point, a guide,
-        // a chocobo, an outpost, a ride. The bot is not moving, so the clock is time alone.
-        if (stale && stallArms(what, moveFallbackSeconds()) && found != gWalks.end() && found->second.used && found->second.tripWhat == what &&
-            found->second.at < found->second.hops.size())
-        {
-            auto& walk = found->second;
-            const auto gapMs = std::chrono::duration_cast<std::chrono::milliseconds>(tick - walk.routeTick).count();
-            if (!walk.progressOn || walk.progressHop != walk.at)
-            {
-                walk.progressHop     = walk.at;
-                walk.progressOn      = true;
-                walk.progressAt      = tick;
-                walk.progressCheck   = tick;
-                // Unknown target here. The first walking tick after the pause resets the clock.
-                walk.progressDist    = std::numeric_limits<float>::max();
-                walk.progressPos     = PChar->loc.p;
-                walk.progressHasPrev = false;
-            }
-            else if (stallResumeRestarts(true, gapMs, thinkCadenceMs()))
-            {
-                walk.progressAt = tick;
-            }
-            walk.routeTick     = tick;
-            const auto elapsed = static_cast<uint32>(std::chrono::duration_cast<std::chrono::seconds>(tick - walk.progressAt).count());
-            if (stallDue(true, false, elapsed, moveFallbackSeconds()))
-            {
-                const auto& now = walk.hops[walk.at];
-                std::string tag = std::string(hopWord(now.kind));
-                if (now.kind == HopKind::Line && now.line < gEdges.size())
+                found->second.routeTick = tick;
+                if (found->second.progressOn)
                 {
-                    tag = gEdges[now.line].tag;
+                    found->second.progressAt      = tick;
+                    found->second.progressCheck   = tick;
+                    found->second.progressPos     = PChar->loc.p;
+                    found->second.progressHasPrev = false;
                 }
-                logPartyStall(walk, PChar, tag);
-                return doFallback(walk, PChar, "no progress");
             }
+            return RouteMove::Moving;
         }
-        return RouteMove::Moving;
+        // Not engaged, so there is no attack state to end: the leftover target is all that pauses the walk.
+        PChar->setBattleTarget(std::nullopt);
+        if (PChar->animation == xi::Animation::Attack)
+        {
+            PChar->animation = xi::Animation::None;
+            PChar->updatemask |= UPDATE_HP;
+        }
     }
 
     // This start zone and goal already failed the hop cap up front. Do not search it again
@@ -8056,7 +8014,14 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         // While stepping on, the clock measures against the line. If the mesh will not take it there,
         // the clock fires.
         const bool stepping = walk.stepOn && walk.stepOnLine == lineIndex && walk.stepOnHop == walk.at;
-        if (stepOnNow(partyWalkLabel(walk.tripWhat), stepping, distance(PChar->loc.p, walk.meshAt, true) <= kLineStand + 1.0f))
+        const bool atStand  = distance(PChar->loc.p, walk.meshAt, true) <= kLineStand + 1.0f;
+        // The first step-on tick moves the clock's baseline from the stand to the line, or the
+        // stand-measured distance would hide (or fake) gains toward the line.
+        if (stepOnLatches(partyWalkLabel(walk.tripWhat), stepping, atStand))
+        {
+            stepOnRebase(walk, distance(PChar->loc.p, hop.origin, true), PChar->loc.p);
+        }
+        if (stepOnNow(partyWalkLabel(walk.tripWhat), stepping, atStand))
         {
             walk.stepOn     = true;
             walk.stepOnLine = lineIndex;

@@ -92,6 +92,18 @@ auto main() -> int
     check(!bots::staleTarget(TargetSeen{ .foe = true, .onOurPet = true }), "a mob on our BST pet, avatar, or wyvern is a fight");
     check(bots::staleTarget(TargetSeen{ .foe = true }), "a mob on a stranger is stale");
 
+    // R2: a stale target is cleared and the walk goes on this tick; a real fight waits.
+    using bots::PauseStep;
+    check(bots::pauseStep(TargetSeen{ .foe = true, .foeDead = true }) == PauseStep::ClearAndWalk, "a dead target is cleared and the walk goes on");
+    check(bots::pauseStep(TargetSeen{ .foe = true, .foeDead = true, .onSelf = true }) == PauseStep::ClearAndWalk, "a dead mob still naming this bot is cleared");
+    check(bots::pauseStep(TargetSeen{ .foe = true, .onNobody = true }) == PauseStep::ClearAndWalk, "a mob fighting nobody is cleared");
+    check(bots::pauseStep(TargetSeen{ .foe = true }) == PauseStep::ClearAndWalk, "a mob on a stranger is cleared");
+    check(bots::pauseStep(TargetSeen{ .foe = true, .onOurPet = true }) == PauseStep::Wait, "a target on our pet is kept: the walk waits");
+    check(bots::pauseStep(TargetSeen{ .foe = true, .onSelf = true }) == PauseStep::Wait, "a target on this bot is kept");
+    check(bots::pauseStep(TargetSeen{ .foe = true, .onParty = true }) == PauseStep::Wait, "a target on a party member is kept");
+    check(bots::pauseStep(TargetSeen{ .foe = true, .onAlliance = true }) == PauseStep::Wait, "a target on an alliance member is kept");
+    check(bots::pauseStep(TargetSeen{}) == PauseStep::Wait, "engaged or dead (no foe seen): the walk waits, nothing is cleared");
+
     // The clock restarts after routeToZone was not called for a while (a fight that skipped it).
     check(bots::stallResumeRestarts(true, 120000, 400), "a two-minute gap restarts the clock");
     check(!bots::stallResumeRestarts(true, 400, 400), "every-tick calls keep the clock");
@@ -100,18 +112,51 @@ auto main() -> int
     check(!bots::stallResumeRestarts(true, 6000, 6000), "AWAY_THINK_EVERY 15: the normal cadence is not a gap");
     check(bots::stallResumeRestarts(true, 13000, 6000), "two missed slow thinks are a gap");
 
-    // The empty-zone idle stand: only a live party walk is exempt.
-    check(bots::partyWalkActive("pfollow", true, true, true, false), "a member walking pfollow is exempt");
-    check(!bots::partyWalkActive("pfollow", true, false, true, false), "kicked mid-pfollow: the leftover walk stands idle");
-    check(!bots::partyWalkActive("recruit", true, true, true, true), "a walk already in its goal zone is over");
-    check(!bots::partyWalkActive("recruit", false, true, true, false), "an unused walk is not live");
-    check(!bots::partyWalkActive("shop", true, true, true, false), "a shop walk is not a party walk");
+    // The empty-zone idle stand: only a live party walk, driven recently, is exempt.
+    check(bots::partyWalkActive("pfollow", true, true, true, false, true), "a member walking pfollow is exempt");
+    check(!bots::partyWalkActive("pfollow", true, false, true, false, true), "kicked mid-pfollow: the leftover walk stands idle");
+    check(!bots::partyWalkActive("recruit", true, true, true, true, true), "a walk already in its goal zone is over");
+    check(!bots::partyWalkActive("recruit", false, true, true, false, true), "an unused walk is not live");
+    check(!bots::partyWalkActive("shop", true, true, true, false, true), "a shop walk is not a party walk");
+    check(!bots::partyWalkActive("pfollow", true, true, true, false, false), "R2: a leftover record nobody drives stands idle");
+    check(bots::walkDrivenRecently(400, 400), "driven last tick");
+    check(bots::walkDrivenRecently(5000, 400), "a lagging tick or one skipped think is still recent");
+    check(!bots::walkDrivenRecently(5001, 400), "past 5 s at every-tick thinking is not recent");
+    check(bots::walkDrivenRecently(12000, 6000), "AWAY_THINK_EVERY 15: two slow thinks are recent");
+    check(!bots::walkDrivenRecently(12001, 6000), "past two slow thinks is not recent");
+    check(!bots::walkDrivenRecently(-1, 400), "a stamp from the future is not recent");
 
     // Step-on stays in charge once started (efe05da handed back to guardWalk past 5 yalms and paced).
     check(bots::stepOnNow(true, false, true), "a party walk at the stand steps on");
     check(bots::stepOnNow(true, true, false), "already stepping on: keeps stepping past 5 yalms from the stand");
     check(!bots::stepOnNow(true, false, false), "not at the stand yet: guardWalk walks there");
     check(!bots::stepOnNow(false, true, true), "a shop walk never steps on");
+
+    // R2: the step-on's first tick re-bases the clock from the stand to the line, once.
+    check(bots::stepOnLatches(true, false, true), "the first step-on tick latches");
+    check(!bots::stepOnLatches(true, true, true), "already stepping: no second re-base");
+    check(!bots::stepOnLatches(true, true, false), "stepping past the stand: no re-base");
+    check(!bots::stepOnLatches(true, false, false), "not at the stand: nothing latches");
+    check(!bots::stepOnLatches(false, false, true), "a shop walk never latches");
+    {
+        struct Pos
+        {
+            float x{};
+        };
+        struct Clock
+        {
+            float progressDist{};
+            Pos   progressPos{};
+            bool  progressHasPrev{};
+            int   progressAt{};
+        };
+        Clock clock{ .progressDist = 4.0f, .progressPos = Pos{ 1.0f }, .progressHasPrev = true, .progressAt = 77 };
+        bots::stepOnRebase(clock, 18.0f, Pos{ 2.0f });
+        check(clock.progressDist == 18.0f, "re-base: distance is to the line now");
+        check(clock.progressPos.x == 2.0f, "re-base: the moving spot is where the bot stands");
+        check(!clock.progressHasPrev, "re-base: the previous window is dropped");
+        check(clock.progressAt == 77, "re-base: time at the stand still counts");
+    }
 
     using bots::LeaveWhy;
     check(bots::leaveReason(LeaveWhy{ .sameJob = true, .sameRole = true, .errand = true }, "THF") == "duplicate job THF", "same job as the asker");
