@@ -719,10 +719,27 @@ int main()
         ok = ok && missionFarmRisk(FarmSpotFacts{ true, even, false, false, true }) == FarmSpotRisk::AggroNear;
         ok = ok && missionFarmRisk(FarmSpotFacts{ true, tough, true, true, true }) == FarmSpotRisk::TooHard;   // the con cap is read first
         ok = ok && missionFarmRisk(FarmSpotFacts{ false, tough, true, true, true }) == FarmSpotRisk::Ok;       // not capped: as before
-        ok = ok && std::string(bots::farmSpotRiskNote(FarmSpotRisk::TooHard)).empty();
+        ok = ok && std::string(bots::farmSpotRiskNote(FarmSpotRisk::TooHard)) == " (con)"; // S415 R4 C
+        ok = ok && std::string(bots::farmSpotRiskNote(FarmSpotRisk::Ok)).empty();
         ok = ok && std::string(bots::farmSpotRiskNote(FarmSpotRisk::Links)) == " (links)";
         ok = ok && std::string(bots::farmSpotRiskNote(FarmSpotRisk::NmNear)) == " (NM near)";
         ok = ok && std::string(bots::farmSpotRiskNote(FarmSpotRisk::AggroNear)) == " (aggro near)";
+        // S415 R4 B: the live solo pick asks linkBeside of every unpartied bot (switch on, not an ordered mob);
+        // the item farm passes over an NM's beat, a linking camp, or a higher aggressive mob beside the dropper.
+        using bots::soloLinkRefused;
+        ok = ok && soloLinkRefused(false, false, true, false, false);  // a WAR alone in Palborough
+        ok = ok && !soloLinkRefused(false, false, false, false, false); // switch off: the old rule
+        ok = ok && !soloLinkRefused(false, false, true, true, false);   // a party
+        ok = ok && !soloLinkRefused(false, false, true, false, true);   // an ordered mob
+        ok = ok && soloLinkRefused(true, false, false, true, true) && soloLinkRefused(false, true, false, false, false); // the old rule stays
+        using bots::soloFarmRisk;
+        ok = ok && soloFarmRisk(true, false, false, false, true, false) == FarmSpotRisk::Links;  // Amber in its camp
+        ok = ok && soloFarmRisk(true, false, false, true, true, true) == FarmSpotRisk::NmNear;   // Qu'Vho's beat first
+        ok = ok && soloFarmRisk(true, false, false, false, false, true) == FarmSpotRisk::AggroNear;
+        ok = ok && soloFarmRisk(true, false, false, false, false, false) == FarmSpotRisk::Ok;
+        ok = ok && soloFarmRisk(false, false, false, true, true, true) == FarmSpotRisk::Ok;      // switch off
+        ok = ok && soloFarmRisk(true, true, false, true, true, true) == FarmSpotRisk::Ok;       // a party
+        ok = ok && soloFarmRisk(true, false, true, true, true, true) == FarmSpotRisk::Ok;       // an NM camp row: its own rules
         using bots::soloBattlefieldFloor;
         using bots::soloBattlefieldRefused;
         ok = ok && soloBattlefieldFloor(32, 140) == 15; // save the children

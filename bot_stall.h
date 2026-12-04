@@ -248,10 +248,37 @@ inline constexpr auto farRouteWalked(const FarRoute kind) -> bool
     return kind == FarRoute::Full || kind == FarRoute::Reverse || kind == FarRoute::Joined;
 }
 
+// S415 R4. Chained partials. A Partial plan's end is the closest point to the line the search got to (the 2048-node
+// limit cuts a long search short, not only a dead end). It is walked to that end as one link of a chain, then planned
+// again from there, while: fewer than maxLinks links were taken on this hop, and the new link ends at least `margin`
+// yalms (flat, to the aim) closer than the bar. The bar is the start's distance for the first link, the previous
+// link's end once that end was reached, and the previous link's own bar when a link was left early (a fight, off the
+// route): a link that ends where the last one did (a true dead end) is final, and the old walk takes over.
+inline auto farChainLink(const int links, const int maxLinks, const float endFlat, const float barFlat, const float margin) -> bool
+{
+    return links < maxLinks && endFlat + margin <= barFlat;
+}
+
+inline auto farChainBar(const bool chained, const bool reachedEnd, const float prevEnd, const float prevBar, const float startFlat) -> float
+{
+    if (!chained)
+    {
+        return startFlat;
+    }
+    return reachedEnd ? prevEnd : prevBar;
+}
+
+// S415 R4. What the far walk follows: a route that reaches the line, or a Partial taken as a chain link.
+inline constexpr auto farRouteFollowed(const FarRoute kind, const bool chainLink) -> bool
+{
+    return farRouteWalked(kind) || (kind == FarRoute::Partial && chainLink);
+}
+
 // S415 R3. Whether the far walk may spend a new plan (up to three far searches). planned: a plan exists for this
-// line and hop. A None or Partial plan is final for the hop (the old walk takes over, no searches every 10 s);
-// a walked route is planned again only when due (kFarReplan) and at most maxPlans times per hop.
-inline auto farPlanAgain(const bool planned, const FarRoute kind, const int plans, const int maxPlans, const bool due) -> bool
+// line and hop. A None plan, or a Partial that is not a chain link (R4), is final for the hop (the old walk takes over,
+// no searches every 10 s); a followed route (or chain link) is planned again only when due (kFarReplan, or at a
+// chain link's end) and at most maxPlans times per hop.
+inline auto farPlanAgain(const bool planned, const FarRoute kind, const bool chainLink, const int plans, const int maxPlans, const bool due) -> bool
 {
     if (plans >= maxPlans)
     {
@@ -261,7 +288,7 @@ inline auto farPlanAgain(const bool planned, const FarRoute kind, const int plan
     {
         return true;
     }
-    return farRouteWalked(kind) && due;
+    return farRouteFollowed(kind, chainLink) && due;
 }
 
 // Where a walker on the route picks up (S415 R3). fresh: the route was just planned from where the bot stands and

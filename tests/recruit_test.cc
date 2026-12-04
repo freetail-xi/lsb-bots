@@ -270,13 +270,32 @@ auto main() -> int
         check(resume(std::vector<P>{ { 0, 0, 0 } }, 0, P{ 1, 9, 0 }) == -1, "a one-point route on another floor: plan again");
 
         // R3 findings 3 and 5: None / Partial plans are final for the hop; walked routes re-plan when due, capped.
-        check(bots::farPlanAgain(false, FarRoute::None, 0, 6, true), "no plan yet: plan");
-        check(!bots::farPlanAgain(true, FarRoute::None, 1, 6, true), "none: never again on this hop");
-        check(!bots::farPlanAgain(true, FarRoute::Partial, 1, 6, true), "partial: never again on this hop");
-        check(bots::farPlanAgain(true, FarRoute::Joined, 1, 6, true), "joined, off the route, due: plan again");
-        check(!bots::farPlanAgain(true, FarRoute::Full, 1, 6, false), "full, not due: wait");
-        check(!bots::farPlanAgain(true, FarRoute::Reverse, 6, 6, true), "cap reached: no more plans");
-        check(!bots::farPlanAgain(false, FarRoute::None, 6, 6, true), "cap reached, even unplanned");
+        // R4: a Partial that is a chain link is followed and planned again when due (or at its end).
+        check(bots::farPlanAgain(false, FarRoute::None, false, 0, 6, true), "no plan yet: plan");
+        check(!bots::farPlanAgain(true, FarRoute::None, false, 1, 6, true), "none: never again on this hop");
+        check(!bots::farPlanAgain(true, FarRoute::Partial, false, 1, 6, true), "partial, not a link: never again on this hop");
+        check(bots::farPlanAgain(true, FarRoute::Partial, true, 1, 6, true), "partial chain link at its end: plan the next link");
+        check(!bots::farPlanAgain(true, FarRoute::Partial, true, 1, 6, false), "partial chain link, not due: wait");
+        check(!bots::farPlanAgain(true, FarRoute::Partial, true, 6, 6, true), "partial chain link, plan cap: no more");
+        check(!bots::farPlanAgain(true, FarRoute::None, true, 1, 6, true), "none is never a link");
+        check(bots::farPlanAgain(true, FarRoute::Joined, false, 1, 6, true), "joined, off the route, due: plan again");
+        check(!bots::farPlanAgain(true, FarRoute::Full, false, 1, 6, false), "full, not due: wait");
+        check(!bots::farPlanAgain(true, FarRoute::Reverse, false, 6, 6, true), "cap reached: no more plans");
+        check(!bots::farPlanAgain(false, FarRoute::None, false, 6, 6, true), "cap reached, even unplanned");
+        check(bots::farRouteFollowed(FarRoute::Partial, true) && !bots::farRouteFollowed(FarRoute::Partial, false) && bots::farRouteFollowed(FarRoute::Full, false) &&
+                  !bots::farRouteFollowed(FarRoute::None, true),
+              "followed kinds");
+
+        // R4: chained partials. Each link must end `margin` closer than its bar; at most maxLinks links per hop.
+        check(bots::farChainLink(0, 4, 600.0f, 871.0f, 20.0f), "first link: ends 271 closer than the start");
+        check(!bots::farChainLink(0, 4, 860.0f, 871.0f, 20.0f), "first link gains only 11: final");
+        check(bots::farChainLink(0, 4, 851.0f, 871.0f, 20.0f), "exactly the margin: a link");
+        check(bots::farChainLink(3, 4, 100.0f, 300.0f, 20.0f), "fourth link");
+        check(!bots::farChainLink(4, 4, 10.0f, 300.0f, 20.0f), "link cap reached: final");
+        check(!bots::farChainLink(1, 4, 600.0f, 600.0f, 20.0f), "dead end: the new link ends where the last did");
+        check(bots::farChainBar(false, false, 0.0f, 0.0f, 871.0f) == 871.0f, "no chain yet: the start's distance");
+        check(bots::farChainBar(true, true, 600.0f, 871.0f, 650.0f) == 600.0f, "link end reached: the end's distance");
+        check(bots::farChainBar(true, false, 600.0f, 871.0f, 700.0f) == 871.0f, "link left early: its own bar");
         check(bots::farRouteWalked(FarRoute::Reverse) && !bots::farRouteWalked(FarRoute::Partial) && !bots::farRouteWalked(FarRoute::None), "walked kinds");
     }
 

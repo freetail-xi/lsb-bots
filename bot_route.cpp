@@ -340,8 +340,13 @@ struct Walk
     bool                    farLegOn{};
     timer::time_point       farPlanAt{}; // zero: not planned (or the plan waited on the path budget)
     bool                    farStarted{}; // S415 R3: a leg of this route was handed to PathThrough (else a fresh plan: index 0)
-    uint8                   farPlans{};   // S415 R3: finished far plans on farLine / farHop (capped, None/Partial final)
+    uint8                   farPlans{};   // S415 R3: finished far plans on farLine / farHop (capped, None final; Partial final unless a chain link)
     timer::time_point       farRetryAt{}; // S415 R3: a plan that waited on the path budget goes on no sooner than this
+    // S415 R4: chained partials (bot_stall.h farChainLink). farChainOn: the current Partial plan is a link and walked.
+    bool                    farChainOn{};
+    uint8                   farChain{};      // links taken on farLine / farHop
+    float                   farChainEnd{};   // the current link's end, flat to the aim
+    float                   farChainBarAt{}; // the bar the current link beat
     // S415 R3: a far plan whose next search waited on the path budget. The searches already paid for are kept
     // and the plan goes on from the next one, so a waiting plan never pays twice for the same search.
     struct FarPending
@@ -943,6 +948,10 @@ void resetHop(Walk& walk, const HopClear clear)
         walk.farPlans   = 0;
         walk.farRetryAt = {};
         walk.farPend    = {};
+        walk.farChainOn = false;
+        walk.farChain   = 0;
+        walk.farChainEnd   = 0.0f;
+        walk.farChainBarAt = 0.0f;
         walk.rejudging = false;
     }
     if (clear.search)
@@ -6449,7 +6458,13 @@ void logPartyStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const std::s
         if (walk.meshSet && !walk.meshOk && walk.meshFar)
         {
             const bool planned = walk.farLine == walk.meshLine && walk.farHop == walk.at && walk.farPlanAt != timer::time_point{};
-            stand = fmt::format("none (judged far, route {})", planned ? farRouteLabel(walk.farKind) : "unplanned");
+            // S415 R4: a chained partial names its link ("partial link 2"); a partial that ended the chain "partial final".
+            std::string chain;
+            if (planned && walk.farKind == FarRoute::Partial)
+            {
+                chain = walk.farChainOn ? fmt::format(" link {}", walk.farChain) : std::string(" final");
+            }
+            stand = fmt::format("none (judged far, route {}{})", planned ? farRouteLabel(walk.farKind) : "unplanned", chain);
         }
         if (walk.meshSet && walk.meshOk)
         {
@@ -6492,6 +6507,9 @@ constexpr float       kFarResume = 30.0f; // farther than this (flat) from every
 constexpr float       kFarResumeDy = 5.0f; // ...or than this above / below it (another floor of a switchback)
 constexpr int         kFarMaxPlans = 6;    // far plans per hop; the 60 s clock fails a walk that makes no progress
 constexpr std::size_t kFarLeg    = 48;    // CPathFind::AddPoints keeps 50 points
+constexpr int         kFarChainMax  = 4;     // S415 R4: chained partial links per hop
+constexpr float       kFarChainGain = 20.0f; // ...each must end this much closer (flat, to the aim) than its bar
+constexpr float       kFarChainEndAt = 5.0f; // ...and counts as reached within this (flat) of its end
 
 enum class FarPath : uint8
 {
@@ -6638,6 +6656,12 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
         }
     }
     const bool samePlace = walk.farLine == lineIndex && walk.farHop == walk.at;
+    // S415 R4: the chain state of the plan this one replaces (same line and hop only).
+    const bool  wasLink    = samePlace && walk.farPlanAt != timer::time_point{} && walk.farKind == FarRoute::Partial && walk.farChainOn;
+    const bool  linkEnded  = wasLink && !walk.farRoute.empty() && distance(PChar->loc.p, walk.farRoute.back(), true) <= kFarChainEndAt;
+    const int   links      = samePlace ? walk.farChain : 0;
+    const float startFlat  = distance(pend.from, pend.aim, true);
+    const float bar        = farChainBar(links > 0, linkEnded, walk.farChainEnd, walk.farChainBarAt, startFlat);
     walk.farPlans   = static_cast<uint8>((samePlace ? walk.farPlans : 0) + 1);
     walk.farLine    = lineIndex;
     walk.farHop     = walk.at;
@@ -6654,6 +6678,26 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
         walk.farRoute.insert(walk.farRoute.begin(), pend.from);
     }
     walk.farStarted = distance(PChar->loc.p, pend.from, true) > 3.0f;
+    walk.farChain   = static_cast<uint8>(links);
+    walk.farChainOn = false;
+    if (walk.farKind == FarRoute::Partial && !walk.farRoute.empty())
+    {
+        const float endFlat = distance(walk.farRoute.back(), pend.aim, true);
+        if (farChainLink(links, kFarChainMax, endFlat, bar, kFarChainGain))
+        {
+            walk.farChainOn    = true;
+            walk.farChain      = static_cast<uint8>(links + 1);
+            walk.farChainEnd   = endFlat;
+            walk.farChainBarAt = bar;
+            ShowInfoFmt("bots: {} far route to zone line {} ({}): partial link {} ends flat {:.1f} (bar {:.1f}) from {:.1f},{:.1f},{:.1f}", PChar->getName(), hop.tag,
+                        walk.tripWhat, walk.farChain, endFlat, bar, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} far route to zone line {} ({}): partial final after {} links (ends flat {:.1f}, bar {:.1f}) at {:.1f},{:.1f},{:.1f}", PChar->getName(),
+                        hop.tag, walk.tripWhat, links, endFlat, bar, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
+        }
+    }
     pend            = {};
     // One line per bot, line and kind. A full forward route is the normal case and stays quiet.
     if (walk.farKind != FarRoute::Full && routeNoted(PChar->id, 'f', lineIndex * 8u + static_cast<uint32>(walk.farKind)))
@@ -6667,8 +6711,10 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
 // Walk the planned route in legs of up to kFarLeg points (PathThrough). A fresh route starts at its first point
 // (findPath drops the start, so that point can be far off); a fight, a pause or the end of a leg picks up on the
 // route segment nearest the bot (bot_stall.h farRouteResume: kFarResume flat, kFarResumeDy height). Planned again
-// (farPlanAgain) at most every kFarReplan and kFarMaxPlans times per hop, never after a None or Partial plan: then,
-// and between plans or while a plan waits on the budget, the old walk at the origin runs with no far search.
+// (farPlanAgain) at most every kFarReplan and kFarMaxPlans times per hop, never after a None plan or a Partial that is
+// not a chain link: then, and between plans or while a plan waits on the budget, the old walk at the origin runs with
+// no far search. S415 R4: a Partial that ends closer by kFarChainGain is walked as a chain link (up to kFarChainMax
+// per hop) and planned again from its end as soon as the bot is within kFarChainEndAt of it.
 void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex, const timer::time_point tick)
 {
     if (PChar == nullptr || PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
@@ -6683,9 +6729,15 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
         followStep(PChar, tick);
         return;
     }
+    // S415 R4: a chain link (a walked Partial) is done within kFarChainEndAt of its end: plan the next link now.
+    const auto linkEnd = [&]() -> bool
+    {
+        return walk.farKind == FarRoute::Partial && walk.farChainOn && !walk.farRoute.empty() &&
+               distance(PChar->loc.p, walk.farRoute.back(), true) <= kFarChainEndAt;
+    };
     const auto resume = [&]() -> bool
     {
-        if (!farRouteWalked(walk.farKind) || walk.farRoute.empty() || distance(PChar->loc.p, walk.farRoute.back(), true) <= 2.0f)
+        if (!farRouteFollowed(walk.farKind, walk.farChainOn) || walk.farRoute.empty() || linkEnd() || distance(PChar->loc.p, walk.farRoute.back(), true) <= 2.0f)
         {
             return false;
         }
@@ -6712,8 +6764,8 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
         return;
     }
     const bool pending = walk.farPend.on && walk.farPend.line == lineIndex && walk.farPend.hop == walk.at;
-    const bool due     = !planned || tick - walk.farPlanAt >= kFarReplan;
-    if (tick >= walk.farRetryAt && (pending || farPlanAgain(planned, walk.farKind, here ? walk.farPlans : 0, kFarMaxPlans, due)))
+    const bool due     = !planned || tick - walk.farPlanAt >= kFarReplan || linkEnd();
+    if (tick >= walk.farRetryAt && (pending || farPlanAgain(planned, walk.farKind, walk.farChainOn, here ? walk.farPlans : 0, kFarMaxPlans, due)))
     {
         if (planFarRoute(walk, PChar, hop, lineIndex, tick) == FarPlan::Done && resume())
         {

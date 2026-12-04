@@ -2890,6 +2890,28 @@ auto higherAggroNear(CCharEntity* PChar, const position_t& at) -> bool
     return higherAggroAt(PChar->loc.zone, static_cast<int>(PChar->GetMLevel()), at);
 }
 
+// S415 R4 (SAFE_SOLO_PICKS, bot_solo_pick.h soloLinkRefused): the live solo pick's link check. The old rule asked
+// linkBeside only of a spell-less melee or a low mage; an unpartied bot of any job is asked now (an ordered mob is
+// still taken). One line per bot and zone when the new rule refuses a mob the old one would have taken.
+auto soloPickLinks(CCharEntity* PChar, CMobEntity* PMob, const bool weak, const bool lowMage, const bool ordered) -> bool
+{
+    if (PChar == nullptr || PMob == nullptr || !soloLinkRefused(weak, lowMage, safeSoloPicksOn(), PChar->PParty != nullptr, ordered) || !linkBeside(PMob))
+    {
+        return false;
+    }
+    if (!weak && !lowMage && PChar->loc.zone != nullptr)
+    {
+        static std::set<uint64> said;
+        const auto key = (static_cast<uint64>(PChar->id) << 16) | static_cast<uint64>(PChar->getZone());
+        if (said.insert(key).second)
+        {
+            ShowInfoFmt("bots: {} solo pick skips a linking camp: {} lv {} in {}", PChar->getName(), prettyName(PMob->getName()), static_cast<int>(PMob->GetMLevel()),
+                        prettyName(PChar->loc.zone->getName()));
+        }
+    }
+    return true;
+}
+
 static_assert(static_cast<uint8>(EMobDifficulty::EvenMatch) == static_cast<uint8>(SoloCon::EvenMatch));
 static_assert(static_cast<uint8>(EMobDifficulty::Tough) == static_cast<uint8>(SoloCon::Tough));
 static_assert(static_cast<uint8>(EMobDifficulty::VeryTough) == static_cast<uint8>(SoloCon::VeryTough));
@@ -3041,7 +3063,7 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
         {
             continue;
         }
-        if ((weak || lowMage) && linkBeside(cand.mob))
+        if (soloPickLinks(PChar, cand.mob, weak, lowMage, false))
         {
             continue;
         }
@@ -3184,7 +3206,7 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
         {
             continue;
         }
-        if ((weak || lowMage) && linkBeside(row.mob))
+        if (soloPickLinks(PChar, row.mob, weak, lowMage, orderedThisMob(bot.orderedFocus, row.mob->id)))
         {
             continue;
         }
@@ -8221,12 +8243,70 @@ auto grassKillable(const FarmSpawn& spot, const int hi) -> bool
     return static_cast<int>(spot.minLevel) <= hi && static_cast<int>(spot.maxLevel) <= hi + 3;
 }
 
+// S415 R4 (SAFE_SOLO_PICKS): a zone where the item farm refused every dropper it saw (soloFarmRisk) is held for
+// this bot and item, so the next startFarm does not walk it back to the same camps.
+constexpr auto kFarmRiskHold = std::chrono::minutes(20);
+
+struct FarmRiskHold
+{
+    uint16            zone{};
+    timer::time_point until{};
+};
+
+auto farmRiskHolds() -> std::map<uint64, FarmRiskHold>&
+{
+    static std::map<uint64, FarmRiskHold> holds;
+    return holds;
+}
+
+auto farmRiskKey(const uint32 charId, const uint16 itemId) -> uint64
+{
+    return (static_cast<uint64>(charId) << 16) | itemId;
+}
+
+auto farmRiskHeld(const uint32 charId, const uint16 itemId, const xi::ZoneId zone, const timer::time_point now) -> bool
+{
+    auto& holds = farmRiskHolds();
+    const auto it = holds.find(farmRiskKey(charId, itemId));
+    if (it == holds.end())
+    {
+        return false;
+    }
+    if (now >= it->second.until)
+    {
+        holds.erase(it);
+        return false;
+    }
+    return it->second.zone == static_cast<uint16>(zone);
+}
+
+// S415 R4 (SAFE_SOLO_PICKS, bot_solo_pick.h soloFarmRisk): the item farm's check on one dropper, the mission farm's
+// R2 rules without the con cap. scanAggro: also look for a higher aggressive mob beside it (a zone scan, so the
+// place pick leaves it to the hunt). Off, a party, or an NM row: Ok, nothing is read.
+auto soloFarmRiskOf(CCharEntity* PChar, CMobEntity* PMob, const bool nmRow, const bool scanAggro) -> FarmSpotRisk
+{
+    const bool safe  = safeSoloPicksOn();
+    const bool party = PChar == nullptr || PChar->PParty != nullptr;
+    if (!safe || party || nmRow || PMob == nullptr || PMob->loc.zone == nullptr)
+    {
+        return FarmSpotRisk::Ok;
+    }
+    const bool nmNear = nmDangerBook().near(static_cast<uint16>(PMob->getZone()), PMob->loc.p.x, PMob->loc.p.z, timer::now());
+    const bool linker = !nmNear && linkBeside(PMob);
+    const bool aggro  = scanAggro && !nmNear && !linker && higherAggroAt(PMob->loc.zone, static_cast<int>(PChar->GetMLevel()), PMob->loc.p);
+    return soloFarmRisk(safe, party, nmRow, nmNear, linker, aggro);
+}
+
 auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, const int loGap, const int hiGap) -> std::optional<Place>
 {
     tickprof::Span spot(tickprof::Part::Spot);
     const int lo = level + loGap;
     const int hi = level + hiGap;
     const float leeway = std::max(15.0f, static_cast<float>(settingOr<uint32>("bots.PLAYER_LEEWAY", 40)));
+    // S415 R4 (SAFE_SOLO_PICKS, unpartied): a dropper in a linking camp or on an NM's beat is not a place to stand,
+    // and a zone this bot's farm gave up on for this item is held (kFarmRiskHold). Off, or a party: unchanged.
+    const bool safe = safeSoloPicksOn() && PChar != nullptr && PChar->PParty == nullptr;
+    const auto now  = timer::now();
     std::map<xi::ZoneId, std::vector<position_t>> byZone;
     for (const auto& spawn : farmSpawns(itemId))
     {
@@ -8235,6 +8315,18 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
         if (!normal && !notable)
         {
             continue;
+        }
+        if (safe && farmRiskHeld(PChar->id, itemId, spawn.zone, now))
+        {
+            continue;
+        }
+        if (safe && normal && spawn.id != 0)
+        {
+            auto* mob = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(spawn.id, TYPE_MOB));
+            if (mob != nullptr && soloFarmRiskOf(PChar, mob, false, false) != FarmSpotRisk::Ok)
+            {
+                continue;
+            }
         }
         // A real player already at an NM camp: this bot does not take it. The drop still counts.
         if (notable && realPlayerAt(spawn.zone, spawn.pos, leeway) != nullptr)
@@ -8821,7 +8913,8 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
             {
                 return;
             }
-            if (weak || lowMage)
+            // S415 R4: SAFE_SOLO_PICKS asks the link of every unpartied bot (soloLinkRefused), not only weak / low mage.
+            if (soloLinkRefused(weak, lowMage, safeSoloPicksOn(), PChar->PParty != nullptr, orderedThisMob(bot.orderedFocus, PMob->id)))
             {
                 near.push_back(PMob);
                 return;
@@ -8832,14 +8925,19 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
                 best2 = away2;
             }
         });
-    // A spell-less or low-level mage still skips a mob with a linker beside it. Ask that of the nearest, then the next.
-    if (weak || lowMage)
+    // A spell-less or low-level mage (and, S415 R4, any unpartied bot with SAFE_SOLO_PICKS on) still skips a mob with a
+    // linker beside it. Ask that of the nearest, then the next. A plain pick nearer than the nearest link-checked one wins.
+    if (!near.empty())
     {
         std::ranges::sort(near, [&](const CMobEntity* a, const CMobEntity* b)
                           { return distanceSquared(origin, a->loc.p) < distanceSquared(origin, b->loc.p); });
         for (auto* PMob : near)
         {
-            if (linkBeside(PMob))
+            if (PBest != nullptr && distanceSquared(origin, PMob->loc.p) >= best2)
+            {
+                break;
+            }
+            if (soloPickLinks(PChar, PMob, weak, lowMage, false))
             {
                 continue;
             }
@@ -10158,6 +10256,23 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     stopActivity(bot, tick, "outgrown");
 }
 
+// S415 R4: the item farm's risk check (runFarm). kFarmRiskAsks droppers per scan; kFarmRiskScans scans in a row with
+// only refused droppers stop the farm (farmRiskScans counts them per bot).
+constexpr int kFarmRiskAsks  = 6;
+constexpr int kFarmRiskScans = 2;
+
+struct FarmCand
+{
+    CMobEntity* mob{};
+    float       away2{};
+};
+
+auto farmRiskScans() -> std::map<uint32, int>&
+{
+    static std::map<uint32, int> scans;
+    return scans;
+}
+
 void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
     // The wounds feed trades from the inventory. A craft farm of the same item still counts every container.
@@ -10238,6 +10353,8 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     float       best2   = 0.0f;
     bool        blocked = false;
     const float hunt2   = kHuntRange * kHuntRange;
+    const bool  riskCheck = safeSoloPicksOn() && PChar->PParty == nullptr;
+    std::vector<FarmCand> risky;
     snapshotLive(PChar->loc.zone,
         [&](CMobEntity* PMob)
         {
@@ -10288,12 +10405,64 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
             }
             // The level window already accepted this mob, including a +1 that checks Tough.
             // The con gate is not applied again, and the death book is not this fight.
+            // S415 R4 (SAFE_SOLO_PICKS, unpartied): an ordinary dropper is checked after the scan, nearest first.
+            if (riskCheck && !nmNamed)
+            {
+                risky.push_back(FarmCand{ PMob, away2 });
+                return;
+            }
             if (PBest == nullptr || away2 < best2)
             {
                 PBest = PMob;
                 best2 = away2;
             }
         });
+    // S415 R4 (SAFE_SOLO_PICKS, unpartied): the mission farm's R2 rules on the item farm (soloFarmRiskOf): a dropper on
+    // an NM's beat, in a linking camp, or beside a higher aggressive mob is passed over. At most kFarmRiskAsks are
+    // asked per scan (higherAggroAt walks the zone). A plain pick (an NM row) nearer than the first safe one wins.
+    auto&       riskScans = farmRiskScans();
+    std::string refusedName;
+    std::sort(risky.begin(), risky.end(), [](const FarmCand& a, const FarmCand& b) { return a.away2 < b.away2; });
+    int asked = 0;
+    for (const auto& cand : risky)
+    {
+        if ((PBest != nullptr && cand.away2 >= best2) || asked >= kFarmRiskAsks)
+        {
+            break;
+        }
+        ++asked;
+        if (const auto risk = soloFarmRiskOf(PChar, cand.mob, false, true); risk != FarmSpotRisk::Ok)
+        {
+            if (refusedName.empty())
+            {
+                refusedName = prettyName(cand.mob->getName()) + farmSpotRiskNote(risk);
+            }
+            continue;
+        }
+        PBest = cand.mob;
+        best2 = cand.away2;
+        break;
+    }
+    if (PBest == nullptr && !refusedName.empty())
+    {
+        // Two scans in a row that saw only refused droppers: the farm stops and the zone is held for this item.
+        if (++riskScans[PChar->id] >= kFarmRiskScans)
+        {
+            riskScans.erase(PChar->id);
+            farmRiskHolds()[farmRiskKey(PChar->id, bot.farmItem)] = FarmRiskHold{ static_cast<uint16>(PChar->getZone()), tick + kFarmRiskHold };
+            static std::map<uint32, std::string> said;
+            if (missionFarmHardSayDue(said[PChar->id], refusedName))
+            {
+                ShowInfoFmt("bots: {} farm too hard solo: {} in {} (item {})", bot.name, refusedName, campZoneText(PChar, PChar->getZone()), bot.farmItem);
+            }
+            stopActivity(bot, tick, "farm too hard solo");
+            return;
+        }
+    }
+    else
+    {
+        riskScans.erase(PChar->id);
+    }
     if (PBest != nullptr)
     {
         bot.focusTarget = PBest->id;
@@ -10547,6 +10716,7 @@ auto startFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
     }
     const int  level = static_cast<int>(PChar->GetMLevel());
     const auto gaps  = soloGaps(PChar);
+    farmRiskScans().erase(PChar->id); // S415 R4: a new farm starts its refused-scan count afresh
     const auto start = xirand::GetRandomNumber<std::size_t>(items.size());
     const auto tries = std::min<std::size_t>(items.size(), 8);
     for (std::size_t n = 0; n < tries; ++n)
@@ -23579,6 +23749,9 @@ struct PresenceTally
     std::array<int, bots::presence::kFloors.size()> inboundSolo{};
     std::array<int, bots::presence::kFloors.size()> inboundParty{};
     std::vector<bots::presence::ZoneHave>          planning;
+    int                                            staysHeld{};    // S415 R4: fills arrived and inside their stay
+    int                                            staysCounted{}; // ...of those, counted in a floor's have
+    int                                            staysIdle{};    // ...counted only by the R4 pinned-idle rule
 };
 
 using PresenceHolds = bots::presence::ZoneHolds<timer::time_point>;
@@ -23656,6 +23829,24 @@ auto presenceTally(const std::vector<Bot>& online, const timer::time_point now) 
         {
             continue;
         }
+        // S415 R4: a fill that arrived and is inside its stay (presencePinned) is one the floor has. The note below
+        // counts them (staysHeld) and how many the branches counted in have (staysCounted), for the check line.
+        const bool holding = bot.presenceHoldUntil != timer::time_point{} && presencePinned(bot, now) == here;
+        struct StayNote
+        {
+            PresenceTally&    t;
+            const std::size_t i;
+            const bool        on;
+            const int         before;
+            ~StayNote()
+            {
+                if (on)
+                {
+                    ++t.staysHeld;
+                    t.staysCounted += (t.huntSolo[i] + t.huntParty[i] > before) ? 1 : 0;
+                }
+            }
+        } stayNote{ tally, static_cast<std::size_t>(idx), holding, tally.huntSolo[static_cast<std::size_t>(idx)] + tally.huntParty[static_cast<std::size_t>(idx)] };
         const bool engaged = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
         const bool trip    = bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.gather || bot.mission || bot.hourglass || bot.bag ||
                           bot.activity == Activity::Farm || bot.activity == Activity::Gather || bot.activity == Activity::Fish ||
@@ -23698,6 +23889,13 @@ auto presenceTally(const std::vector<Bot>& online, const timer::time_point now) 
         if (soloHere)
         {
             ++tally.huntSolo[static_cast<std::size_t>(idx)];
+        }
+        else if (holding && PChar->PParty == nullptr && !trip && !walkingOut)
+        {
+            // S415 R4: arrived and pinned, but its solo stopped (presenceZone cleared: a dry camp, a rest, a stop
+            // between activities) and it is not swinging. It still stands in the zone for the stay: the floor has it.
+            ++tally.huntSolo[static_cast<std::size_t>(idx)];
+            ++tally.staysIdle;
         }
         else if (bot.presenceZone == 0 && PChar->PParty == nullptr && presenceLanded().has(bot.charId, here, now))
         {
@@ -24372,6 +24570,12 @@ void presenceMaintain(std::vector<Bot>& online, const timer::time_point now)
     }
     ShowInfoFmt("bots: presence: check {} zones, short {}, sent {}{}{}", sum.zones, sum.shortZones, sent.size(), shortList.empty() ? "" : ": ",
                 shortList);
+    // S415 R4: arrived fills inside their stay vs the ones the tally counted (idle: counted by the pinned-idle rule).
+    // held > counted means fills that hold a zone the floor does not see (a trip, walking out, a party elsewhere).
+    if (snap.tally.staysHeld > 0)
+    {
+        ShowInfoFmt("bots: presence: stays held {}, counted {} (idle {})", snap.tally.staysHeld, snap.tally.staysCounted, snap.tally.staysIdle);
+    }
 }
 
 } // namespace bots

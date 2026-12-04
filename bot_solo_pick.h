@@ -509,18 +509,56 @@ inline auto missionFarmRisk(const FarmSpotFacts& f) -> FarmSpotRisk
     return FarmSpotRisk::Ok;
 }
 
-// What "mission farm too hard solo: <mob>" adds after the name. Empty for the con cap (the old line).
+// What "mission farm too hard solo: <mob>" adds after the name. S415 R4: the con cap says " (con)" so the lines
+// split by cause (it was empty before).
 inline constexpr auto farmSpotRiskNote(const FarmSpotRisk risk) -> const char*
 {
     switch (risk)
     {
+        case FarmSpotRisk::TooHard: return " (con)";
         case FarmSpotRisk::NmNear: return " (NM near)";
         case FarmSpotRisk::Links: return " (links)";
         case FarmSpotRisk::AggroNear: return " (aggro near)";
-        case FarmSpotRisk::Ok:
-        case FarmSpotRisk::TooHard: break;
+        case FarmSpotRisk::Ok: break;
     }
     return "";
+}
+
+// S415 R4. Two solo paths still put unpartied L8-10 bots on Palborough's Amber Quadav camps (every Amber stands
+// with a Young and often an Amethyst Quadav, all linking):
+//   - the live solo pick (huntTarget / crowdPick) asked linkBeside only of a spell-less melee or a low mage, so a
+//     WAR/MNK/THF left alone in Palborough (a party camp there broke up, Party camp choice "all Palborough Mines")
+//     took an Even Match Amber and pulled its camp;
+//   - the item farm (Activity::Farm, pickFarmPlace / runFarm) picks any dropper in the solo window with no look at
+//     its camp, the NM book, or a higher aggressive mob beside it (the mission farm's R2 rules).
+// soloLinkRefused: the live pick asks linkBeside of every unpartied bot with SAFE_SOLO_PICKS on (an ordered mob is
+// still taken). Off, or a party: the old rule (spell-less melee and low mages only).
+inline auto soloLinkRefused(const bool weak, const bool lowMage, const bool safe, const bool party, const bool ordered) -> bool
+{
+    return weak || lowMage || (safe && !party && !ordered);
+}
+
+// soloFarmRisk: the item farm's check on one dropper (no con cap here: the farm's level window is its own, and the
+// engage gate still refuses Tough). Off, a party, or an NM row: Ok, nothing is read.
+inline auto soloFarmRisk(const bool safe, const bool party, const bool nmRow, const bool nmNear, const bool linker, const bool higherAggro) -> FarmSpotRisk
+{
+    if (!safe || party || nmRow)
+    {
+        return FarmSpotRisk::Ok;
+    }
+    if (nmNear)
+    {
+        return FarmSpotRisk::NmNear;
+    }
+    if (linker)
+    {
+        return FarmSpotRisk::Links;
+    }
+    if (higherAggro)
+    {
+        return FarmSpotRisk::AggroNear;
+    }
+    return FarmSpotRisk::Ok;
 }
 
 // S415 R2. A nation-mission battlefield an unpartied bot would enter alone. Save the Children (San d'Oria 1-3,
