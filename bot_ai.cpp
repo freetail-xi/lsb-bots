@@ -8316,7 +8316,8 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
         {
             continue;
         }
-        if (safe && farmRiskHeld(PChar->id, itemId, spawn.zone, now))
+        // The hold is for ordinary droppers; an NM spawn is exempt from the risk rules, and from their hold.
+        if (safe && normal && farmRiskHeld(PChar->id, itemId, spawn.zone, now))
         {
             continue;
         }
@@ -10353,7 +10354,8 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     float       best2   = 0.0f;
     bool        blocked = false;
     const float hunt2   = kHuntRange * kHuntRange;
-    const bool  riskCheck = safeSoloPicksOn() && PChar->PParty == nullptr;
+    // Not the wounds quest's grass farm (its own start never reads the hold).
+    const bool  riskCheck = safeSoloPicksOn() && PChar->PParty == nullptr && !bot.woundsFarm;
     std::vector<FarmCand> risky;
     snapshotLive(PChar->loc.zone,
         [&](CMobEntity* PMob)
@@ -10443,7 +10445,8 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         best2 = cand.away2;
         break;
     }
-    if (PBest == nullptr && !refusedName.empty())
+    // A scan counts as refused only when every candidate was asked; an NM camp never stops on ordinary droppers.
+    if (PBest == nullptr && !refusedName.empty() && !nmCamp && asked >= static_cast<int>(risky.size()))
     {
         // Two scans in a row that saw only refused droppers: the farm stops and the zone is held for this item.
         if (++riskScans[PChar->id] >= kFarmRiskScans)
@@ -23890,7 +23893,7 @@ auto presenceTally(const std::vector<Bot>& online, const timer::time_point now) 
         {
             ++tally.huntSolo[static_cast<std::size_t>(idx)];
         }
-        else if (holding && PChar->PParty == nullptr && !trip && !walkingOut)
+        else if (holding && PChar->PParty == nullptr && !trip && !walkingOut && !PChar->isDead() && bot.activity == Activity::None)
         {
             // S415 R4: arrived and pinned, but its solo stopped (presenceZone cleared: a dry camp, a rest, a stop
             // between activities) and it is not swinging. It still stands in the zone for the stay: the floor has it.
