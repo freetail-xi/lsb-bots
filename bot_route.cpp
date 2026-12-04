@@ -6555,18 +6555,26 @@ namespace
 // A plan in the last fifth of the cap still turns back on the wall clock.
 constexpr float kFootSlack = 1.25f;
 
+struct FootKey
+{
+    uint16 zone{};
+    uint32 minutes{};
+    auto   operator<(const FootKey& other) const -> bool
+    {
+        return zone < other.zone || (zone == other.zone && minutes < other.minutes);
+    }
+};
+
+auto footCache() -> std::map<FootKey, std::vector<float>>&
+{
+    static std::map<FootKey, std::vector<float>> cache;
+    return cache;
+}
+
 auto footReach(const xi::ZoneId from) -> const std::vector<float>&
 {
-    struct Key
-    {
-        uint16 zone{};
-        uint32 minutes{};
-        auto   operator<(const Key& other) const -> bool
-        {
-            return zone < other.zone || (zone == other.zone && minutes < other.minutes);
-        }
-    };
-    static std::map<Key, std::vector<float>> cache;
+    using Key = FootKey;
+    auto&                                    cache = footCache();
     static const std::vector<float>          none;
     const auto                               start   = static_cast<uint16>(from);
     const auto                               minutes = moveHopMinutes();
@@ -6798,6 +6806,22 @@ auto onFootWithinCap(const xi::ZoneId from, const xi::ZoneId to) -> bool
     const auto& dist = footReach(from);
     const float cap  = static_cast<float>(moveHopMinutes()) * 60.0f;
     return id < dist.size() && dist[id] <= cap;
+}
+
+auto footReachCached(const xi::ZoneId from) -> bool
+{
+    const auto start = static_cast<uint16>(from);
+    // footReach answers an out-of-range zone without a search.
+    if (start >= MAX_ZONEID)
+    {
+        return true;
+    }
+    return footCache().contains(FootKey{ start, moveHopMinutes() });
+}
+
+void warmFootReachFrom(const xi::ZoneId from)
+{
+    (void)footReach(from);
 }
 
 void warmFootReach()

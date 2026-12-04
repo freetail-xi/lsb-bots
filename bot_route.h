@@ -57,6 +57,9 @@ auto pastZone(xi::ZoneId zone) -> bool;
 // with a margin. Ships and passes are not in this answer. warmFootReach fills the citizen homes at startup.
 auto onFootWithinCap(xi::ZoneId from, xi::ZoneId to) -> bool;
 void warmFootReach();
+// ZONE_PRESENCE: footReach from this zone is already cached (no search on the next onFootWithinCap), and a warm of one zone.
+auto footReachCached(xi::ZoneId from) -> bool;
+void warmFootReachFrom(xi::ZoneId from);
 
 // An up-front plan from `from` to `zone` was already over the hop cap. True until that window ends.
 // A different start zone is not held. A wall-clock cap mid-trip does not set this.

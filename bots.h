@@ -4333,16 +4333,19 @@ auto otherStartingZone(uint8 nation, xi::ZoneId here) -> std::optional<xi::ZoneI
 auto soloPlace(uint8 level, uint8 nation) -> std::optional<Place>; // a spot in that nation's starting zones; nation >= 3 uses all six
 
 // ZONE_PRESENCE. presenceMaintain is the 60-120s check. presenceLogin is the CAMP_CHANCE placement.
-// presenceArm starts the walk once the character is in the world. All three return immediately when the switch is off.
+// presenceArmLogin starts the walk once the character is in the world. Each returns immediately unless ZONE_PRESENCE
+// and ACTIVITIES are both on. presenceWarm caches the on-foot search from every road-table zone (startup).
 struct PresenceLogin
 {
     uint16 zone{};
     bool   party{};
 };
 void presenceMaintain(std::vector<Bot>& online, timer::time_point now);
-auto presenceLogin(uint8 level, uint8 nation, const std::vector<Bot>& online) -> PresenceLogin;
+auto presenceLogin(uint8 level, uint8 nation, uint32 charId, const std::vector<Bot>& online) -> PresenceLogin;
 auto presencePlace(uint16 zone, uint8 level, uint32 charId, bool party) -> std::optional<Place>; // a camp in that zone. null when a solo claim is refused
-auto presenceArm(Bot& bot, CCharEntity* PChar, uint16 zone, bool party, timer::time_point now) -> bool;
+// False: the bot stays where login placed it, counted as inbound there for a while and not re-sent to that zone.
+auto presenceArmLogin(Bot& bot, CCharEntity* PChar, uint16 zone, bool party, timer::time_point now) -> bool;
+void presenceWarm();
 auto starterSpotExists(uint8 level, uint8 nation) -> bool; // soloPlace would find a camp. Cached per level and nation; no navmesh
 // CROWD: the lighter of that nation's two starter zones, then a spawn with fewer bots nearby.
 // stay is kept when it is not heavier by more than one. from, when staying, prefers a spawn past hunt range.

@@ -3,6 +3,7 @@
 
 #include "bot_presence.h"
 
+#include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -218,19 +219,267 @@ void testExclusions()
     freshIn.botN = 1;
     check(bots::presence::plan(freshIn).size() == 1, "just logged in");
 
+    // R5: a meet is never taken, whatever MEET_FIX says, even while the bot is still in the city.
     auto meet = base;
     meet.onMeet = true;
-    auto meetIn = shortWest();
-    meetIn.bots = &meet;
-    meetIn.botN = 1;
-    check(bots::presence::plan(meetIn).size() == 1, "meet still in the city");
+    meet.inCity = true;
+    reject("R5 meet still in the city", meet);
+    auto meetSeeking = meet;
+    meetSeeking.post = bots::presence::Post::Seeking;
+    reject("R5 seeking bot with a meet", meetSeeking);
 
-    // MEET_FIX on: an active meet assignment is never pulled, in a city or not.
-    meetIn.meetFix = true;
-    check(bots::presence::plan(meetIn).empty(), "MEET_FIX keeps a meet in the city");
-    auto noMeet = base;
-    meetIn.bots = &noMeet;
-    check(bots::presence::plan(meetIn).size() == 1, "MEET_FIX still sends a bot with no meet");
+    // R3: the bots presenceMaintain and presenceTally leave out are not eligible either (presenceSeek uses this filter).
+    auto leaving = base;
+    leaving.leaving = true;
+    reject("R3 logging out", leaving);
+    auto citizen = base;
+    citizen.citizen = true;
+    reject("R3 citizen", citizen);
+    auto cohort = base;
+    cohort.cohort = true;
+    reject("R3 cohort bot", cohort);
+    auto cohortSeek = cohort;
+    cohortSeek.post = bots::presence::Post::Seeking;
+    reject("R3 seeking cohort bot", cohortSeek);
+
+    // R2: a bot held for this zone is skipped; a hold on another zone does not matter.
+    auto held = base;
+    held.held = bots::presence::floorBit(100);
+    reject("R2 held for this zone", held);
+    auto heldElse = base;
+    heldElse.held = bots::presence::floorBit(101);
+    auto heldElseIn = shortWest();
+    heldElseIn.bots = &heldElse;
+    heldElseIn.botN = 1;
+    check(bots::presence::plan(heldElseIn).size() == 1, "R2 a hold on another zone still sends");
+}
+
+void testHolds()
+{
+    bots::presence::ZoneHolds<int> holds;
+    holds.add(7, 100, 15);
+    check(holds.has(7, 100, 0) && holds.has(7, 100, 14), "R2 hold lasts until its time");
+    check(!holds.has(7, 100, 15), "R2 hold ends at its time");
+    check(!holds.has(7, 101, 0) && !holds.has(8, 100, 0), "R2 hold is per bot and zone");
+    check(holds.mask(7, 0) == bots::presence::floorBit(100), "R2 mask names the held floor");
+    holds.add(7, 103, 30);
+    check(holds.mask(7, 20) == bots::presence::floorBit(103), "R2 mask drops an ended hold");
+    holds.add(7, 103, 10);
+    check(holds.has(7, 103, 25), "R2 a shorter re-add keeps the longer hold");
+    holds.prune(20);
+    check(holds.size() == 1, "R2 prune drops ended rows", std::to_string(holds.size()));
+    check(bots::presence::floorBit(230) == 0, "R2 a city is not a floor bit");
+    check(bots::presence::kHoldMinutes >= 10, "R2 hold is minutes, not one check");
+
+    // R8: a login whose arm failed is held for that zone. The next pick for that bot goes elsewhere.
+    bots::presence::ZoneHave both[] = { { 100, 0, 0, false, false }, { 101, 0, 0, false, false } };
+    bots::presence::PlanIn world;
+    world.enabled = true;
+    world.have    = both;
+    world.haveN   = 2;
+    const auto first = bots::presence::loginPick(4, 0, world);
+    const auto again = bots::presence::loginPick(4, 0, world, false, bots::presence::floorBit(first.zone));
+    check(first.zone != 0 && again.zone != 0 && again.zone != first.zone, "R8 held login zone is not picked again",
+          std::to_string(first.zone) + " then " + std::to_string(again.zone));
+    bots::presence::ZoneHolds<int> landed;
+    landed.add(7, 104, bots::presence::kLandedMinutes);
+    check(landed.has(7, 104, 0) && !landed.has(7, 104, bots::presence::kLandedMinutes), "R8 landed login counts for a while");
+}
+
+void testReplan()
+{
+    // R1: the top-ranked bot is refused. The zone still gets the next one in the same check.
+    bots::presence::BotFact two[2] = { botAt(1, 5, 0, 230), botAt(2, 5, 0, 231) };
+    bots::presence::ZoneHave west{ 100, 5, 0, false, false };
+    bots::presence::PlanIn in;
+    in.enabled = true;
+    in.have    = &west;
+    in.haveN   = 1;
+    in.bots    = two;
+    in.botN    = 2;
+    std::vector<uint32_t> tried;
+    const auto sent = bots::presence::planSends(in,
+                                                [&](const bots::presence::Assign& row)
+                                                {
+                                                    tried.push_back(row.id);
+                                                    return row.id != 1;
+                                                });
+    check(sent.size() == 1 && sent[0].id == 2, "R1 refused pick is replaced in the same check");
+    check(tried.size() == 2 && tried[0] == 1, "R1 the refused bot is tried once");
+
+    // R1: every send refused. Bounded, and each bot is tried once per zone.
+    std::vector<bots::presence::BotFact> many;
+    for (uint32_t id = 1; id <= 20; ++id)
+    {
+        many.push_back(botAt(id, 5, 0, 230));
+    }
+    bots::presence::ZoneHave open{ 100, 0, 0, false, false };
+    in.have  = &open;
+    in.bots  = many.data();
+    in.botN  = many.size();
+    int calls = 0;
+    const auto none = bots::presence::planSends(in,
+                                                [&](const bots::presence::Assign&)
+                                                {
+                                                    ++calls;
+                                                    return false;
+                                                });
+    check(none.empty() && calls <= 3 * bots::presence::kAssignCap, "R1 refusals are bounded", std::to_string(calls));
+
+    // R1: split mode. The starter fields on another map are short by 6 each but are not planned.
+    // Valkurm on this map gets the send.
+    std::vector<bots::presence::ZoneHave> split;
+    for (const uint16_t zone : { 100, 101, 106, 107, 115, 116 })
+    {
+        split.push_back({ zone, 0, 0, false, true });
+    }
+    split.push_back({ 103, 0, 0, false, false });
+    std::vector<bots::presence::BotFact> pool;
+    for (uint32_t id = 1; id <= 10; ++id)
+    {
+        pool.push_back(botAt(id, id <= 5 ? 5 : 12, 0, 230));
+    }
+    bots::presence::PlanIn splitIn;
+    splitIn.enabled = true;
+    splitIn.have    = split.data();
+    splitIn.haveN   = split.size();
+    splitIn.bots    = pool.data();
+    splitIn.botN    = pool.size();
+    const auto rows = bots::presence::plan(splitIn);
+    bool onlyLocal = !rows.empty();
+    for (const auto& row : rows)
+    {
+        onlyLocal = onlyLocal && row.zone == 103;
+    }
+    check(onlyLocal && rows.size() == 3, "R1 zones on another map are not planned", std::to_string(rows.size()));
+}
+
+void testPostAndSwitch()
+{
+    // R4: ACTIVITIES off means presence is off.
+    check(!bots::presence::switchOn(true, false), "R4 ACTIVITIES off turns presence off");
+    check(!bots::presence::switchOn(false, true), "R4 ZONE_PRESENCE off");
+    check(bots::presence::switchOn(true, true), "R4 both on");
+
+    // R6: a starter walk, a bag turn-in trip and an endgame farm are busy, not idle.
+    bots::presence::PostIn idle;
+    idle.inCity = true;
+    check(bots::presence::postFor(idle) == bots::presence::Post::Idle, "R6 idle in a city");
+    auto walk = idle;
+    walk.starterWalk = true;
+    check(bots::presence::postFor(walk) == bots::presence::Post::Other, "R6 starter walk is busy");
+    auto bag = idle;
+    bag.bagSeek = true;
+    check(bots::presence::postFor(bag) == bots::presence::Post::Other, "R6 bag turn-in trip is busy");
+    auto eg = idle;
+    eg.egFarm = true;
+    check(bots::presence::postFor(eg) == bots::presence::Post::Other, "R6 endgame farm is busy");
+    auto seekWalk = walk;
+    seekWalk.seeking = true;
+    check(bots::presence::postFor(seekWalk) == bots::presence::Post::Other, "R6 a seek on a starter walk is busy");
+    auto seek = idle;
+    seek.seeking = true;
+    check(bots::presence::postFor(seek) == bots::presence::Post::Seeking, "R6 seeking");
+    auto field = idle;
+    field.inCity = false;
+    check(bots::presence::postFor(field) == bots::presence::Post::StandIdle, "R6 empty field is a stand");
+    field.occupied = true;
+    check(bots::presence::postFor(field) == bots::presence::Post::Idle, "R6 field with a player is idle");
+}
+
+struct FakeArm
+{
+    bool                     allow{ true };
+    bool                     claimOk{ true };
+    std::vector<std::string> calls;
+    auto allowed() -> bool
+    {
+        calls.emplace_back("allowed");
+        return allow;
+    }
+    auto claim() -> bool
+    {
+        calls.emplace_back("claim");
+        return claimOk;
+    }
+    void dropCurrent()
+    {
+        calls.emplace_back("drop");
+    }
+    auto begin() -> bool
+    {
+        calls.emplace_back("begin");
+        return true;
+    }
+};
+
+void testArmOrder()
+{
+    // R7: a refused claim leaves the bot's activity alone.
+    FakeArm refused;
+    refused.claimOk = false;
+    const bool sentRefused = bots::presence::armSequence(refused);
+    const bool dropped = std::find(refused.calls.begin(), refused.calls.end(), "drop") != refused.calls.end();
+    check(!sentRefused && !dropped, "R7 refused claim keeps the activity");
+
+    FakeArm blocked;
+    blocked.allow = false;
+    check(!bots::presence::armSequence(blocked) && blocked.calls.size() == 1, "R7 a refusal is asked before anything changes");
+
+    FakeArm ok;
+    const bool sentOk = bots::presence::armSequence(ok);
+    check(sentOk && ok.calls == std::vector<std::string>{ "allowed", "claim", "drop", "begin" }, "R7 claim before drop");
+}
+
+void testCoolingAndCold()
+{
+    // R9: a cooling leader is not a party pick. A fresh one is, and the cooling bot can still fill a solo.
+    bots::presence::BotFact pair[2] = { botAt(1, 12, 0, 230), botAt(2, 12, 0, 230) };
+    pair[0].coolingLeader = true;
+    bots::presence::ZoneHave dunes{ 103, 2, 0, false, false };
+    bots::presence::PlanIn in;
+    in.enabled    = true;
+    in.botParties = true;
+    in.have       = &dunes;
+    in.haveN      = 1;
+    in.bots       = pair;
+    in.botN       = 2;
+    const auto rows = bots::presence::plan(in);
+    bool partyById2 = false;
+    bool soloById1  = false;
+    for (const auto& row : rows)
+    {
+        partyById2 = partyById2 || (row.party && row.id == 2);
+        soloById1  = soloById1 || (!row.party && row.id == 1);
+    }
+    check(partyById2 && soloById1, "R9 cooling leader fills a solo, not the party");
+
+    pair[1].coolingLeader = true;
+    const auto coolOnly = bots::presence::plan(in);
+    bool anyParty = false;
+    for (const auto& row : coolOnly)
+    {
+        anyParty = anyParty || row.party;
+    }
+    check(!anyParty && coolOnly.size() == 1, "R9 no party send when every leader is cooling", std::to_string(coolOnly.size()));
+
+    const auto coolLogin = bots::presence::loginPick(12, 0, in, true);
+    check(!(coolLogin.zone == 103 && coolLogin.party), "R9 cooling login is not a party seed");
+
+    // R10: uncached on-foot searches are budgeted below the per-check send cap.
+    check(bots::presence::kColdPerCheck > 0 && bots::presence::kColdPerCheck < bots::presence::kAssignCap, "R10 cold search budget per check",
+          std::to_string(bots::presence::kColdPerCheck));
+    // A send the budget turns away (arm false) does not stop warm bots from filling the zone.
+    bots::presence::BotFact mixed[3] = { botAt(1, 5, 0, 236), botAt(2, 5, 0, 230), botAt(3, 5, 0, 230) };
+    bots::presence::ZoneHave west{ 100, 4, 0, false, false };
+    bots::presence::PlanIn coldIn;
+    coldIn.enabled = true;
+    coldIn.have    = &west;
+    coldIn.haveN   = 1;
+    coldIn.bots    = mixed;
+    coldIn.botN    = 3;
+    const auto warm = bots::presence::planSends(coldIn, [](const bots::presence::Assign& row) { return row.from != 236; });
+    check(warm.size() == 2, "R10 a cold start zone does not spend the zone's slots", std::to_string(warm.size()));
 }
 
 void testRoads()
@@ -381,6 +630,11 @@ int main()
     testRanking();
     testCapAndSwitch();
     testPartyAndLogin();
+    testHolds();
+    testReplan();
+    testPostAndSwitch();
+    testArmOrder();
+    testCoolingAndCold();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

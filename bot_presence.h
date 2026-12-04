@@ -21,6 +21,19 @@ inline constexpr uint8_t kAnyNation = 255;
 // At most this many sends on one check, so a short table does not empty a city in one pass.
 inline constexpr int kAssignCap = 8;
 
+// A send this check refused (or a walk that failed) is not tried again on that bot and zone for this long.
+inline constexpr int kHoldMinutes = 15;
+// A login placed in a short zone whose arm failed counts as inbound there for this long.
+inline constexpr int kLandedMinutes = 10;
+// At most this many uncached on-foot searches (footReach) per check, sends and pre-warm together.
+inline constexpr int kColdPerCheck = 2;
+
+// The check runs only when both switches are on. Without ACTIVITIES nothing runs or ends the Solo a send starts.
+inline auto switchOn(const bool zonePresence, const bool activities) -> bool
+{
+    return zonePresence && activities;
+}
+
 // What the bot is doing. StandIdle counts only in a city: an empty field is not a town park.
 enum class Post : uint8_t
 {
@@ -139,6 +152,80 @@ inline auto floorIndex(const uint16_t zone) -> int
     }
     return -1;
 }
+
+static_assert(kFloors.size() <= 16, "BotFact::held is a 16-bit mask over kFloors");
+
+// 0 for a zone that is not a floor.
+inline auto floorBit(const uint16_t zone) -> uint16_t
+{
+    const int idx = floorIndex(zone);
+    return idx < 0 ? static_cast<uint16_t>(0) : static_cast<uint16_t>(1u << static_cast<unsigned>(idx));
+}
+
+// Per bot and zone, until a time. The server keeps two: refused or failed sends (skipped by the planner)
+// and logins placed in a zone whose arm failed (counted as inbound there). Time is the caller's clock.
+template <class Time>
+class ZoneHolds
+{
+public:
+    void add(const uint32_t id, const uint16_t zone, const Time until)
+    {
+        for (auto& row : rows_)
+        {
+            if (row.id == id && row.zone == zone)
+            {
+                row.until = std::max(row.until, until);
+                return;
+            }
+        }
+        rows_.push_back(Row{ id, zone, until });
+    }
+
+    auto has(const uint32_t id, const uint16_t zone, const Time now) const -> bool
+    {
+        for (const auto& row : rows_)
+        {
+            if (row.id == id && row.zone == zone && now < row.until)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // floorBit of every zone held for this bot.
+    auto mask(const uint32_t id, const Time now) const -> uint16_t
+    {
+        uint16_t out = 0;
+        for (const auto& row : rows_)
+        {
+            if (row.id == id && now < row.until)
+            {
+                out = static_cast<uint16_t>(out | floorBit(row.zone));
+            }
+        }
+        return out;
+    }
+
+    void prune(const Time now)
+    {
+        rows_.erase(std::remove_if(rows_.begin(), rows_.end(), [&](const Row& row) { return !(now < row.until); }), rows_.end());
+    }
+
+    auto size() const -> std::size_t
+    {
+        return rows_.size();
+    }
+
+private:
+    struct Row
+    {
+        uint32_t id{};
+        uint16_t zone{};
+        Time     until{};
+    };
+    std::vector<Row> rows_;
+};
 
 // Last fifth of MOVE_HOP_MINUTES is not offered. 30 minutes offers a walk of 24, and withholds 25.
 inline auto hopOffer(const int hopMinutes) -> int
@@ -303,12 +390,14 @@ inline auto floorTable(const std::string_view overrideText = {}) -> std::vector<
 
 // Hunters already in the zone, plus anyone the caller is counting as already sent.
 // claimRefused: a camp claim or a party already camping the zone. Solos are not sent there.
+// remote: split mode hosts this zone on another map. It is not planned (it would always look short).
 struct ZoneHave
 {
     uint16_t zone{};
     int      solo{};
     int      parties{};
     bool     claimRefused{};
+    bool     remote{};
 };
 
 // One online bot, as the check saw it. The server fills this. The tests set the flags directly.
@@ -329,7 +418,47 @@ struct BotFact
     bool     onMeet{};
     Post     post{ Post::Other };
     bool     inCity{};
+    bool     leaving{};       // logging out
+    bool     citizen{};
+    bool     cohort{};        // any cohort bot (cohort != 0). The tally does not count them, so a send would never fill
+    bool     coolingLeader{}; // ended a recruit lately (leaderCooling). Not a party pick: it would arrive and stay solo
+    uint16_t held{};          // bit i: kFloors[i] refused or failed for this bot lately (ZoneHolds)
 };
+
+// What the bot is doing, from the flags the server reads. busy is every other trip, fight or state that is not idle.
+// starterWalk, bagSeek and egFarm are their own flags: the idle checks in think treat each as busy.
+struct PostIn
+{
+    bool busy{};
+    bool starterWalk{};
+    bool bagSeek{};
+    bool egFarm{};
+    bool seeking{};
+    bool justLogged{};
+    bool inCity{};
+    bool occupied{}; // a real player is in this zone
+};
+
+inline auto postFor(const PostIn& in) -> Post
+{
+    if (in.busy || in.starterWalk || in.bagSeek || in.egFarm)
+    {
+        return Post::Other;
+    }
+    if (in.seeking)
+    {
+        return Post::Seeking;
+    }
+    if (in.justLogged)
+    {
+        return Post::JustLogged;
+    }
+    if (!in.inCity && !in.occupied)
+    {
+        return Post::StandIdle;
+    }
+    return Post::Idle;
+}
 
 // A route the caller measured. When one is present it replaces the road table for that pair.
 // closed: hop-cap deny, or a closed trip the walker will not finish.
@@ -356,7 +485,6 @@ struct PlanIn
 {
     bool              enabled{ false };
     bool              botParties{ false };
-    bool              meetFix{ false };
     int               hopMinutes{ 30 };
     int               cap{ kAssignCap };
     std::string_view  floorOverride{};
@@ -383,16 +511,23 @@ inline auto findHave(const PlanIn& in, const uint16_t zone) -> std::pair<ZoneHav
 }
 
 // True when this bot may be picked for this floor. Each flag the job names is its own check.
-// meetFix (MEET_FIX on): any meet assignment is left alone, in a city or not. MEET_FIX moves those bots itself.
-inline auto eligible(const BotFact& bot, const Floor& floor, const bool meetFix = false) -> bool
+inline auto eligible(const BotFact& bot, const Floor& floor) -> bool
 {
     if (!bot.online || bot.partied || bot.realParty || bot.withPlayer || bot.mission || bot.errand || bot.shop || bot.crowdHeld)
     {
         return false;
     }
-    // Already walking a meet out of the city. A meet that has not left the city can still be sent,
-    // unless MEET_FIX owns it.
-    if (bot.onMeet && (meetFix || !bot.inCity))
+    if (bot.leaving || bot.citizen || bot.cohort)
+    {
+        return false;
+    }
+    // A party meet is never taken, whatever MEET_FIX says and wherever the bot stands.
+    if (bot.onMeet)
+    {
+        return false;
+    }
+    // This bot was refused for this zone lately, or its walk there failed.
+    if ((bot.held & floorBit(floor.zone)) != 0)
     {
         return false;
     }
@@ -464,7 +599,7 @@ inline auto plan(const PlanIn& in) -> std::vector<Assign>
     for (std::size_t i = 0; i < floors.size(); ++i)
     {
         const auto [have, known] = findHave(in, floors[i].zone);
-        if (!known)
+        if (!known || have.remote)
         {
             continue;
         }
@@ -508,7 +643,11 @@ inline auto plan(const PlanIn& in) -> std::vector<Assign>
             int bestMinutes = 0;
             for (std::size_t b = 0; b < in.botN; ++b)
             {
-                if (used[b] != 0 || !eligible(in.bots[b], floor, in.meetFix))
+                if (used[b] != 0 || !eligible(in.bots[b], floor))
+                {
+                    continue;
+                }
+                if (wantParty && in.bots[b].coolingLeader)
                 {
                     continue;
                 }
@@ -529,6 +668,12 @@ inline auto plan(const PlanIn& in) -> std::vector<Assign>
             }
             if (best < 0)
             {
+                // No party pick (cooling leaders are not one). The solo floor can still take a bot.
+                if (wantParty)
+                {
+                    need.partyShort = 0;
+                    continue;
+                }
                 break;
             }
             used[static_cast<std::size_t>(best)] = 1;
@@ -559,9 +704,113 @@ inline auto plan(const PlanIn& in) -> std::vector<Assign>
     return out;
 }
 
+// plan, then arm each row. A refused row marks that bot and zone (BotFact::held) for the rest of this call and
+// the plan runs again with the sends still left, so one unsendable bot does not spend the zone's slot.
+// arm(row) returns true when the bot was sent. Returns the rows that were sent.
+template <class Arm>
+auto planSends(PlanIn in, Arm&& arm) -> std::vector<Assign>
+{
+    std::vector<Assign> sent;
+    if (!in.enabled || in.cap <= 0 || in.bots == nullptr)
+    {
+        return sent;
+    }
+    std::vector<BotFact>  bots(in.bots, in.bots + in.botN);
+    std::vector<ZoneHave> have;
+    if (in.have != nullptr)
+    {
+        have.assign(in.have, in.have + in.haveN);
+    }
+    const int cap      = in.cap;
+    int       attempts = 0;
+    const int maxTries = cap * 3;
+    for (int round = 0; round <= cap && static_cast<int>(sent.size()) < cap && attempts < maxTries; ++round)
+    {
+        in.bots  = bots.data();
+        in.botN  = bots.size();
+        in.have  = have.data();
+        in.haveN = have.size();
+        in.cap   = cap - static_cast<int>(sent.size());
+        const auto rows = plan(in);
+        if (rows.empty())
+        {
+            break;
+        }
+        bool refused = false;
+        for (const auto& row : rows)
+        {
+            if (attempts >= maxTries)
+            {
+                break;
+            }
+            ++attempts;
+            BotFact* fact = nullptr;
+            for (auto& bot : bots)
+            {
+                if (bot.id == row.id)
+                {
+                    fact = &bot;
+                    break;
+                }
+            }
+            if (fact == nullptr)
+            {
+                continue;
+            }
+            if (arm(row))
+            {
+                sent.push_back(row);
+                fact->post = Post::Other;
+                for (auto& zone : have)
+                {
+                    if (zone.zone == row.zone)
+                    {
+                        if (row.party)
+                        {
+                            ++zone.parties;
+                        }
+                        else
+                        {
+                            ++zone.solo;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                fact->held = static_cast<uint16_t>(fact->held | floorBit(row.zone));
+                refused    = true;
+            }
+        }
+        if (!refused)
+        {
+            break;
+        }
+    }
+    return sent;
+}
+
+// The order presenceArm keeps. Every refusal is asked first, then the camp claim, and only after both
+// the bot's current activity is dropped. A refused send leaves the bot as it was.
+// Ops: allowed(), claim(), dropCurrent(), begin(). Each returns bool except dropCurrent.
+template <class Ops>
+auto armSequence(Ops& ops) -> bool
+{
+    if (!ops.allowed())
+    {
+        return false;
+    }
+    if (!ops.claim())
+    {
+        return false;
+    }
+    ops.dropCurrent();
+    return ops.begin();
+}
+
 // Where a CAMP_CHANCE login should stand. The bot is treated as just logged in, in its home city.
 // Empty id when the switch is off or no under-floor zone fits.
-inline auto loginPick(const uint8_t level, const uint8_t nation, const PlanIn& world) -> Assign
+inline auto loginPick(const uint8_t level, const uint8_t nation, const PlanIn& world, const bool coolingLeader = false, const uint16_t held = 0) -> Assign
 {
     if (!world.enabled)
     {
@@ -575,6 +824,8 @@ inline auto loginPick(const uint8_t level, const uint8_t nation, const PlanIn& w
     bot.post   = Post::JustLogged;
     bot.inCity = true;
     bot.online = true;
+    bot.coolingLeader = coolingLeader;
+    bot.held          = held;
     PlanIn in  = world;
     in.cap     = 1;
     in.bots    = &bot;

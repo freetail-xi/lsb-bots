@@ -1079,6 +1079,10 @@ class BotModule : public CPPModule
         bots::loadTradeData();
         bots::loadShopData();
         bots::warmFootReach();
+        if (bots::zonePresenceOn())
+        {
+            bots::presenceWarm();
+        }
         bots::buildCampSpots();
         bots::loadCampMarks();
 
@@ -2608,7 +2612,7 @@ class BotModule : public CPPModule
             if (campRoll && bots::zonePresenceOn())
             {
                 const auto nation = chosen.nation < 3 ? chosen.nation : charNation(chosen.charId);
-                const auto picked = bots::presenceLogin(chosen.level, nation, online_);
+                const auto picked = bots::presenceLogin(chosen.level, nation, chosen.charId, online_);
                 if (picked.zone != 0)
                 {
                     if (const auto place = bots::presencePlace(picked.zone, chosen.level, chosen.charId, picked.party))
@@ -2653,7 +2657,7 @@ class BotModule : public CPPModule
                 }
                 if (auto* PChar = bot.entity())
                 {
-                    bots::presenceArm(bot, PChar, armZone, armParty, timer::now());
+                    bots::presenceArmLogin(bot, PChar, armZone, armParty, timer::now());
                 }
                 break;
             }
