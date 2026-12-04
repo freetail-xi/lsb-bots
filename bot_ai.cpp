@@ -12389,7 +12389,9 @@ auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId, MissionFarmLook* l
         if (capped)
         {
             auto* mob = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(spawn.id, TYPE_MOB));
-            if (mob == nullptr)
+            // A despawned mob's level is stale (or 0) until it respawns: its con can't be judged, so it
+            // is not a capped pick. Otherwise the leg can shuttle between dead spawns that respawn Tough.
+            if (mob == nullptr || mob->PAI == nullptr || !mob->PAI->IsSpawned() || mob->isDead())
             {
                 continue;
             }
