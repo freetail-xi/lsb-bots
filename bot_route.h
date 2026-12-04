@@ -61,6 +61,9 @@ auto onFootWithinCap(xi::ZoneId from, xi::ZoneId to) -> bool;
 // MOVE_HOP_MINUTES. Cached per camp zone, searched from the camp (zone lines are two-way).
 auto recruitFootHops(xi::ZoneId camp, xi::ZoneId at) -> int;
 void warmFootReach();
+// ZONE_PRESENCE: footReach from this zone is already cached (no search on the next onFootWithinCap), and a warm of one zone.
+auto footReachCached(xi::ZoneId from) -> bool;
+void warmFootReachFrom(xi::ZoneId from);
 
 // An up-front plan from `from` to `zone` was already over the hop cap. True until that window ends.
 // A different start zone is not held. A wall-clock cap mid-trip does not set this.

@@ -4,6 +4,7 @@
 
 #include "bots.h"
 #include "bot_meet.h"
+#include "bot_presence.h"
 #include "bot_wage.h"
 #include "bot_solo_pick.h"
 #include "bot_party_gather.h"
@@ -526,6 +527,11 @@ auto deathLook(const CCharEntity* PChar, const timer::time_point tick) -> DeathL
     look.tick = tick;
     return look;
 }
+
+// Defined with the presence check. startSeeking calls it when a city seek would otherwise stay put.
+auto presenceSeek(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool;
+// A presence walk that failed. That bot is not sent to that zone again for kHoldMinutes.
+void presenceRefused(uint32 charId, uint16 zone, timer::time_point now);
 
 namespace
 {
@@ -9761,13 +9767,54 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
 {
     if (tick >= bot.activityUntil)
     {
+        // A presence walk that ran out of time short of its zone is held like a failed walk.
+        if (zonePresenceOn() && bots::presence::holdOnTimeStop(bot.presenceZone, static_cast<uint16>(PChar->getZone())))
+        {
+            presenceRefused(bot.charId, bot.presenceZone, tick);
+        }
         stopActivity(bot, tick, "time");
         return;
+    }
+    // Presence aims at one zone. The starter roam below would stop in the first field on the way.
+    // Once the bot is in that zone, the camp or starter hunt below owns the rest of the walk.
+    // A dry camp re-pick below can move the solo to another zone. That bot no longer fills this floor.
+    if (bot.presenceZone != 0 && bot.activitySpot && static_cast<uint16>(bot.activitySpot->zone) != bot.presenceZone)
+    {
+        bot.presenceZone  = 0;
+        bot.presenceParty = false;
+    }
+    const auto presenceDest = static_cast<xi::ZoneId>(bot.presenceZone);
+    if (zonePresenceOn() && bot.presenceZone != 0 && bot.activitySpot && PChar->getZone() != presenceDest)
+    {
+        if (!goToSpot(bot, packets, PChar, *bot.activitySpot, tick) && PChar->getZone() != bot.activitySpot->zone)
+        {
+            presenceRefused(bot.charId, bot.presenceZone, tick);
+            stopActivity(bot, tick, "route failed");
+        }
+        return;
+    }
+    if (zonePresenceOn() && bot.presenceParty && bot.presenceZone != 0 && PChar->getZone() == presenceDest)
+    {
+        // One try on arrival, the same seed formParties makes at a band door. A later check sends another
+        // leader if the party floor is still short. A cooling leader just keeps the solo.
+        bot.presenceParty = false;
+        if (PChar->PParty == nullptr && recruitByLeader(bot.charId) == nullptr && settingOr<bool>("bots.BOT_PARTIES", false) &&
+            !leaderCooling(bot.charId, tick))
+        {
+            beginRecruit(PChar, tick);
+            const auto [bandLo, bandHi] = partyBandRange(static_cast<int>(PChar->GetMLevel()));
+            ShowInfoFmt("bots: presence: {} recruiting (band {}-{}) in {}", bot.name, bandLo, bandHi, static_cast<int>(PChar->getZone()));
+            // The recruit owns the bot from here (freeBot is false). The solo would sit stale under it.
+            stopActivity(bot, tick, "presence party");
+            return;
+        }
     }
     if (bot.activityCamp == 0xFFFF)
     {
         // roamStarting's walk crosses the city. Re-aiming here sends the bot back to the first field.
-        if (!inStartingArea(PChar->getZone()) && !preyWalkOn(bot, PChar))
+        // A fill that has already arrived stays in its zone instead of being pointed at a starter.
+        const bool presenceHere = zonePresenceOn() && bot.presenceZone != 0 && PChar->getZone() == presenceDest;
+        if (!presenceHere && !inStartingArea(PChar->getZone()) && !preyWalkOn(bot, PChar))
         {
             if (!bot.activitySpot)
             {
@@ -10542,6 +10589,11 @@ auto startSeeking(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
     const auto town   = townFor(nation);
     const bool inTown = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
+    // A short band zone replaces the town park. Off, or no zone under its floor, seeking stays put.
+    if (inTown && zonePresenceOn() && presenceSeek(bot, PChar, tick))
+    {
+        return true;
+    }
     if (!inTown)
     {
         if (const auto stand = townStand(town); stand && !soloOutsideGather(bot, PChar, town))
@@ -11902,6 +11954,10 @@ void endWoundsFarm(Bot& bot, const timer::time_point tick, const char* reason)
 // A wounds grass farm ends through endWoundsFarm, which drops the 534 want and arms the hour when nothing was gained.
 void stopActivity(Bot& bot, const timer::time_point tick, const char* reason)
 {
+    // The fill ends with the activity. A stop that finds no activity still drops a stale flag,
+    // or the next party meet would keep treating the bot as already sent.
+    bot.presenceZone  = 0;
+    bot.presenceParty = false;
     if (bot.activity == Activity::None)
     {
         return;
@@ -14588,6 +14644,11 @@ void setPartyMeet(Bot& bot, const Place& spot)
 
 void retargetPartyMeet(Bot& bot)
 {
+    // A presence fill owns the walk. Retargeting the meet would send them back to the band town.
+    if (zonePresenceOn() && bot.presenceZone != 0)
+    {
+        return;
+    }
     if (!bot.partyMeet)
     {
         return;
@@ -18390,6 +18451,13 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     {
         return false;
     }
+    // The fill already cleared this, or a meet was set on the same tick. Drop the meet without
+    // endRoute: that would cancel the walk presence just started.
+    if (zonePresenceOn() && bot.presenceZone != 0)
+    {
+        bot.partyMeet.reset();
+        return false;
+    }
     if (PChar->isDead() || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange || PChar->isInEvent())
     {
         return true;
@@ -20917,7 +20985,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         const bool holdGatherNow   = recIdle != nullptr && !recIdle->atCamp && bot.returnUntil == timer::time_point{};
         idleNow                    = !active && !keyGather && !holdGatherNow && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass &&
                           !bot.mission && !bot.bag && bot.bagSeek == 0 && !citizenTripActive(bot.charId) && !bot.toStarter &&
-                          !routeNamed(bot.charId, "starter");
+                          !routeNamed(bot.charId, "starter") && bot.presenceZone == 0;
     }
     bool struck = false;
     {
@@ -21692,8 +21760,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // So is a live party walk (pfollow, recruit, camp, the meet) of a bot still in that party: standIdle's Clear() froze
         // a member mid-route in an empty field with no stuck, no-progress, or fallback line, because routeToZone never ran
         // to arm the clock. A leftover walk record (kicked, disbanded, already in the goal zone) still stands idle.
+        // A ZONE_PRESENCE fill is exempt too: the zone it was sent to is empty, and standing here would leave the floor short.
         if (ownMove && !virtueBack && !active && !keyGather && !holdGather && !bot.partyMeet && !haremHunt && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
             bot.bagSeek == 0 && !citizenTripActive(bot.charId) && !bot.toStarter && !routeNamed(bot.charId, "starter") && !partyRouteOn(PChar, tick) &&
+            bot.presenceZone == 0 &&
             !walkFight && !partyFight(PChar, PTarget) && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
         {
             if (bot.shop && onShopTrip(bot, packets, PChar, tick))
@@ -23373,6 +23443,696 @@ auto takeInvite(Bot& bot, PacketSystem& packets, const timer::time_point tick) -
             return true;
     }
     return true;
+}
+
+namespace
+{
+
+struct PresenceTally
+{
+    std::array<int, bots::presence::kFloors.size()> huntSolo{};
+    std::array<int, bots::presence::kFloors.size()> huntParty{};
+    std::array<int, bots::presence::kFloors.size()> inboundSolo{};
+    std::array<int, bots::presence::kFloors.size()> inboundParty{};
+    std::vector<bots::presence::ZoneHave>          planning;
+};
+
+using PresenceHolds = bots::presence::ZoneHolds<timer::time_point>;
+
+// Refused or failed sends, per bot and zone. presenceFact turns them into BotFact::held.
+auto presenceHolds() -> PresenceHolds&
+{
+    static PresenceHolds holds;
+    return holds;
+}
+
+// Logins placed in a short zone whose arm failed. The tally counts them as inbound there.
+auto presenceLanded() -> PresenceHolds&
+{
+    static PresenceHolds landed;
+    return landed;
+}
+
+// Uncached footReach searches left until the next check. presenceMaintain refills it.
+auto presenceCold() -> int&
+{
+    static int left = 0;
+    return left;
+}
+
+// Both switches. ACTIVITIES runs and ends the Solo a send starts; without it the bot would never walk.
+auto presenceActive() -> bool
+{
+    return bots::presence::switchOn(zonePresenceOn(), activitiesOn());
+}
+
+auto presenceLabel(const uint16 zone) -> std::string
+{
+    const char* name = bots::presence::zoneName(zone);
+    if (std::string_view(name) == "zone")
+    {
+        return fmt::format("zone {}", zone);
+    }
+    return name;
+}
+
+// Hunting counts, plus bots already sent who have not arrived. A zone with no row is not a floor.
+auto presenceTally(const std::vector<Bot>& online, const timer::time_point now) -> PresenceTally
+{
+    PresenceTally tally;
+    std::vector<uint32> parties;
+    std::vector<uint32> leaders;
+    for (const auto& bot : online)
+    {
+        auto* PChar = bot.entity();
+        if (PChar == nullptr || PChar->loc.zone == nullptr || bot.leaving || bot.citizen || botCohort(bot) != 0)
+        {
+            continue;
+        }
+        const auto here = static_cast<uint16>(PChar->getZone());
+        if (bot.presenceZone != 0 && here != bot.presenceZone)
+        {
+            const int dest = bots::presence::floorIndex(bot.presenceZone);
+            if (dest >= 0)
+            {
+                if (bot.presenceParty)
+                {
+                    ++tally.inboundParty[static_cast<std::size_t>(dest)];
+                }
+                else
+                {
+                    ++tally.inboundSolo[static_cast<std::size_t>(dest)];
+                }
+            }
+            // Not hunting where they are standing. The walk is the fill.
+            continue;
+        }
+        const int idx = bots::presence::floorIndex(here);
+        if (idx < 0)
+        {
+            continue;
+        }
+        const bool engaged = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
+        const bool trip    = bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.gather || bot.mission || bot.hourglass || bot.bag ||
+                          bot.activity == Activity::Farm || bot.activity == Activity::Gather || bot.activity == Activity::Fish ||
+                          bot.activity == Activity::Craft || bot.activity == Activity::Bazaar || bot.activity == Activity::Auction;
+        const bool walkingOut = (bot.headingOut && bot.returnCamp && static_cast<uint16>(bot.returnCamp->zone) != here) ||
+                                (bot.partyMeet && static_cast<uint16>(bot.partyMeet->zone) != here);
+        const bool leads = PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && !partyHasRealPlayer(PChar->PParty);
+        const bool recruiting = recruitByLeader(bot.charId) != nullptr && (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar);
+        if (!walkingOut && (leads || recruiting || bot.presenceParty))
+        {
+            const auto key = leads ? PChar->PParty->GetPartyID() : bot.charId;
+            auto&      seen = leads ? parties : leaders;
+            if (std::find(seen.begin(), seen.end(), key) == seen.end())
+            {
+                seen.push_back(key);
+                ++tally.huntParty[static_cast<std::size_t>(idx)];
+            }
+            continue;
+        }
+        const bool aimedHere = !bot.activitySpot || static_cast<uint16>(bot.activitySpot->zone) == here;
+        const bool soloHere  = PChar->PParty == nullptr && !trip && !walkingOut &&
+                              ((bot.activity == Activity::Solo && aimedHere) || (engaged && bot.activity == Activity::None));
+        if (soloHere)
+        {
+            ++tally.huntSolo[static_cast<std::size_t>(idx)];
+        }
+        else if (bot.presenceZone == 0 && PChar->PParty == nullptr && presenceLanded().has(bot.charId, here, now))
+        {
+            // Placed here at login, the arm failed. Counted so the next login does not pick this zone again.
+            ++tally.inboundSolo[static_cast<std::size_t>(idx)];
+        }
+    }
+    // The plan counts hunters and bots already walking there. The log subtracts the inbound.
+    // A zone on another map keeps its row (presenceBump indexes by floor) but is not planned.
+    tally.planning.reserve(bots::presence::kFloors.size());
+    for (std::size_t i = 0; i < bots::presence::kFloors.size(); ++i)
+    {
+        const auto zone = static_cast<xi::ZoneId>(bots::presence::kFloors[i].zone);
+        bots::presence::ZoneHave row;
+        row.zone         = bots::presence::kFloors[i].zone;
+        row.solo         = tally.huntSolo[i] + tally.inboundSolo[i];
+        row.parties      = tally.huntParty[i] + tally.inboundParty[i];
+        row.claimRefused = partiesCamping(zone, 0) > 0;
+        row.remote       = splitMode() && !bots::zoneLocal(zone);
+        tally.planning.push_back(row);
+    }
+    return tally;
+}
+
+auto presenceCrowd(const uint32 charId) -> bool
+{
+    for (const auto& item : crowdHolds())
+    {
+        if (item.second.by == charId)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto presenceFact(const Bot& bot, CCharEntity* PChar, const std::set<xi::ZoneId>& occupied, const timer::time_point now) -> bots::presence::BotFact
+{
+    bots::presence::BotFact fact;
+    fact.id     = bot.charId;
+    fact.level  = static_cast<uint8>(std::min(255, static_cast<int>(PChar->GetMLevel())));
+    fact.nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+    fact.zone   = static_cast<uint16>(PChar->getZone());
+    fact.online = true;
+    const auto mask = static_cast<uint16>(PChar->loc.zone->GetTypeMask());
+    fact.inCity     = PChar->inMogHouse() || (mask & static_cast<uint16>(xi::ZoneType::City)) != 0;
+    fact.partied    = PChar->PParty != nullptr;
+    fact.realParty  = fact.partied && partyHasRealPlayer(PChar->PParty);
+    fact.withPlayer = bot.withPlayer;
+    fact.mission    = bot.mission.has_value();
+    fact.errand     = bot.hourglass.has_value() || bot.bag.has_value();
+    fact.shop       = bot.shop.has_value();
+    fact.crowdHeld  = presenceCrowd(bot.charId);
+    fact.onMeet     = bot.partyMeet.has_value();
+    fact.leaving    = bot.leaving;
+    fact.citizen    = bot.citizen;
+    fact.cohort     = botCohort(bot) != 0;
+    fact.held       = presenceHolds().mask(bot.charId, now);
+    fact.coolingLeader = leaderCooling(bot.charId, now);
+    const bool engaged = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
+    const bool dead    = PChar->PAI != nullptr && PChar->isDead();
+    const bool trip    = fact.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.gather || fact.mission || fact.errand ||
+                      bot.headingOut || bot.returnUntil != timer::time_point{} || bot.order.has_value() || bot.playerFollowParty != 0 ||
+                      dead || PChar->status != xi::Status::Normal || PChar->requestedZoneChange || PChar->isInEvent() ||
+                      bstSoloer(PChar) || sageFull(bot) || recruitByLeader(bot.charId) != nullptr;
+    bots::presence::PostIn post;
+    post.busy = trip || engaged || bot.activity == Activity::Farm || bot.activity == Activity::Gather || bot.activity == Activity::Fish ||
+                bot.activity == Activity::Craft || bot.activity == Activity::Bazaar || bot.activity == Activity::Auction || bot.activity == Activity::Solo;
+    // The same walks idleNow and the idle stand treat as busy.
+    post.starterWalk = bot.toStarter || routeNamed(bot.charId, "starter");
+    post.bagSeek     = bot.bagSeek != 0;
+    post.egFarm      = bot.egFarm;
+    post.seeking     = bot.activity == Activity::Seeking;
+    post.justLogged  = bot.loginPrepare;
+    post.inCity      = fact.inCity;
+    post.occupied    = occupied.contains(PChar->getZone());
+    fact.post        = bots::presence::postFor(post);
+    return fact;
+}
+
+auto presencePlanIn(const PresenceTally& tally) -> bots::presence::PlanIn
+{
+    bots::presence::PlanIn in;
+    in.enabled       = presenceActive();
+    in.botParties    = settingOr<bool>("bots.BOT_PARTIES", false);
+    in.hopMinutes    = static_cast<int>(moveHopMinutes());
+    in.have          = tally.planning.data();
+    in.haveN         = tally.planning.size();
+    return in;
+}
+
+// A place to stand in `zone`. No claim: login has no character yet, and a refusal is presenceTry's.
+auto presencePoint(const uint16 zone, const int level) -> std::optional<Place>
+{
+    const auto dest = static_cast<xi::ZoneId>(zone);
+    if (zoneutils::GetZone(dest) == nullptr)
+    {
+        return std::nullopt;
+    }
+    for (uint16 index = 0; index < camps::kCamps.size(); ++index)
+    {
+        const auto& row = camps::kCamps[index];
+        if (row.zone != zone || camps::levelcapRow(row) || level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi))
+        {
+            continue;
+        }
+        const auto built = campSpotsForRow(index);
+        if (!built.empty())
+        {
+            const auto near = spotNear(dest, built.front().center, 5.0f, 25.0f, true);
+            return Place{ dest, near.point };
+        }
+        break;
+    }
+    for (const auto& camp : findCamps(static_cast<uint8>(std::min(255, std::max(0, level)))))
+    {
+        if (static_cast<uint16>(camp.zone) != zone)
+        {
+            continue;
+        }
+        const auto near = spotNear(dest, camp.pos, 5.0f, 25.0f, true);
+        return Place{ dest, near.point };
+    }
+    return std::nullopt;
+}
+
+enum class PresenceArm : uint8
+{
+    Sent,
+    Refused, // held for kHoldMinutes on that bot and zone
+    Full,    // nobody can go there now: every built spot taken, a party camping, zone not running here. Zone closed for the check, no hold
+    Cold,    // the on-foot search from here is not cached and this check's budget is spent. Not held
+};
+
+auto presenceTry(Bot& bot, CCharEntity* PChar, const uint16 zone, const bool party, const timer::time_point now) -> PresenceArm
+{
+    if (!presenceActive() || PChar == nullptr || PChar->loc.zone == nullptr || PChar->PAI == nullptr || zone == 0 || PChar->isDead())
+    {
+        return PresenceArm::Refused;
+    }
+    // Never stolen: a party meet (whatever MEET_FIX says), a bot logging out, a citizen or a cohort bot.
+    if (bot.partyMeet || bot.leaving || bot.citizen || botCohort(bot) != 0)
+    {
+        return PresenceArm::Refused;
+    }
+    const auto dest = static_cast<xi::ZoneId>(zone);
+    if (splitMode() && !bots::zoneLocal(dest))
+    {
+        return PresenceArm::Full;
+    }
+    if (PChar->getZone() != dest)
+    {
+        // Closed trip and the hop cap. The road table already dropped the long ones; this is the live price.
+        // A closed trip is refused before any search. An uncached footReach is a full search plus zone loads:
+        // a few per check, the rest wait for the next one.
+        const auto from = PChar->getZone();
+        const auto gate = bots::presence::routeGate(footReachCached(from), routeHopHeld(PChar->id, from, dest, now), presenceCold(),
+                                                    [&] { return onFootWithinCap(from, dest); });
+        if (gate == bots::presence::RouteGate::Cold)
+        {
+            return PresenceArm::Cold;
+        }
+        if (gate == bots::presence::RouteGate::Refused)
+        {
+            return PresenceArm::Refused;
+        }
+    }
+    if (!party && partiesCamping(dest, PChar->id) > 0)
+    {
+        return PresenceArm::Full;
+    }
+    if (!party && soloBlockedByParty(bot.charId))
+    {
+        return PresenceArm::Refused;
+    }
+    const int level = static_cast<int>(PChar->GetMLevel());
+    uint16    campIndex = 0xFFFF;
+    uint32    spotId    = 0;
+    for (uint16 index = 0; index < camps::kCamps.size(); ++index)
+    {
+        const auto& row = camps::kCamps[index];
+        if (row.zone != zone || camps::levelcapRow(row) || level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi))
+        {
+            continue;
+        }
+        campIndex = index;
+        if (!party)
+        {
+            const auto built = campSpotsForRow(index);
+            bool       any   = false;
+            for (const auto& builtSpot : built)
+            {
+                any = true;
+                if (campSpotFree(builtSpot.id, bot.charId, false))
+                {
+                    spotId = builtSpot.id;
+                    break;
+                }
+            }
+            // Every built spot refused. A loose stand would ignore that refusal.
+            if (any && spotId == 0)
+            {
+                return PresenceArm::Full;
+            }
+        }
+        break;
+    }
+    // Every refusal above, then the claim, and only then the bot's current activity (armSequence).
+    struct Ops
+    {
+        Bot&                       bot;
+        CCharEntity*               PChar;
+        uint16                     zone;
+        bool                       party;
+        uint16                     campIndex;
+        uint32                     spotId;
+        int                        level;
+        timer::time_point          now;
+        std::optional<Place>       spot{};
+        std::optional<camps::Spot> built{};
+        bool                       holding{};
+
+        auto allowed() -> bool
+        {
+            spot = presencePoint(zone, level);
+            return spot.has_value();
+        }
+        auto claim() -> bool
+        {
+            if (spotId == 0)
+            {
+                return true;
+            }
+            built = campSpotById(spotId);
+            if (!built || !takeSoloSpot(bot, *built))
+            {
+                return false;
+            }
+            holding = true;
+            return true;
+        }
+        void dropCurrent()
+        {
+            if (bot.activity == Activity::None)
+            {
+                return;
+            }
+            // stopActivity drops the solo claim. Nothing else runs between the two, so the spot just held is taken back.
+            stopActivity(bot, now, "presence");
+            if (built)
+            {
+                holding = takeSoloSpot(bot, *built);
+            }
+        }
+        auto begin() -> bool
+        {
+            auto stood = *spot;
+            if (built)
+            {
+                if (!holding)
+                {
+                    return false;
+                }
+                stood = Place{ static_cast<xi::ZoneId>(zone), built->center };
+            }
+            bot.presenceZone  = zone;
+            bot.presenceParty = party;
+            bot.activityCamp  = campIndex;
+            bot.activitySpot  = stood;
+            beginActivity(bot, PChar, Activity::Solo, "presence", now + kActivityFor);
+            return true;
+        }
+    };
+    Ops ops{ bot, PChar, zone, party, campIndex, spotId, level, now, std::nullopt, std::nullopt, false };
+    if (bots::presence::armSequence(ops))
+    {
+        return PresenceArm::Sent;
+    }
+    // A failed claim or begin is this bot's. allowed() found no place to stand: presencePoint is by level (camp row,
+    // else findCamps(level)), so that is this bot's too unless the zone is not running here (noPlaceResult).
+    if (ops.spot)
+    {
+        return PresenceArm::Refused;
+    }
+    const bool loaded = zoneutils::GetZone(dest) != nullptr;
+    return bots::presence::noPlaceResult(loaded) == bots::presence::ArmResult::Zone ? PresenceArm::Full : PresenceArm::Refused;
+}
+
+} // namespace
+
+void presenceRefused(const uint32 charId, const uint16 zone, const timer::time_point now)
+{
+    if (charId == 0 || zone == 0)
+    {
+        return;
+    }
+    presenceHolds().add(charId, zone, now + std::chrono::minutes(bots::presence::kHoldMinutes));
+}
+
+auto presencePlace(const uint16 zone, const uint8 level, const uint32 charId, const bool party) -> std::optional<Place>
+{
+    if (!presenceActive() || zone == 0)
+    {
+        return std::nullopt;
+    }
+    // Login has no character yet. The same refusal presenceTry applies, so a full camp is not where they appear.
+    if (!party)
+    {
+        const auto dest = static_cast<xi::ZoneId>(zone);
+        if (partiesCamping(dest, 0) > 0 || (charId != 0 && soloBlockedByParty(charId)))
+        {
+            return std::nullopt;
+        }
+        const int lv = static_cast<int>(level);
+        for (uint16 index = 0; index < camps::kCamps.size(); ++index)
+        {
+            const auto& row = camps::kCamps[index];
+            if (row.zone != zone || camps::levelcapRow(row) || lv < static_cast<int>(row.lo) || lv > static_cast<int>(row.hi))
+            {
+                continue;
+            }
+            const auto built = campSpotsForRow(index);
+            bool       any   = false;
+            bool       open  = false;
+            for (const auto& builtSpot : built)
+            {
+                any = true;
+                if (campSpotFree(builtSpot.id, charId, false))
+                {
+                    open = true;
+                    break;
+                }
+            }
+            if (any && !open)
+            {
+                return std::nullopt;
+            }
+            break;
+        }
+    }
+    return presencePoint(zone, static_cast<int>(level));
+}
+
+auto presenceArmLogin(Bot& bot, CCharEntity* PChar, const uint16 zone, const bool party, const timer::time_point now) -> bool
+{
+    if (!presenceActive() || zone == 0)
+    {
+        return false;
+    }
+    if (presenceTry(bot, PChar, zone, party, now) == PresenceArm::Sent)
+    {
+        return true;
+    }
+    // Placed here already (catchUp moved the level out of the band, or the claim was refused). The tally counts
+    // the bot as inbound for a while so the next login does not pick this zone again, and it is not re-sent here.
+    presenceRefused(bot.charId, zone, now);
+    presenceLanded().add(bot.charId, zone, now + std::chrono::minutes(bots::presence::kLandedMinutes));
+    return false;
+}
+
+auto presenceLogin(const uint8 level, const uint8 nation, const uint32 charId, const std::vector<Bot>& online) -> PresenceLogin
+{
+    PresenceLogin out;
+    if (!presenceActive())
+    {
+        return out;
+    }
+    const auto now   = timer::now();
+    const auto tally = presenceTally(online, now);
+    auto       in    = presencePlanIn(tally);
+    const auto floors = settingOr<std::string>("bots.ZONE_PRESENCE_FLOORS", std::string{});
+    in.floorOverride  = floors;
+    const auto picked = bots::presence::loginPick(level, nation, in, leaderCooling(charId, now), presenceHolds().mask(charId, now));
+    if (picked.zone == 0)
+    {
+        return out;
+    }
+    out.zone  = picked.zone;
+    out.party = picked.party;
+    return out;
+}
+
+void presenceWarm()
+{
+    if (!presenceActive())
+    {
+        return;
+    }
+    for (const auto& road : bots::presence::kRoads)
+    {
+        warmFootReachFrom(static_cast<xi::ZoneId>(road.a));
+        warmFootReachFrom(static_cast<xi::ZoneId>(road.b));
+    }
+}
+
+namespace
+{
+
+struct PresenceSnap
+{
+    bool                          ready{ false };
+    PresenceTally                 tally;
+    std::string                   floors;
+};
+
+auto presenceSnap() -> PresenceSnap&
+{
+    static PresenceSnap snap;
+    return snap;
+}
+
+// row.have counts hunters, inbound, and earlier picks in this plan. The line names who is there.
+auto presenceShown(const PresenceTally& tally, const bots::presence::Assign& row) -> int
+{
+    const int idx = bots::presence::floorIndex(row.zone);
+    if (idx < 0)
+    {
+        return row.have;
+    }
+    const auto at = static_cast<std::size_t>(idx);
+    const int inbound = row.party ? tally.inboundParty[at] : tally.inboundSolo[at];
+    return std::max(0, row.have - inbound);
+}
+
+void presenceBump(PresenceTally& tally, const uint16 zone, const bool party)
+{
+    const int idx = bots::presence::floorIndex(zone);
+    if (idx < 0 || static_cast<std::size_t>(idx) >= tally.planning.size())
+    {
+        return;
+    }
+    if (party)
+    {
+        ++tally.planning[static_cast<std::size_t>(idx)].parties;
+    }
+    else
+    {
+        ++tally.planning[static_cast<std::size_t>(idx)].solo;
+    }
+}
+
+// One planned row: arm it, log a send, hold a refusal. A zone-wide refusal holds no bot: planSends closes the
+// zone for the rest of the check and the snapshot closes it for city seeks until the next check.
+auto presenceSend(Bot& bot, CCharEntity* PChar, const bots::presence::Assign& row, const timer::time_point now) -> bots::presence::ArmResult
+{
+    const auto result = presenceTry(bot, PChar, row.zone, row.party, now);
+    if (result == PresenceArm::Refused)
+    {
+        presenceRefused(bot.charId, row.zone, now);
+        return bots::presence::ArmResult::Bot;
+    }
+    if (result == PresenceArm::Full)
+    {
+        auto&     snap = presenceSnap();
+        const int idx  = bots::presence::floorIndex(row.zone);
+        if (idx >= 0 && static_cast<std::size_t>(idx) < snap.tally.planning.size())
+        {
+            bots::presence::closeZone(snap.tally.planning[static_cast<std::size_t>(idx)], row.party);
+        }
+        return bots::presence::ArmResult::Zone;
+    }
+    if (result != PresenceArm::Sent)
+    {
+        return bots::presence::ArmResult::Bot;
+    }
+    auto&     snap = presenceSnap();
+    const int have = presenceShown(snap.tally, row);
+    presenceBump(snap.tally, row.zone, row.party);
+    ShowInfoFmt("bots: presence: {} {}/{}, sends {} (lv {}, from {})", presenceLabel(row.zone), have, row.floor, bot.name, static_cast<int>(row.level),
+                presenceLabel(row.from));
+    return bots::presence::ArmResult::Sent;
+}
+
+// The check's leftover cold budget warms the next road-table zones, so later live route checks hit the cache.
+void presenceWarmSome()
+{
+    static std::size_t next = 0;
+    const std::size_t  ends = bots::presence::kRoads.size() * 2;
+    for (std::size_t seen = 0; seen < ends && presenceCold() > 0; ++seen)
+    {
+        const auto& road = bots::presence::kRoads[(next / 2) % bots::presence::kRoads.size()];
+        const auto  zone = static_cast<xi::ZoneId>(next % 2 == 0 ? road.a : road.b);
+        next             = (next + 1) % ends;
+        if (footReachCached(zone))
+        {
+            continue;
+        }
+        --presenceCold();
+        warmFootReachFrom(zone);
+    }
+}
+
+} // namespace
+
+auto presenceSeek(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!presenceActive() || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    // The same bots presenceMaintain and presenceTally leave out.
+    if (bot.leaving || bot.citizen || botCohort(bot) != 0 || bot.presenceZone != 0)
+    {
+        return false;
+    }
+    auto& snap = presenceSnap();
+    // The check fills the snap. A seek before that stays in the city, the same as the switch being off.
+    if (!snap.ready)
+    {
+        return false;
+    }
+    // Only StandIdle reads the occupied set, and a city bot is eligible either way. occupiedZones would
+    // rebuild the real-player list from inside think.
+    const std::set<xi::ZoneId> occupied;
+    const auto fact = presenceFact(bot, PChar, occupied, tick);
+    auto       in   = presencePlanIn(snap.tally);
+    in.cap              = 1;
+    in.floorOverride    = snap.floors;
+    in.bots             = &fact;
+    in.botN             = 1;
+    const auto sent = bots::presence::planSends(in, [&](const bots::presence::Assign& row) { return presenceSend(bot, PChar, row, tick); });
+    return !sent.empty();
+}
+
+void presenceMaintain(std::vector<Bot>& online, const timer::time_point now)
+{
+    if (!presenceActive())
+    {
+        return;
+    }
+    presenceCold() = bots::presence::kColdPerCheck;
+    presenceHolds().prune(now);
+    presenceLanded().prune(now);
+    auto& snap = presenceSnap();
+    snap.floors = settingOr<std::string>("bots.ZONE_PRESENCE_FLOORS", std::string{});
+    snap.tally  = presenceTally(online, now);
+    snap.ready  = true;
+    const auto occupied = occupiedZones();
+    std::vector<bots::presence::BotFact> facts;
+    facts.reserve(online.size());
+    for (const auto& bot : online)
+    {
+        auto* PChar = bot.entity();
+        if (PChar == nullptr || PChar->loc.zone == nullptr || bot.leaving || bot.citizen || botCohort(bot) != 0 || bot.presenceZone != 0)
+        {
+            continue;
+        }
+        facts.push_back(presenceFact(bot, PChar, occupied, now));
+    }
+    // The plan reads a copy of the counts: presenceSend bumps the snapshot, planSends its own copy.
+    const auto planning = snap.tally.planning;
+    auto       in       = presencePlanIn(snap.tally);
+    in.have          = planning.data();
+    in.haveN         = planning.size();
+    in.floorOverride = snap.floors;
+    in.bots          = facts.data();
+    in.botN          = facts.size();
+    bots::presence::planSends(in,
+                              [&](const bots::presence::Assign& row)
+                              {
+                                  for (auto& bot : online)
+                                  {
+                                      if (bot.charId != row.id)
+                                      {
+                                          continue;
+                                      }
+                                      auto* PChar = bot.entity();
+                                      if (PChar == nullptr)
+                                      {
+                                          return bots::presence::ArmResult::Bot;
+                                      }
+                                      return presenceSend(bot, PChar, row, now);
+                                  }
+                                  return bots::presence::ArmResult::Bot;
+                              });
+    presenceWarmSome();
 }
 
 } // namespace bots

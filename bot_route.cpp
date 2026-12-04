@@ -6596,26 +6596,36 @@ struct FootRows
     std::vector<int>   hops;
 };
 
+// One cache for every caller: citizen/shop plans and ZONE_PRESENCE use the default key
+// (no dungeons, no [S] zones); a recruit walk keys its own rows.
+struct FootKey
+{
+    uint16 zone{};
+    uint32 minutes{};
+    bool   dungeons{};
+    bool   pastOpen{};
+    auto   operator<(const FootKey& other) const -> bool
+    {
+        return std::tie(zone, minutes, dungeons, pastOpen) < std::tie(other.zone, other.minutes, other.dungeons, other.pastOpen);
+    }
+};
+
+auto footCache() -> std::map<FootKey, FootRows>&
+{
+    static std::map<FootKey, FootRows> cache;
+    return cache;
+}
+
 // dungeons: a recruit walk may cross a dungeon (Ranguemont Pass from Beaucedine). Citizen and shop
 // plans keep the default, which skips every edge into one.
 // pastOpen: [S] zones are walkable (a recruit for a camp that is itself in the past).
 auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pastOpen = false) -> const FootRows&
 {
-    struct Key
-    {
-        uint16 zone{};
-        uint32 minutes{};
-        bool   dungeons{};
-        bool   pastOpen{};
-        auto   operator<(const Key& other) const -> bool
-        {
-            return std::tie(zone, minutes, dungeons, pastOpen) < std::tie(other.zone, other.minutes, other.dungeons, other.pastOpen);
-        }
-    };
-    static std::map<Key, FootRows> cache;
-    static const FootRows          none;
-    const auto                     start   = static_cast<uint16>(from);
-    const auto                     minutes = moveHopMinutes();
+    using Key = FootKey;
+    auto&                 cache = footCache();
+    static const FootRows none;
+    const auto            start   = static_cast<uint16>(from);
+    const auto            minutes = moveHopMinutes();
     if (start >= MAX_ZONEID)
     {
         return none;
@@ -6864,6 +6874,23 @@ auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at) -> int
         return -1;
     }
     return rows.hops[id];
+}
+
+auto footReachCached(const xi::ZoneId from) -> bool
+{
+    const auto start = static_cast<uint16>(from);
+    // footReach answers an out-of-range zone without a search.
+    if (start >= MAX_ZONEID)
+    {
+        return true;
+    }
+    // The default key: the one ZONE_PRESENCE and warmFootReachFrom use.
+    return footCache().contains(FootKey{ start, moveHopMinutes(), false, false });
+}
+
+void warmFootReachFrom(const xi::ZoneId from)
+{
+    (void)footReach(from);
 }
 
 void warmFootReach()

@@ -8,6 +8,7 @@
 #include "bots.h"
 #include "bot_recruit.h"
 #include "bot_route.h"
+#include "bot_presence.h"
 
 #include "map/lua/lua_base_entity.h"
 
@@ -1094,6 +1095,10 @@ class BotModule : public CPPModule
         bots::loadTradeData();
         bots::loadShopData();
         bots::warmFootReach();
+        if (bots::zonePresenceOn())
+        {
+            bots::presenceWarm();
+        }
         bots::buildCampSpots();
         bots::loadCampMarks();
 
@@ -1694,6 +1699,20 @@ class BotModule : public CPPModule
         {
             // Before formParties, so a slot just opened for a real player is not filled by a bot this pass.
             bots::partySwapMaintain(online_, *packets_, now);
+        }
+
+        if (wanted && bots::zonePresenceOn())
+        {
+            if (nextZonePresence_ == timer::time_point{})
+            {
+                nextZonePresence_ = now + std::chrono::seconds(xirand::GetRandomNumber<uint32>(61));
+            }
+            else if (now >= nextZonePresence_)
+            {
+                nextZonePresence_ = now + std::chrono::seconds(60 + xirand::GetRandomNumber<uint32>(61));
+                bots::tickprof::Span presenceSpan(bots::tickprof::Part::Presence);
+                bots::presenceMaintain(online_, now);
+            }
         }
 
         if (wanted && now >= nextGrouping_)
@@ -2578,6 +2597,8 @@ class BotModule : public CPPModule
         const auto soloBelow  = bots::settingOr<uint32>("bots.SOLO_BELOW", 10);
         // FRESH_START never places from the card level. A level under SOLO_BELOW still uses soloPlace below.
         const auto campChance = bots::freshStartOn() ? 0u : bots::settingOr<uint32>("bots.CAMP_CHANCE", 70);
+        uint16     armZone    = 0;
+        bool       armParty   = false;
         if (soloBelow > 0 && chosen.level < soloBelow)
         {
             const auto nation = bots::crowdOn() && chosen.nation < 3 ? chosen.nation : charNation(chosen.charId);
@@ -2603,7 +2624,24 @@ class BotModule : public CPPModule
             const auto camps    = bots::findCamps(chosen.level);
             const bool homeHere = !bots::splitMode() || bots::zoneLocal(bots::homeZone(chosen.charId));
             const bool campRoll = !camps.empty() && xirand::GetRandomNumber<uint32>(100) < campChance;
-            if (campRoll || !homeHere)
+            // CAMP_CHANCE only. A home on another map still uses the camp list below.
+            // A cohort bot (its switch on) is never a presence fill, so it is not placed as one.
+            if (campRoll && bots::zonePresenceOn() &&
+                bots::presence::entryCohort(chosen.cohort, chosen.keyBot, bots::jpBotsOn(), bots::keyBotsOn(), bots::windyBotsOn(), bots::haremOn()) == 0)
+            {
+                const auto nation = chosen.nation < 3 ? chosen.nation : charNation(chosen.charId);
+                const auto picked = bots::presenceLogin(chosen.level, nation, chosen.charId, online_);
+                if (picked.zone != 0)
+                {
+                    if (const auto place = bots::presencePlace(picked.zone, chosen.level, chosen.charId, picked.party))
+                    {
+                        bots::placeAt(chosen.charId, *place);
+                        armZone  = picked.zone;
+                        armParty = picked.party;
+                    }
+                }
+            }
+            if (armZone == 0 && (campRoll || !homeHere))
             {
                 if (!camps.empty())
                 {
@@ -2620,13 +2658,28 @@ class BotModule : public CPPModule
                     return false;
                 }
             }
-            else
+            else if (armZone == 0)
             {
                 bots::placeAtHome(chosen.charId);
             }
         }
 
         login(chosen);
+        if (armZone != 0)
+        {
+            for (auto& bot : online_)
+            {
+                if (bot.charId != chosen.charId)
+                {
+                    continue;
+                }
+                if (auto* PChar = bot.entity())
+                {
+                    bots::presenceArmLogin(bot, PChar, armZone, armParty, timer::now());
+                }
+                break;
+            }
+        }
         return true;
     }
 
@@ -3735,6 +3788,11 @@ class BotModule : public CPPModule
             }
             if (side == 0 || static_cast<int>(PChar->GetMLevel()) >= 10)
             {
+                // The fill is already walking to a short zone. A meet here would turn that walk around.
+                if (bots::zonePresenceOn() && bot.presenceZone != 0)
+                {
+                    continue;
+                }
                 const auto level  = static_cast<uint8>(std::min(75, static_cast<int>(PChar->GetMLevel())));
                 const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
                 const auto meet   = bots::partyMeetFor(level, nation, PChar->getZone());
@@ -5508,6 +5566,7 @@ class BotModule : public CPPModule
     std::optional<std::tuple<uint32, std::size_t>>  citizensKey_;
     std::optional<std::tuple<uint32, uint32, uint32, std::size_t>> homesKey_;
     timer::time_point             nextPresenceCheck_{};
+    timer::time_point             nextZonePresence_{};
     timer::time_point             lastRealPlayer_{};
     timer::time_point             nextLogin_{};
     timer::time_point             nextSageLogin_{}; // SG
