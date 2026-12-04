@@ -1699,6 +1699,15 @@ inline auto movePartyOn() -> bool
     return tickMemo<Tag, bool>([] { return freshStartOn() || settingOr<bool>("bots.MOVE_PARTY", false); });
 }
 
+// A party meet whose route search never gets a plan slot used to own the tick until logout,
+// with no walk line and no refusal. On: that search is given a slice, and a miss logs once
+// and clears the meet so another activity can run. Off leaves the meet as it is.
+inline auto meetFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.MEET_FIX", false); });
+}
+
 // Two routes this close, in seconds, are the same trip: take the one that spends less gil.
 inline auto moveTieSeconds() -> uint32
 {

@@ -371,6 +371,12 @@ std::map<uint32, CityStuck>       gCityStuck;
 timer::time_point                 gSlotTick{};
 uint32                            gPlans{};
 timer::time_point                 gPlanUntil{};
+// Party-meet searches that run after the shared window is already spent. One slice is movePlanMs.
+// The deadline is not gPlanUntil: writing that reopened the window for every later search.
+constexpr uint32                  kMeetPlanSlices = 4;
+uint32                            gMeetSlices{};
+timer::time_point                 gMeetUntil{};
+bool                              gReservedMeet = false;
 
 enum class Cross : uint8
 {
@@ -671,16 +677,31 @@ auto rideLeft(const CCharEntity* PChar) -> float
 
 // required: a real player's follow. The shared path budget must not keep that search from ever starting.
 // The 8-plan / 2 ms cap still applies.
-auto takePlanSlot(const timer::time_point tick, const bool required = false) -> bool
+// meet: a party-meet search. Bots in an empty town run after the window is spent, so the search
+// stayed Pending and the meet never logged a walk or a refusal. A few slices still run, on
+// gMeetUntil, and only once the shared window is already closed. A spent budget with the window
+// still open is not a slice: that search would use the time a follow has not taken yet.
+auto takePlanSlot(const timer::time_point tick, const bool required = false, const bool meet = false) -> bool
 {
     const auto now = timer::now();
+    gReservedMeet  = false;
     if (gSlotTick != tick)
     {
         gSlotTick   = tick;
         gPlans      = 0;
+        gMeetSlices = 0;
+        gMeetUntil  = {};
         gPlanUntil  = now + std::chrono::milliseconds(movePlanMs());
     }
-    if (gPlans >= movePlansPerTick() || now >= gPlanUntil)
+    const bool windowFull = gPlans >= movePlansPerTick() || now >= gPlanUntil;
+    if (meet && windowFull && gMeetSlices < kMeetPlanSlices)
+    {
+        ++gMeetSlices;
+        gMeetUntil    = now + std::chrono::milliseconds(movePlanMs());
+        gReservedMeet = true;
+        return true;
+    }
+    if (windowFull)
     {
         return false;
     }
@@ -1264,11 +1285,15 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     {
         return PlanResult::None;
     }
-    const bool required = realFollow(walk);
-    if (!takePlanSlot(tick, required))
+    const bool required  = realFollow(walk);
+    // Still looking for the first hop. A meet that already has hops does not take a reserved slice.
+    const bool meetSlice = meetFixOn() && walk.tripWhat == "party" && walk.hops.empty();
+    if (!takePlanSlot(tick, required, meetSlice))
     {
         return PlanResult::Pending;
     }
+    // Copied now. A later takePlanSlot in this tick clears the flag.
+    const bool reserved = gReservedMeet;
 
     // This search's wall time counts toward PATH_BUDGET_MS. Off: the charge does not read the clock.
     [[maybe_unused]] pathbudget::RouteCharge routeSpent;
@@ -1302,7 +1327,9 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
 
     while (steps < kExpandPerPlan && walk.search)
     {
-        if (timer::now() >= gPlanUntil || (!required && pathbudget::over()))
+        // A reserved meet slice stops on its own deadline. A normal slot still stops on the shared
+        // window and the path budget, so this search does not run out a follow's remaining time.
+        if (reserved ? timer::now() >= gMeetUntil : (timer::now() >= gPlanUntil || (!required && pathbudget::over())))
         {
             return PlanResult::Pending;
         }
@@ -1378,7 +1405,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
 
         if (zone >= MAX_ZONEID || gLoaded.size() != MAX_ZONEID || gLoaded[zone] == 0)
         {
-            if (loads >= kFilesPerPlan || timer::now() >= gPlanUntil || (!required && pathbudget::over()))
+            if (loads >= kFilesPerPlan || (reserved ? timer::now() >= gMeetUntil : (timer::now() >= gPlanUntil || (!required && pathbudget::over()))))
             {
                 return PlanResult::Pending;
             }

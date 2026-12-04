@@ -3,6 +3,7 @@
 //
 
 #include "bots.h"
+#include "bot_meet.h"
 #include "bot_wage.h"
 #include "bot_camps_data.h"
 #include "bot_helm_data.h"
@@ -14256,6 +14257,8 @@ struct MeetGiveUp
 {
     uint8             fails{};
     timer::time_point until{};
+    timer::time_point asked{};      // when this meet first tried to walk; empty until then
+    bool              startLogged{}; // one "meet walk starts" per assignment
 };
 
 auto meetGiveUps() -> std::map<uint32, MeetGiveUp>&
@@ -14295,6 +14298,10 @@ void setPartyMeet(Bot& bot, const Place& spot)
         endRoute(bot.charId);
     }
     bot.partyMeet = spot;
+    // A new assignment. The previous refusal's clock must not eat the next walk's short wait.
+    auto& give        = meetGiveUps()[bot.charId];
+    give.asked        = {};
+    give.startLogged  = false;
     if (auto* PChar = bot.entity())
     {
         ShowInfoFmt("bots: {} heads to {} to form a party (level {})", bot.name, campZoneText(PChar, spot.zone), static_cast<int>(PChar->GetMLevel()));
@@ -18151,8 +18158,17 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     // A failed party route stands for the closed-trip hold. Three failures clear the meet.
     // Past, Sky, Sea, Dynamis, and a pair with no zone line stay on travel().
     // MOVE_MISSIONS alone still walks, and a failure travels, because that trip is not closed while MOVE_PARTY is off.
+    // The search used to return Moving with no hop and no log while the plan budget was already spent,
+    // and this function then owned the tick until logout. MEET_FIX gives that search a slice and,
+    // when the answer is a miss, clears the meet so another activity can run.
     const bool shipBlock = PChar->loc.zone != nullptr && !shipDenied(PChar->getZone(), spot.zone, PChar).empty();
     const bool canWalk   = PChar->loc.zone != nullptr && (partyRoutes(PChar->getZone(), spot.zone) || shipBlock);
+    const bool fix       = meetFixOn();
+    auto&      give      = meetGiveUps()[bot.charId];
+    if (give.asked == timer::time_point{})
+    {
+        give.asked = tick;
+    }
     // A party route stands (Moving) when the search found no crossing for a missing pass. That stand
     // is a failed meet: give it up for the hop window, or the meet never ends.
     const auto holdMeet = [&](const timer::time_point until)
@@ -18166,24 +18182,140 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     {
         holdMeet(tick + std::chrono::minutes(static_cast<std::chrono::minutes::rep>(moveHopMinutes())));
     };
+    const auto noteStart = [&]()
+    {
+        // A ship-blocked stand is routeStepping too. That is not a walk that has started.
+        if (give.startLogged || !routeNamed(bot.charId, "party") || routeShipHeld(bot.charId) || !routeStepping(bot.charId))
+        {
+            return;
+        }
+        give.startLogged = true;
+        ShowInfoFmt("bots: {} meet walk starts toward {}", bot.name, campZoneText(PChar, spot.zone));
+    };
+    const auto refuseMeet = [&](const char* why)
+    {
+        const char* word = why != nullptr && why[0] != '\0' ? why : "no route";
+        ShowInfoFmt("bots: {} meet refused: {}", bot.name, word);
+        parkMeet();
+    };
     const auto shipGiveUp = [&]() -> bool
     {
         if (!shipBlock || !routeShipHeld(bot.charId))
         {
             return false;
         }
+        if (fix)
+        {
+            const auto why = shipDenied(PChar->getZone(), spot.zone, PChar);
+            refuseMeet(why.empty() ? "no route" : why.data());
+            return true;
+        }
         parkMeet();
         return true;
+    };
+    // Known miss, or a search that has had its short wait and still has no hop. A hop list is a walk.
+    if (fix && !routeStepping(bot.charId))
+    {
+        MeetFacts facts;
+        facts.meetFix    = true;
+        facts.warpsOn    = moveWarpsOn();
+        facts.warpsTried = true;
+        facts.shortSec   = kMeetShortWaitSec;
+        const auto waited = std::chrono::duration_cast<std::chrono::seconds>(tick - give.asked).count();
+        facts.waitedSec   = waited < 0 ? 0 : static_cast<int>(std::min<std::int64_t>(waited, 100000));
+        const bool partyRoute = routeNamed(bot.charId, "party");
+        // A closed hold is not a refusal by itself. routeToZone already stands for that 60s,
+        // and the hold may belong to a trip that just ended. A party search that fails still
+        // comes back Failed, and that path refuses.
+        if (routeHopHeld(bot.charId, PChar->getZone(), spot.zone, tick))
+        {
+            facts.route = MeetRoute::OverCap;
+        }
+        else if ((partyRoute && routeShipHeld(bot.charId)) || (!canWalk && !moveWarpsOn()))
+        {
+            facts.route = MeetRoute::NoRoute;
+        }
+        else if (partyRoute && routeWalking(bot.charId))
+        {
+            facts.route = MeetRoute::Pending;
+        }
+        else
+        {
+            facts.route = MeetRoute::Ok;
+        }
+        const auto choice = decideMeet(facts);
+        if (choice.action == MeetAction::Refuse)
+        {
+            const char* why = choice.reason;
+            if (facts.route == MeetRoute::NoRoute)
+            {
+                const auto ship = shipDenied(PChar->getZone(), spot.zone, PChar);
+                if (!ship.empty())
+                {
+                    why = ship.data();
+                }
+            }
+            // An existing hop deny already has its clock. A fresh hop window would ban every
+            // meet town for MOVE_HOP_MINUTES when this pair had a minute left.
+            if (facts.route == MeetRoute::OverCap)
+            {
+                ShowInfoFmt("bots: {} meet refused: {}", bot.name, why != nullptr && why[0] != '\0' ? why : "over the hop cap");
+                if (const auto until = routeHopUntil(bot.charId, PChar->getZone(), spot.zone); until != timer::time_point{})
+                {
+                    holdMeet(until);
+                }
+                else
+                {
+                    parkMeet();
+                }
+                return false;
+            }
+            refuseMeet(why);
+            return false;
+        }
+    }
+    const auto refuseFailed = [&]()
+    {
+        MeetFacts facts;
+        facts.meetFix    = true;
+        facts.warpsOn    = moveWarpsOn();
+        facts.warpsTried = true;
+        const auto ship  = shipDenied(PChar->getZone(), spot.zone, PChar);
+        if (routeHopHeld(bot.charId, PChar->getZone(), spot.zone, tick))
+        {
+            facts.route = MeetRoute::OverCap;
+        }
+        else if (!ship.empty() || !partyRoutes(PChar->getZone(), spot.zone))
+        {
+            facts.route = MeetRoute::NoRoute;
+        }
+        else
+        {
+            facts.route = MeetRoute::Closed;
+        }
+        const auto choice = decideMeet(facts);
+        const char* why   = choice.reason;
+        if (facts.route == MeetRoute::NoRoute && !ship.empty())
+        {
+            why = ship.data();
+        }
+        refuseMeet(why);
     };
     if (movePartyOn() && canWalk)
     {
         const auto step = routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
+        noteStart();
         if (shipGiveUp())
         {
             return false;
         }
         if (step == RouteMove::Failed)
         {
+            if (fix)
+            {
+                refuseFailed();
+                return false;
+            }
             if (const auto until = routeHopUntil(bot.charId, PChar->getZone(), spot.zone); until != timer::time_point{})
             {
                 holdMeet(until);
@@ -18202,12 +18334,18 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     if (moveMissionsOn() && canWalk)
     {
         const auto step = routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
+        noteStart();
         if (shipGiveUp())
         {
             return false;
         }
         if (step == RouteMove::Failed)
         {
+            if (fix)
+            {
+                refuseFailed();
+                return false;
+            }
             // A hop-cap deny from another caller used to return here with the meet still set,
             // so the band waited out the window. Clear it, then travel: this trip is not closed.
             if (const auto until = routeHopUntil(PChar->id, PChar->getZone(), spot.zone); until != timer::time_point{} && tick < until)
@@ -18227,7 +18365,26 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     {
         // No walk switch, and no pass. Do not teleport onto the other continent.
         (void)routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
+        noteStart();
         return !shipGiveUp();
+    }
+    // No zone line. Warps are still a route when MOVE_WARPS is on. A pair that has a zone line
+    // and no walk switch still travels: refusing it would drop a meet that used to move.
+    if (fix && !canWalk && moveWarpsOn())
+    {
+        const auto step = routeToZone(PChar, spot.zone, tick, "party", &bot, &packets, spot.pos);
+        noteStart();
+        if (step == RouteMove::Failed)
+        {
+            refuseFailed();
+            return false;
+        }
+        return true;
+    }
+    if (fix && !canWalk)
+    {
+        refuseMeet("no route");
+        return false;
     }
     travel(PChar, spot.zone, spot.pos, "party");
     return true;

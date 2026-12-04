@@ -9,6 +9,7 @@
 
 #include "bots.h"
 
+#include "bot_meet.h"
 #include "bot_route.h"
 #include "bot_wage.h"
 #include "bot_shops_data.h"
@@ -1674,6 +1675,98 @@ void loadShopData()
     ShowInfoFmt("bots: shops: {} vendors, {} offers", std::size(shops::kVendors), std::size(shops::kOffers));
 }
 
+namespace
+{
+auto vendorNoted() -> std::map<uint64_t, int64_t>&
+{
+    static std::map<uint64_t, int64_t> rows;
+    return rows;
+}
+
+// Printed "no vendor" recently. Does not skip the next scan: the shelf may be reachable then.
+auto vendorLogged() -> std::map<uint64_t, int64_t>&
+{
+    static std::map<uint64_t, int64_t> rows;
+    return rows;
+}
+
+auto vendorKey(const uint32 charId, const uint16 item) -> uint64_t
+{
+    return (static_cast<uint64_t>(charId) << 16) | item;
+}
+
+auto nowSec() -> int64_t
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(timer::now().time_since_epoch()).count();
+}
+
+auto rowBackedOff(const std::map<uint64_t, int64_t>& rows, const uint32 charId, const uint16 item) -> bool
+{
+    if (charId == 0 || item == 0)
+    {
+        return false;
+    }
+    const auto it = rows.find(vendorKey(charId, item));
+    if (it == rows.end())
+    {
+        return false;
+    }
+    return vendorBackedOff(it->second, nowSec());
+}
+
+void noteRow(std::map<uint64_t, int64_t>& rows, const uint32 charId, const uint16 item)
+{
+    if (charId == 0 || item == 0)
+    {
+        return;
+    }
+    rows[vendorKey(charId, item)] = nowSec();
+    if (rows.size() <= 4096)
+    {
+        return;
+    }
+    const auto now = nowSec();
+    for (auto it = rows.begin(); it != rows.end();)
+    {
+        if (!vendorBackedOff(it->second, now))
+        {
+            it = rows.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    // Still over the cap: drop the rows. The next ask logs once and starts a new 6 hours.
+    if (rows.size() > 4096)
+    {
+        rows.clear();
+    }
+}
+
+// No shelf anywhere. The next shopForSupplies skips the scan for 6 hours.
+auto wantBackedOff(const uint32 charId, const uint16 item) -> bool
+{
+    return rowBackedOff(vendorNoted(), charId, item);
+}
+
+void noteNoVendor(const uint32 charId, const uint16 item)
+{
+    noteRow(vendorNoted(), charId, item);
+}
+
+// The line was printed. The scan still runs, so a reachable shelf can be bought inside the 6 hours.
+auto logBackedOff(const uint32 charId, const uint16 item) -> bool
+{
+    return rowBackedOff(vendorLogged(), charId, item);
+}
+
+void noteLogged(const uint32 charId, const uint16 item)
+{
+    noteRow(vendorLogged(), charId, item);
+}
+} // namespace
+
 auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, const bool playerWant, const bool ownGil, const bool hereOnly, const bool early, const uint32 spendAtLeast) -> bool
 {
     unsold = 0;
@@ -1716,6 +1809,22 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     if (budget == 0)
     {
         noteNoGil(bot);
+        return false;
+    }
+
+    // An item with no shelf anywhere is not asked again for 6 hours. A closed counter, and a shelf
+    // this bot cannot reach or pay for yet, is not this: that scan still runs.
+    bool anyAsk = false;
+    for (const auto& want : wants)
+    {
+        if (want.item != 0 && !wantBackedOff(bot.charId, want.item))
+        {
+            anyAsk = true;
+            break;
+        }
+    }
+    if (!anyAsk)
+    {
         return false;
     }
 
@@ -1869,7 +1978,41 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
         }
         else
         {
-            const auto id = unsold != 0 ? unsold : wants.front().item;
+            // nobody is an item with no rank-ok shelf. Back that off so it is not scanned again.
+            // wants.front() still has a shelf that was unreached, closed out of this branch, or
+            // too dear: log once, and let the next call buy it.
+            uint16 id    = 0;
+            bool   shelf = false;
+            if (unsold != 0 && !wantBackedOff(bot.charId, unsold))
+            {
+                id    = unsold;
+                shelf = true;
+            }
+            else
+            {
+                for (const auto cand : nobody)
+                {
+                    if (cand != 0 && !wantBackedOff(bot.charId, cand))
+                    {
+                        id    = cand;
+                        shelf = true;
+                        break;
+                    }
+                }
+            }
+            if (id == 0 && !wants.empty() && !logBackedOff(bot.charId, wants.front().item))
+            {
+                id = wants.front().item;
+            }
+            if (id == 0)
+            {
+                return false;
+            }
+            if (shelf)
+            {
+                noteNoVendor(bot.charId, id);
+            }
+            noteLogged(bot.charId, id);
             ShowInfoFmt("bots: {} skips shopping: no vendor for {}", bot.name, itemLabel(id));
         }
         return false;
