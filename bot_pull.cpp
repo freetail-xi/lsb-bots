@@ -16,6 +16,7 @@
 //
 
 #include "bots.h"
+#include "bot_party_gather.h"
 
 #include "common/logging.h"
 #include "common/settings.h"
@@ -120,6 +121,37 @@ struct Pull
 
 // By party leader.
 std::map<uint32, Pull> pulls;
+
+// PARTY_GATHER, by party leader: when the clock started, and the last k/N said.
+struct GatherClock
+{
+    timer::time_point since{};
+    GatherSaid        said;
+    bool              lateSaid{};
+};
+std::map<uint32, GatherClock> gatherClocks;
+
+// Members of this party standing in the camp zone within kGatherRange of the camp, alive. The leader counts.
+auto membersAtCamp(const CCharEntity* PChar, const xi::ZoneId zone, const position_t& camp) -> int
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return 1;
+    }
+    int n = 0;
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        if (PMember == nullptr || PMember->isDead() || PMember->loc.zone == nullptr || PMember->getZone() != zone)
+        {
+            continue;
+        }
+        if (distance(PMember->loc.p, camp) <= kGatherRange)
+        {
+            ++n;
+        }
+    }
+    return n;
+}
 
 // Leaders camping in each zone. Rebuilt when a camp is set, moved, or dropped.
 // Lookups read the live Pull, so a puller change does not rebuild this.
@@ -2012,6 +2044,39 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 return false;
             }
 
+            // PARTY_GATHER: no pull until enough of the party is at camp, or the clock has run out.
+            // Off: nothing is read past the switch, and the pull is 54082621's.
+            if (partyGatherOn() && PChar->PParty != nullptr)
+            {
+                const auto* PLead  = leaderOfParty(PChar);
+                const auto  leadId = PLead != nullptr ? PLead->id : PChar->id;
+                const bool  exempt = pull->force || partyHasRealPlayer(PChar->PParty);
+                auto&       clock  = gatherClocks[leadId];
+                if (clock.since == timer::time_point{})
+                {
+                    clock.since = tick;
+                }
+                const int  size   = static_cast<int>(PChar->PParty->members.size());
+                const int  need   = gatherNeed(size);
+                const int  here   = membersAtCamp(PChar, pull->zone, camp);
+                const auto waited = std::chrono::duration_cast<std::chrono::seconds>(tick - clock.since);
+                const auto step   = gatherStep(true, exempt, size, here, waited);
+                if (step == GatherStep::Wait)
+                {
+                    if (gatherSayDue(clock.said, here, need))
+                    {
+                        ShowInfoFmt("bots: {} waits for the party ({}/{} at camp)", PLead != nullptr ? PLead->getName() : PChar->getName(), here, need);
+                    }
+                    return false;
+                }
+                if (step == GatherStep::Late && !clock.lateSaid)
+                {
+                    clock.lateSaid = true;
+                    ShowInfoFmt("bots: {} stops waiting for the party ({}/{} at camp after {} s)", PLead != nullptr ? PLead->getName() : PChar->getName(), here, need,
+                                waited.count());
+                }
+            }
+
             // Ready is judged for when this one would get to camp; with nothing to pull, on the party as it is.
             PMob = pickTarget(PChar, *pull, tick);
             if (PMob == nullptr && pull->force)
@@ -2241,6 +2306,15 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         }
     }
     return false;
+}
+
+void noteCampHeading(const uint32 leaderId, const timer::time_point tick)
+{
+    if (!partyGatherOn() || leaderId == 0)
+    {
+        return;
+    }
+    gatherClocks[leaderId] = GatherClock{ tick, GatherSaid{}, false };
 }
 
 } // namespace bots

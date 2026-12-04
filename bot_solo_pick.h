@@ -184,13 +184,134 @@ struct ToughPickFacts
     std::uint8_t con{};
 };
 
+// Why the engage-point check kept a fight. Refused is the only answer that drops it. The order is
+// the order the check reads the facts, so each kept fight names the first exemption that held it.
+enum class EngageKept : std::uint8_t
+{
+    Refused = 0,
+    Off,       // SAFE_SOLO_PICKS false
+    Party,     // in a party
+    Ordered,   // an attack order for this mob
+    NotChosen, // not the focus: combatTarget's self-defence pick
+    OnBot,     // the mob is already on the bot or its pet
+    Helping,   // call for help, or hunt help
+    Scripted,  // mission fight, hourglass, battlefield
+    Company,   // with a real player
+    Farm,      // Activity::Farm
+    Weak,      // Even Match or easier
+};
+
+inline auto toughPickKept(const ToughPickFacts& f) -> EngageKept
+{
+    if (!f.safe)
+    {
+        return EngageKept::Off;
+    }
+    if (f.party)
+    {
+        return EngageKept::Party;
+    }
+    if (f.ordered)
+    {
+        return EngageKept::Ordered;
+    }
+    if (!f.focus)
+    {
+        return EngageKept::NotChosen;
+    }
+    if (f.onBot)
+    {
+        return EngageKept::OnBot;
+    }
+    if (f.helping)
+    {
+        return EngageKept::Helping;
+    }
+    if (f.scripted)
+    {
+        return EngageKept::Scripted;
+    }
+    if (f.company)
+    {
+        return EngageKept::Company;
+    }
+    if (f.farm)
+    {
+        return EngageKept::Farm;
+    }
+    if (f.con < static_cast<std::uint8_t>(SoloCon::Tough))
+    {
+        return EngageKept::Weak;
+    }
+    return EngageKept::Refused;
+}
+
 inline auto refuseToughPick(const ToughPickFacts& f) -> bool
 {
-    if (!f.safe || f.party || f.ordered || !f.focus || f.onBot || f.helping || f.scripted || f.company || f.farm)
+    return toughPickKept(f) == EngageKept::Refused;
+}
+
+inline constexpr auto engageKeptLabel(const EngageKept kept) -> const char*
+{
+    switch (kept)
     {
-        return false;
+        case EngageKept::Off: return "switch off";
+        case EngageKept::Party: return "party";
+        case EngageKept::Ordered: return "ordered";
+        case EngageKept::NotChosen: return "not chosen";
+        case EngageKept::OnBot: return "on the bot";
+        case EngageKept::Helping: return "help";
+        case EngageKept::Scripted: return "mission";
+        case EngageKept::Company: return "company";
+        case EngageKept::Farm: return "farm";
+        case EngageKept::Weak: return "even or easier";
+        case EngageKept::Refused: break;
     }
-    return f.con >= static_cast<std::uint8_t>(SoloCon::Tough);
+    return "";
+}
+
+// The SOLO_LOG engage line's last word. One rule for the line and the check: a fight the bot chose
+// (its focus, or an order) is a pick even once the mob turned on it; a mob already swinging at the
+// bot that it had not chosen is aggro; anything else is a pick. Same answer as 54082621's line.
+inline auto engageLabel(const bool picked, const bool hitsBot) -> const char*
+{
+    return !picked && hitsBot ? "aggro" : "pick";
+}
+
+// What the engage line adds after a kept Tough-or-worse pick, so the log names the exemption that
+// held it: "(kept: mission)". Empty when the switch is off (the line is 54082621's), in a party,
+// under Tough, on an aggro line, or when the check refused the fight (no line is printed then).
+inline auto engageKeptNote(const ToughPickFacts& f, const char* label) -> const char*
+{
+    if (!f.safe || f.party || f.con < static_cast<std::uint8_t>(SoloCon::Tough) || label == nullptr || std::string_view(label) != "pick")
+    {
+        return "";
+    }
+    const auto kept = toughPickKept(f);
+    if (kept == EngageKept::Refused)
+    {
+        return "";
+    }
+    return engageKeptLabel(kept);
+}
+
+// Which trips count as a scripted fight for the check. A battlefield and an hourglass always do.
+// A mission trip does only while its runner owns the fight: a farm, NM, or slay leg (act Farm), a
+// battlefield leg (act Bcnm), or a job, subjob, or limit-break trip (their runners set the focus
+// themselves). A nation trip on a walk or follow leg sets no focus; any fight it carries came from
+// somewhere else, and 54082621 still kept it because bot.mission merely existed.
+struct ScriptFacts
+{
+    bool battlefield{};
+    bool hourglass{};
+    bool trip{};       // bot.mission is set
+    bool tripFight{};  // act Farm or Bcnm
+    bool tripRunner{}; // job, subjob, or limit-break trip
+};
+
+inline auto scriptedFight(const ScriptFacts& s) -> bool
+{
+    return s.battlefield || s.hourglass || (s.trip && (s.tripFight || s.tripRunner));
 }
 
 // Camp and spot lists. Off: a death-book name still counts as prey. On: it does not.

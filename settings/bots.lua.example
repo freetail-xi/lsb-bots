@@ -123,6 +123,14 @@ xi.settings.bots =
     -- An order for that mob, a party, and an NM's con are not gated.
     -- false is the old windows and no death book. The test server turns this on.
     SAFE_SOLO_PICKS      = false,
+    -- A fresh bot party waits for its members before it pulls. On: the leader does not pull until
+    -- min(3, party size) members stand within 40 yalms of the camp in the camp zone, or 4 minutes
+    -- have passed since "heading to camp" (or a wipe's "heading back"); then it pulls anyway.
+    -- Logs "waits for the party (k/N at camp)" once per change. A party with a real player, or
+    -- told to "pull anyway", does not wait. A party leaving its band's meet town also prefers a
+    -- present-day camp over a past [S] one when one fits, and logs why it chose the camp.
+    -- false is the pull and the camp choice from before this switch. The test server turns this on.
+    PARTY_GATHER         = false,
     -- Spread fresh level-1 logins across the three nations, and use both starter zones of each.
     -- false: logins, solo hunting, and the census are unchanged. FRESH_START forces this on.
     -- A nation already holding about a third of the online level-1 bots leaves the extras in the

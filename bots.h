@@ -223,6 +223,16 @@ inline auto safeSoloPicksOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SAFE_SOLO_PICKS", false); });
 }
 
+// PARTY_GATHER (default false). On: a bot party leader does not pull until min(3, party size)
+// members stand within 40 yalms of the camp in the camp zone, or 4 minutes have passed since
+// "heading to camp" (or a wipe's "heading back"). A party leaving its band's meet town also
+// prefers a present-day camp over a [S] one. Off: the pull and the camp choice of 54082621.
+inline auto partyGatherOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_GATHER", false); });
+}
+
 // Milliseconds of navmesh query shared by every bot on one think. 0 is off: queries run as before.
 inline auto pathBudgetMs() -> uint32
 {
@@ -3982,6 +3992,9 @@ auto campPreferredMob(const CCharEntity* PChar, const CMobEntity* PMob) -> bool;
 auto campPlace(const CCharEntity* PChar) -> std::optional<Place>; // copy of the Pull camp; empty when the party has none
 auto beingPulled(const CCharEntity* PChar, const CBattleEntity* PMob) -> bool;
 auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, timer::time_point tick) -> bool;
+// PARTY_GATHER: starts (or restarts) this leader's gather clock. Called at "heading to camp" and at a
+// wipe's "heading back". No-op while the switch is off.
+void noteCampHeading(uint32 leaderId, timer::time_point tick);
 void watchPull(CCharEntity* PChar); // every tick: what the pull under way is taking out of the party
 auto pullStatus(const CCharEntity* PChar) -> std::string;
 auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>; // the note to answer with, when the line says what to pull

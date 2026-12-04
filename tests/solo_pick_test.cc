@@ -523,6 +523,83 @@ int main()
         }
     }
 
+    // S4141R: the engage point. The line's label and the check read one set of facts. A fight the
+    // line calls a "pick" at Tough or worse is refused, or the line names the exemption that kept it.
+    {
+        using bots::EngageKept;
+        const auto con = [](const SoloCon c) { return static_cast<std::uint8_t>(c); };
+        bool       ok  = true;
+        // The label rule is 54082621's: chosen (focus or order) is a pick even once the mob turned on
+        // the bot; a mob on the bot it did not choose is aggro; anything else is a pick.
+        ok = ok && std::string(bots::engageLabel(true, true)) == "pick" && std::string(bots::engageLabel(true, false)) == "pick" &&
+             std::string(bots::engageLabel(false, true)) == "aggro" && std::string(bots::engageLabel(false, false)) == "pick";
+
+        // A fresh unpartied pick (focus, not on the bot) at every con: Tough, Very Tough and
+        // Incredibly Tough are refused at the engage point, so no "engages ... pick" line is printed.
+        bots::ToughPickFacts fresh;
+        fresh.safe  = true;
+        fresh.focus = true;
+        for (std::uint8_t c = 0; c <= con(SoloCon::IncrediblyTough); ++c)
+        {
+            fresh.con        = c;
+            const bool tough = c >= con(SoloCon::Tough);
+            ok               = ok && (bots::toughPickKept(fresh) == (tough ? EngageKept::Refused : EngageKept::Weak));
+            ok               = ok && bots::refuseToughPick(fresh) == tough;
+            // A refused pick has no note (no line); a kept easy pick has none either.
+            ok = ok && std::string(bots::engageKeptNote(fresh, "pick")).empty();
+        }
+
+        // Each exemption keeps an Incredibly Tough pick, and the line names it.
+        fresh.con             = con(SoloCon::IncrediblyTough);
+        const auto keptAs     = [&](bool bots::ToughPickFacts::*field, const bool value, const EngageKept want, const char* note)
+        {
+            auto f   = fresh;
+            f.*field = value;
+            return bots::toughPickKept(f) == want && !bots::refuseToughPick(f) && std::string(bots::engageKeptNote(f, "pick")) == note;
+        };
+        ok = ok && keptAs(&bots::ToughPickFacts::ordered, true, EngageKept::Ordered, "ordered");
+        ok = ok && keptAs(&bots::ToughPickFacts::focus, false, EngageKept::NotChosen, "not chosen");
+        ok = ok && keptAs(&bots::ToughPickFacts::onBot, true, EngageKept::OnBot, "on the bot");
+        ok = ok && keptAs(&bots::ToughPickFacts::helping, true, EngageKept::Helping, "help");
+        ok = ok && keptAs(&bots::ToughPickFacts::scripted, true, EngageKept::Scripted, "mission");
+        ok = ok && keptAs(&bots::ToughPickFacts::company, true, EngageKept::Company, "company");
+        ok = ok && keptAs(&bots::ToughPickFacts::farm, true, EngageKept::Farm, "farm");
+        // Switch off and a party: kept, and the line has no note (54082621's line, a party is not this line).
+        ok = ok && keptAs(&bots::ToughPickFacts::safe, false, EngageKept::Off, "");
+        ok = ok && keptAs(&bots::ToughPickFacts::party, true, EngageKept::Party, "");
+        // An aggro line has no note.
+        {
+            auto f  = fresh;
+            f.onBot = true;
+            ok      = ok && std::string(bots::engageKeptNote(f, "aggro")).empty();
+        }
+
+        // Scripted: a battlefield, an hourglass, a mission trip's own fight (farm/NM/slay or
+        // battlefield leg), and a job, subjob or limit-break trip. A nation trip on a walk or follow
+        // leg is not a scripted fight: 54082621 kept any fight while bot.mission was merely set.
+        using bots::ScriptFacts;
+        using bots::scriptedFight;
+        ok = ok && !scriptedFight(ScriptFacts{});
+        ok = ok && scriptedFight(ScriptFacts{ true, false, false, false, false });
+        ok = ok && scriptedFight(ScriptFacts{ false, true, false, false, false });
+        ok = ok && scriptedFight(ScriptFacts{ false, false, true, true, false });
+        ok = ok && scriptedFight(ScriptFacts{ false, false, true, false, true });
+        ok = ok && !scriptedFight(ScriptFacts{ false, false, true, false, false });
+        // Without a trip, the trip's flags mean nothing.
+        ok = ok && !scriptedFight(ScriptFacts{ false, false, false, true, true });
+        // The walk-leg trip with a Tough focus is refused at the engage point.
+        {
+            auto f     = fresh;
+            f.scripted = scriptedFight(ScriptFacts{ false, false, true, false, false });
+            ok         = ok && bots::refuseToughPick(f);
+        }
+        if (!ok)
+        {
+            fail("engage point decision wrong");
+            ++failed;
+        }
+    }
+
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";

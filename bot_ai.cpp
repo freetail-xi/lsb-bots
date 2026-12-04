@@ -6,6 +6,7 @@
 #include "bot_meet.h"
 #include "bot_wage.h"
 #include "bot_solo_pick.h"
+#include "bot_party_gather.h"
 #include "bot_camps_data.h"
 #include "bot_helm_data.h"
 #include "bot_harem_data.h"
@@ -3775,6 +3776,11 @@ void startReturn(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds, c
     const auto where = campZoneText(PChar, bot.returnCamp->zone);
     noteEvent(bot, fmt::format("wiped at {}, heading back", where));
     ShowInfoFmt("bots: {} is heading back to {}", PChar->getName(), where);
+    // PARTY_GATHER: the leader's next pull waits for the walk back too. Off: no-op.
+    if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
+    {
+        noteCampHeading(PChar->id, tick);
+    }
 }
 
 // A camp a bot-only party in town is walking to. Each walker keeps a copy, so a leader arriving
@@ -4640,6 +4646,50 @@ auto localRowCovers(const std::vector<Place>& open, const int level) -> bool
 }
 
 // Average level, mobs from findCamps at that level. Skip a spot another party is already camped on. Prefer this zone, then a neighbor.
+// PARTY_GATHER: why the last party camp pick kept or dropped the [S] camps. startHeadOut logs it.
+auto lastPastCampWhy() -> PastCampWhy&
+{
+    static thread_local PastCampWhy why = PastCampWhy::Off;
+    return why;
+}
+
+// The leader is standing in its band's meet town (the party formed there). Off: never asked.
+auto leavingMeetTown(const CCharEntity* PLeader) -> bool
+{
+    if (PLeader == nullptr || PLeader->loc.zone == nullptr)
+    {
+        return false;
+    }
+    const auto* rec = recruitFor(PLeader);
+    return rec != nullptr && static_cast<uint16>(rec->meetTown) != 0 && PLeader->getZone() == rec->meetTown;
+}
+
+// Drops the [S] zones from a camp list when PARTY_GATHER is on, the party is leaving its meet
+// town, and a present-day camp is also on the list. zoneOf reads a row's zone. Off: untouched.
+template <typename T, typename ZoneOf>
+void preferPresentCamps(const CCharEntity* PLeader, std::vector<T>& rows, ZoneOf zoneOf)
+{
+    auto& why = lastPastCampWhy();
+    why       = PastCampWhy::Off;
+    if (!partyGatherOn())
+    {
+        return;
+    }
+    int past = 0;
+    for (const auto& row : rows)
+    {
+        if (pastZone(zoneOf(row)))
+        {
+            ++past;
+        }
+    }
+    why = pastCampWhy(true, leavingMeetTown(PLeader), past, static_cast<int>(rows.size()) - past);
+    if (dropPastCamps(why))
+    {
+        std::erase_if(rows, [&](const T& row) { return pastZone(zoneOf(row)); });
+    }
+}
+
 auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Place>
 {
     tickprof::Span camp(tickprof::Part::Camp);
@@ -4652,6 +4702,8 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Pla
             open.push_back(camp);
         }
     }
+    // PARTY_GATHER, leaving the meet town: a present-day camp beats a [S] one. Off: unchanged.
+    preferPresentCamps(PLeader, open, [](const Place& row) { return row.zone; });
     const auto partyLevel = static_cast<int>(level);
     // One map never asks. Split: a local mob camp wins while its table row still covers the level.
     if (open.empty() || (splitMode() && !localRowCovers(open, partyLevel)))
@@ -5376,6 +5428,8 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
         pin.spotId  = remote->spotId;
         return pin;
     };
+    // PARTY_GATHER, leaving the meet town: a present-day row beats a [S] one. Off: unchanged.
+    preferPresentCamps(PLeader, cands, [](const Cand& cand) { return cand.pin.place.zone; });
     if (cands.empty())
     {
         return remotePin();
@@ -5853,6 +5907,8 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     std::optional<Place> camp;
     std::optional<TablePin> table;
     bool                    storedPin = false;
+    // Only a pick made below names a camp-choice reason. A stored pin or a farm place has none.
+    lastPastCampWhy() = PastCampWhy::Off;
     const bool farmParty = bot.egFarm || (rec != nullptr && rec->farm);
     if (farmParty)
     {
@@ -6087,6 +6143,16 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     }
     if (!farmParty)
     {
+        // PARTY_GATHER: the first pull at the new camp waits for the party from here. Off: no-op.
+        noteCampHeading(PChar->id, tick);
+        if (partyGatherOn())
+        {
+            if (const auto* why = pastCampText(lastPastCampWhy()); why[0] != '\0')
+            {
+                ShowInfoFmt("bots: {}'s party camp choice: zone {} ({}, from {})", PChar->getName(), campZoneText(PChar, camp->zone), why,
+                            campZoneText(PChar, PChar->getZone()));
+            }
+        }
         if (recamp)
         {
             ShowInfoFmt("bots: {}'s party heads to a new camp in zone {} (avg {})", PChar->getName(), campZoneText(PChar, camp->zone), average);
@@ -18949,6 +19015,21 @@ void noteSoloDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     clearSoloFight(bot);
 }
 
+// dropToughPick's verdict for the engage line on the same tick: which exemption kept a
+// Tough-or-worse pick. Keyed by bot and mob so a line for another bot or mob never reads it.
+struct EngageNote
+{
+    uint32      bot{};
+    uint32      mob{};
+    const char* text{ "" };
+};
+
+auto engageNote() -> EngageNote&
+{
+    static thread_local EngageNote note;
+    return note;
+}
+
 void noteSoloFight(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const timer::time_point tick)
 {
     if (!soloLogOn())
@@ -18994,9 +19075,20 @@ void noteSoloFight(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const t
         // even once the mob's battle target is the bot. Aggro is a mob that was already on the bot
         // and that the bot had not chosen.
         const bool picked = bot.focusTarget == PTarget->id || bot.orderedFocus == PTarget->id;
-        const bool aggro  = !picked && PTarget->GetBattleTarget() == PChar;
-        ShowInfoFmt("bots: {} engages {} (lv {}, {}) {} hp {}% mp {}%", bot.name, bot.soloMobName, bot.soloMobLv, conLabel(diff), aggro ? "aggro" : "pick",
-                    bot.soloHp, bot.soloMp);
+        const auto* label = engageLabel(picked, PTarget->GetBattleTarget() == PChar);
+        // SAFE_SOLO_PICKS: dropToughPick ran on this tick for this mob with the same facts and kept it.
+        // A kept Tough-or-worse pick names the exemption that held it. Off, the note is empty.
+        const auto& note = engageNote();
+        if (note.bot == bot.charId && note.mob == PTarget->id && note.text != nullptr && note.text[0] != '\0')
+        {
+            ShowInfoFmt("bots: {} engages {} (lv {}, {}) {} hp {}% mp {}% (kept: {})", bot.name, bot.soloMobName, bot.soloMobLv, conLabel(diff), label,
+                        bot.soloHp, bot.soloMp, note.text);
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} engages {} (lv {}, {}) {} hp {}% mp {}%", bot.name, bot.soloMobName, bot.soloMobLv, conLabel(diff), label, bot.soloHp,
+                        bot.soloMp);
+        }
     }
     if (bot.soloAdd != 0 || PChar->loc.zone == nullptr)
     {
@@ -19246,6 +19338,7 @@ auto fleeOvermatch(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CBattleE
 // look takes another instead of the same one every 8-25 s. Off: false before anything is read.
 auto dropToughPick(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const bool helping, const timer::time_point tick) -> bool
 {
+    engageNote() = EngageNote{};
     if (!safeSoloPicksOn() || PChar == nullptr || PTarget == nullptr || PTarget->objtype != TYPE_MOB)
     {
         return false;
@@ -19259,13 +19352,23 @@ auto dropToughPick(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const b
     facts.focus    = bot.focusTarget == PMob->id;
     facts.onBot    = PHit != nullptr && (PHit == PChar || (PChar->PPet != nullptr && PHit == PChar->PPet));
     facts.helping  = helping;
-    facts.scripted = bot.mission.has_value() || bot.hourglass.has_value() || PChar->PBattlefield != nullptr;
+    // A mission trip is a scripted fight only while its runner owns the fight (scriptedFight).
+    ScriptFacts script;
+    script.battlefield = PChar->PBattlefield != nullptr;
+    script.hourglass   = bot.hourglass.has_value();
+    script.trip        = bot.mission.has_value();
+    script.tripFight   = script.trip && (bot.mission->act == MissionAct::Farm || bot.mission->act == MissionAct::Bcnm);
+    script.tripRunner  = script.trip && (bot.mission->job || bot.mission->subjob || bot.mission->lb);
+    facts.scripted     = scriptedFight(script);
     facts.company  = bot.withPlayer || bot.playerFollowParty != 0;
     facts.farm     = bot.activity == Activity::Farm;
     const auto diff = charutils::CheckMob(PChar->GetMLevel(), PMob);
     facts.con       = static_cast<uint8>(diff);
     if (!refuseToughPick(facts))
     {
+        // The engage line, later this tick, names what kept a Tough-or-worse pick. Same label rule as the line.
+        const bool picked = facts.focus || bot.orderedFocus == PMob->id;
+        engageNote()      = EngageNote{ bot.charId, PMob->id, engageKeptNote(facts, engageLabel(picked, PHit == PChar)) };
         return false;
     }
     const auto name = prettyName(PMob->getName());
