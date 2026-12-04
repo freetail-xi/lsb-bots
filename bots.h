@@ -2407,6 +2407,7 @@ struct MissionTrip
     timer::time_point rankFarm{};      // when this crystal hunt started; unset while walking to the guard
     timer::time_point rankPause{};     // a real player joined during the hunt; the clock waits
     timer::time_point farmScan{};      // last missionFarmSpot lookup; the spawn is reused until this ages out
+    bool              farmLeg{};       // runFact: the current fact is a Kind::Farm drop leg (not an NM, slay, or battlefield)
     uint8             hops{};
     uint8             talkTries{}; // talks sent that did not open the event; two retries, then the trip stops
     bool              talkWaitLogged{}; // the zone or range wait for this talk has been logged
@@ -3605,7 +3606,17 @@ auto bstJugName(const CItem* PAmmo) -> std::string;
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 // True when this character must not talk their way into the party's battlefield. followIn stays put.
 auto missionHoldsEntry(CCharEntity* PChar) -> bool;
-auto missionFarmSpot(CCharEntity* PChar, uint16 itemId) -> std::optional<MissionFarmSpot>;
+// SAFE_SOLO_PICKS (S4142R): the farm leg's cap. capped (missionFarmCapped) keeps only droppers at
+// Even Match or easier for this bot; tooHard names the first dropper the cap left out. nullptr or
+// capped false: the pick from before the cap.
+struct MissionFarmLook
+{
+    bool        capped{};
+    std::string tooHard;
+};
+auto missionFarmSpot(CCharEntity* PChar, uint16 itemId, MissionFarmLook* look = nullptr) -> std::optional<MissionFarmSpot>;
+// The capped leg's check on the mob it is about to focus. Not capped: true.
+auto missionFarmMobOk(CCharEntity* PChar, CBattleEntity* PMob, bool capped) -> bool;
 // Same index as missionFarmSpot. A living mob in preferZone wins, then any living drop, then a spawn in that zone.
 auto farmSpotPrefer(CCharEntity* PChar, uint16 itemId, uint16 preferZone) -> std::optional<MissionFarmSpot>;
 auto missionBot(uint32 charId) -> Bot*; // this tick's online bot, or null. Valid only while setLootBots is in effect.
@@ -3994,7 +4005,10 @@ auto beingPulled(const CCharEntity* PChar, const CBattleEntity* PMob) -> bool;
 auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, timer::time_point tick) -> bool;
 // PARTY_GATHER: starts (or restarts) this leader's gather clock. Called at "heading to camp" and at a
 // wipe's "heading back". No-op while the switch is off.
-void noteCampHeading(uint32 leaderId, timer::time_point tick);
+void noteCampHeading(uint32 leaderId, timer::time_point tick, int partySize = 0);
+// PARTY_GATHER (S4142R): the party size a heading stamps. Switch off: 0 and nothing is read. One map:
+// members.size(). Split: the larger of that and accounts_parties (members on other maps count).
+auto gatherPartySize(const CCharEntity* PChar) -> int;
 void watchPull(CCharEntity* PChar); // every tick: what the pull under way is taking out of the party
 auto pullStatus(const CCharEntity* PChar) -> std::string;
 auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>; // the note to answer with, when the line says what to pull

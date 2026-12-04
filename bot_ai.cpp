@@ -3779,7 +3779,7 @@ void startReturn(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds, c
     // PARTY_GATHER: the leader's next pull waits for the walk back too. Off: no-op.
     if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
     {
-        noteCampHeading(PChar->id, tick);
+        noteCampHeading(PChar->id, tick, gatherPartySize(PChar));
     }
 }
 
@@ -5606,6 +5606,13 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
                                 bot.returnUntil = tick + kReturnCap;
                                 bot.headingOut  = true;
                                 publishOuting(PChar, Outing{ *bot.returnCamp, bot.returnUntil, next->id });
+                                // PARTY_GATHER (S4142R): the walk to the next spot is a heading too. The Pull
+                                // moves with the camp (moveCamp), so without a clock the first pull there went
+                                // as soon as the leader stood on it. Off: not reached.
+                                if (partyGatherOn() && PChar->PParty->GetLeader() == PChar)
+                                {
+                                    noteCampHeading(PChar->id, tick, gatherPartySize(PChar));
+                                }
                                 return;
                             }
                         }
@@ -6147,10 +6154,16 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         // has since left that band has to invite from the new one.
         applyMeetZones(*rec, PChar);
     }
+    if (farmParty && partyGatherOn())
+    {
+        // PARTY_GATHER (S4142R): a farm party walking to its farm place pulls through the same loop.
+        // 303cbe3 stamped only the camp head-out, and with no clock the gate does not run. Off: not reached.
+        noteCampHeading(PChar->id, tick, gatherPartySize(PChar));
+    }
     if (!farmParty)
     {
         // PARTY_GATHER: the first pull at the new camp waits for the party from here. Off: no-op.
-        noteCampHeading(PChar->id, tick);
+        noteCampHeading(PChar->id, tick, gatherPartySize(PChar));
         if (partyGatherOn())
         {
             if (const auto* why = pastCampText(lastPastCampWhy()); why[0] != '\0')
@@ -12161,9 +12174,10 @@ void noteRemoteParty(CCharEntity* PChar)
     {
         return;
     }
-    uint32      partyId = 0;
-    int         members = 0;
-    int         here    = 0;
+    uint32      partyId   = 0;
+    int         members   = 0;
+    int         here      = 0;
+    bool        selfLeads = false;
     std::string leader;
     while (rset->next())
     {
@@ -12174,11 +12188,18 @@ void noteRemoteParty(CCharEntity* PChar)
         if ((flag & static_cast<uint16>(PARTY_LEADER)) != 0)
         {
             leader = rset->get<std::string>("charname");
+            selfLeads = selfLeads || charId == PChar->id;
         }
         if (const auto* PMember = zoneutils::GetChar(charId); PMember != nullptr && PMember->loc.zone != nullptr && PMember->getZone() == zone)
         {
             ++here;
         }
+    }
+    // PARTY_GATHER (S4142R): the leader's heading clock lives on the map it left. Landing in a camp
+    // zone on this map is that heading here, with the size across maps. Off: not reached.
+    if (partyGatherOn() && selfLeads && partyId != 0 && members >= 2)
+    {
+        noteCampHeading(PChar->id, timer::now(), members);
     }
     if (partyId == 0 || members < 2 || here < 1)
     {
@@ -12329,12 +12350,26 @@ auto moveToward(CCharEntity* PChar, const position_t& pos, const float within, c
 
 // A field mob that drops this item, ignoring the solo level window. The current zone wins. Otherwise the first
 // loaded field spawn this process actually runs. No zone is walked to find one: the farm index is the cache.
-auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId) -> std::optional<MissionFarmSpot>
+auto missionFarmMobOk(CCharEntity* PChar, CBattleEntity* PMob, const bool capped) -> bool
+{
+    if (!capped)
+    {
+        return true;
+    }
+    if (PChar == nullptr || PMob == nullptr)
+    {
+        return false;
+    }
+    return missionFarmConOk(true, static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), PMob)));
+}
+
+auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId, MissionFarmLook* look) -> std::optional<MissionFarmSpot>
 {
     if (PChar == nullptr || itemId == 0)
     {
         return std::nullopt;
     }
+    const bool  capped = look != nullptr && look->capped;
     const auto& spawns = farmSpawns(itemId);
     const auto  here   = PChar->loc.zone != nullptr ? PChar->getZone() : xi::ZoneId::Unknown;
     const FarmSpawn* best = nullptr;
@@ -12348,6 +12383,24 @@ auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId) -> std::optional<M
         if (!fieldZone(spawn.zone) || !zoneLocal(spawn.zone))
         {
             continue;
+        }
+        // SAFE_SOLO_PICKS, unpartied: Even Match or easier, the engage line's con. A dropper above that is
+        // named once in look->tooHard so the leg can say why it gives up. Not capped: nothing is read here.
+        if (capped)
+        {
+            auto* mob = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(spawn.id, TYPE_MOB));
+            if (mob == nullptr)
+            {
+                continue;
+            }
+            if (!missionFarmMobOk(PChar, mob, true))
+            {
+                if (look->tooHard.empty())
+                {
+                    look->tooHard = prettyName(spawn.name);
+                }
+                continue;
+            }
         }
         if (spawn.zone == here)
         {
@@ -19365,9 +19418,11 @@ auto dropToughPick(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const b
     script.trip        = bot.mission.has_value();
     script.tripFight   = script.trip && (bot.mission->act == MissionAct::Farm || bot.mission->act == MissionAct::Bcnm);
     script.tripRunner  = script.trip && (bot.mission->job || bot.mission->subjob || bot.mission->lb);
+    // A Kind::Farm leg's ordinary drop mob is not the mission's own target (an NM, a slay, a battlefield).
+    script.tripFarmLeg = script.tripFight && bot.mission->act == MissionAct::Farm && bot.mission->farmLeg;
     facts.scripted     = scriptedFight(script);
     facts.company  = bot.withPlayer || bot.playerFollowParty != 0;
-    facts.farm     = bot.activity == Activity::Farm;
+    facts.farm     = activityFarmKeeps(bot.activity == Activity::Farm, script.tripFarmLeg);
     const auto diff = charutils::CheckMob(PChar->GetMLevel(), PMob);
     facts.con       = static_cast<uint8>(diff);
     if (!refuseToughPick(facts))
@@ -22994,6 +23049,11 @@ void pilotAim(Bot& bot, CCharEntity* PChar, const Place& place, const timer::tim
         clearPartyArrivalGrace(PChar);
         outings[PChar->id] = Outing{ place, bot.returnUntil, 0 };
         noteOutingZones();
+        // PARTY_GATHER (S4142R): a pilot's party walk is a head-out to a camp. Off: not reached.
+        if (partyGatherOn() && PChar->PParty->GetLeader() == PChar)
+        {
+            noteCampHeading(PChar->id, tick, gatherPartySize(PChar));
+        }
         return;
     }
     if (PChar->getZone() == place.zone)

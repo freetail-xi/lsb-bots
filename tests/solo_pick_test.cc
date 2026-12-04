@@ -593,6 +593,74 @@ int main()
             f.scripted = scriptedFight(ScriptFacts{ false, false, true, false, false });
             ok         = ok && bots::refuseToughPick(f);
         }
+        // S4142R: a mission farm leg (Kind::Farm, act Farm) kills ordinary drop mobs. Not scripted:
+        // an unpartied Tough-or-worse farm mob is refused (Onyx Quadav lv14 for an L10 on Bastok 1-3).
+        {
+            const ScriptFacts farmLeg{ false, false, true, true, false, true };
+            ok = ok && !scriptedFight(farmLeg);
+            for (const auto con : { SoloCon::Tough, SoloCon::VeryTough, SoloCon::IncrediblyTough })
+            {
+                auto f     = fresh;
+                f.con      = static_cast<std::uint8_t>(con);
+                f.scripted = scriptedFight(farmLeg);
+                // The farm exemption does not take it over: the focus is the mission's, not Activity::Farm's.
+                f.farm = bots::activityFarmKeeps(true, true);
+                ok     = ok && bots::refuseToughPick(f) && bots::toughPickKept(f) == EngageKept::Refused;
+            }
+            // Even Match on the same leg is kept, and the line has no note.
+            {
+                auto f     = fresh;
+                f.con      = static_cast<std::uint8_t>(SoloCon::EvenMatch);
+                f.scripted = scriptedFight(farmLeg);
+                ok         = ok && !bots::refuseToughPick(f) && std::string(bots::engageKeptNote(f, "pick")).empty();
+            }
+            // In a party the same farm mob is kept (party is read before the mission).
+            {
+                auto f     = fresh;
+                f.party    = true;
+                f.scripted = scriptedFight(farmLeg);
+                ok         = ok && !bots::refuseToughPick(f);
+            }
+            // Kept: a mission NM (walkNm, Kind::Nm: act Farm, not a farm leg) such as Warchief Vatgit,
+            // a slay leg, a battlefield leg (act Bcnm), a battlefield, an hourglass, and a runner's farm.
+            const ScriptFacts nmLeg{ false, false, true, true, false, false };
+            const ScriptFacts bcnmLeg{ false, false, true, true, false, false };
+            const ScriptFacts runnerFarm{ false, false, true, true, true, true };
+            const ScriptFacts inBattlefield{ true, false, true, true, false, true };
+            const ScriptFacts hourglass{ false, true, false, false, false, false };
+            for (const auto& keep : { nmLeg, bcnmLeg, runnerFarm, inBattlefield, hourglass })
+            {
+                auto f     = fresh;
+                f.con      = static_cast<std::uint8_t>(SoloCon::IncrediblyTough);
+                f.scripted = scriptedFight(keep);
+                ok         = ok && !bots::refuseToughPick(f) && std::string(bots::engageKeptNote(f, "pick")) == "mission";
+            }
+            // Activity::Farm outside a mission farm leg keeps its exemption.
+            ok = ok && bots::activityFarmKeeps(true, false) && !bots::activityFarmKeeps(false, false);
+        }
+        // The farm leg's picker cap and what it does with the lookup.
+        {
+            using bots::MissionFarmPick;
+            // Capped: switch on, unpartied, not a runner. Off, a party, or a runner: no cap.
+            ok = ok && bots::missionFarmCapped(true, false, false);
+            ok = ok && !bots::missionFarmCapped(false, false, false);
+            ok = ok && !bots::missionFarmCapped(true, true, false);
+            ok = ok && !bots::missionFarmCapped(true, false, true);
+            // Capped: Even Match and easier only. Not capped: every con (the pick before the cap).
+            for (std::uint8_t c = 0; c <= static_cast<std::uint8_t>(SoloCon::IncrediblyTough); ++c)
+            {
+                ok = ok && bots::missionFarmConOk(false, c);
+                ok = ok && bots::missionFarmConOk(true, c) == (c <= static_cast<std::uint8_t>(SoloCon::EvenMatch));
+            }
+            ok = ok && bots::missionFarmPick(true, true) == MissionFarmPick::Found;
+            ok = ok && bots::missionFarmPick(false, false) == MissionFarmPick::NoSource;
+            ok = ok && bots::missionFarmPick(false, true) == MissionFarmPick::TooHardSolo;
+            // "mission farm too hard solo: <mob>" once per bot and mob.
+            std::string said;
+            ok = ok && bots::missionFarmHardSayDue(said, "Onyx Quadav");
+            ok = ok && !bots::missionFarmHardSayDue(said, "Onyx Quadav");
+            ok = ok && bots::missionFarmHardSayDue(said, "Amethyst Quadav");
+        }
         if (!ok)
         {
             fail("engage point decision wrong");

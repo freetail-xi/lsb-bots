@@ -25,6 +25,7 @@
 #include "bot_job_data.h"
 #include "bot_mission_data.h"
 #include "bot_route.h"
+#include "bot_solo_pick.h"
 
 #include "common/logging.h"
 #include "common/utils.h"
@@ -3440,6 +3441,9 @@ auto walkFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     {
         return false;
     }
+    // SAFE_SOLO_PICKS (S4142R): an unpartied nation-mission bot farms only Even Match or easier droppers.
+    // A party, a job/subjob/limit-break runner, or the switch off: no cap, and nothing below reads it.
+    const bool capped = missionFarmCapped(safeSoloPicksOn(), PChar->PParty != nullptr, trip.job || trip.subjob || trip.lb);
     // The spawn list is walked at most once per MISSION_CHECK_SECONDS, or when that mob is gone.
     // The walk to the saved spot still happens every tick. Only the lookup is gated.
     const bool cached = trip.mobId != 0 && trip.farmScan != timer::time_point{};
@@ -3453,7 +3457,23 @@ auto walkFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     else
     {
         trip.farmScan = tick;
-        spot          = missionFarmSpot(PChar, item);
+        MissionFarmLook look;
+        look.capped = capped;
+        spot        = missionFarmSpot(PChar, item, capped ? &look : nullptr);
+        const auto pick = missionFarmPick(spot.has_value(), !look.tooHard.empty());
+        if (pick == MissionFarmPick::TooHardSolo)
+        {
+            // Every loaded dropper is Tough or worse for this unpartied bot. Not a wait forever: the step
+            // fails, backs off 5/10/20/40 minutes, and the bot levels or joins a party meanwhile.
+            static std::map<uint32, std::string> hardSaid;
+            if (missionFarmHardSayDue(hardSaid[bot.charId], look.tooHard))
+            {
+                ShowInfoFmt("bots: {} mission farm too hard solo: {}", bot.name, look.tooHard);
+            }
+            trip.mobId = 0;
+            stopTrip(bot, tick, "farm too hard solo");
+            return true;
+        }
         if (!spot)
         {
             trip.mobId = 0;
@@ -3476,6 +3496,14 @@ auto walkFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     }
     if (auto* mob = livingMob(PChar, spot->mobId); mob != nullptr)
     {
+        // Capped: the spawn may have come up at a higher level than the lookup saw, or the spot was found
+        // while partied. Look again next tick instead of handing dropToughPick a Tough focus every tick.
+        if (!missionFarmMobOk(PChar, mob, capped))
+        {
+            trip.mobId    = 0;
+            trip.farmScan = {};
+            return true;
+        }
         bot.focusTarget = mob->id;
         trip.mobId      = mob->id;
         return true;
@@ -3778,6 +3806,8 @@ auto runFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     const bool circleOn = fact.kind == ms::Kind::Bcnm ||
                           (fact.kind == ms::Kind::Wait && circleFor(&fact) != nullptr && (missionBcnmOn() || PChar->PBattlefield != nullptr));
+    // A Kind::Farm leg kills ordinary drop mobs; an NM or a slay is the mission's own target (dropToughPick).
+    trip.farmLeg = fact.kind == ms::Kind::Farm;
     if (fact.kind == ms::Kind::Farm || fact.kind == ms::Kind::Nm || fact.kind == ms::Kind::Slay)
     {
         trip.act = MissionAct::Farm;

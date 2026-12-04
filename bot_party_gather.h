@@ -71,6 +71,25 @@ inline auto gatherGate(const bool on, bool& done, const bool exempt, const int p
     return step;
 }
 
+// S4142R. The party size N is read from. CParty::members holds only the members on this map process:
+// in split mode a member still on another map (a meet town, a remote zone) is not in it, so a leader
+// landing first saw a party of one and pulled at once. known is the size across processes taken at
+// the heading (accounts_parties, split only; 0 when unknown or one map). One map: the live count.
+inline auto gatherSize(const int localMembers, const int known) -> int
+{
+    return std::max(localMembers, known);
+}
+
+// The gate's only log lines were Wait and Late, so a gate that let every first pull through with the
+// party already at camp printed nothing (sync41.4.2: 0 lines while 126 bots were partied). The first
+// pull after a heading that finds enough members now says so once: "<leader>'s party is gathered at
+// camp (k/N after S s)". wasDone: the gate had already passed since this heading. Exempt (a real
+// player, "pull anyway") and Late say nothing here (Late has its own line). Off: never.
+inline auto gatherPassSay(const bool on, const bool wasDone, const bool exempt, const GatherStep step) -> bool
+{
+    return on && !wasDone && !exempt && step == GatherStep::Pull;
+}
+
 // "waits for the party (k/N at camp)" once per change of k or N. A fresh clock starts at -1/-1.
 struct GatherSaid
 {

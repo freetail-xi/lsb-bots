@@ -300,18 +300,77 @@ inline auto engageKeptNote(const ToughPickFacts& f, const char* label) -> const 
 // battlefield leg (act Bcnm), or a job, subjob, or limit-break trip (their runners set the focus
 // themselves). A nation trip on a walk or follow leg sets no focus; any fight it carries came from
 // somewhere else, and 54082621 still kept it because bot.mission merely existed.
+//
+// S4142R: a mission farm leg (a Kind::Farm fact, act Farm) kills ordinary mobs for a drop. It is
+// not the mission's own target the way an NM (walkNm, Kind::Nm), a slay count (Kind::Slay), or a
+// battlefield is, so it is no longer a scripted fight: an unpartied bot's Tough-or-worse farm mob
+// is refused like any pick. 78ee617 kept it ("(kept: mission)", Onyx Quadav lv14 for L10 bots on
+// Bastok 1-3's fetich farm). A job, subjob, or limit-break runner's farm stays exempt (tripRunner).
 struct ScriptFacts
 {
     bool battlefield{};
     bool hourglass{};
-    bool trip{};       // bot.mission is set
-    bool tripFight{};  // act Farm or Bcnm
-    bool tripRunner{}; // job, subjob, or limit-break trip
+    bool trip{};        // bot.mission is set
+    bool tripFight{};   // act Farm or Bcnm
+    bool tripRunner{};  // job, subjob, or limit-break trip
+    bool tripFarmLeg{}; // the current fact is a Kind::Farm drop leg (ordinary mobs)
 };
 
 inline auto scriptedFight(const ScriptFacts& s) -> bool
 {
-    return s.battlefield || s.hourglass || (s.trip && (s.tripFight || s.tripRunner));
+    return s.battlefield || s.hourglass || (s.trip && (s.tripRunner || (s.tripFight && !s.tripFarmLeg)));
+}
+
+// The farm exemption (Activity::Farm keeps the window it walked in on) does not cover a mission
+// farm leg's mob: that focus is the mission's, and the leg is capped at its own picker.
+inline auto activityFarmKeeps(const bool activityFarm, const bool missionFarmLeg) -> bool
+{
+    return activityFarm && !missionFarmLeg;
+}
+
+// The mission farm leg's picker (missionFarmSpot) and its arrival check. Capped only with the
+// switch on, unpartied, and not a job, subjob, or limit-break runner. Off: no cap, 303cbe3's pick.
+inline auto missionFarmCapped(const bool safe, const bool party, const bool runner) -> bool
+{
+    return safe && !party && !runner;
+}
+
+// A capped leg takes Even Match or easier. Same con as the engage line: CheckMob(bot level, mob).
+inline auto missionFarmConOk(const bool capped, const std::uint8_t con) -> bool
+{
+    return !capped || con <= static_cast<std::uint8_t>(SoloCon::EvenMatch);
+}
+
+// What the farm leg does with its lookup. Found: walk to it. NoSource: no loaded dropper at all,
+// the old "mission waiting on farm" wait. TooHardSolo: droppers exist but every one is above Even
+// Match for this unpartied bot: the step fails ("mission farm too hard solo: <mob>", then stopTrip
+// and the 5/10/20/40-minute backoff), so the bot is free to level, join a party, and come back.
+enum class MissionFarmPick : std::uint8_t
+{
+    Found = 0,
+    NoSource,
+    TooHardSolo,
+};
+
+inline auto missionFarmPick(const bool found, const bool sawTooHard) -> MissionFarmPick
+{
+    if (found)
+    {
+        return MissionFarmPick::Found;
+    }
+    return sawTooHard ? MissionFarmPick::TooHardSolo : MissionFarmPick::NoSource;
+}
+
+// "mission farm too hard solo: <mob>" once per bot and mob: a backoff retry that finds the same mob
+// prints only the stop line. last is that bot's last printed name.
+inline auto missionFarmHardSayDue(std::string& last, const std::string_view mob) -> bool
+{
+    if (last == mob)
+    {
+        return false;
+    }
+    last = std::string(mob);
+    return true;
 }
 
 // Camp and spot lists. Off: a death-book name still counts as prey. On: it does not.

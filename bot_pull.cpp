@@ -131,6 +131,7 @@ struct GatherClock
     GatherSaid        said;
     bool              lateSaid{};
     bool              done{};
+    int               size{}; // party size across map processes at the heading (split, switch on); 0 unknown
 };
 // A clock this old whose leader holds no pull is dropped at the next heading.
 constexpr auto kGatherClockStale = std::chrono::minutes(30);
@@ -2065,12 +2066,19 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 {
                     clock.since = tick;
                 }
-                const int  size   = static_cast<int>(PChar->PParty->members.size());
+                // Split: a member still on another map process is not in members. The heading's count is.
+                const int  size   = gatherSize(static_cast<int>(PChar->PParty->members.size()), splitMode() ? clock.size : 0);
                 const int  need   = gatherNeed(size);
                 const int  here   = membersAtCamp(PChar, pull->zone, camp);
                 const auto waited = std::chrono::duration_cast<std::chrono::seconds>(tick - clock.since);
                 // Only the first pull after the heading waits: done is set once this lets one through.
-                const auto step   = gatherGate(true, clock.done, exempt, size, here, waited);
+                const bool wasDone = clock.done;
+                const auto step    = gatherGate(true, clock.done, exempt, size, here, waited);
+                if (gatherPassSay(true, wasDone, exempt, step))
+                {
+                    ShowInfoFmt("bots: {}'s party is gathered at camp ({}/{} after {} s)", PLead != nullptr ? PLead->getName() : PChar->getName(), here, need,
+                                waited.count());
+                }
                 if (step == GatherStep::Wait)
                 {
                     if (gatherSayDue(clock.said, here, need))
@@ -2318,7 +2326,22 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
     return false;
 }
 
-void noteCampHeading(const uint32 leaderId, const timer::time_point tick)
+auto gatherPartySize(const CCharEntity* PChar) -> int
+{
+    if (!partyGatherOn() || PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return 0;
+    }
+    const int local = static_cast<int>(PChar->PParty->members.size());
+    if (!splitMode())
+    {
+        return local;
+    }
+    // One query per heading, not per pull check.
+    return std::max(local, static_cast<int>(PChar->PParty->LoadPartySize()));
+}
+
+void noteCampHeading(const uint32 leaderId, const timer::time_point tick, const int partySize)
 {
     if (leaderId == 0)
     {
@@ -2328,7 +2351,7 @@ void noteCampHeading(const uint32 leaderId, const timer::time_point tick)
     // heading. A leader with no pull and a stale clock (party gone, camp broken) is dropped here.
     std::erase_if(gatherClocks, [&](const auto& entry)
                   { return entry.first != leaderId && !pulls.contains(entry.first) && tick - entry.second.since >= kGatherClockStale; });
-    gatherClocks[leaderId] = GatherClock{ tick, GatherSaid{}, false, false };
+    gatherClocks[leaderId] = GatherClock{ tick, GatherSaid{}, false, false, partySize };
 }
 
 } // namespace bots

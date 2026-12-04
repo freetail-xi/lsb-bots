@@ -235,6 +235,35 @@ int main()
     }
     ++cases;
 
+    // S4142R: the party size across map processes, and the "gathered" line.
+    {
+        using bots::gatherPassSay;
+        using bots::gatherSize;
+        // One map: the heading's known size is 0, the live count is N's source.
+        check(gatherSize(6, 0) == 6 && gatherNeed(gatherSize(6, 0)) == 3, "size one map");
+        // Split: the leader lands first and is alone in members; the heading counted six.
+        check(gatherSize(1, 6) == 6 && gatherNeed(gatherSize(1, 6)) == 3, "size split leader first");
+        // Members already landed are counted live; a stale smaller count never lowers N.
+        check(gatherSize(4, 2) == 4, "size live wins when larger");
+        // That leader waits at 1/3 instead of pulling at 1/1 (sync41.4.1 Adanne, a member on another map).
+        bool done = false;
+        check(bots::gatherGate(true, done, false, gatherSize(1, 6), 1, seconds(5)) == GatherStep::Wait && !done, "split leader alone waits");
+        // The first pass with enough at camp says "gathered" once; a later pull does not.
+        done           = false;
+        const bool was = done;
+        const auto st  = bots::gatherGate(true, done, false, 6, 6, seconds(2));
+        check(st == GatherStep::Pull && done && gatherPassSay(true, was, false, st), "gathered said on first pass");
+        const bool was2 = done;
+        const auto st2  = bots::gatherGate(true, done, false, 6, 6, seconds(90));
+        check(st2 == GatherStep::Pull && !gatherPassSay(true, was2, false, st2), "gathered not said again");
+        // Exempt, Wait, Late, and off say nothing.
+        check(!gatherPassSay(true, false, true, GatherStep::Pull), "gathered exempt quiet");
+        check(!gatherPassSay(true, false, false, GatherStep::Wait), "gathered wait quiet");
+        check(!gatherPassSay(true, false, false, GatherStep::Late), "gathered late quiet");
+        check(!gatherPassSay(false, false, false, GatherStep::Pull), "gathered off quiet");
+    }
+    ++cases;
+
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";
