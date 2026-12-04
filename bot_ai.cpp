@@ -14248,7 +14248,7 @@ void holdPartyToBand(Bot& bot, CCharEntity* PChar)
     noteRecruitChanged();
 }
 
-// Three failed walks, then the gather waits out the hop cap. formParties would set the meet again in a few seconds.
+// Three failed walks, then the gather waits out the hop cap (MEET_FIX: travels instead). formParties would set the meet again in a few seconds.
 namespace
 {
 // kPartyMeetFails is in bot_meet.h.
@@ -18237,8 +18237,15 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
         }
         // No pass for the ship: travel() would be the teleport onto the other continent that 225ec8d avoids.
         const auto nowSec = std::chrono::duration_cast<std::chrono::seconds>(tick.time_since_epoch()).count();
-        if (meetNoHopDue(give.noHop, static_cast<std::int64_t>(nowSec), stepping || deck) && !shipBlock)
+        if (meetNoHopDue(give.noHop, static_cast<std::int64_t>(nowSec), stepping || deck))
         {
+            if (shipBlock)
+            {
+                // No pass for the ship: never teleport across the sea, but do not stand until logout either.
+                ShowInfoFmt("bots: {} meet refused: no ship pass", bot.name);
+                parkMeet();
+                return false;
+            }
             meetTravel("no hop in 10 minutes");
             return true;
         }
@@ -18265,9 +18272,12 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
             switch (decideMeetFail(fix && !shipBlock, deny, static_cast<int>(give.fails)))
             {
                 case MeetFail::HoldDeny:
-                    if (fix)
+                    // MEET_FIX: a walk over the hop cap never finishes, so the meet travels instead of
+                    // being held and re-assigned forever (the MOVE_MISSIONS branch below does the same).
+                    if (fix && !shipBlock)
                     {
-                        ShowInfoFmt("bots: {} meet refused: over the hop cap", bot.name);
+                        meetTravel("over the hop cap");
+                        return true;
                     }
                     holdMeet(until);
                     return false;

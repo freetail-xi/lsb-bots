@@ -332,8 +332,9 @@ xi.settings.bots =
     MOVE_PARTY             = false, -- Party follow, the recruit yank, a camp head-out and the wipe return, and the starter yank walk zone lines. FRESH_START forces this on
     -- false: a party meet whose route search never gets a plan slot stands until logout with no log line.
     -- true: the meet logs "meet waiting: <reason>" and "meet walk starts", keeps the three tries and the 60s closed hold,
-    -- and travel()s (the instant move) after the third failed walk or ten minutes with no hop. It is never refused on a timer.
-    -- Both: a hop-cap deny holds the meet until that deny ends, and a missing ship pass holds it for MOVE_HOP_MINUTES.
+    -- and travel()s (the instant move) after the third failed walk, a hop-cap deny, or ten minutes with no hop.
+    -- A meet across the sea without a ship pass never teleports: it is dropped after ten minutes ("meet refused: no ship pass").
+    -- false: a hop-cap deny holds the meet until that deny ends, and a missing ship pass holds it for MOVE_HOP_MINUTES.
     -- true also backs off a "no vendor" want for 6 hours. The test server turns this on.
     MEET_FIX               = false,
     MOVE_TIE_SECONDS       = 60, -- Two routes this close, in seconds, are the same trip: take the one that spends less gil
