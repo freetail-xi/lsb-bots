@@ -2051,12 +2051,16 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
 
             // PARTY_GATHER: no pull until enough of the party is at camp, or the clock has run out.
             // Off: nothing is read past the switch, and the pull is 54082621's.
-            if (partyGatherOn() && PChar->PParty != nullptr)
+            const CBattleEntity* gatherLead = partyGatherOn() && PChar->PParty != nullptr ? leaderOfParty(PChar) : nullptr;
+            const auto           gatherId   = gatherLead != nullptr ? gatherLead->id : PChar->id;
+            // A clock exists only from a real heading (noteCampHeading). No clock means this pull was rebuilt
+            // mid-camp, or the leader changed: nothing to gather for, so it goes as in 54082621.
+            if (partyGatherOn() && PChar->PParty != nullptr && gatherClocks.contains(gatherId))
             {
-                const auto* PLead  = leaderOfParty(PChar);
-                const auto  leadId = PLead != nullptr ? PLead->id : PChar->id;
+                const auto* PLead  = gatherLead;
+                const auto  leadId = gatherId;
                 const bool  exempt = pull->force || partyHasRealPlayer(PChar->PParty);
-                auto&       clock  = gatherClocks[leadId];
+                auto& clock = gatherClocks.find(leadId)->second;
                 if (clock.since == timer::time_point{})
                 {
                     clock.since = tick;
