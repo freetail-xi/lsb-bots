@@ -79,14 +79,17 @@ void farSliceQueueAndStale()
     check(slice.ask(7, 1, 0, false, true) == FarAsk::Run, "bot 7 runs");
     check(slice.ask(8, 1, 0, false, true) == FarAsk::Full, "bot 8 queued (tick used)");
     check(slice.ask(9, 1, 0, false, true) == FarAsk::Queued, "bot 9 behind bot 8");
-    // Bot 8's walk ended: it never asks again. Bot 9 waits until bot 8 is stale (3 s), then runs.
+    // Bot 8's walk ended: it never asks again. S415 R6: stale is never under starveMs + 1 s (6 s here, the 3 s floor
+    // is raised), so bot 9 waits until bot 8 is 6 s old, then runs.
+    check(slice.staleAfter() == 6000, "stale time is above the starve wait", std::to_string(slice.staleAfter()));
     check(slice.ask(9, 2, 400, false, true) == FarAsk::Queued, "bot 9 still behind a fresh bot 8");
-    check(slice.ask(9, 9, 3000, false, true) == FarAsk::Run, "a stale head is dropped");
+    check(slice.ask(9, 9, 3000, false, true) == FarAsk::Queued, "bot 8 at 3 s is not stale any more (R6)");
+    check(slice.ask(9, 16, 6000, false, true) == FarAsk::Run, "a stale head is dropped");
     check(slice.waiting() == 0, "queue empty after the stale drop and the grant");
     // leave() takes a bot out of line.
-    slice.ask(10, 10, 3400, false, true);
-    slice.ask(11, 10, 3400, false, true);
-    slice.leave(11, 3400);
+    slice.ask(10, 17, 6400, false, true);
+    slice.ask(11, 17, 6400, false, true);
+    slice.leave(11, 6400);
     check(slice.waiting() == 0, "leave removes the bot");
 }
 
@@ -112,6 +115,109 @@ void farSliceBudget()
     slice.ask(2, 4, 1000, false, false);
     check(slice.ask(2, 5, 4000, false, false) == FarAsk::Budget, "under starveMs at the head: wait");
     check(slice.ask(2, 6, 6000, false, false) == FarAsk::Run, "starved head runs past a spent budget");
+}
+
+// S415 R6 (2): AWAY_THINK_EVERY=8, so a bot asks every 3.2 s; the shared budget is always spent and another bot asks
+// every tick. The head must not be dropped as stale while it waits out the starve rule: it runs, then the other bot.
+void farSliceSlowHeadOnBudget()
+{
+    FarSlice slice(FarCaps{ .perTick = 1, .perSecond = 2, .staleMs = 3000, .starveMs = 5000 });
+    slice.setThinkMs(8 * 400);
+    check(slice.staleAfter() == 8 * 400 * 2 + 1000, "stale time is above two think intervals", std::to_string(slice.staleAfter()));
+    std::int64_t slowRan  = -1;
+    std::int64_t quickRan = -1;
+    for (std::uint64_t tick = 0; tick < 100; ++tick)
+    {
+        const auto ms = static_cast<std::int64_t>(tick) * 400;
+        if (tick % 8 == 0 && slowRan < 0 && slice.ask(1, tick, ms, false, false) == FarAsk::Run)
+        {
+            slowRan = ms;
+        }
+        if (quickRan < 0 && slice.ask(2, tick, ms, false, false) == FarAsk::Run)
+        {
+            quickRan = ms;
+        }
+    }
+    check(slowRan >= 5000 && slowRan <= 6400, "slow head on a spent budget runs after the starve wait", std::to_string(slowRan) + " ms");
+    check(quickRan > slowRan, "the next bot runs after it", std::to_string(quickRan) + " ms");
+    // Without the R6 rule the 3 s floor would drop it: check a head waiting on Budget that stops asking still goes
+    // (stale counted from head since + starveMs), so a dead head can not hold the queue forever either.
+    FarSlice dead(FarCaps{ .perTick = 1, .perSecond = 2, .staleMs = 3000, .starveMs = 5000 });
+    check(dead.ask(5, 1, 0, false, false) == FarAsk::Budget, "dead head: waits on budget");
+    check(dead.ask(6, 2, 4000, false, false) == FarAsk::Queued, "behind it");
+    check(dead.ask(6, 3, 10900, false, false) == FarAsk::Queued, "still protected inside starve + stale");
+    check(dead.ask(6, 4, 11000, false, false) == FarAsk::Budget && dead.waiting() == 1, "dropped at starve + stale, next head waits its own starve");
+}
+
+// S415 R6 (1): a plan needing forward, reverse and join completes under a spent budget, with bot_route.cpp's pend
+// rule (age from the last grant, never while held in the queue, limit max(10 s, stale)), while 3 other bots wait.
+void farSliceThreeSearchPlan()
+{
+    FarSlice slice(FarCaps{ .perTick = 1, .perSecond = 2, .staleMs = 3000, .starveMs = 5000 });
+    const std::int64_t replanMs = std::max<std::int64_t>(10000, slice.staleAfter());
+    int                paid     = 0; // searches the plan has (forward, reverse, join)
+    int                runs     = 0; // all far searches the bot ran
+    bool               pend     = false;
+    std::int64_t       since    = 0;
+    std::int64_t       doneAt   = -1;
+    std::vector<int>   othersRan(3, 0);
+    for (std::uint64_t tick = 1; tick < 400 && doneAt < 0; ++tick)
+    {
+        const auto ms = static_cast<std::int64_t>(tick) * 400;
+        // Other far walkers ask first in the order on every tick.
+        for (std::uint32_t other = 10; other < 13; ++other)
+        {
+            if (slice.ask(other, tick, ms, false, false) == FarAsk::Run)
+            {
+                ++othersRan[other - 10];
+            }
+        }
+        if (pend && farPendExpired(slice.holds(1), since, ms, replanMs))
+        {
+            pend = false;
+            paid = 0;
+        }
+        if (!pend)
+        {
+            pend  = true;
+            since = ms;
+        }
+        if (slice.ask(1, tick, ms, paid > 0, false) == FarAsk::Run)
+        {
+            ++runs;
+            ++paid;
+            since = ms;
+            if (paid == 3)
+            {
+                doneAt = ms;
+            }
+        }
+    }
+    check(doneAt > 0 && runs == 3, "3-search plan completes under a spent budget, nothing paid twice",
+          std::to_string(doneAt) + " ms, " + std::to_string(runs) + " runs");
+    bool othersServed = true;
+    for (const int n : othersRan)
+    {
+        othersServed = othersServed && n <= 1;
+    }
+    check(othersServed, "others wait their turns (at most one each before the plan finishes)");
+    check(farPendExpired(false, 0, 10000, 10000) && !farPendExpired(true, 0, 60000, 10000), "pend age: held never expires");
+}
+
+// S415 R6 (4): leave frees the head at once; the next bot runs on the same tick if the slice has room.
+void farSliceLeaveHead()
+{
+    FarSlice slice(FarCaps{ .perTick = 1, .perSecond = 100, .staleMs = 3000, .starveMs = 5000 });
+    check(slice.ask(1, 1, 0, false, true) == FarAsk::Run, "bot 1 forward");
+    check(slice.ask(2, 1, 0, false, true) == FarAsk::Full, "bot 2 queued");
+    check(slice.ask(1, 2, 400, true, false) == FarAsk::Budget, "bot 1 reverse pushed to the front, waits on budget");
+    check(slice.ask(2, 2, 400, false, true) == FarAsk::Queued, "bot 2 behind bot 1");
+    check(slice.holds(1), "bot 1 holds an ask");
+    slice.leave(1, 400); // bot 1's walk ended
+    check(!slice.holds(1), "bot 1 left");
+    check(slice.ask(2, 2, 400, false, true) == FarAsk::Run, "bot 2 runs at once");
+    slice.leave(99, 400); // not queued: no effect
+    check(slice.waiting() == 0, "queue empty");
 }
 
 void planWindow()
@@ -173,6 +279,9 @@ int main()
     farSliceQueueAndStale();
     farSliceContinuing();
     farSliceBudget();
+    farSliceSlowHeadOnBudget();
+    farSliceThreeSearchPlan();
+    farSliceLeaveHead();
     planWindow();
     rotated();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

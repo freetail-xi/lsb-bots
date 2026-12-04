@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -24,9 +25,28 @@ struct FarCaps
 {
     int          perTick{ 1 };
     int          perSecond{ 2 };
-    std::int64_t staleMs{ 3000 };  // a queued bot that has not asked for this long left the queue (walk ended)
+    std::int64_t staleMs{ 3000 };  // floor: a queued bot that has not asked for staleAfter() left the queue (walk ended)
     std::int64_t starveMs{ 5000 }; // the head runs past a spent shared budget after this long at the head
+    std::int64_t thinkMs{ 400 };   // S415 R6: the slowest bot's think interval (AWAY_THINK_EVERY x 400 ms)
 };
+
+// S415 R6: how long a queued bot may go without asking before it counts as gone. Always more than the starve wait
+// (a head waiting out starveMs must not be dropped first) and more than two think intervals (a bot that thinks
+// every 3.2 s asks only that often), whatever the floor says.
+inline constexpr std::int64_t kStaleOverMs = 1000;
+
+inline auto farStaleMs(const FarCaps& caps) -> std::int64_t
+{
+    return std::max({ caps.staleMs, caps.starveMs + kStaleOverMs, caps.thinkMs * 2 + kStaleOverMs });
+}
+
+// S415 R6: a far plan's pending searches (bot_route.cpp farPend) are thrown away and the plan starts again only when
+// the bot does not hold an ask in the slice's queue (a queued wait never counts) and its last granted search (or
+// the plan's start, before any grant) is older than replanMs. Queue time can never cost a paid search.
+inline auto farPendExpired(const bool heldInQueue, const std::int64_t sinceMs, const std::int64_t nowMs, const std::int64_t replanMs) -> bool
+{
+    return !heldInQueue && nowMs - sinceMs >= replanMs;
+}
 
 enum class FarAsk : std::uint8_t
 {
@@ -53,7 +73,7 @@ public:
         roll(tickId, nowMs);
         if (const auto it = asked_.find(bot); it == asked_.end())
         {
-            asked_.emplace(bot, nowMs);
+            asked_.emplace(bot, Entry{ nowMs, false });
             if (continuing)
             {
                 queue_.push_front(bot);
@@ -65,10 +85,14 @@ public:
         }
         else
         {
-            it->second = nowMs;
+            it->second.lastAsk = nowMs;
         }
         dropStaleHeads(bot, nowMs);
         const auto answer = decide(bot, nowMs, budgetRoom);
+        if (const auto it = asked_.find(bot); it != asked_.end())
+        {
+            it->second.budget = answer == FarAsk::Budget;
+        }
         if (answer == FarAsk::Run)
         {
             ++usedTick_;
@@ -85,7 +109,26 @@ public:
         return answer;
     }
 
-    // The bot no longer wants a far search (its walk ended or moved on). Optional: a stale entry is dropped anyway.
+    // S415 R6: the think interval of the slowest bot (AWAY_THINK_EVERY x tick), read each tick by the caller.
+    void setThinkMs(const std::int64_t thinkMs)
+    {
+        caps_.thinkMs = thinkMs;
+    }
+
+    [[nodiscard]] auto staleAfter() const -> std::int64_t
+    {
+        return farStaleMs(caps_);
+    }
+
+    // S415 R6: the bot holds an ask in the queue (it is waiting for a far search, not yet granted).
+    [[nodiscard]] auto holds(const std::uint32_t bot) const -> bool
+    {
+        return asked_.contains(bot);
+    }
+
+    // The bot no longer wants a far search (its walk ended or moved on). Called by bot_route.cpp (S415 R6) when a
+    // walk ends, fails or resets its far state, and when a plan's pending searches are dropped; a stale entry is
+    // dropped anyway.
     void leave(const std::uint32_t bot, const std::int64_t nowMs)
     {
         if (asked_.erase(bot) == 0)
@@ -146,14 +189,22 @@ private:
         }
     }
 
+    // A head is stale when it has not asked for staleAfter(). S415 R6: the time a head spends waiting out the starve
+    // rule on a spent budget never counts: its staleness is measured from max(last ask, head since + starveMs).
     void dropStaleHeads(const std::uint32_t asking, const std::int64_t nowMs)
     {
+        const auto staleMs = staleAfter();
         while (!queue_.empty() && queue_.front() != asking)
         {
+            noteHead(nowMs);
             const auto it = asked_.find(queue_.front());
-            if (it != asked_.end() && nowMs - it->second < caps_.staleMs)
+            if (it != asked_.end())
             {
-                break;
+                const auto from = it->second.budget ? std::max(it->second.lastAsk, headSince_ + caps_.starveMs) : it->second.lastAsk;
+                if (nowMs - from < staleMs)
+                {
+                    break;
+                }
             }
             if (it != asked_.end())
             {
@@ -181,9 +232,15 @@ private:
         return FarAsk::Run;
     }
 
+    struct Entry
+    {
+        std::int64_t lastAsk{};
+        bool         budget{}; // its last answer was Budget (waiting out the starve rule at the head)
+    };
+
     FarCaps                                     caps_;
     std::deque<std::uint32_t>                   queue_;
-    std::unordered_map<std::uint32_t, std::int64_t> asked_;
+    std::unordered_map<std::uint32_t, Entry>    asked_;
     std::deque<std::int64_t>                    grants_;
     std::uint64_t                               tickId_{};
     int                                         usedTick_{};

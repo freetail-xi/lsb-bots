@@ -1420,8 +1420,8 @@ class BotModule : public CPPModule
                     // S415 R5: how the route planner, the far zone-line slice and the meet's search queue fared.
                     {
                         const auto share = bots::takePathShareMinute();
-                        ShowInfoFmt("bots: path budget: planner waited {}, far searches {} (deferred {}), meet queue {}", share.plannerWaited,
-                                    share.farRun, share.farDeferred, share.meetQueue);
+                        ShowInfoFmt("bots: path budget: planner waited {}, far searches {} (deferred {}, waiting {}), meet queue {}", share.plannerWaited,
+                                    share.farRun, share.farDeferred, share.farWaiting, share.meetQueue);
                     }
                     bots::reportPrepareRuns();
                     bots::townMinuteLine();

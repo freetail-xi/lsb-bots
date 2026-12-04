@@ -287,6 +287,7 @@ struct WarpRun
 
 struct Walk
 {
+    uint32                  id{};   // S415 R6: the bot (set when the walk is taken), so a far reset can leave the far slice
     bool                    used{};
     xi::ZoneId              goal{};
     std::optional<position_t> resnapOld; // S415 R1: the stand a re-snap replaces, kept until the re-snap answers
@@ -443,6 +444,22 @@ auto tickKey(const timer::time_point tick) -> uint64
 auto tickMs(const timer::time_point tick) -> int64
 {
     return static_cast<int64>(std::chrono::duration_cast<std::chrono::milliseconds>(tick.time_since_epoch()).count());
+}
+
+// S415 R6: the bot no longer waits on a far search (walk erased, far state reset, pending plan dropped).
+void leaveFarSlice(const uint32 id)
+{
+    if (id != 0)
+    {
+        gFarSlice.leave(id, tickMs(timer::now()));
+    }
+}
+
+// Every erase of a walk goes through here, so a walk that ends never keeps the head of the far queue.
+void eraseWalk(const uint32 id)
+{
+    leaveFarSlice(id);
+    gWalks.erase(id);
 }
 
 auto planLimitNs() -> int64
@@ -902,7 +919,7 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
         }
     }
     ShowInfoFmt("bots: {} route failed ({}): {}", name, label, why);
-    gWalks.erase(id);
+    eraseWalk(id);
     if (dropFallback)
     {
         gFallback.erase(id);
@@ -992,6 +1009,7 @@ void resetHop(Walk& walk, const HopClear clear)
         walk.farPlans   = 0;
         walk.farRetryAt = {};
         walk.farPend    = {};
+        leaveFarSlice(walk.id);
         walk.farChainOn = false;
         walk.farChain   = 0;
         walk.farChainEnd   = 0.0f;
@@ -4278,7 +4296,7 @@ auto leaveAfterStuck(Walk& walk, CCharEntity* PChar, const std::string_view reas
     noteWalkGap(from, to, reason);
     const auto id = PChar->id;
     gCityStuck.erase(id);
-    gWalks.erase(id);
+    eraseWalk(id);
     gFallback.erase(id);
     return RouteMove::Zoning;
 }
@@ -4427,7 +4445,7 @@ auto finishShipDrop(Walk& walk, CCharEntity* PChar) -> RouteMove
 {
     if (!shipStandTrip(walk.tripWhat))
     {
-        gWalks.erase(PChar->id);
+        eraseWalk(PChar->id);
         return RouteMove::Failed;
     }
     walk.search.reset();
@@ -4627,7 +4645,7 @@ auto finishCampHandoff(Walk& walk, CCharEntity* PChar, const position_t& prefer)
     const auto step = handoffCampGoal(walk, PChar, prefer);
     if (step == RouteMove::Zoning && PChar != nullptr)
     {
-        gWalks.erase(PChar->id);
+        eraseWalk(PChar->id);
     }
     return step;
 }
@@ -6641,6 +6659,7 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
     if (mesh == nullptr)
     {
         walk.farPend = {};
+        leaveFarSlice(PChar->id);
         return FarPlan::Fail;
     }
     auto&      pend = walk.farPend;
@@ -6655,9 +6674,16 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
         return FarPlan::Wait;
     };
     const uint32 id = PChar->id;
-    if (pend.on && (pend.line != lineIndex || pend.hop != walk.at || tick - pend.since >= kFarReplan))
+    gFarSlice.setThinkMs(thinkCadenceMs()); // S415 R6: a slow-thinking head is never dropped as stale between its asks
+    // S415 R6: the plan's age runs from its last granted search (re-stamped below), and never while the bot holds an
+    // ask in the far queue: queue and starve waits can not throw away a paid search or the kept aim / start snaps.
+    // The age limit is also above the slice's stale time, so a slow-thinking bot's next ask still finds its plan.
+    const auto replanMs = std::max<int64>(std::chrono::duration_cast<std::chrono::milliseconds>(kFarReplan).count(), gFarSlice.staleAfter());
+    if (pend.on && (pend.line != lineIndex || pend.hop != walk.at ||
+                    pathshare::farPendExpired(gFarSlice.holds(id), tickMs(pend.since), tickMs(tick), replanMs)))
     {
         pend = {};
+        leaveFarSlice(id);
     }
     if (!pend.on)
     {
@@ -6702,6 +6728,7 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
         }
         pend.fwdDone = true;
         pend.fwdOk   = fwdTry == FarPath::Ok;
+        pend.since   = tick; // S415 R6: granted, so the plan's age starts again
     }
     std::vector<position_t> mid;
     bool                    midOk      = false;
@@ -6717,6 +6744,7 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
             }
             pend.revDone = true;
             pend.revOk   = revTry == FarPath::Ok;
+            pend.since   = tick;
         }
         if (pend.fwdOk && pend.revOk && pend.revPartial)
         {
@@ -7401,7 +7429,7 @@ auto routeDebug(const uint32 charId) -> std::string
 
 void dropRoute(const uint32 charId)
 {
-    gWalks.erase(charId);
+    eraseWalk(charId);
     // The path row outlives the route. forgetPathTrack is logout and handoff only: a give-up
     // (blocked, pending, strikes, the stuck timers, the aside) has to still be there when
     // abandonStuck reads takeStuck or a later walk asks walkBlocked. The query text is the
@@ -7984,6 +8012,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     }
 
     auto& walk     = gWalks[PChar->id];
+    walk.id        = PChar->id;
     auto  goal     = zone;
     bool  keptGoal = false;
     // The leader's next zone does not start another search inside the gap. Keep walking the one already in hand.
@@ -8465,7 +8494,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             gCityStuck.erase(PChar->id);
             if (splitMode() && !zoneLocal(hop.to))
             {
-                gWalks.erase(PChar->id);
+                eraseWalk(PChar->id);
             }
             return RouteMove::Zoning;
         }

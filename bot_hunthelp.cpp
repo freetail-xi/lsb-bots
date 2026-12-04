@@ -1046,7 +1046,7 @@ auto survey(const Help& help, const CCharEntity* self, const CCharEntity* caller
 }
 
 // SG: a quest, a mission, or an escort. Walk with the player and fight what they fight; no camp, no NPC trade.
-auto followHelp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* player, Help& help, const bool together) -> void
+auto followHelp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* player, Help& help, const bool together, const timer::time_point tick) -> void
 {
     if (player->loc.zone == nullptr || PChar->loc.zone == nullptr || charZoning(player))
     {
@@ -1067,7 +1067,7 @@ auto followHelp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity
         {
             return;
         }
-        if (routeToZone(PChar, player->getZone(), timer::now(), "hunt help", &bot, &packets, player->loc.p) == RouteMove::Failed)
+        if (routeToZone(PChar, player->getZone(), tick, "hunt help", &bot, &packets, player->loc.p) == RouteMove::Failed)
         {
             help.routeAfter = timer::now() + std::chrono::seconds(60);
         }
@@ -1468,7 +1468,6 @@ auto sageHelping(const uint32 charId) -> bool
 
 void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
-    (void)tick;
     const auto it = gHelp.find(bot.charId);
     if (it == gHelp.end())
     {
@@ -1595,7 +1594,7 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
 
     if (help.follow)
     {
-        followHelp(bot, packets, PChar, player, help, together);
+        followHelp(bot, packets, PChar, player, help, together, tick);
         return;
     }
 
@@ -1655,7 +1654,7 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         {
             return;
         }
-        const auto step = routeToZone(PChar, static_cast<xi::ZoneId>(help.zone), timer::now(), "hunt help", &bot, &packets, at);
+        const auto step = routeToZone(PChar, static_cast<xi::ZoneId>(help.zone), tick, "hunt help", &bot, &packets, at);
         if (step == RouteMove::Failed)
         {
             help.routeAfter = timer::now() + std::chrono::seconds(60);
