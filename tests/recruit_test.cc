@@ -190,6 +190,17 @@ auto main() -> int
     check(!bots::stallLog(true, true), "the same stall does not log again");
     check(!bots::stallLog(false, false), "a quiet tick does not log");
 
+    // S415 R1: re-snap a far-snapped stand once near the line; one other line per stalled party trip.
+    check(bots::standResnap(true, true, true, 55.0f, 60.0f), "a far-snapped stand is judged again within 60");
+    check(!bots::standResnap(true, true, true, 70.0f, 60.0f), "not yet near the line");
+    check(!bots::standResnap(true, true, false, 30.0f, 60.0f), "a stand snapped near the line is kept");
+    check(!bots::standResnap(false, true, true, 30.0f, 60.0f), "no stand: the no-stand branch is unchanged");
+    check(!bots::standResnap(true, false, true, 30.0f, 60.0f), "another line's stand is not this one");
+    check(bots::stallRetryOk(true, false, true), "a party walk takes another line once");
+    check(!bots::stallRetryOk(true, true, true), "only once per trip");
+    check(!bots::stallRetryOk(false, false, true), "not a party walk (shop and citizen use anotherExit)");
+    check(!bots::stallRetryOk(true, false, false), "no other line: the walk fails as before");
+
     if (gFailed != 0)
     {
         std::cerr << gFailed << " failed, " << gPassed << " passed\n";

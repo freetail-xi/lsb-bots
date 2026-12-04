@@ -2842,6 +2842,8 @@ struct Bot
     uint16                      activityCamp{ 0xFFFF }; // kCamps index while soloing a table camp; 0xFFFF otherwise
     uint16                      presenceZone{};  // ZONE_PRESENCE fill. 0 unless that switch sent this bot. Cleared when the activity stops
     bool                        presenceParty{}; // on arrival in presenceZone, seed a bot party if one is still wanted
+    uint16                      presenceHoldZone{};  // S415 R1: the zone the last ZONE_PRESENCE send aimed at. Kept after the solo ends
+    timer::time_point           presenceHoldUntil{}; // ...arrival + presence::kStayMinutes. Zero until the fill reaches that zone
     uint32                      campSpotId{ 0 };        // camps::Spot this solo is standing; 0 keeps the old wander
     uint32                      campSpotNext{ 0 };      // the next spot, claimed only once the bot is standing on it
     uint32                      campSpotLogged{ 0 };    // that id, once the arrival line has been logged
@@ -4354,6 +4356,10 @@ auto presencePlace(uint16 zone, uint8 level, uint32 charId, bool party) -> std::
 // False: the bot stays where login placed it, counted as inbound there for a while and not re-sent to that zone.
 auto presenceArmLogin(Bot& bot, CCharEntity* PChar, uint16 zone, bool party, timer::time_point now) -> bool;
 void presenceWarm();
+// S415 R1. The zone a ZONE_PRESENCE fill is pinned to (walking there, or arrived and inside its stay), or 0.
+// Always 0 with ZONE_PRESENCE off. Invites, recruit picks, party meets and mission trips leave a pinned fill alone,
+// except a real player's invite and a bot party forming inside that zone (presence::stayRefuses).
+auto presencePinned(const Bot& bot, timer::time_point now) -> uint16;
 auto starterSpotExists(uint8 level, uint8 nation) -> bool; // soloPlace would find a camp. Cached per level and nation; no navmesh
 // CROWD: the lighter of that nation's two starter zones, then a spawn with fewer bots nearby.
 // stay is kept when it is not heavier by more than one. from, when staying, prefers a spawn past hunt range.

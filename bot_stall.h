@@ -147,4 +147,17 @@ void stepOnRebase(Clock& walk, const float distToLine, const Pos& at)
     walk.progressHasPrev = false;
 }
 
+// S415 R1. A stand snapped from far away (snappedFar) is judged once more when the bot is within nearYalms of the line:
+// lineStandPoint keeps the stand on the floor the bot stood on when it was snapped. Only a stand that exists.
+inline auto standResnap(const bool standSet, const bool sameLine, const bool snappedFar, const float flatToLine, const float nearYalms) -> bool
+{
+    return standSet && sameLine && snappedFar && flatToLine <= nearYalms;
+}
+
+// S415 R1. A party walk that stalled at a line takes one other line to the same zone per trip before it fails.
+inline auto stallRetryOk(const bool partyWalk, const bool alreadyRetried, const bool otherLine) -> bool
+{
+    return partyWalk && !alreadyRetried && otherLine;
+}
+
 } // namespace bots

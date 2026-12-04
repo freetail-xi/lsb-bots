@@ -159,6 +159,87 @@ inline auto preyPickOk(const bool safe, const bool party, const bool orderedThis
     return soloConAllowed(con, false, false);
 }
 
+// S415 R1. A mob typed notorious, battlefield or event (Fodderchief Vokdek is all three) is never an unpartied
+// pick while the switch is on. An order for this mob, a party, and a farm that named the NM (nmNamed) are not
+// this gate. Off: never refused (the gate before this round).
+inline auto notoriousRefused(const bool safe, const bool party, const bool orderedThis, const bool nmNamed, const bool notorious) -> bool
+{
+    return safe && !party && !orderedThis && !nmNamed && notorious;
+}
+
+// S415 R1. Where a notorious mob hit an unpartied bot (aggro, or a death to it), solo picks keep away for a while:
+// every bot, since the NM roams there for all of them. Process-wide, a few rows, flat distance on x/z.
+inline constexpr float kNmDangerYalms = 50.0f;
+inline constexpr auto  kNmDangerFor   = std::chrono::minutes(30);
+inline constexpr std::size_t kNmDangerCap = 64;
+
+class NmDanger
+{
+public:
+    explicit NmDanger(const std::size_t cap = kNmDangerCap)
+    : cap_(cap == 0 ? 1 : cap)
+    {
+    }
+
+    // A row within kNmDangerYalms of an existing one in the same zone moves that row and renews it.
+    void remember(const std::uint16_t zone, const float x, const float z, const std::chrono::steady_clock::time_point now)
+    {
+        std::erase_if(rows_, [&](const Row& row) { return row.until <= now; });
+        const auto until = now + kNmDangerFor;
+        for (auto& row : rows_)
+        {
+            if (row.zone == zone && within(row, x, z))
+            {
+                row.x     = x;
+                row.z     = z;
+                row.until = until;
+                return;
+            }
+        }
+        if (rows_.size() >= cap_)
+        {
+            rows_.erase(rows_.begin());
+        }
+        rows_.push_back(Row{ zone, x, z, until });
+    }
+
+    // No rows in this zone (the usual case): one pass over a handful of rows, no math.
+    auto near(const std::uint16_t zone, const float x, const float z, const std::chrono::steady_clock::time_point now) const -> bool
+    {
+        return std::ranges::any_of(rows_, [&](const Row& row) { return row.zone == zone && row.until > now && within(row, x, z); });
+    }
+
+    auto size() const -> std::size_t
+    {
+        return rows_.size();
+    }
+
+private:
+    struct Row
+    {
+        std::uint16_t                         zone{};
+        float                                 x{};
+        float                                 z{};
+        std::chrono::steady_clock::time_point until{};
+    };
+
+    static auto within(const Row& row, const float x, const float z) -> bool
+    {
+        const float dx = row.x - x;
+        const float dz = row.z - z;
+        return dx * dx + dz * dz <= kNmDangerYalms * kNmDangerYalms;
+    }
+
+    std::size_t      cap_;
+    std::vector<Row> rows_;
+};
+
+inline auto nmDangerBook() -> NmDanger&
+{
+    static NmDanger book;
+    return book;
+}
+
 // The last check before an unpartied bot starts a fight on its own focus (think, just before
 // the SOLO_LOG "engages" line). Every picker is capped already; this catches a focus that
 // reached the fight without one: a focus chosen while the bot was still in a party (+1, or +3

@@ -3516,6 +3516,13 @@ class BotModule : public CPPModule
                 {
                     return false;
                 }
+                // S415 R1 (ZONE_PRESENCE): a pinned fill (walking to its zone, or inside its stay there) is only taken by a
+                // party whose camp is that zone, with the fill standing in it. busyBot covered the far bands only.
+                if (const auto pin = bots::presencePinned(candidate, now);
+                    pin != 0 && bots::presence::stayRefuses(pin, false, static_cast<uint16>(PCand->getZone()), static_cast<uint16>(rec->zone)))
+                {
+                    return false;
+                }
                 return true;
             };
             const auto eligible = [&](bots::Bot& candidate, const bool otherZone)
@@ -3792,7 +3799,8 @@ class BotModule : public CPPModule
             if (side == 0 || static_cast<int>(PChar->GetMLevel()) >= 10)
             {
                 // The fill is already walking to a short zone. A meet here would turn that walk around.
-                if (bots::zonePresenceOn() && bot.presenceZone != 0)
+                // S415 R1: a fill that arrived and is inside its stay is left there too.
+                if (bots::zonePresenceOn() && (bot.presenceZone != 0 || bots::presencePinned(bot, now) != 0))
                 {
                     continue;
                 }

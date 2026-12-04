@@ -9450,6 +9450,11 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
+    // S415 R1 (ZONE_PRESENCE): a pinned fill does not start a trip. One already running is left alone.
+    if (!bot.mission && presencePinned(bot, tick) != 0)
+    {
+        return false;
+    }
     if (withRealPlayer)
     {
         if (bot.mission && bot.mission->rank && bot.mission->rankFarm != timer::time_point{} && bot.mission->rankPause == timer::time_point{})

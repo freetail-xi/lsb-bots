@@ -431,6 +431,98 @@ inline auto holdOnTimeStop(const uint16_t presenceZone, const uint16_t here) -> 
     return presenceZone != 0 && here != presenceZone;
 }
 
+// S415 R1 (A). A fill stays in its zone from the send until it has held it this long after arriving.
+inline constexpr int kStayMinutes = 20;
+
+// What the server knows about one fill's stay. holdZone is the zone the send aimed at (kept after the solo ends);
+// sentZone is the live presenceZone (0 once the activity stopped). arrived: the fill reached holdZone.
+struct StayIn
+{
+    uint16_t holdZone{};
+    uint16_t sentZone{};
+    uint16_t here{};
+    bool     arrived{};
+    bool     expired{};   // arrived and the stay is over
+    uint8_t  level{};
+    bool     realParty{}; // with a real player, or in a party that has one
+};
+
+// The zone this fill is pinned to, or 0. Pinned: still walking there on the send (sentZone unchanged), or arrived,
+// still standing there and inside the stay. Never: a real player's company, a level out of the floor's band,
+// a walk that ended short of the zone (route failed, time, a re-pick), or a fill that has left the zone (died).
+inline auto stayZone(const StayIn& in) -> uint16_t
+{
+    if (in.holdZone == 0 || in.realParty)
+    {
+        return 0;
+    }
+    const int idx = floorIndex(in.holdZone);
+    if (idx < 0)
+    {
+        return 0;
+    }
+    const auto& floor = kFloors[static_cast<std::size_t>(idx)];
+    if (in.level < floor.lo || in.level > floor.hi)
+    {
+        return 0;
+    }
+    if (!in.arrived)
+    {
+        return in.sentZone == in.holdZone ? in.holdZone : 0;
+    }
+    if (in.expired || in.here != in.holdZone)
+    {
+        return 0;
+    }
+    return in.holdZone;
+}
+
+// A bot leader's invite (or a recruit pick) for a pinned fill. A real player's invite is never refused. A bot
+// party is let in only when it forms inside the fill's zone with the fill standing there: that party keeps the floor.
+inline auto stayRefuses(const uint16_t pinned, const bool fromReal, const uint16_t botZone, const uint16_t partyZone) -> bool
+{
+    if (pinned == 0 || fromReal)
+    {
+        return false;
+    }
+    return !(botZone == pinned && partyZone == pinned);
+}
+
+// One check's summary: zones planned (not remote), zones short of a floor, sends. Party floors only with BOT_PARTIES.
+struct CheckSummary
+{
+    int zones{};
+    int shortZones{};
+};
+
+inline auto summarize(const std::vector<Floor>& floors, const std::vector<ZoneHave>& have, const bool botParties) -> CheckSummary
+{
+    CheckSummary out;
+    for (const auto& row : have)
+    {
+        if (row.remote)
+        {
+            continue;
+        }
+        for (const auto& floor : floors)
+        {
+            if (floor.zone != row.zone)
+            {
+                continue;
+            }
+            ++out.zones;
+            const bool soloShort  = row.solo < static_cast<int>(floor.solo);
+            const bool partyShort = botParties && row.parties < static_cast<int>(floor.party);
+            if (soloShort || partyShort)
+            {
+                ++out.shortZones;
+            }
+            break;
+        }
+    }
+    return out;
+}
+
 enum class RouteGate : uint8_t
 {
     Go,
@@ -481,6 +573,7 @@ struct BotFact
     bool     cohort{};        // any cohort bot (cohort != 0). The tally does not count them, so a send would never fill
     bool     coolingLeader{}; // ended a recruit lately (leaderCooling). Not a party pick: it would arrive and stay solo
     uint16_t held{};          // bit i: kFloors[i] refused or failed for this bot lately (ZoneHolds)
+    bool     invited{};       // S415 R1: a pending party invite, or named on a bot leader's invite list. Never sent
 };
 
 // What the bot is doing, from the flags the server reads. busy is every other trip, fight or state that is not idle.
@@ -572,6 +665,11 @@ inline auto findHave(const PlanIn& in, const uint16_t zone) -> std::pair<ZoneHav
 inline auto eligible(const BotFact& bot, const Floor& floor) -> bool
 {
     if (!bot.online || bot.partied || bot.realParty || bot.withPlayer || bot.mission || bot.errand || bot.shop || bot.crowdHeld)
+    {
+        return false;
+    }
+    // Picked by a leader already (the send-then-invite race): the invite would pull the fill away on arrival.
+    if (bot.invited)
     {
         return false;
     }

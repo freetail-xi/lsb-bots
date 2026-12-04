@@ -90,6 +90,10 @@ namespace
 constexpr float kLineRange = 40.0f;
 // Walk up to the line. The cross happens at kLineRange, so this is only the path target.
 constexpr float kLineStand = 4.0f;
+// S415 R1: a stand snapped from farther than this (flat, from the line origin) is judged again once the bot is
+// within kMeshResnapNear. One re-snap per line hop.
+constexpr float kMeshResnapFar  = 80.0f;
+constexpr float kMeshResnapNear = 60.0f;
 // A zone-in lands a few yalms off the return origin. The 40-yalm cross matches almost every door.
 constexpr float kReturnLanding = 8.0f;
 // MV design: a zone change counts as 10 seconds. Not measured.
@@ -124,6 +128,8 @@ struct Edge
     xi::ZoneId  to{};
     position_t  origin{};
     position_t  destination{};
+    float       scaleX{}; // trigger box half-sizes from zone.yaml (scale). Logged on a stall; the bot cross uses kLineRange
+    float       scaleZ{};
 };
 
 // One paid shortcut. A route holds at most one: layer 0 walks lines, a warp lands on layer 1.
@@ -321,6 +327,8 @@ struct Walk
     bool                    stepOn{};       // a party walk is stepping on from the snapped stand toward the line
     uint32                  stepOnLine{};   // ...for this line index
     std::size_t             stepOnHop{static_cast<std::size_t>(-1)}; // ...and this hop
+    bool                    meshFar{};      // the stand was snapped from farther than kMeshResnap: judge it again once near
+    bool                    stallRetried{}; // a party walk already took another line after a stall on this trip
     float                   progressDist{};
     position_t              progressPos{}; // where the stall clock last saw the bot moving
     position_t              progressPrev{}; // where the window before this one started
@@ -483,6 +491,8 @@ void loadZone(const uint16 id, const bool quiet = false)
         edge.to          = line.DestinationZone;
         edge.origin      = line.Origin;
         edge.destination = line.Destination;
+        edge.scaleX      = line.ScaleX;
+        edge.scaleZ      = line.ScaleZ;
         gExits[id].push_back(static_cast<uint32>(gEdges.size()));
         gLineIndex.try_emplace(edge.lineId, static_cast<uint32>(gEdges.size()));
         gEdges.push_back(std::move(edge));
@@ -890,6 +900,7 @@ void resetHop(Walk& walk, const HopClear clear)
     if (clear.mesh)
     {
         walk.meshSet = false;
+        walk.meshFar = false;
     }
     if (clear.search)
     {
@@ -6373,7 +6384,12 @@ auto walkSupplyNpc(CCharEntity* PChar, Bot* bot, PacketSystem* packets, const ti
 
 // One line per stand: the clock's start (progressAt) names the stand. A later stall at the
 // same line, after the bot moved again, logs again.
-void logPartyStall(Walk& walk, CCharEntity* PChar, const std::string_view tag)
+// S415 R1: the line also names what M1RV needs to judge the line from the log alone: the line id, the zone pair,
+// where the bot stands, the trigger box (origin, scale), the flat distance and height to the origin (the bot cross
+// needs flat <= 40), the snapped stand and its own flat distance to the origin, which branch was walking (mode:
+// "stand" = guardWalk to the stand, "step-on" = past the stand toward the line, "no stand" = the mesh gave no stand
+// and the bot walks the origin), and the last path result (pathDebug).
+void logPartyStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const std::string_view mode)
 {
     if (PChar == nullptr || !partyWalkLabel(walk.tripWhat))
     {
@@ -6382,8 +6398,39 @@ void logPartyStall(Walk& walk, CCharEntity* PChar, const std::string_view tag)
     if (stallLog(true, walk.stallNotedAt == walk.progressAt))
     {
         walk.stallNotedAt = walk.progressAt;
-        ShowInfoFmt("bots: {} stalled at {} ({}, {}s)", PChar->getName(), tag, walk.tripWhat, stallSeconds(walk));
+        const auto& at    = PChar->loc.p;
+        const auto  flat  = distance(at, hop.origin, true);
+        const auto  dy    = at.y - hop.origin.y;
+        std::string stand = "none";
+        if (walk.meshSet && walk.meshOk)
+        {
+            stand = fmt::format("{:.1f},{:.1f},{:.1f} (flat {:.1f}{})", walk.meshAt.x, walk.meshAt.y, walk.meshAt.z, distance(walk.meshAt, hop.origin, true),
+                                walk.meshFar ? ", snapped far" : "");
+        }
+        ShowInfoFmt("bots: {} stalled at {} ({}, {}s) line {} {}->{} pos {:.1f},{:.1f},{:.1f} origin {:.1f},{:.1f},{:.1f} rect {:.1f}x{:.1f} flat {:.1f} dy {:.1f} "
+                    "stand {} mode {} path {}",
+                    PChar->getName(), hop.tag, walk.tripWhat, stallSeconds(walk), hop.lineId, static_cast<uint16>(hop.from), static_cast<uint16>(hop.to), at.x, at.y,
+                    at.z, hop.origin.x, hop.origin.y, hop.origin.z, hop.scaleX, hop.scaleZ, flat, dy, stand, mode, pathDebug(PChar->id));
     }
+}
+
+// S415 R1: a party walk that stalled at a line takes another line to the same zone once per trip before the
+// walk fails (a shop or citizen already did, through anotherExit). The stalled line is blocked for this walk.
+auto partyStallRetry(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex) -> bool
+{
+    if (PChar == nullptr || !stallRetryOk(partyWalkLabel(walk.tripWhat), walk.stallRetried, true))
+    {
+        return false;
+    }
+    if (!stallRetryOk(true, false, takeNextLine(walk, PChar, hop, lineIndex)))
+    {
+        return false;
+    }
+    walk.stallRetried = true;
+    walk.progressOn   = false;
+    const auto& next  = walk.at < walk.hops.size() && walk.hops[walk.at].line < gEdges.size() ? gEdges[walk.hops[walk.at].line] : hop;
+    ShowInfoFmt("bots: {} stalled at {} ({}): tries zone line {} toward {}", PChar->getName(), hop.tag, walk.tripWhat, next.tag, zoneLabel(next.to));
+    return true;
 }
 
 } // namespace
@@ -7974,6 +8021,17 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             return RouteMove::Zoning;
         }
 
+        // S415 R1 (routing fix, no switch): lineStandPoint keeps the stand on the bot's floor (its y). Snapped from
+        // across the zone, that floor is wherever the bot stood then (a valley under a ridge line, a ledge), and the
+        // stand can be a point the bot cannot reach from the line's side. Judge it once more from near the line.
+        // A re-snap that finds no stand keeps the old one: the no-stand branch below would change how the hop ends.
+        std::optional<position_t> resnapFrom;
+        if (standResnap(walk.meshSet && walk.meshOk, walk.meshLine == lineIndex, walk.meshFar, distance(PChar->loc.p, hop.origin, true), kMeshResnapNear))
+        {
+            resnapFrom   = walk.meshAt;
+            walk.meshSet = false;
+            walk.meshFar = false;
+        }
         if (!walk.meshSet || walk.meshLine != lineIndex)
         {
             const auto at = lineStandPoint(PChar->loc.zone, hop.origin, PChar->loc.p);
@@ -7988,16 +8046,27 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 walk.meshSet  = true;
                 walk.meshLine = lineIndex;
                 walk.stepOn   = false;
+                walk.meshFar  = distance(PChar->loc.p, hop.origin, true) > kMeshResnapFar;
                 if (at.take == MeshTake::Point)
                 {
                     walk.meshOk = true;
                     walk.meshAt = at.point;
-                    if (distance(at.point, hop.origin) > 0.05f && routeNoted(PChar->id, 's', lineIndex))
+                    if (resnapFrom && distance(*resnapFrom, at.point) > 5.0f)
+                    {
+                        ShowInfoFmt("bots: {} re-snaps zone line {} stand {:.1f},{:.1f},{:.1f} -> {:.1f},{:.1f},{:.1f}", PChar->getName(), hop.tag, resnapFrom->x,
+                                    resnapFrom->y, resnapFrom->z, at.point.x, at.point.y, at.point.z);
+                    }
+                    else if (distance(at.point, hop.origin) > 0.05f && routeNoted(PChar->id, 's', lineIndex))
                     {
                         ShowInfoFmt("bots: {} snap zone line {} to the mesh at {:.1f},{:.1f},{:.1f}", PChar->getName(), hop.tag, at.point.x, at.point.y, at.point.z);
                     }
                     // Once per line. Clearing every tick would reset guardWalk's stuck timer.
                     clearStuck(PChar->id);
+                }
+                else if (resnapFrom)
+                {
+                    walk.meshOk = true;
+                    walk.meshAt = *resnapFrom;
                 }
                 else
                 {
@@ -8018,7 +8087,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                     {
                         continue;
                     }
-                    logPartyStall(walk, PChar, hop.tag);
+                    logPartyStall(walk, PChar, hop, "no stand");
+                    if (partyStallRetry(walk, PChar, hop, lineIndex))
+                    {
+                        continue;
+                    }
                     return doFallback(walk, PChar, "no progress");
                 }
                 moveToward(PChar, hop.origin, kLineRange, tick);
@@ -8063,7 +8136,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             {
                 continue;
             }
-            logPartyStall(walk, PChar, hop.tag);
+            logPartyStall(walk, PChar, hop, stepOnLine ? "step-on" : "stand");
+            if (partyStallRetry(walk, PChar, hop, lineIndex))
+            {
+                continue;
+            }
             return doFallback(walk, PChar, "no progress");
         }
         if (stepOnLine)

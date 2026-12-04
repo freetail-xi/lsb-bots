@@ -532,6 +532,8 @@ auto deathLook(const CCharEntity* PChar, const timer::time_point tick) -> DeathL
 auto presenceSeek(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool;
 // A presence walk that failed. That bot is not sent to that zone again for kHoldMinutes.
 void presenceRefused(uint32 charId, uint16 zone, timer::time_point now);
+// S415 R1. True when a pinned ZONE_PRESENCE fill declines this pending invite (and logs it, throttled).
+auto presenceInviteRefused(Bot& bot, CCharEntity* PChar, uint32 fromId, timer::time_point tick) -> bool;
 
 namespace
 {
@@ -2901,6 +2903,12 @@ static_assert(noteDeathSource(DeathSource::Killer, true, true));
 static_assert(!noteDeathSource(DeathSource::Battle, true, true));
 static_assert(farmKillsBookedPlaceholder(true));
 
+// S415 R1: the NM flags the pick gate refuses. Fodderchief Vokdek and Sureshot Snatgat are [notorious, battlefield, event].
+auto nmTyped(const CMobEntity* PMob) -> bool
+{
+    return PMob != nullptr && (PMob->m_Type & (xi::MobType::Notorious | xi::MobType::Battlefield | xi::MobType::Event)) != xi::MobType::Normal;
+}
+
 // Unpartied, and not an attack order for this mob. Even Match and easier.
 // readBook is the live pick (huntTarget, crowdPick). huntCamp already asked in
 // soloMob, and blue does not ask: both pass false. An NM name skips the con check.
@@ -2920,6 +2928,15 @@ auto unpartiedPreyOk(CCharEntity* PChar, CMobEntity* PMob, const bool orderedThi
     if (party || orderedThis)
     {
         return preyPickOk(true, party, orderedThis, 0, false, nmNamed);
+    }
+    // S415 R1: never an NM (notorious, battlefield or event type), and nothing near where one hit a soloist lately.
+    if (notoriousRefused(true, false, false, nmNamed, nmTyped(PMob)))
+    {
+        return false;
+    }
+    if (!nmNamed && nmDangerBook().near(static_cast<uint16>(PChar->getZone()), PMob->loc.p.x, PMob->loc.p.z, tick))
+    {
+        return false;
     }
     const auto con     = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), PMob));
     bool       avoided = false;
@@ -7204,6 +7221,11 @@ auto soloMob(const CMobEntity* PMob, const std::string_view targets, const int l
     {
         return false;
     }
+    // S415 R1: a spot beside where an NM hit an unpartied bot is not solo prey (look.on: SAFE_SOLO_PICKS, unpartied).
+    if (look.on && zone != 0 && nmDangerBook().near(zone, PMob->loc.p.x, PMob->loc.p.z, look.tick))
+    {
+        return false;
+    }
     return targets.empty() || matchesTargets(PMob, targets);
 }
 
@@ -9765,6 +9787,12 @@ void noteSoloCampArrival(Bot& bot, CCharEntity* PChar)
 
 void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
+    // S415 R1: a fill that arrived late keeps hunting its zone until the stay is over, instead of ending
+    // the 30-minute solo and going back to town. Only while it is still pinned there (presencePinned).
+    if (tick >= bot.activityUntil && bot.presenceHoldUntil > tick && presencePinned(bot, tick) != 0)
+    {
+        bot.activityUntil = bot.presenceHoldUntil;
+    }
     if (tick >= bot.activityUntil)
     {
         // A presence walk that ran out of time short of its zone is held like a failed walk.
@@ -9792,6 +9820,13 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
             stopActivity(bot, tick, "route failed");
         }
         return;
+    }
+    // S415 R1: the first tick in the zone starts the stay. Until then the fill is pinned only by its walk.
+    if (zonePresenceOn() && bot.presenceZone != 0 && PChar->getZone() == presenceDest && bot.presenceHoldZone == bot.presenceZone &&
+        bot.presenceHoldUntil == timer::time_point{})
+    {
+        bot.presenceHoldUntil = tick + std::chrono::minutes(bots::presence::kStayMinutes);
+        ShowInfoFmt("bots: presence: {} arrives in {}, holds {} min", bot.name, bots::presence::zoneName(bot.presenceZone), bots::presence::kStayMinutes);
     }
     if (zonePresenceOn() && bot.presenceParty && bot.presenceZone != 0 && PChar->getZone() == presenceDest)
     {
@@ -10068,6 +10103,12 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, bot.activityCamp, deaths))
     {
+        // S415 R1: a pinned fill does not re-pick a camp in another zone. It keeps wandering its own.
+        if (const auto pin = presencePinned(bot, tick); pin != 0 && static_cast<uint16>(camp->place.zone) != pin)
+        {
+            wander(bot, packets, PChar, tick);
+            return;
+        }
         if (!soloOutsideGather(bot, PChar, camp->place.zone))
         {
             bot.activityCamp = camp->index;
@@ -14606,6 +14647,11 @@ auto tripOwnsBot(const Bot& bot) -> bool
 
 void setPartyMeet(Bot& bot, const Place& spot)
 {
+    // S415 R1: a pinned ZONE_PRESENCE fill with no party is not walked to a band town.
+    if (auto* PSelf = bot.entity(); PSelf != nullptr && PSelf->PParty == nullptr && presencePinned(bot, timer::now()) != 0)
+    {
+        return;
+    }
     // A level-75 Sage stays where it helps from; it does not walk to a party meet.
     // A city-group bot parties in its own city: a meet outside it (Whitegate for 65-75) and the cohort walk home
     // ping-ponged Cyrha between Whitegate and Lower Jeuno all day.
@@ -14645,7 +14691,8 @@ void setPartyMeet(Bot& bot, const Place& spot)
 void retargetPartyMeet(Bot& bot)
 {
     // A presence fill owns the walk. Retargeting the meet would send them back to the band town.
-    if (zonePresenceOn() && bot.presenceZone != 0)
+    // S415 R1: so does a fill that arrived and is still inside its stay.
+    if (zonePresenceOn() && (bot.presenceZone != 0 || presencePinned(bot, timer::now()) != 0))
     {
         return;
     }
@@ -18453,7 +18500,7 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     }
     // The fill already cleared this, or a meet was set on the same tick. Drop the meet without
     // endRoute: that would cancel the walk presence just started.
-    if (zonePresenceOn() && bot.presenceZone != 0)
+    if (zonePresenceOn() && (bot.presenceZone != 0 || (PChar->PParty == nullptr && presencePinned(bot, tick) != 0)))
     {
         bot.partyMeet.reset();
         return false;
@@ -19112,6 +19159,25 @@ void rememberKilledBy(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     }
 }
 
+// S415 R1 (SAFE_SOLO_PICKS). An NM (nmTyped) on an unpartied bot: that spot goes in nmDangerBook so no solo pick
+// lands near it for kNmDangerFor. Inside a battlefield the NM does not roam the zone, so nothing is booked.
+// how: "aggro" or "pick" from the engage line, or "death". One line each: M1RV counts them.
+void noteNmHit(Bot& bot, CCharEntity* PChar, CMobEntity* PMob, const timer::time_point tick, const char* how)
+{
+    if (!safeSoloPicksOn() || PChar == nullptr || PMob == nullptr || PChar->PParty != nullptr || PChar->loc.zone == nullptr || !nmTyped(PMob))
+    {
+        return;
+    }
+    const bool battlefield = PChar->PBattlefield != nullptr;
+    const char* why        = battlefield ? "battlefield" : (bot.mission ? "mission" : how);
+    ShowInfoFmt("bots: solo NM {}: {} by {} lv {} in {} at {:.1f},{:.1f} ({})", std::string_view(how) == "death" ? "death" : "hit", bot.name,
+                prettyName(PMob->getName()), static_cast<int>(PMob->GetMLevel()), prettyName(PChar->loc.zone->getName()), PMob->loc.p.x, PMob->loc.p.z, why);
+    if (!battlefield)
+    {
+        nmDangerBook().remember(static_cast<uint16>(PChar->getZone()), PMob->loc.p.x, PMob->loc.p.z, tick);
+    }
+}
+
 void noteSoloDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 {
     if (!soloLogOn() || PChar == nullptr || PChar->PParty != nullptr)
@@ -19206,6 +19272,8 @@ void noteSoloFight(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const t
         // and that the bot had not chosen.
         const bool picked = bot.focusTarget == PTarget->id || bot.orderedFocus == PTarget->id;
         const auto* label = engageLabel(picked, PTarget->GetBattleTarget() == PChar);
+        // S415 R1: an NM on an unpartied bot, picked or not, books its spot (and names how it started).
+        noteNmHit(bot, PChar, dynamic_cast<CMobEntity*>(PTarget), tick, label);
         // SAFE_SOLO_PICKS: dropToughPick ran on this tick for this mob with the same facts and kept it.
         // A kept Tough-or-worse pick names the exemption that held it. Off, the note is empty.
         const auto& note = engageNote();
@@ -19861,6 +19929,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 if (rememberDeath(safe, party))
                 {
                     rememberKilledBy(bot, PChar, tick);
+                    // S415 R1: an NM killer marks its spot for every soloist. The killing blow first, then the logged fight.
+                    auto* PNm = dynamic_cast<CMobEntity*>(PChar->lastAttackerId_.resolve());
+                    if (PNm == nullptr && bot.soloMob != 0)
+                    {
+                        PNm = dynamic_cast<CMobEntity*>(zoneutils::GetEntity(bot.soloMob, TYPE_MOB));
+                    }
+                    noteNmHit(bot, PChar, PNm, tick, "death");
                 }
                 // Death leaves focusTarget set, and the next tick walks back onto that mob and logs a pick.
                 // A party, an attack order, a charm ask, a call for help, a mission, or an hourglass keeps it.
@@ -20554,6 +20629,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             cohortOk = false;
         }
+        // S415 R1 (ZONE_PRESENCE): a pinned fill keeps its zone. Every bot-leader invite path ends here, so this
+        // also covers an invite sent before the send (the race) and any picker that does not ask presencePinned.
+        if (cohortOk && !allianceInvite && presenceInviteRefused(bot, PChar, fromId, tick))
+        {
+            cohortOk = false;
+            declineInvite(bot, packets);
+        }
         if (allianceInvite)
         {
             const auto fromId = PChar->InvitePending.entity.UniqueNo;
@@ -20795,7 +20877,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             const auto* askedBot   = asked != nullptr ? missionBot(asked->id) : nullptr;
             const bool  poolErrand = askedBot != nullptr && botCohort(*askedBot) == 0 &&
                                      (askedBot->mission || askedBot->hourglass || askedBot->bag);
-            const bool  errandBlock = poolErrand || (askedBot != nullptr && askedBot->mission && botCohort(*askedBot) != botCohort(bot));
+            // S415 R1 (ZONE_PRESENCE): a pinned fill is only invited by a party in its own zone, with the fill standing there.
+            const auto  pinned      = askedBot != nullptr ? presencePinned(*askedBot, tick) : uint16{ 0 };
+            const bool  pinBlock    = pinned != 0 && asked != nullptr && asked->loc.zone != nullptr && PChar->loc.zone != nullptr &&
+                                      bots::presence::stayRefuses(pinned, false, static_cast<uint16>(asked->getZone()), static_cast<uint16>(PChar->getZone()));
+            const bool  errandBlock = poolErrand || pinBlock || (askedBot != nullptr && askedBot->mission && botCohort(*askedBot) != botCohort(bot));
             if (auto* PTarget = asked;
                 PTarget != nullptr && PTarget != PChar && PTarget->PParty == nullptr && !charZoning(PChar) && !charZoning(PTarget) && !groupedWith(PChar, PTarget->id) &&
                 !errandBlock)
@@ -23549,6 +23635,23 @@ auto presenceTally(const std::vector<Bot>& online, const timer::time_point now) 
                 seen.push_back(key);
                 ++tally.huntParty[static_cast<std::size_t>(idx)];
             }
+            // S415 R1: the leader of a party standing here is also a body in the zone (see members below).
+            if (PChar->PParty != nullptr && !trip)
+            {
+                ++tally.huntSolo[static_cast<std::size_t>(idx)];
+            }
+            continue;
+        }
+        // S415 R1: a bot member of a party camping here counts toward the solo floor. Before, only a leader
+        // counted (as one party), so a plateau with a party levelling in it still read 0 and stayed "short".
+        // The leader has to be here too: a member still walking in, or left behind, is not the party camping here.
+        if (PChar->PParty != nullptr && !trip && !walkingOut)
+        {
+            const auto* PLead = PChar->PParty->GetLeader();
+            if (PLead != nullptr && PLead->loc.zone != nullptr && static_cast<uint16>(PLead->getZone()) == here)
+            {
+                ++tally.huntSolo[static_cast<std::size_t>(idx)];
+            }
             continue;
         }
         const bool aimedHere = !bot.activitySpot || static_cast<uint16>(bot.activitySpot->zone) == here;
@@ -23593,7 +23696,8 @@ auto presenceCrowd(const uint32 charId) -> bool
     return false;
 }
 
-auto presenceFact(const Bot& bot, CCharEntity* PChar, const std::set<xi::ZoneId>& occupied, const timer::time_point now) -> bots::presence::BotFact
+auto presenceFact(const Bot& bot, CCharEntity* PChar, const std::set<xi::ZoneId>& occupied, const timer::time_point now, const bool onInviteList = false)
+    -> bots::presence::BotFact
 {
     bots::presence::BotFact fact;
     fact.id     = bot.charId;
@@ -23616,6 +23720,8 @@ auto presenceFact(const Bot& bot, CCharEntity* PChar, const std::set<xi::ZoneId>
     fact.cohort     = botCohort(bot) != 0;
     fact.held       = presenceHolds().mask(bot.charId, now);
     fact.coolingLeader = leaderCooling(bot.charId, now);
+    // S415 R1: a leader already picked this bot (on its invite list), or the invite is out and unanswered.
+    fact.invited = onInviteList || PChar->InvitePending.entity.UniqueNo != 0;
     const bool engaged = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
     const bool dead    = PChar->PAI != nullptr && PChar->isDead();
     const bool trip    = fact.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.gather || fact.mission || fact.errand ||
@@ -23822,9 +23928,11 @@ auto presenceTry(Bot& bot, CCharEntity* PChar, const uint16 zone, const bool par
                 }
                 stood = Place{ static_cast<xi::ZoneId>(zone), built->center };
             }
-            bot.presenceZone  = zone;
-            bot.presenceParty = party;
-            bot.activityCamp  = campIndex;
+            bot.presenceZone      = zone;
+            bot.presenceParty     = party;
+            bot.presenceHoldZone  = zone;
+            bot.presenceHoldUntil = {};
+            bot.activityCamp      = campIndex;
             bot.activitySpot  = stood;
             beginActivity(bot, PChar, Activity::Solo, "presence", now + kActivityFor);
             return true;
@@ -23854,6 +23962,50 @@ void presenceRefused(const uint32 charId, const uint16 zone, const timer::time_p
         return;
     }
     presenceHolds().add(charId, zone, now + std::chrono::minutes(bots::presence::kHoldMinutes));
+}
+
+auto presencePinned(const Bot& bot, const timer::time_point now) -> uint16
+{
+    if (!zonePresenceOn() || bot.presenceHoldZone == 0)
+    {
+        return 0;
+    }
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return 0;
+    }
+    bots::presence::StayIn in;
+    in.holdZone  = bot.presenceHoldZone;
+    in.sentZone  = bot.presenceZone;
+    in.here      = static_cast<uint16>(PChar->getZone());
+    in.arrived   = bot.presenceHoldUntil != timer::time_point{};
+    in.expired   = in.arrived && now >= bot.presenceHoldUntil;
+    in.level     = static_cast<uint8>(std::min(255, static_cast<int>(PChar->GetMLevel())));
+    in.realParty = bot.withPlayer || (PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty));
+    return bots::presence::stayZone(in);
+}
+
+auto presenceInviteRefused(Bot& bot, CCharEntity* PChar, const uint32 fromId, const timer::time_point tick) -> bool
+{
+    const auto pin = presencePinned(bot, tick);
+    if (pin == 0 || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    // GetChar is null for an inviter on another map: that party is not forming in this zone.
+    const auto* PFrom    = zoneutils::GetChar(fromId);
+    const bool  fromReal = !isPoolChar(fromId);
+    const auto  from     = PFrom != nullptr && PFrom->loc.zone != nullptr ? static_cast<uint16>(PFrom->getZone()) : uint16{ 0 };
+    if (!bots::presence::stayRefuses(pin, fromReal, static_cast<uint16>(PChar->getZone()), from))
+    {
+        return false;
+    }
+    if (throttle(bot, 0xE2201u, fromId, std::chrono::minutes(2), tick))
+    {
+        ShowInfoFmt("bots: presence: {} declines {}'s invite (holds {})", bot.name, PFrom != nullptr ? PFrom->getName() : std::string("a bot"), presenceLabel(pin));
+    }
+    return true;
 }
 
 auto presencePlace(const uint16 zone, const uint8 level, const uint32 charId, const bool party) -> std::optional<Place>
@@ -24071,7 +24223,14 @@ auto presenceSeek(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
     // Only StandIdle reads the occupied set, and a city bot is eligible either way. occupiedZones would
     // rebuild the real-player list from inside think.
     const std::set<xi::ZoneId> occupied;
-    const auto fact = presenceFact(bot, PChar, occupied, tick);
+    // think() has the online list set, so the invite-name index is current. Without it, only InvitePending counts.
+    bool listed = false;
+    if (gOnline != nullptr)
+    {
+        ensureInviteNames();
+        listed = gInviteNames.contains(bot.name);
+    }
+    const auto fact = presenceFact(bot, PChar, occupied, tick, listed);
     auto       in   = presencePlanIn(snap.tally);
     in.cap              = 1;
     in.floorOverride    = snap.floors;
@@ -24095,6 +24254,16 @@ void presenceMaintain(std::vector<Bot>& online, const timer::time_point now)
     snap.tally  = presenceTally(online, now);
     snap.ready  = true;
     const auto occupied = occupiedZones();
+    // Names on any bot leader's invite list: picked, the invite not sent yet. Built here, not from gInviteNames:
+    // this check runs outside think, where that index would be rebuilt from an empty online list.
+    std::unordered_set<std::string> listed;
+    for (const auto& bot : online)
+    {
+        for (const auto& name : bot.invites)
+        {
+            listed.insert(name);
+        }
+    }
     std::vector<bots::presence::BotFact> facts;
     facts.reserve(online.size());
     for (const auto& bot : online)
@@ -24104,7 +24273,7 @@ void presenceMaintain(std::vector<Bot>& online, const timer::time_point now)
         {
             continue;
         }
-        facts.push_back(presenceFact(bot, PChar, occupied, now));
+        facts.push_back(presenceFact(bot, PChar, occupied, now, listed.contains(bot.name)));
     }
     // The plan reads a copy of the counts: presenceSend bumps the snapshot, planSends its own copy.
     const auto planning = snap.tally.planning;
@@ -24114,7 +24283,7 @@ void presenceMaintain(std::vector<Bot>& online, const timer::time_point now)
     in.floorOverride = snap.floors;
     in.bots          = facts.data();
     in.botN          = facts.size();
-    bots::presence::planSends(in,
+    const auto sent = bots::presence::planSends(in,
                               [&](const bots::presence::Assign& row)
                               {
                                   for (auto& bot : online)
@@ -24133,6 +24302,38 @@ void presenceMaintain(std::vector<Bot>& online, const timer::time_point now)
                                   return bots::presence::ArmResult::Bot;
                               });
     presenceWarmSome();
+    // S415 R1: one line per check, so floors can be counted without the send lines. have/floor of each short
+    // zone is the tally before this check's sends (solo; "+p" adds the party count where a party floor applies).
+    const auto floorRows = bots::presence::floorTable(snap.floors);
+    const bool parties   = settingOr<bool>("bots.BOT_PARTIES", false);
+    const auto sum       = bots::presence::summarize(floorRows, planning, parties);
+    std::string shortList;
+    for (const auto& row : planning)
+    {
+        if (row.remote)
+        {
+            continue;
+        }
+        for (const auto& floor : floorRows)
+        {
+            if (floor.zone != row.zone)
+            {
+                continue;
+            }
+            const bool partyFloor = parties && floor.party > 0;
+            if (row.solo < static_cast<int>(floor.solo) || (partyFloor && row.parties < static_cast<int>(floor.party)))
+            {
+                shortList += fmt::format("{}{} {}/{}", shortList.empty() ? "" : ", ", row.zone, row.solo, static_cast<int>(floor.solo));
+                if (partyFloor)
+                {
+                    shortList += fmt::format("+p{}/{}", row.parties, static_cast<int>(floor.party));
+                }
+            }
+            break;
+        }
+    }
+    ShowInfoFmt("bots: presence: check {} zones, short {}, sent {}{}{}", sum.zones, sum.shortZones, sent.size(), shortList.empty() ? "" : ": ",
+                shortList);
 }
 
 } // namespace bots

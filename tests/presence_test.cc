@@ -806,6 +806,65 @@ void testFixR3()
 
 } // namespace
 
+// S415 R1: pinned fills (stayZone), invites to them (stayRefuses), the invited exclusion, the check summary.
+void testStayR1()
+{
+    using bots::presence::StayIn;
+    using bots::presence::stayZone;
+    using bots::presence::stayRefuses;
+    StayIn walk{ 103, 103, 236, false, false, 12, false };
+    check(stayZone(walk) == 103, "R1 walking to Valkurm on the send is pinned");
+    StayIn gone = walk;
+    gone.sentZone = 0;
+    check(stayZone(gone) == 0, "R1 walk ended short (route failed, time) is not pinned");
+    StayIn there{ 103, 0, 103, true, false, 12, false };
+    check(stayZone(there) == 103, "R1 arrived, solo over, inside the stay: pinned");
+    StayIn over = there;
+    over.expired = true;
+    check(stayZone(over) == 0, "R1 stay over: free");
+    StayIn left = there;
+    left.here = 230;
+    check(stayZone(left) == 0, "R1 left the zone (died, home point): free");
+    StayIn grown = there;
+    grown.level = 19;
+    check(stayZone(grown) == 0, "R1 levelled out of the 10-18 band: free");
+    StayIn real = there;
+    real.realParty = true;
+    check(stayZone(real) == 0, "R1 real player's company: free");
+    StayIn notFloor{ 230, 230, 230, false, false, 12, false };
+    check(stayZone(notFloor) == 0, "R1 a city is never a stay");
+    StayIn none{};
+    check(stayZone(none) == 0, "R1 never sent: free");
+
+    check(!stayRefuses(0, false, 103, 230), "R1 unpinned bot: any invite");
+    check(!stayRefuses(103, true, 236, 230), "R1 real player invite always taken");
+    check(stayRefuses(103, false, 236, 236), "R1 bot party in the town the fill walks from: refused");
+    check(stayRefuses(103, false, 103, 248), "R1 bot party camping elsewhere: refused");
+    check(!stayRefuses(103, false, 103, 103), "R1 bot party forming in the fill's zone: taken");
+    check(stayRefuses(103, false, 236, 103), "R1 still walking, party in Valkurm: waits until it arrives");
+
+    // The send-then-invite race: a picked bot is not planned.
+    auto in  = shortWest();
+    auto bot = botAt(1, 5, 0, 230);
+    bot.invited = true;
+    in.bots = &bot;
+    in.botN = 1;
+    check(bots::presence::plan(in).empty(), "R1 a bot on a leader's invite list is not sent");
+    bot.invited = false;
+    check(!bots::presence::plan(in).empty(), "R1 contrast: the same bot without the invite is sent");
+
+    // Summary: West Ronfaure 2/6 short, La Theine 3/3 met, Valkurm solo met but party 0/1 short with BOT_PARTIES.
+    const auto floors = bots::presence::floorTable();
+    std::vector<bots::presence::ZoneHave> have{ { 100, 2, 0, false }, { 102, 3, 0, false }, { 103, 3, 0, false } };
+    auto sum = bots::presence::summarize(floors, have, true);
+    check(sum.zones == 3 && sum.shortZones == 2, "R1 summary with party floors", std::to_string(sum.shortZones));
+    sum = bots::presence::summarize(floors, have, false);
+    check(sum.shortZones == 1, "R1 summary without BOT_PARTIES", std::to_string(sum.shortZones));
+    have[0].remote = true;
+    sum = bots::presence::summarize(floors, have, false);
+    check(sum.zones == 2 && sum.shortZones == 0, "R1 remote zone is not counted");
+}
+
 int main()
 {
     testFloors();
@@ -821,6 +880,7 @@ int main()
     testCoolingAndCold();
     testFixR2();
     testFixR3();
+    testStayR1();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

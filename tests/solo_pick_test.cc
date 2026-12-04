@@ -668,6 +668,39 @@ int main()
         }
     }
 
+    // S415 R1: the NM gate and the NM danger book.
+    {
+        using bots::notoriousRefused;
+        bool ok = notoriousRefused(true, false, false, false, true);
+        ok = ok && !notoriousRefused(false, false, false, false, true); // switch off: as before
+        ok = ok && !notoriousRefused(true, true, false, false, true);  // a party
+        ok = ok && !notoriousRefused(true, false, true, false, true);  // an attack order for this mob
+        ok = ok && !notoriousRefused(true, false, false, true, true);  // a farm that named the NM
+        ok = ok && !notoriousRefused(true, false, false, false, false); // a normal mob
+        if (!ok)
+        {
+            fail("notoriousRefused");
+            ++failed;
+        }
+        bots::NmDanger book(2);
+        const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+        book.remember(140, -188.0f, 45.0f, t0);
+        ok = book.near(140, -170.0f, 60.0f, t0);                                     // 23 yalms away
+        ok = ok && !book.near(140, -100.0f, 45.0f, t0);                              // 88 away
+        ok = ok && !book.near(141, -188.0f, 45.0f, t0);                              // another zone
+        ok = ok && !book.near(140, -188.0f, 45.0f, t0 + bots::kNmDangerFor);         // expired
+        book.remember(140, -180.0f, 40.0f, t0 + std::chrono::minutes(20));            // same spot: renewed, not a new row
+        ok = ok && book.size() == 1 && book.near(140, -188.0f, 45.0f, t0 + std::chrono::minutes(40));
+        book.remember(1, 0.0f, 0.0f, t0);
+        book.remember(2, 0.0f, 0.0f, t0);                                            // cap 2: oldest row drops
+        ok = ok && book.size() == 2 && !book.near(140, -180.0f, 40.0f, t0);
+        if (!ok)
+        {
+            fail("NmDanger");
+            ++failed;
+        }
+    }
+
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";
