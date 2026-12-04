@@ -1765,6 +1765,55 @@ void noteLogged(const uint32 charId, const uint16 item)
 {
     noteRow(vendorLogged(), charId, item);
 }
+
+struct VendorRankSeen
+{
+    std::int64_t craft{};
+    std::int64_t nation{};
+    bool         known{};
+};
+
+auto vendorRanks() -> std::map<uint32, VendorRankSeen>&
+{
+    static std::map<uint32, VendorRankSeen> rows;
+    return rows;
+}
+
+void clearVendorRows(const uint32 charId)
+{
+    const auto wipe = [&](std::map<uint64_t, int64_t>& rows)
+    {
+        const auto lo = static_cast<uint64_t>(charId) << 16;
+        const auto hi = lo + 0x10000ull;
+        for (auto it = rows.lower_bound(lo); it != rows.end() && it->first < hi;)
+        {
+            it = rows.erase(it);
+        }
+    };
+    wipe(vendorNoted());
+    wipe(vendorLogged());
+}
+
+// Same mix as the shop scan's rank hash. The nation word is all three conquest places.
+auto vendorRankSig(const CCharEntity* PChar) -> VendorRankSeen
+{
+    VendorRankSeen sig;
+    if (PChar == nullptr)
+    {
+        return sig;
+    }
+    uint32 hash = 2166136261u;
+    for (const auto rank : PChar->RealSkills.rank)
+    {
+        hash ^= rank;
+        hash *= 16777619u;
+    }
+    sig.craft  = static_cast<std::int64_t>(hash);
+    // The buyer's place is in here. So is every nation's place: Banish comes back when that vendor's nation leaves third.
+    sig.nation = nationRankWord(nationRank(0), nationRank(1), nationRank(2));
+    sig.known  = true;
+    return sig;
+}
 } // namespace
 
 auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, const bool playerWant, const bool ownGil, const bool hereOnly, const bool early, const uint32 spendAtLeast) -> bool
@@ -1812,20 +1861,32 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
         return false;
     }
 
-    // An item with no shelf anywhere is not asked again for 6 hours. A closed counter, and a shelf
-    // this bot cannot reach or pay for yet, is not this: that scan still runs.
-    bool anyAsk = false;
-    for (const auto& want : wants)
+    // An item with no shelf anywhere is not asked again for 6 hours, and only while MEET_FIX is on.
+    // A closed counter, and a shelf this bot cannot reach or pay for yet, is not this: that scan still runs.
+    // A craft or nation rank change drops the note. The shelf that was closed may be open.
+    if (meetFixOn())
     {
-        if (want.item != 0 && !wantBackedOff(bot.charId, want.item))
+        const auto sig  = vendorRankSig(PChar);
+        auto&      seen = vendorRanks()[bot.charId];
+        const bool changed = seen.known && vendorRankChanged(seen.craft, seen.nation, sig.craft, sig.nation);
+        if (changed)
         {
-            anyAsk = true;
-            break;
+            clearVendorRows(bot.charId);
         }
-    }
-    if (!anyAsk)
-    {
-        return false;
+        seen        = sig;
+        bool anyAsk = false;
+        for (const auto& want : wants)
+        {
+            if (want.item != 0 && !vendorSkipOn(true, changed, wantBackedOff(bot.charId, want.item)))
+            {
+                anyAsk = true;
+                break;
+            }
+        }
+        if (!anyAsk)
+        {
+            return false;
+        }
     }
 
     std::vector<uint16> nobody;
@@ -1981,9 +2042,10 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
             // nobody is an item with no rank-ok shelf. Back that off so it is not scanned again.
             // wants.front() still has a shelf that was unreached, closed out of this branch, or
             // too dear: log once, and let the next call buy it.
-            uint16 id    = 0;
-            bool   shelf = false;
-            if (unsold != 0 && !wantBackedOff(bot.charId, unsold))
+            const bool gate  = meetFixOn();
+            uint16     id    = 0;
+            bool       shelf = false;
+            if (unsold != 0 && (!gate || !wantBackedOff(bot.charId, unsold)))
             {
                 id    = unsold;
                 shelf = true;
@@ -1992,7 +2054,7 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
             {
                 for (const auto cand : nobody)
                 {
-                    if (cand != 0 && !wantBackedOff(bot.charId, cand))
+                    if (cand != 0 && (!gate || !wantBackedOff(bot.charId, cand)))
                     {
                         id    = cand;
                         shelf = true;
@@ -2000,7 +2062,7 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
                     }
                 }
             }
-            if (id == 0 && !wants.empty() && !logBackedOff(bot.charId, wants.front().item))
+            if (id == 0 && !wants.empty() && (!gate || !logBackedOff(bot.charId, wants.front().item)))
             {
                 id = wants.front().item;
             }
@@ -2008,11 +2070,14 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
             {
                 return false;
             }
-            if (shelf)
+            if (gate)
             {
-                noteNoVendor(bot.charId, id);
+                if (shelf)
+                {
+                    noteNoVendor(bot.charId, id);
+                }
+                noteLogged(bot.charId, id);
             }
-            noteLogged(bot.charId, id);
             ShowInfoFmt("bots: {} skips shopping: no vendor for {}", bot.name, itemLabel(id));
         }
         return false;

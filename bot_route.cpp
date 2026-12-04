@@ -26,6 +26,7 @@
 
 #include "bots.h"
 
+#include "bot_meet.h"
 #include "bot_route.h"
 
 #include "common/earth_time.h"
@@ -329,6 +330,9 @@ struct Walk
     uint16                  deckZone{}; // voyage zone this walk is waiting out; 0 when not aboard without a ride hop
     timer::time_point       deckSince{}; // when deckZone was first set
     bool                    deckGaveUp{}; // the voyage cap elapsed; the old fallback may run
+    uint32                  searchGen{};  // increments on every beginSearch; the meet short-wait clock keys off this
+    bool                    meetQueueLogged{}; // one "meet waiting: search queue" per search
+    bool                    meetServed{};      // this search was given a plan slice
     std::size_t             dismountHop{static_cast<std::size_t>(-1)};
     timer::time_point       dismountAt{};
 };
@@ -377,6 +381,29 @@ constexpr uint32                  kMeetPlanSlices = 4;
 uint32                            gMeetSlices{};
 timer::time_point                 gMeetUntil{};
 bool                              gReservedMeet = false;
+// Party meets waiting on a reserved slice, oldest `asked` first. Not think order.
+struct MeetQRow
+{
+    timer::time_point asked{};
+    timer::time_point seen{}; // last tick this search tried to take a slice
+};
+std::map<uint32, MeetQRow>        gMeetQ;
+std::set<uint32>                  gMeetGrant; // ids chosen at the start of this tick
+std::map<uint32, timer::time_point> gMeetAsked;
+std::map<uint32, std::string>     gFailWhy;
+bool                              gMeetStarved = false;
+
+void forgetMeetQueue(const uint32 id)
+{
+    gMeetQ.erase(id);
+    gMeetGrant.erase(id);
+    gMeetAsked.erase(id);
+}
+
+void clearRouteFail(const uint32 id)
+{
+    gFailWhy.erase(id);
+}
 
 enum class Cross : uint8
 {
@@ -675,31 +702,95 @@ auto rideLeft(const CCharEntity* PChar) -> float
     return left.count() > 0 ? static_cast<float>(left.count()) : 0.0f;
 }
 
+// A party search still looking for its first hop. Finished walks and other trips are not in the queue.
+auto partySearchWaiting(const uint32 id) -> bool
+{
+    const auto it = gWalks.find(id);
+    if (it == gWalks.end())
+    {
+        return false;
+    }
+    const auto& walk = it->second;
+    return walk.used && walk.tripWhat == "party" && walk.hops.empty() && walk.search != nullptr;
+}
+
+// The oldest asks that tried last tick. Chosen once, before this tick hands out slices,
+// so a bot that thinks first cannot take a slice from an older ask that thinks later.
+// A search that did not try (shop, fight, cutscene, not thinking) does not keep the grant.
+void pickMeetGrants(const timer::time_point prev)
+{
+    gMeetGrant.clear();
+    const auto prevCount = static_cast<std::int64_t>(prev.time_since_epoch().count());
+    for (auto it = gMeetQ.begin(); it != gMeetQ.end();)
+    {
+        const auto seenCount = static_cast<std::int64_t>(it->second.seen.time_since_epoch().count());
+        if (!partySearchWaiting(it->first) || !meetShown(seenCount, prevCount))
+        {
+            it = gMeetQ.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    std::vector<MeetCandidate> rows;
+    rows.reserve(gMeetQ.size());
+    for (const auto& [id, row] : gMeetQ)
+    {
+        rows.push_back(MeetCandidate{ id, static_cast<std::int64_t>(row.asked.time_since_epoch().count()) });
+    }
+    for (const auto id : chooseMeetSlices(rows, static_cast<int>(kMeetPlanSlices)))
+    {
+        gMeetGrant.insert(id);
+    }
+}
+
 // required: a real player's follow. The shared path budget must not keep that search from ever starting.
 // The 8-plan / 2 ms cap still applies.
 // meet: a party-meet search. Bots in an empty town run after the window is spent, so the search
 // stayed Pending and the meet never logged a walk or a refusal. A few slices still run, on
-// gMeetUntil, and only once the shared window is already closed. A spent budget with the window
-// still open is not a slice: that search would use the time a follow has not taken yet.
-auto takePlanSlot(const timer::time_point tick, const bool required = false, const bool meet = false) -> bool
+// gMeetUntil. A spent path budget with the window still open is one of those slices: otherwise
+// the login burst refuses every reachable meet. The oldest `asked` is served, not think order.
+auto takePlanSlot(const timer::time_point tick, const bool required = false, const bool meet = false, const uint32 meetId = 0) -> bool
 {
     const auto now = timer::now();
     gReservedMeet  = false;
+    gMeetStarved   = false;
     if (gSlotTick != tick)
     {
-        gSlotTick   = tick;
-        gPlans      = 0;
-        gMeetSlices = 0;
-        gMeetUntil  = {};
-        gPlanUntil  = now + std::chrono::milliseconds(movePlanMs());
+        const auto prev = gSlotTick;
+        gSlotTick       = tick;
+        gPlans          = 0;
+        gMeetSlices     = 0;
+        gMeetUntil      = {};
+        gPlanUntil      = now + std::chrono::milliseconds(movePlanMs());
+        pickMeetGrants(prev);
     }
     const bool windowFull = gPlans >= movePlansPerTick() || now >= gPlanUntil;
-    if (meet && windowFull && gMeetSlices < kMeetPlanSlices)
+    if (meet && meetId != 0 && meetReserve(windowFull, pathbudget::over()))
     {
-        ++gMeetSlices;
-        gMeetUntil    = now + std::chrono::milliseconds(movePlanMs());
-        gReservedMeet = true;
-        return true;
+        auto&      row     = gMeetQ[meetId];
+        const bool waiting = row.asked != timer::time_point{};
+        if (!waiting)
+        {
+            auto asked = tick;
+            if (const auto it = gMeetAsked.find(meetId); it != gMeetAsked.end() && it->second != timer::time_point{})
+            {
+                asked = it->second;
+            }
+            row.asked = asked;
+        }
+        row.seen = tick;
+        if (waiting && gMeetGrant.contains(meetId) && gMeetSlices < kMeetPlanSlices)
+        {
+            ++gMeetSlices;
+            gMeetUntil    = now + std::chrono::milliseconds(movePlanMs());
+            gReservedMeet = true;
+            return true;
+        }
+        // First sight of this search only joins the queue. The next tick can serve it.
+        gMeetStarved = waiting;
+        return false;
     }
     if (windowFull)
     {
@@ -825,6 +916,11 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
         }
     }
     ShowInfoFmt("bots: {} route failed ({}): {}", name, label, why);
+    if (id != 0)
+    {
+        gFailWhy[id] = std::string(why);
+    }
+    forgetMeetQueue(id);
     gWalks.erase(id);
     if (dropFallback)
     {
@@ -835,6 +931,13 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
 
 void beginSearch(Walk& walk, CCharEntity* PChar)
 {
+    ++walk.searchGen;
+    if (walk.searchGen == 0)
+    {
+        walk.searchGen = 1;
+    }
+    walk.meetQueueLogged = false;
+    walk.meetServed      = false;
     walk.serviceOver = false;
     auto search    = std::make_unique<Search>();
     search->start  = static_cast<uint16>(PChar->getZone());
@@ -1288,9 +1391,22 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     const bool required  = realFollow(walk);
     // Still looking for the first hop. A meet that already has hops does not take a reserved slice.
     const bool meetSlice = meetFixOn() && walk.tripWhat == "party" && walk.hops.empty();
-    if (!takePlanSlot(tick, required, meetSlice))
+    if (PChar != nullptr && walk.tripWhat == "party" && !meetSlice)
     {
+        forgetMeetQueue(PChar->id);
+    }
+    if (!takePlanSlot(tick, required, meetSlice, PChar != nullptr ? PChar->id : 0))
+    {
+        if (meetSlice && gMeetStarved && !walk.meetQueueLogged && PChar != nullptr)
+        {
+            walk.meetQueueLogged = true;
+            ShowInfoFmt("bots: {} meet waiting: search queue", PChar->getName());
+        }
         return PlanResult::Pending;
+    }
+    if (meetSlice)
+    {
+        walk.meetServed = true;
     }
     // Copied now. A later takePlanSlot in this tick clears the flag.
     const bool reserved = gReservedMeet;
@@ -6856,6 +6972,8 @@ auto routeDebug(const uint32 charId) -> std::string
 
 void dropRoute(const uint32 charId)
 {
+    forgetMeetQueue(charId);
+    gFailWhy.erase(charId);
     gWalks.erase(charId);
     // The path row outlives the route. forgetPathTrack is logout and handoff only: a give-up
     // (blocked, pending, strikes, the stuck timers, the aside) has to still be there when
@@ -6983,6 +7101,41 @@ auto routeNamed(const uint32 charId, const std::string_view what) -> bool
 {
     const auto it = gWalks.find(charId);
     return it != gWalks.end() && it->second.tripWhat == what;
+}
+
+auto routeSearchGen(const uint32 charId) -> uint32
+{
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || it->second.search == nullptr)
+    {
+        return 0;
+    }
+    return it->second.searchGen;
+}
+
+auto routeMeetServed(const uint32 charId) -> bool
+{
+    const auto it = gWalks.find(charId);
+    return it != gWalks.end() && it->second.meetServed;
+}
+
+auto routeFailWhy(const uint32 charId) -> std::string
+{
+    const auto it = gFailWhy.find(charId);
+    if (it == gFailWhy.end())
+    {
+        return {};
+    }
+    return it->second;
+}
+
+void noteMeetAsked(const uint32 charId, const timer::time_point asked)
+{
+    if (charId == 0 || asked == timer::time_point{})
+    {
+        return;
+    }
+    gMeetAsked[charId] = asked;
 }
 
 auto routeTouchMenu(const CCharEntity* PChar) -> bool
@@ -7276,6 +7429,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     {
         return RouteMove::Failed;
     }
+    // This attempt's failRoute fills the reason again. A hop-deny return leaves it empty.
+    clearRouteFail(PChar->id);
     if (PChar->loc.zone == nullptr)
     {
         return RouteMove::Moving;
@@ -7351,9 +7506,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 gFallback.erase(PChar->id);
             }
         }
-        walk      = Walk{};
-        walk.used = true;
-        walk.goal = goal;
+        const auto keptGen = walk.searchGen;
+        walk               = Walk{};
+        walk.used          = true;
+        walk.goal          = goal;
+        walk.searchGen     = keptGen;
     }
     // The caller's spot is in the new zone. Keeping the old goal must not store those coordinates.
     if (spotSet(goalAt) && !keptGoal)

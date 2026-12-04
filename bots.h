@@ -3677,6 +3677,10 @@ auto routeDeckWait(uint32 charId) -> bool; // on a ferry, airship, or pirate dec
 auto routeClosedHeld(uint32 charId, timer::time_point tick) -> bool; // the 60s stand after a failed closed trip is still running
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
 auto routeNamed(uint32 charId, std::string_view what) -> bool; // that walk's caller name, when one is in progress
+auto routeSearchGen(uint32 charId) -> uint32;                   // generation of the search in hand; 0 when none is running
+auto routeMeetServed(uint32 charId) -> bool;                    // that search was given a plan slice
+auto routeFailWhy(uint32 charId) -> std::string;                // failRoute's reason for the attempt that just returned Failed
+void noteMeetAsked(uint32 charId, timer::time_point asked);     // oldest-first order for a party-meet search
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();
