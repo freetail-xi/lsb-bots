@@ -3185,7 +3185,10 @@ class BotModule : public CPPModule
         {
             return bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.activity == bots::Activity::Farm ||
                    bot.activity == bots::Activity::Gather || bot.activity == bots::Activity::Fish || bot.activity == bots::Activity::Craft ||
-                   bot.activity == bots::Activity::Bazaar || bot.activity == bots::Activity::Auction || bot.mission || bot.hourglass || bot.bag;
+                   bot.activity == bots::Activity::Bazaar || bot.activity == bots::Activity::Auction || bot.mission || bot.hourglass || bot.bag ||
+                   // A ZONE_PRESENCE fill (only ever set with that switch on) holds its zone's floor: recruiting it away
+                   // would drain the floor and the next presence check would send a replacement, churning the same bots.
+                   bot.presenceZone != 0;
         };
 
         // char id, and the online_ order of bots standing in a zone or walking to one.

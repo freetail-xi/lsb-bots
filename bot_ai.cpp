@@ -20985,7 +20985,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         const bool holdGatherNow   = recIdle != nullptr && !recIdle->atCamp && bot.returnUntil == timer::time_point{};
         idleNow                    = !active && !keyGather && !holdGatherNow && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass &&
                           !bot.mission && !bot.bag && bot.bagSeek == 0 && !citizenTripActive(bot.charId) && !bot.toStarter &&
-                          !routeNamed(bot.charId, "starter") && bot.presenceZone == 0;
+                          !routeNamed(bot.charId, "starter") && (bot.presenceZone == 0 || !zonePresenceOn());
     }
     bool struck = false;
     {
@@ -21763,7 +21763,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // A ZONE_PRESENCE fill is exempt too: the zone it was sent to is empty, and standing here would leave the floor short.
         if (ownMove && !virtueBack && !active && !keyGather && !holdGather && !bot.partyMeet && !haremHunt && !activityOwns(bot, PChar) && bot.returnUntil == timer::time_point{} && !bot.hourglass && !bot.mission && !bot.bag &&
             bot.bagSeek == 0 && !citizenTripActive(bot.charId) && !bot.toStarter && !routeNamed(bot.charId, "starter") && !partyRouteOn(PChar, tick) &&
-            bot.presenceZone == 0 &&
+            (bot.presenceZone == 0 || !zonePresenceOn()) &&
             !walkFight && !partyFight(PChar, PTarget) && (PTarget == nullptr || PTarget->GetBattleTarget() != PChar))
         {
             if (bot.shop && onShopTrip(bot, packets, PChar, tick))
