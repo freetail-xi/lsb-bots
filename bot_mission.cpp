@@ -9451,7 +9451,8 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
     // S415 R1 (ZONE_PRESENCE): a pinned fill does not start a trip. One already running is left alone.
-    if (!bot.mission && presencePinned(bot, tick) != 0)
+    // A fill in a party (formed in its zone, which the pin allows) still follows its leader's battlefield.
+    if (!bot.mission && PChar->PParty == nullptr && presencePinned(bot, tick) != 0)
     {
         return false;
     }

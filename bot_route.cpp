@@ -288,6 +288,7 @@ struct Walk
 {
     bool                    used{};
     xi::ZoneId              goal{};
+    std::optional<position_t> resnapOld; // S415 R1: the stand a re-snap replaces, kept until the re-snap answers
     std::vector<Planned>    hops;
     std::size_t             at{};
     timer::time_point       started{};
@@ -6418,7 +6419,8 @@ void logPartyStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const std::s
 // walk fails (a shop or citizen already did, through anotherExit). The stalled line is blocked for this walk.
 auto partyStallRetry(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex) -> bool
 {
-    if (PChar == nullptr || !stallRetryOk(partyWalkLabel(walk.tripWhat), walk.stallRetried, true))
+    // An escape walk's next line may lead into any zone, not the same one: no retry there.
+    if (PChar == nullptr || walk.escaped || !stallRetryOk(partyWalkLabel(walk.tripWhat), walk.stallRetried, true))
     {
         return false;
     }
@@ -8025,13 +8027,14 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         // across the zone, that floor is wherever the bot stood then (a valley under a ridge line, a ledge), and the
         // stand can be a point the bot cannot reach from the line's side. Judge it once more from near the line.
         // A re-snap that finds no stand keeps the old one: the no-stand branch below would change how the hop ends.
-        std::optional<position_t> resnapFrom;
+        // The old stand lives on the Walk until the re-snap gives a Point or None (a deferred query answers later).
         if (standResnap(walk.meshSet && walk.meshOk, walk.meshLine == lineIndex, walk.meshFar, distance(PChar->loc.p, hop.origin, true), kMeshResnapNear))
         {
-            resnapFrom   = walk.meshAt;
-            walk.meshSet = false;
-            walk.meshFar = false;
+            walk.resnapOld = walk.meshAt;
+            walk.meshSet   = false;
+            walk.meshFar   = false;
         }
+        const std::optional<position_t> resnapFrom = walk.meshLine == lineIndex ? walk.resnapOld : std::nullopt;
         if (!walk.meshSet || walk.meshLine != lineIndex)
         {
             const auto at = lineStandPoint(PChar->loc.zone, hop.origin, PChar->loc.p);
@@ -8043,6 +8046,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             }
             else
             {
+                walk.resnapOld.reset();
                 walk.meshSet  = true;
                 walk.meshLine = lineIndex;
                 walk.stepOn   = false;
@@ -8051,6 +8055,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 {
                     walk.meshOk = true;
                     walk.meshAt = at.point;
+                    if (resnapFrom && distance(*resnapFrom, at.point) > 0.05f)
+                    {
+                        // Gains toward the new stand are measured from here, not against the old stand's minimum.
+                        stepOnRebase(walk, distance(PChar->loc.p, at.point, true), PChar->loc.p);
+                    }
                     if (resnapFrom && distance(*resnapFrom, at.point) > 5.0f)
                     {
                         ShowInfoFmt("bots: {} re-snaps zone line {} stand {:.1f},{:.1f},{:.1f} -> {:.1f},{:.1f},{:.1f}", PChar->getName(), hop.tag, resnapFrom->x,
