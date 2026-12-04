@@ -457,6 +457,32 @@ auto realMemberInZone(const CCharEntity* PChar) -> CCharEntity*
 
 auto preySkipped(uint32 charId, uint32 mobId, timer::time_point tick) -> bool;
 
+// On only for an unpartied bot while SAFE_SOLO_PICKS is on. Camp and spot choice
+// pass this in; a party and the off switch leave every name counting.
+auto deathLook(const CCharEntity* PChar, const timer::time_point tick) -> DeathLook
+{
+    DeathLook look;
+    if (PChar == nullptr || PChar->PParty != nullptr || !safeSoloPicksOn())
+    {
+        return look;
+    }
+    look.on   = true;
+    look.bot  = PChar->id;
+    look.tick = tick;
+    return look;
+}
+
+// A farm spawn whose name killed this bot in that zone. Off, or a party, is never.
+auto farmNameAvoided(const CCharEntity* PChar, const uint16 zone, const std::string_view name, const timer::time_point tick) -> bool
+{
+    const auto look = deathLook(PChar, tick);
+    if (!look.on)
+    {
+        return false;
+    }
+    return !campPreyCounts(true, nameAvoided(look, zone, name, name));
+}
+
 namespace
 {
 
@@ -2799,26 +2825,30 @@ static_assert(static_cast<uint8>(EMobDifficulty::EvenMatch) == static_cast<uint8
 static_assert(static_cast<uint8>(EMobDifficulty::Tough) == static_cast<uint8>(SoloCon::Tough));
 static_assert(static_cast<uint8>(EMobDifficulty::VeryTough) == static_cast<uint8>(SoloCon::VeryTough));
 
-// Unpartied, and not an attack order. Even Match and easier, and not a name that killed this bot
-// in this zone during the last half hour. A party is not asked: the caller still hunts with its own gap.
-auto unpartiedPreyOk(CCharEntity* PChar, CMobEntity* PMob, const bool ordered, const timer::time_point tick) -> bool
+// Unpartied, and not an attack order for this mob. Even Match and easier, and not a name that killed
+// this bot in this zone during the last half hour. An NM name skips the con check and keeps the book.
+// SAFE_SOLO_PICKS off returns before any of that: the pick is the one from before the gate.
+// A party is not asked: the caller still hunts with its own gap.
+auto unpartiedPreyOk(CCharEntity* PChar, CMobEntity* PMob, const bool orderedThis, const timer::time_point tick, const bool nmNamed = false) -> bool
 {
+    if (!safeSoloPicksOn())
+    {
+        return preyPickOk(false, false, false, 0, false, nmNamed);
+    }
     if (PChar == nullptr || PMob == nullptr || PChar->loc.zone == nullptr)
     {
         return false;
     }
-    if (PChar->PParty != nullptr || ordered)
+    const bool party = PChar->PParty != nullptr;
+    if (party || orderedThis)
     {
-        return true;
+        return preyPickOk(true, party, orderedThis, 0, false, nmNamed);
     }
-    const auto con = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), PMob));
-    if (!soloConAllowed(con, false, false))
-    {
-        return false;
-    }
-    const auto zone = static_cast<uint16>(PChar->getZone());
-    auto&      book = soloDeathBook();
-    return !book.avoids(PChar->id, zone, PMob->packetName, tick) && !book.avoids(PChar->id, zone, PMob->getName(), tick);
+    const auto     con   = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), PMob));
+    const auto     zone  = static_cast<uint16>(PChar->getZone());
+    const DeathLook look{ true, PChar->id, tick };
+    const bool     avoided = nameAvoided(look, zone, PMob->packetName, PMob->getName());
+    return preyPickOk(true, false, false, con, avoided, nmNamed);
 }
 
 // Nearest open mob in hunt range that no other bot is already walking to. The snapshot is the claim check.
@@ -2842,8 +2872,8 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
     const int   level   = static_cast<int>(PChar->GetMLevel());
     const bool  weak    = spelllessMelee(PChar);
     const bool  lowMage = PChar->PParty == nullptr && lowLevelMage(PChar);
-    // This pick is the unpartied starter hunt. +1 is Tough (base exp 220). Even Match is the high side.
-    const int   hiGap   = 0;
+    // This pick is the unpartied starter hunt. +1 is Tough (base exp 220). The switch stops at Even Match.
+    const int   hiGap   = crowdPickHi(weak || lowMage, safeSoloPicksOn());
     const float leeway = static_cast<float>(playerLeeway());
     // linkBeside walks the mob's party. Ask it of the nearest pick, then the next, not of every row.
     struct Candidate
@@ -2994,18 +3024,12 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
         }
     }
 
-    const int level = PChar->GetMLevel();
+    const int  level = PChar->GetMLevel();
     // A party of three or more still reaches +3. A smaller party stays at +1.
-    // An unpartied hunt stops at Even Match: +1 is Tough (base exp 220) through level 75.
-    int       toughest = 1;
-    if (PChar->PParty != nullptr && withTrusts(PChar).size() >= 3)
-    {
-        toughest = 3;
-    }
-    else if (PChar->PParty == nullptr)
-    {
-        toughest = 0;
-    }
+    // SAFE_SOLO_PICKS: an unpartied hunt stops at Even Match. +1 is Tough (base exp 220) through level 75.
+    const bool party    = PChar->PParty != nullptr;
+    const bool bigParty = party && withTrusts(PChar).size() >= 3;
+    int        toughest = huntToughest(party, bigParty, safeSoloPicksOn());
     const bool weak    = spelllessMelee(PChar);
     const bool lowMage = PChar->PParty == nullptr && lowLevelMage(PChar);
     if (weak || lowMage)
@@ -3044,8 +3068,8 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
     for (const auto& row : near)
     {
         // CheckMob is cheap. linkBeside walks the mob's party, so only a row this would take is asked.
-        // A same-level mob can still check Tough when EXP_LVL_MOD is set. An order keeps it.
-        if (!unpartiedPreyOk(PChar, row.mob, bot.orderedFocus != 0, tick))
+        // A same-level mob can still check Tough when EXP_LVL_MOD is set. An order keeps that mob only.
+        if (!unpartiedPreyOk(PChar, row.mob, orderedThisMob(bot.orderedFocus, row.mob->id), tick))
         {
             continue;
         }
@@ -4909,6 +4933,31 @@ auto clusterSpot(const CCharEntity* PLeader, const xi::ZoneId zone, const std::v
     return std::nullopt;
 }
 
+// A live mob the solo cluster may stand on. The names are copies: the list does not keep the entity.
+struct ClusterPrey
+{
+    position_t  pos{};
+    std::string packet;
+    std::string script;
+};
+
+// Same stand as the position list, after the death book drops a name. look.on false keeps every position.
+auto clusterSpot(const CCharEntity* PLeader, const xi::ZoneId zone, const std::vector<ClusterPrey>& prey, const DeathLook& look) -> std::optional<position_t>
+{
+    std::vector<position_t> spots;
+    spots.reserve(prey.size());
+    const auto zoneId = static_cast<uint16>(zone);
+    for (const auto& row : prey)
+    {
+        if (!campPreyCounts(look.on, nameAvoided(look, zoneId, row.packet, row.script)))
+        {
+            continue;
+        }
+        spots.push_back(row.pos);
+    }
+    return clusterSpot(PLeader, zone, spots);
+}
+
 // A free built spot that has live prey inside its radius, nearest to where this character enters.
 // exceptId is the spot being left, so a dry move does not pick it again.
 // dry: another spot is free and none of those have prey. The caller skips the row. All full is not dry:
@@ -6547,45 +6596,49 @@ auto freeSoloCamp(const CCharEntity* PChar, const int level, const int loGap, co
 
 auto soloGaps(const CCharEntity* PChar) -> std::pair<int, int>
 {
-    std::pair<int, int> gaps{ -3, 1 };
     if (bstSoloer(PChar))
     {
         const int  level = static_cast<int>(PChar->GetMLevel());
         const auto band  = bstCharmBand(level);
         if (freeSoloCamp(PChar, level, band.first, band.second))
         {
-            gaps = band;
+            return band;
         }
-        else
-        {
-            // No camp in the charm band. A jug can take the usual solo band; an empty one leaves solo weight at 0.
-            gaps = { -1, 2 };
-        }
+        // No camp in the charm band. A jug can take the usual solo band; an empty one leaves solo weight at 0.
+        return { -1, 2 };
     }
-    else
+    auto gaps = soloGaps(PChar != nullptr ? PChar->GetMJob() : xi::Job::NONE);
+    // Easy prey is the levels under the bot. +1 is Tough and is what killed the spell-less BLMs.
+    // A low mage's Decent Challenge is a level under it (gap -1). Even Match stays off the camp list,
+    // except at level 1, where nothing is weaker and a same-level camp is the only fight.
+    if (PChar != nullptr && PChar->PParty == nullptr && lowLevelMage(PChar))
     {
-        gaps = soloGaps(PChar != nullptr ? PChar->GetMJob() : xi::Job::NONE);
-        // Easy prey is the levels under the bot. +1 is Tough and is what killed the spell-less BLMs.
-        // A low mage's Decent Challenge is a level under it (gap -1). Even Match stays off the camp list,
-        // except at level 1, where nothing is weaker and a same-level camp is the only fight.
-        if (PChar != nullptr && PChar->PParty == nullptr && lowLevelMage(PChar))
-        {
-            const int cap = PChar->GetMLevel() <= 1 ? 0 : -1;
-            gaps.second   = std::min(gaps.second, cap);
-        }
-        else if (spelllessMelee(PChar))
-        {
-            gaps.second = std::min(gaps.second, 0);
-        }
+        const int cap = PChar->GetMLevel() <= 1 ? 0 : -1;
+        gaps.second   = std::min(gaps.second, cap);
     }
-    // +1 is Tough (base exp 220) through level 75, and +3 is still Tough (260) at level 10.
-    // An unpartied camp stops at Even Match. The low-mage cap above level 1 stays tighter.
-    // A party keeps the band this function returned before that cap.
-    if (PChar != nullptr && PChar->PParty == nullptr)
+    else if (spelllessMelee(PChar))
     {
         gaps.second = std::min(gaps.second, 0);
     }
     return gaps;
+}
+
+// soloGaps, then the Even Match cap, and only for a caller that is about to pick a mob.
+// Weights, supply, auction, grass asks, and den choice stay on soloGaps.
+auto soloPickGaps(const CCharEntity* PChar) -> std::pair<int, int>
+{
+    auto gaps = soloGaps(PChar);
+    if (PChar != nullptr)
+    {
+        gaps.second = pickingHi(gaps.second, PChar->PParty == nullptr, safeSoloPicksOn());
+    }
+    return gaps;
+}
+
+auto charmedPickHi(const CCharEntity* PChar) -> int
+{
+    const bool unpartied = PChar != nullptr && PChar->PParty == nullptr;
+    return charmedHi(unpartied, safeSoloPicksOn());
 }
 
 // The camp's own band starts at or under the bot and still reaches the solo window.
@@ -6608,7 +6661,8 @@ auto campFitsSolo(const camps::Camp& row, const int level, const int loGap, cons
 }
 
 // campMob's checks, with the solo window instead of the party's +1 to +5.
-auto soloMob(const CMobEntity* PMob, const std::string_view targets, const int level, const int loGap, const int hiGap) -> bool
+// look.on drops a name the death book refuses in zone. The default look keeps the old answer.
+auto soloMob(const CMobEntity* PMob, const std::string_view targets, const int level, const int loGap, const int hiGap, const DeathLook& look = {}, const uint16 zone = 0) -> bool
 {
     if (PMob == nullptr || PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || !PMob->isAlive() || PMob->PAI == nullptr || !PMob->PAI->IsSpawned())
     {
@@ -6616,6 +6670,10 @@ auto soloMob(const CMobEntity* PMob, const std::string_view targets, const int l
     }
     const int lv = static_cast<int>(PMob->GetMLevel());
     if (lv < level + loGap || lv > level + hiGap)
+    {
+        return false;
+    }
+    if (look.on && !campPreyCounts(true, nameAvoided(look, zone, PMob->packetName, PMob->getName())))
     {
         return false;
     }
@@ -6635,16 +6693,16 @@ auto soloPreyOf(const CCharEntity* PChar, const uint16 row) -> SoloPrey
     const bool charmed = PChar != nullptr && bstSoloer(PChar) && PChar->PPet != nullptr && PChar->PPet->isCharmed;
     if (charmed)
     {
-        // Unpartied: Even Match. +1 is Tough. A party keeps the old pet window.
-        return PChar->PParty == nullptr ? SoloPrey{ {}, -4, 0 } : SoloPrey{ {}, -4, 2 };
+        // SAFE_SOLO_PICKS: unpartied stops at Even Match. +1 is Tough. Off, and a party, keep +2.
+        return SoloPrey{ {}, -4, charmedPickHi(PChar) };
     }
-    const auto gaps    = soloGaps(PChar);
+    const auto gaps    = soloPickGaps(PChar);
     const auto targets = row < camps::kCamps.size() ? camps::kCamps[row].targets : std::string_view{};
     return { targets, gaps.first, gaps.second };
 }
 
 // The next built spot of this row that is free and has live solo prey. Empty when every other opening is dry or full.
-auto pickLiveSoloSpot(CCharEntity* PChar, const uint16 row, const uint32 exceptId, const std::string_view targets, const int loGap, const int hiGap) -> std::optional<camps::Spot>
+auto pickLiveSoloSpot(CCharEntity* PChar, const uint16 row, const uint32 exceptId, const std::string_view targets, const int loGap, const int hiGap, const DeathLook& look = {}) -> std::optional<camps::Spot>
 {
     if (PChar == nullptr || row >= camps::kCamps.size())
     {
@@ -6656,9 +6714,10 @@ auto pickLiveSoloSpot(CCharEntity* PChar, const uint16 row, const uint32 exceptI
     {
         return std::nullopt;
     }
-    const int  level = static_cast<int>(PChar->GetMLevel());
-    const auto pick  = pickLiveSpot(PChar, PZone, campSpotsForRow(row), false,
-                                   [&](CMobEntity* PMob) { return soloMob(PMob, targets, level, loGap, hiGap); }, exceptId);
+    const int    level  = static_cast<int>(PChar->GetMLevel());
+    const auto   zoneId = static_cast<uint16>(campRow.zone);
+    const auto   pick   = pickLiveSpot(PChar, PZone, campSpotsForRow(row), false,
+                                   [&](CMobEntity* PMob) { return soloMob(PMob, targets, level, loGap, hiGap, look, zoneId); }, exceptId);
     return pick.spot;
 }
 
@@ -6760,7 +6819,7 @@ struct SoloPin
     Place  place{};
 };
 
-auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const int hiGap, const uint16 except) -> std::optional<SoloPin>
+auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const int hiGap, const uint16 except, const DeathLook& look = {}) -> std::optional<SoloPin>
 {
     tickprof::Span camp(tickprof::Part::Camp);
     struct Cand
@@ -6797,8 +6856,9 @@ auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const in
             {
                 continue;
             }
+            const auto zoneId = static_cast<uint16>(zone);
             const auto pick = pickLiveSpot(PChar, PZone, built, false, [&](CMobEntity* PMob)
-                                           { return soloMob(PMob, row.targets, level, loGap, hiGap); });
+                                           { return soloMob(PMob, row.targets, level, loGap, hiGap, look, zoneId); });
             if (pick.dry)
             {
                 continue;
@@ -6810,22 +6870,24 @@ auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const in
             }
         }
         // No built spots, or every one is full: stand on the live cluster, and stay out of a party's camp.
+        // The death book is on this list too, so a name that killed this bot is not a place to stand.
         if (!stood)
         {
             if (partiesCamping(zone, PChar->id) > 0)
             {
                 continue;
             }
-            std::vector<position_t> live;
+            const auto zoneId = static_cast<uint16>(zone);
+            std::vector<ClusterPrey> live;
             snapshotLive(PZone,
                 [&](CMobEntity* PMob)
                 {
-                    if (soloMob(PMob, row.targets, level, loGap, hiGap))
+                    if (PMob != nullptr && soloMob(PMob, row.targets, level, loGap, hiGap, look, zoneId))
                     {
-                        live.push_back(PMob->loc.p);
+                        live.push_back(ClusterPrey{ PMob->loc.p, PMob->packetName, PMob->getName() });
                     }
                 });
-            stood = clusterSpot(PChar, zone, live);
+            stood = clusterSpot(PChar, zone, live, look);
         }
         if (!stood)
         {
@@ -7552,7 +7614,7 @@ auto grassKillable(const FarmSpawn& spot, const int hi) -> bool
     return static_cast<int>(spot.minLevel) <= hi && static_cast<int>(spot.maxLevel) <= hi + 3;
 }
 
-auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, const int loGap, const int hiGap) -> std::optional<Place>
+auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, const int loGap, const int hiGap, const DeathLook& look = {}) -> std::optional<Place>
 {
     tickprof::Span spot(tickprof::Part::Spot);
     const int lo = level + loGap;
@@ -7564,6 +7626,11 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
         const bool normal  = !spawn.nm && spawnFits(spawn, lo, hi) && fieldZone(spawn.zone);
         const bool notable = spawn.nm && nmLevelOk(level, spawn) && fieldZone(spawn.zone);
         if (!normal && !notable)
+        {
+            continue;
+        }
+        // A name that killed this bot in this zone is not a farm spot. The level window is unchanged.
+        if (look.on && !campPreyCounts(true, nameAvoided(look, static_cast<uint16>(spawn.zone), spawn.name, spawn.name)))
         {
             continue;
         }
@@ -8101,14 +8168,16 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
     }
     bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 25));
     const int  level   = static_cast<int>(PChar->GetMLevel());
-    auto       gaps    = soloGaps(PChar);
+    auto       gaps    = soloPickGaps(PChar);
     // The camp is Decent Challenge through Even Match (bstCharmBand: gap at or under the bot).
-    // Once something is charmed, an unpartied hunt is level -4 through Even Match. A party keeps +2.
+    // Once something is charmed, SAFE_SOLO_PICKS stops an unpartied hunt at Even Match. Off, and a party, keep +2.
     const bool charmed = bstSoloer(PChar) && PChar->PPet != nullptr && PChar->PPet->isCharmed;
     if (charmed)
     {
-        gaps = PChar->PParty == nullptr ? std::pair<int, int>{ -4, 0 } : std::pair<int, int>{ -4, 2 };
+        gaps = { -4, charmedPickHi(PChar) };
     }
+    const auto look   = deathLook(PChar, tick);
+    const auto zoneId = PChar->loc.zone != nullptr ? static_cast<uint16>(PChar->getZone()) : static_cast<uint16>(0);
     const auto targets = charmed ? std::string_view{} : camps::kCamps[bot.activityCamp].targets;
     const auto box    = bot.campSpotId != 0 ? campSpotById(bot.campSpotId) : std::nullopt;
     // A spot left over from another zone is not this hunt. Measure from where the bot stands.
@@ -8131,11 +8200,11 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
                 return;
             }
             const float away2 = distanceSquared(origin, PMob->loc.p);
-            if (away2 > hunt2 || skipMob(PChar, PMob) || preySkipped(PChar->id, PMob->id, tick) || !soloMob(PMob, targets, level, gaps.first, gaps.second))
+            if (away2 > hunt2 || skipMob(PChar, PMob) || preySkipped(PChar->id, PMob->id, tick) || !soloMob(PMob, targets, level, gaps.first, gaps.second, look, zoneId))
             {
                 return;
             }
-            if (!unpartiedPreyOk(PChar, PMob, bot.orderedFocus != 0, tick))
+            if (!unpartiedPreyOk(PChar, PMob, orderedThisMob(bot.orderedFocus, PMob->id), tick))
             {
                 return;
             }
@@ -8909,7 +8978,7 @@ void runBlue(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 25));
     const int   level = static_cast<int>(PChar->GetMLevel());
-    const auto  gaps  = soloGaps(PChar);
+    const auto  gaps  = soloPickGaps(PChar);
     const int   lo    = std::max(1, level + gaps.first);
     const int   hi    = level + gaps.second;
     const float hunt2 = kHuntRange * kHuntRange;
@@ -8932,7 +9001,7 @@ void runBlue(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                      {
                          return;
                      }
-                     if (!unpartiedPreyOk(PChar, PMob, bot.orderedFocus != 0, tick))
+                     if (!unpartiedPreyOk(PChar, PMob, orderedThisMob(bot.orderedFocus, PMob->id), tick))
                      {
                          return;
                      }
@@ -9182,7 +9251,7 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 bot.campSpotNext = 0;
             }
         }
-        else if (const auto prey = soloPreyOf(PChar, bot.activityCamp); const auto other = pickLiveSoloSpot(PChar, bot.activityCamp, bot.campSpotId, prey.targets, prey.lo, prey.hi))
+        else if (const auto prey = soloPreyOf(PChar, bot.activityCamp); const auto other = pickLiveSoloSpot(PChar, bot.activityCamp, bot.campSpotId, prey.targets, prey.lo, prey.hi, deathLook(PChar, tick)))
         {
             bot.campSpotNext = other->id;
             bot.activitySpot = Place{ static_cast<xi::ZoneId>(other->zone), other->center };
@@ -9231,7 +9300,7 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         }
         if (look && bot.preyDrySince != timer::time_point{} && tick - bot.preyDrySince >= kSpotDry)
         {
-            if (const auto prey = soloPreyOf(PChar, bot.activityCamp); const auto next = pickLiveSoloSpot(PChar, bot.activityCamp, bot.campSpotId, prey.targets, prey.lo, prey.hi))
+            if (const auto prey = soloPreyOf(PChar, bot.activityCamp); const auto next = pickLiveSoloSpot(PChar, bot.activityCamp, bot.campSpotId, prey.targets, prey.lo, prey.hi, deathLook(PChar, tick)))
             {
                 bot.campSpotNext = next->id;
                 bot.activitySpot = Place{ static_cast<xi::ZoneId>(next->zone), next->center };
@@ -9261,25 +9330,27 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     bot.activityMove = tick + kPreyMove;
     const int  level   = static_cast<int>(PChar->GetMLevel());
-    auto       gaps    = soloGaps(PChar);
+    auto       gaps    = soloPickGaps(PChar);
     const bool charmed = bstSoloer(PChar) && PChar->PPet != nullptr && PChar->PPet->isCharmed;
     if (charmed)
     {
-        gaps = PChar->PParty == nullptr ? std::pair<int, int>{ -4, 0 } : std::pair<int, int>{ -4, 2 };
+        gaps = { -4, charmedPickHi(PChar) };
     }
+    const auto deaths = deathLook(PChar, tick);
     if (auto* PZone = PChar->loc.zone)
     {
-        std::vector<position_t> spots;
+        std::vector<ClusterPrey> spots;
         const auto targets = charmed ? std::string_view{} : camps::kCamps[bot.activityCamp].targets;
+        const auto zoneId  = static_cast<uint16>(PChar->getZone());
         snapshotLive(PZone,
             [&](CMobEntity* PMob)
             {
-                if (soloMob(PMob, targets, level, gaps.first, gaps.second))
+                if (PMob != nullptr && soloMob(PMob, targets, level, gaps.first, gaps.second, deaths, zoneId))
                 {
-                    spots.push_back(PMob->loc.p);
+                    spots.push_back(ClusterPrey{ PMob->loc.p, PMob->packetName, PMob->getName() });
                 }
             });
-        if (const auto stood = clusterSpot(PChar, PChar->getZone(), spots))
+        if (const auto stood = clusterSpot(PChar, PChar->getZone(), spots, deaths))
         {
             bot.activitySpot = Place{ PChar->getZone(), *stood };
             bot.preyDrySince = tick;
@@ -9293,7 +9364,7 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         wander(bot, packets, PChar, tick);
         return;
     }
-    if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, bot.activityCamp))
+    if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, bot.activityCamp, deaths))
     {
         if (!soloOutsideGather(bot, PChar, camp->place.zone))
         {
@@ -9362,6 +9433,8 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 25));
     const int  level = static_cast<int>(PChar->GetMLevel());
+    // The same window startFarm, canFarmItem, and the grass start used. Capping it here
+    // walks the bot to a Tough spawn and then stops the trip as "no mob".
     const auto gaps  = soloGaps(PChar);
     const int  lo    = level + gaps.first;
     const int  hi    = level + gaps.second;
@@ -9444,7 +9517,10 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
             {
                 return;
             }
-            if (!unpartiedPreyOk(PChar, PMob, bot.orderedFocus != 0, tick))
+            // The level window already accepted this mob, including a +1 that checks Tough.
+            // The con gate is not applied again. The death book still is: passing the skip
+            // the way an NM name does refuses a book name and allows the rest.
+            if (!unpartiedPreyOk(PChar, PMob, orderedThisMob(bot.orderedFocus, PMob->id), tick, true))
             {
                 return;
             }
@@ -9470,6 +9546,11 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     for (const auto& spawn : farmSpawns(bot.farmItem))
     {
         if (spawn.zone != PChar->getZone() || !fits(spawn))
+        {
+            continue;
+        }
+        // The live pick already refuses this name. Do not walk the camp over to it.
+        if (farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, tick))
         {
             continue;
         }
@@ -9623,7 +9704,7 @@ auto startSolo(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
     const auto soloBelow = soloBelowLevel();
     if (soloBelow == 0 || static_cast<uint32>(level) >= soloBelow)
     {
-        if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF))
+        if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF, deathLook(PChar, tick)))
         {
             if (!soloOutsideGather(bot, PChar, camp->place.zone))
             {
@@ -9703,7 +9784,7 @@ auto startFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
         {
             continue;
         }
-        const auto place = pickFarmPlace(PChar, item, level, gaps.first, gaps.second);
+        const auto place = pickFarmPlace(PChar, item, level, gaps.first, gaps.second, deathLook(PChar, tick));
         if (!place)
         {
             continue;
@@ -9795,7 +9876,7 @@ auto startSeeking(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
         }
         const int  level = static_cast<int>(PChar->GetMLevel());
         const auto gaps  = soloGaps(PChar);
-        if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF))
+        if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF, deathLook(PChar, tick)))
         {
             if (!soloOutsideGather(bot, PChar, camp->place.zone))
             {
@@ -11276,10 +11357,16 @@ auto startGausebitFarm(Bot& bot, CCharEntity* PChar, const uint8 goal, const tim
     std::vector<position_t> positions;
     for (const auto& spawn : farmSpawns(kGausebitWildgrass))
     {
-        if (grassKillable(spawn, hi))
+        if (!grassKillable(spawn, hi))
         {
-            positions.push_back(spawn.pos);
+            continue;
         }
+        // The high side stays soloGaps. A fly that killed this bot is not a place to stand.
+        if (farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, tick))
+        {
+            continue;
+        }
+        positions.push_back(spawn.pos);
     }
     if (positions.empty())
     {
@@ -12445,6 +12532,11 @@ auto canFarmItem(CCharEntity* PChar, const uint16 itemId) -> bool
         }
         if ((spawn.nm && nmLevelOk(level, spawn)) || (!spawn.nm && spawnFits(spawn, lo, hi)))
         {
+            // The level window is soloGaps. A name in the death book is not a farm, so supply can use another source.
+            if (farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, timer::now()))
+            {
+                continue;
+            }
             return true;
         }
     }
@@ -12530,7 +12622,7 @@ auto farmSupplyZone(CCharEntity* PChar, const uint16 itemId) -> std::optional<xi
     }
     const int  level = static_cast<int>(PChar->GetMLevel());
     const auto gaps  = soloGaps(PChar);
-    const auto place = pickFarmPlace(PChar, itemId, level, gaps.first, gaps.second);
+    const auto place = pickFarmPlace(PChar, itemId, level, gaps.first, gaps.second, deathLook(PChar, timer::now()));
     if (!place)
     {
         return std::nullopt;
@@ -18039,13 +18131,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (!bot.deathNoted)
             {
                 bot.deathNoted = true;
+                // SAFE_SOLO_PICKS off does neither: the focus stays, and the book is not written.
                 // Before noteSoloDeath clears the fight, so the name is still there when the log is off.
-                rememberKilledBy(bot, PChar, tick);
+                const bool safe     = safeSoloPicksOn();
+                const bool party    = PChar->PParty != nullptr;
+                const bool charmAsk = bot.bstAskedUntil != timer::time_point{} && tick < bot.bstAskedUntil;
+                if (rememberDeath(safe, party))
+                {
+                    rememberKilledBy(bot, PChar, tick);
+                }
                 // Death leaves focusTarget set, and the next tick walks back onto that mob and logs a pick.
                 // A party, an attack order, a charm ask, a call for help, a mission, or an hourglass keeps it.
-                const bool charmAsk = bot.bstAskedUntil != timer::time_point{} && tick < bot.bstAskedUntil;
-                if (PChar->PParty == nullptr && bot.orderedFocus == 0 && bot.helpMob == 0 && !charmAsk && !bot.mission.has_value() &&
-                    !bot.hourglass.has_value())
+                if (clearHuntFocus(safe, party, bot.orderedFocus != 0, bot.helpMob != 0, charmAsk, bot.mission.has_value(), bot.hourglass.has_value()))
                 {
                     bot.focusTarget = 0;
                 }

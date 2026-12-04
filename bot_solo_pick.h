@@ -1,6 +1,7 @@
 //
 // Who an unpartied bot may choose to attack, and the mobs it will not pick again
-// right after one of them killed it. No server types: tests/solo_pick_test.cc
+// right after one of them killed it. SAFE_SOLO_PICKS off: each function that takes
+// `safe` returns the answer from before that gate. No server types: tests/solo_pick_test.cc
 // compiles this on its own. The hunt applies it; a party pull does not.
 //
 
@@ -43,6 +44,103 @@ inline auto soloConAllowed(const std::uint8_t con, const bool party, const bool 
         return true;
     }
     return con <= static_cast<std::uint8_t>(SoloCon::EvenMatch);
+}
+
+// SAFE_SOLO_PICKS off is the old answer for every function below. The switch lives in settings;
+// these functions only see the bool, so the header test can lock the off path.
+
+// crowdPick's high side. Off: +1, or 0 when the caller already treats the mob as weak.
+// On: 0. This pick is only the unpartied starter hunt.
+inline auto crowdPickHi(const bool weakOrLowMage, const bool safe) -> int
+{
+    if (!safe)
+    {
+        return weakOrLowMage ? 0 : 1;
+    }
+    return 0;
+}
+
+// huntTarget's high side before the spell-less and low-mage force to 0.
+// Off: +3 for a party of three or more, otherwise +1, including an unpartied bot.
+// On: +3 for that large party, +1 for a smaller party, 0 unpartied.
+inline auto huntToughest(const bool party, const bool bigParty, const bool safe) -> int
+{
+    if (party && bigParty)
+    {
+        return 3;
+    }
+    if (!party && safe)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+// The Even Match cap for a caller that is about to pick a mob. soloGaps does not use this.
+// Off, or a party: the high side it was given. On and unpartied: stop at 0.
+// A high side that is already negative (a low mage above level 1) stays tighter.
+inline auto pickingHi(const int hi, const bool unpartied, const bool safe) -> int
+{
+    if (safe && unpartied)
+    {
+        return std::min(hi, 0);
+    }
+    return hi;
+}
+
+// A charmed pet's high side. Off: +2. On: 0 when the bot is unpartied, +2 in a party.
+inline auto charmedHi(const bool unpartied, const bool safe) -> int
+{
+    if (safe && unpartied)
+    {
+        return 0;
+    }
+    return 2;
+}
+
+// An attack order counts only when it names this mob. Focus 0 is not an order,
+// and a pending order for a different mob does not open the gate.
+inline auto orderedThisMob(const std::uint32_t orderedFocus, const std::uint32_t mobId) -> bool
+{
+    return mobId != 0 && orderedFocus == mobId;
+}
+
+// The pick gate. Off: every mob is allowed, which is the path before this gate existed.
+// On: a party, or an order for this mob, is allowed. An NM name skips the con check
+// and still loses to the death book. Anything else stops at Even Match, and a death-book name is refused.
+inline auto preyPickOk(const bool safe, const bool party, const bool orderedThis, const std::uint8_t con, const bool avoided, const bool nmNamed) -> bool
+{
+    if (!safe || party || orderedThis)
+    {
+        return true;
+    }
+    if (avoided)
+    {
+        return false;
+    }
+    if (nmNamed)
+    {
+        return true;
+    }
+    return soloConAllowed(con, false, false);
+}
+
+// Camp and spot lists. Off: a death-book name still counts as prey. On: it does not.
+inline auto campPreyCounts(const bool safe, const bool avoided) -> bool
+{
+    return !safe || !avoided;
+}
+
+// A plain unpartied death clears the hunt focus only while the switch is on.
+inline auto clearHuntFocus(const bool safe, const bool party, const bool ordered, const bool help, const bool charmAsk, const bool mission, const bool hourglass) -> bool
+{
+    return safe && !party && !ordered && !help && !charmAsk && !mission && !hourglass;
+}
+
+// The death book is written only while the switch is on, and never for a party.
+inline auto rememberDeath(const bool safe, const bool party) -> bool
+{
+    return safe && !party;
 }
 
 // How long a death keeps that mob's name out of this bot's picks in that zone.
@@ -153,6 +251,25 @@ inline auto soloDeathBook() -> SoloDeaths&
 {
     static SoloDeaths book;
     return book;
+}
+
+// Camp and spot choice. on is false when the switch is off or the bot is in a party,
+// and then the name check does not read the book.
+struct DeathLook
+{
+    bool                                  on{ false };
+    std::uint32_t                         bot{ 0 };
+    std::chrono::steady_clock::time_point tick{};
+};
+
+inline auto nameAvoided(const DeathLook& look, const std::uint16_t zone, const std::string_view packet, const std::string_view script) -> bool
+{
+    if (!look.on || look.bot == 0)
+    {
+        return false;
+    }
+    const auto& book = soloDeathBook();
+    return book.avoids(look.bot, zone, packet, look.tick) || book.avoids(look.bot, zone, script, look.tick);
 }
 
 } // namespace bots
