@@ -339,6 +339,28 @@ struct Walk
     position_t              farLeg{};    // the last point of the leg handed to PathThrough
     bool                    farLegOn{};
     timer::time_point       farPlanAt{}; // zero: not planned (or the plan waited on the path budget)
+    bool                    farStarted{}; // S415 R3: a leg of this route was handed to PathThrough (else a fresh plan: index 0)
+    uint8                   farPlans{};   // S415 R3: finished far plans on farLine / farHop (capped, None/Partial final)
+    timer::time_point       farRetryAt{}; // S415 R3: a plan that waited on the path budget goes on no sooner than this
+    // S415 R3: a far plan whose next search waited on the path budget. The searches already paid for are kept
+    // and the plan goes on from the next one, so a waiting plan never pays twice for the same search.
+    struct FarPending
+    {
+        bool                    on{};
+        uint32                  line{};
+        std::size_t             hop{};
+        timer::time_point       since{};
+        position_t              aim{};
+        position_t              from{};
+        std::vector<position_t> fwd;
+        std::vector<position_t> rev;
+        bool                    fwdDone{};
+        bool                    fwdOk{};
+        bool                    fwdPartial{};
+        bool                    revDone{};
+        bool                    revOk{};
+        bool                    revPartial{};
+    } farPend;
     bool                    rejudging{}; // a far None is being judged again near the line (logged when it answers)
     float                   progressDist{};
     position_t              progressPos{}; // where the stall clock last saw the bot moving
@@ -917,6 +939,10 @@ void resetHop(Walk& walk, const HopClear clear)
         walk.farHop    = static_cast<std::size_t>(-1);
         walk.farLegOn  = false;
         walk.farPlanAt = {};
+        walk.farStarted = false;
+        walk.farPlans   = 0;
+        walk.farRetryAt = {};
+        walk.farPend    = {};
         walk.rejudging = false;
     }
     if (clear.search)
@@ -6461,7 +6487,10 @@ auto partyStallRetry(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint
 // moveToward(origin): a far PathAround that the navmesh search answers with a partial path into a dead end,
 // re-asked every second, so many bots stood at the same spot until the 60 s clock failed the walk.
 constexpr auto        kFarReplan = std::chrono::seconds(10);
-constexpr float       kFarResume = 30.0f; // farther than this from every route point left: plan again
+constexpr auto        kFarRetry  = std::chrono::seconds(1);  // a plan that waited on the path budget goes on after this
+constexpr float       kFarResume = 30.0f; // farther than this (flat) from every route segment left: plan again
+constexpr float       kFarResumeDy = 5.0f; // ...or than this above / below it (another floor of a switchback)
+constexpr int         kFarMaxPlans = 6;    // far plans per hop; the 60 s clock fails a walk that makes no progress
 constexpr std::size_t kFarLeg    = 48;    // CPathFind::AddPoints keeps 50 points
 
 enum class FarPath : uint8
@@ -6499,92 +6528,140 @@ auto farPath(NavMesh* mesh, const position_t& from, const position_t& to, std::v
     return FarPath::Ok;
 }
 
+// The far aim: the mesh point nearest the origin within the 40-yalm cross (flat), at ANY height (S415 R3: no floor
+// limit; lineMeshPoint keeps kMeshGap for the stand, but a far plan only needs a poly findPath can end on). The
+// cross still uses the real origin. None: the origin itself.
+auto farAimPoint(CZone* zone, const position_t& origin) -> MeshPick
+{
+    return asMeshPick(snapToMesh(zone, origin, MeshSnapOpt{
+        .maxFlat = kLineRange,
+        .flat    = true,
+        .limitY  = false,
+    }));
+}
+
+enum class FarPlan : uint8
+{
+    Done,
+    Wait, // a search or a snap waited on the path budget: the plan goes on next time, nothing is paid twice
+    Fail, // no navmesh
+};
+
 // The forward search, then (partial) the search from the line back to the bot, then (both partial) one joining
-// their ends. Aimed at the mesh point nearest the origin (any height, within the 40-yalm cross), else the origin.
-// False: the budget or the snap waited; nothing was planned and the caller asks again next tick.
-auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex, const timer::time_point tick) -> bool
+// their ends. Aimed at farAimPoint, else the origin. S415 R3: the searches already made are kept on the Walk
+// (farPend) while a later one waits on the budget, and the plan goes on from there after kFarRetry.
+auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex, const timer::time_point tick) -> FarPlan
 {
     auto* mesh = PChar->loc.zone != nullptr ? PChar->loc.zone->navMesh() : nullptr;
     if (mesh == nullptr)
     {
-        return false;
+        walk.farPend = {};
+        return FarPlan::Fail;
     }
-    position_t aim  = hop.origin;
-    const auto snap = lineMeshPoint(PChar->loc.zone, hop.origin);
-    if (snap.take == MeshTake::Later)
+    auto&      pend = walk.farPend;
+    const auto wait = [&]() -> FarPlan
     {
-        return false;
+        walk.farRetryAt = tick + kFarRetry;
+        return FarPlan::Wait;
+    };
+    if (pend.on && (pend.line != lineIndex || pend.hop != walk.at || tick - pend.since >= kFarReplan))
+    {
+        pend = {};
     }
-    if (snap.take == MeshTake::Point)
+    if (!pend.on)
     {
-        aim = snap.point;
-    }
-    // findPath wants both ends on a poly (2.5 yalms). A bot standing just off the mesh (a zone-in spot) starts from
-    // the nearest mesh point, the same fallback CPathFind's builder uses.
-    position_t from = PChar->loc.p;
-    if (!mesh->validPosition(from))
-    {
-        const auto near = navClosest(mesh, from);
-        if (near.later)
+        position_t aim  = hop.origin;
+        const auto snap = farAimPoint(PChar->loc.zone, hop.origin);
+        if (snap.take == MeshTake::Later)
         {
-            return false;
+            return wait();
         }
-        if (near.point)
+        if (snap.take == MeshTake::Point)
         {
-            from = *near.point;
+            aim = snap.point;
         }
+        // findPath wants both ends on a poly (2.5 yalms). A bot standing just off the mesh (a zone-in spot) starts
+        // from the nearest mesh point, the same fallback CPathFind's builder uses.
+        position_t from = PChar->loc.p;
+        if (!mesh->validPosition(from))
+        {
+            const auto near = navClosest(mesh, from);
+            if (near.later)
+            {
+                return wait();
+            }
+            if (near.point)
+            {
+                from = *near.point;
+            }
+        }
+        pend.on    = true;
+        pend.line  = lineIndex;
+        pend.hop   = walk.at;
+        pend.since = tick;
+        pend.aim   = aim;
+        pend.from  = from;
     }
-    std::vector<position_t> fwd;
-    std::vector<position_t> rev;
+    if (!pend.fwdDone)
+    {
+        const auto fwdTry = farPath(mesh, pend.from, pend.aim, pend.fwd, pend.fwdPartial);
+        if (fwdTry == FarPath::Later)
+        {
+            return wait();
+        }
+        pend.fwdDone = true;
+        pend.fwdOk   = fwdTry == FarPath::Ok;
+    }
     std::vector<position_t> mid;
-    bool                    fwdPartial = false;
-    bool                    revPartial = false;
+    bool                    midOk      = false;
     bool                    midPartial = false;
-    const auto              fwdTry     = farPath(mesh, from, aim, fwd, fwdPartial);
-    if (fwdTry == FarPath::Later)
+    if (!pend.fwdOk || pend.fwdPartial)
     {
-        return false;
-    }
-    const bool fwdOk = fwdTry == FarPath::Ok;
-    bool       revOk = false;
-    bool       midOk = false;
-    if (!fwdOk || fwdPartial)
-    {
-        const auto revTry = farPath(mesh, aim, from, rev, revPartial);
-        if (revTry == FarPath::Later)
+        if (!pend.revDone)
         {
-            return false;
+            const auto revTry = farPath(mesh, pend.aim, pend.from, pend.rev, pend.revPartial);
+            if (revTry == FarPath::Later)
+            {
+                return wait();
+            }
+            pend.revDone = true;
+            pend.revOk   = revTry == FarPath::Ok;
         }
-        revOk = revTry == FarPath::Ok;
-        if (fwdOk && revOk && revPartial)
+        if (pend.fwdOk && pend.revOk && pend.revPartial)
         {
-            const auto midTry = farPath(mesh, fwd.back(), rev.back(), mid, midPartial);
+            const auto midTry = farPath(mesh, pend.fwd.back(), pend.rev.back(), mid, midPartial);
             if (midTry == FarPath::Later)
             {
-                return false;
+                return wait();
             }
             midOk = midTry == FarPath::Ok;
         }
     }
-    walk.farLine   = lineIndex;
-    walk.farHop    = walk.at;
-    walk.farPlanAt = tick;
-    walk.farNext   = 0;
-    walk.farLegOn  = false;
-    walk.farKind   = farRouteKind(fwdOk, fwdPartial, revOk, revPartial, midOk, midPartial);
-    walk.farRoute  = farRoutePoints(walk.farKind, fwd, mid, rev, aim);
+    const bool samePlace = walk.farLine == lineIndex && walk.farHop == walk.at;
+    walk.farPlans   = static_cast<uint8>((samePlace ? walk.farPlans : 0) + 1);
+    walk.farLine    = lineIndex;
+    walk.farHop     = walk.at;
+    walk.farPlanAt  = tick;
+    walk.farNext    = 0;
+    walk.farLegOn   = false;
+    walk.farStarted = false;
+    walk.farKind    = farRouteKind(pend.fwdOk, pend.fwdPartial, pend.revOk, pend.revPartial, midOk, midPartial);
+    walk.farRoute   = farRoutePoints(walk.farKind, pend.fwd, mid, pend.rev, pend.aim);
+    pend            = {};
     // One line per bot, line and kind. A full forward route is the normal case and stays quiet.
     if (walk.farKind != FarRoute::Full && routeNoted(PChar->id, 'f', lineIndex * 8u + static_cast<uint32>(walk.farKind)))
     {
         ShowInfoFmt("bots: {} far route to zone line {} ({}): {} ({} points) from {:.1f},{:.1f},{:.1f} flat {:.1f}", PChar->getName(), hop.tag, walk.tripWhat,
                     farRouteLabel(walk.farKind), walk.farRoute.size(), PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z, distance(PChar->loc.p, hop.origin, true));
     }
-    return true;
+    return FarPlan::Done;
 }
 
-// Walk the planned route in legs of up to kFarLeg points (PathThrough). A fight, a pause or the end of a leg
-// picks up at the route point nearest the bot. Planned again every kFarReplan when the route is used up or the
-// bot is off it; between plans (or while a plan waits on the budget) the old walk at the origin runs.
+// Walk the planned route in legs of up to kFarLeg points (PathThrough). A fresh route starts at its first point
+// (findPath drops the start, so that point can be far off); a fight, a pause or the end of a leg picks up on the
+// route segment nearest the bot (bot_stall.h farRouteResume: kFarResume flat, kFarResumeDy height). Planned again
+// (farPlanAgain) at most every kFarReplan and kFarMaxPlans times per hop, never after a None or Partial plan: then,
+// and between plans or while a plan waits on the budget, the old walk at the origin runs with no far search.
 void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex, const timer::time_point tick)
 {
     if (PChar == nullptr || PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr)
@@ -6592,7 +6669,8 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
         return;
     }
     auto&      path    = *PChar->PAI->PathFind;
-    const bool planned = walk.farLine == lineIndex && walk.farHop == walk.at && walk.farPlanAt != timer::time_point{};
+    const bool here    = walk.farLine == lineIndex && walk.farHop == walk.at;
+    const bool planned = here && walk.farPlanAt != timer::time_point{};
     if (planned && walk.farLegOn && path.IsFollowingPath() && distance(path.GetDestination(), walk.farLeg) < 1.0f)
     {
         followStep(PChar, tick);
@@ -6600,11 +6678,11 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
     }
     const auto resume = [&]() -> bool
     {
-        if (walk.farRoute.empty() || distance(PChar->loc.p, walk.farRoute.back(), true) <= 2.0f)
+        if (!farRouteWalked(walk.farKind) || walk.farRoute.empty() || distance(PChar->loc.p, walk.farRoute.back(), true) <= 2.0f)
         {
             return false;
         }
-        const auto at = farRouteResume(walk.farRoute, walk.farNext, PChar->loc.p, kFarResume);
+        const auto at = farRouteResume(walk.farRoute, walk.farNext, PChar->loc.p, kFarResume, kFarResumeDy, !walk.farStarted);
         if (at < 0)
         {
             return false;
@@ -6614,9 +6692,10 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
         {
             leg.push_back(pathpoint_t{ walk.farRoute[i], {}, false });
         }
-        walk.farNext  = static_cast<std::size_t>(at);
-        walk.farLeg   = leg.back().position;
-        walk.farLegOn = true;
+        walk.farNext    = static_cast<std::size_t>(at);
+        walk.farLeg     = leg.back().position;
+        walk.farLegOn   = true;
+        walk.farStarted = true;
         path.PathThrough(std::move(leg), PATHFLAG_RUN);
         followStep(PChar, tick);
         return true;
@@ -6625,9 +6704,11 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
     {
         return;
     }
-    if (!planned || tick - walk.farPlanAt >= kFarReplan)
+    const bool pending = walk.farPend.on && walk.farPend.line == lineIndex && walk.farPend.hop == walk.at;
+    const bool due     = !planned || tick - walk.farPlanAt >= kFarReplan;
+    if (tick >= walk.farRetryAt && (pending || farPlanAgain(planned, walk.farKind, here ? walk.farPlans : 0, kFarMaxPlans, due)))
     {
-        if (planFarRoute(walk, PChar, hop, lineIndex, tick) && resume())
+        if (planFarRoute(walk, PChar, hop, lineIndex, tick) == FarPlan::Done && resume())
         {
             return;
         }

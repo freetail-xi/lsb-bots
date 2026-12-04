@@ -12512,6 +12512,12 @@ auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId, MissionFarmLook* l
         {
             continue;
         }
+        // S415 R3: once a pick is held, only a dropper in the bot's own zone can replace it, so another zone's
+        // dropper is not looked at (no linkBeside / higherAggroAt zone scan for a row that can never win).
+        if (best != nullptr && spawn.zone != here)
+        {
+            continue;
+        }
         // SAFE_SOLO_PICKS, unpartied: Even Match or easier, the engage line's con. A dropper above that is
         // named once in look->tooHard so the leg can say why it gives up. Not capped: nothing is read here.
         if (capped)

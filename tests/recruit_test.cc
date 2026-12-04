@@ -238,13 +238,46 @@ auto main() -> int
         check(bots::farRoutePoints(FarRoute::Joined, fwd, mid, rev, goal) == joined, "joined: forward, middle, reverse backwards, goal");
 
         const std::vector<P> route{ { 0, 0, 0 }, { 10, 0, 0 }, { 20, 0, 0 }, { 30, 0, 0 } };
-        check(bots::farRouteResume(route, 0, P{ 0, 0, 1 }, 30.0f) == 0, "beside the first point: that point");
-        check(bots::farRouteResume(route, 0, P{ 14, 0, 1 }, 30.0f) == 2, "between 1 and 2, nearer 2's side: on to 2");
-        check(bots::farRouteResume(route, 0, P{ 11, 0, 0 }, 30.0f) == 2, "just past 1: on to 2");
-        check(bots::farRouteResume(route, 0, P{ 9, 0, 0 }, 30.0f) == 1, "short of 1: to 1");
-        check(bots::farRouteResume(route, 2, P{ 0, 0, 0 }, 30.0f) == 2, "never behind the current leg");
-        check(bots::farRouteResume(route, 0, P{ 15, 0, 80 }, 30.0f) == -1, "off the route: plan again");
-        check(bots::farRouteResume(route, 0, P{ 31, 0, 0 }, 30.0f) == 3, "at the end: the last point");
+        const auto resume = [&](const std::vector<P>& r, const std::size_t from, const P at, const bool fresh = false)
+        {
+            return bots::farRouteResume(r, from, at, 30.0f, 5.0f, fresh);
+        };
+        check(resume(route, 0, P{ 0, 0, 1 }) == 0, "beside the first point: that point");
+        check(resume(route, 0, P{ 14, 0, 1 }) == 2, "on segment 1-2: on to 2");
+        check(resume(route, 0, P{ 11, 0, 0 }) == 2, "just past 1: on to 2");
+        check(resume(route, 0, P{ 9, 0, 0 }) == 1, "short of 1: to 1");
+        check(resume(route, 2, P{ 0, 0, 0 }) == 2, "never behind the current leg");
+        check(resume(route, 0, P{ 15, 0, 80 }) == -1, "off the route: plan again");
+        check(resume(route, 0, P{ 31, 0, 0 }) == 3, "at the end: the last point");
+        check(resume(route, 4, P{ 31, 0, 0 }) == -1, "past the route's end: plan again");
+
+        // R3 finding 1: a fresh plan starts at its first point however far it is (findPath drops the start).
+        const std::vector<P> far{ { 80, 0, 0 }, { 300, 0, 0 }, { 520, 0, 0 } };
+        check(resume(far, 0, P{ 0, 0, 0 }, true) == 0, "fresh: the first point, no radius check");
+        check(resume(far, 0, P{ 0, 0, 0 }) == -1, "not fresh, 80 yalms off: plan again");
+        // ...and a long straight stretch: the bot is 150 yalms from every corner but on the segment.
+        check(resume(far, 0, P{ 150, 0, 4 }) == 1, "middle of a long segment: on to its end");
+        check(resume(far, 1, P{ 410, 0, 10 }) == 2, "middle of the next long segment: on to its end");
+
+        // R3 finding 4: a later loop of a switchback overhead is not a pick; ties keep the earlier segment.
+        const std::vector<P> ramp{ { 0, 0, 0 }, { 20, 0, 0 }, { 20, 5, 10 }, { 0, 10, 10 }, { 0, 15, 0 } };
+        check(resume(ramp, 0, P{ 5, 0, 1 }) == 1, "bottom loop: on along the bottom");
+        check(resume(ramp, 0, P{ 5, 15, 1 }) == 4, "top loop (15 up): its own segment, not the bottom");
+        check(resume(ramp, 0, P{ 5, 10, 9 }) == 3, "middle floor: the segment at its height");
+        const std::vector<P> twin{ { 0, 0, 0 }, { 10, 0, 0 }, { 10, 0, 10 }, { 0, 0, 10 } };
+        check(resume(twin, 0, P{ 5, 0, 5 }) == 1, "equal distance to two segments: the earlier one");
+        check(resume(std::vector<P>{ { 0, 0, 0 } }, 0, P{ 1, 0, 0 }) == 0, "a one-point route: that point");
+        check(resume(std::vector<P>{ { 0, 0, 0 } }, 0, P{ 1, 9, 0 }) == -1, "a one-point route on another floor: plan again");
+
+        // R3 findings 3 and 5: None / Partial plans are final for the hop; walked routes re-plan when due, capped.
+        check(bots::farPlanAgain(false, FarRoute::None, 0, 6, true), "no plan yet: plan");
+        check(!bots::farPlanAgain(true, FarRoute::None, 1, 6, true), "none: never again on this hop");
+        check(!bots::farPlanAgain(true, FarRoute::Partial, 1, 6, true), "partial: never again on this hop");
+        check(bots::farPlanAgain(true, FarRoute::Joined, 1, 6, true), "joined, off the route, due: plan again");
+        check(!bots::farPlanAgain(true, FarRoute::Full, 1, 6, false), "full, not due: wait");
+        check(!bots::farPlanAgain(true, FarRoute::Reverse, 6, 6, true), "cap reached: no more plans");
+        check(!bots::farPlanAgain(false, FarRoute::None, 6, 6, true), "cap reached, even unplanned");
+        check(bots::farRouteWalked(FarRoute::Reverse) && !bots::farRouteWalked(FarRoute::Partial) && !bots::farRouteWalked(FarRoute::None), "walked kinds");
     }
 
     if (gFailed != 0)

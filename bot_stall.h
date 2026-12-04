@@ -3,6 +3,7 @@
 // When a party walk's 60s no-progress clock is running.
 // No server types: tests/recruit_test.cc compiles this header alone.
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -240,37 +241,75 @@ auto farRoutePoints(const FarRoute kind, const std::vector<Pos>& fwd, const std:
     return out;
 }
 
-// Where a walker on the route picks up again (after a fight, a pause, or the end of one leg): the point nearest
-// the bot at or after `from`, or the one after it once the bot is already closer to the next point than that
-// point is (it is on the segment between them). -1: nothing within maxYalms (flat), so plan again.
-template <typename Pos>
-auto farRouteResume(const std::vector<Pos>& route, const std::size_t from, const Pos& at, const float maxYalms) -> long
+// S415 R3. Only a route that reaches the line is walked. Partial (the forward dead end) and None are the old
+// walk at the origin, with no far search on top.
+inline constexpr auto farRouteWalked(const FarRoute kind) -> bool
 {
-    const auto flat2 = [](const Pos& a, const Pos& b) -> float
+    return kind == FarRoute::Full || kind == FarRoute::Reverse || kind == FarRoute::Joined;
+}
+
+// S415 R3. Whether the far walk may spend a new plan (up to three far searches). planned: a plan exists for this
+// line and hop. A None or Partial plan is final for the hop (the old walk takes over, no searches every 10 s);
+// a walked route is planned again only when due (kFarReplan) and at most maxPlans times per hop.
+inline auto farPlanAgain(const bool planned, const FarRoute kind, const int plans, const int maxPlans, const bool due) -> bool
+{
+    if (plans >= maxPlans)
     {
-        const float dx = a.x - b.x;
-        const float dz = a.z - b.z;
-        return dx * dx + dz * dz;
-    };
-    long  best  = -1;
-    float bestD = maxYalms * maxYalms;
-    for (std::size_t i = from; i < route.size(); ++i)
-    {
-        const float d = flat2(route[i], at);
-        if (d <= bestD)
-        {
-            bestD = d;
-            best  = static_cast<long>(i);
-        }
+        return false;
     }
-    if (best < 0)
+    if (!planned)
+    {
+        return true;
+    }
+    return farRouteWalked(kind) && due;
+}
+
+// Where a walker on the route picks up (S415 R3). fresh: the route was just planned from where the bot stands and
+// no leg was walked yet, so it starts at `from` with no radius check (findPath drops the start point, so the first
+// corner can be hundreds of yalms off in an open field). Otherwise: the route SEGMENT nearest the bot at or after
+// `from`, measured flat to the closest point on the segment, which must be within maxYalms flat and maxDy in
+// height (the segment's height there; a later loop of a switchback overhead is not a pick). The walker goes on to
+// the segment's end point, or to its start when the closest point is the start itself. Ties (strict <) stay on the
+// earlier segment. -1: nothing in reach, so plan again.
+template <typename Pos>
+auto farRouteResume(const std::vector<Pos>& route, const std::size_t from, const Pos& at, const float maxYalms, const float maxDy, const bool fresh) -> long
+{
+    if (from >= route.size())
     {
         return -1;
     }
-    const auto next = static_cast<std::size_t>(best) + 1;
-    if (next < route.size() && flat2(at, route[next]) < flat2(route[static_cast<std::size_t>(best)], route[next]))
+    if (fresh)
     {
-        return static_cast<long>(next);
+        return static_cast<long>(from);
+    }
+    long  best     = -1;
+    float bestD    = maxYalms * maxYalms;
+    const auto try_ = [&](const std::size_t target, const float px, const float py, const float pz)
+    {
+        if (std::fabs(py - at.y) > maxDy)
+        {
+            return;
+        }
+        const float dx = px - at.x;
+        const float dz = pz - at.z;
+        const float d  = dx * dx + dz * dz;
+        if (d < bestD || (best < 0 && d <= bestD))
+        {
+            bestD = d;
+            best  = static_cast<long>(target);
+        }
+    };
+    try_(from, route[from].x, route[from].y, route[from].z);
+    for (std::size_t i = from; i + 1 < route.size(); ++i)
+    {
+        const auto& a   = route[i];
+        const auto& b   = route[i + 1];
+        const float sx  = b.x - a.x;
+        const float sz  = b.z - a.z;
+        const float len = sx * sx + sz * sz;
+        float       t   = len > 0.0f ? ((at.x - a.x) * sx + (at.z - a.z) * sz) / len : 0.0f;
+        t               = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+        try_(t > 0.0f ? i + 1 : i, a.x + t * sx, a.y + t * (b.y - a.y), a.z + t * sz);
     }
     return best;
 }
