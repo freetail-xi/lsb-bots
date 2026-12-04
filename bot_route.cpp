@@ -6644,9 +6644,16 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
     walk.farPlanAt  = tick;
     walk.farNext    = 0;
     walk.farLegOn   = false;
-    walk.farStarted = false;
     walk.farKind    = farRouteKind(pend.fwdOk, pend.fwdPartial, pend.revOk, pend.revPartial, midOk, midPartial);
     walk.farRoute   = farRoutePoints(walk.farKind, pend.fwd, mid, pend.rev, pend.aim);
+    // The plan's start is route point 0, so the first stretch (start -> first corner) is a real segment to resume on.
+    // A plan that waited on the budget finishes after the bot has moved on: then resume on the nearest segment
+    // instead of the fresh start, which would run it in a straight line from where it is now.
+    if (!walk.farRoute.empty())
+    {
+        walk.farRoute.insert(walk.farRoute.begin(), pend.from);
+    }
+    walk.farStarted = distance(PChar->loc.p, pend.from, true) > 3.0f;
     pend            = {};
     // One line per bot, line and kind. A full forward route is the normal case and stays quiet.
     if (walk.farKind != FarRoute::Full && routeNoted(PChar->id, 'f', lineIndex * 8u + static_cast<uint32>(walk.farKind)))
