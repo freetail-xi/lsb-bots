@@ -620,6 +620,108 @@ void testPartyAndLogin()
     check(none.id == 0, "login leaves a level the table does not cover");
 }
 
+void testFixR2()
+{
+    using bots::presence::ArmResult;
+    // R2-1: a row tagged for a cohort whose switch is off is a pool bot (the same rule as botCohort), so the
+    // login placement, the tally, the facts and the arm all treat it alike. With the switch on it is a cohort bot.
+    check(bots::presence::entryCohort(4, false, true, true, true, false) == 0, "R2-1 harem tag with HAREM off is a pool bot");
+    check(bots::presence::entryCohort(1, true, true, false, true, true) == 0, "R2-1 key tag with KEY_BOTS off is a pool bot");
+    check(bots::presence::entryCohort(4, false, false, false, false, true) == 4, "R2-1 harem tag with HAREM on is cohort 4");
+    check(bots::presence::entryCohort(1, true, false, true, false, false) == 1, "R2-1 key tag with KEY_BOTS on is cohort 1");
+    check(bots::presence::entryCohort(2, false, false, true, true, true) == 0 && bots::presence::entryCohort(3, false, true, true, false, true) == 0,
+          "R2-1 Yamato / Famiglia tags with their switch off are pool bots");
+    check(bots::presence::entryCohort(0, false, true, true, true, true) == 0, "R2-1 untagged row is a pool bot");
+    // Effective cohort 0 -> fact.cohort false -> eligible, and the tally counts the same bot once it is there.
+    auto tagged = botAt(9, 5, 0, 230);
+    tagged.cohort = bots::presence::entryCohort(4, false, true, true, true, false) != 0;
+    auto taggedIn = shortWest();
+    taggedIn.bots = &tagged;
+    taggedIn.botN = 1;
+    check(bots::presence::plan(taggedIn).size() == 1, "R2-1 switched-off cohort bot is planned like any pool bot");
+
+    // R2-2: every built spot in the zone is taken (a zone-wide refusal). The zone closes for the check; the next
+    // bot is not tried there, no bot is held, and the other short zone still gets its sends.
+    std::vector<bots::presence::BotFact> pool;
+    for (uint32_t id = 1; id <= 20; ++id)
+    {
+        pool.push_back(botAt(id, 5, 0, 230));
+    }
+    bots::presence::ZoneHave two[] = { { 100, 0, 0, false, false }, { 101, 3, 0, false, false } };
+    bots::presence::PlanIn in;
+    in.enabled = true;
+    in.have    = two;
+    in.haveN   = 2;
+    in.bots    = pool.data();
+    in.botN    = pool.size();
+    int westTries = 0;
+    int eastTries = 0;
+    const auto sent = bots::presence::planSends(in,
+                                                [&](const bots::presence::Assign& row)
+                                                {
+                                                    if (row.zone == 100)
+                                                    {
+                                                        ++westTries;
+                                                        return ArmResult::Zone;
+                                                    }
+                                                    ++eastTries;
+                                                    return ArmResult::Sent;
+                                                });
+    bool allEast = !sent.empty();
+    for (const auto& row : sent)
+    {
+        allEast = allEast && row.zone == 101;
+    }
+    check(westTries == 1, "R2-2 a full zone is tried once per check", std::to_string(westTries));
+    check(allEast && sent.size() == 3 && eastTries == 3, "R2-2 a full zone does not starve the other short zone",
+          std::to_string(sent.size()) + " sent, " + std::to_string(eastTries) + " east tries");
+    check(pool[0].held == 0, "R2-2 a zone-wide refusal holds no bot");
+
+    // A per-bot refusal still re-plans with the next bot in the same zone.
+    bots::presence::ZoneHave west{ 100, 5, 0, false, false };
+    in.have  = &west;
+    in.haveN = 1;
+    std::vector<uint32_t> tried;
+    const auto perBot = bots::presence::planSends(in,
+                                                  [&](const bots::presence::Assign& row)
+                                                  {
+                                                      tried.push_back(row.id);
+                                                      return row.id == 1 ? ArmResult::Bot : ArmResult::Sent;
+                                                  });
+    check(perBot.size() == 1 && perBot[0].id == 2 && tried.size() == 2, "R2-2 a per-bot refusal re-plans with the next bot");
+
+    // A party seed refused zone-wide (no place to stand) shuts the zone; a solo refusal leaves the party seed.
+    bots::presence::ZoneHave dunes{ 103, 3, 0, false, false };
+    bots::presence::closeZone(dunes, false);
+    check(dunes.claimRefused && !dunes.shut && !bots::presence::zoneClosed(dunes, true) && bots::presence::zoneClosed(dunes, false),
+          "R2-2 a full solo zone still takes a party seed");
+    bots::presence::closeZone(dunes, true);
+    check(dunes.shut && bots::presence::zoneClosed(dunes, true), "R2-2 a zone with no stand is shut");
+    bots::presence::ZoneHave shutWest{ 100, 0, 0, false, false, true };
+    auto shutIn = in;
+    shutIn.have  = &shutWest;
+    shutIn.haveN = 1;
+    check(bots::presence::plan(shutIn).empty(), "R2-2 a shut zone is not planned");
+    check(bots::presence::armResult(false) == ArmResult::Bot && bots::presence::armResult(true) == ArmResult::Sent, "R2-2 bool arm is per bot");
+
+    // R2-3: the 30-minute stop short of the destination holds that bot for that zone. Arrived, or no fill: no hold.
+    check(bots::presence::holdOnTimeStop(100, 230), "R2-3 timed out on the way is held");
+    check(!bots::presence::holdOnTimeStop(100, 100), "R2-3 timed out in the zone is not held");
+    check(!bots::presence::holdOnTimeStop(0, 230), "R2-3 no presence walk, no hold");
+
+    // R2-4: the cold budget is spent only when the on-foot search runs. A closed trip is refused first, for free.
+    int  budget   = 1;
+    int  searches = 0;
+    auto search   = [&] { ++searches; return true; };
+    check(bots::presence::routeGate(false, true, budget, search) == bots::presence::RouteGate::Refused && budget == 1 && searches == 0,
+          "R2-4 hop-held route spends no cold budget");
+    check(bots::presence::routeGate(false, false, budget, search) == bots::presence::RouteGate::Go && budget == 0 && searches == 1,
+          "R2-4 uncached search spends one");
+    check(bots::presence::routeGate(false, false, budget, search) == bots::presence::RouteGate::Cold && searches == 1, "R2-4 spent budget is Cold");
+    check(bots::presence::routeGate(true, false, budget, search) == bots::presence::RouteGate::Go && searches == 2, "R2-4 cached search needs no budget");
+    check(bots::presence::routeGate(true, false, budget, [] { return false; }) == bots::presence::RouteGate::Refused, "R2-4 over the hop cap is refused");
+}
+
 } // namespace
 
 int main()
@@ -635,6 +737,7 @@ int main()
     testPostAndSwitch();
     testArmOrder();
     testCoolingAndCold();
+    testFixR2();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

@@ -7,6 +7,7 @@
 
 #include "bots.h"
 #include "bot_route.h"
+#include "bot_presence.h"
 
 #include "map/lua/lua_base_entity.h"
 
@@ -2609,7 +2610,9 @@ class BotModule : public CPPModule
             const bool homeHere = !bots::splitMode() || bots::zoneLocal(bots::homeZone(chosen.charId));
             const bool campRoll = !camps.empty() && xirand::GetRandomNumber<uint32>(100) < campChance;
             // CAMP_CHANCE only. A home on another map still uses the camp list below.
-            if (campRoll && bots::zonePresenceOn())
+            // A cohort bot (its switch on) is never a presence fill, so it is not placed as one.
+            if (campRoll && bots::zonePresenceOn() &&
+                bots::presence::entryCohort(chosen.cohort, chosen.keyBot, bots::jpBotsOn(), bots::keyBotsOn(), bots::windyBotsOn(), bots::haremOn()) == 0)
             {
                 const auto nation = chosen.nation < 3 ? chosen.nation : charNation(chosen.charId);
                 const auto picked = bots::presenceLogin(chosen.level, nation, chosen.charId, online_);

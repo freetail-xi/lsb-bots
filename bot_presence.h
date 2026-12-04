@@ -391,6 +391,7 @@ inline auto floorTable(const std::string_view overrideText = {}) -> std::vector<
 // Hunters already in the zone, plus anyone the caller is counting as already sent.
 // claimRefused: a camp claim or a party already camping the zone. Solos are not sent there.
 // remote: split mode hosts this zone on another map. It is not planned (it would always look short).
+// shut: a send there was refused for the whole zone this check (no place to stand). Not planned at all.
 struct ZoneHave
 {
     uint16_t zone{};
@@ -398,7 +399,64 @@ struct ZoneHave
     int      parties{};
     bool     claimRefused{};
     bool     remote{};
+    bool     shut{};
 };
+
+// The cohort a pool row logs in as, the same rule botCohort applies to the flags login copies from the row
+// (jpBot = cohort 2, keyBot, windyBot = cohort 3, haremBot = cohort 4). A switch that is off makes the row a pool bot.
+inline auto entryCohort(const uint8_t cohort, const bool keyBot, const bool jpOn, const bool keyOn, const bool windyOn, const bool haremOn) -> uint8_t
+{
+    if (jpOn && cohort == 2)
+    {
+        return 2;
+    }
+    if (keyOn && keyBot)
+    {
+        return 1;
+    }
+    if (windyOn && cohort == 3)
+    {
+        return 3;
+    }
+    if (haremOn && cohort == 4)
+    {
+        return 4;
+    }
+    return 0;
+}
+
+// A presence walk whose 30-minute solo ran out before it reached its zone. Held like a failed walk.
+inline auto holdOnTimeStop(const uint16_t presenceZone, const uint16_t here) -> bool
+{
+    return presenceZone != 0 && here != presenceZone;
+}
+
+enum class RouteGate : uint8_t
+{
+    Go,
+    Refused,
+    Cold,
+};
+
+// The live route check before a walk. A closed trip (hopHeld) is refused before any search, so it costs no
+// budget. An uncached on-foot search needs one unit of the check's budget; only then does withinCap() run.
+template <class WithinCap>
+auto routeGate(const bool cached, const bool hopHeld, int& budget, WithinCap&& withinCap) -> RouteGate
+{
+    if (hopHeld)
+    {
+        return RouteGate::Refused;
+    }
+    if (!cached)
+    {
+        if (budget <= 0)
+        {
+            return RouteGate::Cold;
+        }
+        --budget;
+    }
+    return withinCap() ? RouteGate::Go : RouteGate::Refused;
+}
 
 // One online bot, as the check saw it. The server fills this. The tests set the flags directly.
 struct BotFact
@@ -599,7 +657,7 @@ inline auto plan(const PlanIn& in) -> std::vector<Assign>
     for (std::size_t i = 0; i < floors.size(); ++i)
     {
         const auto [have, known] = findHave(in, floors[i].zone);
-        if (!known || have.remote)
+        if (!known || have.remote || have.shut)
         {
             continue;
         }
@@ -704,9 +762,49 @@ inline auto plan(const PlanIn& in) -> std::vector<Assign>
     return out;
 }
 
+// What arming one row did. Bot: this bot can't go there (route, its own claim, cold search); the bot is
+// held for that zone for the rest of the call. Zone: nobody can go there now (every built spot taken, a party
+// camping, no place to stand); the zone is closed for that kind of send for the rest of the call, no bot held.
+enum class ArmResult : uint8_t
+{
+    Sent,
+    Bot,
+    Zone,
+};
+
+inline auto armResult(const bool sent) -> ArmResult
+{
+    return sent ? ArmResult::Sent : ArmResult::Bot;
+}
+
+inline auto armResult(const ArmResult result) -> ArmResult
+{
+    return result;
+}
+
+// A zone-wide refusal. A solo refusal closes the zone to solos (a party seed may still stand there);
+// a party refusal had no place to stand at all, so the zone is shut.
+inline void closeZone(ZoneHave& zone, const bool party)
+{
+    if (party)
+    {
+        zone.shut = true;
+    }
+    else
+    {
+        zone.claimRefused = true;
+    }
+}
+
+inline auto zoneClosed(const ZoneHave& zone, const bool party) -> bool
+{
+    return zone.shut || zone.remote || (!party && zone.claimRefused);
+}
+
 // plan, then arm each row. A refused row marks that bot and zone (BotFact::held) for the rest of this call and
 // the plan runs again with the sends still left, so one unsendable bot does not spend the zone's slot.
-// arm(row) returns true when the bot was sent. Returns the rows that were sent.
+// A zone-wide refusal (ArmResult::Zone) closes the zone instead, so the next bots are not tried there.
+// arm(row) returns bool (true: sent, false: Bot) or ArmResult. Returns the rows that were sent.
 template <class Arm>
 auto planSends(PlanIn in, Arm&& arm) -> std::vector<Assign>
 {
@@ -757,7 +855,24 @@ auto planSends(PlanIn in, Arm&& arm) -> std::vector<Assign>
             {
                 continue;
             }
-            if (arm(row))
+            ZoneHave* zoneRow = nullptr;
+            for (auto& zone : have)
+            {
+                if (zone.zone == row.zone)
+                {
+                    zoneRow = &zone;
+                    break;
+                }
+            }
+            // An earlier row of this plan closed the zone. Re-plan without arming this bot there.
+            if (zoneRow != nullptr && zoneClosed(*zoneRow, row.party))
+            {
+                --attempts;
+                refused = true;
+                continue;
+            }
+            const auto result = armResult(arm(row));
+            if (result == ArmResult::Sent)
             {
                 sent.push_back(row);
                 fact->post = Post::Other;
@@ -775,6 +890,11 @@ auto planSends(PlanIn in, Arm&& arm) -> std::vector<Assign>
                         }
                     }
                 }
+            }
+            else if (result == ArmResult::Zone && zoneRow != nullptr)
+            {
+                closeZone(*zoneRow, row.party);
+                refused = true;
             }
             else
             {
