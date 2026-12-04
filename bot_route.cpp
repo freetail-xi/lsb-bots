@@ -27,6 +27,7 @@
 #include "bots.h"
 
 #include "bot_route.h"
+#include "bot_path_share.h"
 #include "bot_stall.h"
 
 #include "common/earth_time.h"
@@ -347,6 +348,10 @@ struct Walk
     uint8                   farChain{};      // links taken on farLine / farHop
     float                   farChainEnd{};   // the current link's end, flat to the aim
     float                   farChainBarAt{}; // the bar the current link beat
+    // S415 R5: the plain walk to the line (no far route) keeps following the path its last query gave, instead of
+    // asking the far search again every second while it still has a path in hand.
+    bool                    farPlainOn{};
+    position_t              farPlainDest{};
     // S415 R3: a far plan whose next search waited on the path budget. The searches already paid for are kept
     // and the plan goes on from the next one, so a waiting plan never pays twice for the same search.
     struct FarPending
@@ -420,9 +425,58 @@ struct CityStuck
     timer::time_point at{};    // the last one; an old stuck does not count toward the pair
 };
 std::map<uint32, CityStuck>       gCityStuck;
-timer::time_point                 gSlotTick{};
-uint32                            gPlans{};
-timer::time_point                 gPlanUntil{};
+// S415 R5: the planner's own per-tick search time (bot_path_share.h PlanWindow), not a wall-clock window.
+pathshare::PlanWindow             gPlanWindow;
+timer::time_point                 gPlanOpen{}; // start of the resume() slice running now; zero when none
+// S415 R5: the far zone-line plans' own slice (bot_path_share.h FarSlice).
+pathshare::FarSlice               gFarSlice;
+// S415 R5: route searches refused a plan slot, one per bot per tick ("planner waited" on the minute line).
+uint64                            gWaitedTick{};
+std::set<uint32>                  gWaitedBots;
+int64                             gMinuteWaited{};
+
+auto tickKey(const timer::time_point tick) -> uint64
+{
+    return static_cast<uint64>(tick.time_since_epoch().count());
+}
+
+auto tickMs(const timer::time_point tick) -> int64
+{
+    return static_cast<int64>(std::chrono::duration_cast<std::chrono::milliseconds>(tick.time_since_epoch()).count());
+}
+
+auto planLimitNs() -> int64
+{
+    return static_cast<int64>(movePlanMs()) * 1000000;
+}
+
+auto planOpenNs() -> int64
+{
+    if (gPlanOpen == timer::time_point{})
+    {
+        return 0;
+    }
+    return static_cast<int64>(std::chrono::duration_cast<std::chrono::nanoseconds>(timer::now() - gPlanOpen).count());
+}
+
+// The planner's MOVE_PLAN_MS for this tick is used up, counting the slice in progress.
+auto planOver() -> bool
+{
+    return gPlanWindow.over(planOpenNs(), planLimitNs());
+}
+
+void notePlannerWait(const uint32 id, const timer::time_point tick)
+{
+    if (gWaitedTick != tickKey(tick))
+    {
+        gWaitedTick = tickKey(tick);
+        gWaitedBots.clear();
+    }
+    if (gWaitedBots.insert(id).second)
+    {
+        ++gMinuteWaited;
+    }
+}
 
 enum class Cross : uint8
 {
@@ -727,14 +781,9 @@ auto rideLeft(const CCharEntity* PChar) -> float
 // The 8-plan / 2 ms cap still applies.
 auto takePlanSlot(const timer::time_point tick, const bool required = false) -> bool
 {
-    const auto now = timer::now();
-    if (gSlotTick != tick)
-    {
-        gSlotTick   = tick;
-        gPlans      = 0;
-        gPlanUntil  = now + std::chrono::milliseconds(movePlanMs());
-    }
-    if (gPlans >= movePlansPerTick() || now >= gPlanUntil)
+    // S415 R5: the 2 ms is the planner's own search time this tick (gPlanWindow), so another bot's think between
+    // two plans (a far zone-line search above all) no longer closes it.
+    if (!gPlanWindow.room(tickKey(tick), static_cast<int>(movePlansPerTick()), planLimitNs()))
     {
         return false;
     }
@@ -753,19 +802,14 @@ auto takePlanSlot(const timer::time_point tick, const bool required = false) -> 
         }
         requiredTick = tick;
     }
-    ++gPlans;
+    ++gPlanWindow.plans;
     return true;
 }
 
 // True when this tick can still start a search. Does not take the slot; resume() does.
 auto planRoom(const timer::time_point tick, const bool required = false) -> bool
 {
-    const auto now = timer::now();
-    if (gSlotTick != tick)
-    {
-        return required || pathbudget::allow();
-    }
-    if (gPlans >= movePlansPerTick() || now >= gPlanUntil)
+    if (!gPlanWindow.room(tickKey(tick), static_cast<int>(movePlansPerTick()), planLimitNs()))
     {
         return false;
     }
@@ -952,6 +996,7 @@ void resetHop(Walk& walk, const HopClear clear)
         walk.farChain   = 0;
         walk.farChainEnd   = 0.0f;
         walk.farChainBarAt = 0.0f;
+        walk.farPlainOn    = false;
         walk.rejudging = false;
     }
     if (clear.search)
@@ -1343,10 +1388,27 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     const bool required = realFollow(walk);
     if (!takePlanSlot(tick, required))
     {
+        notePlannerWait(PChar != nullptr ? PChar->id : 0, tick);
         return PlanResult::Pending;
     }
     // Only the meet's "search queue" / "route search" wait line reads this. The slot is unchanged.
     walk.meetServed = true;
+    // S415 R5: this slice's own time is the planner's MOVE_PLAN_MS (gPlanWindow), added on every return.
+    struct PlanOpen
+    {
+        PlanOpen()
+        {
+            gPlanOpen = timer::now();
+        }
+        ~PlanOpen()
+        {
+            gPlanWindow.spentNs += planOpenNs();
+            gPlanOpen = {};
+        }
+        PlanOpen(const PlanOpen&)        = delete;
+        auto operator=(const PlanOpen&) = delete;
+    };
+    [[maybe_unused]] PlanOpen planOpen;
 
     // This search's wall time counts toward PATH_BUDGET_MS. Off: the charge does not read the clock.
     [[maybe_unused]] pathbudget::RouteCharge routeSpent;
@@ -1380,7 +1442,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
 
     while (steps < kExpandPerPlan && walk.search)
     {
-        if (timer::now() >= gPlanUntil || (!required && pathbudget::over()))
+        if (planOver() || (!required && pathbudget::over()))
         {
             return PlanResult::Pending;
         }
@@ -1456,7 +1518,7 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
 
         if (zone >= MAX_ZONEID || gLoaded.size() != MAX_ZONEID || gLoaded[zone] == 0)
         {
-            if (loads >= kFilesPerPlan || timer::now() >= gPlanUntil || (!required && pathbudget::over()))
+            if (loads >= kFilesPerPlan || planOver() || (!required && pathbudget::over()))
             {
                 return PlanResult::Pending;
             }
@@ -6515,10 +6577,14 @@ enum class FarPath : uint8
 {
     Ok,
     Miss,
-    Later, // the path budget is spent: plan on a later tick
+    Later, // the far slice did not grant a search this tick: ask again next tick (the paid searches are kept)
 };
 
-auto farPath(NavMesh* mesh, const position_t& from, const position_t& to, std::vector<position_t>& out, bool& partial) -> FarPath
+// S415 R5: every far search asks the far slice (bot_path_share.h FarSlice: 1 per tick, 2 per second, round robin by
+// bot, lowest priority). A granted search runs under pathbudget::FarScope, so its time stays out of the shared
+// budget and the planner's window. continuing: the plan already paid a search (forward), so it goes first in line.
+auto farPath(NavMesh* mesh, const position_t& from, const position_t& to, std::vector<position_t>& out, bool& partial, const uint32 id,
+             const timer::time_point tick, const bool continuing) -> FarPath
 {
     out.clear();
     partial = false;
@@ -6526,11 +6592,12 @@ auto farPath(NavMesh* mesh, const position_t& from, const position_t& to, std::v
     {
         return FarPath::Miss;
     }
-    if (!pathbudget::allow())
+    if (gFarSlice.ask(id, tickKey(tick), tickMs(tick), continuing, !pathbudget::over()) != pathshare::FarAsk::Run)
     {
         return FarPath::Later;
     }
-    pathbudget::Charge charge;
+    pathbudget::FarScope farScope;
+    pathbudget::Charge   charge;
     tickprof::Span     span(tickprof::Part::Path);
     const auto         found = mesh->findPath(from, to, 0.0f, AvoidLinks{ false });
     if (!found || found->points.empty())
@@ -6582,6 +6649,12 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
         walk.farRetryAt = tick + kFarRetry;
         return FarPlan::Wait;
     };
+    // S415 R5: the far slice said not yet. Ask again next tick to keep the place in its queue (an ask is free).
+    const auto queued = [&]() -> FarPlan
+    {
+        return FarPlan::Wait;
+    };
+    const uint32 id = PChar->id;
     if (pend.on && (pend.line != lineIndex || pend.hop != walk.at || tick - pend.since >= kFarReplan))
     {
         pend = {};
@@ -6622,10 +6695,10 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
     }
     if (!pend.fwdDone)
     {
-        const auto fwdTry = farPath(mesh, pend.from, pend.aim, pend.fwd, pend.fwdPartial);
+        const auto fwdTry = farPath(mesh, pend.from, pend.aim, pend.fwd, pend.fwdPartial, id, tick, false);
         if (fwdTry == FarPath::Later)
         {
-            return wait();
+            return queued();
         }
         pend.fwdDone = true;
         pend.fwdOk   = fwdTry == FarPath::Ok;
@@ -6637,20 +6710,20 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
     {
         if (!pend.revDone)
         {
-            const auto revTry = farPath(mesh, pend.aim, pend.from, pend.rev, pend.revPartial);
+            const auto revTry = farPath(mesh, pend.aim, pend.from, pend.rev, pend.revPartial, id, tick, true);
             if (revTry == FarPath::Later)
             {
-                return wait();
+                return queued();
             }
             pend.revDone = true;
             pend.revOk   = revTry == FarPath::Ok;
         }
         if (pend.fwdOk && pend.revOk && pend.revPartial)
         {
-            const auto midTry = farPath(mesh, pend.fwd.back(), pend.rev.back(), mid, midPartial);
+            const auto midTry = farPath(mesh, pend.fwd.back(), pend.rev.back(), mid, midPartial, id, tick, true);
             if (midTry == FarPath::Later)
             {
-                return wait();
+                return queued();
             }
             midOk = midTry == FarPath::Ok;
         }
@@ -6773,7 +6846,19 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
         }
     }
     walk.farLegOn = false;
-    moveToward(PChar, hop.origin, kLineRange, tick);
+    // S415 R5: the plain walk follows the path its last query gave to that path's end. moveToward re-asked the far
+    // search every second (its destination, a partial end, is never within reach of the line), on top of the plans.
+    if (walk.farPlainOn && path.IsFollowingPath() && distance(path.GetDestination(), walk.farPlainDest) < 1.0f)
+    {
+        followStep(PChar, tick);
+        return;
+    }
+    walk.farPlainOn = false;
+    if (moveToward(PChar, hop.origin, kLineRange, tick).queried && path.IsFollowingPath())
+    {
+        walk.farPlainOn   = true;
+        walk.farPlainDest = path.GetDestination();
+    }
 }
 
 } // namespace
@@ -7451,6 +7536,26 @@ auto routeMeetServed(const uint32 charId) -> bool
     return it != gWalks.end() && it->second.used && it->second.meetServed;
 }
 
+auto takePathShareMinute() -> PathShareMinute
+{
+    PathShareMinute out;
+    out.plannerWaited = gMinuteWaited;
+    gMinuteWaited     = 0;
+    const auto far    = gFarSlice.takeMinute();
+    out.farRun        = far.run;
+    out.farDeferred   = far.deferred;
+    out.farWaiting    = static_cast<int64>(gFarSlice.waiting());
+    // The meet's "search queue": a party walk whose search has never had a plan slot.
+    for (const auto& [id, walk] : gWalks)
+    {
+        if (walk.used && walk.search != nullptr && !walk.meetServed && walk.tripWhat == "party")
+        {
+            ++out.meetQueue;
+        }
+    }
+    return out;
+}
+
 auto routeNamed(const uint32 charId, const std::string_view what) -> bool
 {
     const auto it = gWalks.find(charId);
@@ -8058,6 +8163,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             }
             if (!planRoom(tick, realFollow(walk)))
             {
+                notePlannerWait(PChar->id, tick);
                 stand(PChar);
                 return RouteMove::Moving;
             }

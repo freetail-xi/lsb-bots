@@ -9,6 +9,7 @@
 #include "bot_recruit.h"
 #include "bot_route.h"
 #include "bot_presence.h"
+#include "bot_path_share.h"
 
 #include "map/lua/lua_base_entity.h"
 
@@ -1416,6 +1417,12 @@ class BotModule : public CPPModule
                     {
                         ShowInfoFmt("bots: path budget: {} queries, {} deferred", budget.queries, budget.deferred);
                     }
+                    // S415 R5: how the route planner, the far zone-line slice and the meet's search queue fared.
+                    {
+                        const auto share = bots::takePathShareMinute();
+                        ShowInfoFmt("bots: path budget: planner waited {}, far searches {} (deferred {}), meet queue {}", share.plannerWaited,
+                                    share.farRun, share.farDeferred, share.meetQueue);
+                    }
                     bots::reportPrepareRuns();
                     bots::townMinuteLine();
                     module.tickReported_ = timer::now();
@@ -1841,7 +1848,7 @@ class BotModule : public CPPModule
             quietDrain(PChar);
         };
         // PATH_BUDGET_MS on: bots in a real player's zone run first, so their navmesh queries
-        // spend the budget before away bots. Off: botOrder is the order online_ already had.
+        // spend the budget before away bots. Off: every bot is in the rotated order below.
         // The loop does not add or erase online_, so these indexes stay valid.
         const bool pathFirst = bots::pathbudget::on;
         std::vector<std::size_t> botOrder;
@@ -1861,11 +1868,19 @@ class BotModule : public CPPModule
                 }
             }
         }
-        for (std::size_t i = 0; i < online_.size(); ++i)
+        // S415 R5: the rest start at a point that moves every tick (bot_path_share.h rotatedStart). In login order every
+        // tick, the same early bots took the plan slots and the shared budget first, and a late login's route plan
+        // ("search queue", a presence walk) could wait behind them for good.
         {
-            if (!pathFirst || !inPlayerZone(online_[i]))
+            const std::size_t count = online_.size();
+            const std::size_t start = bots::pathshare::rotatedStart(count, orderTurn_++);
+            for (std::size_t k = 0; k < count; ++k)
             {
-                botOrder.push_back(i);
+                const std::size_t i = (start + k) % count;
+                if (!pathFirst || !inPlayerZone(online_[i]))
+                {
+                    botOrder.push_back(i);
+                }
             }
         }
         int loginPreparesLeft = kLoginPrepareBudget;
@@ -5556,6 +5571,7 @@ class BotModule : public CPPModule
     std::size_t                   playAt_{}; // next online bot whose playtime is written, one per tick
     timer::duration               tickTotal_{};
     timer::duration               tickWorst_{};
+    uint64                        orderTurn_{}; // S415 R5: moves the start of the away bots' order every tick
     timer::time_point             tickReported_{};
     bool                          enabled_{ false };
     Scheduler*                    scheduler_{ nullptr };

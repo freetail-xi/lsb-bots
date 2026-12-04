@@ -791,6 +791,10 @@ inline std::set<uint32>                           deferredBots;
 // Line-of-sight rays a close straight step may still cast after the shared budget is spent.
 inline constexpr int                              kStraightRays = 8;
 inline int                                        straightLeft = 0;
+// S415 R5: set while a far zone-line search granted by its own slice runs (bot_path_share.h FarSlice).
+// Its time goes to farNs, not to spentNs: the far plans can never use the planner's or the meet's share.
+inline int                                        farDepth = 0;
+inline int64                                      farNs    = 0;
 
 inline void begin()
 {
@@ -816,7 +820,7 @@ inline auto openElapsed() -> int64
 // True once this tick has spent the budget, including a route search still in progress.
 inline auto over() -> bool
 {
-    if (!on)
+    if (!on || farDepth > 0)
     {
         return false;
     }
@@ -903,7 +907,11 @@ struct Charge
             return;
         }
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
-        if (on)
+        if (farDepth > 0)
+        {
+            farNs += ns;
+        }
+        else if (on)
         {
             spentNs += ns;
             ++minuteQueries;
@@ -946,6 +954,21 @@ struct RouteCharge
 
     RouteCharge(const RouteCharge&)         = delete;
     auto operator=(const RouteCharge&) = delete;
+};
+
+// S415 R5: one far search the far slice granted. Inside it allow() is true and Charge goes to farNs.
+struct FarScope
+{
+    FarScope()
+    {
+        ++farDepth;
+    }
+    ~FarScope()
+    {
+        --farDepth;
+    }
+    FarScope(const FarScope&)         = delete;
+    auto operator=(const FarScope&) = delete;
 };
 
 struct Minute
@@ -3738,6 +3761,18 @@ auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's desti
 auto routeNamed(uint32 charId, std::string_view what) -> bool; // that walk's caller name, when one is in progress
 auto routeSearching(uint32 charId) -> bool;                     // a route search is still running for that walk
 auto routeMeetServed(uint32 charId) -> bool;                    // that search has had a plan slot at least once
+// S415 R5: the minute's route-plan share (bot_route.cpp). plannerWaited: route searches refused a plan slot (one per
+// bot per tick). farRun / farDeferred: far zone-line searches the far slice ran / asks it refused (one per bot per tick).
+// meetQueue: party walks right now whose search never had a slot (the meet's "search queue").
+struct PathShareMinute
+{
+    int64 plannerWaited{};
+    int64 farRun{};
+    int64 farDeferred{};
+    int64 farWaiting{};
+    int64 meetQueue{};
+};
+auto takePathShareMinute() -> PathShareMinute;
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();
