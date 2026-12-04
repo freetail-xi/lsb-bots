@@ -7,12 +7,17 @@
 #include <iostream>
 #include <string>
 
+using bots::askDeathBook;
 using bots::campPreyCounts;
 using bots::charmedHi;
 using bots::clearHuntFocus;
+using bots::copyClusterNames;
 using bots::crowdPickHi;
+using bots::farmKillsBookedPlaceholder;
+using bots::foldsPerMob;
 using bots::huntToughest;
 using bots::nameAvoided;
+using bots::noteDeathSource;
 using bots::orderedThisMob;
 using bots::pickingHi;
 using bots::preyPickOk;
@@ -257,35 +262,62 @@ int main()
         }
     }
 
-    // Items 2 and 3. 16ad477 let the book into canFarmItem, the supply zone, and the grass
-    // start. One death then changed the auction, supply, crafting, and selling, and a fly
-    // death made the grass start fail while the ask still said the flies were killable.
+    // The book stays out of supply, the auction, crafting, selling, missions, and grass.
+    // 2dfadcf put it back on the farm start and the craft farm fight. canFarmItem stayed
+    // true, startFarm then found no place, and a booked placeholder left an NM camp wandering.
     using bots::BookCaller;
     const BookCaller keptOut[] = {
-        BookCaller::CanFarm,    BookCaller::SupplyZone, BookCaller::Auction,   BookCaller::Craft,
-        BookCaller::Sell,       BookCaller::Mission,    BookCaller::GrassAsk,  BookCaller::GrassStart,
-        BookCaller::GrassFight,
+        BookCaller::CanFarm,    BookCaller::SupplyZone, BookCaller::Auction,    BookCaller::Craft,
+        BookCaller::Sell,       BookCaller::Mission,    BookCaller::GrassAsk,   BookCaller::GrassStart,
+        BookCaller::GrassFight, BookCaller::FarmStart,  BookCaller::FarmHunt,   BookCaller::Blue,
+        BookCaller::Seeking,
     };
     for (const auto caller : keptOut)
     {
         if (readsDeathBook(caller))
         {
-            fail("death book read outside a mob pick");
+            fail("death book read outside the solo hunt");
             ++failed;
         }
     }
-    const BookCaller keptIn[] = { BookCaller::FarmStart, BookCaller::FarmHunt, BookCaller::LivePick };
+    const BookCaller keptIn[] = { BookCaller::LivePick, BookCaller::SoloCluster };
     for (const auto caller : keptIn)
     {
         if (!readsDeathBook(caller))
         {
-            fail("death book left the farm or the live pick");
+            fail("death book left the solo hunt");
             ++failed;
         }
     }
-    if (readsDeathBook(BookCaller::GrassAsk) != readsDeathBook(BookCaller::GrassStart))
+    if (readsDeathBook(BookCaller::GrassAsk) != readsDeathBook(BookCaller::GrassStart) ||
+        readsDeathBook(BookCaller::GrassFight) != readsDeathBook(BookCaller::FarmHunt))
     {
-        fail("grass ask and start disagree");
+        fail("grass paths disagree");
+        ++failed;
+    }
+    // Item 1. The ask (canFarmItem) and the start have to agree, or a supply farm
+    // becomes Take::Later for half an hour after one death.
+    if (readsDeathBook(BookCaller::CanFarm) != readsDeathBook(BookCaller::FarmStart) || readsDeathBook(BookCaller::FarmStart))
+    {
+        fail("farm ask and start disagree");
+        ++failed;
+    }
+    // Item 2. blueBestDen does not read the book. runBlue must not either, or the
+    // mage walks back to the den and swings at nothing. The Even Match cap stays.
+    if (readsDeathBook(BookCaller::Blue) || !usesPickCap(GapCaller::Den) || askDeathBook(BookCaller::Blue, false))
+    {
+        fail("blue hunt reads the book or lost the level cap");
+        ++failed;
+    }
+    // Item 3. A booked placeholder is still the mob that pops the NM.
+    if (!farmKillsBookedPlaceholder(true) || !farmKillsBookedPlaceholder(false))
+    {
+        fail("booked placeholder stopped the NM farm");
+        ++failed;
+    }
+    if (readsDeathBook(BookCaller::Seeking) || !usesPickCap(GapCaller::Seeking))
+    {
+        fail("seeking reads the book or lost the level cap");
         ++failed;
     }
 
@@ -369,6 +401,72 @@ int main()
     {
         fail("expired bot still walked the book");
         ++failed;
+    }
+
+    // Item 4. 2dfadcf copied two strings per mob into the cluster list even with the
+    // switch off, where nothing read them. The list is positions on every path.
+    if (copyClusterNames(false, false) || copyClusterNames(false, true) || copyClusterNames(true, false) || copyClusterNames(true, true))
+    {
+        fail("cluster list copied names");
+        ++failed;
+    }
+    // Item 5. One fold per mob. The live pick asks once. huntCamp's soloMob already
+    // asked, and the cluster does not ask again. 2dfadcf walked the book twice.
+    if (foldsPerMob(true, true) != 1 || foldsPerMob(true, false) != 0 || foldsPerMob(false, true) != 0 || foldsPerMob(false, false) != 0)
+    {
+        fail("names were not folded once");
+        ++failed;
+    }
+    if (!askDeathBook(BookCaller::LivePick, false) || askDeathBook(BookCaller::LivePick, true) ||
+        !askDeathBook(BookCaller::SoloCluster, false) || askDeathBook(BookCaller::SoloCluster, true))
+    {
+        fail("solo hunt asked the book twice or not at all");
+        ++failed;
+    }
+    if (askDeathBook(BookCaller::FarmStart, false) || askDeathBook(BookCaller::FarmHunt, false) || askDeathBook(BookCaller::Blue, false) ||
+        askDeathBook(BookCaller::Seeking, false) || askDeathBook(BookCaller::CanFarm, false))
+    {
+        fail("book asked outside the solo hunt");
+        ++failed;
+    }
+
+    // Item 6. Killer resolved (a Goblin) while the battle target is still the Quadav.
+    // Only the Goblin is booked. 2dfadcf booked both, and the Quadav camp went empty.
+    using bots::DeathSource;
+    if (!noteDeathSource(DeathSource::Killer, true, true) || noteDeathSource(DeathSource::Battle, true, true) ||
+        noteDeathSource(DeathSource::Solo, true, true) || noteDeathSource(DeathSource::Hot, true, true) ||
+        noteDeathSource(DeathSource::Focus, true, false))
+    {
+        fail("battle target booked beside the killer");
+        ++failed;
+    }
+    if (noteDeathSource(DeathSource::Killer, false, false) || !noteDeathSource(DeathSource::Battle, false, false) ||
+        !noteDeathSource(DeathSource::Solo, false, false) || !noteDeathSource(DeathSource::Hot, false, false))
+    {
+        fail("fallback names dropped when no killer resolved");
+        ++failed;
+    }
+    if (noteDeathSource(DeathSource::Focus, false, true) || !noteDeathSource(DeathSource::Focus, false, false))
+    {
+        fail("focus was not the last fallback");
+        ++failed;
+    }
+    // remember() says whether a row was written, so a blank name is not "found"
+    // and the focus fallback still runs.
+    {
+        const auto tr = std::chrono::steady_clock::now();
+        if (bots::soloDeathBook().remember(91, 5, "", tr) || bots::soloDeathBook().remember(0, 5, "Goblin Thug", tr) ||
+            !bots::soloDeathBook().remember(91, 5, "Goblin Thug", tr))
+        {
+            fail("remember result wrong");
+            ++failed;
+        }
+        const bots::DeathLook goblin{ true, 91, tr };
+        if (!nameAvoided(goblin, 5, "Goblin_Thug", "Goblin Thug") || nameAvoided(goblin, 5, "Onyx Quadav", "Onyx_Quadav"))
+        {
+            fail("killer-only booking wrong");
+            ++failed;
+        }
     }
 
     if (failed != 0)

@@ -165,12 +165,13 @@ inline auto campPreyCounts(const bool safe, const bool avoided) -> bool
     return !safe || !avoided;
 }
 
-// Where a death-book name is refused. Only the farm start, a craft farm's fight,
-// and the live camp and hunt picks. Supply, the auction, crafting, selling,
-// missions, both grass paths, and the wounds grass fight do not read it.
-// The grass ask, the grass start, and the grass fight agree. 16ad477 filtered
-// canFarmItem, the supply zone, the grass start, and the grass fight, so a fly
-// death held the mission step for an hour and a crafting death changed the auction.
+// Where a death-book name is refused. Only the plain unpartied solo hunt:
+// its live pick (huntTarget, crowdPick, huntCamp's per-mob pick) and the
+// cluster pickSoloCamp / runSolo stand on for that same hunt.
+// The farm start, a farm fight, blue, seeking, supply, the auction, crafting,
+// selling, missions, and both grass paths do not read it. 2dfadcf still read
+// it on the farm start and the craft farm fight, so one death stopped a
+// supply farm and left an NM camp standing on the placeholders it needed.
 enum class BookCaller : std::uint8_t
 {
     CanFarm = 0,
@@ -185,19 +186,58 @@ enum class BookCaller : std::uint8_t
     FarmHunt,
     GrassFight,
     LivePick,
+    Blue,
+    Seeking,
+    SoloCluster,
 };
 
 inline constexpr auto readsDeathBook(const BookCaller caller) -> bool
 {
     switch (caller)
     {
-        case BookCaller::FarmStart:
-        case BookCaller::FarmHunt:
         case BookCaller::LivePick:
+        case BookCaller::SoloCluster:
             return true;
         default:
             return false;
     }
+}
+
+// soloMob already asked for this mob. A later prey check or the cluster list
+// must not ask again. 2dfadcf folded the names and walked the book twice.
+inline constexpr auto askDeathBook(const BookCaller caller, const bool alreadyAsked) -> bool
+{
+    return readsDeathBook(caller) && !alreadyAsked;
+}
+
+// The cluster stands on positions. soloMob folded a booked name once, when the
+// book is on and this bot has rows. Copying the packet and script names onto
+// the list was the 2dfadcf cost, including the switch-off path that never read them.
+// lookOn and holds are the old decision; the list does not keep the names either way.
+inline constexpr auto copyClusterNames(const bool lookOn, const bool holds) -> bool
+{
+    (void)lookOn;
+    (void)holds;
+    return false;
+}
+
+// Folds of one mob's names on a path that is allowed to read. Off, or a bot
+// with no rows: none. On: one, inside soloMob or the live pick. Never two.
+inline constexpr auto foldsPerMob(const bool lookOn, const bool holds) -> int
+{
+    if (!lookOn || !holds)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+// farmSpawns stores a placeholder and its NM under the same item. The farm
+// fight does not read the book, so a booked placeholder is still killed.
+// 2dfadcf refused it and the NM camp wandered until the timer.
+inline constexpr auto farmKillsBookedPlaceholder(const bool booked) -> bool
+{
+    return !booked || !readsDeathBook(BookCaller::FarmHunt);
 }
 
 // A plain unpartied death clears the hunt focus only while the switch is on.
@@ -210,6 +250,33 @@ inline auto clearHuntFocus(const bool safe, const bool party, const bool ordered
 inline auto rememberDeath(const bool safe, const bool party) -> bool
 {
     return safe && !party;
+}
+
+// Which fight to write. The killer (last attacker) is the only name when it
+// resolves. The battle target, the logged solo mob, and hot mobs are the
+// fallback, and the hunt focus only when those named nothing. 2dfadcf also
+// wrote the battle target after the killer had already resolved, so a safe
+// camp was booked beside the add that landed the hit.
+enum class DeathSource : std::uint8_t
+{
+    Killer = 0,
+    Battle,
+    Solo,
+    Hot,
+    Focus,
+};
+
+inline constexpr auto noteDeathSource(const DeathSource source, const bool killerResolved, const bool fallbackNamed) -> bool
+{
+    if (killerResolved)
+    {
+        return source == DeathSource::Killer;
+    }
+    if (source == DeathSource::Focus)
+    {
+        return !fallbackNamed;
+    }
+    return source != DeathSource::Killer;
 }
 
 // How long a death keeps that mob's name out of this bot's picks in that zone.
@@ -273,12 +340,13 @@ public:
     {
     }
 
-    void remember(const uint32_t bot, const uint16_t zone, const std::string_view name, const std::chrono::steady_clock::time_point now)
+    // False when the name is empty or the bot is 0, so a blank label is not "found".
+    auto remember(const uint32_t bot, const uint16_t zone, const std::string_view name, const std::chrono::steady_clock::time_point now) -> bool
     {
         const auto key = soloDeathName(name);
         if (bot == 0 || key.empty())
         {
-            return;
+            return false;
         }
         std::erase_if(rows_, [&](const Row& row) { return row.until <= now; });
         const auto it = std::ranges::find_if(rows_, [&](const Row& row) { return row.bot == bot && row.zone == zone && row.name == key; });
@@ -299,6 +367,7 @@ public:
             rows_.push_back(Row{ bot, zone, key, until });
         }
         reindex();
+        return true;
     }
 
     // One walk for both keys. An empty key is skipped. The second key is skipped

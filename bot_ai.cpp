@@ -457,8 +457,9 @@ auto realMemberInZone(const CCharEntity* PChar) -> CCharEntity*
 
 auto preySkipped(uint32 charId, uint32 mobId, timer::time_point tick) -> bool;
 
-// On only for an unpartied bot while SAFE_SOLO_PICKS is on. Camp and spot choice
-// pass this in; a party and the off switch leave every name counting.
+// On only for an unpartied bot while SAFE_SOLO_PICKS is on. The solo hunt passes
+// this into its live pick and its camp cluster. A party, the off switch, seeking,
+// and the farm leave every name counting.
 auto deathLook(const CCharEntity* PChar, const timer::time_point tick) -> DeathLook
 {
     DeathLook look;
@@ -470,17 +471,6 @@ auto deathLook(const CCharEntity* PChar, const timer::time_point tick) -> DeathL
     look.bot  = PChar->id;
     look.tick = tick;
     return look;
-}
-
-// A farm spawn whose name killed this bot in that zone. Off, or a party, is never.
-auto farmNameAvoided(const CCharEntity* PChar, const uint16 zone, const std::string_view name, const timer::time_point tick) -> bool
-{
-    const auto look = deathLook(PChar, tick);
-    if (!look.on)
-    {
-        return false;
-    }
-    return !campPreyCounts(true, nameAvoided(look, zone, name, name));
 }
 
 namespace
@@ -2824,12 +2814,31 @@ auto higherAggroNear(CCharEntity* PChar, const position_t& at) -> bool
 static_assert(static_cast<uint8>(EMobDifficulty::EvenMatch) == static_cast<uint8>(SoloCon::EvenMatch));
 static_assert(static_cast<uint8>(EMobDifficulty::Tough) == static_cast<uint8>(SoloCon::Tough));
 static_assert(static_cast<uint8>(EMobDifficulty::VeryTough) == static_cast<uint8>(SoloCon::VeryTough));
+static_assert(readsDeathBook(BookCaller::LivePick));
+static_assert(readsDeathBook(BookCaller::SoloCluster));
+static_assert(!readsDeathBook(BookCaller::FarmStart));
+static_assert(!readsDeathBook(BookCaller::FarmHunt));
+static_assert(!readsDeathBook(BookCaller::Blue));
+static_assert(!readsDeathBook(BookCaller::Seeking));
+static_assert(!readsDeathBook(BookCaller::GrassFight));
+static_assert(!readsDeathBook(BookCaller::CanFarm));
+static_assert(!copyClusterNames(false, true));
+static_assert(!copyClusterNames(true, true));
+static_assert(askDeathBook(BookCaller::LivePick, false));
+static_assert(!askDeathBook(BookCaller::LivePick, true));
+static_assert(!askDeathBook(BookCaller::Blue, false));
+static_assert(!askDeathBook(BookCaller::FarmHunt, false));
+static_assert(foldsPerMob(true, true) == 1);
+static_assert(noteDeathSource(DeathSource::Killer, true, true));
+static_assert(!noteDeathSource(DeathSource::Battle, true, true));
+static_assert(farmKillsBookedPlaceholder(true));
 
-// Unpartied, and not an attack order for this mob. Even Match and easier, and not a name that killed
-// this bot in this zone during the last half hour. An NM name skips the con check and keeps the book.
+// Unpartied, and not an attack order for this mob. Even Match and easier.
+// readBook is the live pick (huntTarget, crowdPick). huntCamp already asked in
+// soloMob, and blue does not ask: both pass false. An NM name skips the con check.
 // SAFE_SOLO_PICKS off returns before any of that: the pick is the one from before the gate.
 // A party is not asked: the caller still hunts with its own gap.
-auto unpartiedPreyOk(CCharEntity* PChar, CMobEntity* PMob, const bool orderedThis, const timer::time_point tick, const bool nmNamed = false) -> bool
+auto unpartiedPreyOk(CCharEntity* PChar, CMobEntity* PMob, const bool orderedThis, const timer::time_point tick, const bool nmNamed = false, const bool readBook = false) -> bool
 {
     if (!safeSoloPicksOn())
     {
@@ -2844,10 +2853,14 @@ auto unpartiedPreyOk(CCharEntity* PChar, CMobEntity* PMob, const bool orderedThi
     {
         return preyPickOk(true, party, orderedThis, 0, false, nmNamed);
     }
-    const auto     con   = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), PMob));
-    const auto     zone  = static_cast<uint16>(PChar->getZone());
-    const DeathLook look{ true, PChar->id, tick };
-    const bool     avoided = nameAvoided(look, zone, PMob->packetName, PMob->getName());
+    const auto con     = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), PMob));
+    bool       avoided = false;
+    if (readBook)
+    {
+        const auto      zone = static_cast<uint16>(PChar->getZone());
+        const DeathLook look{ true, PChar->id, tick };
+        avoided = nameAvoided(look, zone, PMob->packetName, PMob->getName());
+    }
     return preyPickOk(true, false, false, con, avoided, nmNamed);
 }
 
@@ -2926,7 +2939,7 @@ auto crowdPick(CCharEntity* PChar, const timer::time_point tick) -> CMobEntity*
     for (const auto& cand : cands)
     {
         // CheckMob is cheap. linkBeside walks the mob's party, so only a row this would take is asked.
-        if (!unpartiedPreyOk(PChar, cand.mob, false, tick))
+        if (!unpartiedPreyOk(PChar, cand.mob, false, tick, false, askDeathBook(BookCaller::LivePick, false)))
         {
             continue;
         }
@@ -3069,7 +3082,7 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
     {
         // CheckMob is cheap. linkBeside walks the mob's party, so only a row this would take is asked.
         // A same-level mob can still check Tough when EXP_LVL_MOD is set. An order keeps that mob only.
-        if (!unpartiedPreyOk(PChar, row.mob, orderedThisMob(bot.orderedFocus, row.mob->id), tick))
+        if (!unpartiedPreyOk(PChar, row.mob, orderedThisMob(bot.orderedFocus, row.mob->id), tick, false, askDeathBook(BookCaller::LivePick, false)))
         {
             continue;
         }
@@ -4931,31 +4944,6 @@ auto clusterSpot(const CCharEntity* PLeader, const xi::ZoneId zone, const std::v
         }
     }
     return std::nullopt;
-}
-
-// A live mob the solo cluster may stand on. The names are copies: the list does not keep the entity.
-struct ClusterPrey
-{
-    position_t  pos{};
-    std::string packet;
-    std::string script;
-};
-
-// Same stand as the position list, after the death book drops a name. look.on false keeps every position.
-auto clusterSpot(const CCharEntity* PLeader, const xi::ZoneId zone, const std::vector<ClusterPrey>& prey, const DeathLook& look) -> std::optional<position_t>
-{
-    std::vector<position_t> spots;
-    spots.reserve(prey.size());
-    const auto zoneId = static_cast<uint16>(zone);
-    for (const auto& row : prey)
-    {
-        if (!campPreyCounts(look.on, nameAvoided(look, zoneId, row.packet, row.script)))
-        {
-            continue;
-        }
-        spots.push_back(row.pos);
-    }
-    return clusterSpot(PLeader, zone, spots);
 }
 
 // A free built spot that has live prey inside its radius, nearest to where this character enters.
@@ -6871,7 +6859,7 @@ auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const in
             }
         }
         // No built spots, or every one is full: stand on the live cluster, and stay out of a party's camp.
-        // The death book is on this list too, so a name that killed this bot is not a place to stand.
+        // soloMob already refused a booked name, once. The list is positions, as it was before the book.
         if (!stood)
         {
             if (partiesCamping(zone, PChar->id) > 0)
@@ -6879,16 +6867,16 @@ auto pickSoloCamp(CCharEntity* PChar, const int level, const int loGap, const in
                 continue;
             }
             const auto zoneId = static_cast<uint16>(zone);
-            std::vector<ClusterPrey> live;
+            std::vector<position_t> live;
             snapshotLive(PZone,
                 [&](CMobEntity* PMob)
                 {
                     if (PMob != nullptr && soloMob(PMob, row.targets, level, loGap, hiGap, look, zoneId))
                     {
-                        live.push_back(ClusterPrey{ PMob->loc.p, PMob->packetName, PMob->getName() });
+                        live.push_back(PMob->loc.p);
                     }
                 });
-            stood = clusterSpot(PChar, zone, live, look);
+            stood = clusterSpot(PChar, zone, live);
         }
         if (!stood)
         {
@@ -7615,7 +7603,7 @@ auto grassKillable(const FarmSpawn& spot, const int hi) -> bool
     return static_cast<int>(spot.minLevel) <= hi && static_cast<int>(spot.maxLevel) <= hi + 3;
 }
 
-auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, const int loGap, const int hiGap, const DeathLook& look = {}) -> std::optional<Place>
+auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, const int loGap, const int hiGap) -> std::optional<Place>
 {
     tickprof::Span spot(tickprof::Part::Spot);
     const int lo = level + loGap;
@@ -7627,11 +7615,6 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
         const bool normal  = !spawn.nm && spawnFits(spawn, lo, hi) && fieldZone(spawn.zone);
         const bool notable = spawn.nm && nmLevelOk(level, spawn) && fieldZone(spawn.zone);
         if (!normal && !notable)
-        {
-            continue;
-        }
-        // A name that killed this bot in this zone is not a farm spot. The level window is unchanged.
-        if (look.on && !campPreyCounts(true, nameAvoided(look, static_cast<uint16>(spawn.zone), spawn.name, spawn.name)))
         {
             continue;
         }
@@ -8205,7 +8188,8 @@ auto huntCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> boo
             {
                 return;
             }
-            if (!unpartiedPreyOk(PChar, PMob, orderedThisMob(bot.orderedFocus, PMob->id), tick))
+            // soloMob already asked the book for this mob. Asking again folds the names twice.
+            if (!unpartiedPreyOk(PChar, PMob, orderedThisMob(bot.orderedFocus, PMob->id), tick, false, askDeathBook(BookCaller::LivePick, true)))
             {
                 return;
             }
@@ -9003,7 +8987,8 @@ void runBlue(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                      {
                          return;
                      }
-                     if (!unpartiedPreyOk(PChar, PMob, orderedThisMob(bot.orderedFocus, PMob->id), tick))
+                     // The den did not read the book. Asking here walks back to it and swings at nothing.
+                     if (!unpartiedPreyOk(PChar, PMob, orderedThisMob(bot.orderedFocus, PMob->id), tick, false, askDeathBook(BookCaller::Blue, false)))
                      {
                          return;
                      }
@@ -9341,7 +9326,7 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     const auto deaths = deathLook(PChar, tick);
     if (auto* PZone = PChar->loc.zone)
     {
-        std::vector<ClusterPrey> spots;
+        std::vector<position_t> spots;
         const auto targets = charmed ? std::string_view{} : camps::kCamps[bot.activityCamp].targets;
         const auto zoneId  = static_cast<uint16>(PChar->getZone());
         snapshotLive(PZone,
@@ -9349,10 +9334,10 @@ void runSolo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
             {
                 if (PMob != nullptr && soloMob(PMob, targets, level, gaps.first, gaps.second, deaths, zoneId))
                 {
-                    spots.push_back(ClusterPrey{ PMob->loc.p, PMob->packetName, PMob->getName() });
+                    spots.push_back(PMob->loc.p);
                 }
             });
-        if (const auto stood = clusterSpot(PChar, PChar->getZone(), spots, deaths))
+        if (const auto stood = clusterSpot(PChar, PChar->getZone(), spots))
         {
             bot.activitySpot = Place{ PChar->getZone(), *stood };
             bot.preyDrySince = tick;
@@ -9437,13 +9422,11 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     const int  level = static_cast<int>(PChar->GetMLevel());
     // The same window startFarm, canFarmItem, and the grass start used. Capping it here
     // walks the bot to a Tough spawn and then stops the trip as "no mob".
+    // The death book is not this fight. A supply or craft farm keeps going after a death,
+    // and an NM camp still kills the placeholders the NM needs before it pops.
     const auto gaps  = soloGaps(PChar);
     const int  lo    = level + gaps.first;
     const int  hi    = level + gaps.second;
-    // A craft farm skips a name that killed this bot. The wounds grass farm does not:
-    // every Crane Fly shares that name, so the skip would end the trip as "no mob"
-    // and the mission would hold the step for an hour.
-    const bool farmBook = grass ? readsDeathBook(BookCaller::GrassFight) : readsDeathBook(BookCaller::FarmHunt);
     // Gausebit is the Crane Fly drop. A bot above those flies still kills them. One below the
     // high side does not: grassKillable kept that bot from being stood here.
     // An NM or its placeholders (HH) count when nmLevelOk; an ordinary mob uses the solo window.
@@ -9524,12 +9507,7 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
                 return;
             }
             // The level window already accepted this mob, including a +1 that checks Tough.
-            // The con gate is not applied again. The death book still is on a craft farm:
-            // passing the skip the way an NM name does refuses a book name and allows the rest.
-            if (farmBook && !unpartiedPreyOk(PChar, PMob, orderedThisMob(bot.orderedFocus, PMob->id), tick, true))
-            {
-                return;
-            }
+            // The con gate is not applied again, and the death book is not this fight.
             if (PBest == nullptr || away2 < best2)
             {
                 PBest = PMob;
@@ -9552,12 +9530,6 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     for (const auto& spawn : farmSpawns(bot.farmItem))
     {
         if (spawn.zone != PChar->getZone() || !fits(spawn))
-        {
-            continue;
-        }
-        // The live pick already refuses this name. Do not walk the camp over to it.
-        // The grass fight leaves the name in: the ask and the start do not read the book either.
-        if (farmBook && farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, tick))
         {
             continue;
         }
@@ -9792,12 +9764,7 @@ auto startFarm(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
         {
             continue;
         }
-        DeathLook look;
-        if constexpr (readsDeathBook(BookCaller::FarmStart))
-        {
-            look = deathLook(PChar, tick);
-        }
-        const auto place = pickFarmPlace(PChar, item, level, gaps.first, gaps.second, look);
+        const auto place = pickFarmPlace(PChar, item, level, gaps.first, gaps.second);
         if (!place)
         {
             continue;
@@ -9890,7 +9857,8 @@ auto startSeeking(Bot& bot, CCharEntity* PChar, const timer::time_point tick) ->
         const int  level = static_cast<int>(PChar->GetMLevel());
         // Same high side the solo hunt uses. A spot the hunt will not take is not a place to stand.
         const auto gaps  = usesPickCap(GapCaller::Seeking) ? soloPickGaps(PChar) : soloGaps(PChar);
-        if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF, deathLook(PChar, tick)))
+        // The level cap matches the hunt. The death book does not: seeking is not a solo fight.
+        if (const auto camp = pickSoloCamp(PChar, level, gaps.first, gaps.second, 0xFFFF))
         {
             if (!soloOutsideGather(bot, PChar, camp->place.zone))
             {
@@ -11377,15 +11345,7 @@ auto startGausebitFarm(Bot& bot, CCharEntity* PChar, const uint8 goal, const tim
         {
             continue;
         }
-        // gausebitFlies does not read the book. Filtering here and not there made one fly
-        // death fail this start, and the mission then held the grass step for an hour.
-        if constexpr (readsDeathBook(BookCaller::GrassStart))
-        {
-            if (farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, tick))
-            {
-                continue;
-            }
-        }
+        // gausebitFlies does not read the book, and neither does this start.
         positions.push_back(spawn.pos);
     }
     if (positions.empty())
@@ -12554,13 +12514,6 @@ auto canFarmItem(CCharEntity* PChar, const uint16 itemId) -> bool
         if ((spawn.nm && nmLevelOk(level, spawn)) || (!spawn.nm && spawnFits(spawn, lo, hi)))
         {
             // The level window is soloGaps. The death book is not: one death must not move this to the auction.
-            if constexpr (readsDeathBook(BookCaller::CanFarm))
-            {
-                if (farmNameAvoided(PChar, static_cast<uint16>(spawn.zone), spawn.name, timer::now()))
-                {
-                    continue;
-                }
-            }
             return true;
         }
     }
@@ -12647,12 +12600,7 @@ auto farmSupplyZone(CCharEntity* PChar, const uint16 itemId) -> std::optional<xi
     const int  level = static_cast<int>(PChar->GetMLevel());
     const auto gaps  = soloGaps(PChar);
     // Supply asks where the farm would stand. A death does not move that zone.
-    DeathLook look;
-    if constexpr (readsDeathBook(BookCaller::SupplyZone))
-    {
-        look = deathLook(PChar, timer::now());
-    }
-    const auto place = pickFarmPlace(PChar, itemId, level, gaps.first, gaps.second, look);
+    const auto place = pickFarmPlace(PChar, itemId, level, gaps.first, gaps.second);
     if (!place)
     {
         return std::nullopt;
@@ -17438,10 +17386,10 @@ void noteSoloKill(Bot& bot)
 } // namespace
 
 // The mob that killed an unpartied bot, by name and zone, for half an hour.
-// A party death is not recorded. SOLO_LOG is off by default, so soloMob is usually empty,
-// and the mob clears its battle target once the bot is a corpse. The last hit and this
-// bot's own battle target still name the fight. The hunt focus is only a fallback when
-// neither of those did, so a mob the bot was walking toward is not stored with the killer.
+// A party death is not recorded. When the last attacker resolves, only that mob
+// is booked. The battle target, the logged solo mob, and hot mobs are the fallback
+// when it does not (a poison tick clears the attacker before Die()). The hunt focus
+// is the last guess, so a mob this bot was only walking toward is not stored with the killer.
 void rememberKilledBy(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 {
     if (PChar == nullptr || PChar->PParty != nullptr || PChar->loc.zone == nullptr)
@@ -17452,12 +17400,22 @@ void rememberKilledBy(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     bool       found = false;
     const auto note = [&](const std::string& name)
     {
-        if (soloDeathName(name).empty())
+        if (name.empty())
         {
             return;
         }
-        soloDeathBook().remember(PChar->id, zone, name, tick);
-        found = true;
+        if (soloDeathBook().remember(PChar->id, zone, name, tick))
+        {
+            found = true;
+        }
+    };
+    const auto notePair = [&](const std::string& packet, const std::string& script)
+    {
+        note(packet);
+        if (script != packet)
+        {
+            note(script);
+        }
     };
     const auto noteMob = [&](const uint32 id)
     {
@@ -17470,38 +17428,45 @@ void rememberKilledBy(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         {
             return;
         }
-        note(PMob->packetName);
-        note(PMob->getName());
+        notePair(PMob->packetName, PMob->getName());
     };
     // The killing blow. A null attacker (a poison tick) clears this before Die().
-    if (auto* PKiller = dynamic_cast<CMobEntity*>(PChar->lastAttackerId_.resolve()))
+    auto*      PKiller = dynamic_cast<CMobEntity*>(PChar->lastAttackerId_.resolve());
+    const bool killer  = PKiller != nullptr;
+    if (noteDeathSource(DeathSource::Killer, killer, false))
     {
-        note(PKiller->packetName);
-        note(PKiller->getName());
+        notePair(PKiller->packetName, PKiller->getName());
+        return;
     }
-    // The fight this bot was in. A walk toward a different mob is not this target.
-    if (auto* PFight = dynamic_cast<CMobEntity*>(PChar->GetBattleTarget()))
+    // No killer resolved. The fight this bot was in, then anything still on it.
+    if (noteDeathSource(DeathSource::Battle, killer, false))
     {
-        note(PFight->packetName);
-        note(PFight->getName());
+        if (auto* PFight = dynamic_cast<CMobEntity*>(PChar->GetBattleTarget()))
+        {
+            notePair(PFight->packetName, PFight->getName());
+        }
     }
-    if (bot.soloMob != 0)
+    if (noteDeathSource(DeathSource::Solo, killer, false))
     {
-        note(bot.soloMobName);
-        noteMob(bot.soloMob);
+        if (bot.soloMob != 0)
+        {
+            note(bot.soloMobName);
+            noteMob(bot.soloMob);
+        }
     }
-    snapshotHot(PChar->loc.zone, [&](CMobEntity* PMob)
-                 {
-                     if (PMob == nullptr || PMob->PAI == nullptr || PMob->GetBattleTarget() != PChar)
+    if (noteDeathSource(DeathSource::Hot, killer, false))
+    {
+        snapshotHot(PChar->loc.zone, [&](CMobEntity* PMob)
                      {
-                         return;
-                     }
-                     note(PMob->packetName);
-                     note(PMob->getName());
-                 });
-    // Nothing else named the killer. The hunt focus is the last guess, not an extra name
-    // from a mob this bot was only walking toward.
-    if (!found)
+                         if (PMob == nullptr || PMob->PAI == nullptr || PMob->GetBattleTarget() != PChar)
+                         {
+                             return;
+                         }
+                         notePair(PMob->packetName, PMob->getName());
+                     });
+    }
+    // Nothing else named the killer. The hunt focus is the last guess.
+    if (noteDeathSource(DeathSource::Focus, killer, found))
     {
         noteMob(bot.focusTarget);
     }
