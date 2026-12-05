@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -274,6 +275,10 @@ struct PlanAsk
     bool         continuing{};       // the search already had a slice (S415 R7: not a new plan)
     bool         budgetRoom{ true }; // the shared PATH_BUDGET_MS budget is not spent (true while it is off)
     bool         required{};         // a real player's follow
+    // S415 R9: the reserve's own ceiling. False once the tick's shared path time (navmesh + planner) has reached
+    // PATH_BUDGET_MS + MOVE_PLAN_MS, so reserved slices can never take the tick past that total (true while the budget
+    // is off). Live R8: MOVE_PLAN_MIN_SLICES 8 let the planner spend 8.6 ms on top of a spent 4 ms budget every tick.
+    bool         reserveRoom{ true };
 };
 
 struct PlanWindow
@@ -320,7 +325,7 @@ struct PlanWindow
             return PlanGrant::No;
         }
         PlanGrant answer = PlanGrant::Budget;
-        if (slices < ask.minSlices)
+        if (slices < ask.minSlices && ask.reserveRoom)
         {
             answer = PlanGrant::Reserved;
         }
@@ -365,14 +370,57 @@ inline auto planWaiterLive(const bool stamped, const bool hasSearch, const bool 
     return stamped && (hasSearch || atGate) && sinceAskMs >= 0 && sinceAskMs <= liveMs;
 }
 
+// S415 R9: where a slice's time goes, per settled node (bot_route.cpp resumeSearch). Pick: the scan for the cheapest
+// open node. Load: a zone's first file read and the door type reads (citizen / shop trips). Warps, Rides, Services:
+// considerWarps / considerRides / considerServices. Lines: the zone-line loops and relaxLine.
+enum class SlicePhase : std::uint8_t
+{
+    Pick = 0,
+    Load,
+    Warps,
+    Rides,
+    Services,
+    Lines,
+    Count,
+};
+
 // S415 R8: what the planner's slices cost this minute (bot_route.cpp resumeSearch).
 struct SliceStats
 {
+    static constexpr std::size_t kPhases = static_cast<std::size_t>(SlicePhase::Count);
+
     std::int64_t count{};
     std::int64_t totalNs{};
     std::int64_t maxNs{};
     std::int64_t nodes{}; // zone nodes settled
     std::int64_t files{}; // zone files read (first load of a zone in this process)
+    std::array<std::int64_t, kPhases> phaseNs{}; // S415 R9
+
+    void addPhase(const SlicePhase phase, const std::int64_t ns)
+    {
+        const auto at = static_cast<std::size_t>(phase);
+        if (at < kPhases && ns > 0)
+        {
+            phaseNs[at] += ns;
+        }
+    }
+
+    // S415 R9: average microseconds of this phase per settled node (0 when no node settled).
+    [[nodiscard]] auto phaseUsPerNode(const SlicePhase phase) const -> double
+    {
+        const auto at = static_cast<std::size_t>(phase);
+        if (at >= kPhases || nodes <= 0)
+        {
+            return 0.0;
+        }
+        return static_cast<double>(phaseNs[at]) / 1000.0 / static_cast<double>(nodes);
+    }
+
+    // S415 R9: average microseconds of a whole slice per settled node.
+    [[nodiscard]] auto usPerNode() const -> double
+    {
+        return nodes > 0 ? static_cast<double>(totalNs) / 1000.0 / static_cast<double>(nodes) : 0.0;
+    }
 
     void add(const std::int64_t ns, const int settled, const int loaded)
     {

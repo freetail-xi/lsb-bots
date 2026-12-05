@@ -455,6 +455,22 @@ int64                             gMinuteSlices{};
 int64                             gMinuteAbandoned{};
 int64                             gMinuteReserved{};
 pathshare::SliceStats             gSliceStats;
+// S415 R9: values that cannot change inside one planner slice, read once when resumeSearch opens it. Outside a slice
+// (open false) the helpers below read the settings / char var as before.
+struct SliceMemo
+{
+    bool   open{};
+    bool   services{};  // moveServicesOn()
+    bool   ships{};     // moveShipsOn() (resumeSearch reads it from here)
+    uint32 racedChar{}; // pickStable's "[ChocoGame]NextEntryTime" for this char, read once per slice
+    int8   raced{ -1 };
+};
+SliceMemo gSliceMemo;
+
+auto planServicesOn() -> bool
+{
+    return gSliceMemo.open ? gSliceMemo.services : moveServicesOn();
+}
 // Inside resume(): a search reset there is its own end (installHops, Over), not an abandoned one.
 int                               gResumeDepth{};
 
@@ -634,6 +650,7 @@ void ensureStore()
 }
 
 void rememberZoneType(uint16 id, xi::ZoneType type);
+void rememberZoneMisc(uint16 id, bool found, xi::ZoneMisc misc);
 
 // One zone's outbound lines. Same-zone lines are omitted. The file is the one LoadZoneLines reads.
 void loadZone(const uint16 id, const bool quiet = false)
@@ -650,9 +667,11 @@ void loadZone(const uint16 id, const bool quiet = false)
     if (!settings)
     {
         rememberZoneType(id, xi::ZoneType::Unknown);
+        rememberZoneMisc(id, false, xi::ZoneMisc{});
         return;
     }
     rememberZoneType(id, settings->Type);
+    rememberZoneMisc(id, true, settings->Misc);
     for (const auto& line : settings->ZoneLines)
     {
         const auto tag = tagOf(line.Id);
@@ -733,6 +752,84 @@ void rememberZoneType(const uint16 id, const xi::ZoneType type)
     seen[id]  = 1;
 }
 
+// S415 R9: zoneutils::CanZoneUseMisc is not a table read. It calls xi::data::loadZoneFile, which opens
+// ./modules/init.txt, stats every module's data path, stats and reads data/zones/<zone>/zone.yaml and decodes it,
+// on every call (server src/map/data/loader.h; before the YAML move it was a DB query). relaxLine asked it for every
+// zone line it priced, so each settled zone node paid several file reads and YAML decodes: the ~470 us per node
+// seen live. The answer only depends on the zone file, so the mask is read once per zone per process. The result
+// is the same as CanZoneUseMisc: no file is false for every flag.
+enum class MiscSeen : uint8
+{
+    Unread = 0,
+    Read,
+    NoFile,
+};
+
+auto zoneMiscSeen() -> std::vector<MiscSeen>&
+{
+    static std::vector<MiscSeen> seen;
+    return seen;
+}
+
+auto zoneMiscMasks() -> std::vector<xi::ZoneMisc>&
+{
+    static std::vector<xi::ZoneMisc> masks;
+    return masks;
+}
+
+// Zone file reads made for the misc mask (first use of a zone in this process). The minute line's "misc files".
+int64 gMinuteMiscFiles{};
+
+void rememberZoneMisc(const uint16 id, const bool found, const xi::ZoneMisc misc)
+{
+    if (id >= MAX_ZONEID)
+    {
+        return;
+    }
+    auto& seen  = zoneMiscSeen();
+    auto& masks = zoneMiscMasks();
+    if (seen.size() != MAX_ZONEID)
+    {
+        seen.assign(MAX_ZONEID, MiscSeen::Unread);
+        masks.assign(MAX_ZONEID, xi::ZoneMisc{});
+    }
+    seen[id]  = found ? MiscSeen::Read : MiscSeen::NoFile;
+    masks[id] = misc;
+}
+
+// zoneutils::CanZoneUseMisc with the zone file read once.
+auto zoneUsesMisc(const xi::ZoneId zone, const xi::ZoneMisc misc) -> bool
+{
+    const auto id = static_cast<uint16>(zone);
+    if (id >= MAX_ZONEID)
+    {
+        return zoneutils::CanZoneUseMisc(zone, misc);
+    }
+    auto& seen = zoneMiscSeen();
+    if (seen.size() != MAX_ZONEID || seen[id] == MiscSeen::Unread)
+    {
+        ++gMinuteMiscFiles;
+        if (const auto settings = xi::data::loadZoneFile<ZoneSettingsDataset>(zone))
+        {
+            rememberZoneMisc(id, true, settings->Misc);
+        }
+        else
+        {
+            rememberZoneMisc(id, false, xi::ZoneMisc{});
+        }
+    }
+    if (zoneMiscSeen()[id] != MiscSeen::Read)
+    {
+        return false;
+    }
+    return (zoneMiscMasks()[id] & misc) == misc;
+}
+
+auto zoneMountOk(const xi::ZoneId zone) -> bool
+{
+    return zoneUsesMisc(zone, xi::ZoneMisc::Mount);
+}
+
 // The type bit, from the live zone or from zone.yaml. Cached. loadZone is not called: that would
 // push gEdges while a caller still holds an element. An unloaded dungeon used to look like a field,
 // so a shop still walked King Ranperre's Tomb and then stalled.
@@ -772,6 +869,11 @@ auto zoneTypeMask(const xi::ZoneId zone) -> std::optional<xi::ZoneType>
     if (const auto settings = xi::data::loadZoneFile<ZoneSettingsDataset>(zone))
     {
         type = settings->Type;
+        rememberZoneMisc(id, true, settings->Misc);
+    }
+    else
+    {
+        rememberZoneMisc(id, false, xi::ZoneMisc{});
     }
     rememberZoneType(id, type);
     return type;
@@ -875,6 +977,8 @@ auto planAskFor(const bool required, const bool continuing) -> pathshare::PlanAs
     ask.continuing = continuing;
     ask.budgetRoom = !pathbudget::over();
     ask.required   = required;
+    // S415 R9: the reserve stops at PATH_BUDGET_MS + MOVE_PLAN_MS of shared path time this tick.
+    ask.reserveRoom = !pathbudget::overBy(planLimitNs());
     return ask;
 }
 
@@ -1509,6 +1613,8 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     // S415 R8: only a slice granted from the shared budget stops when that budget is spent. A reserved slice and the
     // real-player follow run to MOVE_PLAN_MS (or 48 nodes / 2 file loads) whatever the shared budget says.
     const bool budgetBound = grant == pathshare::PlanGrant::Shared;
+    // S415 R9: a reserved slice stops when the tick's shared path time reaches PATH_BUDGET_MS + MOVE_PLAN_MS.
+    const bool reserveBound = grant == pathshare::PlanGrant::Reserved;
     if (grant == pathshare::PlanGrant::Reserved)
     {
         ++gMinuteReserved;
@@ -1576,16 +1682,51 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     RestoreLoads restore{ gFileLoads };
     gFileLoads = &loads;
     static_cast<void>(restore);
+    // S415 R9: settings and the char var read once for the slice (planServicesOn, planShipsOn, pickStable).
+    struct MemoOpen
+    {
+        MemoOpen()
+        {
+            gSliceMemo          = SliceMemo{};
+            gSliceMemo.services = moveServicesOn();
+            gSliceMemo.ships    = moveShipsOn();
+            gSliceMemo.open     = true;
+        }
+        ~MemoOpen()
+        {
+            gSliceMemo = SliceMemo{};
+        }
+        MemoOpen(const MemoOpen&)        = delete;
+        auto operator=(const MemoOpen&) = delete;
+    };
+    MemoOpen memoOpen;
+    const bool shipsOn    = gSliceMemo.ships;
+    const bool servicesOn = gSliceMemo.services;
+    const auto limitNs    = planLimitNs();
+    // S415 R9: phase clocks (the minute line's per-node split). A steady-clock read costs tens of ns.
+    using PhaseClock = std::chrono::steady_clock;
+    auto phaseAt     = PhaseClock::now();
+    const auto lap   = [&phaseAt](const pathshare::SlicePhase phase)
+    {
+        const auto now = PhaseClock::now();
+        gSliceStats.addPhase(phase, std::chrono::duration_cast<std::chrono::nanoseconds>(now - phaseAt).count());
+        phaseAt = now;
+    };
+    const auto stopNow = [&]() -> bool
+    {
+        return planOver() || (budgetBound && pathbudget::over()) || (reserveBound && pathbudget::overBy(limitNs));
+    };
     bool over  = false;
     bool none  = false;
     bool done  = false;
 
     while (steps < kExpandPerPlan && walk.search)
     {
-        if (planOver() || (budgetBound && pathbudget::over()))
+        if (stopNow())
         {
             return PlanResult::Pending;
         }
+        phaseAt      = PhaseClock::now();
         auto& search = *walk.search;
         int   best     = -1;
         float bestCost = std::numeric_limits<float>::infinity();
@@ -1598,6 +1739,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             best     = static_cast<int>(i);
             bestCost = search.dist[i];
         }
+        lap(pathshare::SlicePhase::Pick);
         if (best < 0)
         {
             none = search.bestGoal < 0;
@@ -1658,7 +1800,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
 
         if (zone >= MAX_ZONEID || gLoaded.size() != MAX_ZONEID || gLoaded[zone] == 0)
         {
-            if (loads >= kFilesPerPlan || planOver() || (budgetBound && pathbudget::over()))
+            if (loads >= kFilesPerPlan || stopNow())
             {
                 return PlanResult::Pending;
             }
@@ -1687,17 +1829,21 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             }
         }
         search.settled[u] = 1;
+        lap(pathshare::SlicePhase::Load);
         if (search.warps && !layer1)
         {
             considerWarps(search, PChar, zone, rental, cap, tie, walk.tripWhat);
+            lap(pathshare::SlicePhase::Warps);
         }
-        if (moveShipsOn())
+        if (shipsOn)
         {
             considerRides(search, PChar, u, rental, cap, tie, walk.exitMiss, walk.rideMiss, walk.tripWhat);
+            lap(pathshare::SlicePhase::Rides);
         }
-        if (moveServicesOn())
+        if (servicesOn)
         {
             considerServices(search, PChar, u, rental, cap, tie, walk.tripWhat);
+            lap(pathshare::SlicePhase::Services);
         }
         std::vector<uint32> exits;
         if (zone < gExits.size())
@@ -1733,7 +1879,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             }
             // MOVE_SERVICES off: a bot already on a rental still cannot enter a no-mount zone.
             // On, the line is a dismount and then a walk, so it counts as open.
-            if (!moveServicesOn() && rental && !zoneutils::CanZoneUseMisc(out.to, xi::ZoneMisc::Mount))
+            if (!servicesOn && rental && !zoneMountOk(out.to))
             {
                 return false;
             }
@@ -1786,6 +1932,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             }
             relaxLine(search, PChar, u, v, edge, ei, rental, cap, tie);
         }
+        lap(pathshare::SlicePhase::Lines);
         ++steps;
     }
     auto takeRide = [&](const Search& search, const bool warpThere) -> std::vector<Planned>
@@ -1894,7 +2041,8 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     PlanResult result = PlanResult::Pending;
     {
         [[maybe_unused]] Depth depth;
-        const int perThink = static_cast<int>(std::clamp<uint32>(awayThinkEvery(), 1, 8));
+        // S415 R9: MOVE_PLAN_MIN_SLICES 0 is the R7 rule in full: one slice per think.
+        const int perThink = movePlanMinSlices() == 0 ? 1 : static_cast<int>(std::clamp<uint32>(awayThinkEvery(), 1, 8));
         result             = resumeSearch(walk, PChar, tick);
         for (int run = 1; run < perThink && result == PlanResult::Pending && gSliceFull && walk.search != nullptr; ++run)
         {
@@ -2115,7 +2263,7 @@ auto tryCross(CCharEntity* PChar, const Edge& hop) -> Cross
         ShowInfoFmt("bots: {} zone line {} refused (full)", PChar->getName(), hop.tag);
         return Cross::No;
     }
-    if (rentalChocobo(PChar) && !zoneutils::CanZoneUseMisc(hop.to, xi::ZoneMisc::Mount))
+    if (rentalChocobo(PChar) && !zoneMountOk(hop.to))
     {
         ShowInfoFmt("bots: {} zone line {} refused (mounted)", PChar->getName(), hop.tag);
         return Cross::No;
@@ -2829,7 +2977,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
     const bool   rhyme = charutils::hasKeyItem(PChar, xi::KeyItem::RhapsodyInWhite);
     const uint32 gil   = gilOf(PChar);
     const auto   blockMount = [&](const xi::ZoneId dest) {
-        return rental && !zoneutils::CanZoneUseMisc(dest, xi::ZoneMisc::Mount);
+        return rental && !zoneMountOk(dest);
     };
 
     if (homeWarpOpen())
@@ -3332,7 +3480,7 @@ void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const 
     const auto here = search.entry[node];
     const auto gil  = gilOf(PChar);
     const auto blockMount = [&](const uint16 dest) {
-        return rental && !zoneutils::CanZoneUseMisc(static_cast<xi::ZoneId>(dest), xi::ZoneMisc::Mount);
+        return rental && !zoneMountOk(static_cast<xi::ZoneId>(dest));
     };
 
     for (uint16 i = 0; i < std::size(kExits); ++i)
@@ -6054,7 +6202,25 @@ auto chainRode(const Search& search, const uint16 node) -> bool
 auto pickStable(const CCharEntity* PChar, const uint16 zone) -> const Stable*
 {
     const auto day   = raceDay();
-    const auto raced = PChar != nullptr && PChar->getCharVar("[ChocoGame]NextEntryTime") != 0;
+    // S415 R9: relaxLine asks this for every zone line it prices. getCharVar builds a std::string key and looks it up
+    // (a DB read when not cached), so inside a slice the answer is read once per char.
+    bool raced = false;
+    if (PChar != nullptr)
+    {
+        if (gSliceMemo.open && gSliceMemo.racedChar == PChar->id && gSliceMemo.raced >= 0)
+        {
+            raced = gSliceMemo.raced != 0;
+        }
+        else
+        {
+            raced = PChar->getCharVar("[ChocoGame]NextEntryTime") != 0;
+            if (gSliceMemo.open)
+            {
+                gSliceMemo.racedChar = PChar->id;
+                gSliceMemo.raced     = raced ? 1 : 0;
+            }
+        }
+    }
     for (const auto& row : kStables)
     {
         if (row.zone != zone)
@@ -6102,7 +6268,7 @@ auto chocoLegal(CCharEntity* PChar, const Stable& row) -> bool
     {
         return false;
     }
-    if (!zoneutils::CanZoneUseMisc(static_cast<xi::ZoneId>(row.to), xi::ZoneMisc::Mount))
+    if (!zoneMountOk(static_cast<xi::ZoneId>(row.to)))
     {
         return false;
     }
@@ -6161,9 +6327,9 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     // zoneReach loads zones and push_backs into gEdges. held may be an element of that vector.
     const Edge edge = held;
     const bool fromMount = nodeMounted(search, u) || (rental && u == search.start);
-    const bool mountDest = zoneutils::CanZoneUseMisc(edge.to, xi::ZoneMisc::Mount);
+    const bool mountDest = zoneMountOk(edge.to);
     const auto here      = u < search.entry.size() ? search.entry[u] : position_t{};
-    if (!moveServicesOn())
+    if (!planServicesOn())
     {
         // The switch off keeps the old foot price, and a rental still cannot enter a no-mount zone.
         if (rental && !mountDest)
@@ -6205,7 +6371,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
 
     const auto* stable = pickStable(PChar, nodeZone(search, u));
-    if (PChar == nullptr || stable == nullptr || !stable->stay || !mountDest || !moveServicesOn() || chainRode(search, u) || serviceHeld(gChocoHold, PChar->id))
+    if (PChar == nullptr || stable == nullptr || !stable->stay || !mountDest || !planServicesOn() || chainRode(search, u) || serviceHeld(gChocoHold, PChar->id))
     {
         return;
     }
@@ -6239,7 +6405,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
 
 void considerServices(Search& search, CCharEntity* PChar, const uint16 node, const bool rental, const float cap, const float tie, const std::string_view what)
 {
-    if (!moveServicesOn() || PChar == nullptr || node >= search.width)
+    if (!planServicesOn() || PChar == nullptr || node >= search.width)
     {
         return;
     }
@@ -6358,7 +6524,7 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
         {
             continue;
         }
-        if (rental && !zoneutils::CanZoneUseMisc(static_cast<xi::ZoneId>(land->zone), xi::ZoneMisc::Mount))
+        if (rental && !zoneMountOk(static_cast<xi::ZoneId>(land->zone)))
         {
             continue;
         }
@@ -7799,6 +7965,16 @@ auto takePathShareMinute() -> PathShareMinute
     out.sliceMaxUs     = slices.maxNs / 1000;
     out.sliceNodes     = slices.nodes;
     out.sliceFiles     = slices.files;
+    // S415 R9
+    out.usPerNode  = slices.usPerNode();
+    out.pickUs     = slices.phaseUsPerNode(pathshare::SlicePhase::Pick);
+    out.loadUs     = slices.phaseUsPerNode(pathshare::SlicePhase::Load);
+    out.warpsUs    = slices.phaseUsPerNode(pathshare::SlicePhase::Warps);
+    out.ridesUs    = slices.phaseUsPerNode(pathshare::SlicePhase::Rides);
+    out.servicesUs = slices.phaseUsPerNode(pathshare::SlicePhase::Services);
+    out.linesUs    = slices.phaseUsPerNode(pathshare::SlicePhase::Lines);
+    out.miscFiles  = gMinuteMiscFiles;
+    gMinuteMiscFiles = 0;
     return out;
 }
 
@@ -8698,7 +8874,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 }
                 return step;
             }
-            if (rentalChocobo(PChar) && !zoneutils::CanZoneUseMisc(hop.to, xi::ZoneMisc::Mount))
+            if (rentalChocobo(PChar) && !zoneMountOk(hop.to))
             {
                 if (!moveServicesOn() || bot == nullptr || packets == nullptr)
                 {

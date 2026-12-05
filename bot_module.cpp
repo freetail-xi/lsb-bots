@@ -1437,6 +1437,15 @@ class BotModule : public CPPModule
                                     share.plansFinished, share.planSlices, share.plansInProgress, share.plansQueued, share.oldestWaitSec,
                                     share.plansAbandoned, share.reservedSlices, share.sliceAvgUs, share.sliceMaxUs, share.sliceNodes, share.sliceFiles,
                                     share.oldestWho.empty() ? "" : ", oldest ", share.oldestWho);
+                        // S415 R9: what one settled zone node costs, split by phase (us per node), and the zone files read
+                        // for the mount flag (first use of a zone only; 0 on a warm server).
+                        if (share.sliceNodes > 0 || share.miscFiles > 0)
+                        {
+                            ShowInfoFmt("bots: planner node cost: {:.1f} us per node (pick {:.1f}, load {:.1f}, warps {:.1f}, rides {:.1f}, services {:.1f}, "
+                                        "lines {:.1f}), misc files {}",
+                                        share.usPerNode, share.pickUs, share.loadUs, share.warpsUs, share.ridesUs, share.servicesUs, share.linesUs,
+                                        share.miscFiles);
+                        }
                     }
                     bots::reportPrepareRuns();
                     bots::townMinuteLine();
@@ -1892,11 +1901,14 @@ class BotModule : public CPPModule
         // is done instead of losing it when the rotation moves past it.
         {
             const std::size_t count = online_.size();
-            std::vector<uint8> placed(count, 0);
+            // S415 R9: the per-tick buffers are kept across ticks (cleared, not reallocated). The waiter map and the
+            // online_ pass only run when someone waits.
+            static std::vector<uint8>                placed;
+            static std::unordered_map<uint32, int64> since;
+            placed.assign(count, 0);
+            since.clear();
             {
                 const auto waiting = bots::routePlanWaiters(now);
-                std::unordered_map<uint32, int64> since;
-                since.reserve(waiting.size());
                 for (const auto& [id, at] : waiting)
                 {
                     since.emplace(id, at);

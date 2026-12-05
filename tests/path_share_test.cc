@@ -485,6 +485,43 @@ void sliceStats()
     check(stats.count == 2 && stats.avgNs() == 100000 && stats.maxNs == 150000 && stats.nodes == 60 && stats.files == 2, "slice stats add");
     const auto held = stats.take();
     check(held.count == 2 && stats.count == 0 && stats.maxNs == 0 && stats.avgNs() == 0, "take resets");
+
+    // S415 R9: per-node phase split.
+    SliceStats phases;
+    phases.add(200000, 20, 0);
+    phases.addPhase(SlicePhase::Pick, 20000);
+    phases.addPhase(SlicePhase::Lines, 100000);
+    phases.addPhase(SlicePhase::Lines, 60000);
+    phases.addPhase(SlicePhase::Warps, -5); // a clock step back is ignored
+    check(phases.phaseUsPerNode(SlicePhase::Pick) == 1.0 && phases.phaseUsPerNode(SlicePhase::Lines) == 8.0 &&
+              phases.phaseUsPerNode(SlicePhase::Warps) == 0.0 && phases.usPerNode() == 10.0,
+          "phase us per node");
+    (void)phases.take();
+    check(phases.phaseNs[static_cast<std::size_t>(SlicePhase::Lines)] == 0 && phases.usPerNode() == 0.0, "take resets phases");
+}
+
+// S415 R9: the reserve stops at PATH_BUDGET_MS + MOVE_PLAN_MS of shared path time (reserveRoom false), and then only
+// budget room or the one real-player follow can get a slice. With room it is the R8 rule.
+void planReserveCeiling()
+{
+    PlanWindow window;
+    PlanAsk    ask;
+    ask.minSlices   = 2;
+    ask.budgetRoom  = false;
+    ask.reserveRoom = true;
+    check(window.grant(1, ask) == PlanGrant::Reserved, "reserve under the ceiling");
+    ask.reserveRoom = false;
+    check(window.grant(1, ask) == PlanGrant::Budget, "reserve past budget + plan ms refuses");
+    ask.required = true;
+    check(window.grant(1, ask) == PlanGrant::Required, "real-player follow still passes once");
+    check(window.grant(1, ask) == PlanGrant::Budget, "only once");
+    ask.required    = false;
+    ask.reserveRoom = true;
+    check(window.grant(1, ask) == PlanGrant::Budget, "min slices 2 used (the follow counts as a slice)");
+    check(window.grant(3, ask) == PlanGrant::Reserved, "a new tick under the ceiling reserves again");
+    ask.reserveRoom = false;
+    ask.budgetRoom  = true;
+    check(window.grant(2, ask) == PlanGrant::Shared, "no reserve, budget room: shared");
 }
 
 int main()
@@ -506,6 +543,7 @@ int main()
     planGrantModel();
     planWaiterRule();
     sliceStats();
+    planReserveCeiling();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

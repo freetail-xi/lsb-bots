@@ -846,6 +846,18 @@ inline auto over() -> bool
     return spentNs + openElapsed() >= limitNs;
 }
 
+// S415 R9: the shared path time this tick (including a route search in progress) has reached the budget plus extraNs.
+// The planner's reserved share stops here (extraNs = MOVE_PLAN_MS), so the tick never spends more than
+// PATH_BUDGET_MS + MOVE_PLAN_MS on paths because of it. False while the budget is off.
+inline auto overBy(const int64 extraNs) -> bool
+{
+    if (!on || farDepth > 0)
+    {
+        return false;
+    }
+    return spentNs + openElapsed() >= limitNs + extraNs;
+}
+
 // One refusal per bot per tick. A query with no current bot still counts each gate.
 inline void noteDefer()
 {
@@ -1857,7 +1869,7 @@ inline auto movePlanMs() -> uint32
 // them. 0: no reserved slices (the R7 rule).
 inline auto movePlanMinSlices() -> uint32
 {
-    return settingOr<uint32>("bots.MOVE_PLAN_MIN_SLICES", 8);
+    return settingOr<uint32>("bots.MOVE_PLAN_MIN_SLICES", 2);
 }
 
 // Seconds a mission, hourglass, or bag walk may go without getting closer before it warps or takes one instant hop.
@@ -3839,6 +3851,16 @@ struct PathShareMinute
     int64 sliceMaxUs{};
     int64 sliceNodes{}; // zone nodes settled this minute
     int64 sliceFiles{}; // zone files read this minute (first loads)
+    // S415 R9: slice time per settled node (us), split by phase (bot_path_share.h SlicePhase), and the zone files
+    // read for the mount flag (first use of a zone; zoneutils::CanZoneUseMisc read one on every call before R9).
+    double usPerNode{};
+    double pickUs{};
+    double loadUs{};
+    double warpsUs{};
+    double ridesUs{};
+    double servicesUs{};
+    double linesUs{};
+    int64  miscFiles{};
     // S415 R8: who the oldest live waiter is: "name (trip, goal X, in Y, search yes/no, slices n, hops h, gate)".
     std::string oldestWho;
 };
