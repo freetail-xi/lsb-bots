@@ -120,26 +120,6 @@ int main()
         check(near(lineOrderSeconds({ 1, 50.0f, 120.0f }), 170.0f), "order seconds");
     }
 
-    // S415 R13: the alternative-line re-plan.
-    {
-        const std::vector<LineOption> others{ { 21, 400.0f, 0.0f }, { 22, 100.0f, 600.0f } };
-        check(!lineStallAltPick(0.0f, others).has_value(), "a clean chosen line asks no re-plan");
-        check(lineStallAltPick(300.0f, others) == 21u, "a lighter line into the same zone");
-        check(!lineStallAltPick(300.0f, { { 22, 100.0f, 600.0f } }).has_value(), "only heavier lines: no re-plan");
-        check(!lineStallAltPick(600.0f, { { 22, 100.0f, 600.0f } }).has_value(), "an equal penalty is no alternative");
-        check(!lineStallAltPick(600.0f, {}).has_value(), "the only line into that zone: no re-plan");
-        check(lineStallAltPick(600.0f, { { 21, 500.0f, 60.0f }, { 23, 450.0f, 120.0f } }) == 21u, "best by walk plus penalty");
-
-        // The re-plan's result: only a plan over another line between the same two zones replaces the original.
-        check(lineStallAltTaken(true, true, true, false, 0.0f, 600.0f), "re-plan over the other line taken");
-        check(!lineStallAltTaken(false, false, false, false, 0.0f, 600.0f), "re-plan Over or None: original kept");
-        check(!lineStallAltTaken(true, false, false, false, 0.0f, 600.0f), "re-plan by warp or ride only: original kept");
-        check(!lineStallAltTaken(true, true, false, false, 0.0f, 600.0f), "re-plan into another zone: original kept");
-        check(!lineStallAltTaken(true, true, true, true, 0.0f, 600.0f), "re-plan over the same line: original kept");
-        check(!lineStallAltTaken(true, true, true, false, 600.0f, 600.0f), "re-plan over an equally penalised line: original kept");
-        check(!lineStallAltTaken(true, true, true, false, 0.0f, 0.0f), "penalty gone meanwhile: original kept");
-    }
-
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";

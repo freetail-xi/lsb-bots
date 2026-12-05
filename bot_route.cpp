@@ -186,7 +186,6 @@ struct Search
     float                   bestGoalTime{std::numeric_limits<float>::infinity()};
     uint32                  bestGoalGil{};
     bool                    serviceOver{}; // the over-cap chain used a ship or a dungeon exit
-    uint32                  altBlock{static_cast<uint32>(-1)}; // S415 R13: the alternative-line re-plan leaves this line out
     uint16                  overAt{};
     bool                    rideToGoal{}; // a ferry or airship whose destination is the goal
     uint16                  rideNode{};
@@ -329,11 +328,6 @@ struct Walk
     timer::time_point       progressCheck{};
     timer::time_point       stallNotedAt{}; // progressAt of the stand that already logged "stalled at"
     timer::time_point       lineStallAt{};  // S415 R12: progressAt of the stall already counted toward the line's penalty
-    // S415 R13: the alternative-line re-plan. altKeep is the chosen plan, kept while the re-plan without its penalised
-    // first line (altLine) runs; altActive while walk.search is that re-plan.
-    std::vector<Planned>    altKeep;
-    uint32                  altLine{static_cast<uint32>(-1)};
-    bool                    altActive{};
     bool                    stepOn{};       // a party walk is stepping on from the snapped stand toward the line
     uint32                  stepOnLine{};   // ...for this line index
     std::size_t             stepOnHop{static_cast<std::size_t>(-1)}; // ...and this hop
@@ -475,7 +469,7 @@ pathshare::FarRouteCache<FarCached> gFarCache;
 std::unordered_map<uint32, LineStall> gLineStalls;
 
 // The line's learned seconds now. 0 for a line that never stalled. S415 R13: never part of the search's costs; it only
-// orders candidate lines (nearestExit) and picks the alternative-line re-plan. A row that decayed away is dropped here.
+// orders candidate lines (nearestExit). A row that decayed away is dropped here.
 auto linePenalty(const uint32 index, const int64 nowMs) -> float
 {
     if (gLineStalls.empty())
@@ -1183,8 +1177,6 @@ void beginSearch(Walk& walk, CCharEntity* PChar)
     }
     walk.planGate    = false;
     walk.meetServed  = false;
-    walk.altActive   = false; // S415 R13: any new search ends an alternative-line re-plan (startAltPlan sets it again)
-    walk.altKeep.clear();
     walk.planSlices  = 0; // S415 R7: a new search starts as a new plan (planSince is kept: the wait goes on)
     walk.serviceOver = false;
     auto search    = std::make_unique<Search>();
@@ -1311,11 +1303,6 @@ auto hopPoint(const Planned& hop) -> position_t
 
 auto lineBlocked(const Walk& walk, const uint32 index) -> bool
 {
-    // S415 R13: the alternative-line re-plan's left-out line (only while that search runs).
-    if (walk.search != nullptr && walk.search->altBlock == index)
-    {
-        return true;
-    }
     return std::find(walk.blocked.begin(), walk.blocked.end(), index) != walk.blocked.end();
 }
 
@@ -2071,120 +2058,6 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     return PlanResult::Pending;
 }
 
-auto routeNoted(uint32 id, char kind, uint32 key) -> bool;
-
-// S415 R13: the first zone line hop of a plan, if any.
-auto firstLineHop(const std::vector<Planned>& hops) -> std::optional<uint32>
-{
-    for (const auto& hop : hops)
-    {
-        if (hop.kind == HopKind::Line)
-        {
-            return hop.line < gEdges.size() ? std::optional<uint32>(hop.line) : std::nullopt;
-        }
-    }
-    return std::nullopt;
-}
-
-// S415 R13: the planner's one use of the learned line penalty. The search priced every line on real seconds and chose
-// this plan. When its first line hop is penalised and another line into the same next zone has a smaller penalty, the
-// plan is kept aside and the search runs once more with the penalised line left out (Search::altBlock). finishAltPlan
-// takes that re-plan only when it crosses one of those other lines; Over, None or another way keeps this plan.
-auto startAltPlan(Walk& walk, CCharEntity* PChar) -> bool
-{
-    if (PChar == nullptr || walk.hops.empty() || gLineStalls.empty())
-    {
-        return false;
-    }
-    const auto first = firstLineHop(walk.hops);
-    if (!first)
-    {
-        return false;
-    }
-    const auto  line  = *first;
-    const auto  nowMs = tickMs(timer::now());
-    const float pen   = linePenalty(line, nowMs);
-    if (!(pen > 0.0f))
-    {
-        return false;
-    }
-    const Edge chosen = gEdges[line];
-    const auto zone   = zoneIndex(chosen.from);
-    if (zone < 0 || static_cast<std::size_t>(zone) >= gExits.size())
-    {
-        return false;
-    }
-    const bool              here = PChar->getZone() == chosen.from;
-    std::vector<LineOption> others;
-    for (const auto ei : gExits[static_cast<std::size_t>(zone)])
-    {
-        if (ei == line || ei >= gEdges.size() || lineBlocked(walk, ei) || gEdges[ei].to != chosen.to)
-        {
-            continue;
-        }
-        others.push_back(LineOption{ ei, here ? walkSeconds(PChar, PChar->loc.p, gEdges[ei].origin) : 0.0f, linePenalty(ei, nowMs) });
-    }
-    const auto alt = lineStallAltPick(pen, others);
-    if (!alt)
-    {
-        return false;
-    }
-    if (routeNoted(PChar->id, 'a', line))
-    {
-        ShowInfoFmt("bots: {} plans again without zone line {} toward {} (penalised +{:.0f}s; {} is open)", PChar->getName(), chosen.tag,
-                    zoneLabel(chosen.to), pen, gEdges[*alt].tag);
-    }
-    auto keep = std::move(walk.hops);
-    walk.hops.clear();
-    beginSearch(walk, PChar);
-    walk.search->altBlock = line;
-    walk.altKeep          = std::move(keep);
-    walk.altLine          = line;
-    walk.altActive        = true;
-    return true;
-}
-
-auto finishAltPlan(Walk& walk, CCharEntity* PChar, const PlanResult result, const timer::time_point tick) -> PlanResult
-{
-    walk.altActive  = false;
-    auto       keep = std::move(walk.altKeep);
-    const auto line = walk.altLine;
-    walk.altKeep.clear();
-    walk.altLine = static_cast<uint32>(-1);
-    if (keep.empty() || line >= gEdges.size())
-    {
-        return result;
-    }
-    const Edge  chosen    = gEdges[line];
-    const auto  nowMs     = tickMs(tick);
-    const float pen       = linePenalty(line, nowMs);
-    const auto  first     = result == PlanResult::Ready ? firstLineHop(walk.hops) : std::nullopt;
-    bool        sameZones = false;
-    float       newPen    = 0.0f;
-    if (first)
-    {
-        sameZones = gEdges[*first].from == chosen.from && gEdges[*first].to == chosen.to;
-        newPen    = linePenalty(*first, nowMs);
-    }
-    const auto name = PChar != nullptr ? std::string(PChar->getName()) : std::string{};
-    const auto id   = PChar != nullptr ? PChar->id : 0u;
-    if (lineStallAltTaken(result == PlanResult::Ready, first.has_value(), sameZones, first && *first == line, newPen, pen))
-    {
-        if (routeNoted(id, 'A', line))
-        {
-            ShowInfoFmt("bots: {} takes zone line {} toward {} instead of penalised {}", name, gEdges[*first].tag, zoneLabel(chosen.to), chosen.tag);
-        }
-        return PlanResult::Ready;
-    }
-    if (routeNoted(id, 'K', line))
-    {
-        const char* why = result == PlanResult::Over ? "the other line is over the hop cap" : result == PlanResult::Ready ? "no plan over the other line" : "no route over the other line";
-        ShowInfoFmt("bots: {} keeps penalised zone line {} toward {} ({})", name, chosen.tag, zoneLabel(chosen.to), why);
-    }
-    walk.hadFailure = false;
-    return installHops(walk, std::move(keep), tick);
-}
-
 // S415 R7: one plan slice with the FIFO bookkeeping. planSince is stamped by the first ask and cleared when the search
 // ends (any result but Pending), so the module's order (routePlanWaiters) puts a waiting or unfinished plan first.
 auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> PlanResult
@@ -2219,7 +2092,6 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     // slice stopped only on the 48-zone cap and the next one is granted (MOVE_PLAN_MS, the reserved share or budget
     // room). The FIFO puts the oldest waiter first, so the extra slices finish the oldest plans first.
     PlanResult result = PlanResult::Pending;
-    const bool altRun = walk.altActive; // S415 R13: this search is the alternative-line re-plan
     {
         [[maybe_unused]] Depth depth;
         // S415 R9: MOVE_PLAN_MIN_SLICES 0 is the R7 rule in full: one slice per think.
@@ -2228,15 +2100,6 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         for (int run = 1; run < perThink && result == PlanResult::Pending && gSliceFull && walk.search != nullptr; ++run)
         {
             result = resumeSearch(walk, PChar, tick, true);
-        }
-        // S415 R13: a chosen plan over a penalised line gets one re-plan over another line into the same zone.
-        if (result != PlanResult::Pending && altRun)
-        {
-            result = finishAltPlan(walk, PChar, result, tick);
-        }
-        else if (result == PlanResult::Ready && startAltPlan(walk, PChar))
-        {
-            result = PlanResult::Pending;
         }
     }
     if (result != PlanResult::Pending)

@@ -40,6 +40,7 @@ enum class JoinWhy : std::uint8_t
     Row,    // a party row (with or without a gap)
     Zoning, // between zones, no row
     Left,   // S415 R13: the inviter left this map while this invite was held for it
+    Away,   // S415 R14: the inviter is not on this map but has a party row or was here for this invite
 };
 
 struct JoinCheck
@@ -57,8 +58,12 @@ inline constexpr std::int64_t kJoinWaitMs = 10'000;
 // has been held so far. inviterHeld (S415 R13): this same invite was already held for the inviter's side
 // (it was between zones here). An inviter that is now gone from this map is mid zone change into another
 // process, where its row is back before its pointer: the hold goes on until maxWaitMs, it never accepts.
+// inviterAway (S415 R14): the inviter is not on this map (inviterKnown false) and has a party row, or was on this map
+// for this invite. It may be changing maps (its new map has the row before the pointer), so the accept waits until
+// maxWaitMs and then goes ahead (Accept with why Away: the other map has had the time to put its party back). An
+// inviter on another map with no row and never seen here is a genuine cross-map invite and is not delayed.
 inline auto joinGuard(const JoinSide self, const bool inviterKnown, const JoinSide inviter, const std::int64_t waitedMs, const bool inviterHeld = false,
-                      const std::int64_t maxWaitMs = kJoinWaitMs) -> JoinCheck
+                      const bool inviterAway = false, const std::int64_t maxWaitMs = kJoinWaitMs) -> JoinCheck
 {
     const auto held = [&](const bool inviterSide, const JoinWhy why) -> JoinCheck
     {
@@ -92,6 +97,10 @@ inline auto joinGuard(const JoinSide self, const bool inviterKnown, const JoinSi
     if (!inviterKnown && inviterHeld)
     {
         return held(true, JoinWhy::Left);
+    }
+    if (!inviterKnown && inviterAway)
+    {
+        return { waitedMs >= maxWaitMs ? JoinGuard::Accept : JoinGuard::Wait, true, JoinWhy::Away };
     }
     return {};
 }
@@ -135,6 +144,8 @@ inline constexpr auto joinGuardText(const JoinCheck check) -> const char*
             return check.inviterSide ? "inviter zoning" : "zoning";
         case JoinWhy::Left:
             return "inviter left this map between zones";
+        case JoinWhy::Away:
+            return "inviter not on this map with a party row or just left, waiting for its map";
     }
     return "accept";
 }

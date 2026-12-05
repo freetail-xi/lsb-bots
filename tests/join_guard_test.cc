@@ -94,6 +94,27 @@ int main()
         check(joinGuard(staleRow, false, clear, 0, true).step == JoinGuard::Skip && !joinGuard(staleRow, false, clear, 0, true).inviterSide,
               "own row before the left inviter");
     }
+    // S415 R14: an inviter not on this map with a party row (or seen here for this invite) is held until the wait,
+    // then accepted; a genuine cross-map inviter (no row, never here) is not delayed.
+    {
+        const auto c = joinGuard(clear, false, clear, 0, false, true);
+        check(c.step == JoinGuard::Wait && c.inviterSide && c.why == JoinWhy::Away, "inviter away with a row: held");
+        check(std::string_view(joinGuardLead(c)) == "between zones", "inviter away lead");
+        check(joinGuard(clear, false, clear, kJoinWaitMs - 1, false, true).step == JoinGuard::Wait, "inviter away: held until the wait");
+        const auto after = joinGuard(clear, false, clear, kJoinWaitMs, false, true);
+        check(after.step == JoinGuard::Accept && after.why == JoinWhy::Away, "inviter away: accepted after the wait");
+        check(joinGuard(clear, false, clear, 0, false, false).step == JoinGuard::Accept && joinGuard(clear, false, clear, 0, false, false).why == JoinWhy::None,
+              "cross-map inviter with no row: not delayed");
+        // On this map the inviter's own side decides; away is only for an inviter not here.
+        check(joinGuard(clear, true, inParty, 0, false, true).step == JoinGuard::Accept, "inviter here with a party: away ignored");
+        // Held for it here first, then gone: the R13 rule (decline after the wait) wins.
+        check(joinGuard(clear, false, clear, kJoinWaitMs, true, true).step == JoinGuard::Skip, "held then left: declined, not accepted");
+        // Own side still first.
+        check(joinGuard(staleRow, false, clear, 0, false, true).step == JoinGuard::Skip, "own row before the away inviter");
+        check(joinGuard(clear, false, clear, 0, false, true, 5'000).step == JoinGuard::Wait &&
+                  joinGuard(clear, false, clear, 5'000, false, true, 5'000).step == JoinGuard::Accept,
+              "away wait follows maxWaitMs");
+    }
     // S415 R13 (finding 6): the hold restarts only for a new invite, not on a gap between asks.
     {
         const auto stale = joinHoldStaleMs(400);

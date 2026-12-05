@@ -356,8 +356,8 @@ inline auto stallRetryOk(const bool partyWalk, const bool alreadyRetried, const 
 // bot's own: a fight, a pull), at most kLineStallMax. The penalty is a preference only: the hop cap is judged
 // on the walk's real seconds, so a penalised only road is still taken.
 // S415 R13: the planner's search costs are real seconds only (the penalty is not in Search::dist). The penalty
-// orders candidate lines (nearestExit: next-best line, partyStallRetry, takeNextLine, route out) and, after a plan
-// is chosen, asks for one re-plan over another line into the same next zone (lineStallAltPick / lineStallAltTaken).
+// orders candidate lines (nearestExit: next-best line, partyStallRetry, takeNextLine, route out) only.
+// S415 R14: the R13 alternative-line re-plan is gone; the search has no penalty input at all.
 inline constexpr std::int64_t kLineStallHalfLifeMs = 30LL * 60 * 1000;
 inline constexpr float        kLineStallFree       = 1.0f;
 inline constexpr float        kLineStallSeconds    = 60.0f;
@@ -473,34 +473,6 @@ inline auto lineStallPick(const std::vector<LineOption>& options) -> std::option
         }
     }
     return best;
-}
-
-// The plan's first line hop is penalised (chosenPen > 0): the best other line into the same next zone with a smaller
-// penalty, if any. others: the other open lines between the same two zones (the chosen one left out).
-inline auto lineStallAltPick(const float chosenPen, const std::vector<LineOption>& others) -> std::optional<std::uint32_t>
-{
-    if (!(chosenPen > 0.0f))
-    {
-        return std::nullopt;
-    }
-    std::vector<LineOption> lighter;
-    for (const auto& option : others)
-    {
-        if (option.pen < chosenPen)
-        {
-            lighter.push_back(option);
-        }
-    }
-    return lineStallPick(lighter);
-}
-
-// The re-plan with the penalised line left out replaces the original plan only when it is a plan (not Over, not None:
-// planned false) whose first line hop is another line between the same two zones with a smaller penalty. Anything
-// else keeps the original plan, so the retry can never turn into a hop-cap failure or a lost route.
-inline auto lineStallAltTaken(const bool planned, const bool hasLine, const bool sameZones, const bool sameLine, const float newPen, const float chosenPen)
-    -> bool
-{
-    return planned && hasLine && sameZones && !sameLine && newPen < chosenPen;
 }
 
 } // namespace bots

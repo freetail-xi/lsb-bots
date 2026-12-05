@@ -749,6 +749,7 @@ struct JoinHold
     timer::time_point since{};
     timer::time_point seen{};        // the last ask (joinHoldStaleMs is only a safety net)
     bool              inviterHeld{}; // held at least once because the inviter was between zones here
+    bool              seenHere{};    // S415 R14: this inviter was on this map while its invite was pending
 };
 
 auto joinHolds() -> std::map<uint32, JoinHold>&
@@ -797,22 +798,37 @@ auto joinGuardStep(Bot& bot, PacketSystem& packets) -> JoinGuard
     {
         PFrom = zoneutils::GetChar(fromId);
     }
-    const auto now   = timer::now();
-    auto&      holds = joinHolds();
-    const auto found = holds.find(bot.charId);
-    const bool have  = found != holds.end() && found->second.since != timer::time_point{};
-    const auto since = have ? std::chrono::duration_cast<std::chrono::milliseconds>(now - found->second.seen).count() : 0;
-    auto&      hold  = holds[bot.charId];
+    const auto now      = timer::now();
+    auto&      holds    = joinHolds();
+    const auto found    = holds.find(bot.charId);
+    const bool have     = found != holds.end() && found->second.since != timer::time_point{};
+    const bool seenHere = found != holds.end() && found->second.from == fromId && found->second.seenHere;
+    const auto since    = have ? std::chrono::duration_cast<std::chrono::milliseconds>(now - found->second.seen).count() : 0;
+    auto&      hold     = holds[bot.charId];
     if (joinHoldRestart(have, have && hold.from == fromId, since, joinHoldStaleMs(static_cast<std::int64_t>(awayThinkEvery()) * 400)))
     {
-        hold = JoinHold{ fromId, now, now, false };
+        hold = JoinHold{ fromId, now, now, false, seenHere };
     }
-    hold.seen         = now;
+    hold.seen = now;
+    // S415 R14: an inviter that is not on this map is held (kJoinWaitMs, then accepted) when it has a party row or was
+    // here for this invite: it may be changing maps. One with no row never seen here is a genuine cross-map invite.
+    if (PFrom != nullptr)
+    {
+        hold.seenHere = true;
+    }
+    const bool away   = PFrom == nullptr && !hold.inviterHeld && (hold.seenHere || partyRow(fromId));
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - hold.since).count();
-    const auto check  = joinGuard(joinSide(PChar), PFrom != nullptr, joinSide(PFrom), waited, hold.inviterHeld);
+    const auto check  = joinGuard(joinSide(PChar), PFrom != nullptr, joinSide(PFrom), waited, hold.inviterHeld, away);
     if (check.step == JoinGuard::Accept)
     {
-        holds.erase(bot.charId);
+        if (check.why == JoinWhy::Away && throttle(bot, 0xE2105u, fromId, std::chrono::minutes(1), now))
+        {
+            ShowInfoFmt("bots: {} accepts {}'s invite after the wait ({})", bot.name, fromId, joinGuardText(check));
+        }
+        // S415 R14: the record stays while this invite is pending (seenHere); the clock starts over for a later hold
+        // (a weapon or bazaar wait between the guard and the accept). think drops it when the invite is gone.
+        hold.since       = timer::time_point{};
+        hold.inviterHeld = false;
         return JoinGuard::Accept;
     }
     const std::string from = PFrom != nullptr ? std::string(PFrom->getName()) : std::to_string(fromId);
@@ -21003,43 +21019,49 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
             }
             // S415 R13: the join guard (a party row the accept would insert twice) holds or declines before the
-            // bazaar closes, work stops or a weapon buy starts.
-            if (joinGuardStep(bot, packets) != JoinGuard::Accept)
+            // bazaar closes, work stops or a weapon buy starts. S415 R14: Wait skips only the rest of the accept this
+            // tick (no bazaar close, no stop, no weapon, no accept); the rest of think (help, fights, follow, idle)
+            // still runs. Skip already declined.
+            const auto joinStep = joinGuardStep(bot, packets);
+            if (joinStep == JoinGuard::Skip)
             {
                 return;
             }
-            // The price menu has to close or the bazaar icon stays hidden. The invite is accepted on the next tick.
-            if (inviteCloseTrips(bot, packets, PChar, tick, true))
+            if (joinStep == JoinGuard::Accept)
             {
-                return;
-            }
-            // The line stays in the water until acceptInvite. A decline below (no weapon, a loop,
-            // a party row) used to end the trip and then turn the invite down. The log is in acceptInvite.
-            inviteStopWork(bot, tick);
-            if (allianceInvite && !allianceTrustsClear(bot, packets, PChar, tick))
-            {
-                return;
-            }
-            if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
-                PFrom != nullptr && zoneLoopAvoids(bot, PFrom->id, xi::ZoneId{}, tick))
-            {
-                declineInvite(bot, packets);
-                return;
-            }
-            // PopMember already dropped the pointer. The row is still there until reload, and accepting
-            // a party while it is there inserts a second one.
-            if (PChar->PParty == nullptr && partyRow(PChar->id) && !releaseStaleParty(PChar))
-            {
-                declineInvite(bot, packets);
-                return;
-            }
-            // No weapon: buy one before a party invite. An alliance invite is already a party, so the weapon gate does not hold it.
-            // A real player's party invite waits two minutes, and a different inviter starts that wait over.
-            // A bot's invite is declined when the buy does not start, so it does not sit forever.
-            // A cast and a weapon wait do not leave think(); the rest of the tick still runs.
-            if (inviteWeapon(bot, packets, PChar, tick, allianceInvite, true) == InviteWeapon::Accept)
-            {
-                acceptInvite(bot, packets);
+                // The price menu has to close or the bazaar icon stays hidden. The invite is accepted on the next tick.
+                if (inviteCloseTrips(bot, packets, PChar, tick, true))
+                {
+                    return;
+                }
+                // The line stays in the water until acceptInvite. A decline below (no weapon, a loop,
+                // a party row) used to end the trip and then turn the invite down. The log is in acceptInvite.
+                inviteStopWork(bot, tick);
+                if (allianceInvite && !allianceTrustsClear(bot, packets, PChar, tick))
+                {
+                    return;
+                }
+                if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
+                    PFrom != nullptr && zoneLoopAvoids(bot, PFrom->id, xi::ZoneId{}, tick))
+                {
+                    declineInvite(bot, packets);
+                    return;
+                }
+                // PopMember already dropped the pointer. The row is still there until reload, and accepting
+                // a party while it is there inserts a second one.
+                if (PChar->PParty == nullptr && partyRow(PChar->id) && !releaseStaleParty(PChar))
+                {
+                    declineInvite(bot, packets);
+                    return;
+                }
+                // No weapon: buy one before a party invite. An alliance invite is already a party, so the weapon gate does not hold it.
+                // A real player's party invite waits two minutes, and a different inviter starts that wait over.
+                // A bot's invite is declined when the buy does not start, so it does not sit forever.
+                // A cast and a weapon wait do not leave think(); the rest of the tick still runs.
+                if (inviteWeapon(bot, packets, PChar, tick, allianceInvite, true) == InviteWeapon::Accept)
+                {
+                    acceptInvite(bot, packets);
+                }
             }
         }
     }
@@ -23833,7 +23855,8 @@ auto takeInvite(Bot& bot, PacketSystem& packets, const timer::time_point tick) -
         return false;
     }
     // S415 R13: the join guard first, so a held or declined invite has not stopped work or started a weapon buy.
-    // Wait keeps the claim; Skip already declined (the invite is gone).
+    // Wait keeps the claim; Skip already declined (the invite is gone). S415 R14: Wait (false) only makes pilotTakeInvite
+    // hold think's invite branches this tick; think goes on with help, fights, follow and idle as before.
     if (const auto guard = joinGuardStep(bot, packets); guard != JoinGuard::Accept)
     {
         return guard == JoinGuard::Skip;
