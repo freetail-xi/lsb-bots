@@ -6181,6 +6181,38 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         const bool leaderWalks = partyLocalFirstOn() && !apartWaiting(PChar, rec);
         std::erase_if(apartSince, [&](const auto& row) { return row.first.first == PChar->id && tick - row.second > std::chrono::hours(2); });
         std::erase_if(apartZone, [&](const auto& row) { return row.first.first == PChar->id && !apartSince.contains(row.first); });
+        // S415 R18 audit: when the LEADER is the one away (no pool member shares its zone while two or more stand
+        // together elsewhere: a lead handed to the walker, or a leader idling off), the members are not the ones to
+        // drop. And at most one drop per party per minute, so a misjudged clock can't dissolve a party in a few ticks.
+        static std::unordered_map<uint32, timer::time_point> lastLocalDrop;
+        bool dropsHeld = false;
+        if (partyLocalFirstOn())
+        {
+            std::unordered_map<uint16, int> awayIn;
+            int here = 0;
+            for (auto* PMember : PChar->PParty->members)
+            {
+                if (PMember == PChar || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+                {
+                    continue;
+                }
+                if (!memberAway(PMember))
+                {
+                    ++here;
+                }
+                else if (PMember->loc.zone != nullptr)
+                {
+                    ++awayIn[static_cast<uint16>(PMember->getZone())];
+                }
+            }
+            const bool leaderOdd = here == 0 && std::ranges::any_of(awayIn, [](const auto& z) { return z.second >= 2; });
+            const auto last      = lastLocalDrop.find(PChar->id);
+            dropsHeld            = leaderOdd || (last != lastLocalDrop.end() && tick - last->second < std::chrono::minutes(1));
+            if (lastLocalDrop.size() > 4096)
+            {
+                std::erase_if(lastLocalDrop, [&](const auto& row) { return tick - row.second > std::chrono::minutes(5); });
+            }
+        }
         for (auto* PMember : PChar->PParty->members)
         {
             if (PMember == PChar || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
@@ -6219,7 +6251,11 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
                 waiting,
                 leaderWalks && inWaitZone,
             };
-            const auto drop = added ? partylocal::ApartDrop::Keep : partylocal::apartDrop(facts, hopelessOn);
+            const auto drop = (added || dropsHeld) ? partylocal::ApartDrop::Keep : partylocal::apartDrop(facts, hopelessOn);
+            if (drop != partylocal::ApartDrop::Keep && partyLocalFirstOn())
+            {
+                lastLocalDrop[PChar->id] = tick;
+            }
             if (drop == partylocal::ApartDrop::Timeout)
             {
                 ShowInfoFmt("bots: {} drops {} from the party: never reached {} ({} min)", PChar->getName(), PMember->getName(),
