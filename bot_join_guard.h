@@ -32,10 +32,21 @@ enum class JoinGuard : std::uint8_t
     Skip, // a row with no party (or the invitee already in one): decline, the insert would fail
 };
 
+// Why a side holds or declines (the log line's words).
+enum class JoinWhy : std::uint8_t
+{
+    None,
+    Party,  // the bot is already in a party
+    Row,    // a party row (with or without a gap)
+    Zoning, // between zones, no row
+    Left,   // S415 R13: the inviter left this map while this invite was held for it
+};
+
 struct JoinCheck
 {
     JoinGuard step{ JoinGuard::Accept };
     bool      inviterSide{}; // whose row (or party) it is, for the log line
+    JoinWhy   why{ JoinWhy::None };
 };
 
 // How long a gap may hold one invite before it is declined.
@@ -43,53 +54,89 @@ inline constexpr std::int64_t kJoinWaitMs = 10'000;
 
 // self: the bot accepting a party invite. inviter: only when it is a character on this process (else
 // inviterKnown false; the other map's handler checks its own side). waitedMs: how long this invite
-// has been held so far.
-inline auto joinGuard(const JoinSide self, const bool inviterKnown, const JoinSide inviter, const std::int64_t waitedMs, const std::int64_t maxWaitMs = kJoinWaitMs)
-    -> JoinCheck
+// has been held so far. inviterHeld (S415 R13): this same invite was already held for the inviter's side
+// (it was between zones here). An inviter that is now gone from this map is mid zone change into another
+// process, where its row is back before its pointer: the hold goes on until maxWaitMs, it never accepts.
+inline auto joinGuard(const JoinSide self, const bool inviterKnown, const JoinSide inviter, const std::int64_t waitedMs, const bool inviterHeld = false,
+                      const std::int64_t maxWaitMs = kJoinWaitMs) -> JoinCheck
 {
-    const auto held = [&](const bool inviterSide) -> JoinCheck
+    const auto held = [&](const bool inviterSide, const JoinWhy why) -> JoinCheck
     {
-        return { waitedMs >= maxWaitMs ? JoinGuard::Skip : JoinGuard::Wait, inviterSide };
+        return { waitedMs >= maxWaitMs ? JoinGuard::Skip : JoinGuard::Wait, inviterSide, why };
     };
     if (self.inParty)
     {
-        return { JoinGuard::Skip, false };
+        return { JoinGuard::Skip, false, JoinWhy::Party };
     }
     if (self.row)
     {
-        return self.gap ? held(false) : JoinCheck{ JoinGuard::Skip, false };
+        return self.gap ? held(false, JoinWhy::Row) : JoinCheck{ JoinGuard::Skip, false, JoinWhy::Row };
     }
     if (self.gap)
     {
-        return held(false);
+        return held(false, JoinWhy::Zoning);
     }
     // An inviter with a party pointer is a plain AddMember (or nothing, when it does not lead).
     if (inviterKnown && !inviter.inParty)
     {
         if (inviter.row)
         {
-            return inviter.gap ? held(true) : JoinCheck{ JoinGuard::Skip, true };
+            return inviter.gap ? held(true, JoinWhy::Row) : JoinCheck{ JoinGuard::Skip, true, JoinWhy::Row };
         }
         // Zoning with no row: the accept itself is fine, but the entity the server finds may be the old one.
         if (inviter.gap)
         {
-            return held(true);
+            return held(true, JoinWhy::Zoning);
         }
+    }
+    if (!inviterKnown && inviterHeld)
+    {
+        return held(true, JoinWhy::Left);
     }
     return {};
 }
 
+// S415 R13: a hold's clock starts over only for a new invite: another inviter, or the invite went away
+// (think drops the hold when it sees no invite). staleMs is a safety net far over the slowest think interval,
+// so a slow think (AWAY_THINK_EVERY) or a skipped ask never restarts the 10 s.
+inline auto joinHoldRestart(const bool haveHold, const bool sameInviter, const std::int64_t sinceAskMs, const std::int64_t staleMs) -> bool
+{
+    return !haveHold || !sameInviter || sinceAskMs > staleMs;
+}
+
+// The hold's safety net: a minute, or three think intervals when those are longer.
+inline auto joinHoldStaleMs(const std::int64_t thinkMs) -> std::int64_t
+{
+    return thinkMs * 3 > 60'000 ? thinkMs * 3 : 60'000;
+}
+
+// "<who> <lead>, join held|skipped (<text>; ...)". A row or a party reads "already in a party"; a side that only
+// changes zones reads "between zones" (S415 R13: it used to say "already in a party" there too).
+inline constexpr auto joinGuardLead(const JoinCheck check) -> const char*
+{
+    return check.why == JoinWhy::Party || check.why == JoinWhy::Row ? "already in a party" : "between zones";
+}
+
 inline constexpr auto joinGuardText(const JoinCheck check) -> const char*
 {
-    if (check.step == JoinGuard::Accept)
+    switch (check.why)
     {
-        return "accept";
+        case JoinWhy::None:
+            return "accept";
+        case JoinWhy::Party:
+            return "own party";
+        case JoinWhy::Row:
+            if (check.inviterSide)
+            {
+                return check.step == JoinGuard::Wait ? "inviter's party row, inviter between zones" : "inviter has a party row";
+            }
+            return check.step == JoinGuard::Wait ? "own party row, between zones" : "own party row";
+        case JoinWhy::Zoning:
+            return check.inviterSide ? "inviter zoning" : "zoning";
+        case JoinWhy::Left:
+            return "inviter left this map between zones";
     }
-    if (check.inviterSide)
-    {
-        return check.step == JoinGuard::Wait ? "inviter between zones" : "inviter has a party row";
-    }
-    return check.step == JoinGuard::Wait ? "between zones" : "own party row";
+    return "accept";
 }
 
 } // namespace bots

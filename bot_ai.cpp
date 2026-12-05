@@ -741,11 +741,14 @@ void noteInviteAsked(const std::string& name, timer::time_point now, uint8 side)
 void noteInviteAccepted(const std::string& name);
 
 // S415 R12: the accept's party rows (bot_join_guard.h). A held invite remembers its inviter and since when.
+// S415 R13: the clock restarts only for a new invite (another inviter, or think saw the invite gone), never on a gap
+// between asks; inviterHeld remembers a hold for the inviter's side so its leaving this map does not accept.
 struct JoinHold
 {
     uint32            from{};
     timer::time_point since{};
-    timer::time_point seen{}; // the last ask; a hold not asked for 5 s (the invite went away) starts over
+    timer::time_point seen{};        // the last ask (joinHoldStaleMs is only a safety net)
+    bool              inviterHeld{}; // held at least once because the inviter was between zones here
 };
 
 auto joinHolds() -> std::map<uint32, JoinHold>&
@@ -772,15 +775,17 @@ auto joinSide(CCharEntity* PWho) -> JoinSide
     return side;
 }
 
-// False: the accept was not sent (held this tick, or declined). Alliance accepts are not checked here: both
-// sides already have parties and the server only updates rows.
-auto joinRowsOk(Bot& bot, PacketSystem& packets) -> bool
+// S415 R13: the join guard runs before think and the pilot stop work or start a weapon buy (inviteStopWork,
+// inviteWeapon), so a declined invite costs the bot nothing. Accept: go on to the accept. Wait: nothing sent, the invite
+// stays and the next think asks again. Skip: declined here. Alliance accepts are not checked: both sides already have
+// parties and the server only updates rows.
+auto joinGuardStep(Bot& bot, PacketSystem& packets) -> JoinGuard
 {
     auto* PChar = bot.entity();
     if (PChar == nullptr || PChar->InvitePending.entity.UniqueNo == 0 || PChar->InvitePending.kind != PartyKind::Party)
     {
         joinHolds().erase(bot.charId);
-        return true;
+        return JoinGuard::Accept;
     }
     const auto fromId = PChar->InvitePending.entity.UniqueNo;
     CCharEntity* PFrom = nullptr;
@@ -792,48 +797,52 @@ auto joinRowsOk(Bot& bot, PacketSystem& packets) -> bool
     {
         PFrom = zoneutils::GetChar(fromId);
     }
-    const auto now  = timer::now();
-    auto&      hold = joinHolds()[bot.charId];
-    if (hold.from != fromId || hold.since == timer::time_point{} || now - hold.seen > std::chrono::seconds(5))
+    const auto now   = timer::now();
+    auto&      holds = joinHolds();
+    const auto found = holds.find(bot.charId);
+    const bool have  = found != holds.end() && found->second.since != timer::time_point{};
+    const auto since = have ? std::chrono::duration_cast<std::chrono::milliseconds>(now - found->second.seen).count() : 0;
+    auto&      hold  = holds[bot.charId];
+    if (joinHoldRestart(have, have && hold.from == fromId, since, joinHoldStaleMs(static_cast<std::int64_t>(awayThinkEvery()) * 400)))
     {
-        hold = JoinHold{ fromId, now, now };
+        hold = JoinHold{ fromId, now, now, false };
     }
-    hold.seen = now;
+    hold.seen         = now;
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - hold.since).count();
-    const auto check  = joinGuard(joinSide(PChar), PFrom != nullptr, joinSide(PFrom), waited);
+    const auto check  = joinGuard(joinSide(PChar), PFrom != nullptr, joinSide(PFrom), waited, hold.inviterHeld);
     if (check.step == JoinGuard::Accept)
     {
-        joinHolds().erase(bot.charId);
-        return true;
+        holds.erase(bot.charId);
+        return JoinGuard::Accept;
     }
-    const std::string who  = check.inviterSide ? (PFrom != nullptr ? std::string(PFrom->getName()) : std::to_string(fromId)) : bot.name;
-    const std::string with = check.inviterSide ? bot.name : (PFrom != nullptr ? std::string(PFrom->getName()) : std::to_string(fromId));
+    const std::string from = PFrom != nullptr ? std::string(PFrom->getName()) : std::to_string(fromId);
+    const std::string who  = check.inviterSide ? from : bot.name;
+    const std::string with = check.inviterSide ? bot.name : from;
     if (check.step == JoinGuard::Wait)
     {
+        if (check.inviterSide)
+        {
+            hold.inviterHeld = true;
+        }
         if (throttle(bot, 0xE2103u, fromId, std::chrono::minutes(1), now))
         {
-            ShowInfoFmt("bots: {} already in a party, join held ({}; {} accepting {}'s invite)", who, joinGuardText(check), bot.name,
-                        PFrom != nullptr ? PFrom->getName() : std::to_string(fromId));
+            ShowInfoFmt("bots: {} {}, join held ({}; {} accepting {}'s invite)", who, joinGuardLead(check), joinGuardText(check), bot.name, from);
         }
-        return false;
+        return JoinGuard::Wait;
     }
-    joinHolds().erase(bot.charId);
+    holds.erase(bot.charId);
     if (throttle(bot, 0xE2104u, fromId, std::chrono::minutes(1), now))
     {
-        ShowInfoFmt("bots: {} already in a party, join skipped ({}; {} with {})", who, joinGuardText(check), check.inviterSide ? "invite to" : "invite from",
-                    with);
+        ShowInfoFmt("bots: {} {}, join skipped ({}{}; {} {})", who, joinGuardLead(check), joinGuardText(check), waited >= kJoinWaitMs ? ", held 10 s" : "",
+                    check.inviterSide ? "invite to" : "invite from", with);
     }
     declineInvite(bot, packets);
-    return false;
+    return JoinGuard::Skip;
 }
 
-auto acceptInvite(Bot& bot, PacketSystem& packets) -> bool
+// Sends the accept. The join guard (joinGuardStep) already ran this tick, before any work was stopped.
+void acceptInvite(Bot& bot, PacketSystem& packets)
 {
-    // S415 R12: a row the accept would insert a second time holds or declines the invite first.
-    if (!joinRowsOk(bot, packets))
-    {
-        return false;
-    }
     // They joined. A later leave (band, leader away) can be asked again.
     // Fishing stops here, after the decline paths. A bot invite that is turned down
     // (a solo beastmaster, a citizen, a weapon buy that does not start) leaves the trip up.
@@ -863,7 +872,6 @@ auto acceptInvite(Bot& bot, PacketSystem& packets) -> bool
     auto packet                                         = makePacket<GP_CLI_COMMAND_GROUP_SOLICIT_RES>();
     packet->as<GP_CLI_COMMAND_GROUP_SOLICIT_RES>()->Res = static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_SOLICIT_RES_RES::Accept);
     send(bot, packets, *packet);
-    return true;
 }
 
 // Ends a cutscene with its default choice, as a client skipping through it would.
@@ -20748,6 +20756,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     if (PChar->InvitePending.entity.UniqueNo == 0)
     {
         inviteHolds.erase(PChar->id);
+        joinHolds().erase(bot.charId); // S415 R13: the invite went away; the next one is a new hold
     }
     if (PChar->InvitePending.entity.UniqueNo == 0 || PChar->InvitePending.kind != PartyKind::Alliance)
     {
@@ -20992,6 +21001,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     declineInvite(bot, packets);
                     return;
                 }
+            }
+            // S415 R13: the join guard (a party row the accept would insert twice) holds or declines before the
+            // bazaar closes, work stops or a weapon buy starts.
+            if (joinGuardStep(bot, packets) != JoinGuard::Accept)
+            {
+                return;
             }
             // The price menu has to close or the bazaar icon stays hidden. The invite is accepted on the next tick.
             if (inviteCloseTrips(bot, packets, PChar, tick, true))
@@ -23817,6 +23832,12 @@ auto takeInvite(Bot& bot, PacketSystem& packets, const timer::time_point tick) -
     {
         return false;
     }
+    // S415 R13: the join guard first, so a held or declined invite has not stopped work or started a weapon buy.
+    // Wait keeps the claim; Skip already declined (the invite is gone).
+    if (const auto guard = joinGuardStep(bot, packets); guard != JoinGuard::Accept)
+    {
+        return guard == JoinGuard::Skip;
+    }
     if (inviteCloseTrips(bot, packets, PChar, tick, false))
     {
         return false;
@@ -23835,8 +23856,8 @@ auto takeInvite(Bot& bot, PacketSystem& packets, const timer::time_point tick) -
         case InviteWeapon::Declined:
             return true;
         case InviteWeapon::Accept:
-            // S415 R12: false = held on a party row gap (the claim stays) or declined (the invite is gone).
-            return acceptInvite(bot, packets) || PChar->InvitePending.entity.UniqueNo == 0;
+            acceptInvite(bot, packets);
+            return true;
     }
     return true;
 }

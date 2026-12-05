@@ -3,6 +3,7 @@
 
 #include "bot_join_guard.h"
 
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -43,11 +44,19 @@ int main()
     {
         const auto c = joinGuard(clear, true, gapRow, 0);
         check(c.step == JoinGuard::Wait && c.inviterSide, "leader gap held");
-        check(std::string_view(joinGuardText(c)) == "inviter between zones", "leader gap text");
+        check(std::string_view(joinGuardText(c)) == "inviter's party row, inviter between zones", "leader gap text");
+        check(std::string_view(joinGuardLead(c)) == "already in a party", "leader gap lead");
         check(joinGuard(clear, true, gapRow, kJoinWaitMs).step == JoinGuard::Skip, "leader gap declined after the wait");
     }
     // A leader still zoning (no row yet): held as well, the server may find the old entity.
-    check(joinGuard(clear, true, zoning, 0).step == JoinGuard::Wait, "leader zoning held");
+    {
+        // S415 R13 (finding 7): a zoning-only hold does not say "already in a party".
+        const auto c = joinGuard(clear, true, zoning, 0);
+        check(c.step == JoinGuard::Wait && c.inviterSide, "leader zoning held");
+        check(std::string_view(joinGuardLead(c)) == "between zones", "leader zoning lead");
+        check(std::string_view(joinGuardText(c)) == "inviter zoning", "leader zoning text");
+        check(std::string_view(joinGuardLead(joinGuard(zoning, true, clear, 0))) == "between zones", "self zoning lead");
+    }
     // A leftover leader row that releaseStaleParty could not drop: declined.
     {
         const auto c = joinGuard(clear, true, staleRow, 0);
@@ -58,7 +67,8 @@ int main()
     {
         const auto c = joinGuard(inParty, true, clear, 0);
         check(c.step == JoinGuard::Skip && !c.inviterSide, "self in party skipped");
-        check(std::string_view(joinGuardText(c)) == "own party row", "self text");
+        check(std::string_view(joinGuardText(c)) == "own party", "self text");
+        check(std::string_view(joinGuardLead(c)) == "already in a party", "self lead");
     }
     check(joinGuard(staleRow, true, clear, 0).step == JoinGuard::Skip, "self stale row skipped");
     check(joinGuard(gapRow, true, clear, 0).step == JoinGuard::Wait, "self gap held");
@@ -69,6 +79,45 @@ int main()
     // An inviter on another map is not judged here.
     check(joinGuard(clear, false, staleRow, 0).step == JoinGuard::Accept, "unknown inviter not judged");
     check(std::string_view(joinGuardText({})) == "accept", "accept text");
+
+    // S415 R13 (finding 4): the inviter was held for (between zones here) and is now gone from this map: still held
+    // until the wait is over, then declined; never accepted on its way into another map.
+    {
+        const auto c = joinGuard(clear, false, clear, 3'000, true);
+        check(c.step == JoinGuard::Wait && c.inviterSide && c.why == JoinWhy::Left, "inviter left while held: held");
+        check(std::string_view(joinGuardLead(c)) == "between zones", "inviter left lead");
+        check(joinGuard(clear, false, clear, kJoinWaitMs, true).step == JoinGuard::Skip, "inviter left: declined after the wait");
+        check(joinGuard(clear, false, clear, 0, false).step == JoinGuard::Accept, "inviter elsewhere, never held: accepts");
+        // Back on this map with its party pointer: a plain AddMember.
+        check(joinGuard(clear, true, inParty, 3'000, true).step == JoinGuard::Accept, "inviter back with a party: accepts");
+        // Own side still first.
+        check(joinGuard(staleRow, false, clear, 0, true).step == JoinGuard::Skip && !joinGuard(staleRow, false, clear, 0, true).inviterSide,
+              "own row before the left inviter");
+    }
+    // S415 R13 (finding 6): the hold restarts only for a new invite, not on a gap between asks.
+    {
+        const auto stale = joinHoldStaleMs(400);
+        check(stale == 60'000, "stale net a minute at the default think");
+        check(joinHoldStaleMs(15 * 400 * 20) == 3 * 15 * 400 * 20, "stale net three slow thinks");
+        check(joinHoldRestart(false, false, 0, stale), "no hold: start");
+        check(joinHoldRestart(true, false, 0, stale), "another inviter: restart");
+        check(!joinHoldRestart(true, true, 6'000, stale), "a 6 s think gap keeps the clock (AWAY_THINK_EVERY 15)");
+        check(!joinHoldRestart(true, true, 20'000, stale), "a 20 s skipped ask keeps the clock");
+        check(joinHoldRestart(true, true, stale + 1, stale), "the safety net restarts");
+        // A stuck inviter asked every 6 s: the clock runs on, the 10 s ends in a decline.
+        std::int64_t since = 0;
+        std::int64_t at    = 0;
+        JoinGuard    step  = JoinGuard::Wait;
+        for (int ask = 0; ask < 5 && step == JoinGuard::Wait; ++ask, at += 6'000)
+        {
+            if (joinHoldRestart(ask > 0, true, ask > 0 ? 6'000 : 0, stale))
+            {
+                since = at;
+            }
+            step = joinGuard(clear, true, zoning, at - since).step;
+        }
+        check(step == JoinGuard::Skip, "stuck zoning inviter declined within the wait");
+    }
 
     if (failed != 0)
     {

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -95,6 +96,49 @@ int main()
     }
     check(near(lineStallPenaltyAt(busy, 200 * 1000), kLineStallMax), "busy line capped");
     check(busy.stalls == 200, "busy count");
+
+    // S415 R13: decayed rows are dropped when read.
+    {
+        LineStall old;
+        lineStallAdd(old, 0);
+        check(!lineStallForgotten(old, 0), "fresh row kept");
+        check(lineStallForgotten(old, 5 * kLineStallHalfLifeMs), "row decayed to nothing dropped on read");
+    }
+
+    // S415 R13: the order of candidate lines (nearestExit: next-best line, partyStallRetry, takeNextLine).
+    {
+        // The z2y6 case: the stalling line is the shorter walk, the other line wins once it is penalised.
+        const std::vector<LineOption> lines{ { 10, 120.0f, 600.0f }, { 11, 300.0f, 0.0f } };
+        check(lineStallPick(lines) == 11u, "penalised line ordered after a longer clean one");
+        const std::vector<LineOption> light{ { 10, 120.0f, 60.0f }, { 11, 300.0f, 0.0f } };
+        check(lineStallPick(light) == 10u, "a small penalty does not outweigh a much longer walk");
+        const std::vector<LineOption> clean{ { 10, 120.0f, 0.0f }, { 11, 300.0f, 0.0f } };
+        check(lineStallPick(clean) == 10u, "no penalty: nearest line");
+        const std::vector<LineOption> tie{ { 10, 100.0f, 0.0f }, { 11, 100.0f, 0.0f } };
+        check(lineStallPick(tie) == 10u, "equal: the first");
+        check(!lineStallPick({}).has_value(), "no lines");
+        check(near(lineOrderSeconds({ 1, 50.0f, 120.0f }), 170.0f), "order seconds");
+    }
+
+    // S415 R13: the alternative-line re-plan.
+    {
+        const std::vector<LineOption> others{ { 21, 400.0f, 0.0f }, { 22, 100.0f, 600.0f } };
+        check(!lineStallAltPick(0.0f, others).has_value(), "a clean chosen line asks no re-plan");
+        check(lineStallAltPick(300.0f, others) == 21u, "a lighter line into the same zone");
+        check(!lineStallAltPick(300.0f, { { 22, 100.0f, 600.0f } }).has_value(), "only heavier lines: no re-plan");
+        check(!lineStallAltPick(600.0f, { { 22, 100.0f, 600.0f } }).has_value(), "an equal penalty is no alternative");
+        check(!lineStallAltPick(600.0f, {}).has_value(), "the only line into that zone: no re-plan");
+        check(lineStallAltPick(600.0f, { { 21, 500.0f, 60.0f }, { 23, 450.0f, 120.0f } }) == 21u, "best by walk plus penalty");
+
+        // The re-plan's result: only a plan over another line between the same two zones replaces the original.
+        check(lineStallAltTaken(true, true, true, false, 0.0f, 600.0f), "re-plan over the other line taken");
+        check(!lineStallAltTaken(false, false, false, false, 0.0f, 600.0f), "re-plan Over or None: original kept");
+        check(!lineStallAltTaken(true, false, false, false, 0.0f, 600.0f), "re-plan by warp or ride only: original kept");
+        check(!lineStallAltTaken(true, true, false, false, 0.0f, 600.0f), "re-plan into another zone: original kept");
+        check(!lineStallAltTaken(true, true, true, true, 0.0f, 600.0f), "re-plan over the same line: original kept");
+        check(!lineStallAltTaken(true, true, true, false, 600.0f, 600.0f), "re-plan over an equally penalised line: original kept");
+        check(!lineStallAltTaken(true, true, true, false, 0.0f, 0.0f), "penalty gone meanwhile: original kept");
+    }
 
     if (failed != 0)
     {
