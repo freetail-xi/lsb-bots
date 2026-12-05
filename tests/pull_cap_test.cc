@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace
@@ -32,6 +33,8 @@ using namespace bots::pullcap;
 constexpr std::int64_t  kMin     = 60'000;
 constexpr std::uint16_t kValkurm = 103;
 constexpr std::uint16_t kWSaru   = 95;
+constexpr std::uint32_t kPartyA  = 1001; // leader ids
+constexpr std::uint32_t kPartyB  = 2002;
 
 } // namespace
 
@@ -126,15 +129,15 @@ auto main() -> int
     }
     {
         std::vector<UnsafeCamp> rows;
-        markUnsafe(rows, kValkurm, 11, 0);
-        check(unsafeLeft(rows, kValkurm, 11, 0) == kUnsafeMs, "unsafe: 30 min for that level");
-        check(unsafeLeft(rows, kValkurm, 9, 10 * kMin) == 20 * kMin, "unsafe: and below");
-        check(unsafeLeft(rows, kValkurm, 12, 0) == 0, "unsafe: a higher party may camp there");
-        check(unsafeLeft(rows, kWSaru, 11, 0) == 0, "unsafe: other zones are not marked");
-        check(unsafeLeft(rows, kValkurm, 11, kUnsafeMs) == 0, "unsafe: expires after 30 min");
-        markUnsafe(rows, kValkurm, 12, 5 * kMin);
-        check(rows.size() == 1 && unsafeLeft(rows, kValkurm, 11, 5 * kMin) == kUnsafeMs, "unsafe: a new mark replaces a lower one");
-        markUnsafe(rows, kWSaru, 12, kUnsafeMs + 6 * kMin);
+        markUnsafe(rows, kPartyA, kValkurm, 11, 0);
+        check(unsafeLeft(rows, kPartyA, kValkurm, 11, 0) == kUnsafeMs, "unsafe: 30 min for that level");
+        check(unsafeLeft(rows, kPartyA, kValkurm, 9, 10 * kMin) == 20 * kMin, "unsafe: and below");
+        check(unsafeLeft(rows, kPartyA, kValkurm, 12, 0) == 0, "unsafe: a higher party may camp there");
+        check(unsafeLeft(rows, kPartyA, kWSaru, 11, 0) == 0, "unsafe: other zones are not marked");
+        check(unsafeLeft(rows, kPartyA, kValkurm, 11, kUnsafeMs) == 0, "unsafe: expires after 30 min");
+        markUnsafe(rows, kPartyA, kValkurm, 12, 5 * kMin);
+        check(rows.size() == 1 && unsafeLeft(rows, kPartyA, kValkurm, 11, 5 * kMin) == kUnsafeMs, "unsafe: a new mark replaces a lower one");
+        markUnsafe(rows, kPartyA, kWSaru, 12, kUnsafeMs + 6 * kMin);
         check(rows.size() == 1 && rows.front().zone == kWSaru, "unsafe: expired rows are pruned on mark");
     }
 
@@ -178,8 +181,8 @@ auto main() -> int
         const int level = wipeMarkLevel(partyAvg, 11);
         check(level == 12, "R20 mark: marked at the higher of party and camp average");
         std::vector<UnsafeCamp> rows;
-        markUnsafe(rows, kValkurm, level, 0);
-        check(unsafeLeft(rows, kValkurm, partyAvg, kMin) > 0, "R20 mark: the head-out average is covered");
+        markUnsafe(rows, kPartyA, kValkurm, level, 0);
+        check(unsafeLeft(rows, kPartyA, kValkurm, partyAvg, kMin) > 0, "R20 mark: the head-out average is covered");
         check(wipeMarkLevel(10, 11) == 11, "R20 mark: camp average when higher");
     }
     // 4: the carried mark (char vars).
@@ -222,6 +225,101 @@ auto main() -> int
     {
         const auto lv = pullLevels(12, 6, 10, false, 6, 10);
         check(maxPullLevel(lv) == 15, "R20 band: lv10x5 + lv12, switch off: max lv15 (was 17)");
+    }
+
+    // ---- S415 R21 ----
+    // 1: the mark is the wiping party's only.
+    {
+        std::vector<UnsafeCamp> rows;
+        markUnsafe(rows, kPartyA, kValkurm, 12, 0);
+        check(unsafeLeft(rows, kPartyA, kValkurm, 12, kMin) > 0, "R21 party mark: the wiping party skips the zone");
+        check(unsafeLeft(rows, kPartyB, kValkurm, 12, kMin) == 0, "R21 party mark: another party at the same level does not");
+        check(unsafeLeft(rows, kPartyB, kValkurm, 5, kMin) == 0, "R21 party mark: nor one far below it");
+        markUnsafe(rows, kPartyB, kValkurm, 14, kMin);
+        check(rows.size() == 2, "R21 party mark: another party's mark does not replace this one's");
+        check(unsafeLeft(rows, kPartyA, kValkurm, 13, kMin) == 0 && unsafeLeft(rows, kPartyB, kValkurm, 13, kMin) > 0,
+              "R21 party mark: each party sees its own level");
+        markUnsafe(rows, kPartyA, kValkurm, 13, 2 * kMin);
+        check(rows.size() == 2 && unsafeLeft(rows, kPartyA, kValkurm, 13, 2 * kMin) == kUnsafeMs, "R21 party mark: a party's new mark replaces its lower one");
+    }
+    // 2: the short stall: notch, then dry.
+    {
+        ShortStall s;
+        check(shortStallStep(s, true, 3, false, true, 0) == StallEvent::None && s.drySince == 0 && s.notchTier < 0,
+              "R21 stall: a clock at 0 ms counts as not started (as R20)");
+        s = {};
+        const std::int64_t t0 = kMin;
+        check(shortStallStep(s, true, 3, false, true, t0) == StallEvent::None && s.drySince == t0, "R21 stall: a refused mob starts the clock");
+        check(shortStallStep(s, true, 3, false, false, t0 + kMin) == StallEvent::None && s.drySince == t0,
+              "R21 stall: the skipped mob briefly missing keeps the clock");
+        check(shortStallStep(s, true, 3, false, false, t0 + kShortDryMs) == StallEvent::Notch && s.notchTier == 0,
+              "R21 stall: the notch after 2 min, though the mob was missing that look");
+        check(shortStallStep(s, true, 2, false, true, t0 + kShortDryMs + kMin) == StallEvent::None && s.notchTier == 0,
+              "R21 stall: three to two present (same tier) keeps the notch");
+        check(shortStallStep(s, true, 2, false, false, t0 + 2 * kShortDryMs - 1) == StallEvent::None && !s.dry, "R21 stall: not dry before 2 more min");
+        check(shortStallStep(s, true, 2, false, false, t0 + 2 * kShortDryMs) == StallEvent::Dry && s.dry, "R21 stall: dry 2 min after the step-up");
+        check(shortStallStep(s, true, 2, false, true, t0 + 3 * kShortDryMs) == StallEvent::None && s.dry, "R21 stall: dry said once, and held");
+        check(shortStallStep(s, true, 2, true, false, t0 + 3 * kShortDryMs) == StallEvent::None && !s.dry && s.notchTier == 0,
+              "R21 stall: something pullable clears dry, keeps the notch");
+    }
+    {
+        ShortStall s;
+        shortStallStep(s, true, 3, false, true, kMin);
+        shortStallStep(s, true, 3, false, true, kMin + kShortDryMs);
+        check(s.notchTier == 0, "R21 stall: notched at three");
+        check(shortStallStep(s, true, 4, false, true, kMin + kShortDryMs + 1) == StallEvent::None && s.notchTier < 0,
+              "R21 stall: four present (a new tier) resets the notch");
+        check(s.drySince == kMin + kShortDryMs + 1 && s.stuckSince == 0 && !s.dry, "R21 stall: and its clocks (the refused mob starts a new one)");
+        shortStallStep(s, true, 4, false, true, 10 * kMin);
+        check(shortStallStep(s, false, 6, false, false, 11 * kMin) == StallEvent::None && s.drySince == 0 && s.notchTier < 0,
+              "R21 stall: the cap no longer applying resets everything");
+        ShortStall p;
+        shortStallStep(p, true, 3, false, true, kMin);
+        check(shortStallStep(p, true, 3, true, false, kMin + kShortDryMs) == StallEvent::None && p.drySince == 0 && p.notchTier < 0,
+              "R21 stall: a pullable mob stops the clock before the notch");
+        ShortStall q;
+        check(shortStallStep(q, true, 3, false, false, kMin) == StallEvent::None && q.drySince == 0, "R21 stall: nothing refused, no clock");
+    }
+    // 4: one body still dead at the 3-min prune is not recorded again (no re-mark).
+    {
+        std::map<std::uint32_t, std::int64_t> deaths;
+        std::set<std::uint32_t>               seen;
+        bool                                  wiped = false;
+        for (std::uint32_t id = 1; id <= 3; ++id)
+        {
+            noteMember(deaths, seen, id, true, 0);
+        }
+        noteMember(deaths, seen, 4, false, 0);
+        check(wipeStep(wiped, 4, static_cast<int>(deaths.size()), true), "R21 wipe: three of four dead marks");
+        int marks = 0;
+        for (std::int64_t t = kMin; t <= 10 * kMin; t += kMin / 2)
+        {
+            for (std::uint32_t id = 1; id <= 3; ++id)
+            {
+                noteMember(deaths, seen, id, true, t); // still lying there
+            }
+            pruneDeaths(deaths, t);
+            marks += wipeStep(wiped, 4, static_cast<int>(deaths.size()), true) ? 1 : 0;
+        }
+        check(marks == 0, "R21 wipe: bodies still dead past the window do not re-mark");
+        check(deaths.empty() && wiped, "R21 wipe: deaths aged out, but `wiped` holds while bodies lie there");
+        for (std::uint32_t id = 1; id <= 3; ++id)
+        {
+            noteMember(deaths, seen, id, false, 11 * kMin); // raised
+        }
+        check(seen.empty() && !wipeStep(wiped, 4, 0, false) && !wiped, "R21 wipe: cleared once nobody in the zone is dead");
+        for (std::uint32_t id = 1; id <= 3; ++id)
+        {
+            noteMember(deaths, seen, id, true, 12 * kMin);
+        }
+        check(deaths.size() == 3 && wipeStep(wiped, 4, 3, true), "R21 wipe: a later real wipe marks again");
+        std::map<std::uint32_t, std::int64_t> d2;
+        std::set<std::uint32_t>               s2;
+        noteMember(d2, s2, 7, true, 0);
+        noteMember(d2, s2, 7, true, kMin);
+        check(d2.at(7) == 0, "R21 wipe: a body is recorded at its first sight only");
+        bool w2 = true;
+        check(!wipeStep(w2, 4, 0, true) && w2, "R21 wipe: deaths empty but a body in the zone keeps `wiped`");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

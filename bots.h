@@ -4220,7 +4220,12 @@ void watchPull(CCharEntity* PChar); // every tick: what the pull under way is ta
 // camp zone is unsafe for that level and below for 30 min (ms left, 0 when none). Both false / 0 with the switch off.
 // S415 R20: the mark is this process's table and the one PLeader carries (char vars set at the wipe; another process).
 auto partyRestAsked(const CCharEntity* PChar) -> bool;
+// S415 R21: the mark is the asking party's own only (its leader's row, and the marks its own bots carry).
 auto campUnsafeFor(const CCharEntity* PLeader, xi::ZoneId zone, int level, timer::time_point tick) -> std::int64_t;
+// S415 R21 (PARTY_LOCAL_FIRST): a short party's spot is dry: the step-up (notch) has been in force 2 min with still
+// nothing pullable. watchCampLevel moves the party (another spot, or another camp). clearShortDry starts it over.
+auto shortSpotDry(const CCharEntity* PLeader) -> bool;
+void clearShortDry(const CCharEntity* PLeader);
 auto pullStatus(const CCharEntity* PChar) -> std::string;
 auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>; // the note to answer with, when the line says what to pull
 auto pullChoiceText(const CCharEntity* PChar) -> std::string; // "Pulling only Siege Bat." or ""

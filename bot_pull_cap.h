@@ -15,11 +15,13 @@
 // - Wipe (PARTY_LOCAL_FIRST): kWipeDead or more members dead within kWipeWindowMs, with at most one of the party
 //   at camp left standing, marks the camp zone unsafe for that level and below for kUnsafeMs. S415 R20: the process
 //   table, plus char vars on the party's bots (packMark/carriedLeft) so a head-out on another map process sees it.
+//   S415 R21: the mark is that party's only (the table is keyed by its leader's id), never zone-wide.
 
 #include <algorithm>
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace bots::pullcap
@@ -108,6 +110,81 @@ inline auto shortNotchDue(const std::int64_t since, const std::int64_t now) -> b
     return since != 0 && now - since >= kShortDryMs;
 }
 
+// S415 R21: the short party's stall, one step per Waiting check. Notch: the cap has refused a mob and nothing was
+// pullable for kShortDryMs, so one level more. Dry: with the notch in force, still nothing pullable for kShortDryMs
+// more, so the spot counts as dry (watchCampLevel moves the party to another spot or camp).
+struct ShortStall
+{
+    std::int64_t drySince{};   // ms the cap first left nothing pullable (0: not running)
+    int          notchTier{-1}; // shortCapOver tier the notch was given for, -1: no notch
+    std::int64_t stuckSince{}; // ms the notch has had nothing pullable since (0: not running)
+    bool         dry{};        // the spot is dry for this short party
+};
+
+enum class StallEvent
+{
+    None,
+    Notch,
+    Dry,
+};
+
+// capped: the short cap is in force; present: members at camp (its tier is shortCapOver(present)); pullable: a mob was
+// picked; skipped: the cap kept the puller off a mob this look. A clock keeps running while the skipped mob is briefly
+// missing (not pullable, nothing skipped); only something pullable stops it. The notch (and the dry mark) reset when
+// the cap stops applying or its tier changes, not when the raw count changes inside one tier.
+inline auto shortStallStep(ShortStall& s, const bool capped, const int present, const bool pullable, const bool skipped, const std::int64_t now)
+    -> StallEvent
+{
+    const auto over = shortCapOver(present);
+    if (!capped || !over)
+    {
+        s = ShortStall{};
+        return StallEvent::None;
+    }
+    if (s.notchTier >= 0 && s.notchTier != *over)
+    {
+        s = ShortStall{};
+    }
+    if (pullable)
+    {
+        s.drySince   = 0;
+        s.stuckSince = 0;
+        s.dry        = false;
+        return StallEvent::None;
+    }
+    if (s.notchTier < 0)
+    {
+        if (s.drySince == 0)
+        {
+            s.drySince = skipped ? now : 0;
+            return StallEvent::None;
+        }
+        if (!shortNotchDue(s.drySince, now))
+        {
+            return StallEvent::None;
+        }
+        s.notchTier  = *over;
+        s.drySince   = 0;
+        s.stuckSince = now;
+        return StallEvent::Notch;
+    }
+    if (s.dry)
+    {
+        return StallEvent::None;
+    }
+    if (s.stuckSince == 0)
+    {
+        s.stuckSince = skipped ? now : 0;
+        return StallEvent::None;
+    }
+    if (!shortNotchDue(s.stuckSince, now))
+    {
+        return StallEvent::None;
+    }
+    s.dry = true;
+    return StallEvent::Dry;
+}
+
 // ---- Party rest ----
 
 inline constexpr int          kHeavyHPP  = 25;
@@ -146,13 +223,34 @@ inline auto isWipe(const int involved, const int dead) -> bool
     return dead >= kWipeDead && dead >= involved - 1;
 }
 
+// S415 R21: one member seen this check. A death is recorded once per body: `recorded` holds the ids already recorded
+// and still dead, so a body still lying there when its death ages out of the window is not recorded again (which
+// re-marked the wipe at the 3-min prune). Seen alive, the id leaves `recorded`; a later death counts again.
+inline void noteMember(std::map<std::uint32_t, std::int64_t>& deaths, std::set<std::uint32_t>& recorded, const std::uint32_t id, const bool dead,
+                       const std::int64_t now)
+{
+    if (!dead)
+    {
+        recorded.erase(id);
+        return;
+    }
+    if (recorded.insert(id).second)
+    {
+        deaths.try_emplace(id, now);
+    }
+}
+
 // S415 R20: one check of the wipe watch, after the deaths were pruned. True: mark the camp now. Once per wipe: `wiped`
 // stays set until no recorded death is left in the window (the raised or homepointed dead stay recorded until then).
-inline auto wipeStep(bool& wiped, const int involved, const int dead) -> bool
+// S415 R21: and nobody in the zone is still dead (stillDead), so bodies left lying past the window do not clear it.
+inline auto wipeStep(bool& wiped, const int involved, const int dead, const bool stillDead = false) -> bool
 {
     if (dead == 0)
     {
-        wiped = false;
+        if (!stillDead)
+        {
+            wiped = false;
+        }
         return false;
     }
     if (wiped || !isWipe(involved, dead))
@@ -177,8 +275,11 @@ inline void pruneDeaths(std::map<std::uint32_t, std::int64_t>& deaths, const std
     std::erase_if(deaths, [&](const auto& kv) { return now - kv.second > kWipeWindowMs; });
 }
 
+// S415 R21: a mark belongs to the party that wiped (party: its leader's id at the wipe). Only that party's head-out
+// leaves the zone out; other parties on the process are not affected.
 struct UnsafeCamp
 {
+    std::uint32_t party{};
     std::uint16_t zone{};
     int           level{}; // unsafe for parties at this average level and below
     std::int64_t  until{};
@@ -190,19 +291,20 @@ inline auto unsafeCamps() -> std::vector<UnsafeCamp>&
     return rows;
 }
 
-inline void markUnsafe(std::vector<UnsafeCamp>& rows, const std::uint16_t zone, const int level, const std::int64_t now)
+inline void markUnsafe(std::vector<UnsafeCamp>& rows, const std::uint32_t party, const std::uint16_t zone, const int level, const std::int64_t now)
 {
-    std::erase_if(rows, [&](const UnsafeCamp& r) { return r.until <= now || (r.zone == zone && r.level <= level); });
-    rows.push_back(UnsafeCamp{ zone, level, now + kUnsafeMs });
+    std::erase_if(rows, [&](const UnsafeCamp& r) { return r.until <= now || (r.party == party && r.zone == zone && r.level <= level); });
+    rows.push_back(UnsafeCamp{ party, zone, level, now + kUnsafeMs });
 }
 
-// Ms left on the mark that covers this zone for a party of `level`, 0 when none.
-inline auto unsafeLeft(const std::vector<UnsafeCamp>& rows, const std::uint16_t zone, const int level, const std::int64_t now) -> std::int64_t
+// Ms left on this party's mark that covers this zone for its `level`, 0 when none. Other parties' marks do not count.
+inline auto unsafeLeft(const std::vector<UnsafeCamp>& rows, const std::uint32_t party, const std::uint16_t zone, const int level, const std::int64_t now)
+    -> std::int64_t
 {
     std::int64_t left = 0;
     for (const auto& r : rows)
     {
-        if (r.zone == zone && level <= r.level && r.until > now)
+        if (r.party == party && r.zone == zone && level <= r.level && r.until > now)
         {
             left = std::max(left, r.until - now);
         }
