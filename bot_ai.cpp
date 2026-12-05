@@ -1295,16 +1295,37 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
         bot.focusTarget = 0;
     }
 
+    // S415 R23 (PARTY_LOCAL_FIRST, at a camp): the leader's target is followed when it is on the party. One the puller
+    // is bringing in (beingPulled), or the leading puller's target out on a pull that is not on the party yet, is
+    // left alone: members hold the camp. Any other leader target comes after a monster on a party member here, so
+    // the members at camp assist on what is hitting the camp instead of leaving one member to tank it alone.
+    CBattleEntity* PLeadTarget = nullptr;
     if (!eventFight && PLeader != nullptr && PLeader->PAI != nullptr && PLeader->PAI->IsEngaged() && valid(PLeader->GetBattleTarget()))
     {
-        return PLeader->GetBattleTarget();
+        auto*      PTarget  = PLeader->GetBattleTarget();
+        const bool campRule = partyLocalFirstOn() && PChar->PParty != nullptr && campSpot(PChar).has_value();
+        if (!campRule)
+        {
+            return PTarget;
+        }
+        if (!beingPulled(PChar, PTarget))
+        {
+            if (inParty(PChar, PTarget->GetBattleTarget()))
+            {
+                return PTarget;
+            }
+            if (!(PLeader->id == pullerOf(PChar) && pullerOut(PChar)))
+            {
+                PLeadTarget = PTarget;
+            }
+        }
     }
 
     // A monster that aggros engages before anyone is on its hate list, so look for whatever is attacking the party.
     // A sleeping link waits until nothing awake is left.
     if (PChar->loc.zone == nullptr)
     {
-        return nullptr;
+        return PLeadTarget;
     }
     CBattleEntity* PNearest = nullptr;
     const float    threat2  = kThreatRange * kThreatRange;
@@ -1331,7 +1352,19 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
                 PNearest = PMob;
             }
         });
-    return PNearest;
+    if (PNearest != nullptr && PLeadTarget != nullptr && PNearest != PLeadTarget)
+    {
+        // S415 R23: once per bot and monster.
+        static std::unordered_map<uint32, uint32> assistSaid;
+        if (auto& said = assistSaid[PChar->id]; said != PNearest->id)
+        {
+            said              = PNearest->id;
+            const auto* POn   = PNearest->GetBattleTarget();
+            ShowInfoFmt("bots: {} assists at camp on {} (on {}) before {}'s target {}", PChar->getName(), PNearest->getName(),
+                        POn != nullptr ? memberName(POn) : std::string("?"), PLeader->getName(), PLeadTarget->getName());
+        }
+    }
+    return PNearest != nullptr ? PNearest : PLeadTarget;
 }
 
 auto navMeshOf(const CCharEntity* PChar) -> NavMesh*
@@ -2932,6 +2965,45 @@ auto linkBeside(CMobEntity* PMob) -> bool
     }
     return false;
 }
+
+} // namespace
+
+// S415 R23: how many roaming camp-mates would link from this mob (linkBeside's test, counted). pickTarget's
+// linking-pack rule (PARTY_LOCAL_FIRST).
+auto linkersBeside(CMobEntity* PMob) -> int
+{
+    if (PMob == nullptr || PMob->loc.zone == nullptr || PMob->PParty == nullptr || PMob->PParty->members.size() < 2 ||
+        PMob->getMobMod(xi::MobMod::OneWayLinking) != 0)
+    {
+        return 0;
+    }
+    const auto super = static_cast<int16>(PMob->getMobMod(xi::MobMod::Superlink));
+    int        count = 0;
+    for (auto* member : PMob->PParty->members)
+    {
+        if (member == nullptr || member == PMob || member->objtype != TYPE_MOB)
+        {
+            continue;
+        }
+        auto* other = static_cast<CMobEntity*>(member);
+        if (other->PAI == nullptr || !other->isAlive() || other->PMaster != nullptr || !other->PAI->IsRoaming())
+        {
+            continue;
+        }
+        if (PMob->m_Family == other->m_Family && !PMob->ShouldForceLink() && PMob->m_Link == 0)
+        {
+            continue;
+        }
+        if (other->CanLink(&PMob->loc.p, super))
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+namespace
+{
 
 // The HP/MP bar huntFieldReady uses for a solo low mage. Melee (the opening cast is not paid for twice)
 // hunts at kRestHPP. A cast fight hunts at kHuntHPP and 50% MP. Rest uses the same lines, so there is

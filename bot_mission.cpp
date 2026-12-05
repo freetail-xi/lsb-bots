@@ -9487,6 +9487,39 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
+    // S415 R23 (PARTY_LOCAL_FIRST): a member of a camped party starts no mission trip: after a homepoint it walks back
+    // to camp (startReturn), and a trip waits until it leaves the party. Camped: this bot or its leader is walking back
+    // or heading out to the camp, or (a member, not the leader) the party holds a camp while its leader is on no
+    // mission trip of its own. A leader's own trip still starts from a camp, and its members then follow it.
+    static std::set<uint32> missionHeldSaid;
+    if (!bot.mission && partyLocalFirstOn() && PChar->PParty != nullptr)
+    {
+        const char* held    = nullptr;
+        const auto* PLead   = PChar->PParty->GetLeader();
+        const auto* leadBot = PLead != nullptr && PLead != PChar ? missionBot(PLead->id) : nullptr;
+        if (bot.returnUntil != timer::time_point{} || (leadBot != nullptr && leadBot->returnUntil != timer::time_point{}))
+        {
+            held = "walking back to camp";
+        }
+        else if (bot.headingOut || (leadBot != nullptr && leadBot->headingOut))
+        {
+            held = "heading out to camp";
+        }
+        else if (PLead != PChar && hasPull(PChar) && (leadBot == nullptr || !leadBot->mission))
+        {
+            held = "party camped";
+        }
+        if (held != nullptr)
+        {
+            if (missionHeldSaid.insert(bot.charId).second)
+            {
+                ShowInfoFmt("bots: {} holds its mission trip: {} (waits until it leaves the party)", bot.name, held);
+            }
+            bot.missionNext = tick + checkGap();
+            return false;
+        }
+    }
+    missionHeldSaid.erase(bot.charId);
     if (withRealPlayer)
     {
         if (bot.mission && bot.mission->rank && bot.mission->rankFarm != timer::time_point{} && bot.mission->rankPause == timer::time_point{})

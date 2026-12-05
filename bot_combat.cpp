@@ -7,6 +7,7 @@
 //
 
 #include "bots.h"
+#include "bot_party_ready.h"
 
 #include "common/logging.h"
 #include "common/utils.h"
@@ -1672,7 +1673,10 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
     };
 
     const auto missing = PWorst->GetMaxHP() - PWorst->health.hp;
-    const auto needed  = PWorst->GetHPP() >= 50 ? (missing + 1) / 2 : missing * 7 / 10;
+    // S415 R23 (PARTY_LOCAL_FIRST): a low-level main healer cures a member at 50% or more with its cheapest Cure
+    // (Cure I heals more per MP than Cure II); under 50% and in an emergency, the old choice.
+    const bool paced   = !emergency && partyready::lowPace(partyLocalFirstOn(), answers, static_cast<int>(PChar->GetMLevel()));
+    const auto needed  = static_cast<int32>(partyready::cureNeed(static_cast<int>(PWorst->GetHPP()), static_cast<int>(missing), paced));
 
     std::size_t tier    = cures.size();
     std::size_t biggest = cures.size();
@@ -5002,6 +5006,12 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             {
                 return lowMageCast(bot, packets, PTarget, tick);
             }
+            // S415 R23 (PARTY_LOCAL_FIRST): a low-level red mage that is the party's healer keeps its MP for cures.
+            if (!partyready::enfeebleOk(partyready::lowPace(partyLocalFirstOn(), partyHealer(PChar) == PChar, static_cast<int>(PChar->GetMLevel())),
+                                        static_cast<int>(PChar->GetMPP())))
+            {
+                return false;
+            }
             return debuff(bot, packets, PTarget, tick) || (PChar->GetMPP() > 50 && nuke(bot, packets, PTarget, std::chrono::seconds(15), tick));
         case Job::BRD:
             return elegy(bot, packets, PTarget, tick);
@@ -5015,9 +5025,22 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             {
                 return lowMageCast(bot, packets, PTarget, tick);
             }
-            if (enfeeble(bot, packets, PTarget, StatusEffect::Dia, { SpellID::Dia_II, SpellID::Dia }, tick))
             {
-                return true;
+                // S415 R23 (PARTY_LOCAL_FIRST): a low-level white mage that is the party's healer keeps its MP for
+                // cures: Dia only at 70% MP or more, no Slow or Paralyze.
+                const bool paced = partyready::lowPace(partyLocalFirstOn(), partyHealer(PChar) == PChar, static_cast<int>(PChar->GetMLevel()));
+                if (!partyready::enfeebleOk(paced, static_cast<int>(PChar->GetMPP())))
+                {
+                    return false;
+                }
+                if (enfeeble(bot, packets, PTarget, StatusEffect::Dia, { SpellID::Dia_II, SpellID::Dia }, tick))
+                {
+                    return true;
+                }
+                if (paced)
+                {
+                    return false;
+                }
             }
             if (partyHas(PChar, Job::RDM) || PChar->GetMPP() < 60)
             {

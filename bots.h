@@ -4208,6 +4208,8 @@ auto tableSpotRadius(const CCharEntity* PChar) -> float;                        
 auto campPreferredMob(const CCharEntity* PChar, const CMobEntity* PMob) -> bool;      // a table target at the party's average +1 to +5
 auto campPlace(const CCharEntity* PChar) -> std::optional<Place>; // copy of the Pull camp; empty when the party has none
 auto beingPulled(const CCharEntity* PChar, const CBattleEntity* PMob) -> bool;
+auto linkersBeside(CMobEntity* PMob) -> int; // S415 R23: roaming camp-mates that would link (linkBeside counted)
+auto pullerOut(const CCharEntity* PChar) -> bool; // S415 R23: the party's puller is out on a pull (not Waiting)
 auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, timer::time_point tick) -> bool;
 // PARTY_GATHER: starts (or restarts) this leader's gather clock. Called at "heading to camp" and at a
 // wipe's "heading back". No-op while the switch is off.

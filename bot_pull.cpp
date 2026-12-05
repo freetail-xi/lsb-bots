@@ -17,6 +17,7 @@
 
 #include "bots.h"
 #include "bot_party_gather.h"
+#include "bot_party_ready.h"
 #include "bot_pull_cap.h"
 
 #include "common/earth_time.h"
@@ -53,6 +54,7 @@
 #include <ranges>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bots
@@ -131,6 +133,13 @@ struct Pull
     std::map<uint32, std::int64_t>       deaths;          // members seen dead at camp, ms (partyLocalMs), kWipeWindowMs
     std::set<uint32>                     deadSeen;        // R21: bodies already recorded in deaths (pullcap::noteMember)
     bool                                 wiped{};         // this wipe is marked; cleared once deaths is empty and nobody in the zone is dead
+    // S415 R23 (PARTY_LOCAL_FIRST): the ready check before every pull (bot_party_ready.h).
+    std::map<uint32, partyready::Arrival> arrivals;      // by member id: back at camp since (watchReady)
+    std::int64_t                          campAtMs{};     // the party first gathered at this camp (0: not yet)
+    std::int64_t                          readySinceMs{}; // the ready hold's cap clock (0: no hold)
+    bool                                  readyKneel{};   // a healer MP / tank HP hold: partyRestAsked kneels the party
+    bool                                  readyCapped{};  // the cap ran out: no ready check until the next pull leaves
+    bool                                  linkSkipSaid{}; // "skips X: links" said since the last pull went out
 };
 
 // By party leader.
@@ -542,6 +551,52 @@ void startSample(CCharEntity* PChar, Pull& pull)
     }
 }
 
+// S415 R23: a member whose job casts Cure (WHM, RDM, SCH, PLD) and has MP, or the party's healer.
+auto castsCure(const CBattleEntity* PMember, const CBattleEntity* PHealer) -> bool
+{
+    if (PMember == nullptr || PMember->GetMaxMP() <= 0)
+    {
+        return false;
+    }
+    const auto job = PMember->GetMJob();
+    return PMember == PHealer || job == xi::Job::WHM || job == xi::Job::RDM || job == xi::Job::SCH || job == xi::Job::PLD;
+}
+
+// S415 R23: MP for the cheapest Cure this member can cast; 0 when it has none.
+auto cheapestCureCost(CBattleEntity* PHealer) -> int32
+{
+    int32 best = 0;
+    for (const auto id : { SpellID::Cure, SpellID::Cure_II, SpellID::Cure_III, SpellID::Cure_IV })
+    {
+        const auto* PSpell = spell::GetSpell(id);
+        if (PSpell != nullptr && spell::CanUseSpell(PHealer, id))
+        {
+            const auto cost = static_cast<int32>(PSpell->getMPCost());
+            best            = best == 0 ? cost : std::min(best, cost);
+        }
+    }
+    return best;
+}
+
+// S415 R23 (PARTY_LOCAL_FIRST): a healer at camp has run dry (bot_party_ready.h healerDry): the pull on its way out
+// comes back, and the ready check holds the next one. Returns that healer.
+auto healerDryAtCamp(CCharEntity* PChar, const Pull& pull) -> const CBattleEntity*
+{
+    auto* PHealer = partyHealer(PChar);
+    for (auto* PMember : withTrusts(PChar))
+    {
+        if (PMember == PChar || !castsCure(PMember, PHealer) || !standsAtCamp(PMember, pull.zone, pull.camp))
+        {
+            continue;
+        }
+        if (partyready::healerDry(PMember->GetMPP(), PMember->health.mp, cheapestCureCost(PMember)))
+        {
+            return PMember;
+        }
+    }
+    return nullptr;
+}
+
 // What the puller waits on before going out: a key (each reason is said once) and the party line, or an empty key when
 // it's ready. Judged the way a puller times it: on where the party will be when a monster `trip` seconds out gets to
 // camp. The fight at camp will be over, resting and Refresh go on meanwhile, the healer tops up anyone a Cure short,
@@ -650,6 +705,86 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
         const auto* PLead = leaderOfParty(PChar);
         ShowInfoFmt("bots: {}'s party {} after {} s", PLead != nullptr ? PLead->getName() : PChar->getName(),
                     allFull ? "is rested to full" : "stops the party rest (cap)", (now - since) / 1000);
+    }
+
+    // S415 R23 (PARTY_LOCAL_FIRST): the ready check before EVERY pull, on the bars as they are now (bot_party_ready.h):
+    // healers at kHealerFloorMPP, the main tank at kTankFloorHPP, nobody just back at camp (kSettleMs), a new camp
+    // settled (kNewCampSettleMs). An MP/HP hold kneels the party (partyRestAsked). Capped at kReadyCapMs; once capped,
+    // no ready check until the next pull leaves.
+    if (partyLocalFirstOn() && !pull.readyCapped)
+    {
+        const auto                           now = partyLocalMs(tick);
+        std::vector<partyready::ReadyMember> ready;
+        ready.reserve(party.size());
+        for (const auto& m : party)
+        {
+            partyready::ReadyMember r;
+            r.name        = memberName(m.who);
+            r.healer      = castsCure(m.who, PHealer);
+            r.tank        = m.who == PTank;
+            r.hpp         = m.who->GetHPP();
+            r.mpp         = m.who->GetMPP();
+            r.hasMP       = m.who->GetMaxMP() > 0;
+            const auto it = pull.arrivals.find(m.who->id);
+            r.settle      = it != pull.arrivals.end() ? partyready::settleLeft(it->second, now) : 0;
+            ready.push_back(std::move(r));
+        }
+        const auto verdict = partyready::readyCheck(ready, partyready::campLeft(pull.campAtMs, now));
+        if (verdict.hold == partyready::Hold::None)
+        {
+            pull.readySinceMs = 0;
+            pull.readyKneel   = false;
+        }
+        else
+        {
+            pull.readySinceMs = partyready::readyClock(pull.readySinceMs, now);
+            if (partyready::readyCapped(pull.readySinceMs, now))
+            {
+                const auto* PLead = leaderOfParty(PChar);
+                ShowInfoFmt("bots: {}'s party stops the ready check (cap) after {} s ({})", PLead != nullptr ? PLead->getName() : PChar->getName(),
+                            (now - pull.readySinceMs) / 1000,
+                            verdict.hold == partyready::Hold::NewCamp ? std::string("new camp") : ready[verdict.who].name);
+                pull.readyCapped  = true;
+                pull.readyKneel   = false;
+                pull.readySinceMs = 0;
+                for (auto& [id, arrival] : pull.arrivals)
+                {
+                    if (arrival.away || partyready::settleLeft(arrival, now) > 0)
+                    {
+                        partyready::settleNow(arrival, now);
+                    }
+                }
+                if (pull.campAtMs == 0 || partyready::campLeft(pull.campAtMs, now) > 0)
+                {
+                    pull.campAtMs = now - partyready::kNewCampSettleMs;
+                }
+            }
+            else
+            {
+                pull.readyKneel  = partyready::kneels(verdict.hold);
+                const std::string who  = verdict.hold == partyready::Hold::NewCamp ? std::string() : ready[verdict.who].name;
+                const auto        secs = (verdict.left + 999) / 1000;
+                switch (verdict.hold)
+                {
+                    case partyready::Hold::Dead:
+                        return { fmt::format("dead:{}", who), fmt::format("Waiting: {} is down.", who) };
+                    case partyready::Hold::Weak:
+                        return { fmt::format("weak:{}", who), fmt::format("Waiting for {}'s weakness to wear off.", who) };
+                    case partyready::Hold::NewCamp:
+                        return { "ready:camp", fmt::format("New camp: settling in for {}s before the first pull.", secs) };
+                    case partyready::Hold::NotAtCamp:
+                        return { fmt::format("ready:far:{}", who), fmt::format("Waiting for {} to get back to camp.", who) };
+                    case partyready::Hold::Settling:
+                        return { fmt::format("ready:settle:{}", who), fmt::format("{} just got to camp; settling {}s before pulling.", who, secs) };
+                    case partyready::Hold::HealerMP:
+                        return { fmt::format("ready:mp:{}", who), fmt::format("{} at {}% MP before pulling.", who, verdict.value) };
+                    case partyready::Hold::TankHP:
+                        return { fmt::format("ready:hp:{}", who), fmt::format("{} at {}% HP before pulling.", who, verdict.value) };
+                    case partyready::Hold::None:
+                        break;
+                }
+            }
+        }
     }
 
     const auto healer = std::ranges::find(party, PHealer, &Member::who);
@@ -931,6 +1066,11 @@ struct ShortSkip
 {
     CMobEntity* mob{};
     float       away2{};
+    // S415 R23: the nearest mob the linking-pack rule kept it off, with its linkers and the rule that refused it.
+    CMobEntity*          linkMob{};
+    float                linkAway2{};
+    int                  linkers{};
+    partyready::LinkRule linkWhy{};
 };
 
 auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point tick, ShortSkip* skipped = nullptr) -> CMobEntity*
@@ -940,6 +1080,7 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
     const int   level = lv.level;
     const float link2    = kLinkRadius * kLinkRadius;
     const int   toughest = lv.toughest;
+    const bool  linkRuleOn = partyLocalFirstOn() && PChar->PParty != nullptr; // S415 R23
 
     // "Crowded" = another live, spawned mob within kLinkRadius. Asked of up to every candidate in up to 8 passes, so
     // the live list is sorted by x once per call (built on first use) and each ask only looks at the mobs whose x is
@@ -1023,6 +1164,26 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                     const bool crowded = isCrowded(PMob);
                     if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && away2 < bestAway2))
                     {
+                        // S415 R23 (PARTY_LOCAL_FIRST): a linking pack (a roaming camp-mate that would link, linkBeside's
+                        // test): skipped by a party with fewer than six present; a full party counts it as
+                        // (1 + linkers) x level against its top pull level. Asked of a would-be best only (it walks the
+                        // mob's party). An asked-for mob is not refused.
+                        if (linkRuleOn && !asked(PChar, PMob))
+                        {
+                            const int  linkers = linkersBeside(PMob);
+                            const auto rule    = partyready::linkRule(lv.present, linkers, static_cast<int>(PMob->GetMLevel()), pullcap::maxPullLevel(lv));
+                            if (rule != partyready::LinkRule::Ok)
+                            {
+                                if (skipped != nullptr && (skipped->linkMob == nullptr || away2 < skipped->linkAway2))
+                                {
+                                    skipped->linkMob   = PMob;
+                                    skipped->linkAway2 = away2;
+                                    skipped->linkers   = linkers;
+                                    skipped->linkWhy   = rule;
+                                }
+                                return;
+                            }
+                        }
                         PBest       = PMob;
                         bestCrowded = crowded;
                         bestAway2   = away2;
@@ -1372,6 +1533,11 @@ void moveCamp(CBattleEntity* PLeader, const position_t& pos)
     {
         return;
     }
+    // S415 R23: a camp that really moved settles again once the party gathers there (kNewCampSettleMs).
+    if (it->second.zone != PLeader->getZone() || distance(it->second.camp, pos) > 10.0f)
+    {
+        it->second.campAtMs = 0;
+    }
     it->second.camp = pos;
     it->second.zone = PLeader->getZone();
     it->second.shortStall = {}; // S415 R21: a new spot starts the short party's stall over (R22: and ends a lift)
@@ -1426,6 +1592,7 @@ void stopPulling(CBattleEntity* PLeader)
         it->second.pullerId = 0;
         it->second.stage    = Stage::Waiting;
         it->second.restFull = false; // R22 audit: no rest is left on with nobody pulling
+        it->second.readyKneel = false; // S415 R23: nor a ready-check kneel
     }
 }
 
@@ -1436,6 +1603,10 @@ void setCamp(CBattleEntity* PLeader)
         return;
     }
     auto& pull   = pulls[PLeader->id];
+    if (pull.zone != PLeader->getZone() || distance(pull.camp, PLeader->loc.p) > 10.0f)
+    {
+        pull.campAtMs = 0; // S415 R23: a new camp settles again
+    }
     pull.zone    = PLeader->getZone();
     pull.camp    = PLeader->loc.p;
     pull.ordered = true; // a set_camp order. autoCamp leaves this spot alone.
@@ -1482,6 +1653,13 @@ auto pullerOf(const CCharEntity* PChar) -> uint32
 {
     const auto* pull = pullFor(PChar);
     return pull != nullptr ? pull->pullerId : 0;
+}
+
+// S415 R23: the party's puller is out on a pull (heading out or bringing it back).
+auto pullerOut(const CCharEntity* PChar) -> bool
+{
+    const auto* pull = PChar != nullptr ? pullFor(PChar) : nullptr;
+    return pull != nullptr && pull->pullerId != 0 && pull->stage != Stage::Waiting;
 }
 
 auto hasPull(const CCharEntity* PChar) -> bool
@@ -2151,6 +2329,40 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
                 PLead != nullptr ? PLead->getName() : PChar->getName(), zone, dead, involved.size(), partyAverage(PChar), campAvg, level, carried);
 }
 
+// S415 R23 (PARTY_LOCAL_FIRST): who is back at camp since when (a death, a homepoint, a zone-in or a new member is
+// away until it next stands at camp), and when the party first gathered at this camp. Read by waitingOn's ready check.
+void watchReady(CCharEntity* PChar, Pull& pull)
+{
+    if (!partyLocalFirstOn() || PChar->PParty == nullptr)
+    {
+        return;
+    }
+    const auto now     = partyLocalMs(timer::now());
+    int        present = 0;
+    int        size    = 0;
+    forEachWithTrusts(PChar,
+                      [&](const CBattleEntity* PMember)
+                      {
+                          if (PMember == nullptr)
+                          {
+                              return;
+                          }
+                          ++size;
+                          const bool gone = PMember->isDead() || PMember->loc.zone == nullptr || PMember->getZone() != pull.zone;
+                          const bool at   = standsAtCamp(PMember, pull.zone, pull.camp);
+                          present += at ? 1 : 0;
+                          partyready::noteArrival(pull.arrivals[PMember->id], gone, at, now);
+                      });
+    pull.campAtMs = partyready::campGathered(pull.campAtMs, present, size, now);
+    if (static_cast<int>(pull.arrivals.size()) > size)
+    {
+        // Someone left the party: keep only the members (a rejoin is a new arrival).
+        std::set<uint32> ids;
+        forEachWithTrusts(PChar, [&](const CBattleEntity* PMember) { if (PMember != nullptr) { ids.insert(PMember->id); } });
+        std::erase_if(pull.arrivals, [&](const auto& row) { return !ids.contains(row.first); });
+    }
+}
+
 } // namespace
 
 void watchPull(CCharEntity* PChar)
@@ -2159,6 +2371,7 @@ void watchPull(CCharEntity* PChar)
     if (pull != nullptr && pull->pullerId == PChar->id)
     {
         watchWipe(PChar, *pull);
+        watchReady(PChar, *pull);
     }
     if (pull == nullptr || pull->pullerId != PChar->id || pull->sampling.empty())
     {
@@ -2200,7 +2413,8 @@ auto partyRestAsked(const CCharEntity* PChar) -> bool
     }
     const auto* pull = pullFor(PChar);
     // R22 audit: only while someone is still pulling (a stopped puller never reaches waitingOn to end the rest).
-    return pull != nullptr && pull->restFull && pull->pullerId != 0 && pull->zone == PChar->getZone();
+    // S415 R23: and while the ready check holds on a healer's MP or the tank's HP.
+    return pull != nullptr && (pull->restFull || pull->readyKneel) && pull->pullerId != 0 && pull->zone == PChar->getZone();
 }
 
 auto campUnsafeFor(const CCharEntity* PLeader, const xi::ZoneId zone, const int level, const timer::time_point tick) -> std::int64_t
@@ -2454,6 +2668,18 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 ShowInfoFmt("bots: {} skips {} lv{}: party short ({} here, avg {}, pulls up to lv{})", PChar->getName(), skipped.mob->getName(),
                             static_cast<int>(skipped.mob->GetMLevel()), lv.present, lv.presentAvg, pullcap::maxPullLevel(lv));
             }
+            if (skipped.linkMob != nullptr && !pull->linkSkipSaid)
+            {
+                // S415 R23 (PARTY_LOCAL_FIRST): once per pull, the nearest mob the linking-pack rule kept it off.
+                pull->linkSkipSaid = true;
+                const auto lv      = pullLevels(PChar, pull, camp);
+                const int  level   = static_cast<int>(skipped.linkMob->GetMLevel());
+                ShowInfoFmt("bots: {} skips {} lv{}: links ({} beside it; {} here{})", PChar->getName(), skipped.linkMob->getName(), level, skipped.linkers,
+                            lv.present,
+                            skipped.linkWhy == partyready::LinkRule::Short
+                                ? std::string(", party short")
+                                : fmt::format(", pack {} x lv{} over lv{}", 1 + skipped.linkers, level, pullcap::maxPullLevel(lv)));
+            }
             // S415 R20 (PARTY_LOCAL_FIRST): the short cap has left nothing pullable but kept the puller off a mob for
             // 2 minutes: one level more (the step-up). R22: with the step-up in force and still nothing pullable for 2
             // minutes more, the short cap is lifted for this party at this spot (the pre-R19 window under the camp
@@ -2554,6 +2780,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             pull->expected = tripSeconds(PChar, *pull, PMob);
             startSample(PChar, *pull);
             pull->shortSkipSaid = false;
+            pull->linkSkipSaid  = false; // S415 R23
+            pull->readyCapped   = false;
+            pull->readyKneel    = false;
+            pull->readySinceMs  = 0;
             if (pull->force)
             {
                 pull->restFull    = false; // "pull anyway" ends a party rest
@@ -2601,11 +2831,14 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
 
             // Gone, taken by someone else, wandered out of reach, too long getting there, or trouble back at camp: back to waiting.
             const bool trouble = !pull->force && danger(PChar);
+            // S415 R23 (PARTY_LOCAL_FIRST): a healer at camp out of MP (under 15% or short of a Cure) brings it back too.
+            const CBattleEntity* PDry = !pull->force && !trouble && partyLocalFirstOn() ? healerDryAtCamp(PChar, *pull) : nullptr;
             const char* why    = PMob == nullptr || !PMob->isAlive() || !PMob->PAI->IsSpawned()        ? "target gone"
                                  : (PMob->m_OwnerID.isSet() && !partyOwns) || PMob->PAI->IsEngaged() ? "target taken"
                                  : !pull->force && distance(camp, PMob->loc.p) > spotPullReach(PChar) + 10.0f ? "target wandered off"
                                  : tick > pull->deadline                                              ? "couldn't get to it in time"
                                  : trouble                                                            ? "trouble at camp"
+                                 : PDry != nullptr                                                    ? "healer out of MP"
                                                                                                       : nullptr;
             if (why != nullptr)
             {
@@ -2617,6 +2850,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 if (trouble)
                 {
                     waitSay("trouble", "Coming back - trouble at camp.");
+                }
+                else if (PDry != nullptr && why == std::string_view("healer out of MP"))
+                {
+                    waitSay("dry", fmt::format("Coming back - {} is out of MP ({}%).", memberName(PDry), PDry->GetMPP()));
                 }
                 finish(*pull, tick, why);
                 return false;
