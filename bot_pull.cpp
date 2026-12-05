@@ -1425,6 +1425,7 @@ void stopPulling(CBattleEntity* PLeader)
     {
         it->second.pullerId = 0;
         it->second.stage    = Stage::Waiting;
+        it->second.restFull = false; // R22 audit: no rest is left on with nobody pulling
     }
 }
 
@@ -2198,7 +2199,8 @@ auto partyRestAsked(const CCharEntity* PChar) -> bool
         return false;
     }
     const auto* pull = pullFor(PChar);
-    return pull != nullptr && pull->restFull && pull->zone == PChar->getZone();
+    // R22 audit: only while someone is still pulling (a stopped puller never reaches waitingOn to end the rest).
+    return pull != nullptr && pull->restFull && pull->pullerId != 0 && pull->zone == PChar->getZone();
 }
 
 auto campUnsafeFor(const CCharEntity* PLeader, const xi::ZoneId zone, const int level, const timer::time_point tick) -> std::int64_t

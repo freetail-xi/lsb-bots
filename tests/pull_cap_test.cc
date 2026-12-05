@@ -81,7 +81,7 @@ auto main() -> int
         check(lv.shortCapped, "on: four here is short");
         check(lv.level == 11, "on: short measures from the present average");
         check(maxPullLevel(lv) == 12, "on: four here pulls up to avg + 1");
-        check(lv.level + lv.uncapped == 14, "on: without the cap 14 (size gap of four)");
+        check(lv.level + lv.uncapped == maxPullLevel(pullLevels(13, 4, 11, true, 4, 11, false, true)), "on: the skip window reaches the lifted window's top (R22 audit)");
     }
     {
         // Yayazoto: Savanna Rarab lv14 at a level 11-12 camp.

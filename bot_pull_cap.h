@@ -92,6 +92,9 @@ inline auto pullLevels(const int level, const int size, const int avgAll, const 
         return out;
     }
     const auto over = shortCapOver(present);
+    // The lifted (pre-R19) window's top, measured before the short cap moves the base: a mob above the cap but inside
+    // this window must count as skipped, or the stall clock never starts and the lift never fires (R22 audit).
+    const int liftedTop = out.level + std::min(sizeGap(size), ceiling - out.level);
     // A short party measures from its present average when that is lower, so the weak side follows the cap down.
     if (over && presentAvg > 0)
     {
@@ -99,6 +102,10 @@ inline auto pullLevels(const int level, const int size, const int avgAll, const 
     }
     out.uncapped = std::min(sizeGap(present), ceiling - out.level);
     out.toughest = out.uncapped;
+    if (over && presentAvg > 0)
+    {
+        out.uncapped = std::max(out.uncapped, liftedTop - out.level);
+    }
     if (over && presentAvg > 0)
     {
         const int capOver = notch ? std::min(*over + 1, kShortNever) : *over;
