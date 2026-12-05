@@ -242,43 +242,37 @@ auto main() -> int
         markUnsafe(rows, kPartyA, kValkurm, 13, 2 * kMin);
         check(rows.size() == 2 && unsafeLeft(rows, kPartyA, kValkurm, 13, 2 * kMin) == kUnsafeMs, "R21 party mark: a party's new mark replaces its lower one");
     }
-    // 2: the short stall: notch, then dry.
+    // 2: the short stall: step-up (R22: then the lift; see the R22 block for the rest).
     {
         ShortStall s;
-        check(shortStallStep(s, true, 3, false, true, 0) == StallEvent::None && s.drySince == 0 && s.notchTier < 0,
+        check(shortStallStep(s, true, 3, false, true, 0) == StallEvent::None && s.drySince == 0 && !s.notch,
               "R21 stall: a clock at 0 ms counts as not started (as R20)");
         s = {};
         const std::int64_t t0 = kMin;
         check(shortStallStep(s, true, 3, false, true, t0) == StallEvent::None && s.drySince == t0, "R21 stall: a refused mob starts the clock");
         check(shortStallStep(s, true, 3, false, false, t0 + kMin) == StallEvent::None && s.drySince == t0,
               "R21 stall: the skipped mob briefly missing keeps the clock");
-        check(shortStallStep(s, true, 3, false, false, t0 + kShortDryMs) == StallEvent::Notch && s.notchTier == 0,
-              "R21 stall: the notch after 2 min, though the mob was missing that look");
-        check(shortStallStep(s, true, 2, false, true, t0 + kShortDryMs + kMin) == StallEvent::None && s.notchTier == 0,
-              "R21 stall: three to two present (same tier) keeps the notch");
-        check(shortStallStep(s, true, 2, false, false, t0 + 2 * kShortDryMs - 1) == StallEvent::None && !s.dry, "R21 stall: not dry before 2 more min");
-        check(shortStallStep(s, true, 2, false, false, t0 + 2 * kShortDryMs) == StallEvent::Dry && s.dry, "R21 stall: dry 2 min after the step-up");
-        check(shortStallStep(s, true, 2, false, true, t0 + 3 * kShortDryMs) == StallEvent::None && s.dry, "R21 stall: dry said once, and held");
-        check(shortStallStep(s, true, 2, true, false, t0 + 3 * kShortDryMs) == StallEvent::None && !s.dry && s.notchTier == 0,
-              "R21 stall: something pullable clears dry, keeps the notch");
+        check(shortStallStep(s, true, 3, false, false, t0 + kShortDryMs) == StallEvent::Notch && s.notch,
+              "R21 stall: the step-up after 2 min, though the mob was missing that look");
+        check(shortStallStep(s, true, 2, false, true, t0 + kShortDryMs + kMin) == StallEvent::None && s.notch,
+              "R21 stall: three to two present (same tier) keeps the step-up");
+        check(shortStallStep(s, true, 2, false, false, t0 + 2 * kShortDryMs - 1) == StallEvent::None && !shortLifted(s), "R22 stall: not lifted before 2 more min");
+        check(shortStallStep(s, true, 2, false, false, t0 + 2 * kShortDryMs) == StallEvent::Lift && shortLifted(s), "R22 stall: lifted 2 min after the step-up");
+        check(shortStallStep(s, true, 2, false, true, t0 + 3 * kShortDryMs) == StallEvent::None && shortLifted(s), "R22 stall: lift said once, and held");
+        check(shortStallStep(s, true, 2, true, false, t0 + 3 * kShortDryMs) == StallEvent::None && shortLifted(s) && s.notch,
+              "R22 stall: a pull under the lift keeps it");
     }
     {
-        ShortStall s;
-        shortStallStep(s, true, 3, false, true, kMin);
-        shortStallStep(s, true, 3, false, true, kMin + kShortDryMs);
-        check(s.notchTier == 0, "R21 stall: notched at three");
-        check(shortStallStep(s, true, 4, false, true, kMin + kShortDryMs + 1) == StallEvent::None && s.notchTier < 0,
-              "R21 stall: four present (a new tier) resets the notch");
-        check(s.drySince == kMin + kShortDryMs + 1 && s.stuckSince == 0 && !s.dry, "R21 stall: and its clocks (the refused mob starts a new one)");
-        shortStallStep(s, true, 4, false, true, 10 * kMin);
-        check(shortStallStep(s, false, 6, false, false, 11 * kMin) == StallEvent::None && s.drySince == 0 && s.notchTier < 0,
-              "R21 stall: the cap no longer applying resets everything");
         ShortStall p;
         shortStallStep(p, true, 3, false, true, kMin);
-        check(shortStallStep(p, true, 3, true, false, kMin + kShortDryMs) == StallEvent::None && p.drySince == 0 && p.notchTier < 0,
-              "R21 stall: a pullable mob stops the clock before the notch");
+        check(shortStallStep(p, true, 3, true, false, kMin + kShortDryMs) == StallEvent::None && p.drySince == 0 && !p.notch,
+              "R21 stall: a pullable mob stops the clock before the step-up");
         ShortStall q;
         check(shortStallStep(q, true, 3, false, false, kMin) == StallEvent::None && q.drySince == 0, "R21 stall: nothing refused, no clock");
+        ShortStall r;
+        shortStallStep(r, true, 4, false, true, 10 * kMin);
+        check(shortStallStep(r, false, 6, false, false, 11 * kMin) == StallEvent::None && r.drySince == 0 && !r.notch,
+              "R21 stall: the cap no longer applying resets everything");
     }
     // 4: one body still dead at the 3-min prune is not recorded again (no re-mark).
     {
@@ -320,6 +314,98 @@ auto main() -> int
         check(d2.at(7) == 0, "R21 wipe: a body is recorded at its first sight only");
         bool w2 = true;
         check(!wipeStep(w2, 4, 0, true) && w2, "R21 wipe: deaths empty but a body in the zone keeps `wiped`");
+    }
+
+    // ---- S415 R22 ----
+    // 1: the lift: the pre-R19 window under the camp band, until the tier goes up or the camp moves.
+    {
+        // Three present at a boxed Valkurm spot, avg 11, six in the party with highest 13: capped lv11, step-up lv12,
+        // lifted: levelOf 13 + sizeGap(6) 5 = 18, under the band 11 + 5 = 16.
+        const auto capped = pullLevels(13, 6, 11, true, 3, 11);
+        const auto lifted = pullLevels(13, 6, 11, true, 3, 11, true, true);
+        check(maxPullLevel(capped) == 11, "R22 lift: capped at lv11");
+        check(!lifted.shortCapped && lifted.isShort, "R22 lift: the cap is off but the party still short");
+        check(maxPullLevel(lifted) == 16, "R22 lift: the normal window, still under avg + 5");
+        check(maxPullLevel(lifted) == maxPullLevel(pullLevels(13, 6, 11, false, 3, 11)), "R22 lift: the same as with the switch off");
+        check(capped.isShort && capped.shortCapped, "R22 lift: isShort with the cap in force");
+        check(!pullLevels(13, 6, 11, true, 6, 11, false, true).isShort, "R22 lift: six present is not short");
+        check(!pullLevels(13, 6, 11, false, 3, 11).isShort, "R22 lift: switch off is not short");
+    }
+    {
+        // The full path: refused 2 min -> step-up; 2 more -> lift; nothing else (no dry mark, no move).
+        ShortStall s;
+        std::int64_t t = kMin;
+        int          lifts = 0;
+        int          notches = 0;
+        for (; t <= 30 * kMin; t += 5000)
+        {
+            const auto e = shortStallStep(s, true, 3, false, !shortLifted(s), t);
+            lifts += e == StallEvent::Lift ? 1 : 0;
+            notches += e == StallEvent::Notch ? 1 : 0;
+        }
+        check(notches == 1 && lifts == 1 && shortLifted(s), "R22 lift: one step-up and one lift over 30 min, held after");
+        check(shortStallStep(s, true, 2, false, false, t) == StallEvent::None && shortLifted(s) && s.liftTier == 0, "R22 lift: same or lower tier keeps it");
+        check(shortStallStep(s, true, 4, false, true, t + 1) == StallEvent::None && !shortLifted(s) && s.notch,
+              "R22 lift: four present (tier up) ends it; the step-up is kept (re-derived for four)");
+        check(s.drySince == 0 && s.stuckSince == t + 1, "R22 lift: a new 2-min clock from the mob the cap refuses at four");
+        check(shortStallStep(s, true, 4, false, false, t + kShortDryMs) == StallEvent::None && !shortLifted(s), "R22 lift: not before 2 min");
+        check(shortStallStep(s, true, 4, false, false, t + 1 + kShortDryMs) == StallEvent::Lift && s.liftTier == 1, "R22 lift: 2 min later, lifted again");
+        ShortStall d;
+        shortStallStep(d, true, 5, false, true, kMin);
+        shortStallStep(d, true, 5, false, true, kMin + kShortDryMs);
+        shortStallStep(d, true, 5, false, true, kMin + 2 * kShortDryMs);
+        check(shortLifted(d) && d.liftTier == 2, "R22 lift: lifted at five");
+        shortStallStep(d, true, 3, false, false, kMin + 3 * kShortDryMs);
+        check(shortLifted(d) && d.liftTier == 0, "R22 lift: down to three keeps it, at tier 0");
+        shortStallStep(d, true, 4, false, false, kMin + 3 * kShortDryMs + 1);
+        check(!shortLifted(d), "R22 lift: back up from three to four ends it");
+        ShortStall six;
+        shortStallStep(six, true, 3, false, true, kMin);
+        shortStallStep(six, true, 3, false, true, kMin + kShortDryMs);
+        shortStallStep(six, true, 3, false, true, kMin + 2 * kShortDryMs);
+        check(shortLifted(six) && shortStallStep(six, false, 6, false, false, kMin + 3 * kShortDryMs) == StallEvent::None && !shortLifted(six),
+              "R22 lift: a full six ends it");
+        check(!shortLifted(ShortStall{}), "R22 lift: a reset stall (moveCamp/setCamp) is not lifted");
+    }
+    // 2: clocks kept across tier changes.
+    {
+        ShortStall s;
+        shortStallStep(s, true, 3, false, true, kMin);
+        check(shortStallStep(s, true, 4, false, true, kMin + kMin) == StallEvent::None && s.drySince == kMin, "R22 clocks: a tier change keeps the 2-min clock");
+        check(shortStallStep(s, true, 5, false, false, kMin + kShortDryMs) == StallEvent::Notch && s.notch, "R22 clocks: the step-up on time across tiers");
+        check(shortStallStep(s, true, 3, false, true, kMin + kShortDryMs + kMin) == StallEvent::None && s.notch && s.stuckSince == kMin + kShortDryMs,
+              "R22 clocks: the step-up and its clock kept going 5 -> 3");
+        check(maxPullLevel(pullLevels(11, 6, 11, true, 3, 11, s.notch)) == 12 && maxPullLevel(pullLevels(11, 6, 11, true, 5, 11, s.notch)) == 14,
+              "R22 clocks: the step-up re-derived from the tier (3: +1, 5: +3)");
+        check(shortStallStep(s, true, 4, false, false, kMin + 2 * kShortDryMs) == StallEvent::Lift, "R22 clocks: lifted 4 min from the first refusal");
+    }
+    // 2: present smoothed: the max over the last 10 s.
+    {
+        std::vector<PresentSample> rows;
+        check(smoothPresent(rows, 0, 5, 11).present == 5, "R22 present: first sample");
+        const auto dip = smoothPresent(rows, 2000, 3, 10);
+        check(dip.present == 5 && dip.avg == 11, "R22 present: a dip to 3 still counts 5 (with its average)");
+        check(smoothPresent(rows, 9999, 3, 10).present == 5, "R22 present: inside 10 s");
+        check(smoothPresent(rows, 10000, 3, 10).present == 3, "R22 present: 10 s after, the dip counts");
+        check(smoothPresent(rows, 11000, 6, 12).present == 6 && rows.size() == 1, "R22 present: a higher count replaces the lower rows at once");
+        for (std::int64_t t = 12000; t < 600000; t += 400)
+        {
+            smoothPresent(rows, t, static_cast<int>((t / 400) % 6), 11);
+        }
+        check(rows.size() <= 6, "R22 present: at most one row per count");
+        std::vector<PresentSample> two;
+        smoothPresent(two, 0, 4, 11);
+        smoothPresent(two, 1000, 4, 12);
+        check(two.size() == 1 && two.front().at == 1000 && two.front().avg == 12, "R22 present: the same count refreshes its time");
+    }
+    // 4: the carried mark matches the leader it was set under.
+    {
+        const std::vector<std::uint32_t> partyA{ kPartyA, 11, 12 };
+        const std::vector<std::uint32_t> partyB{ kPartyB, 12, 13 }; // bot 12 left A for B
+        check(carriedForParty(kPartyA, kPartyA, partyA), "R22 carried: the same leader");
+        check(carriedForParty(kPartyA, 11, partyA), "R22 carried: a lead change inside the party (the old leader still in it)");
+        check(!carriedForParty(kPartyA, kPartyB, partyB), "R22 carried: a former member in a new party does not carry it");
+        check(!carriedForParty(0, kPartyA, partyA), "R22 carried: no leader stored (pre-R22 mark): no match");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

@@ -4097,7 +4097,6 @@ struct TableStay
     bool                           offered{};
     bool                           headingSaid{};
     bool                           outgrown{};
-    bool                           shortDrySaid{}; // S415 R21: the short-party "looks for another camp" line, once
     bool                           wasBusy{};
     uint16                         index{ kNoTable };
     uint8                          lo{};
@@ -5785,21 +5784,13 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             const int level = averageLevel(PChar);
             noteSeen(*stay, PChar->loc.zone, level, tick);
             stay->outgrown = level > static_cast<int>(stay->hi);
-            // S415 R21 (PARTY_LOCAL_FIRST): a short party whose step-up has found nothing pullable for 2 more min
-            // (shortSpotDry). The spot counts as dry now, though it has prey the cap refuses.
-            const bool shortDry = shortSpotDry(PChar);
             // A built spot that has been empty for a few minutes tries another spot of the same row
             // before the party gives the zone up. No spots at all keeps the old "fewer than two mobs" leave.
             if (!stay->outgrown && stay->spotId != 0)
             {
                 // spotLive is this look. seen keeps a mob for five minutes after it dies, which is too slow to leave a spot.
-                if (stay->spotLive == 0 || shortDry)
+                if (stay->spotLive == 0)
                 {
-                    if (shortDry && (stay->spotDry == timer::time_point{} || tick - stay->spotDry < kSpotDry))
-                    {
-                        // The puller already waited 4 min (2 to the step-up, 2 after it): due now.
-                        stay->spotDry = tick - kSpotDry;
-                    }
                     if (stay->spotDry == timer::time_point{})
                     {
                         stay->spotDry = tick;
@@ -5815,11 +5806,6 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
                                 stay->spotNext   = next->id;
                                 stay->spotDry    = {};
                                 stay->seen.clear();
-                                if (shortDry)
-                                {
-                                    ShowInfoFmt("bots: {}'s party short: nothing pullable under the cap, moves to spot {}", PChar->getName(), next->id);
-                                    clearShortDry(PChar);
-                                }
                                 if (auto* recNow = recruitFor(PChar))
                                 {
                                     recNow->spot   = next->center;
@@ -5852,16 +5838,10 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             }
             else if (!stay->outgrown)
             {
-                stay->outgrown = stay->seen.size() < 2 || shortDry;
-            }
-            if (shortDry && stay->outgrown && !stay->shortDrySaid)
-            {
-                stay->shortDrySaid = true;
-                ShowInfoFmt("bots: {}'s party short: nothing pullable under the cap at this camp, looks for another camp", PChar->getName());
+                stay->outgrown = stay->seen.size() < 2;
             }
             if (!stay->outgrown)
             {
-                stay->shortDrySaid = false;
                 stay->offered     = false;
                 stay->headingSaid = false;
                 stay->pin.reset();

@@ -16,6 +16,9 @@
 //   at camp left standing, marks the camp zone unsafe for that level and below for kUnsafeMs. S415 R20: the process
 //   table, plus char vars on the party's bots (packMark/carriedLeft) so a head-out on another map process sees it.
 //   S415 R21: the mark is that party's only (the table is keyed by its leader's id), never zone-wide.
+// - S415 R22: the short cap limits itself. Nothing pullable for 2 min under it: one level more (the step-up); still
+//   nothing for 2 more min: the cap is lifted for that party at that spot (the pre-R19 window under the camp band)
+//   until more members stand at camp (the tier goes up) or the camp moves. Present is the max over the last 10 s.
 
 #include <algorithm>
 #include <cstdint>
@@ -32,6 +35,9 @@ inline constexpr int kBandOver  = 5; // the camp band's top above the party aver
 inline constexpr int kShortNever = 3; // a short party never pulls above its present average + this
 // S415 R20: nothing pullable under the short cap for this long allows one more level (the notch).
 inline constexpr std::int64_t kShortDryMs = 2 * 60 * 1000;
+// S415 R22: present is smoothed over this window (the max seen), so one member stepping out of the gather range for a
+// moment does not change the cap or its tier.
+inline constexpr std::int64_t kPresentWindowMs = 10 * 1000;
 
 // Levels above the present average a party with `present` members at camp may pull; nullopt: not short (as before).
 // <= 3: the average (Easy Prey to Even Match by con); 4: +1; 5: +2. Never past kShortNever.
@@ -59,14 +65,17 @@ struct PullLevels
     int  present{};
     int  presentAvg{};
     bool shortCapped{}; // the short-party cap is in force
+    bool isShort{};     // S415 R22: the short cap would apply (in force, or lifted)
 };
 
 // level: levelOf() (highest; lowest with a real player). size: the party as before (with trusts). avgAll: the party's
 // average. present/presentAvg: members (and trusts) at camp (alive, in the camp zone, within the gather range of the
 // camp: membersAtCamp's test), and their average level. notch (S415 R20): the short cap has left nothing pullable for
-// kShortDryMs, so it allows one level more (still never past kShortNever).
+// kShortDryMs, so it allows one level more (still never past kShortNever). lifted (S415 R22): the step-up found
+// nothing either, so the short cap is off for this party at this spot: the window before R19 (size, levelOf), still
+// under the camp band (avg + kBandOver).
 inline auto pullLevels(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
-                       const bool notch = false) -> PullLevels
+                       const bool notch = false, const bool lifted = false) -> PullLevels
 {
     PullLevels out;
     out.present    = present;
@@ -74,8 +83,9 @@ inline auto pullLevels(const int level, const int size, const int avgAll, const 
     const int ceiling = avgAll + kBandOver;
     // The highest member so far above the average that the ceiling sits under its own level: measure from the
     // average, or the weak side would be empty too and nothing could be pulled.
-    out.level = ceiling < level ? avgAll : level;
-    if (!localFirst)
+    out.level   = ceiling < level ? avgAll : level;
+    out.isShort = localFirst && presentAvg > 0 && shortCapOver(present).has_value();
+    if (!localFirst || (out.isShort && lifted))
     {
         out.toughest = std::min(sizeGap(size), ceiling - out.level);
         out.uncapped = out.toughest;
@@ -110,49 +120,80 @@ inline auto shortNotchDue(const std::int64_t since, const std::int64_t now) -> b
     return since != 0 && now - since >= kShortDryMs;
 }
 
-// S415 R21: the short party's stall, one step per Waiting check. Notch: the cap has refused a mob and nothing was
-// pullable for kShortDryMs, so one level more. Dry: with the notch in force, still nothing pullable for kShortDryMs
-// more, so the spot counts as dry (watchCampLevel moves the party to another spot or camp).
+// S415 R22: present smoothed: the max present seen within kPresentWindowMs (with that sample's average). rows is
+// kept strictly decreasing in present from the oldest (a newer sample at or above an older one replaces it), so it holds
+// at most one row per count and the front is the max.
+struct PresentSample
+{
+    std::int64_t at{};
+    int          present{};
+    int          avg{};
+};
+
+inline auto smoothPresent(std::vector<PresentSample>& rows, const std::int64_t now, const int present, const int avg) -> PresentSample
+{
+    std::erase_if(rows, [&](const PresentSample& r) { return now - r.at >= kPresentWindowMs || r.present <= present; });
+    rows.push_back(PresentSample{ now, present, avg });
+    return rows.front();
+}
+
+// S415 R21/R22: the short party's stall, one step per Waiting check. Step-up (notch): the cap has refused a mob and
+// nothing was pullable for kShortDryMs, so one level more. Lift: with the step-up in force, still nothing pullable for
+// kShortDryMs more, so the short cap is lifted for this party at this spot (pullLevels' `lifted`). The lift holds until
+// the present tier goes up (shortCapOver larger, or not short at all) or the camp moves (the caller resets the stall).
+// R22: the clocks and the step-up are kept across tier changes; the step-up's level is re-derived from the new tier.
 struct ShortStall
 {
-    std::int64_t drySince{};   // ms the cap first left nothing pullable (0: not running)
-    int          notchTier{-1}; // shortCapOver tier the notch was given for, -1: no notch
-    std::int64_t stuckSince{}; // ms the notch has had nothing pullable since (0: not running)
-    bool         dry{};        // the spot is dry for this short party
+    std::int64_t drySince{};    // ms the cap first left nothing pullable (0: not running)
+    bool         notch{};       // the step-up is in force
+    std::int64_t stuckSince{};  // ms the step-up has had nothing pullable since (0: not running)
+    int          liftTier{ -1 }; // shortCapOver tier while lifted (follows it down), -1: not lifted
 };
+
+inline auto shortLifted(const ShortStall& s) -> bool
+{
+    return s.liftTier >= 0;
+}
 
 enum class StallEvent
 {
     None,
     Notch,
-    Dry,
+    Lift,
 };
 
-// capped: the short cap is in force; present: members at camp (its tier is shortCapOver(present)); pullable: a mob was
-// picked; skipped: the cap kept the puller off a mob this look. A clock keeps running while the skipped mob is briefly
-// missing (not pullable, nothing skipped); only something pullable stops it. The notch (and the dry mark) reset when
-// the cap stops applying or its tier changes, not when the raw count changes inside one tier.
-inline auto shortStallStep(ShortStall& s, const bool capped, const int present, const bool pullable, const bool skipped, const std::int64_t now)
+// isShort: the short cap applies (in force or lifted: PullLevels::isShort); present: members at camp (smoothed; its
+// tier is shortCapOver(present)); pullable: a mob was picked; skipped: the cap kept the puller off a mob this look. A
+// clock keeps running while the skipped mob is briefly missing (not pullable, nothing skipped); only something
+// pullable stops it.
+inline auto shortStallStep(ShortStall& s, const bool isShort, const int present, const bool pullable, const bool skipped, const std::int64_t now)
     -> StallEvent
 {
     const auto over = shortCapOver(present);
-    if (!capped || !over)
+    if (!isShort || !over)
     {
         s = ShortStall{};
         return StallEvent::None;
     }
-    if (s.notchTier >= 0 && s.notchTier != *over)
+    if (shortLifted(s))
     {
-        s = ShortStall{};
+        if (*over <= s.liftTier)
+        {
+            s.liftTier = *over; // a lower tier keeps the lift; coming back up from it ends it
+            return StallEvent::None;
+        }
+        // More members at camp: the cap (with the step-up, re-derived) applies again; a new 2-min clock to the lift.
+        s.liftTier   = -1;
+        s.drySince   = 0;
+        s.stuckSince = 0;
     }
     if (pullable)
     {
         s.drySince   = 0;
         s.stuckSince = 0;
-        s.dry        = false;
         return StallEvent::None;
     }
-    if (s.notchTier < 0)
+    if (!s.notch)
     {
         if (s.drySince == 0)
         {
@@ -163,14 +204,10 @@ inline auto shortStallStep(ShortStall& s, const bool capped, const int present, 
         {
             return StallEvent::None;
         }
-        s.notchTier  = *over;
+        s.notch      = true;
         s.drySince   = 0;
         s.stuckSince = now;
         return StallEvent::Notch;
-    }
-    if (s.dry)
-    {
-        return StallEvent::None;
     }
     if (s.stuckSince == 0)
     {
@@ -181,8 +218,9 @@ inline auto shortStallStep(ShortStall& s, const bool capped, const int present, 
     {
         return StallEvent::None;
     }
-    s.dry = true;
-    return StallEvent::Dry;
+    s.stuckSince = 0;
+    s.liftTier   = *over;
+    return StallEvent::Lift;
 }
 
 // ---- Party rest ----
@@ -318,6 +356,14 @@ inline auto unsafeLeft(const std::vector<UnsafeCamp>& rows, const std::uint32_t 
 inline auto packMark(const std::uint16_t zone, const int level) -> std::int32_t
 {
     return (static_cast<std::int32_t>(zone) << 8) | std::clamp(level, 0, 255);
+}
+
+// S415 R22: the carried mark names the leader it was set under (char var bot-wipe-party). It counts for the asking
+// party only when that leader leads it now or is still one of its members, so a bot that left for a new party does not
+// bring the mark along. 0 (a mark from before R22): never matches.
+inline auto carriedForParty(const std::uint32_t markLeader, const std::uint32_t leader, const std::vector<std::uint32_t>& members) -> bool
+{
+    return markLeader != 0 && (markLeader == leader || std::ranges::find(members, markLeader) != members.end());
 }
 
 // Ms left on a carried mark for this zone and a party of `level`, 0 when none (or another zone, or expired).
