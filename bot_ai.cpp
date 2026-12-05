@@ -3386,6 +3386,13 @@ auto campFailMemos() -> std::unordered_map<uint32, campreach::Memo>&
     static std::unordered_map<uint32, campreach::Memo> rows;
     return rows;
 }
+
+// S415 R29 (4): per leader, where its current head-out started and the foot hops left from there.
+auto campProgress() -> std::unordered_map<uint32, campreach::Progress>&
+{
+    static std::unordered_map<uint32, campreach::Progress> rows;
+    return rows;
+}
 } // namespace
 
 // ms left on this leader's avoid of `zone` after failed camp walks (0: none, or the switch is off).
@@ -4365,7 +4372,8 @@ constexpr int    kRemoteHopWeight = 40; // zone-line hops, added to the level-fi
 // S415 R28 Part B (PARTY_LOCAL_FIRST): also every camp the leader can't walk to: one its camp walks failed at (campreach,
 // 30 min), and (reach) one with no on-foot walk from the leader's zone inside the hop cap (recruitFootHops, the RECRUIT_NEAR
 // measure: zone lines priced as the planner prices them, dungeons open), or whose only roads are blocked
-// (recruitRoadBlocked: North Gustaberg off the terrace toward Konschtat, or only penalised lines). A head-out that finds
+// (recruitRoadBlocked: only penalised lines; S415 R29: North Gustaberg judged on the leader's level, as the planner splits
+// it). A head-out that finds
 // nothing with reach on asks again with it off (the failure memory stays).
 struct CampAvoid
 {
@@ -4398,7 +4406,8 @@ struct CampAvoid
         {
             return false;
         }
-        if (recruitFootHops(zone, leader->getZone()) < 0)
+        // S415 R29: from where the leader stands (North Gustaberg's lowland / terrace are separate planner nodes).
+        if (recruitFootHops(zone, leader->getZone(), leader->loc.p.y) < 0)
         {
             unreach[static_cast<uint16>(zone)] = "no walk inside the hop cap";
             reachCut                           = true;
@@ -6184,7 +6193,10 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             {
                 // S415 R21: leave out the zones this party wiped in, as startHeadOut does.
                 CampAvoid avoid{ PChar, level, tick, {}, true, {}, false };
-                stay->pin = pickTableCamp(PChar, level, stay->index, &avoid);
+                // S415 R29 (5): startHeadOut's fallback. The reach test is foot only (no ship or warp) and also cuts a zone
+                // behind a briefly penalised line; if it left every next-band camp out, pick again without it (failed-walk
+                // and wipe zones stay out), or the outgrown party never moves on.
+                stay->pin = campreach::pickWithReachFallback(avoid, [&]() { return pickTableCamp(PChar, level, stay->index, &avoid); });
             }
         }
     }
@@ -15855,6 +15867,12 @@ void beginRecruit(CCharEntity* PLeader, const timer::time_point now)
     rec.spot       = PLeader->loc.p;
     rec.since      = now;
     rec.nextInvite = now;
+    // S415 R29 (6): a row begun while the leader bot is on a mission trip (a cohort or battlefield party forming) is not a
+    // camp party's: onMission does not drop the leader's trip for it.
+    if (const auto* who = missionBot(PLeader->id); who != nullptr && who->mission)
+    {
+        rec.onTrip = true;
+    }
     applyMeetZones(rec, PLeader);
     recruits[PLeader->id] = rec;
     releaseSoloSpot(PLeader->id);
@@ -22374,6 +22392,21 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
         }
         const bool capped  = tick >= bot.returnUntil;
+        // S415 R29 (4): the first tick of a leader's head-out records where it started (zone, foot hops left), so a capped
+        // walk that made progress is not counted as a failed camp walk below.
+        const bool leadsOut = partyLocalFirstOn() && bot.headingOut && bot.returnCamp && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
+                              PChar->loc.zone != nullptr && PChar->getZone() != bot.returnCamp->zone;
+        if (leadsOut)
+        {
+            auto&      prog   = campProgress()[PChar->id];
+            const auto camp   = static_cast<uint16>(bot.returnCamp->zone);
+            const auto walkId = partyLocalMs(bot.returnUntil);
+            if (prog.camp != camp || prog.walk != walkId)
+            {
+                campreach::progressStart(prog, camp, walkId, static_cast<uint16>(PChar->getZone()),
+                                         recruitFootHops(bot.returnCamp->zone, PChar->getZone(), PChar->loc.p.y));
+            }
+        }
         // A wipe-return stops when a real player is in the party. A head-out they asked for, or a full party, keeps going.
         // An alliance with a real player does not keep walking to a camp: that leader is followed instead.
         // A Harem party with a real player drops a hunt head-out too. That leader follows the player,
@@ -22404,10 +22437,26 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 if (PChar->getZone() == bot.returnCamp->zone)
                 {
                     noteCampWalkArrived(PChar, bot.returnCamp->zone, tick);
+                    campProgress().erase(PChar->id);
                 }
                 else if (capped && !arrived && !bot.withPlayer)
                 {
-                    walkFailZone = bot.returnCamp->zone;
+                    // S415 R29 (4): only a capped walk that made no progress counts (fewer foot hops left than where this
+                    // head-out started, or a zone not seen before when the hops can't be judged).
+                    auto&      prog    = campProgress()[PChar->id];
+                    const auto campNo  = static_cast<uint16>(bot.returnCamp->zone);
+                    const int  hopsNow = recruitFootHops(bot.returnCamp->zone, PChar->getZone(), PChar->loc.p.y);
+                    const int  hopsWas = prog.fromHops;
+                    if (partyLocalFirstOn() &&
+                        campreach::progressMade(prog, campNo, partyLocalMs(bot.returnUntil), static_cast<uint16>(PChar->getZone()), hopsNow))
+                    {
+                        ShowInfoFmt("bots: {}'s party camp walk to {} ran out its 10 min with progress (hops {} -> {}, here {}): not counted",
+                                    PChar->getName(), campZoneText(PChar, bot.returnCamp->zone), hopsWas, hopsNow, campZoneText(PChar, PChar->getZone()));
+                    }
+                    else
+                    {
+                        walkFailZone = bot.returnCamp->zone;
+                    }
                 }
             }
             if (movePartyOn() && (routeNamed(PChar->id, "camp") || routeNamed(PChar->id, "pfollow")))

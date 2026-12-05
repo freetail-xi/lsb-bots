@@ -1,0 +1,239 @@
+// S415 R29: North Gustaberg as two planner nodes (bot_party_local.h NgNodes / lineTarget), on a tiny synthetic zone graph
+// built from the zone.yaml lines (server-ref data/zones: north_gustaberg, south_gustaberg, port_bastok, konschtat_highlands,
+// dangruf_wadi, bastok_markets). The search below is the planner's shape (one label per node, lines priced by the
+// straight walk from the node's entry to the line plus a zone change), not the planner itself.
+// Not part of the xi_map build. From the repo root:
+//   g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/ng_split_test.cc -o /tmp/ng_split_test && /tmp/ng_split_test
+
+#include "bot_party_local.h"
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace
+{
+
+int gFailed = 0;
+int gPassed = 0;
+
+void check(const bool ok, const std::string& name)
+{
+    if (ok)
+    {
+        ++gPassed;
+        std::cout << "PASS  " << name << "\n";
+        return;
+    }
+    ++gFailed;
+    std::cout << "FAIL  " << name << "\n";
+}
+
+using namespace bots::partylocal;
+
+constexpr std::uint16_t kZones      = 300;
+constexpr std::uint16_t kNG         = 106;
+constexpr std::uint16_t kSG         = 107;
+constexpr std::uint16_t kKonschtat  = 108;
+constexpr std::uint16_t kDangruf    = 191;
+constexpr std::uint16_t kMarkets    = 235;
+constexpr std::uint16_t kPortBastok = 236;
+
+struct P
+{
+    float x{}, y{}, z{};
+};
+
+struct Line
+{
+    std::uint16_t from{};
+    std::string   tag;
+    std::uint16_t to{};
+    P             origin;
+    P             land;
+};
+
+// zone.yaml: from = origin, at = landing in the other zone.
+const std::vector<Line> kLines = {
+    // North Gustaberg
+    { kNG, "z2y0", kPortBastok, { 660.046f, -3.085f, 302.725f }, { 142.002f, 4.969f, -2.008f } },
+    { kNG, "z2y2", kSG, { 0.735f, -5.555f, -79.065f }, { 0.840f, -5.027f, 76.838f } },
+    { kNG, "z2y4", kSG, { -440.639f, 33.094f, -276.308f }, { -440.502f, 35.486f, -121.753f } },
+    { kNG, "z2y6", kKonschtat, { -518.828f, 33.034f, 592.074f }, { 101.543f, -75.453f, -607.531f } },
+    { kNG, "z2ya", kDangruf, { -697.012f, 92.175f, 311.829f }, { 2.871f, -2.986f, 619.342f } },
+    // into North Gustaberg
+    { kPortBastok, "z6k0", kNG, { 150.300f, 5.934f, 6.330f }, { 660.004f, -2.478f, 306.236f } },
+    { kSG, "z2z4", kNG, { 0.877f, -6.763f, 80.156f }, { 0.020f, -4.409f, -75.405f } },
+    { kSG, "z2z6", kNG, { -440.465f, 33.268f, -118.436f }, { -440.792f, 35.531f, -272.901f } },
+    { kKonschtat, "z300", kNG, { 101.199f, -77.595f, -611.982f }, { -518.867f, 35.538f, 588.640f } },
+    { kDangruf, "z5b2", kNG, { 7.124f, -6.431f, 619.315f }, { -694.542f, 93.097f, 314.168f } },
+    // Bastok Markets <-> South Gustaberg (positions only matter for the price)
+    { kMarkets, "zmsg", kSG, { -360.0f, -10.0f, -170.0f }, { 400.0f, 0.0f, -380.0f } },
+    { kSG, "zsgm", kMarkets, { 405.0f, 0.0f, -385.0f }, { -355.0f, -10.0f, -165.0f } },
+};
+
+auto walk(const P& a, const P& b) -> float
+{
+    return std::hypot(a.x - b.x, a.z - b.z) / 5.0f + 10.0f; // seconds at 5 yalms/s, plus the zone change
+}
+
+struct Result
+{
+    std::vector<std::string> tags;
+    bool                     found{};
+    float                    seconds{};
+};
+
+// One label per node; a node's lines are those lineTarget lets out of it; a landing picks the node by its y.
+auto plan(const NgNodes& nodes, const std::uint16_t startZone, const P& at, const std::uint16_t goal, const bool split = true) -> Result
+{
+    const auto          width = nodes.width();
+    std::vector<float>  dist(width, std::numeric_limits<float>::infinity());
+    std::vector<int>    via(width, -1);
+    std::vector<int>    prev(width, -1);
+    std::vector<P>      entry(width);
+    std::vector<char>   done(width, 0);
+    const auto          start = split ? nodes.nodeOf(startZone, false, at.y) : startZone;
+    dist[start]               = 0.0f;
+    entry[start]              = at;
+    for (;;)
+    {
+        int best = -1;
+        for (int i = 0; i < width; ++i)
+        {
+            if (done[i] == 0 && dist[i] < std::numeric_limits<float>::infinity() && (best < 0 || dist[i] < dist[best]))
+            {
+                best = i;
+            }
+        }
+        if (best < 0)
+        {
+            return {};
+        }
+        const auto u = static_cast<std::uint16_t>(best);
+        done[u]      = 1;
+        if (nodes.zone(u) == goal)
+        {
+            Result r;
+            r.found   = true;
+            r.seconds = dist[u];
+            for (int n = u; n != start; n = prev[n])
+            {
+                r.tags.insert(r.tags.begin(), kLines[static_cast<std::size_t>(via[n])].tag);
+            }
+            return r;
+        }
+        for (std::size_t li = 0; li < kLines.size(); ++li)
+        {
+            const auto& line = kLines[li];
+            if (line.from != nodes.zone(u))
+            {
+                continue;
+            }
+            std::uint16_t v = line.to;
+            if (split)
+            {
+                const auto target = nodes.lineTarget(u, line.tag, line.to, line.land.y);
+                if (!target)
+                {
+                    continue;
+                }
+                v = *target;
+            }
+            else if (ngLineOffStand(line.from, line.tag, entry[u].y) && ngTerraceLine(line.from, line.tag))
+            {
+                continue; // R28's blanket skip on a single North Gustaberg node (only the terrace lines, off the terrace)
+            }
+            const float next = dist[u] + walk(entry[u], line.origin);
+            if (done[v] == 0 && next < dist[v])
+            {
+                dist[v]  = next;
+                via[v]   = static_cast<int>(li);
+                prev[v]  = u;
+                entry[v] = line.land;
+            }
+        }
+    }
+}
+
+auto joined(const std::vector<std::string>& tags) -> std::string
+{
+    std::string out;
+    for (const auto& t : tags)
+    {
+        out += (out.empty() ? "" : " ") + t;
+    }
+    return out;
+}
+
+} // namespace
+
+int main()
+{
+    // ---- the layout ----
+    const NgNodes one{ kZones, false };
+    check(one.width() == kZones + 1 && one.base() == kZones && one.terrace(false) == kZones, "one layer: the terrace node is MAX_ZONEID");
+    check(one.zone(one.terrace(false)) == kNG && one.isTerrace(kZones) && !one.isTerrace(kNG), "the terrace node is North Gustaberg's");
+    check(!one.layer1(kZones) && !one.layer1(kNG) && one.zone(42) == 42, "one layer: nothing is on layer 1");
+    check(one.terrace(true) == kZones, "one layer: no layer-1 terrace node");
+    const NgNodes two{ kZones, true };
+    check(two.width() == 2 * kZones + 2 && two.terrace(false) == 2 * kZones && two.terrace(true) == 2 * kZones + 1, "two layers: two terrace nodes after both layers");
+    check(two.layer1(kZones + 5) && two.zone(kZones + 5) == 5 && !two.layer1(5), "two layers: layer 1 is zone + MAX_ZONEID");
+    check(!two.layer1(two.terrace(false)) && two.layer1(two.terrace(true)), "two layers: each terrace node keeps its layer");
+    check(two.zone(two.terrace(true)) == kNG, "the layer-1 terrace node is North Gustaberg's");
+    check(two.nodeOf(kNG, true, 40.0f) == two.terrace(true), "a warp landing on the terrace (outpost, y 40) is the layer-1 terrace node");
+    check(two.nodeOf(kNG, true, -2.5f) == kNG + kZones, "a layer-1 lowland landing is NG + MAX_ZONEID");
+    check(two.nodeOf(kKonschtat, false, 35.5f) == kKonschtat, "y only splits North Gustaberg");
+
+    // ---- landings (zone.yaml) ----
+    for (const auto& line : kLines)
+    {
+        if (line.to != kNG)
+        {
+            continue;
+        }
+        const bool terrace = one.nodeOf(kNG, false, line.land.y) == one.terrace(false);
+        const bool want    = line.tag == "z2z6" || line.tag == "z300";
+        check(terrace == want, "landing " + line.tag + (want ? " is on the terrace" : " is off the terrace"));
+    }
+    // lines out of each node
+    check(one.lineTarget(kNG, "z2y6", kKonschtat, -75.0f) == std::nullopt, "the lowland node has no Konschtat line");
+    check(one.lineTarget(kNG, "z2y4", kSG, 35.5f) == std::nullopt, "nor SG's west line");
+    check(one.lineTarget(one.terrace(false), "z2y6", kKonschtat, -75.0f) == std::optional<std::uint16_t>(kKonschtat), "the terrace has the Konschtat line");
+    check(one.lineTarget(one.terrace(false), "z2y0", kPortBastok, 5.0f) == std::nullopt, "R29 (8): the terrace has no Port Bastok line");
+    check(one.lineTarget(one.terrace(false), "z2y2", kSG, -5.0f) == std::nullopt, "R29 (8): nor SG's lowland line");
+    check(one.lineTarget(kSG, "z2z6", kNG, 35.531f) == std::optional<std::uint16_t>(one.terrace(false)), "SG's west line lands on the terrace node");
+    check(one.lineTarget(kSG, "z2z4", kNG, -4.409f) == std::optional<std::uint16_t>(kNG), "SG's lowland line lands on the lowland node");
+    check(two.lineTarget(two.terrace(true), "z2y6", kKonschtat, -75.0f) == std::optional<std::uint16_t>(kKonschtat + kZones), "layer 1 stays layer 1");
+
+    // ---- routes (finding 1 / 8) ----
+    const auto pb = plan(one, kPortBastok, { 140.0f, 5.0f, 0.0f }, kKonschtat);
+    check(pb.found && joined(pb.tags) == "z6k0 z2y2 z2z6 z2y6", "Port Bastok -> Konschtat: NG lowland, SG, SG's west line, terrace, z2y6 (" + joined(pb.tags) + ")");
+    const auto bm = plan(one, kMarkets, { -300.0f, -10.0f, -100.0f }, kKonschtat);
+    check(bm.found && joined(bm.tags) == "zmsg z2z6 z2y6", "Bastok Markets -> Konschtat: by SG's west line (" + joined(bm.tags) + ")");
+    const auto low = plan(one, kNG, { -537.5f, 3.3f, 577.5f }, kKonschtat);
+    check(low.found && joined(low.tags) == "z2y2 z2z6 z2y6", "NG lowland stuck spot -> Konschtat: lowland -> z2y2 -> SG -> z2z6 -> terrace -> z2y6 (" + joined(low.tags) + ")");
+    const auto sgLow = plan(one, kSG, { 0.8f, -5.0f, 76.8f }, kKonschtat);
+    check(sgLow.found && sgLow.tags.size() == 2 && sgLow.tags.front() == "z2z6", "SG lowland -> Konschtat: SG's west line, not z2z4 (" + joined(sgLow.tags) + ")");
+    const auto dangruf = plan(one, kDangruf, { 0.0f, -3.0f, 600.0f }, kKonschtat);
+    check(dangruf.found && joined(dangruf.tags) == "z5b2 z2y2 z2z6 z2y6", "Dangruf (plateau arrival) -> Konschtat: round by SG (" + joined(dangruf.tags) + ")");
+    const auto back = plan(one, kKonschtat, { 100.0f, -77.0f, -600.0f }, kPortBastok);
+    check(back.found && joined(back.tags) == "z300 z2y4 z2z4 z2y0", "R29 (8): Konschtat -> Port Bastok: terrace, SG, NG lowland, z2y0 (" + joined(back.tags) + ")");
+    const auto outpost = plan(one, kNG, { -584.0f, 40.0f, 51.0f }, kPortBastok);
+    check(outpost.found && outpost.tags.front() == "z2y4", "R29 (8): the NG outpost (terrace) -> Port Bastok leaves by SG's west line, not z2y0 (" + joined(outpost.tags) + ")");
+    const auto terraceUp = plan(one, kNG, { -500.0f, 40.0f, 500.0f }, kKonschtat);
+    check(terraceUp.found && joined(terraceUp.tags) == "z2y6", "the terrace -> Konschtat: z2y6 at once");
+    const auto two1 = plan(two, kPortBastok, { 140.0f, 5.0f, 0.0f }, kKonschtat);
+    check(two1.found && joined(two1.tags) == "z6k0 z2y2 z2z6 z2y6", "two layers: the same Port Bastok -> Konschtat plan");
+
+    // ---- R28's single node (the bug the split fixes) ----
+    const auto r28 = plan(one, kPortBastok, { 140.0f, 5.0f, 0.0f }, kKonschtat, false);
+    check(!r28.found, "R28 (one NG node + blanket skip): Port Bastok -> Konschtat had no route");
+    const auto r28bm = plan(one, kMarkets, { -300.0f, -10.0f, -100.0f }, kKonschtat, false);
+    check(!r28bm.found, "R28: Bastok Markets -> Konschtat: NG settled from its cheaper lowland arrival (z2z4), no route (finding 1)");
+    std::cout << gPassed << " passed, " << gFailed << " failed\n";
+    return gFailed == 0 ? 0 : 1;
+}

@@ -314,6 +314,26 @@ auto main() -> int
         auto atDoor = member;
         atDoor.leaderAtCircle = true;
         check(!partyTripHeld(atDoor), "R28: a member follows a leader at its circle (R26)");
+        // S415 R29 (6): a bot leader's cohort / battlefield-bound trip is kept; its members keep following it.
+        TripFacts keeps = lead;
+        keeps.leaderKeeps = true;
+        check(!partyTripHeld(keeps) && !partyTripDrops(keeps, true, false), "R29: a cohort / battlefield leader keeps its trip");
+        TripFacts follow = member;
+        follow.leaderTrip = true;
+        check(!partyTripDrops(follow, true, false), "R29: its members keep following it (leaderTrip)");
+        TripFacts memberKeeps = member;
+        memberKeeps.leaderKeeps = true;
+        check(partyTripHeld(memberKeeps), "R29: leaderKeeps is the leader's own: a member with no leader trip is still held");
+        // The autoCamp Pull / on-trip recruit row are left out of campParty by the caller: nothing else is a camp party.
+        TripFacts pause{ true, false, false, false, false };
+        check(!partyTripDrops(pause, true, false), "R29: a leader whose only Pull was made on its trip: not a camp party, trip kept");
+        // S415 R29 (7): split mode, members on another process.
+        TripFacts remote = member;
+        remote.remoteUnseen = true;
+        check(!partyTripHeld(remote) && !partyTripDrops(remote, true, false), "R29: split, a member listed elsewhere: exempt (keeps its trip)");
+        TripFacts remoteLead = lead;
+        remoteLead.remoteUnseen = true;
+        check(!partyTripDrops(remoteLead, true, false), "R29: split, the leader with a member elsewhere: exempt");
         check(partyTripDrops(member, true, false), "R28: a member's own trip in a camp party is dropped");
     }
 

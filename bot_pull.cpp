@@ -182,6 +182,8 @@ struct Pull
     std::string                           lastWaitKey;    // the last wait key (waitSay, the gather wait "gather:k/N")
     std::int64_t                          lastWaitAtMs{}; // when it was last judged (partyLocalMs)
     std::int64_t                          nothingAtMs{};  // the puller last found nothing to pull
+    // S415 R29 (6): made by autoCamp while the leader bot was on a mission trip (a pause on the way, not a camp party).
+    bool                                  madeOnTrip{};
 };
 
 // By party leader.
@@ -1917,6 +1919,12 @@ auto hasPull(const CCharEntity* PChar) -> bool
     return pullFor(PChar) != nullptr;
 }
 
+auto pullMadeOnTrip(const CCharEntity* PChar) -> bool
+{
+    const auto* pull = pullFor(PChar);
+    return pull != nullptr && pull->madeOnTrip;
+}
+
 auto pullChoiceText(const CCharEntity* PChar) -> std::string
 {
     const auto* choice = choiceFor(PChar);
@@ -2369,6 +2377,15 @@ auto autoCamp(CCharEntity* PLeader, const bool withPlayer) -> bool
     }
 
     setPuller(PLeader, PPuller->id);
+    // S415 R29 (6): a mission leader standing still outdoors (waiting for invitees or an hourglass on the way to a
+    // battlefield) gets a Pull here; it is not a camp party, so onMission does not drop the leader's trip for it.
+    if (const auto* who = missionBot(PLeader->id); who != nullptr && who->mission)
+    {
+        if (const auto it = pulls.find(PLeader->id); it != pulls.end())
+        {
+            it->second.madeOnTrip = true;
+        }
+    }
     return true;
 }
 

@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -275,10 +276,79 @@ inline auto ngTerraceLine(const std::uint16_t from, const std::string_view tag) 
     return from == kNorthGustaberg && (tag == "z2y6" || tag == "z2y4");
 }
 
-inline auto ngLineUnusable(const std::uint16_t from, const std::string_view tag, const float standY) -> bool
+// S415 R29 (routing fix, no switch): R28's blanket skip of the terrace lines (ngLineUnusable) is gone. The hop planner
+// and footReach now price North Gustaberg as TWO nodes: the lowland / plateau node (the zone's own index; lines z2y0,
+// z2y2, z2y8, z2ya, z2yc, z2ye) and a terrace node (lines z2y4, z2y6). A line INTO the zone lands on the node its
+// landing y picks (South Gustaberg's z2z6 and Konschtat's z300 land at y 35.5: terrace; every other landing is off it),
+// and a bot standing in the zone starts on the node its own y picks. A line leaves only from its own level, both ways
+// (R29 item 8: the terrace no longer offers the lowland lines either). So a lowland walker to Konschtat is planned
+// lowland -> z2y2 -> South Gustaberg -> z2z6 -> terrace -> z2y6 -> Konschtat.
+inline auto ngLineOffLevel(const std::uint16_t from, const std::string_view tag, const bool terrace) -> bool
 {
-    return ngTerraceLine(from, tag) && ngOffTerrace(standY);
+    return from == kNorthGustaberg && ngTerraceLine(from, tag) != terrace;
 }
+
+// The next-line pick (nearestExit) for a bot standing in the zone at `standY`: the same split as the planner.
+inline auto ngLineOffStand(const std::uint16_t from, const std::string_view tag, const float standY) -> bool
+{
+    return ngLineOffLevel(from, tag, !ngOffTerrace(standY));
+}
+
+// The planner's node layout. Nodes [0, zones) are layer 0 zones; with `layers` (MOVE_WARPS: a warp lands on layer 1)
+// [zones, 2*zones) are layer 1. The terrace nodes come after those: base() is layer 0's, base()+1 layer 1's.
+struct NgNodes
+{
+    std::uint16_t zones{};
+    bool          layers{};
+
+    [[nodiscard]] auto base() const -> std::uint16_t
+    {
+        return static_cast<std::uint16_t>(layers ? 2 * zones : zones);
+    }
+    [[nodiscard]] auto width() const -> std::uint16_t
+    {
+        return static_cast<std::uint16_t>(base() + (layers ? 2 : 1));
+    }
+    [[nodiscard]] auto terrace(const bool layer1) const -> std::uint16_t
+    {
+        return static_cast<std::uint16_t>(base() + (layers && layer1 ? 1 : 0));
+    }
+    [[nodiscard]] auto isTerrace(const std::uint16_t node) const -> bool
+    {
+        return node >= base() && node < width();
+    }
+    [[nodiscard]] auto layer1(const std::uint16_t node) const -> bool
+    {
+        return isTerrace(node) ? node == base() + 1 : layers && node >= zones && node < base();
+    }
+    [[nodiscard]] auto zone(const std::uint16_t node) const -> std::uint16_t
+    {
+        if (isTerrace(node))
+        {
+            return kNorthGustaberg;
+        }
+        return static_cast<std::uint16_t>(layers && node >= zones ? node - zones : node);
+    }
+    // The node for a bot (or a landing) at height y in `zone` on that layer.
+    [[nodiscard]] auto nodeOf(const std::uint16_t zoneId, const bool layer1, const float y) const -> std::uint16_t
+    {
+        if (zoneId == kNorthGustaberg && !ngOffTerrace(y))
+        {
+            return terrace(layer1);
+        }
+        return static_cast<std::uint16_t>(layers && layer1 ? zoneId + zones : zoneId);
+    }
+    // Where a zone line out of `from` goes: nullopt when the line does not leave from that node's level.
+    [[nodiscard]] auto lineTarget(const std::uint16_t from, const std::string_view tag, const std::uint16_t toZone, const float landY) const
+        -> std::optional<std::uint16_t>
+    {
+        if (ngLineOffLevel(zone(from), tag, isTerrace(from)))
+        {
+            return std::nullopt;
+        }
+        return nodeOf(toZone, layer1(from), landY);
+    }
+};
 
 // ---- 2. Head out with who's here ----
 

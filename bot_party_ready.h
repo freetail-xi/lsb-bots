@@ -416,6 +416,11 @@ inline auto memberTripHeld(const bool member, const bool camped, const bool lead
 // - a member starts no trip and drops one of its own unless its leader is on a mission (R25's leaderTrip /
 //   leaderAtCircle).
 // inFight: inside a battlefield or a cutscene: a trip already there is left alone.
+// S415 R29 (6): campParty leaves out a Pull or recruit row made while the leader bot was on its trip (autoCamp's Pull on a
+// pause outdoors, a cohort party forming: the caller's job); leaderKeeps: the bot leader's own trip is a cohort party's
+// (holdsCohortParty) or heads for a battlefield: never held or dropped, and its members keep following it.
+// S415 R29 (7): remoteUnseen: split mode, the party has more members (LoadPartySize) than this process lists: a real
+// player or the bot leader may be on another map process, as pullcap::tooFewExempt: exempt.
 struct TripFacts
 {
     bool leader{};      // this bot leads the party
@@ -423,15 +428,21 @@ struct TripFacts
     bool realPlayer{};  // a real player in the party or alliance
     bool leaderTrip{};  // (member) the bot leader has a trip of its own
     bool leaderAtCircle{};
+    bool leaderKeeps{};  // R29: (leader) a cohort party's or a battlefield-bound trip
+    bool remoteUnseen{}; // R29: split mode, members on another process
 };
 
 inline auto partyTripHeld(const TripFacts& f) -> bool
 {
-    if (!f.campParty || f.realPlayer)
+    if (!f.campParty || f.realPlayer || f.remoteUnseen)
     {
         return false;
     }
-    return f.leader || (!f.leaderTrip && !f.leaderAtCircle);
+    if (f.leader)
+    {
+        return !f.leaderKeeps;
+    }
+    return !f.leaderTrip && !f.leaderAtCircle;
 }
 
 // A trip already under way is dropped when the hold applies (a member's "following" trip too: the hold applies only

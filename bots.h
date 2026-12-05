@@ -3113,6 +3113,7 @@ struct PartyRecruit
     bool              atCamp{};
     bool              depart{}; // a player said to leave, or the average has outgrown the camp
     bool              farm{};   // an endgame farm party: formParties does not fill or disband it
+    bool              onTrip{}; // S415 R29: begun while the leader bot was on a mission trip (not a camp party's row)
     timer::time_point since{};
     timer::time_point nextInvite{};
 };
@@ -4250,6 +4251,7 @@ auto pullReport(CCharEntity* PPuller) -> std::string;  // what the puller is doi
 auto pullerOf(const CCharEntity* PChar) -> uint32;             // 0 when nobody pulls
 auto pullZoneIs(const CCharEntity* PChar, xi::ZoneId zone) -> bool; // the party's Pull camp is in this zone
 auto hasPull(const CCharEntity* PChar) -> bool;                // the party has a Pull, whether or not anyone is pulling
+auto pullMadeOnTrip(const CCharEntity* PChar) -> bool;         // S415 R29: that Pull was made by autoCamp while the leader bot was on a mission trip
 auto autoCamp(CCharEntity* PLeader, bool withPlayer) -> bool;
 // Split: a party just logged in from a handoff into a camp zone. Logs as members land.
 void noteRemoteParty(CCharEntity* PChar);

@@ -576,11 +576,16 @@ inline auto huntHeldAway(const bool on, const bool partied, const bool hasCamp, 
 // S415 R28 (A2): the hunt hold has a time limit. Held for kHuntHoldDropMs without a break (the leader still outside
 // the camp zone): the leader drops the camp (breakCamp, the recruit row back to no camp, the zone avoided 30 min), so
 // it can hunt or pick another camp. Any tick not held clears the clock.
+// S415 R29 (3): the hold is only seen on ticks that reach the hunt code; a walk along the camp route, a fight, a rest or
+// a mission / shop branch returns earlier and never clears it. A hold not seen for more than kHuntHoldGapMs is a new
+// hold: its clock restarts (a leader held 1 min, then walking 9 min, is not dropped at once when the walk pauses).
 inline constexpr std::int64_t kHuntHoldDropMs = 10 * 60 * 1000;
+inline constexpr std::int64_t kHuntHoldGapMs  = 5 * 1000;
 
 struct HuntHold
 {
     std::int64_t since{}; // ms the hold started (0: not held)
+    std::int64_t seen{};  // ms of the last tick the hold was seen (R29)
 };
 
 enum class HuntHoldStep
@@ -595,15 +600,18 @@ inline auto huntHoldStep(HuntHold& s, const bool held, const std::int64_t now) -
     if (!held)
     {
         s.since = 0;
+        s.seen  = 0;
         return HuntHoldStep::None;
     }
-    if (s.since == 0)
+    if (s.since == 0 || now - s.seen > kHuntHoldGapMs)
     {
         s.since = now;
     }
+    s.seen = now;
     if (now - s.since >= kHuntHoldDropMs)
     {
         s.since = 0;
+        s.seen  = 0;
         return HuntHoldStep::Drop;
     }
     return HuntHoldStep::Hold;

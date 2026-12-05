@@ -12,8 +12,10 @@
 // - arriving in the zone forgets its row.
 // The camp pickers ask avoidLeft (bot_ai.cpp CampAvoid), so the next pick is another camp.
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
+#include <vector>
 
 namespace bots::campreach
 {
@@ -108,6 +110,84 @@ inline auto headLineDue(HeadSaid& said, const std::uint16_t zone, const std::int
     said.zone = zone;
     said.atMs = now;
     return true;
+}
+
+// S415 R29 (4): a head-out walk stops after 10 min (kReturnCap) while the reach test allows walks up to the hop cap (30
+// min), so a camp 25 min away used to be dropped after two capped walks that had covered most of the road. A capped
+// walk that made progress is not a failure. Per leader: the head-out (its returnUntil, `walk`), the zone it started in
+// and the foot hops left from there (recruitFootHops; -1 unknown).
+// Progress = fewer hops left than at the start (both known), or, when the hops can't be judged, a zone not seen at any
+// earlier head-out start or cap toward this camp (a walk going back and forth between two zones is not progress).
+struct Progress
+{
+    std::uint16_t              camp{};
+    std::int64_t               walk{};
+    int                        fromHops{-1};
+    std::vector<std::uint16_t> zones; // zones this camp's head-outs started or stopped in
+};
+
+inline auto progressSeen(const Progress& p, const std::uint16_t zone) -> bool
+{
+    return std::find(p.zones.begin(), p.zones.end(), zone) != p.zones.end();
+}
+
+// Called on the head-out's ticks: the first tick of a new head-out records where it started.
+inline void progressStart(Progress& p, const std::uint16_t camp, const std::int64_t walk, const std::uint16_t zone, const int hops)
+{
+    if (p.camp == camp && p.walk == walk)
+    {
+        return;
+    }
+    if (p.camp != camp)
+    {
+        p.zones.clear();
+    }
+    p.camp     = camp;
+    p.walk     = walk;
+    p.fromHops = hops;
+    if (!progressSeen(p, zone))
+    {
+        p.zones.push_back(zone);
+    }
+}
+
+// The head-out ran out its time in `zone` with `hops` left: true when it made progress (not counted as a failure).
+// A head-out whose start was not seen counts as before (a failure).
+inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64_t walk, const std::uint16_t zone, const int hops) -> bool
+{
+    if (p.camp != camp || p.walk != walk)
+    {
+        return false;
+    }
+    bool made = false;
+    if (hops >= 0 && p.fromHops >= 0)
+    {
+        made = hops < p.fromHops;
+    }
+    else
+    {
+        made = !progressSeen(p, zone);
+    }
+    if (!progressSeen(p, zone))
+    {
+        p.zones.push_back(zone);
+    }
+    return made;
+}
+
+// S415 R29 (5): the head-out pickers' fallback, shared by startHeadOut's shape and watchCampLevel. `avoid` has `reach`
+// (the reach test on) and `reachCut` (a camp was left out for reach only). Nothing picked with a reach cut: pick again
+// with the reach test off (the failed-walk and wipe marks stay).
+template <typename Avoid, typename Pick>
+auto pickWithReachFallback(Avoid& avoid, Pick&& pick) -> decltype(pick())
+{
+    auto got = pick();
+    if (!got && avoid.reachCut)
+    {
+        avoid.reach = false;
+        got         = pick();
+    }
+    return got;
 }
 
 } // namespace bots::campreach

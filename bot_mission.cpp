@@ -9457,6 +9457,34 @@ void noteBeadeaux(Bot& bot, CCharEntity* PChar, const std::vector<Peer>& peers, 
     ShowInfoFmt("bots: {} starts the Beadeaux quests (missing {})", bot.name, missing);
 }
 
+// S415 R29 (7): split mode: the party has more members (LoadPartySize, every process) than this process lists. Cached per
+// party for 30 s (LoadPartySize is a database query).
+auto missionRemoteUnseen(const CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || !splitMode())
+    {
+        return false;
+    }
+    struct Seen
+    {
+        timer::time_point at{};
+        uint32            size{};
+    };
+    static std::map<uint32, Seen> seen;
+    const auto partyId = PChar->PParty->GetPartyID();
+    auto&      row     = seen[partyId];
+    if (row.at == timer::time_point{} || tick < row.at || tick - row.at >= std::chrono::seconds(30))
+    {
+        row.at   = tick;
+        row.size = PChar->PParty->LoadPartySize();
+    }
+    if (seen.size() > 2048)
+    {
+        std::erase_if(seen, [&](const auto& one) { return tick - one.second.at > std::chrono::minutes(5); });
+    }
+    return row.size > static_cast<uint32>(PChar->PParty->members.size());
+}
+
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
     // The grass farm owns the bot until it ends. A nation step would call dropSide and leave the 534 want set.
@@ -9507,16 +9535,30 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         const auto* leadBot = PLead != nullptr && PLead != PChar ? missionBot(PLead->id) : nullptr;
         const bool  leader  = PLead == PChar;
         const auto* rec     = recruitFor(PChar);
-        const bool  forming = rec != nullptr && !rec->farm;
+        // S415 R29 (6): a recruit row or a Pull made while the leader bot was on its trip (a cohort party forming,
+        // autoCamp's Pull on a pause outdoors) is not a camp party's.
+        const bool  forming = rec != nullptr && !rec->farm && !rec->onTrip;
         const bool  walking = bot.returnUntil != timer::time_point{} || (leadBot != nullptr && leadBot->returnUntil != timer::time_point{});
         const bool  heading = bot.headingOut || (leadBot != nullptr && leadBot->headingOut);
-        const bool  camped  = hasPull(PChar);
+        const bool  camped  = hasPull(PChar) && !pullMadeOnTrip(PChar);
         const bool  leaderTrip = leadBot != nullptr && leadBot->mission.has_value();
         partyready::TripFacts facts{ leader, forming || walking || heading || camped, bot.withPlayer, leaderTrip, false };
         // R25: a member is let through by a leader actually at its next mission's circle (looked up only when needed).
         if (!leader && facts.campParty && !leaderTrip)
         {
             facts.leaderAtCircle = leaderAtCircle(PChar);
+        }
+        // S415 R29 (6): a bot leader's trip for a cohort party, or one heading for a battlefield, is kept (its members
+        // follow it). Looked up only when the hold would apply.
+        if (leader && facts.campParty && bot.mission)
+        {
+            facts.leaderKeeps = holdsCohortParty(bot, PChar) || circleFor(nextFact(PChar, nationId(PChar))) != nullptr;
+        }
+        // S415 R29 (7): split mode, members listed elsewhere (a real player or the bot leader on another map process):
+        // exempt, as pullcap::tooFewExempt. LoadPartySize is a query: read only when the hold would apply, once per 30 s.
+        if (facts.campParty && splitMode() && partyready::partyTripHeld(facts))
+        {
+            facts.remoteUnseen = missionRemoteUnseen(PChar, tick);
         }
         if (partyready::partyTripHeld(facts))
         {

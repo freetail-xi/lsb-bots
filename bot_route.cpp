@@ -175,6 +175,8 @@ struct Search
     uint16                  goal{};
     uint16                  width{MAX_ZONEID};
     bool                    warps{};
+    // S415 R29: the node layout (zones on layer 0 and, with warps, layer 1, then North Gustaberg's terrace nodes).
+    partylocal::NgNodes     nodes{ MAX_ZONEID, false };
     std::vector<float>      dist;
     std::vector<uint32>     gil;
     std::vector<int32>      via;
@@ -1181,10 +1183,14 @@ void beginSearch(Walk& walk, CCharEntity* PChar)
     walk.planSlices  = 0; // S415 R7: a new search starts as a new plan (planSince is kept: the wait goes on)
     walk.serviceOver = false;
     auto search    = std::make_unique<Search>();
-    search->start  = static_cast<uint16>(PChar->getZone());
     search->goal   = static_cast<uint16>(walk.goal);
     search->warps  = moveWarpsOn();
-    search->width  = search->warps ? static_cast<uint16>(MAX_ZONEID * 2) : static_cast<uint16>(MAX_ZONEID);
+    // S415 R29: North Gustaberg's terrace is a node of its own (one per layer) after the zone nodes. A bot standing in
+    // North Gustaberg starts on the node its y picks.
+    search->nodes  = partylocal::NgNodes{ static_cast<uint16>(MAX_ZONEID), search->warps };
+    search->width  = search->nodes.width();
+    const auto here = static_cast<uint16>(PChar->getZone());
+    search->start  = here < MAX_ZONEID ? search->nodes.nodeOf(here, false, PChar->loc.p.y) : here;
     const auto wide = static_cast<std::size_t>(search->width);
     search->dist.assign(wide, std::numeric_limits<float>::infinity());
     search->gil.assign(wide, 0);
@@ -1205,7 +1211,7 @@ void beginSearch(Walk& walk, CCharEntity* PChar)
         search->mounted[search->start]  = 1;
         search->mountCap[search->start] = rideLeft(PChar);
     }
-    if (search->start < MAX_ZONEID)
+    if (here < MAX_ZONEID)
     {
         search->dist[search->start]  = 0.0f;
         search->entry[search->start] = PChar->loc.p;
@@ -1359,7 +1365,7 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
 }
 
 // Defined after the crystal and guide tables. Adds one Home Point, Survival Guide, or Warp out of a layer-0 zone.
-void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental, float cap, float tie, std::string_view what);
+void considerWarps(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, std::string_view what);
 
 // Ferry, airship, and dungeon-exit edges. Same layer as the node they leave, so the walk can continue.
 void considerRides(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, const std::vector<uint16>& missed, const std::vector<uint16>& missedRides, std::string_view what);
@@ -1423,11 +1429,13 @@ void relaxNode(Search& search, uint16 v, float next, uint32 gil, int32 via, uint
 
 auto nodeZone(const Search& search, const uint16 node) -> uint16
 {
-    if (search.warps && node >= MAX_ZONEID)
-    {
-        return static_cast<uint16>(node - MAX_ZONEID);
-    }
-    return node;
+    return search.nodes.zone(node);
+}
+
+// S415 R29: layer 1 (after a warp), the terrace's layer-1 node included.
+auto nodeLayer1(const Search& search, const uint16 node) -> bool
+{
+    return search.nodes.layer1(node);
 }
 
 auto nodeMounted(const Search& search, const uint16 node) -> bool
@@ -1807,8 +1815,8 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             break;
         }
         const auto u = static_cast<uint16>(best);
-        const bool layer1 = search.warps && u >= MAX_ZONEID;
-        const auto zone   = static_cast<uint16>(layer1 ? u - MAX_ZONEID : u);
+        const bool layer1 = nodeLayer1(search, u);
+        const auto zone   = nodeZone(search, u);
         const bool isGoal = zone == search.goal;
         if (isGoal)
         {
@@ -1886,7 +1894,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         lap(pathshare::SlicePhase::Load);
         if (search.warps && !layer1)
         {
-            considerWarps(search, PChar, zone, rental, cap, tie, walk.tripWhat);
+            considerWarps(search, PChar, u, rental, cap, tie, walk.tripWhat);
             lap(pathshare::SlicePhase::Warps);
         }
         if (shipsOn)
@@ -1926,7 +1934,13 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 return false;
             }
-            const auto v = static_cast<uint16>(layer1 ? dest + MAX_ZONEID : dest);
+            // S415 R29: a North Gustaberg line leaves only from its own level (lowland / plateau or terrace).
+            const auto target = search.nodes.lineTarget(u, out.tag, static_cast<uint16>(dest), out.destination.y);
+            if (!target)
+            {
+                return false;
+            }
+            const auto v = *target;
             if (v >= search.width || search.settled[v] != 0)
             {
                 return false;
@@ -1970,13 +1984,15 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 continue;
             }
-            // S415 R28 (Part B 4): North Gustaberg's terrace lines are not reached from where this label stands (the
-            // bot off the terrace at the start, or a landing on the lowland / plateau).
-            if (u < search.entry.size() && partylocal::ngLineUnusable(zone, edge.tag, search.entry[u].y))
+            // S415 R29: North Gustaberg is two nodes (R28's blanket terrace-line skip is gone). A line leaves only from its
+            // own level, and one into the zone lands on the node its landing y picks: lowland -> z2y2 -> South Gustaberg
+            // -> z2z6 -> terrace -> z2y6 -> Konschtat is a plan, and the terrace no longer offers the lowland lines.
+            const auto target = search.nodes.lineTarget(u, edge.tag, static_cast<uint16>(dest), edge.destination.y);
+            if (!target)
             {
                 continue;
             }
-            const auto v = static_cast<uint16>(layer1 ? dest + MAX_ZONEID : dest);
+            const auto v = *target;
             if (v >= search.width || search.settled[v] != 0)
             {
                 continue;
@@ -3015,7 +3031,7 @@ void offerWarp(Search& search, uint16 fromNode, WarpLink link, float seconds, fl
     {
         return;
     }
-    const auto v = static_cast<uint16>(dest + MAX_ZONEID);
+    const auto v = search.nodes.nodeOf(static_cast<uint16>(dest), true, link.land.y);
     if (v >= search.width)
     {
         return;
@@ -3028,9 +3044,11 @@ void offerWarp(Search& search, uint16 fromNode, WarpLink link, float seconds, fl
 }
 
 // One warp out of this zone, onto layer 1. Later zones on that layer only walk lines.
-void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental, float cap, float tie, const std::string_view what)
+void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool rental, float cap, float tie, const std::string_view what)
 {
-    if (PChar == nullptr || zone >= MAX_ZONEID || zone >= search.width)
+    // S415 R29: node is a layer-0 node (North Gustaberg's terrace included); zone is its zone.
+    const auto zone = nodeZone(search, node);
+    if (PChar == nullptr || zone >= MAX_ZONEID || node >= search.width)
     {
         return;
     }
@@ -3072,7 +3090,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
                     {
                         continue;
                     }
-                    const auto walk = walkSeconds(PChar, search.entry[zone], origin.at);
+                    const auto walk = walkSeconds(PChar, search.entry[node], origin.at);
                     if (best != nullptr && (walk > bestWalk || (walk == bestWalk && cost >= bestGil)))
                     {
                         continue;
@@ -3085,7 +3103,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
                 {
                     continue;
                 }
-                offerWarp(search, zone, homeLink(index, best->local, bestGil, zone, dest, best->at), bestWalk + kZoneSeconds, cap, tie);
+                offerWarp(search, node, homeLink(index, best->local, bestGil, zone, dest, best->at), bestWalk + kZoneSeconds, cap, tie);
             }
         }
     }
@@ -3097,7 +3115,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
         {
             const auto* access  = PChar->teleport.survival.access;
             const auto  standAt = guidePos(*here);
-            const auto  walk    = walkSeconds(PChar, search.entry[zone], standAt);
+            const auto  walk    = walkSeconds(PChar, search.entry[node], standAt);
             for (const auto& dest : kGuides)
             {
                 if (dest.zone == zone || dest.menu > 97)
@@ -3116,7 +3134,7 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
                 {
                     continue;
                 }
-                offerWarp(search, zone, guideLink(dest.menu, cost, zone, dest, standAt), walk + kZoneSeconds, cap, tie);
+                offerWarp(search, node, guideLink(dest.menu, cost, zone, dest, standAt), walk + kZoneSeconds, cap, tie);
             }
         }
     }
@@ -3160,9 +3178,9 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 zone, bool rental,
             link.waitSec = wait;
             link.from    = static_cast<xi::ZoneId>(zone);
             link.to      = home.destination;
-            link.stand   = search.entry[zone];
+            link.stand   = search.entry[node];
             link.land    = home.p;
-            offerWarp(search, zone, std::move(link), best + kWarpEffect + kZoneSeconds, cap, tie);
+            offerWarp(search, node, std::move(link), best + kWarpEffect + kZoneSeconds, cap, tie);
         }
     }
 }
@@ -3512,8 +3530,7 @@ void offerSame(Search& search, const uint16 fromNode, WarpLink link, const float
     {
         return;
     }
-    const bool layer1 = search.warps && fromNode >= MAX_ZONEID;
-    const auto v      = static_cast<uint16>(layer1 ? dest + MAX_ZONEID : dest);
+    const auto v = search.nodes.nodeOf(static_cast<uint16>(dest), nodeLayer1(search, fromNode), link.land.y);
     if (v >= search.width)
     {
         return;
@@ -3532,7 +3549,7 @@ void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const 
     {
         return;
     }
-    const auto zone = static_cast<uint16>(node >= MAX_ZONEID ? node - MAX_ZONEID : node);
+    const auto zone = nodeZone(search, node);
     if (zone >= MAX_ZONEID)
     {
         return;
@@ -5370,8 +5387,9 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
         {
             continue;
         }
-        // S415 R28 (Part B 4): no North Gustaberg terrace line for a bot standing off the terrace.
-        if (PChar->loc.zone != nullptr && PChar->getZone() == from && partylocal::ngLineUnusable(static_cast<uint16>(from), edge.tag, PChar->loc.p.y))
+        // S415 R28/R29: a North Gustaberg line on the other level from where the bot stands (terrace lines off the
+        // terrace, lowland / plateau lines on it) is not a next-best line: it is cliffs away (the planner's node split).
+        if (PChar->loc.zone != nullptr && PChar->getZone() == from && partylocal::ngLineOffStand(static_cast<uint16>(from), edge.tag, PChar->loc.p.y))
         {
             continue;
         }
@@ -6373,8 +6391,7 @@ void offerMount(Search& search, const uint16 fromNode, WarpLink link, const floa
     {
         return;
     }
-    const bool layer1 = search.warps && fromNode >= MAX_ZONEID;
-    const auto v      = static_cast<uint16>(layer1 ? dest + MAX_ZONEID : dest);
+    const auto v      = search.nodes.nodeOf(static_cast<uint16>(dest), nodeLayer1(search, fromNode), link.land.y);
     const auto expect = search.dist[fromNode] + seconds;
     const auto spent  = search.gil[fromNode] + link.gil;
     offerSame(search, fromNode, std::move(link), seconds, cap, tie);
@@ -6518,7 +6535,7 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
         }
     }
 
-    const bool layer1 = search.warps && node >= MAX_ZONEID;
+    const bool layer1 = nodeLayer1(search, node);
     if (layer1 || chainHasKind(search, node, HopKind::Outpost))
     {
         return;
@@ -6602,7 +6619,7 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
         link.land   = placed(land->x, land->y, land->z);
         if (search.warps)
         {
-            offerWarp(search, zone, std::move(link), walk + kZoneSeconds, cap, tie);
+            offerWarp(search, node, std::move(link), walk + kZoneSeconds, cap, tie);
         }
         else
         {
@@ -7632,11 +7649,21 @@ namespace
 constexpr float kFootSlack = 1.25f;
 
 // dist: seconds on foot from `from` (over the cap when unreached). hops: zone lines on that walk, -1 unreached.
+// dist / hops: per zone (North Gustaberg: the nearer of its two nodes). nodeDist / nodeHops: per planner node (S415 R29:
+// the zones, then North Gustaberg's terrace node at MAX_ZONEID), for a caller that knows where in the zone a bot stands.
 struct FootRows
 {
     std::vector<float> dist;
     std::vector<int>   hops;
+    std::vector<float> nodeDist;
+    std::vector<int>   nodeHops;
 };
+
+// S415 R29: footReach's node layout (one layer: no warps on foot).
+auto footNodes() -> partylocal::NgNodes
+{
+    return partylocal::NgNodes{ static_cast<uint16>(MAX_ZONEID), false };
+}
 
 // One cache for every caller: citizen/shop plans and ZONE_PRESENCE use the default key
 // (no dungeons, no [S] zones); a recruit walk keys its own rows.
@@ -7682,13 +7709,22 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
     const bool              jeuno = jeunoHome(from);
     const float             slack = jeuno ? kJeunoSlack : kFootSlack;
     const float             inf   = cap + 1.0f;
-    std::vector<float>      dist(MAX_ZONEID, inf);
-    std::vector<int>        lines(MAX_ZONEID, -1);
-    std::vector<position_t> entry(MAX_ZONEID);
-    std::vector<int32>      via(MAX_ZONEID, -1);
-    std::vector<uint8>      settled(MAX_ZONEID, 0);
+    // S415 R29: one node per zone plus North Gustaberg's terrace (the planner's split). A search that starts in North
+    // Gustaberg has no stand to pick a level by: both its nodes start at 0, as the one node did before.
+    const auto              nodes = footNodes();
+    const auto              width = static_cast<std::size_t>(nodes.width());
+    std::vector<float>      dist(width, inf);
+    std::vector<int>        lines(width, -1);
+    std::vector<position_t> entry(width);
+    std::vector<int32>      via(width, -1);
+    std::vector<uint8>      settled(width, 0);
     dist[start]  = 0.0f;
     lines[start] = 0;
+    if (start == partylocal::kNorthGustaberg)
+    {
+        dist[nodes.terrace(false)]  = 0.0f;
+        lines[nodes.terrace(false)] = 0;
+    }
 
     loadZone(start, true);
     float cross = 0.0f;
@@ -7729,7 +7765,7 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
     {
         int   best     = -1;
         float bestCost = inf;
-        for (uint16 i = 0; i < MAX_ZONEID; ++i)
+        for (uint16 i = 0; i < width; ++i)
         {
             if (settled[i] == 0 && dist[i] < bestCost)
             {
@@ -7741,8 +7777,9 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
         {
             break;
         }
-        const auto zoneId = static_cast<uint16>(best);
-        settled[zoneId]   = 1;
+        const auto node   = static_cast<uint16>(best);
+        const auto zoneId = nodes.zone(node);
+        settled[node]     = 1;
         loadZone(zoneId, true);
         if (zoneId >= gExits.size())
         {
@@ -7765,14 +7802,18 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
             {
                 continue;
             }
-            const auto next = static_cast<uint16>(edge.to);
-            if (next >= MAX_ZONEID || settled[next] != 0)
+            if (static_cast<uint16>(edge.to) >= MAX_ZONEID)
+            {
+                continue;
+            }
+            const auto next = nodes.lineTarget(node, edge.tag, static_cast<uint16>(edge.to), edge.destination.y);
+            if (!next || settled[*next] != 0)
             {
                 continue;
             }
             ++openExits;
         }
-        const auto viaEdge = via[zoneId];
+        const auto viaEdge = via[node];
         for (const auto ei : gExits[zoneId])
         {
             if (ei >= gEdges.size())
@@ -7789,11 +7830,17 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
             {
                 continue;
             }
-            const auto next = static_cast<uint16>(edge.to);
-            if (next >= MAX_ZONEID || settled[next] != 0)
+            if (static_cast<uint16>(edge.to) >= MAX_ZONEID)
             {
                 continue;
             }
+            // S415 R29: a North Gustaberg line leaves only from its own level and lands on the level its landing y picks.
+            const auto target = nodes.lineTarget(node, edge.tag, static_cast<uint16>(edge.to), edge.destination.y);
+            if (!target || settled[*target] != 0)
+            {
+                continue;
+            }
+            const auto next = *target;
             // The door just used, taken backwards, does not move the bot. resume() skips it when another exit is open.
             if (viaEdge >= 0 && static_cast<std::size_t>(viaEdge) < gEdges.size() && pairedDoor(gEdges[static_cast<std::size_t>(viaEdge)], edge) && openExits > 1)
             {
@@ -7827,21 +7874,30 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
             {
                 step = cross + kZoneSeconds;
             }
-            else if (spotSet(entry[zoneId]) && spotSet(edge.origin))
+            else if (spotSet(entry[node]) && spotSet(edge.origin))
             {
-                step = secondsAt(nullptr, entry[zoneId], edge.origin, false) + kZoneSeconds;
+                step = secondsAt(nullptr, entry[node], edge.origin, false) + kZoneSeconds;
             }
-            const float nextCost = dist[zoneId] + step;
+            const float nextCost = dist[node] + step;
             if (nextCost < dist[next] && nextCost * slack <= cap)
             {
                 dist[next]  = nextCost;
-                lines[next] = lines[zoneId] + 1;
+                lines[next] = lines[node] + 1;
                 entry[next] = edge.destination;
                 via[next]   = static_cast<int32>(ei);
             }
         }
     }
-    const auto placed = cache.emplace(key, FootRows{ std::move(dist), std::move(lines) });
+    // Per zone: North Gustaberg is the nearer of its two nodes (a caller with no stand to judge by).
+    std::vector<float> zoneDist(dist.begin(), dist.begin() + MAX_ZONEID);
+    std::vector<int>   zoneLines(lines.begin(), lines.begin() + MAX_ZONEID);
+    const auto         terrace = nodes.terrace(false);
+    if (dist[terrace] < zoneDist[partylocal::kNorthGustaberg])
+    {
+        zoneDist[partylocal::kNorthGustaberg]  = dist[terrace];
+        zoneLines[partylocal::kNorthGustaberg] = lines[terrace];
+    }
+    const auto placed = cache.emplace(key, FootRows{ std::move(zoneDist), std::move(zoneLines), std::move(dist), std::move(lines) });
     return placed.first->second;
 }
 } // namespace
@@ -7901,7 +7957,7 @@ auto onFootWithinCap(const xi::ZoneId from, const xi::ZoneId to) -> bool
     return id < dist.size() && dist[id] <= cap;
 }
 
-auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at) -> int
+auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at, const std::optional<float> atY) -> int
 {
     if (camp == at)
     {
@@ -7911,6 +7967,17 @@ auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at) -> int
     // A camp in the past is walked through [S] zones (blocksPast lets a recruit for it cross them).
     const auto& rows = footReach(camp, true, pastZone(camp));
     const float cap  = static_cast<float>(moveHopMinutes()) * 60.0f;
+    // S415 R29: a bot standing in North Gustaberg is on the node its y picks (the planner's split), so a lowland leader's
+    // reach to a Konschtat camp is the walk round by South Gustaberg's west line, as the planner prices it.
+    if (atY && id < MAX_ZONEID)
+    {
+        const auto node = footNodes().nodeOf(id, false, *atY);
+        if (node >= rows.nodeDist.size() || node >= rows.nodeHops.size() || rows.nodeDist[node] > cap)
+        {
+            return -1;
+        }
+        return rows.nodeHops[node];
+    }
     if (id >= rows.dist.size() || id >= rows.hops.size() || rows.dist[id] > cap)
     {
         return -1;
@@ -7918,10 +7985,11 @@ auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at) -> int
     return rows.hops[id];
 }
 
-// S415 R15 PARTY_LOCAL_FIRST: a far candidate whose every line toward the meet (the exits of its zone one foot hop
-// nearer, recruitFootHops from the meet) is penalised by LineStall, or is North Gustaberg's Konschtat line seen
-// from off the terrace. Empty: not blocked (also when the zone has no walk to the meet inside the cap: the
-// recruit gate already judges that).
+// S415 R15 PARTY_LOCAL_FIRST: a far candidate whose every line toward the meet (the exits of its node one foot hop
+// nearer, recruitFootHops from the meet) is penalised by LineStall. Empty: not blocked (also when the zone has no walk
+// to the meet inside the cap: the recruit gate already judges that). S415 R29: North Gustaberg is judged on the node
+// the candidate stands on (footReach's split, the planner's): its lowland's road to Konschtat is the one by South
+// Gustaberg's west line, not blocked (R28's "off the terrace" refusal is gone).
 auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std::string_view
 {
     if (PCand == nullptr || PCand->loc.zone == nullptr || static_cast<uint16>(meet) == 0)
@@ -7933,16 +8001,18 @@ auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std:
     {
         return {};
     }
-    const int hops = recruitFootHops(meet, at);
+    const int hops = recruitFootHops(meet, at, PCand->loc.p.y);
     const auto zone = zoneIndex(at);
     if (hops <= 0 || zone < 0 || static_cast<std::size_t>(zone) >= gExits.size())
     {
         return {};
     }
-    const bool ngLow     = at == xi::ZoneId::NorthGustaberg && partylocal::ngOffTerrace(PCand->loc.p.y);
-    const auto nowMs     = tickMs(timer::now());
-    int        toward    = 0;
-    bool       ngBlocked = false;
+    const auto& rows   = footReach(meet, true, pastZone(meet));
+    const auto  nodes  = footNodes();
+    const auto  from   = nodes.nodeOf(static_cast<uint16>(zone), false, PCand->loc.p.y);
+    const float cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
+    const auto  nowMs  = tickMs(timer::now());
+    int         toward = 0;
     for (const auto ei : gExits[static_cast<std::size_t>(zone)])
     {
         if (ei >= gEdges.size())
@@ -7950,16 +8020,16 @@ auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std:
             continue;
         }
         const auto& edge = gEdges[ei];
-        if (edge.to == at || recruitFootHops(meet, edge.to) != hops - 1)
+        if (edge.to == at || static_cast<uint16>(edge.to) >= MAX_ZONEID)
+        {
+            continue;
+        }
+        const auto next = nodes.lineTarget(from, edge.tag, static_cast<uint16>(edge.to), edge.destination.y);
+        if (!next || *next >= rows.nodeHops.size() || rows.nodeDist[*next] > cap || rows.nodeHops[*next] != hops - 1)
         {
             continue;
         }
         ++toward;
-        if (ngLow && edge.to == xi::ZoneId::KonschtatHighlands)
-        {
-            ngBlocked = true;
-            continue;
-        }
         if (linePenalty(ei, nowMs) > 0.0f)
         {
             continue;
@@ -7970,7 +8040,7 @@ auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std:
     {
         return {};
     }
-    return ngBlocked ? std::string_view("North Gustaberg off the terrace, Konschtat line unreachable") : std::string_view("only road crosses a penalised zone line");
+    return "only road crosses a penalised zone line";
 }
 
 auto footReachCached(const xi::ZoneId from) -> bool

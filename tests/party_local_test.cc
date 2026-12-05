@@ -112,14 +112,19 @@ auto main() -> int
     check(ngOffTerrace(3.3f) && ngOffTerrace(-4.4f), "North Gustaberg lowland is off the terrace");
     check(ngOffTerrace(97.1f), "the upper plateau is off the terrace");
     check(!ngOffTerrace(40.1f) && !ngOffTerrace(35.5f), "the terrace (line z2y6) is not");
-    // S415 R28 Part B 4: the terrace lines are not offered from off the terrace.
-    check(ngLineUnusable(kNorthGustaberg, "z2y6", 3.3f), "R28: NG lowland stuck spot (-537.5,3.3,577.5): no Konschtat line");
-    check(ngLineUnusable(kNorthGustaberg, "z2y4", -5.0f), "R28: NG lowland: no SG west line either (terrace)");
-    check(ngLineUnusable(kNorthGustaberg, "z2y6", 97.1f), "R28: the upper plateau: no Konschtat line");
-    check(!ngLineUnusable(kNorthGustaberg, "z2y6", 35.5f), "R28: landed on the terrace from SG's west line: Konschtat line open");
-    check(!ngLineUnusable(kNorthGustaberg, "z2y2", 3.3f), "R28: NG lowland: the SG lowland line stays open");
-    check(!ngLineUnusable(kNorthGustaberg, "z2y8", 3.3f), "R28: NG lowland: Palborough stays open");
-    check(!ngLineUnusable(108, "z2y6", 3.3f), "R28: another zone's tag is not NG's");
+    // S415 R28 Part B 4 / R29: a bot standing in NG is offered only its own level's lines (nearestExit).
+    check(ngLineOffStand(kNorthGustaberg, "z2y6", 3.3f), "R28: NG lowland stuck spot (-537.5,3.3,577.5): no Konschtat line");
+    check(ngLineOffStand(kNorthGustaberg, "z2y4", -5.0f), "R28: NG lowland: no SG west line either (terrace)");
+    check(ngLineOffStand(kNorthGustaberg, "z2y6", 97.1f), "R28: the upper plateau: no Konschtat line");
+    check(!ngLineOffStand(kNorthGustaberg, "z2y6", 35.5f), "R28: landed on the terrace from SG's west line: Konschtat line open");
+    check(!ngLineOffStand(kNorthGustaberg, "z2y2", 3.3f), "R28: NG lowland: the SG lowland line stays open");
+    check(!ngLineOffStand(kNorthGustaberg, "z2y8", 3.3f), "R28: NG lowland: Palborough stays open");
+    check(!ngLineOffStand(108, "z2y6", 3.3f), "R28: another zone's tag is not NG's");
+    check(ngLineOffStand(kNorthGustaberg, "z2y0", 40.0f), "R29 (8): the NG outpost / warp landing (terrace, y 40): no Port Bastok line");
+    check(ngLineOffStand(kNorthGustaberg, "z2y2", 35.5f), "R29 (8): a Konschtat arrival (y 35.5): no SG lowland line");
+    check(ngLineOffStand(kNorthGustaberg, "z2y8", 35.5f) && ngLineOffStand(kNorthGustaberg, "z2ya", 35.5f), "R29 (8): nor Palborough / Dangruf");
+    check(!ngLineOffStand(kNorthGustaberg, "z2y4", 35.5f), "R29 (8): the terrace keeps SG's west line");
+    check(!ngLineOffStand(kNorthGustaberg, "z2ya", 93.1f), "R29: the plateau (Dangruf arrival) keeps the Dangruf line");
 
     // ---- 2. head out with who's here ----
     check(localHeadOut({ true, 4, 30 }), "timeline 1: full, 4 of 6 in Selbina, leaves at once");

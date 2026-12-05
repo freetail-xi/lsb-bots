@@ -58,10 +58,11 @@ auto pastZone(xi::ZoneId zone) -> bool;
 auto onFootWithinCap(xi::ZoneId from, xi::ZoneId to) -> bool;
 // RECRUIT_NEAR: zone lines on the on-foot walk between the camp and `at`, priced as onFootWithinCap
 // but with dungeons open and no landing spot needed. 0 is the camp, -1 is no walk inside
-// MOVE_HOP_MINUTES. Cached per camp zone, searched from the camp (zone lines are two-way).
-auto recruitFootHops(xi::ZoneId camp, xi::ZoneId at) -> int;
-// S415 R15 PARTY_LOCAL_FIRST: why a far candidate cannot walk to `meet` (every line toward it is penalised, or North
-// Gustaberg off the terrace toward Konschtat). Empty when nothing blocks it.
+// MOVE_HOP_MINUTES. Cached per camp zone, searched from the camp (zone lines are two-way). S415 R29: atY is where in
+// `at` the walker stands (North Gustaberg's lowland and terrace are separate planner nodes); without it, the nearer one.
+auto recruitFootHops(xi::ZoneId camp, xi::ZoneId at, std::optional<float> atY = std::nullopt) -> int;
+// S415 R15 PARTY_LOCAL_FIRST: why a far candidate cannot walk to `meet` (every line toward it is penalised). Empty when
+// nothing blocks it. S415 R29: North Gustaberg is judged on the node the candidate stands on.
 auto recruitRoadBlocked(const CCharEntity* PCand, xi::ZoneId meet) -> std::string_view;
 void warmFootReach();
 // ZONE_PRESENCE: footReach from this zone is already cached (no search on the next onFootWithinCap), and a warm of one zone.
