@@ -22,6 +22,7 @@
 #include "map/item_container.h"
 #include "map/items/item.h"
 #include "map/packets/c2s/0x074_group_solicit_res.h"
+#include "map/party.h"
 #include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
@@ -1085,6 +1086,13 @@ void citizenPause(Bot& bot)
 
 void declineInvite(Bot& bot, PacketSystem& packets)
 {
+    // S415 R17: a declined invite ends the inviter's invite origin row (PARTY_LOCAL_FIRST's far count). The row of the
+    // party this bot is in now, if any, stays.
+    if (const auto* PChar = bot.entity(); PChar != nullptr)
+    {
+        const auto* PLead = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
+        partylocal::forgetOriginsOfMember(PChar->id, PLead != nullptr ? PLead->id : 0);
+    }
     auto packet                                         = makePacket<GP_CLI_COMMAND_GROUP_SOLICIT_RES>();
     packet->as<GP_CLI_COMMAND_GROUP_SOLICIT_RES>()->Res = static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_SOLICIT_RES_RES::Decline);
     send(bot, packets, *packet);

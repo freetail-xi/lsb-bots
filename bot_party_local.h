@@ -13,11 +13,13 @@
 // - localHeadOut: three or more members in the leader's zone head out (full at once, short after
 //   kShortWaitSec of recruiting); apart members follow to the camp.
 // - apartDrop: the hopeless-member rule, kApartKick stays the upper bound for everyone.
-// - meetSoloOk: what a waiting member may fight near the meet.
-// - PartyFights: pulls, kills and parties fighting per minute and per hour (meet fights and their kills apart).
-// R16: dropHeld (a dropped member is not invited back by that leader for 10 min), InviteOrigin (far is decided at
-// invite time), headOutPending (no meet fight while any head-out trigger is up), apartCheckRuns (the apart check
-// keeps running after a head-out with apart members), pruneLocalTables (age bound, once a minute).
+// - PartyFights: pulls, kills and parties fighting per minute and per hour.
+// R16: dropHeld (a dropped member is not invited back for 10 min), InviteOrigin (far is decided at invite time),
+// apartCheckRuns (the apart check keeps running after a head-out), pruneLocalTables (age bound, once a minute).
+// R17: the meet fight (R15 item 4) is removed. Unlisted far members (mid zone-in) hold their far seat
+// (unlistedFarRows); invite origins end on decline, leave, disband and kick (forgetOrigins*); the drop hold is per
+// member, any leader; FollowUp: after a short who's-here head-out, only members who never reached the camp are
+// judged; a member waiting in a local zone is not timed out while its leader is the one still walking.
 
 #include <algorithm>
 #include <cstdint>
@@ -51,6 +53,20 @@ inline auto localRecruit(const std::uint16_t candZone, const std::uint16_t leade
 inline auto farSeatOpen(const int farMembers, const int maxFar = kMaxFar) -> bool
 {
     return farMembers < maxFar;
+}
+
+// R17 (8): "far refused: at cap" counts a recruit pass that made no local pick while the far seats are full (both
+// recruit paths). A local pick at the cap is not a refusal.
+inline auto farCapCounts(const bool localPick, const bool farSeat) -> bool
+{
+    return !localPick && !farSeat;
+}
+
+// R17 (4): a local candidate outside the leader's own zone still walks to the party, so a recent walk incident skips
+// it as it skips a far one. One already standing with the leader is not checked.
+inline auto localStallSkip(const std::uint16_t candZone, const std::uint16_t leaderZone, const bool troubledRecently) -> bool
+{
+    return candZone != leaderZone && troubledRecently;
 }
 
 using PairKey = std::pair<std::uint32_t, std::uint32_t>; // (leader, member)
@@ -93,26 +109,63 @@ inline auto memberFar(const std::uint32_t leaderId, const std::uint32_t memberId
     return memberFar(it == rows.end() ? nullptr : &it->second, zoning, localNow);
 }
 
-// R16 (1): a member a leader dropped (can't reach, never reached) is not invited back by that leader for this long,
-// local or far. Without it the same stuck bot was the first candidate again on the next pass.
+// R17 (1): this leader's far rows whose member is not in the party's member list. A member crossing a zone line has
+// no slot there (PopMember) but still holds the party; the caller counts each one that still does (party row or
+// zoning) as a far member.
+inline auto unlistedFarRows(const std::uint32_t leaderId, const std::set<std::uint32_t>& listed) -> std::vector<std::uint32_t>
+{
+    std::vector<std::uint32_t> out;
+    for (const auto& [key, row] : inviteOrigins())
+    {
+        if (key.first == leaderId && row.far && !listed.contains(key.second))
+        {
+            out.push_back(key.second);
+        }
+    }
+    return out;
+}
+
+// R17 (9): an invite origin lives only as long as the invite or the membership it describes.
+// A member declined an invite or left: every row of that member except the one for the leader it still follows
+// (keepLeaderId, 0 for none).
+inline void forgetOriginsOfMember(const std::uint32_t memberId, const std::uint32_t keepLeaderId = 0)
+{
+    std::erase_if(inviteOrigins(), [&](const auto& row) { return row.first.second == memberId && row.first.first != keepLeaderId; });
+}
+
+// A leader broke the party up (or left it): all of its rows.
+inline void forgetOriginsOfLeader(const std::uint32_t leaderId)
+{
+    std::erase_if(inviteOrigins(), [&](const auto& row) { return row.first.first == leaderId; });
+}
+
+// A leader kicked one member.
+inline void forgetOrigin(const std::uint32_t leaderId, const std::uint32_t memberId)
+{
+    inviteOrigins().erase({ leaderId, memberId });
+}
+
+// R16 (1): a dropped member (can't reach, never reached) is not invited back for this long, local or far. Without it
+// the same stuck bot was the first candidate again on the next pass. R17 (4): per member, for every leader: a bot
+// stuck in a meet door otherwise cycled through every party of its band.
 inline constexpr std::int64_t kDropHoldMs = 10LL * 60'000;
 
-inline auto dropHolds() -> std::map<PairKey, std::int64_t>&
+inline auto dropHolds() -> std::map<std::uint32_t, std::int64_t>&
 {
-    static std::map<PairKey, std::int64_t> rows;
+    static std::map<std::uint32_t, std::int64_t> rows;
     return rows;
 }
 
 inline void holdDropped(const std::uint32_t leaderId, const std::uint32_t memberId, const std::int64_t nowMs)
 {
-    dropHolds()[{ leaderId, memberId }] = nowMs;
-    inviteOrigins().erase({ leaderId, memberId });
+    dropHolds()[memberId] = nowMs;
+    forgetOrigin(leaderId, memberId);
 }
 
-inline auto dropHeld(const std::uint32_t leaderId, const std::uint32_t memberId, const std::int64_t nowMs) -> bool
+inline auto dropHeld(const std::uint32_t memberId, const std::int64_t nowMs) -> bool
 {
     const auto& rows = dropHolds();
-    const auto  it   = rows.find({ leaderId, memberId });
+    const auto  it   = rows.find(memberId);
     return it != rows.end() && nowMs - it->second < kDropHoldMs;
 }
 
@@ -209,38 +262,56 @@ inline auto ngOffTerrace(const float y) -> bool
 
 // ---- 2. Head out with who's here ----
 
-// R16 (4): every reason startHeadOut has to leave. While any is up a member does not start a meet fight (it would
-// hold the head-out); a meet fight already running does not count as the party being busy.
-struct HeadOutTriggers
-{
-    bool full{};
-    bool depart{};     // rec->depart
-    bool departSoon{}; // a player said to go before the recruit row
-    bool playerGo{};   // a real player in a party that has not camped
-    bool localGo{};    // localHeadOut
-};
-
-inline auto headOutPending(const HeadOutTriggers& t) -> bool
-{
-    return t.full || t.depart || t.departSoon || t.playerGo || t.localGo;
-}
-
 // R16 (3): startHeadOut reaches its apart check (Timeout and the hopeless rules) when it would head out, when a
-// party still forming has a member apart, or when the party headed out with who's here and a member is still
-// apart (until it arrives or is dropped). Without the last, a short party at camp never re-checked them.
+// party still forming has a member apart, or when the party headed out with who's here and a member who has not
+// reached the camp yet is apart (R17: FollowUp below). Without the last, a short party at camp never re-checked them.
 struct ApartGate
 {
     bool full{};
     bool depart{};
     bool localGo{};
-    bool localForming{};  // PARTY_LOCAL_FIRST on and the party still forming
-    bool leftWithApart{}; // PARTY_LOCAL_FIRST on and the party headed out with who's here, members apart
+    bool localForming{}; // PARTY_LOCAL_FIRST on and the party still forming
+    bool followUp{};     // PARTY_LOCAL_FIRST on, a FollowUp mark live and one of its pending members apart
     bool apart{};
 };
 
 inline auto apartCheckRuns(const ApartGate& g) -> bool
 {
-    return g.full || g.depart || g.localGo || ((g.localForming || g.leftWithApart) && g.apart);
+    return g.full || g.depart || g.localGo || ((g.localForming || g.followUp) && g.apart);
+}
+
+// R17 (2, 7): every short who's-here head-out (and a full one with members apart) marks the leader. pending: the
+// members at the head-out (leader left out); each leaves the set once seen in the camp zone, or once it is no longer
+// a member. Only pending members are judged by the follow-up check, so a member who reached the camp and later went
+// off (died and homepointed, say) is not. The mark ends with the party (another party id), on a leader change, or
+// when nobody is pending. It is inactive while the party is full (the full party's own check runs then).
+struct FollowUp
+{
+    std::uint32_t           partyId{};
+    std::uint16_t           campZone{};
+    std::set<std::uint32_t> pending;
+};
+
+struct FollowMember
+{
+    std::uint32_t id{};
+    std::uint16_t zone{}; // 0 while zoning
+};
+
+// Drops arrived and departed members. False: the mark is over (another party, or nobody left pending).
+inline auto followUpkeep(FollowUp& mark, const std::uint32_t partyId, const std::vector<FollowMember>& members) -> bool
+{
+    if (partyId == 0 || partyId != mark.partyId)
+    {
+        return false;
+    }
+    std::erase_if(mark.pending,
+                  [&](const std::uint32_t id)
+                  {
+                      const auto it = std::ranges::find_if(members, [&](const FollowMember& m) { return m.id == id; });
+                      return it == members.end() || (it->zone != 0 && it->zone == mark.campZone);
+                  });
+    return !mark.pending.empty();
 }
 
 
@@ -286,6 +357,8 @@ struct ApartFacts
     std::int64_t sinceZoneMs{}; // since its zone last changed (or since it went apart)
     int          incidents{};   // walk incidents since it went apart
     bool         waiting{};     // R16 (2): in rec->zone or a meet zone (waiting, not stuck), or riding a ferry/airship
+    bool         leaderWalks{}; // R17 (5): PARTY_LOCAL_FIRST, the member stands in rec->zone or a meet zone and the
+                                // leader is outside all of them: the leader is the one still walking
 };
 
 // R16 (2): the progress clock restarts on a zone change, or when a member on a route (hops in hand) moved
@@ -297,6 +370,12 @@ inline auto apartProgress(const bool zoneChanged, const bool stepping, const flo
 
 inline auto apartDrop(const ApartFacts& facts, const bool localFirst) -> ApartDrop
 {
+    // R17 (5): members waiting where the party meets are not timed out (nor "no progress") while the leader walks
+    // there. A stuck walk still drops them. The caller sets leaderWalks only with the switch on.
+    if (facts.leaderWalks)
+    {
+        return localFirst && facts.incidents >= kStuckIncidents ? ApartDrop::Stuck : ApartDrop::Keep;
+    }
     if (facts.apartMs >= kApartKickMs)
     {
         return ApartDrop::Timeout;
@@ -316,17 +395,6 @@ inline auto apartDrop(const ApartFacts& facts, const bool localFirst) -> ApartDr
     return ApartDrop::Keep;
 }
 
-// ---- 4. Solo near the meet while the party waits ----
-
-inline constexpr float kMeetSoloRange = 60.0f;
-inline constexpr int   kMeetSoloLevel = 10;
-
-// easyOrDecent: the mob checks Easy Prey or Decent Challenge to this bot.
-inline auto meetSoloOk(const int level, const bool easyOrDecent, const float fromMeet) -> bool
-{
-    return level >= kMeetSoloLevel && easyOrDecent && fromMeet <= kMeetSoloRange;
-}
-
 // ---- 5. Party fight counter ----
 
 inline constexpr std::int64_t kKillDedupMs = 60'000; // a mob id counted as a kill is not counted again this soon
@@ -335,8 +403,6 @@ struct FightWindow
 {
     std::int64_t           pulls{};
     std::int64_t           kills{};
-    std::int64_t           meetSolos{};
-    std::int64_t           meetSoloKills{}; // R16 (7): kills of meet fights, not in kills or parties
     std::set<std::uint32_t> parties; // party ids that pulled, killed or were engaged
 };
 
@@ -376,16 +442,8 @@ inline void noteEngaged(PartyFights& t, const std::uint32_t partyId)
     addParty(t, partyId);
 }
 
-// R16 (7): a meet fight is not a party fighting; it has its own counts.
-inline void noteMeetSolo(PartyFights& t)
-{
-    ++t.minute.meetSolos;
-    ++t.hour.meetSolos;
-}
-
-// True when this is a new kill (counted). Several members see the same death; only the first counts. A meet fight's
-// kill (meetSolo) goes to meetSoloKills only.
-inline auto noteKill(PartyFights& t, const std::uint32_t partyId, const std::uint32_t mobId, const std::int64_t nowMs, const bool meetSolo = false) -> bool
+// True when this is a new kill (counted). Several members see the same death; only the first counts.
+inline auto noteKill(PartyFights& t, const std::uint32_t partyId, const std::uint32_t mobId, const std::int64_t nowMs) -> bool
 {
     if (mobId == 0)
     {
@@ -397,12 +455,6 @@ inline auto noteKill(PartyFights& t, const std::uint32_t partyId, const std::uin
     }
     std::erase_if(t.killedAt, [&](const auto& row) { return nowMs - row.second >= kKillDedupMs; });
     t.killedAt[mobId] = nowMs;
-    if (meetSolo)
-    {
-        ++t.minute.meetSoloKills;
-        ++t.hour.meetSoloKills;
-        return true;
-    }
     ++t.minute.kills;
     ++t.hour.kills;
     addParty(t, partyId);
@@ -443,8 +495,9 @@ struct LocalStats
 {
     std::int64_t localInvites{};
     std::int64_t farInvites{};
-    std::int64_t farCapped{};  // a party pass that would have looked past its local zones, at kMaxFar far members
-    std::set<std::uint32_t> farStalled; // far candidates skipped (char ids): walk trouble in the last 10 minutes
+    std::int64_t farCapped{};  // a party pass with no local pick, at kMaxFar far members (R17: both recruit paths)
+    std::set<std::uint32_t> farStalled; // candidates skipped (char ids): walk trouble in the last 10 minutes (R17: far,
+                                        // and local ones outside the leader's zone)
     std::set<std::uint32_t> farRoad;    // far candidates skipped (char ids): no clean line toward the party
     std::int64_t headOuts{};   // "heads out with N of M here"
     std::int64_t drops{};      // "can't reach"

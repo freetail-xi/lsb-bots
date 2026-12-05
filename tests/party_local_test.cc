@@ -1,6 +1,7 @@
 // PARTY_LOCAL_FIRST (S415 R15): local-first ordering, the far cap, walk trouble, the head-out rule, the
-// hopeless-member drop, the meet solo gate and the party fight counter. S415 R16: drop holds, invite origins,
-// head-out triggers, the apart check gate, progress while waiting, the 30 s trouble merge, meet kills, pruning.
+// hopeless-member drop and the party fight counter. S415 R16: drop holds, invite origins, the apart check gate,
+// progress while waiting, the 30 s trouble merge, pruning. S415 R17: meet fight removed; unlisted far members, the
+// follow-up mark, per-member drop hold, local stall skip, leader-walks exemption, at-cap counting, origin lifetime.
 // Not part of the xi_map build. From the repo root:
 //   g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/party_local_test.cc -o /tmp/party_local_test && /tmp/party_local_test
 
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <iostream>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -130,6 +132,11 @@ auto main() -> int
     check(apartDrop({ 15 * kMin, 15 * kMin, 0, true }, true) == ApartDrop::Timeout, "waiting still ends at kApartKick");
     check(apartDrop({ 3 * kMin, 3 * kMin, 2, true }, true) == ApartDrop::Stuck, "waiting does not hide two stuck walks");
     check(apartDrop({ 8 * kMin, 8 * kMin, 0, false }, true) == ApartDrop::NoProgress, "a far zone with no progress still drops");
+    // R17 (5): members waiting at the meet while the leader is the one walking there.
+    check(apartDrop({ 16 * kMin, 16 * kMin, 0, true, true }, true) == ApartDrop::Keep, "leader still walking: a waiting member is not timed out");
+    check(apartDrop({ 30 * kMin, 30 * kMin, 1, true, true }, true) == ApartDrop::Keep, "nor dropped for no progress");
+    check(apartDrop({ 2 * kMin, 2 * kMin, 2, true, true }, true) == ApartDrop::Stuck, "two stuck walks still drop it");
+    check(apartDrop({ 16 * kMin, 16 * kMin, 0, true, false }, true) == ApartDrop::Timeout, "leader at the meet or camp: Timeout as before");
     check(apartProgress(true, false, 0.0f), "a zone change is progress");
     check(apartProgress(false, true, kProgressMoveYalms), "a route that moved 25 yalms is progress");
     check(!apartProgress(false, true, 5.0f), "a route jittering in place is not");
@@ -143,25 +150,53 @@ auto main() -> int
     check(apartCheckRuns({ true, false, false, false, false, false }) && apartCheckRuns({ false, true, false, false, false, false }),
           "full or depart still reach it");
 
-    // ---- R16 (4): head-out triggers stop meet fights ----
-    check(!headOutPending({}), "no trigger, meet fights allowed");
-    check(headOutPending({ false, false, false, true, false }), "a real player's go is pending");
-    check(headOutPending({ false, true, false, false, false }) && headOutPending({ false, false, true, false, false }), "depart and departSoon");
-    check(headOutPending({ true, false, false, false, false }) && headOutPending({ false, false, false, false, true }), "full and localGo");
+    // ---- R17 (2, 7): the follow-up mark ----
+    {
+        // Item 2 scenario: 3 of 3 here at the head-out (leader 1, members 2 and 3), camp in Valkurm.
+        FollowUp mark{ 1, kValkurm, { 2, 3 } };
+        check(followUpkeep(mark, 1, { { 1, kSelbina }, { 2, kSelbina }, { 3, kSelbina } }) && mark.pending.size() == 2,
+              "nobody apart at the head-out: still armed, both members pending");
+        check(followUpkeep(mark, 1, { { 1, kValkurm }, { 2, kValkurm }, { 3, kSelbina } }) && mark.pending == std::set<std::uint32_t>{ 3 },
+              "member 2 reached the camp zone: no longer judged; member 3 (camp walk failed) still pending");
+        check(apartCheckRuns({ false, false, false, false, true, true }), "member 3 apart at camp: the check runs for it");
+        check(followUpkeep(mark, 1, { { 1, kValkurm }, { 2, kSelbina }, { 3, 0 } }) && mark.pending == std::set<std::uint32_t>{ 3 },
+              "item 7: member 2 later went off (homepoint): not pending again; a zoning member 3 stays pending");
+        check(!followUpkeep(mark, 1, { { 1, kValkurm }, { 2, kSelbina }, { 3, kValkurm } }) && mark.pending.empty(),
+              "member 3 arrives: nobody pending, the mark ends");
+        FollowUp gone{ 1, kValkurm, { 2, 3 } };
+        check(followUpkeep(gone, 1, { { 1, kValkurm }, { 3, kLaTheine } }) && gone.pending == std::set<std::uint32_t>{ 3 },
+              "a member that left the party leaves the set");
+        FollowUp other{ 1, kValkurm, { 2 } };
+        check(!followUpkeep(other, 7, { { 1, kValkurm }, { 2, kSelbina } }), "another party id: the mark ends");
+        check(!followUpkeep(other, 0, {}), "no party: the mark ends");
+    }
 
-    // ---- R16 (1): drop hold ----
+    // ---- R16 (1), R17 (4): drop hold, per member ----
     {
         dropHolds().clear();
         inviteOrigins().clear();
         noteInviteOrigin(1, 2, true, 0);
         holdDropped(1, 2, 10 * kMin);
-        check(dropHeld(1, 2, 10 * kMin) && dropHeld(1, 2, 19 * kMin), "a dropped member is held by that leader for 10 minutes");
-        check(!dropHeld(1, 2, 20 * kMin), "and free again after");
-        check(!dropHeld(3, 2, 11 * kMin) && !dropHeld(1, 4, 11 * kMin), "the hold is per (leader, member)");
+        check(dropHeld(2, 10 * kMin) && dropHeld(2, 19 * kMin), "a dropped member is held for 10 minutes");
+        check(!dropHeld(2, 20 * kMin), "and free again after");
+        check(!dropHeld(4, 11 * kMin), "only that member is held");
         check(!inviteOrigins().contains({ 1, 2 }), "a drop forgets the invite origin");
         pruneLocalTables(21 * kMin);
         check(dropHolds().empty(), "expired holds are pruned");
+        // Item 4 scenario: L1 drops B (stuck in a meet door); L2 in the same band must not take it either.
+        holdDropped(1, 50, 30 * kMin);
+        check(dropHeld(50, 31 * kMin), "R17: the hold covers every leader (L2 does not invite B)");
+        check(dropHeld(50, 39 * kMin) && !dropHeld(50, 40 * kMin), "for 10 minutes");
+        dropHolds().clear();
     }
+    // ---- R17 (4): local candidates outside the leader's zone get the walk check ----
+    check(localStallSkip(kNG, kValkurm, true), "a stalled bot in a meet-door zone (not the leader's) is skipped");
+    check(!localStallSkip(kValkurm, kValkurm, true), "one standing with the leader is not checked");
+    check(!localStallSkip(kNG, kValkurm, false), "no recent incident: invited");
+    // ---- R17 (8): far refused at cap only without a local pick ----
+    check(farCapCounts(false, false), "no local pick, seats full: counted");
+    check(!farCapCounts(true, false), "a local pick at the cap is not a refusal");
+    check(!farCapCounts(false, true), "a far seat open is not at cap");
     // ---- R16 (6): far decided at invite time ----
     {
         inviteOrigins().clear();
@@ -182,13 +217,48 @@ auto main() -> int
         pruneLocalTables(kOriginKeepMs);
         check(inviteOrigins().empty(), "origins older than two hours are pruned");
     }
-
-    // ---- 4. meet solo ----
-    check(meetSoloOk(10, true, 40.0f), "level 10, easy prey, 40 yalms");
-    check(meetSoloOk(12, true, kMeetSoloRange), "at the range edge");
-    check(!meetSoloOk(10, true, 61.0f), "past 60 yalms");
-    check(!meetSoloOk(9, true, 10.0f), "under level 10");
-    check(!meetSoloOk(15, false, 10.0f), "not Easy Prey or Decent Challenge");
+    // ---- R17 (1): a far member mid zone-in is not listed ----
+    {
+        inviteOrigins().clear();
+        noteInviteOrigin(1, 10, true, 0);  // far, listed
+        noteInviteOrigin(1, 13, true, 0);  // far, zoning: its slot is gone from members
+        noteInviteOrigin(1, 14, false, 0); // local, unlisted
+        noteInviteOrigin(2, 15, true, 0);  // another leader's far row
+        const std::set<std::uint32_t> listed{ 1, 10 };
+        const auto rows = unlistedFarRows(1, listed);
+        check(rows == std::vector<std::uint32_t>{ 13 }, "only this leader's unlisted far rows");
+        // Scenario: 2 far members, one mid zone-in. Listed count 1, plus the unlisted one that holds the party.
+        int farNow = memberFar(1, 10, false, true) ? 1 : 0;
+        for (const auto id : rows)
+        {
+            const bool holds = id == 13; // the caller: zoning or this party's accounts_parties row
+            farNow += holds ? 1 : 0;
+        }
+        check(farNow == 2 && !farSeatOpen(farNow), "the zoning far member still holds its seat: no third far invite");
+        check(unlistedFarRows(1, { 1, 10, 13 }).empty(), "once listed again it is counted once, by the member loop");
+    }
+    // ---- R17 (9): invite origins end with the invite or membership ----
+    {
+        inviteOrigins().clear();
+        noteInviteOrigin(1, 20, true, 0);
+        noteInviteOrigin(3, 20, true, 0);
+        forgetOriginsOfMember(20, 3);
+        check(!inviteOrigins().contains({ 1, 20 }) && inviteOrigins().contains({ 3, 20 }),
+              "a decline forgets that inviter's row and keeps the party the bot is in");
+        forgetOriginsOfMember(20);
+        check(inviteOrigins().empty(), "a leave forgets every row of the member");
+        noteInviteOrigin(1, 21, true, 0);
+        noteInviteOrigin(1, 22, false, 0);
+        noteInviteOrigin(4, 21, true, 0);
+        forgetOriginsOfLeader(1);
+        check(inviteOrigins().size() == 1 && inviteOrigins().contains({ 4, 21 }), "a disband forgets the leader's rows only");
+        forgetOrigin(4, 21);
+        check(inviteOrigins().empty(), "a kick forgets that row");
+        // Item 9 scenario: B far-invited by L, declines, then joins L's next party through the seeding pass (no row).
+        noteInviteOrigin(1, 30, true, 0);
+        forgetOriginsOfMember(30, 0);
+        check(!memberFar(1, 30, false, true), "after the decline B counts by where it stands (local here)");
+    }
 
     // ---- 5. party fight counter ----
     {
@@ -202,13 +272,9 @@ auto main() -> int
         check(noteKill(t, 13, 900, 1000 + kKillDedupMs), "the same id a minute later (respawn) counts again");
         noteEngaged(t, 14);
         noteEngaged(t, 0);
-        noteMeetSolo(t);
-        check(noteKill(t, 15, 901, 2000, true), "a meet fight's kill is counted");
-        check(!noteKill(t, 15, 901, 2500, true), "once");
         auto m = takeMinute(t, 30);
-        check(m.minute.pulls == 3 && m.minute.kills == 2 && m.minute.meetSolos == 1, "minute pulls, kills, meet fights");
-        check(m.minute.meetSoloKills == 1, "meet kills apart from party kills");
-        check(m.minute.parties.size() == 4, "parties fighting: 11 12 13 14; party 0 and the meet fighter's 15 left out");
+        check(m.minute.pulls == 3 && m.minute.kills == 2, "minute pulls and kills");
+        check(m.minute.parties.size() == 4, "parties fighting: 11 12 13 14; party 0 left out");
         check(!m.hourDue, "no hour line after one minute");
         auto next = takeMinute(t, 30);
         check(next.minute.pulls == 0 && next.minute.parties.empty(), "the minute window starts again");
@@ -219,7 +285,7 @@ auto main() -> int
         notePull(t, 16);
         auto h = takeMinute(t, 30);
         check(h.hourDue, "the hour line on the 60th minute");
-        check(h.hour.pulls == 4 && h.hour.kills == 2 && h.hour.parties.size() == 5 && h.hour.meetSoloKills == 1, "hour totals");
+        check(h.hour.pulls == 4 && h.hour.kills == 2 && h.hour.parties.size() == 5, "hour totals");
         check(h.partiedBotHours > 29.99 && h.partiedBotHours < 30.01, "30 partied bots for 60 minutes is 30 bot-hours");
         check(perBotHour(h.hour.pulls, h.partiedBotHours) > 0.13 && perBotHour(h.hour.pulls, h.partiedBotHours) < 0.14, "pulls per partied bot-hour");
         check(perBotHour(5, 0.0) == 0.0, "no partied bots, rate 0");

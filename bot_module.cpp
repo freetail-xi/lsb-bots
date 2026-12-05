@@ -1415,15 +1415,14 @@ class BotModule : public CPPModule
                             }
                         }
                         const auto fights = bots::partylocal::takeMinute(bots::partylocal::partyFights(), partied);
-                        ShowInfoFmt("bots: party fights: pulls {}, kills {}, parties fighting {} (meet fights {}, meet kills {}, partied bots {})",
-                                    fights.minute.pulls, fights.minute.kills, fights.minute.parties.size(), fights.minute.meetSolos,
-                                    fights.minute.meetSoloKills, partied);
+                        // S415 R17: the meet fight is gone, so are its fields.
+                        ShowInfoFmt("bots: party fights: pulls {}, kills {}, parties fighting {} (partied bots {})", fights.minute.pulls, fights.minute.kills,
+                                    fights.minute.parties.size(), partied);
                         if (fights.hourDue)
                         {
-                            ShowInfoFmt("bots: party fights hour: pulls {}, kills {}, parties fighting {}, meet fights {}, meet kills {}, partied bot-hours {:.1f}, "
+                            ShowInfoFmt("bots: party fights hour: pulls {}, kills {}, parties fighting {}, partied bot-hours {:.1f}, "
                                         "pulls per partied bot-hour {:.2f}, kills per partied bot-hour {:.2f}",
-                                        fights.hour.pulls, fights.hour.kills, fights.hour.parties.size(), fights.hour.meetSolos, fights.hour.meetSoloKills,
-                                        fights.partiedBotHours,
+                                        fights.hour.pulls, fights.hour.kills, fights.hour.parties.size(), fights.partiedBotHours,
                                         bots::partylocal::perBotHour(fights.hour.pulls, fights.partiedBotHours),
                                         bots::partylocal::perBotHour(fights.hour.kills, fights.partiedBotHours));
                         }
@@ -3653,9 +3652,10 @@ class BotModule : public CPPModule
                 {
                     return false;
                 }
-                // S415 R16 PARTY_LOCAL_FIRST: a member this leader dropped (can't reach, never reached) is not invited back
-                // for 10 minutes, local or far: the kick sets no invite cooldown, so the same stuck bot came straight back.
-                if (bots::partyLocalFirstOn() && bots::partylocal::dropHeld(PChar->id, candidate.charId, bots::partyLocalMs(now)))
+                // S415 R16 PARTY_LOCAL_FIRST: a dropped member (can't reach, never reached) is not invited back for
+                // 10 minutes, local or far: the kick sets no invite cooldown, so the same stuck bot came straight back.
+                // S415 R17: by any leader (it cycled through every party of its band).
+                if (bots::partyLocalFirstOn() && bots::partylocal::dropHeld(candidate.charId, bots::partyLocalMs(now)))
                 {
                     return false;
                 }
@@ -3714,8 +3714,13 @@ class BotModule : public CPPModule
             int farMembers = 0;
             if (localOn && PChar->PParty != nullptr)
             {
+                std::set<uint32> listed;
                 for (const auto* PMember : PChar->PParty->members)
                 {
+                    if (PMember != nullptr)
+                    {
+                        listed.insert(PMember->id);
+                    }
                     if (PMember == nullptr || PMember == PChar || PMember->objtype != TYPE_PC)
                     {
                         continue;
@@ -3725,6 +3730,21 @@ class BotModule : public CPPModule
                                                                                   static_cast<uint16>(rec->meetTown), static_cast<uint16>(rec->meetDoor),
                                                                                   static_cast<uint16>(rec->meetDoor2));
                     if (bots::partylocal::memberFar(PChar->id, PMember->id, zoning, localNw))
+                    {
+                        ++farMembers;
+                    }
+                }
+                // S415 R17: a far member crossing a zone line has no slot in members (PopMember) but still holds the party:
+                // zoning, or its accounts_parties row is this party's (groupedWith). One in another party, or with no row
+                // (an invite not answered yet, or gone), is not counted.
+                for (const auto memberId : bots::partylocal::unlistedFarRows(PChar->id, listed))
+                {
+                    const auto* PWho = zoneutils::GetChar(memberId);
+                    if (PWho != nullptr && PWho->PParty != nullptr)
+                    {
+                        continue; // listed in another party
+                    }
+                    if ((PWho != nullptr && bots::charZoning(PWho)) || (bots::partyRowRecent(memberId) && bots::groupedWith(PChar, memberId)))
                     {
                         ++farMembers;
                     }
@@ -3923,12 +3943,28 @@ class BotModule : public CPPModule
                             stillFar.push_back(one);
                         }
                     }
-                    if (!far.empty() && !farSeat)
-                    {
-                        noteFarCap();
-                    }
                     far = std::move(stillFar);
                 }
+            }
+
+            // S415 R17 PARTY_LOCAL_FIRST: a local candidate outside the leader's own zone (the camp zone, a meet zone) still
+            // walks to the party. One whose walk stalled in the last 10 minutes (a bot stuck in a meet door) is skipped,
+            // as a far one is.
+            if (localOn)
+            {
+                std::erase_if(same,
+                              [&](const bots::Bot* one)
+                              {
+                                  const auto* PCand = one->entity();
+                                  if (PCand == nullptr || PCand->loc.zone == nullptr ||
+                                      !bots::partylocal::localStallSkip(static_cast<uint16>(PCand->getZone()), leaderZone,
+                                                                        bots::partylocal::walkTroubledRecently(one->charId, nowMs)))
+                                  {
+                                      return false;
+                                  }
+                                  bots::partylocal::localStats().farStalled.insert(one->charId);
+                                  return true;
+                              });
             }
 
             // A band of 10 or higher that is not at its gathering spot or camp does not invite from where it is standing.
@@ -3970,11 +4006,13 @@ class BotModule : public CPPModule
                     pick = pickRole(folded, narrowed, static_cast<int>(rec->center), lo, hi, true, rec->meetTown, rec->meetDoor, rec->meetDoor2);
                     return pick != nullptr;
                 };
-                if (!pickFrom(same) && !farSeat)
+                // S415 R17: at the cap only when no local pick was made (the same on both paths).
+                const bool localPick = pickFrom(same);
+                if (bots::partylocal::farCapCounts(localPick, farSeat))
                 {
                     noteFarCap();
                 }
-                else if (pick == nullptr)
+                else if (!localPick)
                 {
                     (void)bots::recruitFirstBand(nearBands, [&](const bots::RecruitBand& band) -> bool
                     {
@@ -4013,6 +4051,11 @@ class BotModule : public CPPModule
                 auto banded = nearLeader(&*bot, same, rec->center, lo, hi);
                 std::erase(banded, &*bot);
                 pick = pickRole(folded, banded, static_cast<int>(rec->center), lo, hi);
+                // S415 R17: at the cap only when no local pick was made, as on the RECRUIT_NEAR path.
+                if (bots::partylocal::farCapCounts(pick != nullptr, farSeat))
+                {
+                    noteFarCap();
+                }
                 if (pick == nullptr)
                 {
                     auto away = nearLeader(&*bot, far, rec->center, lo, hi);

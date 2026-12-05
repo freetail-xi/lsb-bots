@@ -968,9 +968,20 @@ void sendAllianceLeave(Bot& bot, PacketSystem& packets)
 
 // A leader breaking up takes the whole party with it; leaving passes the lead on.
 // A party that is in an alliance leaves the alliance first, or the breakup is refused.
+// S415 R17 PARTY_LOCAL_FIRST: the follow-up mark of this leader's party ends (startHeadOut, below).
+void endFollowUp(uint32 leaderId);
+
 void leaveOrBreakUp(Bot& bot, PacketSystem& packets, const bool breakUp)
 {
     auto* PChar = bot.entity();
+    // S415 R17: the invite origins this membership wrote end with it (a leader leaving or breaking up ends its own
+    // rows and its follow-up mark too). Kept either way: only written with PARTY_LOCAL_FIRST on.
+    partylocal::forgetOriginsOfMember(PChar->id);
+    if (PChar->PParty->GetLeader() == PChar)
+    {
+        partylocal::forgetOriginsOfLeader(PChar->id);
+        endFollowUp(PChar->id);
+    }
     if (breakUp && PChar->PParty->GetLeader() == PChar)
     {
         // Not gated on ALLIANCE on purpose: if the key is turned off while a party is still allied,
@@ -3329,55 +3340,6 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
             continue;
         }
         if (PChar->PParty == nullptr && higherAggroNear(PChar, row.mob->loc.p))
-        {
-            continue;
-        }
-        return row.mob;
-    }
-    return nullptr;
-}
-
-// S415 R15 PARTY_LOCAL_FIRST: a member of a party still gathering at a field meet takes an unclaimed Easy Prey or
-// Decent Challenge mob within partylocal::kMeetSoloRange of the meet spot, nearest to the bot first, so the wait is
-// not idle. Same claim, player and link rules as the solo hunt. The caller breaks off when the party heads out.
-auto meetSoloTarget(Bot& bot, CCharEntity* PChar, const position_t& meet, const timer::time_point tick) -> CMobEntity*
-{
-    if (tick < bot.nextHunt || PChar == nullptr || PChar->loc.zone == nullptr)
-    {
-        return nullptr;
-    }
-    bot.nextHunt = tick + std::chrono::seconds(xirand::GetRandomNumber(8, 20));
-    const int level = PChar->GetMLevel();
-    if (level < partylocal::kMeetSoloLevel || !huntFieldReady(PChar))
-    {
-        return nullptr;
-    }
-    struct Near
-    {
-        CMobEntity* mob{};
-        float       away2{};
-    };
-    std::vector<Near> near;
-    snapshotLive(PChar->loc.zone,
-        [&](CMobEntity* PMob)
-        {
-            if (PMob == nullptr || PMob->PAI == nullptr || PMob->isDead() || !PMob->PAI->IsSpawned() || PMob->animation == xi::Animation::Attack ||
-                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal)
-            {
-                return;
-            }
-            const auto diff = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), PMob));
-            const bool easy = diff == static_cast<uint8>(EMobDifficulty::EasyPrey) || diff == static_cast<uint8>(EMobDifficulty::DecentChallenge);
-            if (!partylocal::meetSoloOk(level, easy, distance(meet, PMob->loc.p)))
-            {
-                return;
-            }
-            near.push_back(Near{ PMob, distanceSquared(PChar->loc.p, PMob->loc.p) });
-        });
-    std::stable_sort(near.begin(), near.end(), [](const Near& a, const Near& b) { return a.away2 < b.away2; });
-    for (const auto& row : near)
-    {
-        if (leaveForPlayers(PChar, row.mob) || preySkipped(PChar->id, row.mob->id, tick) || soloPickLinks(PChar, row.mob, false, false, false))
         {
             continue;
         }
@@ -6000,47 +5962,21 @@ struct ApartZone
 };
 std::map<std::pair<uint32, uint32>, timer::time_point> apartSince;
 std::map<std::pair<uint32, uint32>, ApartZone>         apartZone;
-// S415 R16 PARTY_LOCAL_FIRST: a leader whose party headed out with who's here while members were apart. Its apart
-// check keeps running (Timeout and the hopeless rules) until they arrive or are dropped.
-std::map<uint32, timer::time_point> leftWithApart;
-// S415 R16 PARTY_LOCAL_FIRST: members fighting a meet mob (char id -> since). Not "busy" for the head-out.
-std::map<uint32, timer::time_point> meetSoloFights;
-
-void setMeetSolo(Bot& bot, const uint32 mobId, const timer::time_point tick)
+// S415 R16 PARTY_LOCAL_FIRST: a leader whose party headed out with who's here. S415 R17: every short who's-here
+// head-out (and a full one with members apart) is marked; pending holds the members at the head-out who have not
+// reached the camp zone yet. Its apart check keeps running for them (Timeout and the hopeless rules) while the party
+// is not full, until they arrive or are dropped. Ends with the party or a leader change.
+struct FollowMark
 {
-    bot.meetSoloMob = mobId;
-    if (mobId != 0)
-    {
-        meetSoloFights[bot.charId] = tick;
-    }
-    else
-    {
-        meetSoloFights.erase(bot.charId);
-    }
-}
+    timer::time_point    at{};
+    partylocal::FollowUp follow;
+};
+std::map<uint32, FollowMark> leftWithApart;
 
-// partyBusy for startHeadOut: a member in a meet fight (PARTY_LOCAL_FIRST) does not hold the head-out; it breaks off
-// once the party leaves the meet.
-auto partyBusyForHeadOut(const CCharEntity* PChar) -> bool
+void endFollowUp(const uint32 leaderId)
 {
-    if (PChar->PParty == nullptr)
-    {
-        return false;
-    }
-    for (const auto* PMember : PChar->PParty->members)
-    {
-        if (PMember->isDead())
-        {
-            return true;
-        }
-        if (PMember->PAI != nullptr && PMember->PAI->IsEngaged() && !meetSoloFights.contains(PMember->id))
-        {
-            return true;
-        }
-    }
-    return false;
+    leftWithApart.erase(leaderId);
 }
-
 // A member of a party in a zone that counts as local for that party's recruit row (the camp zone or a meet zone).
 auto apartWaiting(const CBattleEntity* PMember, const PartyRecruit* rec) -> bool
 {
@@ -6078,33 +6014,6 @@ auto localForming(const CCharEntity* PChar, const PartyRecruit* rec) -> bool
     return rec != nullptr && !rec->farm && !rec->atCamp && rec->campAvg == 0 && PChar != nullptr && PChar->loc.zone != nullptr && PChar->PParty != nullptr;
 }
 
-// PARTY_LOCAL_FIRST: this forming party's leader has a head-out trigger up (S415 R16: full, depart, departSoon, a
-// real player's go, or the who's-here rule). A member does not start a meet fight then.
-auto localLeavingSoon(const CCharEntity* PMember, const timer::time_point tick) -> bool
-{
-    if (PMember == nullptr || PMember->PParty == nullptr)
-    {
-        return false;
-    }
-    const auto* PLeadChar = dynamic_cast<const CCharEntity*>(PMember->PParty->GetLeader());
-    const auto* rec       = PLeadChar != nullptr ? recruitFor(PLeadChar) : nullptr;
-    if (PLeadChar == nullptr || !localForming(PLeadChar, rec))
-    {
-        return false;
-    }
-    const bool full = PLeadChar->PParty->IsFull() || PLeadChar->PParty->members.size() >= 6;
-    const auto sec  = std::chrono::duration_cast<std::chrono::seconds>(tick - rec->since).count();
-    // startHeadOut's playerGo for a forming party (recruit row, not a farm, no camp yet).
-    const bool playerGo = partyHasRealPlayer(PLeadChar->PParty) && !hasPull(PLeadChar);
-    return partylocal::headOutPending({
-        full,
-        rec->depart,
-        departSoon.contains(PLeadChar->id),
-        playerGo,
-        partylocal::localHeadOut({ full, partyHere(PLeadChar), static_cast<std::int64_t>(sec) }),
-    });
-}
-
 void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& /*botIds*/, const timer::time_point tick)
 {
     if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || bot.returnUntil != timer::time_point{})
@@ -6113,10 +6022,11 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     }
     auto* rec = recruitFor(PChar);
     const bool tableGo = campTableOn() && tableGoing(PChar->id);
-    // S415 R16 PARTY_LOCAL_FIRST: a party that headed out with apart members keeps its apart check between head-out looks.
-    const bool followApart = partyLocalFirstOn() && !bot.egFarm && leftWithApart.contains(PChar->id);
+    // S415 R16 PARTY_LOCAL_FIRST: a party that headed out with who's here keeps its apart check between head-out looks.
+    auto       followIt    = leftWithApart.find(PChar->id);
+    const bool followArmed = partyLocalFirstOn() && !bot.egFarm && followIt != leftWithApart.end();
     const bool throttled   = tick < bot.nextHeadOut && !tableGo;
-    if (throttled && !followApart)
+    if (throttled && !followArmed)
     {
         return;
     }
@@ -6162,14 +6072,39 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     const int  here          = localOn ? partyHere(PChar) : 0;
     const auto recruitingSec = rec != nullptr ? std::chrono::duration_cast<std::chrono::seconds>(tick - rec->since).count() : 0;
     const bool localGo       = localOn && partylocal::localHeadOut({ full, here, static_cast<std::int64_t>(recruitingSec) });
-    // S415 R16: the follow-up check ends once nobody is apart (arrived or dropped).
-    if (followApart && !apart)
+    // S415 R17: the follow-up mark drops members seen in the camp zone (or gone from the party) and ends with the
+    // party, or once nobody is pending. Only its pending members are judged by it, and only while the party is short.
+    const partylocal::FollowUp* follow = nullptr;
+    if (followArmed)
     {
-        leftWithApart.erase(PChar->id);
+        std::vector<partylocal::FollowMember> listed;
+        for (const auto* PMember : PChar->PParty->members)
+        {
+            if (PMember != nullptr)
+            {
+                listed.push_back({ PMember->id, PMember->loc.zone != nullptr ? static_cast<uint16>(PMember->getZone()) : static_cast<uint16>(0) });
+            }
+        }
+        if (!partylocal::followUpkeep(followIt->second.follow, PChar->PParty->GetPartyID(), listed))
+        {
+            leftWithApart.erase(followIt);
+        }
+        else if (!full)
+        {
+            follow = &followIt->second.follow;
+        }
     }
-    const bool followCheck = followApart && apart;
+    const auto memberAway = [&](const CBattleEntity* PMember)
+    {
+        return PMember->loc.zone == nullptr || PMember->status == xi::Status::Disappear ||
+               (PChar->loc.zone != nullptr && PMember->getZone() != PChar->getZone());
+    };
+    const bool followCheck = follow != nullptr && std::ranges::any_of(PChar->PParty->members, [&](const CBattleEntity* PMember)
+                                                                      { return follow->pending.contains(PMember->id) && memberAway(PMember); });
+    // Whether the check would run without the follow-up mark (the R16 rules; with the switch off, the 1bb8d68 rule).
+    const bool baseCheck = partylocal::apartCheckRuns({ full, depart, localGo, localOn, false, apart });
     // PARTY_LOCAL_FIRST also runs the apart check below for a short party, so a hopeless member is dropped there too;
-    // S415 R16: and for a party that headed out with who's here while a member is still apart.
+    // S415 R16: and for a party that headed out with who's here while a member who never reached the camp is apart.
     if (!partylocal::apartCheckRuns({ full, depart, localGo, localOn, followCheck, apart }))
     {
         return;
@@ -6180,9 +6115,8 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     {
         return;
     }
-    // S415 R16 PARTY_LOCAL_FIRST: a meet fight does not hold the head-out (the member breaks off when the party leaves).
     // The follow-up apart check runs at camp, where the party is fighting most of the time.
-    if (!onlyApart && (partyLocalFirstOn() ? partyBusyForHeadOut(PChar) : partyBusy(PChar)))
+    if (!onlyApart && partyBusy(PChar))
     {
         return;
     }
@@ -6194,7 +6128,10 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         // forever used to freeze the camp walk the moment a player joined.
         // apartSince / apartZone: file scope (prunePartyLocal). PARTY_LOCAL_FIRST: apartZone is the member's last
         // zone and when it last progressed.
-        const bool hopelessOn = localOn || followCheck;
+        // S415 R17: a member is judged by the R16 rules when the check would run anyway (baseCheck), and by the
+        // follow-up mark only while it is pending (never reached the camp since the head-out).
+        // S415 R17 (5): the leader is the one walking: outside rec->zone and every meet zone. Switch off: never.
+        const bool leaderWalks = partyLocalFirstOn() && !apartWaiting(PChar, rec);
         std::erase_if(apartSince, [&](const auto& row) { return row.first.first == PChar->id && tick - row.second > std::chrono::hours(2); });
         std::erase_if(apartZone, [&](const auto& row) { return row.first.first == PChar->id && !apartSince.contains(row.first); });
         for (auto* PMember : PChar->PParty->members)
@@ -6203,9 +6140,14 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
             {
                 continue;
             }
-            const bool away = PMember->loc.zone == nullptr || PMember->status == xi::Status::Disappear ||
-                              (PChar->loc.zone != nullptr && PMember->getZone() != PChar->getZone());
-            const auto key  = std::make_pair(PChar->id, PMember->id);
+            const bool pending = followCheck && follow->pending.contains(PMember->id);
+            if (!baseCheck && !pending)
+            {
+                continue;
+            }
+            const bool hopelessOn = localOn || pending;
+            const bool away       = memberAway(PMember);
+            const auto key        = std::make_pair(PChar->id, PMember->id);
             if (!away)
             {
                 apartSince.erase(key);
@@ -6226,12 +6168,14 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
             }
             // S415 R16: a member standing in the camp or a meet zone is waiting there, and one on a ferry or airship
             // deck is riding: neither is "no progress" (the Timeout bound and the stuck rule still apply).
-            const bool waiting = apartWaiting(PMember, rec) || routeDeckWait(PMember->id);
+            const bool inWaitZone = apartWaiting(PMember, rec);
+            const bool waiting    = inWaitZone || routeDeckWait(PMember->id);
             const partylocal::ApartFacts facts{
                 std::chrono::duration_cast<std::chrono::milliseconds>(tick - it->second).count(),
                 std::chrono::duration_cast<std::chrono::milliseconds>(tick - seen.at).count(),
                 partylocal::walkTroubleCount(PMember->id, partyLocalMs(it->second)),
                 waiting,
+                leaderWalks && inWaitZone,
             };
             const auto drop = added ? partylocal::ApartDrop::Keep : partylocal::apartDrop(facts, hopelessOn);
             if (drop == partylocal::ApartDrop::Timeout)
@@ -6595,9 +6539,18 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
             // S415 R15 PARTY_LOCAL_FIRST: left with who's here.
             const auto size = static_cast<int>(PChar->PParty->members.size());
             ++partylocal::localStats().headOuts;
-            if (apart)
+            // S415 R17: every such head-out is followed up: members who never reach the camp are re-checked.
+            auto& mark           = leftWithApart[PChar->id];
+            mark.at              = tick;
+            mark.follow          = {};
+            mark.follow.partyId  = PChar->PParty->GetPartyID();
+            mark.follow.campZone = static_cast<uint16>(camp->zone);
+            for (const auto* PMember : PChar->PParty->members)
             {
-                leftWithApart[PChar->id] = tick; // S415 R16: keep checking the apart members
+                if (PMember != nullptr && PMember != PChar && PMember->objtype == TYPE_PC && isPoolChar(PMember->id))
+                {
+                    mark.follow.pending.insert(PMember->id);
+                }
             }
             ShowInfoFmt("bots: {}'s party heads out with {} of {} here ({} apart follow), camp in zone {} (avg {}, recruiting {} s)", PChar->getName(), here, size,
                         size - here, campZoneText(PChar, camp->zone), average, recruitingSec);
@@ -12196,6 +12149,7 @@ void kickFromParty(Bot& bot, PacketSystem& packets, const CCharEntity* PVictim)
     const auto& name = PVictim->getName();
     std::memcpy(kick->sName, name.data(), std::min(name.size(), sizeof(kick->sName)));
     send(bot, packets, *packet);
+    partylocal::forgetOrigin(bot.charId, PVictim->id); // S415 R17: the kicked member's invite origin ends
 }
 
 // Lowest level bot who is not the leader. On a tie, the one furthest down the member list, who joined last.
@@ -12273,8 +12227,22 @@ void prunePartyLocal(const timer::time_point tick)
 {
     std::erase_if(apartSince, [&](const auto& row) { return tick - row.second > std::chrono::hours(2); });
     std::erase_if(apartZone, [&](const auto& row) { return !apartSince.contains(row.first); });
-    std::erase_if(leftWithApart, [&](const auto& row) { return tick - row.second > std::chrono::hours(2); });
-    std::erase_if(meetSoloFights, [&](const auto& row) { return tick - row.second > std::chrono::minutes(30); });
+    // S415 R17: a follow-up mark ends with its party or when its leader no longer leads it.
+    std::erase_if(leftWithApart,
+                  [&](const auto& row)
+                  {
+                      if (tick - row.second.at > std::chrono::hours(2))
+                      {
+                          return true;
+                      }
+                      // Not loaded, zoning, or in the zone-in gap (no PParty yet): kept; the 2 h bound and endRecruit cover it.
+                      const auto* PLead = zoneutils::GetChar(row.first);
+                      if (PLead == nullptr || charZoning(PLead) || (PLead->PParty == nullptr && partyGapOpen(PLead->id)))
+                      {
+                          return false;
+                      }
+                      return PLead->PParty == nullptr || PLead->PParty->GetLeader() != PLead || PLead->PParty->GetPartyID() != row.second.follow.partyId;
+                  });
     partylocal::pruneLocalTables(partyLocalMs(tick));
 }
 
@@ -15397,6 +15365,7 @@ void endRecruit(const uint32 leaderId, const timer::time_point now)
     }();
     recruits.erase(leaderId);
     noteRecruitChanged();
+    endFollowUp(leaderId); // S415 R17: the party's follow-up mark ends with its recruit row
     departSoon.erase(leaderId);
     departRefused.erase(leaderId);
     releaseSoloSpot(leaderId);
@@ -15424,6 +15393,7 @@ void dropRecruit(const uint32 charId)
     }
     recruits.erase(charId);
     noteRecruitChanged();
+    endFollowUp(charId); // S415 R17: logout or handoff ends this leader's follow-up mark
     departSoon.erase(charId);
     departRefused.erase(charId);
     releaseSoloSpot(charId);
@@ -19914,23 +19884,14 @@ void notePartyFight(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const 
     {
         if (partyId != 0 && soloTargetDead(bot.partyFightMob))
         {
-            (void)partylocal::noteKill(tally, partyId, bot.partyFightMob, partyLocalMs(tick), bot.partyFightMeet);
+            (void)partylocal::noteKill(tally, partyId, bot.partyFightMob, partyLocalMs(tick));
         }
-        bot.partyFightMob  = 0;
-        bot.partyFightMeet = false;
+        bot.partyFightMob = 0;
     }
     if (mobId != 0)
     {
-        // S415 R16: a meet fight (taken while the party gathers) is not the party fighting; its kill has its own count.
-        if (bot.partyFightMob != mobId)
-        {
-            bot.partyFightMeet = bot.meetSoloMob == mobId;
-        }
         bot.partyFightMob = mobId;
-        if (!bot.partyFightMeet)
-        {
-            partylocal::noteEngaged(tally, partyId);
-        }
+        partylocal::noteEngaged(tally, partyId);
     }
 }
 
@@ -22855,39 +22816,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         return;
     }
 
-    // S415 R15 PARTY_LOCAL_FIRST: the mob a waiting member took near the meet. Kept while the party still gathers;
-    // once it heads out (or the switch is off) the member breaks off, unless the mob is already on the party.
-    if (bot.meetSoloMob != 0)
-    {
-        const bool waiting = holdGather && partyLocalFirstOn();
-        if (PTarget == nullptr || PTarget->id != bot.meetSoloMob || PTarget->isDead())
-        {
-            setMeetSolo(bot, 0, tick);
-        }
-        else if (!waiting)
-        {
-            const bool onParty = PTarget->GetBattleTarget() != nullptr && inParty(PChar, PTarget->GetBattleTarget());
-            if (!onParty)
-            {
-                ShowInfoFmt("bots: {} breaks off {}: the party heads out", bot.name, prettyName(PTarget->getName()));
-                if (bot.focusTarget == PTarget->id)
-                {
-                    bot.focusTarget = 0;
-                }
-                if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
-                {
-                    sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::AttackOff, PChar);
-                }
-                PTarget = nullptr;
-            }
-            setMeetSolo(bot, 0, tick);
-        }
-    }
-    const bool meetSolo = bot.meetSoloMob != 0 && PTarget != nullptr && PTarget->id == bot.meetSoloMob;
-
     // Filling the party: no hunting. Something that is actually on the party is still fought.
     // A subjob focus is not that fill. Clearing it let the hunt pick a different mob.
-    if (bot.helpMob == 0 && holdGather && PTarget != nullptr && !meetSolo && !(subjobFocus && PTarget->id == bot.focusTarget) &&
+    if (bot.helpMob == 0 && holdGather && PTarget != nullptr && !(subjobFocus && PTarget->id == bot.focusTarget) &&
         (PTarget->GetBattleTarget() == nullptr || !inParty(PChar, PTarget->GetBattleTarget())))
     {
         bot.focusTarget = 0;
@@ -23488,20 +23419,6 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     if (!company.player && !keyGather && holdGather && !(bot.haremBot && bot.withPlayer) && gathering != nullptr && PChar->getZone() == gathering->zone)
     {
-        // S415 R15 PARTY_LOCAL_FIRST: a member at a field meet fights a nearby easy mob while the party gathers.
-        if (partyLocalFirstOn() && PChar->PParty != nullptr && PTarget == nullptr && !bot.stay && bot.helpMob == 0 && !localLeavingSoon(PChar, tick))
-        {
-            if (auto* PMob = meetSoloTarget(bot, PChar, gathering->spot, tick))
-            {
-                bot.focusTarget = PMob->id;
-                setMeetSolo(bot, PMob->id, tick);
-                partylocal::noteMeetSolo(partylocal::partyFights());
-                ShowInfoFmt("bots: {} fights {} near the meet while the party gathers (lv {}, {}, {:.0f} yalms from the meet)", bot.name,
-                            prettyName(PMob->getName()), PMob->GetMLevel(), conLabel(charutils::CheckMob(PChar->GetMLevel(), PMob)),
-                            distance(gathering->spot, PMob->loc.p));
-                return;
-            }
-        }
         // The leader holds the spot they started at. Everyone else follows them there. Resting already returned above.
         if (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar)
         {

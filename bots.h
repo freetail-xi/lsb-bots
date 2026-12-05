@@ -1842,8 +1842,7 @@ inline auto recruitNearOn() -> bool
 // 10 minutes or whose road to the party only crosses a penalised zone line (North Gustaberg lowland toward
 // Konschtat too). Three members together head out (full at once, short after two minutes) and the apart ones
 // follow to the camp. An apart member with two stuck walks, or no zone change in five minutes, is dropped
-// ("can't reach"). Members waiting at a field meet fight Easy Prey / Decent Challenge mobs within 60 yalms.
-// Off: the recruit, head-out and kick rules of 1bb8d68.
+// ("can't reach"). Off: the recruit, head-out and kick rules of 1bb8d68.
 inline auto partyLocalFirstOn() -> bool
 {
     struct Tag;
@@ -2656,9 +2655,7 @@ struct Bot
     uint8                       soloCasts{};
     uint32                      soloAdd{};       // one add already logged for this fight
     timer::time_point           soloAt{};
-    uint32                      meetSoloMob{};   // PARTY_LOCAL_FIRST: the mob this member took while the party waits at the meet
     uint32                      partyFightMob{}; // the mob this partied bot is fighting (the party fight counter's kill check)
-    bool                        partyFightMeet{}; // S415 R16: partyFightMob is a meet fight (its kill is a meet kill, not a party kill)
     bool                        loginNoted{};    // this login is already a diary line
     bool                        loginPrepare{};  // the first gear prepare is still owed. A tick runs only a few of these
     bool                        loginSort{};     // the first inventory sort is still owed. Same budget, separate from later sorts

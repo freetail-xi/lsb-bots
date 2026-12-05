@@ -114,8 +114,7 @@ xi.settings.bots =
     -- Three members in the leader's zone head out (a full party at once, a short one after 2 minutes of recruiting);
     -- the apart members follow to the camp. An apart member stuck twice, or with no zone change for 5 minutes, is
     -- dropped ("can't reach") and its seat refilled locally; the 15-minute "never reached" kick stays the limit.
-    -- Members waiting at a field meet fight Easy Prey / Decent Challenge mobs within 60 yalms of it until the party
-    -- heads out. false keeps the 1bb8d68 rules. The test server turns this on in its own bots.lua.
+    -- false keeps the 1bb8d68 rules. The test server turns this on in its own bots.lua.
     PARTY_LOCAL_FIRST     = false,
     -- A full bot-led party (the leader is a bot) makes one bot leave so a real player in the XP band can join.
     -- The player asks in a tell, or in /say or /party within 30 yalms, or stands within 40 with Seek Party on.
