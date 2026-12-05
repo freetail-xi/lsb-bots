@@ -387,6 +387,12 @@ struct Walk
     timer::time_point       deckSince{}; // when deckZone was first set
     bool                    deckGaveUp{}; // the voyage cap elapsed; the old fallback may run
     bool                    meetServed{}; // this party search has had a plan slot; read by the "meet waiting:" line only
+    // S415 R7: the planner's FIFO (bot_path_share.h planFirstOrder). planSince: when this walk's search first asked
+    // for a plan slot (zero: no search waiting or in progress); kept until the search finishes, so a plan in progress
+    // keeps its place. planSlices: slices this search has had (0: not started; > 0: continuing, bot_path_share.h
+    // PlanWindow::room).
+    timer::time_point       planSince{};
+    uint16                  planSlices{};
     std::size_t             dismountHop{static_cast<std::size_t>(-1)};
     timer::time_point       dismountAt{};
 };
@@ -435,6 +441,10 @@ pathshare::FarSlice               gFarSlice;
 uint64                            gWaitedTick{};
 std::set<uint32>                  gWaitedBots;
 int64                             gMinuteWaited{};
+// S415 R7: plans started (first slice), finished (any end but Pending) and slices run this minute.
+int64                             gMinuteStarted{};
+int64                             gMinuteFinished{};
+int64                             gMinuteSlices{};
 
 auto tickKey(const timer::time_point tick) -> uint64
 {
@@ -796,11 +806,12 @@ auto rideLeft(const CCharEntity* PChar) -> float
 
 // required: a real player's follow. The shared path budget must not keep that search from ever starting.
 // The 8-plan / 2 ms cap still applies.
-auto takePlanSlot(const timer::time_point tick, const bool required = false) -> bool
+auto takePlanSlot(const timer::time_point tick, const bool required = false, const bool continuing = false) -> bool
 {
     // S415 R5: the 2 ms is the planner's own search time this tick (gPlanWindow), so another bot's think between
     // two plans (a far zone-line search above all) no longer closes it.
-    if (!gPlanWindow.room(tickKey(tick), static_cast<int>(movePlansPerTick()), planLimitNs()))
+    // S415 R7: a plan in progress (continuing) is not one of the MOVE_PLANS_PER_TICK new plans; only the 2 ms bounds it.
+    if (!gPlanWindow.room(tickKey(tick), static_cast<int>(movePlansPerTick()), planLimitNs(), continuing))
     {
         return false;
     }
@@ -819,7 +830,10 @@ auto takePlanSlot(const timer::time_point tick, const bool required = false) -> 
         }
         requiredTick = tick;
     }
-    ++gPlanWindow.plans;
+    if (!continuing)
+    {
+        ++gPlanWindow.plans;
+    }
     return true;
 }
 
@@ -930,6 +944,7 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
 void beginSearch(Walk& walk, CCharEntity* PChar)
 {
     walk.meetServed  = false;
+    walk.planSlices  = 0; // S415 R7: a new search starts as a new plan (planSince is kept: the wait goes on)
     walk.serviceOver = false;
     auto search    = std::make_unique<Search>();
     search->start  = static_cast<uint16>(PChar->getZone());
@@ -1311,6 +1326,19 @@ auto thinkCadenceMs() -> int64
     return static_cast<int64>(awayThinkEvery()) * 400;
 }
 
+// S415 R7: a walk waits for the planner (or holds an unfinished plan) and is still driven: its caller asked within
+// max(10 s, three think intervals). A walk nobody drives any more is not a waiter.
+auto planWaiting(const Walk& walk) -> bool
+{
+    return walk.used && walk.planSince != timer::time_point{} && (walk.search != nullptr || walk.hops.empty());
+}
+
+auto planLive(const Walk& walk, const timer::time_point now) -> bool
+{
+    const auto live = std::max<int64>(10000, thinkCadenceMs() * 3);
+    return planWaiting(walk) && now - walk.routeTick <= std::chrono::milliseconds(live);
+}
+
 auto warpKind(const HopKind kind) -> bool
 {
     return kind == HopKind::Home || kind == HopKind::Guide || kind == HopKind::Spell;
@@ -1397,17 +1425,28 @@ auto pairedArrival(const CCharEntity* PChar, const Edge& out) -> bool
     return arrived != nullptr && pairedDoor(*arrived, out);
 }
 
-auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> PlanResult
+auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> PlanResult
 {
     if (!walk.search)
     {
         return PlanResult::None;
     }
-    const bool required = realFollow(walk);
-    if (!takePlanSlot(tick, required))
+    const bool required   = realFollow(walk);
+    const bool continuing = walk.planSlices > 0;
+    if (!takePlanSlot(tick, required, continuing))
     {
         notePlannerWait(PChar != nullptr ? PChar->id : 0, tick);
         return PlanResult::Pending;
+    }
+    // S415 R7: minute counts; a first slice starts a plan.
+    ++gMinuteSlices;
+    if (!continuing)
+    {
+        ++gMinuteStarted;
+    }
+    if (walk.planSlices < std::numeric_limits<uint16>::max())
+    {
+        ++walk.planSlices;
     }
     // Only the meet's "search queue" / "route search" wait line reads this. The slot is unchanged.
     walk.meetServed = true;
@@ -1733,6 +1772,27 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
         return none ? PlanResult::None : PlanResult::Over;
     }
     return PlanResult::Pending;
+}
+
+// S415 R7: one plan slice with the FIFO bookkeeping. planSince is stamped by the first ask and cleared when the search
+// ends (any result but Pending), so the module's order (routePlanWaiters) puts a waiting or unfinished plan first.
+auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> PlanResult
+{
+    if (!walk.search)
+    {
+        return PlanResult::None;
+    }
+    if (walk.planSince == timer::time_point{})
+    {
+        walk.planSince = tick;
+    }
+    const auto result = resumeSearch(walk, PChar, tick);
+    if (result != PlanResult::Pending)
+    {
+        walk.planSince = {};
+        ++gMinuteFinished;
+    }
+    return result;
 }
 
 auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> RouteMove;
@@ -7574,11 +7634,45 @@ auto takePathShareMinute() -> PathShareMinute
     out.farDeferred   = far.deferred;
     out.farWaiting    = static_cast<int64>(gFarSlice.waiting());
     // The meet's "search queue": a party walk whose search has never had a plan slot.
+    // S415 R7: plans in progress (a slice run, not finished) and the oldest live wait for the planner.
+    const auto now = timer::now();
     for (const auto& [id, walk] : gWalks)
     {
         if (walk.used && walk.search != nullptr && !walk.meetServed && walk.tripWhat == "party")
         {
             ++out.meetQueue;
+        }
+        if (!planLive(walk, now))
+        {
+            continue;
+        }
+        if (walk.search != nullptr && walk.planSlices > 0)
+        {
+            ++out.plansInProgress;
+        }
+        else
+        {
+            ++out.plansQueued;
+        }
+        out.oldestWaitSec = std::max<int64>(out.oldestWaitSec, std::chrono::duration_cast<std::chrono::seconds>(now - walk.planSince).count());
+    }
+    out.plansStarted  = gMinuteStarted;
+    out.plansFinished = gMinuteFinished;
+    out.planSlices    = gMinuteSlices;
+    gMinuteStarted    = 0;
+    gMinuteFinished   = 0;
+    gMinuteSlices     = 0;
+    return out;
+}
+
+auto routePlanWaiters(const timer::time_point now) -> std::vector<std::pair<uint32, int64>>
+{
+    std::vector<std::pair<uint32, int64>> out;
+    for (const auto& [id, walk] : gWalks)
+    {
+        if (planLive(walk, now))
+        {
+            out.emplace_back(id, static_cast<int64>(std::chrono::duration_cast<std::chrono::milliseconds>(walk.planSince.time_since_epoch()).count()));
         }
     }
     return out;
@@ -8038,9 +8132,14 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 gFallback.erase(PChar->id);
             }
         }
-        walk      = Walk{};
-        walk.used = true;
-        walk.goal = goal;
+        // S415 R7: a new goal is a new search, but a bot that was already waiting for the planner keeps its place in
+        // the FIFO (a party or follow goal that moves must not send it to the back each time).
+        const auto waitedSince = walk.used && planLive(walk, tick) ? walk.planSince : timer::time_point{};
+        walk           = Walk{};
+        walk.id        = PChar->id; // S415 R7: Walk{} cleared it, and resetHop's far-slice leave needs it
+        walk.used      = true;
+        walk.goal      = goal;
+        walk.planSince = waitedSince;
     }
     // The caller's spot is in the new zone. Keeping the old goal must not store those coordinates.
     if (spotSet(goalAt) && !keptGoal)
@@ -8193,6 +8292,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             if (!planRoom(tick, realFollow(walk)))
             {
                 notePlannerWait(PChar->id, tick);
+                // S415 R7: the wait for a plan slot starts here (FIFO order), not at the first slice.
+                if (walk.planSince == timer::time_point{})
+                {
+                    walk.planSince = tick;
+                }
                 stand(PChar);
                 return RouteMove::Moving;
             }

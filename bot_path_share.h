@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
+#include <vector>
 
 namespace bots::pathshare
 {
@@ -260,8 +261,12 @@ struct PlanWindow
     int           plans{};
     std::int64_t  spentNs{};
 
-    // A new tick resets the window. True: a search may start (the caller then counts the plan).
-    auto room(const std::uint64_t tick, const int maxPlans, const std::int64_t limitNs) -> bool
+    // A new tick resets the window. True: a search slice may run (the caller then counts a new plan).
+    // S415 R7: continuing: the search already had a slice (a plan in progress). It keeps its slot until done: only
+    // the planner's own time (limitNs) bounds it, not the MOVE_PLANS_PER_TICK count of plans started this tick.
+    // Before R7 every slice of an unfinished search took one of the 8 "plans", so 8 slices of 48 zones were the
+    // whole tick's capacity (the 2 ms was rarely reached) and a half-done plan competed with every new one.
+    auto room(const std::uint64_t tick, const int maxPlans, const std::int64_t limitNs, const bool continuing = false) -> bool
     {
         if (tick != tickId)
         {
@@ -269,7 +274,11 @@ struct PlanWindow
             plans   = 0;
             spentNs = 0;
         }
-        return plans < maxPlans && spentNs < limitNs;
+        if (spentNs >= limitNs)
+        {
+            return false;
+        }
+        return continuing || plans < maxPlans;
     }
 
     // A search slice in progress: openNs is its own time so far.
@@ -278,6 +287,31 @@ struct PlanWindow
         return spentNs + openNs >= limitNs;
     }
 };
+
+// S415 R7: FIFO for the route planner. A bot whose route search waits for a plan slot, or holds a plan that is not
+// finished, thinks before the other away bots, oldest wait first (sinceMs: when this search first asked; ties by
+// bot id). The planner's slots go to the first bots that ask in a tick, so this order is the slot order: a bot that
+// waited goes first next tick and a plan in progress keeps its turn until it is done. A waiter that does not think
+// this tick (AWAY_THINK_EVERY, a fight) simply leaves its turn to the next one, so no slot is held empty.
+struct PlanWaiter
+{
+    std::size_t   index{};   // the caller's index (online_)
+    std::int64_t  sinceMs{}; // when the search first asked for a slot
+    std::uint32_t id{};      // the bot, for a stable tie break
+};
+
+inline auto planFirstOrder(std::vector<PlanWaiter> waiters) -> std::vector<std::size_t>
+{
+    std::sort(waiters.begin(), waiters.end(), [](const PlanWaiter& a, const PlanWaiter& b)
+              { return a.sinceMs != b.sinceMs ? a.sinceMs < b.sinceMs : a.id < b.id; });
+    std::vector<std::size_t> out;
+    out.reserve(waiters.size());
+    for (const auto& one : waiters)
+    {
+        out.push_back(one.index);
+    }
+    return out;
+}
 
 // Where this tick's walk over the away bots starts (bot_module.cpp). The bots in a real player's zone still go first;
 // the rest used to run in login order every tick, so the same early bots spent the shared budget and the plan slots

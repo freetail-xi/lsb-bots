@@ -1420,8 +1420,10 @@ class BotModule : public CPPModule
                     // S415 R5: how the route planner, the far zone-line slice and the meet's search queue fared.
                     {
                         const auto share = bots::takePathShareMinute();
-                        ShowInfoFmt("bots: path budget: planner waited {}, far searches {} (deferred {}, waiting {}), meet queue {}", share.plannerWaited,
-                                    share.farRun, share.farDeferred, share.farWaiting, share.meetQueue);
+                        ShowInfoFmt("bots: path budget: planner waited {}, far searches {} (deferred {}, waiting {}), meet queue {}, plans started {}, "
+                                    "finished {}, slices {}, in progress {}, queued {}, oldest waiter {}s",
+                                    share.plannerWaited, share.farRun, share.farDeferred, share.farWaiting, share.meetQueue, share.plansStarted,
+                                    share.plansFinished, share.planSlices, share.plansInProgress, share.plansQueued, share.oldestWaitSec);
                     }
                     bots::reportPrepareRuns();
                     bots::townMinuteLine();
@@ -1871,13 +1873,47 @@ class BotModule : public CPPModule
         // S415 R5: the rest start at a point that moves every tick (bot_path_share.h rotatedStart). In login order every
         // tick, the same early bots took the plan slots and the shared budget first, and a late login's route plan
         // ("search queue", a presence walk) could wait behind them for good.
+        // S415 R7: before them, the bots whose route search waits for a plan slot or holds an unfinished plan, oldest
+        // wait first (bot_path_share.h planFirstOrder). The plan slots go to the first bots that ask in a tick, so this
+        // is the planner's FIFO: a bot that waited goes first next tick, and a plan in progress keeps its turn until it
+        // is done instead of losing it when the rotation moves past it.
         {
             const std::size_t count = online_.size();
+            std::vector<uint8> placed(count, 0);
+            {
+                const auto waiting = bots::routePlanWaiters(now);
+                std::unordered_map<uint32, int64> since;
+                since.reserve(waiting.size());
+                for (const auto& [id, at] : waiting)
+                {
+                    since.emplace(id, at);
+                }
+                std::vector<bots::pathshare::PlanWaiter> waiters;
+                if (!since.empty())
+                {
+                    for (std::size_t i = 0; i < count; ++i)
+                    {
+                        if (pathFirst && inPlayerZone(online_[i]))
+                        {
+                            continue;
+                        }
+                        if (const auto it = since.find(online_[i].charId); it != since.end())
+                        {
+                            waiters.push_back(bots::pathshare::PlanWaiter{ i, it->second, online_[i].charId });
+                        }
+                    }
+                }
+                for (const auto i : bots::pathshare::planFirstOrder(std::move(waiters)))
+                {
+                    placed[i] = 1;
+                    botOrder.push_back(i);
+                }
+            }
             const std::size_t start = bots::pathshare::rotatedStart(count, orderTurn_++);
             for (std::size_t k = 0; k < count; ++k)
             {
                 const std::size_t i = (start + k) % count;
-                if (!pathFirst || !inPlayerZone(online_[i]))
+                if (placed[i] == 0 && (!pathFirst || !inPlayerZone(online_[i])))
                 {
                     botOrder.push_back(i);
                 }

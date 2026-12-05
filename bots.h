@@ -3771,8 +3771,19 @@ struct PathShareMinute
     int64 farDeferred{};
     int64 farWaiting{};
     int64 meetQueue{};
+    // S415 R7: plans started (first slice) / finished this minute, slices run this minute; right now: plans in
+    // progress, searches still waiting for their first slice, and the oldest live wait (seconds).
+    int64 plansStarted{};
+    int64 plansFinished{};
+    int64 planSlices{};
+    int64 plansInProgress{};
+    int64 plansQueued{};
+    int64 oldestWaitSec{};
 };
 auto takePathShareMinute() -> PathShareMinute;
+// S415 R7: bots whose route search waits for a plan slot or is not finished, with when it first asked (ms since the
+// clock's epoch). bot_module.cpp lets them think first, oldest first (bot_path_share.h planFirstOrder).
+auto routePlanWaiters(timer::time_point now) -> std::vector<std::pair<uint32, int64>>;
 
 // bot_trade.cpp — fishing and crafting trips. FISH_CHANCE and CRAFT_CHANCE are percent; 0 is off.
 void loadTradeData();

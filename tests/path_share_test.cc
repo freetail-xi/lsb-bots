@@ -272,6 +272,125 @@ void rotated()
     check(inRange, "start always inside the list");
 }
 
+// S415 R7: a plan in progress keeps its slot (not one of the 8 new plans); only the planner's time bounds it.
+void planWindowKeep()
+{
+    PlanWindow window;
+    const std::int64_t limit = 2000000;
+    check(window.room(1, 8, limit, false), "new plan: room");
+    window.plans = 8;
+    check(!window.room(1, 8, limit, false), "8 new plans this tick: no 9th start");
+    check(window.room(1, 8, limit, true), "a plan in progress still runs past 8 starts");
+    window.spentNs = 2000000;
+    check(!window.room(1, 8, limit, true), "...but not past the 2 ms");
+    check(window.room(2, 8, limit, true) && window.plans == 0 && window.spentNs == 0, "next tick resets both");
+}
+
+// S415 R7: the planner FIFO order: oldest wait first, ties by bot id, every waiter once.
+void planFifo()
+{
+    const auto order = planFirstOrder({ { 5, 3000, 50 }, { 2, 1000, 20 }, { 9, 1000, 10 }, { 4, 2000, 40 } });
+    check(order == std::vector<std::size_t>{ 9, 2, 4, 5 }, "oldest first, ties by id");
+    check(planFirstOrder({}).empty(), "no waiters");
+}
+
+// S415 R7: a tick model. 40 bots each want a 13-slice zone search, think in a fixed rotating order, 8 new plans per
+// tick, a slice costs 0.1 ms of a 2 ms window. Old rule (R5/R6): every slice takes one of the 8 plans and the rotated
+// order decides who asks first. New rule (R7): waiters think first, oldest first, and a plan in progress does not use
+// one of the 8. Under the new rule the first plan finishes in about 13 ticks and they finish in arrival order.
+void planFifoModel()
+{
+    struct Bot
+    {
+        int           left{ 13 };
+        int           slices{};
+        std::int64_t  since{};
+        std::int64_t  doneTick{ -1 };
+    };
+    const auto run = [](const bool r7, std::int64_t& firstDone, int& doneBy60, bool& inOrder)
+    {
+        std::vector<Bot> bots(40);
+        for (std::size_t i = 0; i < bots.size(); ++i)
+        {
+            bots[i].since = static_cast<std::int64_t>(i); // bot i asked at tick i/... (arrival order = index)
+        }
+        PlanWindow window;
+        for (std::uint64_t tick = 1; tick <= 200; ++tick)
+        {
+            std::vector<std::size_t> order;
+            if (r7)
+            {
+                std::vector<PlanWaiter> waiters;
+                for (std::size_t i = 0; i < bots.size(); ++i)
+                {
+                    if (bots[i].left > 0)
+                    {
+                        waiters.push_back(PlanWaiter{ i, bots[i].since, static_cast<std::uint32_t>(i) });
+                    }
+                }
+                order = planFirstOrder(waiters);
+            }
+            else
+            {
+                const auto start = rotatedStart(bots.size(), tick);
+                for (std::size_t k = 0; k < bots.size(); ++k)
+                {
+                    order.push_back((start + k) % bots.size());
+                }
+            }
+            for (const auto i : order)
+            {
+                auto& bot = bots[i];
+                if (bot.left <= 0)
+                {
+                    continue;
+                }
+                const bool continuing = r7 && bot.slices > 0;
+                if (!window.room(tick, 8, 2000000, continuing))
+                {
+                    continue;
+                }
+                if (!continuing)
+                {
+                    ++window.plans;
+                }
+                window.spentNs += 100000;
+                ++bot.slices;
+                if (--bot.left == 0)
+                {
+                    bot.doneTick = static_cast<std::int64_t>(tick);
+                }
+            }
+        }
+        firstDone = -1;
+        doneBy60  = 0;
+        inOrder   = true;
+        std::int64_t last = 0;
+        for (const auto& bot : bots)
+        {
+            if (bot.doneTick > 0 && (firstDone < 0 || bot.doneTick < firstDone))
+            {
+                firstDone = bot.doneTick;
+            }
+            doneBy60 += bot.doneTick > 0 && bot.doneTick <= 60 ? 1 : 0;
+            inOrder = inOrder && bot.doneTick >= last;
+            last    = bot.doneTick;
+        }
+    };
+    std::int64_t oldFirst = 0;
+    std::int64_t newFirst = 0;
+    int          oldBy60  = 0;
+    int          newBy60  = 0;
+    bool         oldOrder = false;
+    bool         newOrder = false;
+    run(false, oldFirst, oldBy60, oldOrder);
+    run(true, newFirst, newBy60, newOrder);
+    check(newFirst <= 13, "R7: the oldest plan finishes in 13 ticks", std::to_string(newFirst));
+    check(newOrder, "R7: plans finish in arrival order");
+    check(newBy60 > oldBy60, "R7 finishes more plans in 60 ticks than the R5/R6 rule",
+          std::to_string(newBy60) + " vs " + std::to_string(oldBy60) + " (old first done at tick " + std::to_string(oldFirst) + ")");
+}
+
 int main()
 {
     farSliceCaps();
@@ -283,6 +402,9 @@ int main()
     farSliceThreeSearchPlan();
     farSliceLeaveHead();
     planWindow();
+    planWindowKeep();
+    planFifo();
+    planFifoModel();
     rotated();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
