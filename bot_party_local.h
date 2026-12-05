@@ -18,8 +18,10 @@
 // apartCheckRuns (the apart check keeps running after a head-out), pruneLocalTables (age bound, once a minute).
 // R17: the meet fight (R15 item 4) is removed. Unlisted far members (mid zone-in) hold their far seat
 // (unlistedFarRows); invite origins end on decline, leave, disband and kick (forgetOrigins*); the drop hold is per
-// member, any leader; FollowUp: after a short who's-here head-out, only members who never reached the camp are
-// judged; a member waiting in a local zone is not timed out while its leader is the one still walking.
+// member, any leader; a member waiting in a local zone is not timed out while its leader is the one still walking.
+// R18: the follow-up marks are gone. With the switch on a short party runs the apart check every tick (apartOnly);
+// an unlisted member is judged by its party row (unlistedHolds), and the apart clocks follow a leader change
+// (carryApartRow). The leaderWalks exemption is bounded (kLeaderWalksCapMs).
 
 #include <algorithm>
 #include <cstdint>
@@ -110,8 +112,8 @@ inline auto memberFar(const std::uint32_t leaderId, const std::uint32_t memberId
 }
 
 // R17 (1): this leader's far rows whose member is not in the party's member list. A member crossing a zone line has
-// no slot there (PopMember) but still holds the party; the caller counts each one that still does (party row or
-// zoning) as a far member.
+// no slot there (PopMember) but still holds the party; the caller counts each one that still does as a far member
+// (R18: its party row carries this party's id, unlistedHolds).
 inline auto unlistedFarRows(const std::uint32_t leaderId, const std::set<std::uint32_t>& listed) -> std::vector<std::uint32_t>
 {
     std::vector<std::uint32_t> out;
@@ -262,58 +264,96 @@ inline auto ngOffTerrace(const float y) -> bool
 
 // ---- 2. Head out with who's here ----
 
-// R16 (3): startHeadOut reaches its apart check (Timeout and the hopeless rules) when it would head out, when a
-// party still forming has a member apart, or when the party headed out with who's here and a member who has not
-// reached the camp yet is apart (R17: FollowUp below). Without the last, a short party at camp never re-checked them.
+// R16 (3): startHeadOut reaches its apart check (Timeout and the hopeless rules) when it would head out, or when a
+// party still forming has a member apart. R18 (1): and, with PARTY_LOCAL_FIRST, whenever a party with a recruit row is
+// short (forming, camped or heading out) and a listed member is apart, every tick (past the head-out throttle and the
+// busy test). This replaces R16's leftWithApart mark and R17's FollowUp mark, which could end (leader change) or lose
+// a member (unlisted while zoning) and leave the seat held.
 struct ApartGate
 {
     bool full{};
     bool depart{};
     bool localGo{};
     bool localForming{}; // PARTY_LOCAL_FIRST on and the party still forming
-    bool followUp{};     // PARTY_LOCAL_FIRST on, a FollowUp mark live and one of its pending members apart
+    bool localShort{};   // R18: PARTY_LOCAL_FIRST on, a recruit row (not a farm) and the party not full
     bool apart{};
 };
 
 inline auto apartCheckRuns(const ApartGate& g) -> bool
 {
-    return g.full || g.depart || g.localGo || ((g.localForming || g.followUp) && g.apart);
+    return g.full || g.depart || g.localGo || ((g.localForming || g.localShort) && g.apart);
 }
 
-// R17 (2, 7): every short who's-here head-out (and a full one with members apart) marks the leader. pending: the
-// members at the head-out (leader left out); each leaves the set once seen in the camp zone, or once it is no longer
-// a member. Only pending members are judged by the follow-up check, so a member who reached the camp and later went
-// off (died and homepointed, say) is not. The mark ends with the party (another party id), on a leader change, or
-// when nobody is pending. It is inactive while the party is full (the full party's own check runs then).
-struct FollowUp
+// R18 (1): only the apart check runs this tick (no head-out): a short party with a member apart that has no head-out
+// due now (throttled, or no localGo to leave on).
+inline auto apartOnly(const ApartGate& g, const bool throttled) -> bool
 {
-    std::uint32_t           partyId{};
-    std::uint16_t           campZone{};
-    std::set<std::uint32_t> pending;
-};
+    return g.localShort && g.apart && (throttled || !g.localGo);
+}
 
-struct FollowMember
+// R18 (1, 4): a member missing from the party's member list (PopMember while it crosses a zone line) still holds the
+// party when its accounts_parties row carries this party's id and it is not listed in another party. Zoning alone is
+// not enough (it may be zoning out of a party it already left).
+inline auto unlistedHolds(const bool listedElsewhere, const std::uint32_t rowPartyId, const std::uint32_t partyId) -> bool
 {
-    std::uint32_t id{};
-    std::uint16_t zone{}; // 0 while zoning
-};
+    return !listedElsewhere && partyId != 0 && rowPartyId == partyId;
+}
 
-// Drops arrived and departed members. False: the mark is over (another party, or nobody left pending).
-inline auto followUpkeep(FollowUp& mark, const std::uint32_t partyId, const std::vector<FollowMember>& members) -> bool
+// R18 (2): CParty::SetLeader renumbers the party to the new leader's id, so the apart tables keyed (leader, member)
+// would restart every clock on a leader change. A member of this leader's party with no row of its own takes the
+// earliest row another leader holds for it. A row of a leader that still leads a party of its own is stale (the member
+// changed parties) and is dropped instead. Every other leader's row of the member ends. Returns the leader the row came
+// from (0: nothing carried).
+template <typename T, typename StillLeads>
+auto carryApartRow(std::map<PairKey, T>& rows, const std::uint32_t leaderId, const std::uint32_t memberId, StillLeads&& stillLeads) -> std::uint32_t
 {
-    if (partyId == 0 || partyId != mark.partyId)
+    if (rows.contains({ leaderId, memberId }))
     {
-        return false;
+        return 0;
     }
-    std::erase_if(mark.pending,
-                  [&](const std::uint32_t id)
-                  {
-                      const auto it = std::ranges::find_if(members, [&](const FollowMember& m) { return m.id == id; });
-                      return it == members.end() || (it->zone != 0 && it->zone == mark.campZone);
-                  });
-    return !mark.pending.empty();
+    std::uint32_t from = 0;
+    for (auto it = rows.begin(); it != rows.end();)
+    {
+        if (it->first.second != memberId || it->first.first == leaderId)
+        {
+            ++it;
+            continue;
+        }
+        if (stillLeads(it->first.first))
+        {
+            it = rows.erase(it);
+            continue;
+        }
+        if (from == 0 || it->second < rows.at({ from, memberId }))
+        {
+            from = it->first.first;
+        }
+        ++it;
+    }
+    if (from == 0)
+    {
+        return 0;
+    }
+    auto node  = rows.extract({ from, memberId });
+    node.key() = { leaderId, memberId };
+    std::erase_if(rows, [&](const auto& row) { return row.first.second == memberId && row.first.first != leaderId; });
+    rows.insert(std::move(node));
+    return from;
 }
 
+// The companion table (apartZone) follows the row carryApartRow moved: from -> leaderId, every other leader's row of
+// the member ends.
+template <typename T>
+void moveApartRow(std::map<PairKey, T>& rows, const std::uint32_t from, const std::uint32_t leaderId, const std::uint32_t memberId)
+{
+    auto node = rows.extract({ from, memberId });
+    std::erase_if(rows, [&](const auto& row) { return row.first.second == memberId && row.first.first != leaderId; });
+    if (!node.empty() && !rows.contains({ leaderId, memberId }))
+    {
+        node.key() = { leaderId, memberId };
+        rows.insert(std::move(node));
+    }
+}
 
 inline constexpr int          kHereToGo     = 3;
 inline constexpr std::int64_t kShortWaitSec = 120; // a short party recruits this long before it leaves with who's here
@@ -361,6 +401,10 @@ struct ApartFacts
                                 // leader is outside all of them: the leader is the one still walking
 };
 
+// R18 (3): the leaderWalks exemption holds for this long from when the member went apart; after it the Timeout (and
+// the other rules) apply as for anyone.
+inline constexpr std::int64_t kLeaderWalksCapMs = 2 * kApartKickMs;
+
 // R16 (2): the progress clock restarts on a zone change, or when a member on a route (hops in hand) moved
 // kProgressMoveYalms since the last sample.
 inline auto apartProgress(const bool zoneChanged, const bool stepping, const float movedYalms) -> bool
@@ -371,8 +415,9 @@ inline auto apartProgress(const bool zoneChanged, const bool stepping, const flo
 inline auto apartDrop(const ApartFacts& facts, const bool localFirst) -> ApartDrop
 {
     // R17 (5): members waiting where the party meets are not timed out (nor "no progress") while the leader walks
-    // there. A stuck walk still drops them. The caller sets leaderWalks only with the switch on.
-    if (facts.leaderWalks)
+    // there. A stuck walk still drops them. The caller sets leaderWalks only with the switch on. R18 (3): at most
+    // kLeaderWalksCapMs, then the rules below (Timeout first).
+    if (facts.leaderWalks && facts.apartMs < kLeaderWalksCapMs)
     {
         return localFirst && facts.incidents >= kStuckIncidents ? ApartDrop::Stuck : ApartDrop::Keep;
     }

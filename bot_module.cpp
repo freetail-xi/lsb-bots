@@ -3734,17 +3734,14 @@ class BotModule : public CPPModule
                         ++farMembers;
                     }
                 }
-                // S415 R17: a far member crossing a zone line has no slot in members (PopMember) but still holds the party:
-                // zoning, or its accounts_parties row is this party's (groupedWith). One in another party, or with no row
-                // (an invite not answered yet, or gone), is not counted.
+                // S415 R17: a far member crossing a zone line has no slot in members (PopMember) but still holds the party.
+                // S415 R18 (4): only when its accounts_parties row carries this party's id (zoning alone is not enough).
+                // One listed in another party, or with no row (an invite not answered yet, or gone), is not counted.
                 for (const auto memberId : bots::partylocal::unlistedFarRows(PChar->id, listed))
                 {
-                    const auto* PWho = zoneutils::GetChar(memberId);
-                    if (PWho != nullptr && PWho->PParty != nullptr)
-                    {
-                        continue; // listed in another party
-                    }
-                    if ((PWho != nullptr && bots::charZoning(PWho)) || (bots::partyRowRecent(memberId) && bots::groupedWith(PChar, memberId)))
+                    const auto* PWho            = zoneutils::GetChar(memberId);
+                    const bool  listedElsewhere = PWho != nullptr && PWho->PParty != nullptr;
+                    if (bots::partylocal::unlistedHolds(listedElsewhere, bots::partyRowIdRecent(memberId), PChar->PParty->GetPartyID()))
                     {
                         ++farMembers;
                     }

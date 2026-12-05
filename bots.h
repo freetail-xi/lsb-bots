@@ -4300,6 +4300,7 @@ auto partyRow(uint32 charId) -> bool;
 // A zone-in clears PParty before that row is loaded again. The idle home walk
 // must not treat that gap as free, and it must not SELECT on every later tick.
 auto partyRowRecent(uint32 charId) -> bool;
+auto partyRowIdRecent(uint32 charId) -> uint32; // S415 R18: accounts_parties.partyid (0: no row), cached as partyRowRecent
 // The row has PARTY_LEADER, and partyid == allianceid when the character is in an alliance.
 auto partyRowLeads(uint32 charId) -> bool;
 // enterZone just loaded this character. PParty can stay null until ReloadParty.

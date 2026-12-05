@@ -2,6 +2,8 @@
 // hopeless-member drop and the party fight counter. S415 R16: drop holds, invite origins, the apart check gate,
 // progress while waiting, the 30 s trouble merge, pruning. S415 R17: meet fight removed; unlisted far members, the
 // follow-up mark, per-member drop hold, local stall skip, leader-walks exemption, at-cap counting, origin lifetime.
+// S415 R18: follow-up mark replaced by the short-party gate (apartOnly), unlisted members by party row
+// (unlistedHolds, incl. an unlisted zoning member's clock), clocks carried on a leader change, leaderWalks bounded.
 // Not part of the xi_map build. From the repo root:
 //   g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/party_local_test.cc -o /tmp/party_local_test && /tmp/party_local_test
 
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <iostream>
+#include <map>
 #include <set>
 #include <utility>
 #include <vector>
@@ -134,7 +137,7 @@ auto main() -> int
     check(apartDrop({ 8 * kMin, 8 * kMin, 0, false }, true) == ApartDrop::NoProgress, "a far zone with no progress still drops");
     // R17 (5): members waiting at the meet while the leader is the one walking there.
     check(apartDrop({ 16 * kMin, 16 * kMin, 0, true, true }, true) == ApartDrop::Keep, "leader still walking: a waiting member is not timed out");
-    check(apartDrop({ 30 * kMin, 30 * kMin, 1, true, true }, true) == ApartDrop::Keep, "nor dropped for no progress");
+    check(apartDrop({ 25 * kMin, 25 * kMin, 1, true, true }, true) == ApartDrop::Keep, "nor dropped for no progress (within the R18 bound)");
     check(apartDrop({ 2 * kMin, 2 * kMin, 2, true, true }, true) == ApartDrop::Stuck, "two stuck walks still drop it");
     check(apartDrop({ 16 * kMin, 16 * kMin, 0, true, false }, true) == ApartDrop::Timeout, "leader at the meet or camp: Timeout as before");
     check(apartProgress(true, false, 0.0f), "a zone change is progress");
@@ -142,34 +145,82 @@ auto main() -> int
     check(!apartProgress(false, true, 5.0f), "a route jittering in place is not");
     check(!apartProgress(false, false, 200.0f), "moving without a route is not");
 
-    // ---- R16 (3): the apart check after a who's-here head-out ----
+    // ---- R16 (3), R18 (1): the apart check gate ----
+    // { full, depart, localGo, localForming, localShort, apart }
     check(!apartCheckRuns({ false, false, false, false, false, true }), "switch off: short party with a member apart returns (old rule)");
     check(apartCheckRuns({ false, false, false, true, false, true }), "forming party with a member apart runs the check");
-    check(apartCheckRuns({ false, false, false, false, true, true }), "headed out with who's here, member still apart: check keeps running");
-    check(!apartCheckRuns({ false, false, false, false, true, false }), "everyone arrived: the follow-up ends");
+    check(apartCheckRuns({ false, false, false, false, true, true }), "R18: short camped / heading-out party with a member apart runs the check");
+    check(!apartCheckRuns({ false, false, false, false, true, false }), "R18: short party, nobody apart: no check");
     check(apartCheckRuns({ true, false, false, false, false, false }) && apartCheckRuns({ false, true, false, false, false, false }),
           "full or depart still reach it");
+    check(apartOnly({ false, false, false, false, true, true }, false), "R18: short, apart, no head-out due: only the apart check (every tick)");
+    check(apartOnly({ false, false, true, true, true, true }, true), "R18: throttled between head-out looks: only the apart check");
+    check(!apartOnly({ false, false, true, true, true, true }, false), "R18: localGo due and not throttled: the head-out goes on");
+    check(!apartOnly({ true, false, false, false, false, true }, true), "R18: a full party is not apart-only (throttled as before)");
+    check(!apartOnly({ false, false, false, false, false, true }, true), "R18: switch off is never apart-only");
 
-    // ---- R17 (2, 7): the follow-up mark ----
+    // ---- R18 (1, 4): an unlisted (zoning) member holds the party by its party row ----
+    check(unlistedHolds(false, 1, 1), "unlisted, party row is this party: holds");
+    check(!unlistedHolds(false, 0, 1), "item 4: zoning with no party row does not hold (charZoning alone is not enough)");
+    check(!unlistedHolds(false, 7, 1), "party row of another party does not hold");
+    check(!unlistedHolds(true, 1, 1), "listed in another party does not hold");
+    check(!unlistedHolds(false, 0, 0), "no party id never holds");
+
+    // ---- R18 (1): scenario, an UNLISTED zoning member keeps its apart clock ----
     {
-        // Item 2 scenario: 3 of 3 here at the head-out (leader 1, members 2 and 3), camp in Valkurm.
-        FollowUp mark{ 1, kValkurm, { 2, 3 } };
-        check(followUpkeep(mark, 1, { { 1, kSelbina }, { 2, kSelbina }, { 3, kSelbina } }) && mark.pending.size() == 2,
-              "nobody apart at the head-out: still armed, both members pending");
-        check(followUpkeep(mark, 1, { { 1, kValkurm }, { 2, kValkurm }, { 3, kSelbina } }) && mark.pending == std::set<std::uint32_t>{ 3 },
-              "member 2 reached the camp zone: no longer judged; member 3 (camp walk failed) still pending");
-        check(apartCheckRuns({ false, false, false, false, true, true }), "member 3 apart at camp: the check runs for it");
-        check(followUpkeep(mark, 1, { { 1, kValkurm }, { 2, kSelbina }, { 3, 0 } }) && mark.pending == std::set<std::uint32_t>{ 3 },
-              "item 7: member 2 later went off (homepoint): not pending again; a zoning member 3 stays pending");
-        check(!followUpkeep(mark, 1, { { 1, kValkurm }, { 2, kSelbina }, { 3, kValkurm } }) && mark.pending.empty(),
-              "member 3 arrives: nobody pending, the mark ends");
-        FollowUp gone{ 1, kValkurm, { 2, 3 } };
-        check(followUpkeep(gone, 1, { { 1, kValkurm }, { 3, kLaTheine } }) && gone.pending == std::set<std::uint32_t>{ 3 },
-              "a member that left the party leaves the set");
-        FollowUp other{ 1, kValkurm, { 2 } };
-        check(!followUpkeep(other, 7, { { 1, kValkurm }, { 2, kSelbina } }), "another party id: the mark ends");
-        check(!followUpkeep(other, 0, {}), "no party: the mark ends");
+        // Leader 1 (party id 1, camped short in Valkurm), member 3 walking from La Theine. Mirrors startHeadOut:
+        // listed + away -> try_emplace; listed + here -> erase; unlisted -> kept while unlistedHolds, never judged.
+        std::map<PairKey, std::int64_t> since;
+        since.try_emplace({ 1, 3 }, 0); // t 0: listed, in La Theine
+        // t 5: crossing the zone line: not in the member list (PopMember), party row still party 1.
+        const bool keep5 = unlistedHolds(false, 1, 1);
+        if (!keep5)
+        {
+            since.erase({ 1, 3 });
+        }
+        check(keep5 && since.at({ 1, 3 }) == 0, "unlisted zoning member: not judged, apart clock not reset");
+        // t 9: listed again, in Konschtat (still apart): the clock is the original one.
+        const auto [it, added] = since.try_emplace({ 1, 3 }, 9 * kMin);
+        check(!added && it->second == 0, "listed again in the next zone: the clock runs from t 0");
+        check(apartDrop({ 9 * kMin, 0, 0, false }, true) == ApartDrop::Keep, "t 9: kept (zone progress)");
+        check(apartDrop({ 15 * kMin, 1 * kMin, 0, false }, true) == ApartDrop::Timeout, "t 15: Timeout from first seen apart, zoning did not reset it");
+        // A member that zoned out of a party it left: its party row is gone, the row ends.
+        std::map<PairKey, std::int64_t> left{ { { 1, 4 }, 0 } };
+        if (!unlistedHolds(false, 0, 1))
+        {
+            left.erase({ 1, 4 });
+        }
+        check(left.empty(), "unlisted member with no party row (left): its apart row ends");
     }
+
+    // ---- R18 (2): the apart clocks follow a leader change ----
+    {
+        const auto never = [](std::uint32_t) { return false; };
+        std::map<PairKey, std::int64_t> since{ { { 1, 3 }, 2 * kMin }, { { 1, 4 }, 5 * kMin } };
+        // Leader 1 left; member 2 leads (SetLeader renumbers the party to 2).
+        check(carryApartRow(since, 2, 3, never) == 1 && since.at({ 2, 3 }) == 2 * kMin && !since.contains({ 1, 3 }),
+              "new leader takes the old leader's row with its clock");
+        check(apartDrop({ 15 * kMin - 2 * kMin, 0, 0 }, true) == ApartDrop::Keep && apartDrop({ 15 * kMin, 0, 0 }, true) == ApartDrop::Timeout,
+              "the Timeout counts from the first leader's start");
+        check(carryApartRow(since, 2, 3, never) == 0 && since.at({ 2, 3 }) == 2 * kMin, "an own row is kept, nothing carried");
+        check(carryApartRow(since, 2, 9, never) == 0 && !since.contains({ 2, 9 }), "no row anywhere: nothing carried");
+        // Two former leaders (1 -> 2 -> 5): the earliest clock wins, every other row of the member ends.
+        std::map<PairKey, std::int64_t> two{ { { 1, 3 }, 1 * kMin }, { { 2, 3 }, 4 * kMin } };
+        check(carryApartRow(two, 5, 3, never) == 1 && two.size() == 1 && two.at({ 5, 3 }) == 1 * kMin, "the earliest former row is carried");
+        // A row of a leader that still leads its own party is stale (the member changed parties).
+        std::map<PairKey, std::int64_t> stale{ { { 9, 3 }, 0 } };
+        check(carryApartRow(stale, 2, 3, [](std::uint32_t id) { return id == 9; }) == 0 && stale.empty(), "a still-leading leader's row is dropped, not carried");
+        // The companion table follows.
+        std::map<PairKey, int> zone{ { { 1, 3 }, kValkurm }, { { 7, 3 }, kSelbina } };
+        moveApartRow(zone, 1, 2, 3);
+        check(zone.size() == 1 && zone.at({ 2, 3 }) == kValkurm, "the zone row moves with it");
+    }
+
+    // ---- R18 (3): the leaderWalks exemption is bounded ----
+    check(apartDrop({ 2 * kApartKickMs - 1, 2 * kApartKickMs - 1, 0, true, true }, true) == ApartDrop::Keep, "leader walking: kept just under 30 min");
+    check(apartDrop({ 2 * kApartKickMs, 2 * kApartKickMs, 0, true, true }, true) == ApartDrop::Timeout, "at 2 x kApartKick the Timeout applies");
+    check(apartDrop({ 40 * kMin, 1 * kMin, 0, true, true }, true) == ApartDrop::Timeout, "past the bound: Timeout as for anyone");
+    check(apartDrop({ 20 * kMin, 20 * kMin, 2, true, true }, true) == ApartDrop::Stuck, "within the bound two stuck walks still drop");
 
     // ---- R16 (1), R17 (4): drop hold, per member ----
     {
