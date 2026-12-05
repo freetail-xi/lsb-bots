@@ -1925,6 +1925,15 @@ auto pullMadeOnTrip(const CCharEntity* PChar) -> bool
     return pull != nullptr && pull->madeOnTrip;
 }
 
+// S415 R30 (5): the leader bot's trip is over: a Pull it made on the way is now an ordinary camp.
+void clearPullTripMark(const uint32 leaderId)
+{
+    if (const auto it = pulls.find(leaderId); it != pulls.end())
+    {
+        it->second.madeOnTrip = false;
+    }
+}
+
 auto pullChoiceText(const CCharEntity* PChar) -> std::string
 {
     const auto* choice = choiceFor(PChar);

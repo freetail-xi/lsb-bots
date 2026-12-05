@@ -84,6 +84,43 @@ auto pastZone(const xi::ZoneId zone) -> bool
     return name.size() >= 2 && name.ends_with("_s");
 }
 
+// S415 R30 (1): the North Gustaberg level each bot entered the zone on (its landing). Only North Gustaberg zone-ins
+// are kept; any other zone-in or a login drops the row.
+auto ngEntries() -> std::unordered_map<uint32, bool>&
+{
+    static std::unordered_map<uint32, bool> rows;
+    return rows;
+}
+
+void noteZoneEntry(const uint32 charId, const xi::ZoneId zone, const position_t& at, const bool login)
+{
+    if (const auto level = partylocal::ngEntryTerrace(static_cast<uint16>(zone), at.y, login))
+    {
+        ngEntries()[charId] = *level;
+        return;
+    }
+    ngEntries().erase(charId);
+}
+
+auto ngStandY(const CCharEntity* PChar) -> float
+{
+    if (PChar == nullptr)
+    {
+        return 0.0f;
+    }
+    const auto zone = static_cast<uint16>(PChar->getZone());
+    if (zone != partylocal::kNorthGustaberg)
+    {
+        return PChar->loc.p.y;
+    }
+    std::optional<bool> entered;
+    if (const auto it = ngEntries().find(PChar->id); it != ngEntries().end())
+    {
+        entered = it->second;
+    }
+    return partylocal::ngStandY(zone, entered, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
+}
+
 namespace
 {
 
@@ -1186,11 +1223,12 @@ void beginSearch(Walk& walk, CCharEntity* PChar)
     search->goal   = static_cast<uint16>(walk.goal);
     search->warps  = moveWarpsOn();
     // S415 R29: North Gustaberg's terrace is a node of its own (one per layer) after the zone nodes. A bot standing in
-    // North Gustaberg starts on the node its y picks.
+    // North Gustaberg starts on the node it entered the zone on (S415 R30: ngStandY, not its y mid-zone, so an in-zone
+    // or stuck replan on the lowland-plateau slope stays on the lowland node).
     search->nodes  = partylocal::NgNodes{ static_cast<uint16>(MAX_ZONEID), search->warps };
     search->width  = search->nodes.width();
     const auto here = static_cast<uint16>(PChar->getZone());
-    search->start  = here < MAX_ZONEID ? search->nodes.nodeOf(here, false, PChar->loc.p.y) : here;
+    search->start  = here < MAX_ZONEID ? search->nodes.nodeOf(here, false, ngStandY(PChar)) : here;
     const auto wide = static_cast<std::size_t>(search->width);
     search->dist.assign(wide, std::numeric_limits<float>::infinity());
     search->gil.assign(wide, 0);
@@ -3090,6 +3128,11 @@ void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool r
                     {
                         continue;
                     }
+                    // S415 R30 (6): a crystal on the other North Gustaberg level from this node is cliffs away.
+                    if (partylocal::ngStandOffLevel(zone, origin.at.x, origin.at.y, origin.at.z, search.nodes.isTerrace(node)))
+                    {
+                        continue;
+                    }
                     const auto walk = walkSeconds(PChar, search.entry[node], origin.at);
                     if (best != nullptr && (walk > bestWalk || (walk == bestWalk && cost >= bestGil)))
                     {
@@ -3108,7 +3151,10 @@ void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool r
         }
     }
 
-    if (const auto* here = guideRow(zone); here != nullptr && !gGuideMiss.contains(zone))
+    // S415 R30 (6): not a guide on the other North Gustaberg level from this node (the NG guide stands on the terrace,
+    // y 40: a lowland walk to it ends under the cliff).
+    if (const auto* here = guideRow(zone); here != nullptr && !gGuideMiss.contains(zone) &&
+        !partylocal::ngStandOffLevel(zone, here->x, here->y, here->z, search.nodes.isTerrace(node)))
     {
         const auto cost = guideCost(rhyme);
         if (gil >= cost)
@@ -4420,6 +4466,11 @@ auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
     const uint32 gil   = gilOf(PChar);
     std::optional<WarpLink> best;
     int                     bestRank = 0;
+    // S415 R30 (6): in North Gustaberg, only a crystal or guide on the level the bot entered on (ngStandY).
+    const bool              terrace  = zone == partylocal::kNorthGustaberg && !partylocal::ngOffTerrace(ngStandY(PChar));
+    const auto              offLevel = [&](const position_t& at) {
+        return partylocal::ngStandOffLevel(zone, at.x, at.y, at.z, terrace);
+    };
 
     const auto keep = [&](WarpLink link, const int rank)
     {
@@ -4457,7 +4508,7 @@ auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
             for (const auto& row : origins)
             {
                 const auto pay = homeCost(*row.def, dest, rhyme);
-                if (gil < pay)
+                if (gil < pay || offLevel(row.at))
                 {
                     continue;
                 }
@@ -4476,7 +4527,7 @@ auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
         }
     }
 
-    if (const auto* here = guideRow(zone); here != nullptr && !gGuideMiss.contains(zone))
+    if (const auto* here = guideRow(zone); here != nullptr && !gGuideMiss.contains(zone) && !offLevel(guidePos(*here)))
     {
         const auto cost = guideCost(rhyme);
         if (gil >= cost)
@@ -5360,7 +5411,9 @@ auto lineStandPoint(CZone* zone, const position_t& origin, const position_t& bot
 // Nearest unblocked exit. onlyTo set means another line to that same destination zone.
 static_assert(partylocal::kNorthGustaberg == static_cast<uint16>(xi::ZoneId::NorthGustaberg), "S415 R28: North Gustaberg's id");
 
-auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId from, const std::optional<xi::ZoneId> onlyTo) -> std::optional<uint32>
+// S415 R30 (2): sameLandY set (a failed line into North Gustaberg) also requires the alternative to land on that level.
+auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId from, const std::optional<xi::ZoneId> onlyTo,
+                 const std::optional<float> sameLandY = std::nullopt) -> std::optional<uint32>
 {
     const auto zone = zoneIndex(from);
     if (PChar == nullptr || zone < 0 || static_cast<std::size_t>(zone) >= gExits.size())
@@ -5371,7 +5424,9 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
     // wins over one that keeps stalling walkers.
     std::vector<LineOption> open;
     std::vector<LineOption> paired;
-    const auto              nowMs = tickMs(timer::now());
+    const auto              nowMs  = tickMs(timer::now());
+    const bool              inFrom = PChar->loc.zone != nullptr && PChar->getZone() == from;
+    const float             standY = inFrom ? ngStandY(PChar) : 0.0f; // S415 R30 (1): the level the bot entered on
     for (const auto ei : gExits[static_cast<std::size_t>(zone)])
     {
         if (ei >= gEdges.size() || lineBlocked(walk, ei))
@@ -5389,7 +5444,13 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
         }
         // S415 R28/R29: a North Gustaberg line on the other level from where the bot stands (terrace lines off the
         // terrace, lowland / plateau lines on it) is not a next-best line: it is cliffs away (the planner's node split).
-        if (PChar->loc.zone != nullptr && PChar->getZone() == from && partylocal::ngLineOffStand(static_cast<uint16>(from), edge.tag, PChar->loc.p.y))
+        // S415 R30 (1): "where it stands" is the level it entered the zone on (ngStandY), not its y on the slope.
+        if (inFrom && partylocal::ngLineOffStand(static_cast<uint16>(from), edge.tag, standY))
+        {
+            continue;
+        }
+        // S415 R30 (2): a line into North Gustaberg replacing one that lands on the other level is no alternative.
+        if (sameLandY && !partylocal::ngSameLanding(static_cast<uint16>(edge.to), *sameLandY, edge.destination.y))
         {
             continue;
         }
@@ -5433,7 +5494,10 @@ void adoptLine(Walk& walk, CCharEntity* PChar, const uint32 index)
 auto takeNextLine(Walk& walk, CCharEntity* PChar, const Edge& failed, const uint32 index) -> bool
 {
     markBlocked(walk, index);
-    const auto next = walk.escaped ? nearestExit(walk, PChar, failed.from, std::nullopt) : nearestExit(walk, PChar, failed.from, failed.to);
+    // S415 R30 (2): a failed line into North Gustaberg is replaced only by one landing on the same level (the next hop
+    // leaves from that level); none: false, and the walk replans.
+    const auto sameLand = failed.to == xi::ZoneId::NorthGustaberg ? std::optional<float>(failed.destination.y) : std::nullopt;
+    const auto next     = walk.escaped ? nearestExit(walk, PChar, failed.from, std::nullopt) : nearestExit(walk, PChar, failed.from, failed.to, sameLand);
     if (!next)
     {
         return false;
@@ -8001,7 +8065,8 @@ auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std:
     {
         return {};
     }
-    const int hops = recruitFootHops(meet, at, PCand->loc.p.y);
+    const float standY = ngStandY(PCand); // S415 R30 (1): the level it entered North Gustaberg on
+    const int   hops   = recruitFootHops(meet, at, standY);
     const auto zone = zoneIndex(at);
     if (hops <= 0 || zone < 0 || static_cast<std::size_t>(zone) >= gExits.size())
     {
@@ -8009,7 +8074,7 @@ auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std:
     }
     const auto& rows   = footReach(meet, true, pastZone(meet));
     const auto  nodes  = footNodes();
-    const auto  from   = nodes.nodeOf(static_cast<uint16>(zone), false, PCand->loc.p.y);
+    const auto  from   = nodes.nodeOf(static_cast<uint16>(zone), false, standY);
     const float cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
     const auto  nowMs  = tickMs(timer::now());
     int         toward = 0;

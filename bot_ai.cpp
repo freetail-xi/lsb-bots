@@ -3539,7 +3539,8 @@ auto huntHeldAwayFromCamp(Bot& bot, CCharEntity* PChar, const bool companyPlayer
     const bool  walk    = hasCamp && !inZone && !real && campWalkPossible(PChar, *rec, tick);
     const bool  held    = pullcap::huntHeldAway(partyLocalFirstOn(), true, hasCamp, inZone, walk, real);
     const bool  leader  = PChar->PParty->GetLeader() == PChar;
-    const auto  step    = pullcap::huntHoldStep(holds[bot.charId], held && leader, partyLocalMs(tick));
+    const auto  step    = pullcap::huntHoldStep(holds[bot.charId], held && leader, partyLocalMs(tick),
+                                                   static_cast<std::int64_t>(awayThinkEvery()) * 400); // S415 R30 (4): the think cadence
     if (!held)
     {
         holds.erase(bot.charId);
@@ -4407,7 +4408,7 @@ struct CampAvoid
             return false;
         }
         // S415 R29: from where the leader stands (North Gustaberg's lowland / terrace are separate planner nodes).
-        if (recruitFootHops(zone, leader->getZone(), leader->loc.p.y) < 0)
+        if (recruitFootHops(zone, leader->getZone(), ngStandY(leader)) < 0)
         {
             unreach[static_cast<uint16>(zone)] = "no walk inside the hop cap";
             reachCut                           = true;
@@ -15977,6 +15978,15 @@ auto attached(const CCharEntity* PChar, const PartyRecruit& rec) -> bool
     return PLeader != nullptr && rec.leaderId == PLeader->id;
 }
 
+void clearTripMarks(const uint32 leaderId)
+{
+    if (const auto it = recruits.find(leaderId); it != recruits.end())
+    {
+        it->second.onTrip = false;
+    }
+    clearPullTripMark(leaderId);
+}
+
 auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
 {
     if (PChar == nullptr)
@@ -20744,6 +20754,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // Shop, hunt, and combat return before the town hooks. Drop a mood here so /away and a bazaar do not stay up.
     townDropIfBusy(bot, packets, PChar);
     syncCrowdHold(bot, PChar);
+    // S415 R30 (5): the trip a Pull or recruit row was marked for (madeOnTrip / onTrip) is over.
+    if (!bot.mission)
+    {
+        clearTripMarks(bot.charId);
+    }
     // Applies a finished decision and may queue the next ask. HTTP stays off this thread.
     pilotThink(bot, packets, tick);
     // Idle starts here, after the once-per-tick upkeep, so that work is not booked as idle.
@@ -22404,7 +22419,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (prog.camp != camp || prog.walk != walkId)
             {
                 campreach::progressStart(prog, camp, walkId, static_cast<uint16>(PChar->getZone()),
-                                         recruitFootHops(bot.returnCamp->zone, PChar->getZone(), PChar->loc.p.y));
+                                         recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar)));
             }
         }
         // A wipe-return stops when a real player is in the party. A head-out they asked for, or a full party, keeps going.
@@ -22445,7 +22460,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     // head-out started, or a zone not seen before when the hops can't be judged).
                     auto&      prog    = campProgress()[PChar->id];
                     const auto campNo  = static_cast<uint16>(bot.returnCamp->zone);
-                    const int  hopsNow = recruitFootHops(bot.returnCamp->zone, PChar->getZone(), PChar->loc.p.y);
+                    const int  hopsNow = recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar));
                     const int  hopsWas = prog.fromHops;
                     if (partyLocalFirstOn() &&
                         campreach::progressMade(prog, campNo, partyLocalMs(bot.returnUntil), static_cast<uint16>(PChar->getZone()), hopsNow))

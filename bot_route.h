@@ -65,6 +65,12 @@ auto recruitFootHops(xi::ZoneId camp, xi::ZoneId at, std::optional<float> atY = 
 // nothing blocks it. S415 R29: North Gustaberg is judged on the node the candidate stands on.
 auto recruitRoadBlocked(const CCharEntity* PCand, xi::ZoneId meet) -> std::string_view;
 void warmFootReach();
+// S415 R30 (1): North Gustaberg's level is the one a bot ENTERED the zone on (its landing), not its y mid-zone (the
+// lowland-plateau slope is in the terrace's y band). enterZone records every zone-in (a login records nothing).
+void noteZoneEntry(uint32 charId, xi::ZoneId zone, const position_t& at, bool login);
+// The y to judge a standing bot's North Gustaberg node by (nodeOf, recruitFootHops atY): the entry level's, or without
+// one the position's (y band and the terrace's x/z envelope). Outside North Gustaberg: its own y.
+auto ngStandY(const CCharEntity* PChar) -> float;
 // ZONE_PRESENCE: footReach from this zone is already cached (no search on the next onFootWithinCap), and a warm of one zone.
 auto footReachCached(xi::ZoneId from) -> bool;
 void warmFootReachFrom(xi::ZoneId from);

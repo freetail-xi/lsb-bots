@@ -545,32 +545,51 @@ auto main() -> int
         check(!huntHeldAway(true, true, true, false, false, false), "R28 A2: split, camp on another map, MOVE_PARTY off: not held (hunts)");
         check(!huntHeldAway(true, true, true, false, true, true), "R28 A2: a real player in the party: not held");
         HuntHold h;
-        check(huntHoldStep(h, true, t0) == HuntHoldStep::Hold && h.since == t0, "R28 A2: the hold clock starts");
+        check(huntHoldStep(h, true, t0, 400) == HuntHoldStep::Hold && h.since == t0, "R28 A2: the hold clock starts");
         // Held on every think (every 2 s here): the clock runs on.
         bool steady = true;
         for (std::int64_t t = t0 + 2000; t < t0 + 9 * kMin; t += 2000)
         {
-            steady = steady && huntHoldStep(h, true, t) == HuntHoldStep::Hold && h.since == t0;
+            steady = steady && huntHoldStep(h, true, t, 400) == HuntHoldStep::Hold && h.since == t0;
         }
         check(steady, "R28 A2: held without a break: one clock");
-        check(huntHoldStep(h, true, t0 + 9 * kMin) == HuntHoldStep::Hold, "R28 A2: 9 min: holding");
+        check(huntHoldStep(h, true, t0 + 9 * kMin, 400) == HuntHoldStep::Hold, "R28 A2: 9 min: holding");
         for (std::int64_t t = t0 + 9 * kMin + 2000; t < t0 + 10 * kMin; t += 2000)
         {
-            (void)huntHoldStep(h, true, t);
+            (void)huntHoldStep(h, true, t, 400);
         }
-        check(huntHoldStep(h, true, t0 + 10 * kMin) == HuntHoldStep::Drop && h.since == 0, "R28 A2: 10 min held: drop the camp");
-        check(huntHoldStep(h, true, t0 + 10 * kMin + 1) == HuntHoldStep::Hold && h.since == t0 + 10 * kMin + 1, "R28 A2: a new hold starts a new clock");
-        check(huntHoldStep(h, false, t0 + 12 * kMin) == HuntHoldStep::None && h.since == 0, "R28 A2: not held: the clock clears");
+        check(huntHoldStep(h, true, t0 + 10 * kMin, 400) == HuntHoldStep::Drop && h.since == 0, "R28 A2: 10 min held: drop the camp");
+        check(huntHoldStep(h, true, t0 + 10 * kMin + 1, 400) == HuntHoldStep::Hold && h.since == t0 + 10 * kMin + 1, "R28 A2: a new hold starts a new clock");
+        check(huntHoldStep(h, false, t0 + 12 * kMin, 400) == HuntHoldStep::None && h.since == 0, "R28 A2: not held: the clock clears");
 
         // R29 (3): a hold not seen for more than 5 s (the leader walked its camp route, fought, rested) restarts.
         HuntHold g3;
-        check(huntHoldStep(g3, true, t0) == HuntHoldStep::Hold, "R29: held 1 min ...");
-        check(huntHoldStep(g3, true, t0 + kMin) == HuntHoldStep::Hold && g3.since == t0 + kMin, "R29: ... a 1 min gap restarts the clock");
-        check(huntHoldStep(g3, true, t0 + 10 * kMin + 1000) == HuntHoldStep::Hold && g3.since == t0 + 10 * kMin + 1000,
+        check(huntHoldStep(g3, true, t0, 400) == HuntHoldStep::Hold, "R29: held 1 min ...");
+        check(huntHoldStep(g3, true, t0 + kMin, 400) == HuntHoldStep::Hold && g3.since == t0 + kMin, "R29: ... a 1 min gap restarts the clock");
+        check(huntHoldStep(g3, true, t0 + 10 * kMin + 1000, 400) == HuntHoldStep::Hold && g3.since == t0 + 10 * kMin + 1000,
               "R29: held 1 min, walked 9 min unseen: no drop, a new clock");
-        check(huntHoldStep(g3, true, t0 + 10 * kMin + 5000) == HuntHoldStep::Hold && g3.since == t0 + 10 * kMin + 1000, "R29: a 4 s gap keeps the clock");
-        check(huntHoldStep(g3, true, t0 + 10 * kMin + 10'001) == HuntHoldStep::Hold && g3.since == t0 + 10 * kMin + 10'001, "R29: a 5.001 s gap restarts it");
-        check(huntHoldStep(g3, true, t0 + 10 * kMin + 15'001) == HuntHoldStep::Hold && g3.since == t0 + 10 * kMin + 10'001, "R29: exactly 5 s keeps it");
+        check(huntHoldStep(g3, true, t0 + 10 * kMin + 5000, 400) == HuntHoldStep::Hold && g3.since == t0 + 10 * kMin + 1000, "R29: a 4 s gap keeps the clock");
+        check(huntHoldStep(g3, true, t0 + 10 * kMin + 10'001, 400) == HuntHoldStep::Hold && g3.since == t0 + 10 * kMin + 10'001, "R29: a 5.001 s gap restarts it");
+        check(huntHoldStep(g3, true, t0 + 10 * kMin + 15'001, 400) == HuntHoldStep::Hold && g3.since == t0 + 10 * kMin + 10'001, "R29: exactly 5 s keeps it");
+
+        // R30 (4): the gap is max(2 x think cadence, 5 s), bot_stall.h's stallGapMs rule.
+        check(huntHoldGapMs(400) == 5000 && huntHoldGapMs(2500) == 5000 && huntHoldGapMs(5200) == 10'400, "R30: gap = max(2 x think, 5 s)");
+        HuntHold slow; // AWAY_THINK_EVERY 13: a think every 5.2 s
+        bool slowSteady = huntHoldStep(slow, true, t0, 5200) == HuntHoldStep::Hold;
+        std::int64_t t  = t0 + 5200;
+        for (; t < t0 + 10 * kMin; t += 5200)
+        {
+            slowSteady = slowSteady && huntHoldStep(slow, true, t, 5200) == HuntHoldStep::Hold && slow.since == t0;
+        }
+        check(slowSteady, "R30: a 5.2 s think cadence keeps one clock (the fixed 5 s restarted it every think)");
+        check(huntHoldStep(slow, true, t, 5200) == HuntHoldStep::Drop, "R30: ... and the 10 min drop fires");
+        HuntHold slowGap;
+        (void)huntHoldStep(slowGap, true, t0, 5200);
+        check(huntHoldStep(slowGap, true, t0 + 10'400, 5200) == HuntHoldStep::Hold && slowGap.since == t0, "R30: two slow thinks (10.4 s) keep it");
+        check(huntHoldStep(slowGap, true, t0 + 20'801, 5200) == HuntHoldStep::Hold && slowGap.since == t0 + 20'801, "R30: longer restarts it");
+        HuntHold fastOld; // the R29 rule still holds for a fast thinker
+        (void)huntHoldStep(fastOld, true, t0, 400);
+        check(huntHoldStep(fastOld, true, t0 + 5200, 400) == HuntHoldStep::Hold && fastOld.since == t0 + 5200, "R30: a 400 ms thinker: 5.2 s unseen restarts");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

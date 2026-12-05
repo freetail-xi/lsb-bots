@@ -579,8 +579,16 @@ inline auto huntHeldAway(const bool on, const bool partied, const bool hasCamp, 
 // S415 R29 (3): the hold is only seen on ticks that reach the hunt code; a walk along the camp route, a fight, a rest or
 // a mission / shop branch returns earlier and never clears it. A hold not seen for more than kHuntHoldGapMs is a new
 // hold: its clock restarts (a leader held 1 min, then walking 9 min, is not dropped at once when the walk pauses).
+// S415 R30 (4): the gap is bot_stall.h's stallGapMs rule, max(2 x think cadence, kHuntHoldGapMs): a held leader is seen
+// once per think (AWAY_THINK_EVERY x 400 ms), so with a fixed 5 s a cadence over 5 s restarted the clock on every think
+// and the 10 min drop never fired.
 inline constexpr std::int64_t kHuntHoldDropMs = 10 * 60 * 1000;
 inline constexpr std::int64_t kHuntHoldGapMs  = 5 * 1000;
+
+inline auto huntHoldGapMs(const std::int64_t thinkMs) -> std::int64_t
+{
+    return thinkMs * 2 > kHuntHoldGapMs ? thinkMs * 2 : kHuntHoldGapMs;
+}
 
 struct HuntHold
 {
@@ -595,7 +603,7 @@ enum class HuntHoldStep
     Drop, // held for kHuntHoldDropMs: drop the camp (the clock is cleared)
 };
 
-inline auto huntHoldStep(HuntHold& s, const bool held, const std::int64_t now) -> HuntHoldStep
+inline auto huntHoldStep(HuntHold& s, const bool held, const std::int64_t now, const std::int64_t thinkMs) -> HuntHoldStep
 {
     if (!held)
     {
@@ -603,7 +611,7 @@ inline auto huntHoldStep(HuntHold& s, const bool held, const std::int64_t now) -
         s.seen  = 0;
         return HuntHoldStep::None;
     }
-    if (s.since == 0 || now - s.seen > kHuntHoldGapMs)
+    if (s.since == 0 || now - s.seen > huntHoldGapMs(thinkMs))
     {
         s.since = now;
     }

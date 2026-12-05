@@ -4252,6 +4252,10 @@ auto pullerOf(const CCharEntity* PChar) -> uint32;             // 0 when nobody 
 auto pullZoneIs(const CCharEntity* PChar, xi::ZoneId zone) -> bool; // the party's Pull camp is in this zone
 auto hasPull(const CCharEntity* PChar) -> bool;                // the party has a Pull, whether or not anyone is pulling
 auto pullMadeOnTrip(const CCharEntity* PChar) -> bool;         // S415 R29: that Pull was made by autoCamp while the leader bot was on a mission trip
+void clearPullTripMark(uint32 leaderId);                      // S415 R30: that leader's trip ended (the Pull is a camp now)
+// S415 R30 (5): a bot with no mission trip: its Pull's madeOnTrip and its recruit row's onTrip are cleared (they stood
+// for the trip that made them; kept, a later trip would skip the camp-party hold for a party that really camped).
+void clearTripMarks(uint32 leaderId);
 auto autoCamp(CCharEntity* PLeader, bool withPlayer) -> bool;
 // Split: a party just logged in from a handoff into a camp zone. Logs as members land.
 void noteRemoteParty(CCharEntity* PChar);

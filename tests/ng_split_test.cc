@@ -6,6 +6,7 @@
 //   g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/ng_split_test.cc -o /tmp/ng_split_test && /tmp/ng_split_test
 
 #include "bot_party_local.h"
+#include "bot_recruit.h"
 
 #include <cmath>
 #include <cstdint>
@@ -234,6 +235,95 @@ int main()
     check(!r28.found, "R28 (one NG node + blanket skip): Port Bastok -> Konschtat had no route");
     const auto r28bm = plan(one, kMarkets, { -300.0f, -10.0f, -100.0f }, kKonschtat, false);
     check(!r28bm.found, "R28: Bastok Markets -> Konschtat: NG settled from its cheaper lowland arrival (z2z4), no route (finding 1)");
+
+    // ---- R30 (1): the level a bot entered North Gustaberg on, not its y mid-zone ----
+    // Landings recorded at zone-in (ngEntryTerrace): y picks the level, as nodeOf does for the planner.
+    for (const auto& line : kLines)
+    {
+        if (line.to == kNG)
+        {
+            const auto level = ngEntryTerrace(kNG, line.land.y, false);
+            check(level.has_value() && *level == (line.tag == "z2z6" || line.tag == "z300"), "R30: zone-in by " + line.tag + " records its landing level");
+        }
+    }
+    check(!ngEntryTerrace(kNG, 40.0f, true).has_value(), "R30: a login in North Gustaberg records no entry (judged by position)");
+    check(!ngEntryTerrace(kSG, 35.5f, false).has_value(), "R30: another zone records nothing");
+    check(ngEntryTerrace(kNG, 40.0f, false) == std::optional<bool>(true), "R30: a warp landing at the NG guide / outpost (y 40) records the terrace");
+    // The audit's scenario: from Dangruf (z5b2, plateau, y 93.1) toward z2y2; the walk stalls on the slope at y ~45.
+    const P    slope{ -600.0f, 45.0f, 330.0f };
+    const auto entered = ngEntryTerrace(kNG, 93.097f, false);
+    check(entered == std::optional<bool>(false), "R30: the Dangruf landing is the lowland / plateau node");
+    const float standY = ngStandY(kNG, entered, slope.x, slope.y, slope.z);
+    check(one.nodeOf(kNG, false, standY) == kNG, "R30: on the slope (y 45) the bot is still on the lowland / plateau node it entered on");
+    check(one.nodeOf(kNG, false, slope.y) == one.terrace(false), "R29 (the bug): the slope's y alone read as terrace");
+    check(!ngLineOffStand(kNG, "z2y2", standY) && !ngLineOffStand(kNG, "z2y0", standY) && !ngLineOffStand(kNG, "z2ya", standY),
+          "R30: the next-line pick on the slope keeps the lowland lines (z2y2, z2y0, z2ya)");
+    check(ngLineOffStand(kNG, "z2y4", standY) && ngLineOffStand(kNG, "z2y6", standY), "R30: ... and not the terrace lines (cliffs away)");
+    check(ngLineOffStand(kNG, "z2y2", slope.y), "R29 (the bug): by y the slope dropped z2y2");
+    const auto stuck = plan(one, kNG, { slope.x, standY, slope.z }, kSG);
+    check(stuck.found && joined(stuck.tags) == "z2y2", "R30: the stuck replan on the slope plans z2y2 from the lowland node (" + joined(stuck.tags) + ")");
+    const auto stuckOld = plan(one, kNG, slope, kSG);
+    check(stuckOld.found && joined(stuckOld.tags) == "z2y4", "R29 (the bug): from the slope's y it planned z2y4 (" + joined(stuckOld.tags) + ")");
+    check(ngStandY(kNG, std::optional<bool>(true), -440.8f, 35.5f, -272.9f) == kNgTerraceY, "R30: entered on the terrace (z2z6): terrace");
+    check(ngStandY(kNG, std::optional<bool>(true), -537.5f, 3.3f, 577.5f) == kNgTerraceY, "R30: the entry wins over the position (the level is kept, cliffs between)");
+    check(ngStandY(kSG, std::nullopt, 1.0f, 33.0f, 2.0f) == 33.0f, "R30: outside North Gustaberg: its own y");
+    // No entry (login): y band AND the terrace's x/z envelope.
+    check(ngTerraceAt(-581.84f, 40.0f, 53.14f) && ngTerraceAt(-584.687f, 39.107f, 54.281f), "R30: the NG guide and outpost stand on the terrace");
+    check(ngTerraceAt(-440.792f, 35.531f, -272.901f) && ngTerraceAt(-518.867f, 35.538f, 588.640f), "R30: both terrace landings are in the envelope");
+    check(ngTerraceAt(-440.639f, 33.094f, -276.308f) && ngTerraceAt(-518.828f, 33.034f, 592.074f), "R30: both terrace line origins too");
+    check(ngTerraceAt(-450.0f, 40.0f, 300.0f), "R30: the middle of the terrace (w_406)");
+    check(!ngTerraceAt(-150.0f, 45.0f, 400.0f), "R30: a slope point at y 45 east of the terrace is not terrace");
+    check(!ngTerraceAt(-450.0f, 40.0f, 700.0f) && !ngTerraceAt(-450.0f, 40.0f, -350.0f), "R30: nor north / south of it");
+    check(!ngTerraceAt(-537.5f, 3.3f, 577.5f) && !ngTerraceAt(-445.9f, 97.1f, 440.5f), "R30: the lowland stuck spot and the plateau rim are not");
+    check(ngStandY(kNG, std::nullopt, -150.0f, 45.0f, 400.0f) == kNgLowlandY, "R30: a login on an eastern slope: lowland");
+    check(ngStandY(kNG, std::nullopt, -581.84f, 40.0f, 53.14f) == kNgTerraceY, "R30: a login at the guide: terrace");
+
+    // ---- R30 (2): a next-best line into North Gustaberg lands on the failed line's level ----
+    {
+        const auto landY = [](const std::string& tag) -> float
+        {
+            for (const auto& line : kLines)
+            {
+                if (line.tag == tag)
+                {
+                    return line.land.y;
+                }
+            }
+            return 0.0f;
+        };
+        check(!ngSameLanding(kNG, landY("z2z6"), landY("z2z4")), "R30: z2z6 (terrace) stalled: z2z4 (lowland) is no alternative (the next hop z2y6 is on the terrace)");
+        check(!ngSameLanding(kNG, landY("z2z4"), landY("z2z6")), "R30: and the other way round");
+        check(ngSameLanding(kNG, landY("z300"), landY("z2z6")), "R30: two terrace landings match");
+        check(ngSameLanding(kNG, landY("z2z4"), landY("z6k0")) && ngSameLanding(kNG, landY("z2z4"), landY("z5b2")), "R30: lowland / plateau landings match");
+        check(ngSameLanding(kSG, landY("z2y4"), landY("z2y2")), "R30: into another zone: any line (South Gustaberg is one node)");
+        // The scenario: SG's lines to NG once z2z6 is blocked; the pick's filter leaves none, so the walk replans.
+        int offered = 0;
+        for (const auto& line : kLines)
+        {
+            if (line.from == kSG && line.to == kNG && line.tag != "z2z6" && ngSameLanding(kNG, landY("z2z6"), line.land.y))
+            {
+                ++offered;
+            }
+        }
+        check(offered == 0, "R30: Port Bastok -> Konschtat, z2z6 stalled in SG: no same-level alternative (replan)");
+    }
+
+    // ---- R30 (6): a guide / crystal on the other level ----
+    check(ngStandOffLevel(kNG, -581.84f, 40.0f, 53.14f, false), "R30: the NG guide (terrace) is not offered from the lowland node");
+    check(!ngStandOffLevel(kNG, -581.84f, 40.0f, 53.14f, true), "R30: it is from the terrace node");
+    check(!ngStandOffLevel(kNG, 312.0f, -10.9f, 28.5f, false) && ngStandOffLevel(kNG, 312.0f, -10.9f, 28.5f, true), "R30: a lowland stand: the lowland node only");
+    check(!ngStandOffLevel(kSG, -581.84f, 40.0f, 53.14f, false), "R30: other zones: no level test");
+
+    // ---- R30 (7): recruit banding per candidate node (a Konschtat camp) ----
+    {
+        const auto lowHops     = static_cast<int>(plan(one, kNG, { 0.0f, ngStandY(kNG, std::optional<bool>(false), 0.0f, -4.4f, -75.4f), -75.4f }, kKonschtat).tags.size());
+        const auto terraceHops = static_cast<int>(plan(one, kNG, { -440.8f, ngStandY(kNG, std::optional<bool>(true), -440.8f, 35.5f, -272.9f), -272.9f }, kKonschtat).tags.size());
+        check(lowHops == 3 && terraceHops == 1, "R30: to Konschtat, an NG lowland candidate is 3 hops, a terrace one 1");
+        const auto bands = bots::recruitBands({ bots::RecruitZone{ kNG, terraceHops }, bots::RecruitZone{ kSG, 2 }, bots::RecruitZone{ kNG, lowHops } });
+        check(bands.size() == 3 && bands[0].hops == 1 && bands[0].zones == std::vector<std::uint16_t>{ kNG } && bands[1].zones == std::vector<std::uint16_t>{ kSG } &&
+                  bands[2].hops == 3 && bands[2].zones == std::vector<std::uint16_t>{ kNG },
+              "R30: North Gustaberg sits in band 1 (terrace candidates) and band 3 (lowland ones), South Gustaberg between");
+    }
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

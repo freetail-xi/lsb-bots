@@ -3721,8 +3721,8 @@ class BotModule : public CPPModule
 
             // S415 R15 PARTY_LOCAL_FIRST: the leader's zone, the camp (recruit) zone and the band's meet zones are local.
             // A party takes local bots first and at most partylocal::kMaxFar members from anywhere else; a far bot whose
-            // walk stalled in the last 10 minutes, or whose every line toward the party is penalised (North Gustaberg
-            // off the terrace toward Konschtat too), is not invited. Off: no change below.
+            // walk stalled in the last 10 minutes, or whose every line toward the party is penalised, is not invited.
+            // Off: no change below.
             const bool localOn    = bots::partyLocalFirstOn();
             const auto leaderZone = static_cast<uint16>(PChar->getZone());
             const auto isLocal    = [&](const bots::Bot& candidate) -> bool
@@ -3825,6 +3825,17 @@ class BotModule : public CPPModule
             // RECRUIT_NEAR: zones beyond the camp, nearest first. Their candidates are built only when the
             // nearer bands could not fill the seat.
             std::vector<bots::RecruitBand> nearBands;
+            // S415 R30 (7): a candidate's own foot hops to the camp, from the North Gustaberg node it stands on.
+            const auto candHops = [&](const bots::Bot& candidate) -> int
+            {
+                const auto* PCand = candidate.entity();
+                return PCand == nullptr ? -1 : bots::recruitFootHops(rec->zone, PCand->getZone(), bots::ngStandY(PCand));
+            };
+            const auto ngBandOk = [&](const bots::Bot& candidate, const int hops) -> bool
+            {
+                const auto* PCand = candidate.entity();
+                return PCand == nullptr || static_cast<uint16>(PCand->getZone()) != bots::partylocal::kNorthGustaberg || candHops(candidate) == hops;
+            };
             const auto consider = [&](bots::Bot& candidate)
             {
                 if (eligible(candidate, false))
@@ -3888,7 +3899,6 @@ class BotModule : public CPPModule
                     zones.reserve(atZone.size());
                     for (const auto& [key, idxs] : atZone)
                     {
-                        (void)idxs;
                         const auto zone = static_cast<xi::ZoneId>(key);
                         // PARTY_LOCAL_FIRST: the local zones are already in the camp band above.
                         if (localOn && bots::partylocal::localRecruit(key, leaderZone, static_cast<uint16>(rec->zone), static_cast<uint16>(rec->meetTown),
@@ -3896,9 +3906,23 @@ class BotModule : public CPPModule
                         {
                             continue;
                         }
-                        if (zone != rec->zone)
+                        if (zone != rec->zone && key != bots::partylocal::kNorthGustaberg)
                         {
                             zones.push_back(bots::RecruitZone{ key, bots::recruitFootHops(rec->zone, zone) });
+                        }
+                        // S415 R30 (7): North Gustaberg's lowland and terrace are separate planner nodes: each candidate
+                        // there is banded by its own node (ngStandY), so the zone can sit in two bands; the band loops
+                        // below take a North Gustaberg candidate only in its own band (ngBandOk).
+                        else if (zone != rec->zone)
+                        {
+                            std::set<int> seen;
+                            for (const auto i : idxs)
+                            {
+                                if (i < online_.size() && online_[i].entity() != nullptr && seen.insert(candHops(online_[i])).second)
+                                {
+                                    zones.push_back(bots::RecruitZone{ key, candHops(online_[i]) });
+                                }
+                            }
                         }
                     }
                     nearBands = bots::recruitBands(std::move(zones));
@@ -4053,7 +4077,7 @@ class BotModule : public CPPModule
                                 {
                                     continue;
                                 }
-                                if (farFree(i) && freeAgent(online_[i]) && farOk(online_[i]))
+                                if (farFree(i) && freeAgent(online_[i]) && ngBandOk(online_[i], band.hops) && farOk(online_[i]))
                                 {
                                     cands.push_back(&online_[i]);
                                 }
@@ -4132,7 +4156,7 @@ class BotModule : public CPPModule
                                 {
                                     continue;
                                 }
-                                if (farFree(i) && freeAgent(online_[i]) && farOk(online_[i]))
+                                if (farFree(i) && freeAgent(online_[i]) && ngBandOk(online_[i], band.hops) && farOk(online_[i]))
                                 {
                                     cands.push_back(&online_[i]);
                                 }
@@ -5085,6 +5109,8 @@ class BotModule : public CPPModule
         }
 
         bot.home = PEntity->loc.p;
+        // S415 R30 (1): the North Gustaberg level this bot landed on (a login records none).
+        bots::noteZoneEntry(bot.charId, PEntity->getZone(), PEntity->loc.p, loggingIn);
 
         // A login used to prepare here, on the same tick as LoadChar. That prepare now waits
         // for the upkeep budget (bot.loginPrepare). A zone change still prepares on its own tick

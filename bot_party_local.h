@@ -294,6 +294,64 @@ inline auto ngLineOffStand(const std::uint16_t from, const std::string_view tag,
     return ngLineOffLevel(from, tag, !ngOffTerrace(standY));
 }
 
+// S415 R30 (1): where a bot STANDING in North Gustaberg is (as opposed to a landing, whose y is exact: 35.5 on the
+// terrace, -4.4 / -2.5 / 93.1 / -36.6 / -16.7 off it). The y band alone misreads the slope between the lowland and the
+// Dangruf plateau (lumped as one node) as terrace. So a bot keeps the level it ENTERED the zone on (the landing,
+// recorded at zone-in: ngEntryTerrace); only without that record (a login in the zone) is the level read from the
+// position: the y band AND the terrace's x/z envelope from the zone data (regions.yaml terrace polygons sw_372, sw_379,
+// w_391, w_406, w_418, w_433 span x -689..-231, z -163..561; the terrace lines z2y4 / z2y6 and their landings reach
+// z -276 / 592; the outpost, guide and crystal stand at x ~-582, z ~55). A slope point outside it is not terrace; one
+// inside it is still read by the band (the data has no slope polygons to tell them apart).
+inline constexpr float kNgTerraceXMin = -720.0f;
+inline constexpr float kNgTerraceXMax = -220.0f;
+inline constexpr float kNgTerraceZMin = -300.0f;
+inline constexpr float kNgTerraceZMax = 610.0f;
+// A representative y for each level, for callers that take a y (nodeOf, recruitFootHops atY, ngLineOffStand).
+inline constexpr float kNgTerraceY = 40.0f;
+inline constexpr float kNgLowlandY = 0.0f;
+
+inline auto ngTerraceAt(const float x, const float y, const float z) -> bool
+{
+    return !ngOffTerrace(y) && x >= kNgTerraceXMin && x <= kNgTerraceXMax && z >= kNgTerraceZMin && z <= kNgTerraceZMax;
+}
+
+// The level recorded at a zone-in (a landing): its y picks it, as the planner's nodeOf. Empty outside North Gustaberg
+// and on a login (no landing: the position is judged on each ask instead).
+inline auto ngEntryTerrace(const std::uint16_t zone, const float landY, const bool login) -> std::optional<bool>
+{
+    if (zone != kNorthGustaberg || login)
+    {
+        return std::nullopt;
+    }
+    return !ngOffTerrace(landY);
+}
+
+// A bot standing in `zone` at (x, y, z) with the level it entered on (`entered`): the y callers pass for it. Outside
+// North Gustaberg its own y; in it kNgTerraceY or kNgLowlandY.
+inline auto ngStandY(const std::uint16_t zone, const std::optional<bool> entered, const float x, const float y, const float z) -> float
+{
+    if (zone != kNorthGustaberg)
+    {
+        return y;
+    }
+    const bool terrace = entered ? *entered : ngTerraceAt(x, y, z);
+    return terrace ? kNgTerraceY : kNgLowlandY;
+}
+
+// S415 R30 (2): a next-best line into North Gustaberg must land on the same level as the line it replaces (a lowland
+// landing under the terrace hop the plan goes on with is R28's stall again). Other destinations: any line.
+inline auto ngSameLanding(const std::uint16_t toZone, const float failedLandY, const float altLandY) -> bool
+{
+    return toZone != kNorthGustaberg || ngOffTerrace(failedLandY) == ngOffTerrace(altLandY);
+}
+
+// S415 R30 (6): a Survival Guide or Home Point crystal standing in `zone` at `stand` is on the other North Gustaberg
+// level from `terrace` (the node the walk to it starts from): cliffs away, not offered.
+inline auto ngStandOffLevel(const std::uint16_t zone, const float x, const float y, const float z, const bool terrace) -> bool
+{
+    return zone == kNorthGustaberg && ngTerraceAt(x, y, z) != terrace;
+}
+
 // The planner's node layout. Nodes [0, zones) are layer 0 zones; with `layers` (MOVE_WARPS: a warp lands on layer 1)
 // [zones, 2*zones) are layer 1. The terrace nodes come after those: base() is layer 0's, base()+1 layer 1's.
 struct NgNodes
