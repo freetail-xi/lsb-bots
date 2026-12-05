@@ -453,6 +453,53 @@ auto main() -> int
         check(compStallStep(moved, 0, false, false, t0 + 9 * kMin) == 0 && moved.step == 0, "R26: a camp move starts over");
     }
 
+    // ---- S415 R27: too few at camp (bot_pull_cap.h TooFew) ----
+    {
+        const std::int64_t t0 = 20 * kMin;
+        check(tooFewHolds(true, false, 2) && tooFewHolds(true, false, 0), "R27: 2 here (Shishilaru + Sevden): no pull");
+        check(!tooFewHolds(true, false, 3), "R27: 3 here (trusts count): pulls");
+        check(!tooFewHolds(false, false, 2), "R27: switch off: no hold");
+        check(!tooFewHolds(true, true, 1), "R27: exempt (real player / farm): no hold");
+        // The hold is a fixed rule: the short cap's lift and the composition escape do not change present.
+        {
+            ShortStall lifted;
+            lifted.liftTier = 0;
+            check(shortLifted(lifted) && tooFewHolds(true, false, 2), "R27: a lifted short cap does not release the hold");
+            check(!compStallOver(0, 2, 2, false).has_value() && tooFewHolds(true, false, 2), "R27: the composition cap off (step 2) does not release it");
+        }
+        TooFew s;
+        check(tooFewStep(s, true, false, 2, false, t0) == TooFewStep::Hold && s.since == t0, "R27: the clock starts at the first look under 3");
+        check(tooFewStep(s, true, false, 2, false, t0 + 9 * kMin) == TooFewStep::Hold, "R27: 9 min: still holding");
+        check(tooFewStep(s, true, false, 1, false, t0 + 10 * kMin) == TooFewStep::BreakUp, "R27: 10 min under 3, nobody on the way: break up");
+        {
+            TooFew w;
+            tooFewStep(w, true, false, 2, true, t0);
+            check(tooFewStep(w, true, false, 2, true, t0 + 15 * kMin) == TooFewStep::Hold, "R27: a member on the way back holds the break-up");
+            check(tooFewStep(w, true, false, 2, false, t0 + 15 * kMin + 1) == TooFewStep::BreakUp,
+                  "R27: once nobody is on the way (arrived dead / dropped), the clock already ran: break up");
+        }
+        {
+            TooFew r;
+            tooFewStep(r, true, false, 2, false, t0);
+            check(tooFewStep(r, true, false, 3, false, t0 + 8 * kMin) == TooFewStep::None && r.since == 0, "R27: refilled to 3: the clock clears");
+            check(tooFewStep(r, true, false, 2, false, t0 + 9 * kMin) == TooFewStep::Hold && r.since == t0 + 9 * kMin,
+                  "R27: under 3 again: a new 10 min");
+            check(tooFewStep(r, true, false, 2, false, t0 + 18 * kMin) == TooFewStep::Hold, "R27: 9 min into the new clock: holding");
+        }
+        {
+            TooFew x;
+            tooFewStep(x, true, false, 2, false, t0);
+            check(tooFewStep(x, false, false, 2, false, t0 + 11 * kMin) == TooFewStep::None && x.since == 0, "R27: switch turned off: no break-up, clock cleared");
+            tooFewStep(x, true, false, 2, false, t0);
+            check(tooFewStep(x, true, true, 2, false, t0 + 11 * kMin) == TooFewStep::None, "R27: a real player joined: exempt, no break-up");
+        }
+        check(huntHeldAway(true, true, true, false), "R27: partied, camp in Valkurm, standing in West Sarutabaruta [S]: no solo hunt");
+        check(!huntHeldAway(true, true, true, true), "R27: in the camp zone: hunts as before");
+        check(!huntHeldAway(true, true, false, false), "R27: no camp picked yet (forming): as before");
+        check(!huntHeldAway(true, false, true, false), "R27: not partied: as before");
+        check(!huntHeldAway(false, true, true, false), "R27: switch off: as before");
+    }
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

@@ -495,4 +495,53 @@ inline auto carriedLeft(const std::int32_t packed, const std::int64_t untilUnix,
     return markZone == zone && level <= markLevel ? (untilUnix - nowUnix) * 1000 : 0;
 }
 
+// ---- S415 R27 (PARTY_LOCAL_FIRST): too few at camp ----
+// A party with fewer than kTooFewMin present at camp (the short cap's present: alive, standing at camp, trusts count,
+// smoothed over kPresentWindowMs) does not pull at all. No stall releases it (not the short cap's lift, the composition
+// cap's escape or the ready-check cap). Under kTooFewMin for kTooFewBreakMs with no member on the way back (alive in
+// another zone or zoning), the leader breaks the party up. A real player's party and a farm party are exempt.
+inline constexpr int          kTooFewMin     = 3;
+inline constexpr std::int64_t kTooFewBreakMs = 10 * 60 * 1000;
+
+inline auto tooFewHolds(const bool on, const bool exempt, const int present) -> bool
+{
+    return on && !exempt && present < kTooFewMin;
+}
+
+struct TooFew
+{
+    std::int64_t since{}; // ms the party first had fewer than kTooFewMin present (0: not under)
+};
+
+enum class TooFewStep
+{
+    None,    // enough here (or exempt / switch off): the clock is cleared
+    Hold,    // too few: no pull; the clock runs
+    BreakUp, // too few for kTooFewBreakMs and nobody on the way back: the leader breaks the party up
+};
+
+// One look. A member on the way back holds the break-up but not the clock (the apart rules drop one that never
+// arrives, and then the party breaks up at once). Enough present again clears the clock.
+inline auto tooFewStep(TooFew& s, const bool on, const bool exempt, const int present, const bool onTheWay, const std::int64_t now) -> TooFewStep
+{
+    if (!tooFewHolds(on, exempt, present))
+    {
+        s.since = 0;
+        return TooFewStep::None;
+    }
+    if (s.since == 0)
+    {
+        s.since = now;
+    }
+    return now - s.since >= kTooFewBreakMs && !onTheWay ? TooFewStep::BreakUp : TooFewStep::Hold;
+}
+
+// S415 R27 (PARTY_LOCAL_FIRST): a partied bot starts no solo fight (hunt, prey seek, wander) outside its party's camp
+// zone. hasCamp: the party has picked a camp (its recruit row's zone is that camp's). A fight on the bot is still fought
+// (the combat path runs before the hunt).
+inline auto huntHeldAway(const bool on, const bool partied, const bool hasCamp, const bool inCampZone) -> bool
+{
+    return on && partied && hasCamp && !inCampZone;
+}
+
 } // namespace bots::pullcap

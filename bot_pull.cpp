@@ -16,6 +16,7 @@
 //
 
 #include "bots.h"
+#include "bot_idle_party.h"
 #include "bot_party_comp.h"
 #include "bot_party_gather.h"
 #include "bot_party_ready.h"
@@ -169,6 +170,11 @@ struct Pull
     int                                   compCapSaid{ -1 }; // the composition cap's top last logged (-1: none in force)
     pullcap::CompStall                    compStall;      // S415 R26: the composition cap's 4-min step-up and 4 more to the short cap
     bool                                  healerSkipSaid{}; // "skips X: no healer" said since the last pull went out
+    pullcap::TooFew                       tooFew;         // S415 R27: under kTooFewMin present at camp since (watchTooFew)
+    // S415 R27 item 4 (logging only): the last hold, for the idle-party line (watchIdleParty).
+    std::string                           lastWaitKey;    // the last wait key (waitSay, the gather wait "gather:k/N")
+    std::int64_t                          lastWaitAtMs{}; // when it was last judged (partyLocalMs)
+    std::int64_t                          nothingAtMs{};  // the puller last found nothing to pull
 };
 
 // By party leader.
@@ -629,6 +635,8 @@ auto healerDryAtCamp(CCharEntity* PChar, const Pull& pull) -> const CBattleEntit
     return nullptr;
 }
 
+auto tooFewAtCamp(const CCharEntity* PChar, const Pull& pull) -> int;
+
 // What the puller waits on before going out: a key (each reason is said once) and the party line, or an empty key when
 // it's ready. Judged the way a puller times it: on where the party will be when a monster `trip` seconds out gets to
 // camp. The fight at camp will be over, resting and Refresh go on meanwhile, the healer tops up anyone a Cure short,
@@ -665,6 +673,17 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
     {
         return { fmt::format("tank:{}", PTank->getName()),
                  fmt::format("Waiting on {}'s HP ({}%, needs {}%) before pulling another.", memberName(PTank), PTank->GetHPP(), need) };
+    }
+
+    // S415 R27 (PARTY_LOCAL_FIRST): fewer than 3 present at camp (the short cap's count; trusts count): no pull. Nothing
+    // releases this (not the short cap's lift, the composition escape or the ready cap); the ready clock starts over
+    // once enough are here. After 10 min the leader breaks the party up (watchTooFew).
+    if (const int few = tooFewAtCamp(PChar, pull); few >= 0)
+    {
+        pull.readySinceMs = 0;
+        pull.readyHoldKey.clear();
+        pull.readyKneel = false;
+        return { fmt::format("toofew:{}", few), fmt::format("Not pulling: too few here ({}), need {} at camp.", few, pullcap::kTooFewMin) };
     }
 
     struct Member
@@ -1157,6 +1176,30 @@ auto pullLevels(const CCharEntity* PChar, const Pull* pull, const position_t& ca
 {
     const auto zone = pull != nullptr ? pull->zone : (PChar->loc.zone != nullptr ? PChar->getZone() : xi::ZoneId{});
     return pullLevels(PChar, zone, camp, pull);
+}
+
+// S415 R27 (PARTY_LOCAL_FIRST): too few at camp. Exempt: switch off, no party, a party with a real player (the player
+// decides), an endgame farm party. Present is the short cap's (pullLevels: standing at camp, alive, trusts count,
+// smoothed over 10 s). Returns `present` when the party may not pull, -1 when it may.
+auto tooFewExempt(const CCharEntity* PChar) -> bool
+{
+    if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || partyHasRealPlayer(PChar->PParty))
+    {
+        return true;
+    }
+    const auto* PLead = PChar->PParty->GetLeader();
+    const auto* rec   = recruitByLeader(PLead != nullptr ? PLead->id : PChar->id);
+    return rec != nullptr && rec->farm;
+}
+
+auto tooFewAtCamp(const CCharEntity* PChar, const Pull& pull) -> int
+{
+    if (tooFewExempt(PChar))
+    {
+        return -1;
+    }
+    const int present = pullLevels(PChar, &pull, pull.camp).present;
+    return pullcap::tooFewHolds(true, false, present) ? present : -1;
 }
 
 // Another party's puller is already on this monster: its Pull still holds that target (outbound or bringing it back).
@@ -2600,6 +2643,199 @@ void watchPull(CCharEntity* PChar)
     }
 }
 
+// S415 R27 (PARTY_LOCAL_FIRST): the leader's too-few clock (pullcap::tooFewStep). Fewer than 3 present at camp holds
+// pulls (waitingOn); 10 min of that with no member on the way back (alive in another zone, or zoning) and no mob on the
+// party: the leader breaks the party up, so the members go back to solo and recruiting. Recruiting goes on meanwhile.
+void watchTooFew(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    auto* pull = pullFor(PChar);
+    if (pull == nullptr)
+    {
+        return;
+    }
+    const bool exempt  = tooFewExempt(PChar);
+    const int  present = exempt ? pullcap::kTooFewMin : pullLevels(PChar, pull, pull->camp).present;
+    bool       onTheWay = false;
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        if (PMember != nullptr && !PMember->isDead() && (PMember->loc.zone == nullptr || PMember->getZone() != pull->zone))
+        {
+            onTheWay = true;
+            break;
+        }
+    }
+    const auto now  = partyLocalMs(tick);
+    const auto step = pullcap::tooFewStep(pull->tooFew, partyLocalFirstOn(), exempt, present, onTheWay, now);
+    if (step != pullcap::TooFewStep::BreakUp || !partyMobs(PChar).empty() || charZoning(PChar))
+    {
+        return;
+    }
+    ShowInfoFmt("bots: {}'s party breaks up: too few at camp for {} min ({})", PChar->getName(), (now - pull->tooFew.since) / 60'000, present);
+    partySay(bot, "Not enough of us here to pull. Let's split up and find other groups.");
+    breakCamp(PChar); // pull is gone from here on
+    bot.invites.clear();
+    noteInvitesChanged();
+    disbandParty(bot, packets);
+    endRecruit(PChar->id, tick);
+}
+
+// ---- S415 R27 item 4 (logging only, no switch): idle bot-led parties (bot_idle_party.h) ----
+namespace
+{
+struct IdleRow
+{
+    uint32       partyId{};
+    std::int64_t firstSeenMs{};
+    std::int64_t lastPullMs{};
+    std::int64_t lastLineMs{};
+    std::string  note;     // a head-out note (noteIdleBlocker)
+    std::int64_t noteAtMs{};
+};
+std::unordered_map<uint32, IdleRow> idleRows; // by leader id
+struct IdleHour
+{
+    std::int64_t                      startMs{};
+    std::map<uint32, std::pair<std::string, std::string>> seen; // leader -> (state, reason category), the latest line
+};
+IdleHour idleHour;
+} // namespace
+
+void noteIdlePull(const uint32 leaderId, const timer::time_point tick)
+{
+    idleRows[leaderId].lastPullMs = partyLocalMs(tick);
+}
+
+void noteIdleBlocker(const uint32 leaderId, const std::string& why, const timer::time_point tick)
+{
+    auto& row    = idleRows[leaderId];
+    row.note     = why;
+    row.noteAtMs = partyLocalMs(tick);
+}
+
+void watchIdleParty(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    const auto now = partyLocalMs(tick);
+    // The hourly summary, from whichever leader looks first after the hour is up.
+    if (idleHour.startMs == 0)
+    {
+        idleHour.startMs = now;
+    }
+    else if (now - idleHour.startMs >= idleparty::kSummaryMs)
+    {
+        std::map<std::string, int> byState;
+        std::map<std::string, int> byReason;
+        for (const auto& [id, seen] : idleHour.seen)
+        {
+            ++byState[seen.first];
+            ++byReason[seen.second];
+        }
+        ShowInfoFmt("bots: idle parties hour: {} idle 10+ min; by state {}; by reason {}", idleHour.seen.size(), idleparty::countsText(byState),
+                    idleparty::countsText(byReason));
+        idleHour.seen.clear();
+        idleHour.startMs = now;
+        // Leaders that no longer lead anything are dropped here (once an hour).
+        std::erase_if(idleRows, [&](const auto& row) { return now - std::max({ row.second.firstSeenMs, row.second.lastPullMs, row.second.lastLineMs }) > 2 * idleparty::kSummaryMs; });
+    }
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    auto& row = idleRows[PChar->id];
+    if (row.partyId != PChar->PParty->GetPartyID() || row.firstSeenMs == 0)
+    {
+        row.partyId     = PChar->PParty->GetPartyID();
+        row.firstSeenMs = now;
+        row.lastLineMs  = 0;
+        return;
+    }
+    if (!idleparty::lineDue(std::max(row.firstSeenMs, row.lastPullMs), row.lastLineMs, now))
+    {
+        return;
+    }
+    row.lastLineMs = now;
+
+    idleparty::Facts f;
+    const auto* pull = pullFor(PChar);
+    const auto* rec  = recruitByLeader(PChar->id);
+    f.hasCamp        = pull != nullptr;
+    f.heading        = bot.headingOut || bot.returnUntil != timer::time_point{};
+    f.recruiting     = rec != nullptr && rec->campAvg == 0 && !rec->atCamp;
+    f.town           = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
+    f.members        = static_cast<int>(PChar->PParty->members.size());
+    if (PChar->isDead())
+    {
+        f.busy = "dead";
+    }
+    else if (bot.mission)
+    {
+        f.busy = "mission";
+    }
+    else if (bot.shop)
+    {
+        f.busy = "shop";
+    }
+    else if (bot.hourglass)
+    {
+        f.busy = "hourglass trip";
+    }
+    else if (bot.bag)
+    {
+        f.busy = "bag trip";
+    }
+    else if (townAfk(bot))
+    {
+        f.busy = "afk";
+    }
+    const auto campZone = pull != nullptr ? pull->zone : PChar->getZone();
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        if (PMember != nullptr && PMember != PChar && !PMember->isDead() && (PMember->loc.zone == nullptr || PMember->getZone() != campZone))
+        {
+            f.away     = PMember->getName();
+            f.awayZone = PMember->loc.zone != nullptr ? static_cast<int>(PMember->getZone()) : 0;
+            break;
+        }
+    }
+    int here = 0;
+    if (pull != nullptr)
+    {
+        here        = membersAtCamp(PChar, pull->zone, pull->camp);
+        const auto gc = gatherClocks.find(PChar->id);
+        f.gathering = (gc != gatherClocks.end() && partyGatherOn() && !gc->second.done) || (partyLocalFirstOn() && pull->campAtMs == 0);
+        if (now - pull->lastWaitAtMs <= idleparty::kFreshMs)
+        {
+            f.waitKey = pull->lastWaitKey;
+        }
+        f.nothing  = pull->nothingAtMs != 0 && now - pull->nothingAtMs <= idleparty::kFreshMs;
+        f.shortCap = pull->shortSkipSaid;
+        f.compCap  = pull->healerSkipSaid || pull->compCapSaid >= 0;
+        f.linkCap  = pull->linkSkipSaid;
+        if (f.nothing || f.waitKey == "nothing")
+        {
+            f.capTop = pullcap::maxPullLevel(pullLevels(PChar, pull, pull->camp));
+        }
+    }
+    else
+    {
+        here = static_cast<int>(std::ranges::count_if(PChar->PParty->members, [&](const CBattleEntity* PMember)
+                                                      { return PMember != nullptr && PMember->loc.zone != nullptr && PMember->getZone() == PChar->getZone(); }));
+    }
+    if (!row.note.empty() && now - row.noteAtMs <= idleparty::kNoteMs)
+    {
+        f.note = row.note;
+    }
+    const auto v     = idleparty::classify(f);
+    const auto state = idleparty::stateName(v.state, f.town);
+    ShowInfoFmt("bots: idle party: {} ({} members, {} {}, camp {}, idle {} min): {} - {}", PChar->getName(), f.members, here,
+                pull != nullptr ? "at camp" : "here", pull != nullptr ? std::to_string(static_cast<int>(pull->zone)) : std::string("none"),
+                (now - std::max(row.firstSeenMs, row.lastPullMs)) / 60'000, state, v.reason);
+    idleHour.seen[PChar->id] = { state, v.category };
+}
+
 auto partyRestAsked(const CCharEntity* PChar) -> bool
 {
     if (PChar == nullptr || PChar->PParty == nullptr || PChar->loc.zone == nullptr || !partyLocalFirstOn())
@@ -2769,6 +3005,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
     // Why it's holding off, said once each until the next pull.
     const auto waitSay = [&](const std::string& key, const std::string& line)
     {
+        pull->lastWaitKey  = key; // S415 R27 item 4
+        pull->lastWaitAtMs = partyLocalMs(tick);
         if (!line.empty() && pull->waitSaid.insert(key).second)
         {
             ShowInfoFmt("bots: {} waits: {}", PChar->getName(), line);
@@ -2838,6 +3076,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 }
                 if (step == GatherStep::Wait)
                 {
+                    pull->lastWaitKey  = fmt::format("gather:{}/{}", here, need); // S415 R27 item 4
+                    pull->lastWaitAtMs = partyLocalMs(tick);
                     if (gatherSayDue(clock.said, here, need))
                     {
                         ShowInfoFmt("bots: {} waits for the party ({}/{} at camp)", PLead != nullptr ? PLead->getName() : PChar->getName(), here, need);
@@ -2876,6 +3116,15 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                             : skipped.linkWhy == partyready::LinkRule::Pack ? fmt::format(", pack of {} over half of {}", 1 + skipped.linkers, lv.present)
                                                                             : fmt::format(", pack above lv{}", pullcap::maxPullLevel(lv) - partyready::kPackTopUnder));
             }
+            // S415 R27 (PARTY_LOCAL_FIRST): too few at camp holds every pull (waitingOn). Meanwhile no cap's stall runs:
+            // the short cap's step-up and lift, the composition escape and the link lift start over once enough are here.
+            const bool tooFewNow = !pull->force && tooFewAtCamp(PChar, *pull) >= 0;
+            if (tooFewNow)
+            {
+                pull->shortStall = {};
+                pull->compStall  = {};
+                pull->linkStall  = {};
+            }
             // S415 R25 (PARTY_LOCAL_FIRST): the composition cap. Its top is logged when it starts or changes (and once when
             // it ends); the nearest mob it kept the puller off, once per pull. The leader keeps recruiting a healer
             // (formParties, healer first).
@@ -2886,7 +3135,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R26: the composition cap's escape (the short cap's, pullcap::compStallStep): its refusals feed a
                 // clock; nothing pullable for 4 min: one level more; 4 more: up to the short cap's window. Starts over
                 // on a camp move or when the cap changes (a healer arrives at camp).
-                if (const int step = pullcap::compStallStep(pull->compStall, over, PMob != nullptr, skipped.healerMob != nullptr, partyLocalMs(tick));
+                if (const int step = tooFewNow ? 0 : pullcap::compStallStep(pull->compStall, over, PMob != nullptr, skipped.healerMob != nullptr, partyLocalMs(tick));
                     step > 0)
                 {
                     const auto stepped = pullLevels(PChar, pull, camp);
@@ -2934,7 +3183,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R24: a mob the link rule refused feeds the same clocks (a camp of linking packs only).
                 // R24 audit: only the cap's own refusals drive the short-cap stall; link-only stalls lift through LinkStall.
                 const bool anySkip = skipped.mob != nullptr;
-                const auto event   = pullcap::shortStallStep(pull->shortStall, lv.isShort, lv.present, PMob != nullptr, anySkip, partyLocalMs(tick));
+                const auto event   = tooFewNow ? pullcap::StallEvent::None
+                                                   : pullcap::shortStallStep(pull->shortStall, lv.isShort, lv.present, PMob != nullptr, anySkip, partyLocalMs(tick));
                 const auto* PLead = leaderOfParty(PChar);
                 if (event == pullcap::StallEvent::Notch)
                 {
@@ -2951,7 +3201,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 }
                 // S415 R24 (PARTY_LOCAL_FIRST): the link rule has left nothing pullable for 4 min (short or full party):
                 // it lifts for this party at this camp until the camp moves. Logged once (linkStallStep fires once).
-                if (partyLocalFirstOn() && partyready::linkStallStep(pull->linkStall, PMob != nullptr, skipped.linkMob != nullptr, partyLocalMs(tick)))
+                if (partyLocalFirstOn() && !tooFewNow && partyready::linkStallStep(pull->linkStall, PMob != nullptr, skipped.linkMob != nullptr, partyLocalMs(tick)))
                 {
                     ShowInfoFmt("bots: {} lifts the linking-pack rule: nothing pullable for 4 min ({} here)", PChar->getName(), lv.present);
                     PMob = pickTarget(PChar, *pull, tick);
@@ -2996,6 +3246,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 pull->stuckSince = {};
             }
 
+            if (PMob == nullptr)
+            {
+                pull->nothingAtMs = partyLocalMs(tick); // S415 R27 item 4
+            }
             if (PMob == nullptr && tick - pull->noTargetAt >= kNoTargetLog)
             {
                 pull->noTargetAt   = tick;
@@ -3036,6 +3290,12 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             pull->shortSkipSaid = false;
             pull->linkSkipSaid  = false; // S415 R23
             pull->healerSkipSaid = false; // S415 R25
+            pull->lastWaitKey.clear();    // S415 R27 item 4
+            pull->nothingAtMs = 0;
+            if (const auto* PIdleLead = leaderOfParty(PChar); PIdleLead != nullptr)
+            {
+                noteIdlePull(PIdleLead->id, tick);
+            }
             pull->afterCap      = pull->readyCapped; // S415 R24: the healer-dry abort leaves this one alone
             pull->readyCapped   = false;
             pull->readyKneel    = false;

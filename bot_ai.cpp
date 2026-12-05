@@ -13,6 +13,7 @@
 #include "bot_helm_data.h"
 #include "bot_harem_data.h"
 #include "bot_route.h"
+#include "bot_pull_cap.h"
 #include "map/spawn_slot.h"
 
 #include "common/database.h"
@@ -3366,6 +3367,33 @@ auto huntFieldReady(const CCharEntity* PChar) -> bool
 // outside this bot's party, is left alone. Something that attacks the bot is still fought (combatTarget).
 // CROWD, below SOLO_BELOW in a starter zone: the shared snapshot above, so the claim check is not one mob
 // walk per bot and two bots do not take the same mob.
+// S415 R27 (PARTY_LOCAL_FIRST): a partied bot whose party has picked a camp (its recruit row's zone is the camp's) starts
+// no solo fight outside that zone (pullcap::huntHeldAway). Logged once per bot per 5 min.
+auto huntHeldAwayFromCamp(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    const auto* rec     = recruitFor(PChar);
+    const bool  hasCamp = rec != nullptr && !rec->farm && (rec->campAvg > 0 || rec->atCamp) && rec->zone != xi::ZoneId{};
+    if (!pullcap::huntHeldAway(partyLocalFirstOn(), true, hasCamp, hasCamp && PChar->getZone() == rec->zone))
+    {
+        return false;
+    }
+    static std::unordered_map<uint32, timer::time_point> said;
+    if (auto& at = said[bot.charId]; at == timer::time_point{} || tick - at >= std::chrono::minutes(5))
+    {
+        at = tick;
+        ShowInfoFmt("bots: {} holds its hunt: partied, camp in zone {} (here {})", bot.name, static_cast<int>(rec->zone), static_cast<int>(PChar->getZone()));
+    }
+    if (said.size() > 4096)
+    {
+        std::erase_if(said, [&](const auto& row) { return tick - row.second > std::chrono::minutes(10); });
+    }
+    return true;
+}
+
 auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> CBattleEntity*
 {
     if (tick < bot.nextHunt)
@@ -6474,6 +6502,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         // R26 audit: a full party has no seat for a healer; don't hold it in town for nothing.
         if (PChar->PParty->members.size() < 6 && partycomp::headOutWaitsForHealer(comp, static_cast<std::int64_t>(recruitingSec)))
         {
+            noteIdleBlocker(PChar->id, "no healer / recruiting", tick); // S415 R27 item 4
             if (healerHoldSaid[PChar->id] != 1)
             {
                 healerHoldSaid[PChar->id] = 1;
@@ -6570,6 +6599,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         erasePartyStay(PChar);
         settleRefusedDepart();
         ShowInfoFmt("bots: {}'s party has no camp to head to (avg {})", PChar->getName(), average);
+        noteIdleBlocker(PChar->id, "no camp to head to", tick); // S415 R27 item 4
         return;
     }
     if (zoneLoopAvoids(bot, 0, camp->zone, tick))
@@ -20732,6 +20762,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         ShowInfoFmt("bots: {} got its pathfinder back after a charm", bot.name);
     }
     watchPull(PChar);
+    watchTooFew(bot, packets, PChar, tick); // S415 R27: a party under 3 at camp for 10 min breaks up
+    watchIdleParty(bot, PChar, tick);       // S415 R27 item 4: logging only
 
     // Prices stay up while the bot is still in the zone. Leaving clears them, then the zone change that was waiting runs.
     if (const auto held = bazaarHeldZone(PChar))
@@ -24021,6 +24053,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
 
         if (subjobFocus)
+        {
+            return;
+        }
+        // S415 R27 (PARTY_LOCAL_FIRST): a partied leader outside its party's camp zone (its recruit walk held, or
+        // failed) used to hunt here with its party following, far from the camp. No solo fight, prey seek or wander
+        // there; a mob on the bot or the party is still fought above.
+        if (huntHeldAwayFromCamp(bot, PChar, tick))
         {
             return;
         }

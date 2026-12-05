@@ -4228,6 +4228,10 @@ void noteCampHeading(uint32 leaderId, timer::time_point tick, int partySize = 0)
 // members.size(). Split: the larger of that and accounts_parties (members on other maps count).
 auto gatherPartySize(const CCharEntity* PChar) -> int;
 void watchPull(CCharEntity* PChar); // every tick: what the pull under way is taking out of the party
+void watchTooFew(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick); // S415 R27: a leader with too few at camp for 10 min breaks up
+void watchIdleParty(Bot& bot, CCharEntity* PChar, timer::time_point tick); // S415 R27 item 4: "idle party" lines (logging only)
+void noteIdlePull(uint32 leaderId, timer::time_point tick);                // S415 R27 item 4: this party just pulled ("is going for")
+void noteIdleBlocker(uint32 leaderId, const std::string& why, timer::time_point tick); // S415 R27 item 4: a head-out hold, for the idle line
 // S415 R19 (PARTY_LOCAL_FIRST): the party rests to full after a heavy pull (rest() kneels this member), and a wiped
 // camp zone is unsafe for that level and below for 30 min (ms left, 0 when none). Both false / 0 with the switch off.
 // S415 R20: the mark is this process's table and the one PLeader carries (char vars set at the wipe; another process).
