@@ -4216,6 +4216,10 @@ void noteCampHeading(uint32 leaderId, timer::time_point tick, int partySize = 0)
 // members.size(). Split: the larger of that and accounts_parties (members on other maps count).
 auto gatherPartySize(const CCharEntity* PChar) -> int;
 void watchPull(CCharEntity* PChar); // every tick: what the pull under way is taking out of the party
+// S415 R19 (PARTY_LOCAL_FIRST): the party rests to full after a heavy pull (rest() kneels this member), and a wiped
+// camp zone is unsafe for that level and below for 30 min (ms left, 0 when none). Both false / 0 with the switch off.
+auto partyRestAsked(const CCharEntity* PChar) -> bool;
+auto campUnsafeFor(xi::ZoneId zone, int level, timer::time_point tick) -> std::int64_t;
 auto pullStatus(const CCharEntity* PChar) -> std::string;
 auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>; // the note to answer with, when the line says what to pull
 auto pullChoiceText(const CCharEntity* PChar) -> std::string; // "Pulling only Siege Bat." or ""

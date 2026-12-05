@@ -3667,7 +3667,8 @@ auto rest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
     const bool lowHP   = PChar->GetHPP() < kRestHPP;
     const bool keepsTP = signetWorks(PChar) || PChar->health.tp == 0;
     const bool healer  = healerBeside(PChar);
-    bool       low     = bot.restNow || wantsRest(PChar);
+    // S415 R19: a party rest after a heavy pull kneels everyone at camp until full.
+    bool       low     = bot.restNow || wantsRest(PChar) || partyRestAsked(PChar);
     // A solo beastmaster sits at low HP, or at 30% MP or under, between fights. Other jobs keep the line above.
     if (bstSoloer(PChar) && PChar->PParty == nullptr)
     {
@@ -6378,6 +6379,19 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         {
             table = pickTableCamp(PChar, average, kNoTable);
         }
+        // S415 R19 (PARTY_LOCAL_FIRST): a camp zone this level wiped in within 30 min is skipped once for the next row.
+        if (table && campUnsafeFor(table->place.zone, average, tick) > 0)
+        {
+            ShowInfoFmt("bots: {}'s party skips camp in zone {} (unsafe after a wipe, {} min left, avg {})", PChar->getName(),
+                        static_cast<uint16>(table->place.zone), (campUnsafeFor(table->place.zone, average, tick) + 59999) / 60000, average);
+            const auto unsafeIndex = table->index;
+            storedPin              = false;
+            table                  = pickTableCamp(PChar, average, unsafeIndex);
+            if (table && campUnsafeFor(table->place.zone, average, tick) > 0)
+            {
+                table.reset();
+            }
+        }
         if (table)
         {
             camp = table->place;
@@ -6386,6 +6400,12 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     if (!camp)
     {
         camp = pickPartyCamp(PChar, level);
+        if (camp && !farmParty && campUnsafeFor(camp->zone, average, tick) > 0)
+        {
+            ShowInfoFmt("bots: {}'s party skips camp in zone {} (unsafe after a wipe, {} min left, avg {})", PChar->getName(),
+                        static_cast<uint16>(camp->zone), (campUnsafeFor(camp->zone, average, tick) + 59999) / 60000, average);
+            camp.reset();
+        }
     }
     if (!camp)
     {
