@@ -1404,6 +1404,34 @@ class BotModule : public CPPModule
                         bots::tickprof::reset();
                         ShowInfoFmt("bots: tick {:.1f} ms average, {:.1f} ms worst over {} ticks, {} bots online{}", avg, worst, ticks, module.online_.size(), pilotNote);
                     }
+                    // S415 R15: party fights per minute and per hour (logging only). noteSoloFight's "engages" is solo only.
+                    {
+                        int partied = 0;
+                        for (const auto& one : module.online_)
+                        {
+                            if (const auto* POne = one.entity(); POne != nullptr && POne->PParty != nullptr)
+                            {
+                                ++partied;
+                            }
+                        }
+                        const auto fights = bots::partylocal::takeMinute(bots::partylocal::partyFights(), partied);
+                        ShowInfoFmt("bots: party fights: pulls {}, kills {}, parties fighting {} (meet fights {}, partied bots {})", fights.minute.pulls,
+                                    fights.minute.kills, fights.minute.parties.size(), fights.minute.meetSolos, partied);
+                        if (fights.hourDue)
+                        {
+                            ShowInfoFmt("bots: party fights hour: pulls {}, kills {}, parties fighting {}, meet fights {}, partied bot-hours {:.1f}, "
+                                        "pulls per partied bot-hour {:.2f}, kills per partied bot-hour {:.2f}",
+                                        fights.hour.pulls, fights.hour.kills, fights.hour.parties.size(), fights.hour.meetSolos, fights.partiedBotHours,
+                                        bots::partylocal::perBotHour(fights.hour.pulls, fights.partiedBotHours),
+                                        bots::partylocal::perBotHour(fights.hour.kills, fights.partiedBotHours));
+                        }
+                        if (const auto local = bots::partylocal::takeLocalStats(); bots::partyLocalFirstOn() || local.any())
+                        {
+                            ShowInfoFmt("bots: party local: invites local {} far {}, far refused: at cap {}, bots with a stalled walk {}, bots on a blocked road {}; "
+                                        "head-outs with who's here {}, can't-reach drops {}",
+                                        local.localInvites, local.farInvites, local.farCapped, local.farStalled.size(), local.farRoad.size(), local.headOuts, local.drops);
+                        }
+                    }
                     if (bots::quietZonesOn())
                     {
                         const auto [zones, dropped] = takeQuietReport();
@@ -3657,6 +3685,77 @@ class BotModule : public CPPModule
                 return zone != rec->zone && toward && idle(candidate) && !held(candidate, PChar->id);
             };
 
+            // S415 R15 PARTY_LOCAL_FIRST: the leader's zone, the camp (recruit) zone and the band's meet zones are local.
+            // A party takes local bots first and at most partylocal::kMaxFar members from anywhere else; a far bot whose
+            // walk stalled in the last 10 minutes, or whose every line toward the party is penalised (North Gustaberg
+            // off the terrace toward Konschtat too), is not invited. Off: no change below.
+            const bool localOn    = bots::partyLocalFirstOn();
+            const auto leaderZone = static_cast<uint16>(PChar->getZone());
+            const auto isLocal    = [&](const bots::Bot& candidate) -> bool
+            {
+                const auto* PCand = candidate.entity();
+                return PCand != nullptr && PCand->loc.zone != nullptr &&
+                       bots::partylocal::localRecruit(static_cast<uint16>(PCand->getZone()), leaderZone, static_cast<uint16>(rec->zone),
+                                                      static_cast<uint16>(rec->meetTown), static_cast<uint16>(rec->meetDoor), static_cast<uint16>(rec->meetDoor2));
+            };
+            int farMembers = 0;
+            if (localOn && PChar->PParty != nullptr)
+            {
+                for (const auto* PMember : PChar->PParty->members)
+                {
+                    if (PMember == nullptr || PMember == PChar || PMember->objtype != TYPE_PC || PMember->loc.zone == nullptr)
+                    {
+                        continue;
+                    }
+                    if (!bots::partylocal::localRecruit(static_cast<uint16>(PMember->getZone()), leaderZone, static_cast<uint16>(rec->zone),
+                                                        static_cast<uint16>(rec->meetTown), static_cast<uint16>(rec->meetDoor), static_cast<uint16>(rec->meetDoor2)))
+                    {
+                        ++farMembers;
+                    }
+                }
+            }
+            const bool farSeat = !localOn || bots::partylocal::farSeatOpen(farMembers);
+            const auto nowMs   = bots::partyLocalMs(now);
+            // A far candidate this party may still invite. Local candidates never reach this.
+            const auto farOk = [&](bots::Bot& candidate) -> bool
+            {
+                if (!localOn)
+                {
+                    return true;
+                }
+                if (!farSeat)
+                {
+                    return false;
+                }
+                auto& stats = bots::partylocal::localStats();
+                if (bots::partylocal::walkTroubledRecently(candidate.charId, nowMs))
+                {
+                    stats.farStalled.insert(candidate.charId);
+                    return false;
+                }
+                if (const auto why = bots::recruitRoadBlocked(candidate.entity(), rec->zone); !why.empty())
+                {
+                    stats.farRoad.insert(candidate.charId);
+                    static std::map<uint32, timer::time_point> told;
+                    if (auto& at = told[candidate.charId]; at == timer::time_point{} || now - at >= std::chrono::minutes(30))
+                    {
+                        at = now;
+                        ShowInfoFmt("bots: {} not invited to {}'s party in {}: {}", candidate.name, bot->name, zoneText(rec->zone), why);
+                    }
+                    return false;
+                }
+                return true;
+            };
+            bool farCapNoted = false;
+            const auto noteFarCap = [&]()
+            {
+                if (localOn && !farSeat && !farCapNoted)
+                {
+                    farCapNoted = true;
+                    ++bots::partylocal::localStats().farCapped;
+                }
+            };
+
             std::vector<bots::Bot*> same;
             std::vector<bots::Bot*> far;
             // RECRUIT_NEAR: zones beyond the camp, nearest first. Their candidates are built only when the
@@ -3692,6 +3791,32 @@ class BotModule : public CPPModule
                         }
                     }
                 }
+                // PARTY_LOCAL_FIRST: the leader's zone and the meet zones are local too, after the camp zone.
+                if (localOn)
+                {
+                    std::set<uint16> extra;
+                    for (const auto key : { leaderZone, static_cast<uint16>(rec->meetTown), static_cast<uint16>(rec->meetDoor), static_cast<uint16>(rec->meetDoor2) })
+                    {
+                        if (key != 0 && key != static_cast<uint16>(rec->zone))
+                        {
+                            extra.insert(key);
+                        }
+                    }
+                    for (const auto key : extra)
+                    {
+                        if (const auto at = atZone.find(key); at != atZone.end())
+                        {
+                            for (const auto i : at->second)
+                            {
+                                // A local bot outside the camp zone is still pulled across a line: the far gate's idle/busy test applies.
+                                if (i < online_.size() && freeAgent(online_[i]) && farFree(i) && static_cast<uint16>(online_[i].entity()->getZone()) == key)
+                                {
+                                    same.push_back(&online_[i]);
+                                }
+                            }
+                        }
+                    }
+                }
                 // Below 10 stays in the zone.
                 if (bots::partyBandCenter(PChar) >= 10)
                 {
@@ -3701,6 +3826,12 @@ class BotModule : public CPPModule
                     {
                         (void)idxs;
                         const auto zone = static_cast<xi::ZoneId>(key);
+                        // PARTY_LOCAL_FIRST: the local zones are already in the camp band above.
+                        if (localOn && bots::partylocal::localRecruit(key, leaderZone, static_cast<uint16>(rec->zone), static_cast<uint16>(rec->meetTown),
+                                                                      static_cast<uint16>(rec->meetDoor), static_cast<uint16>(rec->meetDoor2)))
+                        {
+                            continue;
+                        }
                         if (zone != rec->zone)
                         {
                             zones.push_back(bots::RecruitZone{ key, bots::recruitFootHops(rec->zone, zone) });
@@ -3753,6 +3884,28 @@ class BotModule : public CPPModule
                 {
                     consider(online_[i]);
                 }
+                // PARTY_LOCAL_FIRST: a bot standing in a meet zone or the leader's zone is local; one only walking to a
+                // meet from elsewhere is far and passes farOk.
+                if (localOn)
+                {
+                    std::vector<bots::Bot*> stillFar;
+                    for (auto* one : far)
+                    {
+                        if (isLocal(*one))
+                        {
+                            same.push_back(one);
+                        }
+                        else if (farOk(*one))
+                        {
+                            stillFar.push_back(one);
+                        }
+                    }
+                    if (!far.empty() && !farSeat)
+                    {
+                        noteFarCap();
+                    }
+                    far = std::move(stillFar);
+                }
             }
 
             // A band of 10 or higher that is not at its gathering spot or camp does not invite from where it is standing.
@@ -3794,7 +3947,11 @@ class BotModule : public CPPModule
                     pick = pickRole(folded, narrowed, static_cast<int>(rec->center), lo, hi, true, rec->meetTown, rec->meetDoor, rec->meetDoor2);
                     return pick != nullptr;
                 };
-                if (!pickFrom(same))
+                if (!pickFrom(same) && !farSeat)
+                {
+                    noteFarCap();
+                }
+                else if (pick == nullptr)
                 {
                     (void)bots::recruitFirstBand(nearBands, [&](const bots::RecruitBand& band) -> bool
                     {
@@ -3818,7 +3975,7 @@ class BotModule : public CPPModule
                                 {
                                     continue;
                                 }
-                                if (farFree(i) && freeAgent(online_[i]))
+                                if (farFree(i) && freeAgent(online_[i]) && farOk(online_[i]))
                                 {
                                     cands.push_back(&online_[i]);
                                 }
@@ -3850,6 +4007,11 @@ class BotModule : public CPPModule
                 bot->invites.push_back(pick->name);
                 bots::noteInvitesChanged();
                 pending.insert(pick->name);
+                if (localOn)
+                {
+                    auto& stats = bots::partylocal::localStats();
+                    ++(isLocal(*pick) ? stats.localInvites : stats.farInvites);
+                }
             }
             bots::recruitInvited(PChar->id, now);
         }

@@ -702,6 +702,7 @@ auto guardWalk(CCharEntity* PChar, const position_t& pos, const float within, co
         {
             ShowInfoFmt("bots: {} stuck going to {} in {} at {:.1f},{:.1f},{:.1f}", PChar->getName(), track.what, zoneText(PChar), track.fitted.x, track.fitted.y,
                         track.fitted.z);
+            noteWalkTrouble(PChar->id, tick); // S415 R15: PARTY_LOCAL_FIRST reads it (recorded either way)
             track.blocked   = true;
             track.blockedAt = track.requested;
             track.pending   = true;

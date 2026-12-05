@@ -224,7 +224,7 @@ auto main() -> int
     }
 
     // Switches the module must keep in the example by name, read or not.
-    for (const char* key : { "RECRUIT_NEAR", "ZONE_PRESENCE", "ZONE_PRESENCE_FLOORS", "MEET_FIX", "MOVE_HOP_MINUTES", "MOVE_FALLBACK_SECONDS" })
+    for (const char* key : { "RECRUIT_NEAR", "PARTY_LOCAL_FIRST", "ZONE_PRESENCE", "ZONE_PRESENCE_FLOORS", "MEET_FIX", "MOVE_HOP_MINUTES", "MOVE_FALLBACK_SECONDS" })
     {
         if (!example.contains(key))
         {

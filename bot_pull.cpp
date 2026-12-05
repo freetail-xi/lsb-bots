@@ -2175,6 +2175,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             startSample(PChar, *pull);
             ShowInfoFmt("bots: {} is going for {} (level {}, {:.0f} yalms from camp, back in ~{:.0f}s{})", PChar->getName(), PMob->getName(), PMob->GetMLevel(),
                         distance(camp, PMob->loc.p), pull->expected * pull->pace, pull->force ? ", told to pull anyway" : "");
+            // S415 R15: the party fight counter (bots: party fights: ...). Logging only.
+            partylocal::notePull(partylocal::partyFights(), PChar->PParty != nullptr ? PChar->PParty->GetPartyID() : 0);
             // announced stays the "incoming!" line. This one is only "pulling X": a new mob always,
             // the same mob again only after 30s. The opener does not say a second "Pulling X".
             if (pull->selectId != PMob->id || pull->selectAt == timer::time_point{} || tick - pull->selectAt >= std::chrono::seconds(30))

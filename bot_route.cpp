@@ -1155,6 +1155,7 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
         }
     }
     ShowInfoFmt("bots: {} route failed ({}): {}", name, label, why);
+    noteWalkTrouble(id, timer::now()); // S415 R15: PARTY_LOCAL_FIRST reads it (recorded either way)
     eraseWalk(id);
     if (dropFallback)
     {
@@ -4898,6 +4899,7 @@ auto dropShipGap(Walk& walk, CCharEntity* PChar, const std::string_view why) -> 
             gFallback.erase(PChar->id);
         }
         ShowInfoFmt("bots: {} route failed ({}): {}", PChar->getName(), label, why);
+        noteWalkTrouble(PChar->id, now);
         dropSearch(walk);
         walk.hops.clear();
         walk.at          = 0;
@@ -6943,6 +6945,7 @@ void logPartyStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const std::s
                     "stand {} mode {} path {}",
                     PChar->getName(), hop.tag, walk.tripWhat, stallSeconds(walk), hop.lineId, static_cast<uint16>(hop.from), static_cast<uint16>(hop.to), at.x, at.y,
                     at.z, hop.origin.x, hop.origin.y, hop.origin.z, hop.scaleX, hop.scaleZ, flat, dy, stand, mode, pathDebug(PChar->id));
+        noteWalkTrouble(PChar->id, timer::now());
     }
 }
 
@@ -7900,6 +7903,61 @@ auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at) -> int
         return -1;
     }
     return rows.hops[id];
+}
+
+// S415 R15 PARTY_LOCAL_FIRST: a far candidate whose every line toward the meet (the exits of its zone one foot hop
+// nearer, recruitFootHops from the meet) is penalised by LineStall, or is North Gustaberg's Konschtat line seen
+// from off the terrace. Empty: not blocked (also when the zone has no walk to the meet inside the cap: the
+// recruit gate already judges that).
+auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std::string_view
+{
+    if (PCand == nullptr || PCand->loc.zone == nullptr || static_cast<uint16>(meet) == 0)
+    {
+        return {};
+    }
+    const auto at = PCand->getZone();
+    if (at == meet)
+    {
+        return {};
+    }
+    const int hops = recruitFootHops(meet, at);
+    const auto zone = zoneIndex(at);
+    if (hops <= 0 || zone < 0 || static_cast<std::size_t>(zone) >= gExits.size())
+    {
+        return {};
+    }
+    const bool ngLow     = at == xi::ZoneId::NorthGustaberg && partylocal::ngOffTerrace(PCand->loc.p.y);
+    const auto nowMs     = tickMs(timer::now());
+    int        toward    = 0;
+    bool       ngBlocked = false;
+    for (const auto ei : gExits[static_cast<std::size_t>(zone)])
+    {
+        if (ei >= gEdges.size())
+        {
+            continue;
+        }
+        const auto& edge = gEdges[ei];
+        if (edge.to == at || recruitFootHops(meet, edge.to) != hops - 1)
+        {
+            continue;
+        }
+        ++toward;
+        if (ngLow && edge.to == xi::ZoneId::KonschtatHighlands)
+        {
+            ngBlocked = true;
+            continue;
+        }
+        if (linePenalty(ei, nowMs) > 0.0f)
+        {
+            continue;
+        }
+        return {};
+    }
+    if (toward == 0)
+    {
+        return {};
+    }
+    return ngBlocked ? std::string_view("North Gustaberg off the terrace, Konschtat line unreachable") : std::string_view("only road crosses a penalised zone line");
 }
 
 auto footReachCached(const xi::ZoneId from) -> bool

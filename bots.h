@@ -11,6 +11,7 @@
 #include "bot_camp_claims.h"
 #include "bot_camps_data.h"
 #include "bot_join_words.h"
+#include "bot_party_local.h"
 
 #include "common/cbasetypes.h"
 #include "common/database.h"
@@ -1836,6 +1837,31 @@ inline auto recruitNearOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.RECRUIT_NEAR", false); });
 }
 
+// S415 R15 (default false). On: a party fills from its leader's zone, its camp zone and its band's meet zones
+// first, takes at most two members from anywhere else, and never a far bot whose walk stalled in the last
+// 10 minutes or whose road to the party only crosses a penalised zone line (North Gustaberg lowland toward
+// Konschtat too). Three members together head out (full at once, short after two minutes) and the apart ones
+// follow to the camp. An apart member with two stuck walks, or no zone change in five minutes, is dropped
+// ("can't reach"). Members waiting at a field meet fight Easy Prey / Decent Challenge mobs within 60 yalms.
+// Off: the recruit, head-out and kick rules of 1bb8d68.
+inline auto partyLocalFirstOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_LOCAL_FIRST", false); });
+}
+
+// The clock bot_party_local.h's walk-trouble table and fight counter use.
+inline auto partyLocalMs(const timer::time_point tick) -> std::int64_t
+{
+    return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(tick.time_since_epoch()).count());
+}
+
+// A walk stuck, failed or stalled: one row in partylocal::walkTroubles (recorded with the switch on or off).
+inline void noteWalkTrouble(const uint32 charId, const timer::time_point tick)
+{
+    partylocal::noteWalkTrouble(charId, partyLocalMs(tick));
+}
+
 // Two routes this close, in seconds, are the same trip: take the one that spends less gil.
 inline auto moveTieSeconds() -> uint32
 {
@@ -2627,6 +2653,8 @@ struct Bot
     uint8                       soloCasts{};
     uint32                      soloAdd{};       // one add already logged for this fight
     timer::time_point           soloAt{};
+    uint32                      meetSoloMob{};   // PARTY_LOCAL_FIRST: the mob this member took while the party waits at the meet
+    uint32                      partyFightMob{}; // the mob this partied bot is fighting (the party fight counter's kill check)
     bool                        loginNoted{};    // this login is already a diary line
     bool                        loginPrepare{};  // the first gear prepare is still owed. A tick runs only a few of these
     bool                        loginSort{};     // the first inventory sort is still owed. Same budget, separate from later sorts
