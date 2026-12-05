@@ -436,15 +436,18 @@ auto main() -> int
     {
         const std::int64_t t0 = 10 * kMin;
         CompStall          s;
-        check(compStallStep(s, 0, false, true, t0) == 0 && s.over == 0, "R26: the composition cap refuses: the clock runs");
+        check(compStallStep(s, 0, false, true, t0) == 0 && s.over == 1, "R26: the composition cap refuses: the clock runs");
         check(compStallStep(s, 0, false, false, t0 + 4 * kMin) == 1, "R26: 4 min with nothing pullable: one level more");
-        check(compStallStep(s, 0, false, false, t0 + 8 * kMin) == 2, "R26: 4 more: up to the short cap");
-        check(compStallOver(0, 2, 5, false) == 2 && compStallOver(0, 2, 5, true) == 3, "R26: 5 here: the short window (+2, +3 with its step-up)");
-        check(compStallOver(0, 2, 2, true) == 1, "R26: 2 here with the short step-up: +1");
+        check(compStallStep(s, 0, false, false, t0 + 8 * kMin) == 2, "R26: 4 more: the cap comes off");
+        check(compStallOver(0, 1, 5, false) == 1, "R26 audit: step 1 is +1");
+        check(!compStallOver(0, 2, 2, true).has_value() && !compStallOver(1, 2, 4, false).has_value(), "R26 audit: step 2 takes the composition cap off");
         check(shortWindowOver(6, false) == kShortNever, "R26: a full party: never past kShortNever");
-        // The cap applies after the short cap; step 2 makes it no lower than the short cap.
-        const auto lv = pullLevels(10, 6, 10, true, 4, 10, false, false, 10 + *compStallOver(0, 2, 4, false));
-        check(maxPullLevel(lv) == 11 && !lv.healerCapped && lv.shortCapped, "R26: step 2, 4 here: the short cap's lv11 is the top");
+        {
+            CompStall f;
+            compStallStep(f, 1, false, true, t0);
+            compStallStep(f, 0, false, true, t0 + 2 * kMin);
+            check(compStallStep(f, 1, false, true, t0 + 4 * kMin) == 1, "R26 audit: a low healer flipping in and out of range keeps the clock");
+        }
         CompStall moved = s;
         moved           = CompStall{}; // the caller's reset on a camp move
         check(compStallStep(moved, 0, false, false, t0 + 9 * kMin) == 0 && moved.step == 0, "R26: a camp move starts over");

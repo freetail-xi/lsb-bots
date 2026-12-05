@@ -186,14 +186,14 @@ int main()
         check(maxPullLevel(lv) == 12 && !lv.healerCapped, "R26: step 2: the short cap's lv12, the composition cap no longer lower");
         // A lifted short cap: step 2 still never past the short cap's window.
         const auto lifted = pullLevels(10, 6, 10, true, 5, 10, false, true, healerCapTop(compStallOver(over, 2, 5, false), 10, 10));
-        check(maxPullLevel(lifted) == 12 && lifted.healerCapped, "R26: short cap lifted: step 2 stops at the short window (lv12)");
+        check(!lifted.healerCapped, "R26 audit: step 2 takes the composition cap off (other caps still apply)");
         // A full melee party: the window is kShortNever (avg + 3).
         const auto full = pullLevels(10, 6, 10, true, 6, 10, false, false, healerCapTop(compStallOver(over, 2, 6, false), 10, 10));
-        check(maxPullLevel(full) == 13, "R26: full party, step 2: up to avg + 3 (never the band's +5)");
+        check(!full.healerCapped && maxPullLevel(full) <= 15, "R26 audit: full party, step 2: composition cap off, the camp band still bounds it");
         check(compStallStep(st, over, false, true, t0 + 3 * m4) == 0 && st.step == 2, "R26: no step past 2");
         // A healer arrives: the cap changes, the stall starts over.
-        check(compStallStep(st, std::optional<int>(1), false, true, t0 + 3 * m4) == 0 && st.step == 0 && st.since == t0 + 3 * m4,
-              "R26: a low healer arrives (cap 0 -> 1): the stall starts over");
+        check(compStallStep(st, std::optional<int>(1), false, true, t0 + 3 * m4) == 0 && st.step == 2,
+              "R26 audit: the cap's value changing (0 -> 1) keeps the stall (no reset on flapping)");
         check(compStallStep(st, std::nullopt, false, false, t0 + 3 * m4) == 0 && st.step == 0 && st.over == -1, "R26: a real healer: no cap, no stall");
         // Something pullable stops the clock.
         CompStall p;
@@ -204,9 +204,8 @@ int main()
         check(compStallStep(e, over, false, false, t0) == 0 && e.since == 0 && compStallStep(e, over, false, false, t0 + 2 * m4) == 0,
               "R26: no refusal: no clock");
         // Low healer (avg + 1), 3 here: the short window (avg + 0) is lower; the steps never raise past the cap's own over.
-        check(compStallOver(1, 1, 3, false) == 1 && compStallOver(1, 2, 3, false) == 1, "R26: low healer, 3 here: steps stay at avg + 1");
-        check(compStallOver(0, 1, 3, false) == 0, "R26: no healer, 3 here: step 1 never past the short window (avg + 0)");
-        check(compStallOver(0, 1, 4, true) == 1 && compStallOver(0, 2, 4, true) == 2, "R26: 4 here with the short step-up: +1 then +2");
+        check(compStallOver(1, 1, 3, false) == 2 && !compStallOver(1, 2, 3, false).has_value(), "R26 audit: low healer: +1 then off");
+        check(compStallOver(0, 1, 3, false) == 1 && !compStallOver(0, 2, 4, true).has_value(), "R26 audit: no healer: +1 then off");
         check(!compStallOver(std::nullopt, 2, 5, false).has_value(), "R26: no cap stays no cap");
     }
 

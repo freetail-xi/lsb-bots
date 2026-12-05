@@ -296,8 +296,11 @@ inline auto compStallOver(const std::optional<int> over, const int step, const i
     {
         return over;
     }
-    const int window = std::max(*over, shortWindowOver(present, notch));
-    return step == 1 ? std::min(*over + 1, window) : window;
+    // R26 audit: step 2 takes the composition cap off entirely (the other caps - short cap, lift, camp band - still
+    // apply), so a no-healer party at a camp of +1..+5 prey always gets to pull in the end.
+    (void)present;
+    (void)notch;
+    return step == 1 ? std::optional<int>{ *over + 1 } : std::nullopt;
 }
 
 // One step per Waiting check. over: the composition cap's own over (nullopt: none); pullable: a mob was picked;
@@ -305,7 +308,9 @@ inline auto compStallOver(const std::optional<int> over, const int step, const i
 // else 0. A clock keeps running while the refused mob is briefly missing; only something pullable stops it.
 inline auto compStallStep(CompStall& s, const std::optional<int> over, const bool pullable, const bool skipped, const std::int64_t now) -> int
 {
-    const int key = over ? *over : -1;
+    // R26 audit: key on whether the cap applies at all, not its value - a low healer stepping in and out of the
+    // gather range flips the value (1 <-> 0) and must not restart the clock.
+    const int key = over ? 1 : -1;
     if (key != s.over)
     {
         s      = CompStall{};

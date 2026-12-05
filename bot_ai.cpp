@@ -6471,7 +6471,8 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     if (partyLocalFirstOn() && !depart && !heldPull && rec != nullptr && !rec->farm && !bot.egFarm && !partyHasRealPlayer(PChar->PParty))
     {
         const auto comp = partyComp(PChar);
-        if (partycomp::headOutWaitsForHealer(comp, static_cast<std::int64_t>(recruitingSec)))
+        // R26 audit: a full party has no seat for a healer; don't hold it in town for nothing.
+        if (PChar->PParty->members.size() < 6 && partycomp::headOutWaitsForHealer(comp, static_cast<std::int64_t>(recruitingSec)))
         {
             if (healerHoldSaid[PChar->id] != 1)
             {
