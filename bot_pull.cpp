@@ -139,6 +139,7 @@ struct Pull
     std::int64_t                          readySinceMs{}; // the ready hold's cap clock (0: no hold)
     bool                                  readyKneel{};   // a healer MP / tank HP hold: partyRestAsked kneels the party
     bool                                  readyCapped{};  // the cap ran out: no ready check until the next pull leaves
+    std::int64_t                          readyCappedAtMs{}; // R24 audit: a capped pass lasts at most kReadyCapPassMs
     bool                                  linkSkipSaid{}; // "skips X: links" said since the last pull went out
     // S415 R24 (PARTY_LOCAL_FIRST).
     partyready::LinkStall                 linkStall;      // the link rule's 4-min stall and lift (reset when the camp moves)
@@ -717,6 +718,11 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
     // healers at kHealerFloorMPP, the main tank at kTankFloorHPP, nobody just back at camp (kSettleMs), a new camp
     // settled (kNewCampSettleMs). An MP/HP hold kneels the party (partyRestAsked). Capped at kReadyCapMs; once capped,
     // no ready check until the next pull leaves.
+    // R24 audit: the cap's pass is short: later fights at camp must not leave a dry healer unchecked.
+    if (pull.readyCapped && partyLocalMs(tick) - pull.readyCappedAtMs > 60'000)
+    {
+        pull.readyCapped = false;
+    }
     if (partyLocalFirstOn() && !pull.readyCapped)
     {
         const auto                           now = partyLocalMs(tick);
@@ -751,6 +757,7 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
                             (now - pull.readySinceMs) / 1000,
                             verdict.hold == partyready::Hold::NewCamp ? std::string("new camp") : ready[verdict.who].name);
                 pull.readyCapped  = true;
+                pull.readyCappedAtMs = now;
                 pull.readyKneel   = false;
                 pull.readySinceMs = 0;
                 for (auto& [id, arrival] : pull.arrivals)
@@ -1686,8 +1693,15 @@ auto campRuleFor(const CCharEntity* PChar, const bool assistOrder) -> bool
     const bool  camped  = pull != nullptr && PLeader != nullptr && pull->zone == PChar->getZone() && PChar->loc.zone != nullptr &&
                          (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) == 0;
     const bool leaderNear  = camped && PLeader->getZone() == PChar->getZone() && distance(PLeader->loc.p, pull->camp) <= kCampDrift;
-    const bool leaderPulls = camped && pull->pullerId != 0 && pull->pullerId == PLeader->id;
+    // R24 audit: only while the leader-puller is really out on a pull; a Waiting leader-puller away from camp is led.
+    const bool leaderPulls = camped && pull->pullerId != 0 && pull->pullerId == PLeader->id && pull->stage != Stage::Waiting;
     return partyready::campRuleHolds(camped, leaderNear, leaderPulls, assistOrder);
+}
+
+auto pullZoneIs(const CCharEntity* PChar, const xi::ZoneId zone) -> bool
+{
+    const auto* pull = PChar != nullptr ? pullFor(PChar) : nullptr;
+    return pull != nullptr && pull->zone == zone;
 }
 
 auto hasPull(const CCharEntity* PChar) -> bool
@@ -2724,7 +2738,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             {
                 const auto lv    = pullLevels(PChar, pull, camp);
                 // S415 R24: a mob the link rule refused feeds the same clocks (a camp of linking packs only).
-                const bool anySkip = skipped.mob != nullptr || skipped.linkMob != nullptr;
+                // R24 audit: only the cap's own refusals drive the short-cap stall; link-only stalls lift through LinkStall.
+                const bool anySkip = skipped.mob != nullptr;
                 const auto event   = pullcap::shortStallStep(pull->shortStall, lv.isShort, lv.present, PMob != nullptr, anySkip, partyLocalMs(tick));
                 const auto* PLead = leaderOfParty(PChar);
                 if (event == pullcap::StallEvent::Notch)

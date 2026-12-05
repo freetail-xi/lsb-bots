@@ -4235,6 +4235,7 @@ auto pullAnyway(const std::string& text, CCharEntity* PSpeaker) -> std::optional
 auto pullOutlook(CCharEntity* PPuller) -> std::string; // why there's nothing to pull, or ""
 auto pullReport(CCharEntity* PPuller) -> std::string;  // what the puller is doing, for its answer
 auto pullerOf(const CCharEntity* PChar) -> uint32;             // 0 when nobody pulls
+auto pullZoneIs(const CCharEntity* PChar, xi::ZoneId zone) -> bool; // the party's Pull camp is in this zone
 auto hasPull(const CCharEntity* PChar) -> bool;                // the party has a Pull, whether or not anyone is pulling
 auto autoCamp(CCharEntity* PLeader, bool withPlayer) -> bool;
 // Split: a party just logged in from a handoff into a camp zone. Logs as members land.

@@ -9506,7 +9506,8 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         {
             held = "heading out to camp";
         }
-        else if (PLead != PChar && hasPull(PChar) && (leadBot == nullptr || !leadBot->mission))
+        // R24 audit: only a camp in this bot's own zone holds it (a real-player leader at a BCNM circle is still followed).
+        else if (PLead != PChar && hasPull(PChar) && pullZoneIs(PChar, PChar->getZone()) && (leadBot == nullptr || !leadBot->mission))
         {
             held = "party camped";
         }
