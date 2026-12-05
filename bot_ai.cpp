@@ -18841,7 +18841,10 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
         }
         // No pass for the ship: travel() would be the teleport onto the other continent that 225ec8d avoids.
         const auto nowSec  = static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(tick.time_since_epoch()).count());
-        const bool queueAt = meetQueueDue(give.noHop, nowSec, why != nullptr && std::string_view(why) == "search queue");
+        // A search that got one slice and then keeps waiting ("route search") is still no route in hand: keep
+        // counting, or the first slice would reset the three minutes (S415 R7 audit).
+        const bool planWait = why != nullptr && (std::string_view(why) == "search queue" || std::string_view(why) == "route search");
+        const bool queueAt  = meetQueueDue(give.noHop, nowSec, planWait);
         if (meetNoHopDue(give.noHop, nowSec, stepping || deck))
         {
             if (shipBlock)

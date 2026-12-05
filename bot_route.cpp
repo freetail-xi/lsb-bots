@@ -805,7 +805,7 @@ auto rideLeft(const CCharEntity* PChar) -> float
 }
 
 // required: a real player's follow. The shared path budget must not keep that search from ever starting.
-// The 8-plan / 2 ms cap still applies.
+// New searches count against MOVE_PLANS_PER_TICK; continuing slices are bound only by MOVE_PLAN_MS and the shared budget.
 auto takePlanSlot(const timer::time_point tick, const bool required = false, const bool continuing = false) -> bool
 {
     // S415 R5: the 2 ms is the planner's own search time this tick (gPlanWindow), so another bot's think between
@@ -815,7 +815,7 @@ auto takePlanSlot(const timer::time_point tick, const bool required = false, con
     {
         return false;
     }
-    // The 8-plan / 2 ms cap above is unchanged. A spent shared budget refuses the search as well,
+    // Only new searches count against MOVE_PLANS_PER_TICK (continuing slices: MOVE_PLAN_MS and the shared budget). A spent shared budget refuses the search as well,
     // and that refusal is a deferred query. PATH_BUDGET_MS 0 leaves allow() true.
     // A follow to a real player still takes the slot: otherwise the budget stays spent by earlier bots
     // and the zone-line walk never starts, with no log.
