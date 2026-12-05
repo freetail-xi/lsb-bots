@@ -924,7 +924,8 @@ inline auto allowStraight() -> bool
     return true;
 }
 
-// Times one query. No clock read while the budget is off and the profile is off.
+// Times one query. No clock read while the budget is off and the profile is off, except for a far search:
+// its time feeds farTickNs, which caps extra far searches per tick even with the budget off (S415 R10 audit).
 struct Charge
 {
     std::chrono::steady_clock::time_point start{};
@@ -932,7 +933,7 @@ struct Charge
 
     Charge()
     {
-        if (!on && !tickprof::on)
+        if (!on && !tickprof::on && farDepth == 0)
         {
             return;
         }

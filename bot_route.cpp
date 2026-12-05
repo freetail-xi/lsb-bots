@@ -6950,7 +6950,7 @@ constexpr float       kFarChainEndAt = 5.0f; // ...and counts as reached within 
 // S415 R10: with PATH_BUDGET_MS off, extra far searches (above one a tick) stop once this tick's far time reaches this.
 constexpr int64       kFarOffTickNs  = 4'000'000;
 constexpr float       kFarCacheReach = 1.0f;  // a cached route's start must be reached along the mesh to within this (flat)
-constexpr float       kFarCacheReachDy = 2.0f;
+constexpr float       kFarCacheReachDy = 4.0f; // bot vs cached start height (one 5-yalm cell; stacked floors are further apart)
 
 enum class FarPath : uint8
 {
@@ -7072,7 +7072,8 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
                 pathbudget::Charge charge;
                 reached = mesh->findFurthestValidPoint(PChar->loc.p, hit->from);
             }
-            if (reached && distance(*reached, hit->from, true) <= kFarCacheReach && std::fabs(reached->y - hit->from.y) <= kFarCacheReachDy)
+            // Detour returns the end point's own y when it reaches it in x/z, so compare the bot's height too (stacked floors).
+            if (reached && distance(*reached, hit->from, true) <= kFarCacheReach && std::fabs(PChar->loc.p.y - hit->from.y) <= kFarCacheReachDy)
             {
                 pend.on         = true;
                 pend.line       = lineIndex;
