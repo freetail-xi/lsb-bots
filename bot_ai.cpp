@@ -20755,7 +20755,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     townDropIfBusy(bot, packets, PChar);
     syncCrowdHold(bot, PChar);
     // S415 R30 (5): the trip a Pull or recruit row was marked for (madeOnTrip / onTrip) is over.
-    if (!bot.mission)
+    // R30 audit: not for a cohort party between steps (its next step resumes from the same pause).
+    if (!bot.mission && !holdsCohortParty(bot, PChar))
     {
         clearTripMarks(bot.charId);
     }

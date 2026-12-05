@@ -94,7 +94,7 @@ auto ngEntries() -> std::unordered_map<uint32, bool>&
 
 void noteZoneEntry(const uint32 charId, const xi::ZoneId zone, const position_t& at, const bool login)
 {
-    if (const auto level = partylocal::ngEntryTerrace(static_cast<uint16>(zone), at.y, login))
+    if (const auto level = partylocal::ngEntryTerraceAt(static_cast<uint16>(zone), at.x, at.y, at.z, login))
     {
         ngEntries()[charId] = *level;
         return;

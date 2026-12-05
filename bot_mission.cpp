@@ -9551,9 +9551,10 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         // S415 R29 (6): a bot leader's trip for a cohort party, or one heading for a battlefield, is kept (its members
         // follow it). Looked up only when the hold would apply. S415 R30 (3): the battlefield is the trip actually
         // running (circleOfTrip: its fact, limit break, subjob), not the nation's next step.
-        if (leader && facts.campParty && bot.mission)
+        // R30 audit: a cohort leader between two steps (no trip at this moment) is not held either.
+        if (leader && facts.campParty)
         {
-            facts.leaderKeeps = holdsCohortParty(bot, PChar) || circleOfTrip(*bot.mission) != nullptr;
+            facts.leaderKeeps = holdsCohortParty(bot, PChar) || (bot.mission && circleOfTrip(*bot.mission) != nullptr);
         }
         // S415 R29 (7): split mode, members listed elsewhere (a real player or the bot leader on another map process):
         // exempt, as pullcap::tooFewExempt. LoadPartySize is a query: read only when the hold would apply, once per 30 s.

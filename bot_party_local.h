@@ -326,6 +326,17 @@ inline auto ngEntryTerrace(const std::uint16_t zone, const float landY, const bo
     return !ngOffTerrace(landY);
 }
 
+// R30 audit: a landing at (x, y, z). A quick travel can land anywhere (a leader's spot on the slope), so the y band alone
+// may misread it: the terrace needs the x/z box too (ngTerraceAt), as a login is judged.
+inline auto ngEntryTerraceAt(const std::uint16_t zone, const float x, const float y, const float z, const bool login) -> std::optional<bool>
+{
+    if (zone != kNorthGustaberg || login)
+    {
+        return std::nullopt;
+    }
+    return ngTerraceAt(x, y, z);
+}
+
 // A bot standing in `zone` at (x, y, z) with the level it entered on (`entered`): the y callers pass for it. Outside
 // North Gustaberg its own y; in it kNgTerraceY or kNgLowlandY.
 inline auto ngStandY(const std::uint16_t zone, const std::optional<bool> entered, const float x, const float y, const float z) -> float
