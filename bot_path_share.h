@@ -255,11 +255,34 @@ private:
 // were a wall-clock window opened by the tick's first plan: every other bot's think between two plans (a far search
 // of several ms above all) closed it, and the bots later in the order never got a slot. Now only the planner's own
 // search time is counted.
+// S415 R8: how a planner slice was granted (PlanWindow::grant).
+enum class PlanGrant : std::uint8_t
+{
+    No,       // MOVE_PLANS_PER_TICK new plans started, or MOVE_PLAN_MS of planner time used this tick
+    Budget,   // the shared PATH_BUDGET_MS budget is spent and the tick's reserved slices are used
+    Reserved, // one of the tick's first MOVE_PLAN_MIN_SLICES slices: the shared budget is not asked, before or during it
+    Shared,   // the shared budget had room; the slice stops when the shared budget is spent
+    Required, // a real player's follow past a spent budget (one per tick)
+};
+
+// S415 R8: what a slice ask needs to know besides the tick.
+struct PlanAsk
+{
+    int          maxPlans{ 8 };      // MOVE_PLANS_PER_TICK (new plans only)
+    std::int64_t limitNs{ 2000000 }; // MOVE_PLAN_MS: the planner's own time ceiling, always applies
+    int          minSlices{ 8 };     // MOVE_PLAN_MIN_SLICES: slices per tick that do not depend on the shared budget
+    bool         continuing{};       // the search already had a slice (S415 R7: not a new plan)
+    bool         budgetRoom{ true }; // the shared PATH_BUDGET_MS budget is not spent (true while it is off)
+    bool         required{};         // a real player's follow
+};
+
 struct PlanWindow
 {
     std::uint64_t tickId{};
     int           plans{};
     std::int64_t  spentNs{};
+    int           slices{};       // S415 R8: slices granted this tick (new and continuing)
+    bool          requiredUsed{}; // S415 R8: this tick's one real-player follow past a spent budget is used
 
     // A new tick resets the window. True: a search slice may run (the caller then counts a new plan).
     // S415 R7: continuing: the search already had a slice (a plan in progress). It keeps its slot until done: only
@@ -270,9 +293,11 @@ struct PlanWindow
     {
         if (tick != tickId)
         {
-            tickId  = tick;
-            plans   = 0;
-            spentNs = 0;
+            tickId       = tick;
+            plans        = 0;
+            spentNs      = 0;
+            slices       = 0;
+            requiredUsed = false;
         }
         if (spentNs >= limitNs)
         {
@@ -281,10 +306,93 @@ struct PlanWindow
         return continuing || plans < maxPlans;
     }
 
+    // S415 R8: the slot rule with the planner's guaranteed share. Live data (784 bots, PATH_BUDGET_MS 4): the bots in
+    // a real player's zone think first and spent the shared budget every tick, so the planner, which asked the same
+    // budget, got about one slice per tick (mostly the one real-player follow allowed past it), whatever MOVE_PLAN_MS
+    // was. Now the first minSlices slices of each tick do not ask the shared budget at all (Reserved); after them a
+    // slice needs budget room (Shared), or is the tick's one real-player follow (Required). MOVE_PLAN_MS (limitNs)
+    // and MOVE_PLANS_PER_TICK (new plans) bound every slice, so the planner's tick cost is still at most MOVE_PLAN_MS
+    // plus one node step. peek: answer without taking the slot (the memberPlan gate).
+    auto grant(const std::uint64_t tick, const PlanAsk& ask, const bool peek = false) -> PlanGrant
+    {
+        if (!room(tick, ask.maxPlans, ask.limitNs, ask.continuing))
+        {
+            return PlanGrant::No;
+        }
+        PlanGrant answer = PlanGrant::Budget;
+        if (slices < ask.minSlices)
+        {
+            answer = PlanGrant::Reserved;
+        }
+        else if (ask.budgetRoom)
+        {
+            answer = PlanGrant::Shared;
+        }
+        else if (ask.required && !requiredUsed)
+        {
+            answer = PlanGrant::Required;
+        }
+        if (peek || answer == PlanGrant::Budget)
+        {
+            return answer;
+        }
+        if (answer == PlanGrant::Required)
+        {
+            requiredUsed = true;
+        }
+        ++slices;
+        if (!ask.continuing)
+        {
+            ++plans;
+        }
+        return answer;
+    }
+
     // A search slice in progress: openNs is its own time so far.
     [[nodiscard]] auto over(const std::int64_t openNs, const std::int64_t limitNs) const -> bool
     {
         return spentNs + openNs >= limitNs;
+    }
+};
+
+// S415 R8: a walk counts as a planner waiter (FIFO order, "queued" / "in progress" / "oldest waiter" on the minute
+// line) only while it has a search to run, or stands at the memberPlan gate refused a slot, AND it asked the planner
+// within liveMs. Before R8 an empty hop list counted as waiting and the age ran from the last routeToZone call, so a
+// walk whose search was dropped (the voyage deck) or that never got back to the planner (a fight pause refreshes
+// routeTick) aged on the minute line for good.
+inline auto planWaiterLive(const bool stamped, const bool hasSearch, const bool atGate, const std::int64_t sinceAskMs, const std::int64_t liveMs) -> bool
+{
+    return stamped && (hasSearch || atGate) && sinceAskMs >= 0 && sinceAskMs <= liveMs;
+}
+
+// S415 R8: what the planner's slices cost this minute (bot_route.cpp resumeSearch).
+struct SliceStats
+{
+    std::int64_t count{};
+    std::int64_t totalNs{};
+    std::int64_t maxNs{};
+    std::int64_t nodes{}; // zone nodes settled
+    std::int64_t files{}; // zone files read (first load of a zone in this process)
+
+    void add(const std::int64_t ns, const int settled, const int loaded)
+    {
+        ++count;
+        totalNs += ns;
+        maxNs = std::max(maxNs, ns);
+        nodes += settled;
+        files += loaded;
+    }
+
+    [[nodiscard]] auto avgNs() const -> std::int64_t
+    {
+        return count > 0 ? totalNs / count : 0;
+    }
+
+    auto take() -> SliceStats
+    {
+        const SliceStats held = *this;
+        *this                 = SliceStats{};
+        return held;
     }
 };
 

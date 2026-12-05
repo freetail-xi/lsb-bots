@@ -795,9 +795,28 @@ inline int                                        straightLeft = 0;
 // Its time goes to farNs, not to spentNs: the far plans can never use the planner's or the meet's share.
 inline int                                        farDepth = 0;
 inline int64                                      farNs    = 0;
+// S415 R8: where the budget went this minute (the "path budget spent" minute line). playerZone is set while a bot in
+// a real player's zone thinks (BotScope). Navmesh queries count as player-zone or away; route search (RouteCharge)
+// as planner; far searches (FarScope) as far. tickOver: ticks that ended with the budget spent.
+inline bool                                       playerZone = false;
+inline int64                                      minutePlayerNs  = 0;
+inline int64                                      minuteAwayNs    = 0;
+inline int64                                      minutePlannerNs = 0;
+inline int64                                      minuteFarNs     = 0;
+inline int64                                      minuteTicks     = 0;
+inline int64                                      minuteTickOver  = 0;
 
 inline void begin()
 {
+    // S415 R8: the tick that just ended.
+    if (on)
+    {
+        ++minuteTicks;
+        if (spentNs >= limitNs)
+        {
+            ++minuteTickOver;
+        }
+    }
     const auto ms = pathBudgetMs();
     on            = ms > 0;
     limitNs       = static_cast<int64>(ms) * 1000000;
@@ -841,16 +860,21 @@ inline void noteDefer()
 struct BotScope
 {
     uint32 previous{ 0 };
+    bool   previousPlayer{ false };
 
-    explicit BotScope(const uint32 id)
+    // S415 R8: player: the bot is in a real player's zone (its queries count as player-zone on the minute line).
+    explicit BotScope(const uint32 id, const bool player = false)
     : previous(currentBot)
+    , previousPlayer(playerZone)
     {
         currentBot = id;
+        playerZone = player;
     }
 
     ~BotScope()
     {
         currentBot = previous;
+        playerZone = previousPlayer;
     }
 
     BotScope(const BotScope&)            = delete;
@@ -910,11 +934,16 @@ struct Charge
         if (farDepth > 0)
         {
             farNs += ns;
+            minuteFarNs += ns;
         }
-        else if (on)
+        else
         {
-            spentNs += ns;
-            ++minuteQueries;
+            (playerZone ? minutePlayerNs : minuteAwayNs) += ns;
+            if (on)
+            {
+                spentNs += ns;
+                ++minuteQueries;
+            }
         }
         if (tickprof::on)
         {
@@ -948,7 +977,9 @@ struct RouteCharge
         {
             return;
         }
-        spentNs += openElapsed();
+        const auto ns = openElapsed();
+        spentNs += ns;
+        minutePlannerNs += ns;
         openAt = {};
     }
 
@@ -975,13 +1006,26 @@ struct Minute
 {
     int64 queries{};
     int64 deferred{};
+    // S415 R8: budget time by category this minute, and ticks that ended with the budget spent.
+    int64 playerNs{};
+    int64 awayNs{};
+    int64 plannerNs{};
+    int64 farNs{};
+    int64 ticks{};
+    int64 ticksOver{};
 };
 
 inline auto takeMinute() -> Minute
 {
-    const Minute held{ minuteQueries, minuteDeferred };
-    minuteQueries  = 0;
-    minuteDeferred = 0;
+    const Minute held{ minuteQueries, minuteDeferred, minutePlayerNs, minuteAwayNs, minutePlannerNs, minuteFarNs, minuteTicks, minuteTickOver };
+    minuteQueries   = 0;
+    minuteDeferred  = 0;
+    minutePlayerNs  = 0;
+    minuteAwayNs    = 0;
+    minutePlannerNs = 0;
+    minuteFarNs     = 0;
+    minuteTicks     = 0;
+    minuteTickOver  = 0;
     return held;
 }
 
@@ -1806,6 +1850,14 @@ inline auto movePlanMs() -> uint32
 {
     const auto ms = settingOr<uint32>("bots.MOVE_PLAN_MS", 2);
     return ms == 0 ? 1 : ms;
+}
+
+// S415 R8: route-search slices per tick that do not depend on PATH_BUDGET_MS. Bots in a real player's zone think first
+// and could spend the whole shared budget, leaving the planner about one slice per tick. MOVE_PLAN_MS still bounds
+// them. 0: no reserved slices (the R7 rule).
+inline auto movePlanMinSlices() -> uint32
+{
+    return settingOr<uint32>("bots.MOVE_PLAN_MIN_SLICES", 8);
 }
 
 // Seconds a mission, hourglass, or bag walk may go without getting closer before it warps or takes one instant hop.
@@ -3779,6 +3831,16 @@ struct PathShareMinute
     int64 plansInProgress{};
     int64 plansQueued{};
     int64 oldestWaitSec{};
+    // S415 R8: searches dropped before they finished (goal change, walk erased, voyage deck, replan), slices granted
+    // from the reserved share (MOVE_PLAN_MIN_SLICES, no shared budget asked), and what a slice cost.
+    int64 plansAbandoned{};
+    int64 reservedSlices{};
+    int64 sliceAvgUs{};
+    int64 sliceMaxUs{};
+    int64 sliceNodes{}; // zone nodes settled this minute
+    int64 sliceFiles{}; // zone files read this minute (first loads)
+    // S415 R8: who the oldest live waiter is: "name (trip, goal X, in Y, search yes/no, slices n, hops h, gate)".
+    std::string oldestWho;
 };
 auto takePathShareMinute() -> PathShareMinute;
 // S415 R7: bots whose route search waits for a plan slot or is not finished, with when it first asked (ms since the

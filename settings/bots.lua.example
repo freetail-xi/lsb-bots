@@ -81,7 +81,7 @@ xi.settings.bots =
     -- on clears each bot's SpawnPCList, and bots never send 0x015 to refill it. Turning it off, or a
     -- player entering, does not restore bot-to-bot updates until a restart or each bot zones again.
     QUIET_ZONES       = false,
-    PATH_BUDGET_MS    = 0, -- Milliseconds per tick shared by bot navmesh queries (PathTo, FindPath, findClosestValidPoint, raycast) in follow, combat, wander, and route walks. 0 is off, and pathing is unchanged. While this is on, bots in a zone with a real player take their queries first; the rest use what is left, and a deferred query waits. The route search cap (8 plans, 2 ms) still applies and, while this is on, counts toward the same budget
+    PATH_BUDGET_MS    = 0, -- Milliseconds per tick shared by bot navmesh queries (PathTo, FindPath, findClosestValidPoint, raycast) in follow, combat, wander, and route walks. 0 is off, and pathing is unchanged. While this is on, bots in a zone with a real player take their queries first; the rest use what is left, and a deferred query waits. The route search cap (8 plans, 2 ms) still applies and, while this is on, counts toward the same budget. The route planner shares this budget: its first MOVE_PLAN_MIN_SLICES slices each tick do not ask it, every later slice needs budget room (the bots in a player's zone think first and can spend it all). Read the minute's "path budget spent" line to see where it goes
     -- Bots in a zone with no real player call think() every this many logic ticks (400 ms), staggered by character id.
     -- 1 is off: every bot thinks every tick. A bot in a player's zone, in a real player's party, helping one,
     -- a Sage, or a pilot with a decision waiting still thinks every tick. An engaged bot away from players
@@ -374,7 +374,8 @@ xi.settings.bots =
     MOVE_DETOUR_MINUTES    = 2,  -- Extra minutes a registration may add to the current hop
     MOVE_HOP_MINUTES       = 30, -- A mission walk longer than this is not started. 0 is treated as 1
     MOVE_PLANS_PER_TICK    = 8,  -- How many route searches may start on one think. 0 is treated as 1
-    MOVE_PLAN_MS           = 2,  -- Milliseconds of route search per think. 0 is treated as 1, and it also counts toward PATH_BUDGET_MS when that is set
+    MOVE_PLAN_MS           = 2,  -- Milliseconds of route search per think. 0 is treated as 1, and it also counts toward PATH_BUDGET_MS when that is set. This is the planner's own ceiling and always applies, reserved slices included
+    MOVE_PLAN_MIN_SLICES   = 8,  -- Route search slices per tick (new or continuing, up to 48 zones each) that run even when PATH_BUDGET_MS is spent. Only MOVE_PLAN_MS and MOVE_PLANS_PER_TICK limit them, so the worst tick is PATH_BUDGET_MS + MOVE_PLAN_MS. Without them the planner gets only what the bots in a player's zone leave of PATH_BUDGET_MS (about 1 slice per tick at 784 bots and 4 ms). 0: no reserved slices
     MOVE_FALLBACK_SECONDS  = 60, -- Seconds without progress before that walk warps or takes one instant hop. 0 leaves a failed walk as a stop
     MISSION_RANK           = false, -- After rank 2, key bots trade crystals to the home gate guard until the next mission's rank bar. Needs MISSIONS
     MISSION_RANK_FARM_MINUTES = 60, -- Minutes to hunt for a crystal before a key bot goes back to normal play for an hour

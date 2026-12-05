@@ -391,6 +391,102 @@ void planFifoModel()
           std::to_string(newBy60) + " vs " + std::to_string(oldBy60) + " (old first done at tick " + std::to_string(oldFirst) + ")");
 }
 
+// S415 R8: the planner's guaranteed share. The first minSlices slices of a tick do not ask the shared budget; after
+// them a slice needs budget room or is the one real-player follow. MOVE_PLAN_MS and the new-plan cap bound all of them.
+void planGrantShare()
+{
+    PlanWindow window;
+    PlanAsk    spent{ .maxPlans = 8, .limitNs = 2000000, .minSlices = 4, .continuing = true, .budgetRoom = false, .required = false };
+    int        reserved = 0;
+    for (int i = 0; i < 10; ++i)
+    {
+        if (window.grant(1, spent) == PlanGrant::Reserved)
+        {
+            ++reserved;
+        }
+    }
+    check(reserved == 4 && window.slices == 4, "spent budget: exactly 4 reserved slices per tick", std::to_string(reserved));
+    check(window.grant(1, spent) == PlanGrant::Budget, "5th slice on a spent budget: Budget (deferred)");
+    PlanAsk follow = spent;
+    follow.required = true;
+    check(window.grant(1, follow) == PlanGrant::Required, "one real-player follow past the spent budget");
+    check(window.grant(1, follow) == PlanGrant::Budget, "...only one per tick");
+    PlanAsk room = spent;
+    room.budgetRoom = true;
+    check(window.grant(1, room) == PlanGrant::Shared, "budget room: shared slices after the reserved ones");
+    // The planner's own ceiling still binds reserved slices.
+    window.spentNs = 2000000;
+    check(window.grant(1, room) == PlanGrant::No, "MOVE_PLAN_MS used: no slice, reserved or not");
+    // Next tick: the share is back.
+    check(window.grant(2, spent) == PlanGrant::Reserved && window.slices == 1 && !window.requiredUsed, "new tick resets the share");
+    // New plans still count against MOVE_PLANS_PER_TICK, reserved or not.
+    PlanWindow fresh;
+    PlanAsk    start{ .maxPlans = 2, .limitNs = 2000000, .minSlices = 4, .continuing = false, .budgetRoom = false, .required = false };
+    check(fresh.grant(1, start) == PlanGrant::Reserved && fresh.grant(1, start) == PlanGrant::Reserved, "two new plans");
+    check(fresh.grant(1, start) == PlanGrant::No, "third new plan over MOVE_PLANS_PER_TICK 2");
+    PlanAsk cont = start;
+    cont.continuing = true;
+    check(fresh.grant(1, cont) == PlanGrant::Reserved, "a plan in progress still takes a reserved slice");
+    // peek does not take the slot.
+    PlanWindow peek;
+    check(peek.grant(1, spent, true) == PlanGrant::Reserved && peek.slices == 0, "peek answers without taking");
+    // minSlices 0 is the R7 rule.
+    PlanWindow old;
+    PlanAsk    none = spent;
+    none.minSlices  = 0;
+    check(old.grant(1, none) == PlanGrant::Budget, "MOVE_PLAN_MIN_SLICES 0: a spent budget refuses (R7 rule)");
+}
+
+// S415 R8: live-data model. 784 bots, PATH_BUDGET_MS 4 spent by the player-zone bots before any planner ask every tick.
+// R7: only the one real-player follow got a slice (~1 per tick). R8: at least minSlices per tick.
+void planGrantModel()
+{
+    const auto run = [](const int minSlices) -> int
+    {
+        PlanWindow window;
+        int        slices = 0;
+        for (std::uint64_t tick = 1; tick <= 150; ++tick)
+        {
+            // 30 asks per tick (waiters that think this tick), one of them a real-player follow.
+            for (int ask = 0; ask < 30; ++ask)
+            {
+                PlanAsk one{ .maxPlans = 8, .limitNs = 2000000, .minSlices = minSlices, .continuing = ask % 3 != 0, .budgetRoom = false, .required = ask == 0 };
+                const auto grant = window.grant(tick, one);
+                if (grant == PlanGrant::Reserved || grant == PlanGrant::Shared || grant == PlanGrant::Required)
+                {
+                    ++slices;
+                    window.spentNs += 100000; // 0.1 ms per slice
+                }
+            }
+        }
+        return slices;
+    };
+    const int r7 = run(0);
+    const int r8 = run(4);
+    check(r7 == 150, "R7 rule on a spent budget: 1 slice per tick (150 / minute)", std::to_string(r7));
+    check(r8 >= 150 * 4, "R8: at least 4 slices per tick", std::to_string(r8));
+}
+
+// S415 R8: the ghost waiter. Only a pending search or the memberPlan gate waits, and only while it keeps asking.
+void planWaiterRule()
+{
+    check(planWaiterLive(true, true, false, 400, 10000), "pending search that asked 0.4 s ago: waiter");
+    check(planWaiterLive(true, false, true, 400, 10000), "gate refusal that asked 0.4 s ago: waiter");
+    check(!planWaiterLive(true, false, false, 400, 10000), "empty hop list without a search (voyage deck, hold): not a waiter");
+    check(!planWaiterLive(true, true, false, 10001, 10000), "a search that stopped asking (fight pause): not live");
+    check(!planWaiterLive(false, true, false, 0, 10000), "not stamped: not a waiter");
+}
+
+void sliceStats()
+{
+    SliceStats stats;
+    stats.add(50000, 48, 0);
+    stats.add(150000, 12, 2);
+    check(stats.count == 2 && stats.avgNs() == 100000 && stats.maxNs == 150000 && stats.nodes == 60 && stats.files == 2, "slice stats add");
+    const auto held = stats.take();
+    check(held.count == 2 && stats.count == 0 && stats.maxNs == 0 && stats.avgNs() == 0, "take resets");
+}
+
 int main()
 {
     farSliceCaps();
@@ -406,6 +502,10 @@ int main()
     planFifo();
     planFifoModel();
     rotated();
+    planGrantShare();
+    planGrantModel();
+    planWaiterRule();
+    sliceStats();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

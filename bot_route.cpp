@@ -393,6 +393,12 @@ struct Walk
     // PlanWindow::room).
     timer::time_point       planSince{};
     uint16                  planSlices{};
+    // S415 R8: planAsk: the last tick this walk asked the planner (a slice ask in resume, or a memberPlan gate refusal).
+    // A waiter is live only while it keeps asking (bot_path_share.h planWaiterLive); routeTick is not used, since a
+    // fight pause and every early return of routeToZone refresh it. planGate: refused at the memberPlan gate, no
+    // search yet.
+    timer::time_point       planAsk{};
+    bool                    planGate{};
     std::size_t             dismountHop{static_cast<std::size_t>(-1)};
     timer::time_point       dismountAt{};
 };
@@ -445,6 +451,12 @@ int64                             gMinuteWaited{};
 int64                             gMinuteStarted{};
 int64                             gMinuteFinished{};
 int64                             gMinuteSlices{};
+// S415 R8: searches dropped unfinished, slices from the reserved share, and slice cost this minute.
+int64                             gMinuteAbandoned{};
+int64                             gMinuteReserved{};
+pathshare::SliceStats             gSliceStats;
+// Inside resume(): a search reset there is its own end (installHops, Over), not an abandoned one.
+int                               gResumeDepth{};
 
 auto tickKey(const timer::time_point tick) -> uint64
 {
@@ -469,7 +481,56 @@ void leaveFarSlice(const uint32 id)
 void eraseWalk(const uint32 id)
 {
     leaveFarSlice(id);
+    if (const auto it = gWalks.find(id); it != gWalks.end() && it->second.search != nullptr && gResumeDepth == 0)
+    {
+        ++gMinuteAbandoned; // S415 R8
+    }
     gWalks.erase(id);
+}
+
+// How often a bot away from players thinks: AWAY_THINK_EVERY logic ticks of 400 ms.
+auto thinkCadenceMs() -> int64
+{
+    return static_cast<int64>(awayThinkEvery()) * 400;
+}
+
+// S415 R7: a walk waits for the planner (or holds an unfinished plan) and is still driven: it asked within
+// max(10 s, three think intervals). A walk nobody drives any more is not a waiter.
+// S415 R8: "driven" is the planner ask (planAsk), not routeTick, and only a pending search or the memberPlan gate
+// counts as waiting (an empty hop list does not). bot_path_share.h planWaiterLive.
+auto planLiveMs() -> int64
+{
+    return std::max<int64>(10000, thinkCadenceMs() * 3);
+}
+
+auto planAskFresh(const Walk& walk, const timer::time_point now) -> bool
+{
+    return walk.planAsk != timer::time_point{} && now - walk.planAsk <= std::chrono::milliseconds(planLiveMs());
+}
+
+auto planLive(const Walk& walk, const timer::time_point now) -> bool
+{
+    if (!walk.used || walk.planAsk == timer::time_point{})
+    {
+        return false;
+    }
+    const auto sinceAsk = static_cast<int64>(std::chrono::duration_cast<std::chrono::milliseconds>(now - walk.planAsk).count());
+    return pathshare::planWaiterLive(walk.planSince != timer::time_point{}, walk.search != nullptr, walk.planGate, sinceAsk, planLiveMs());
+}
+
+// S415 R8: every drop of a search outside resume() goes through here. A search that was not finished counts as
+// abandoned, and the walk leaves the planner's FIFO (planSince, planGate): before R8 the voyage deck dropped the search
+// and kept planSince, and the empty hop list then counted as a waiter for as long as the bot stood on the deck.
+void dropSearch(Walk& walk)
+{
+    if (walk.search != nullptr && gResumeDepth == 0)
+    {
+        ++gMinuteAbandoned;
+    }
+    walk.search.reset();
+    walk.planSince  = {};
+    walk.planSlices = 0;
+    walk.planGate   = false;
 }
 
 auto planLimitNs() -> int64
@@ -805,46 +866,50 @@ auto rideLeft(const CCharEntity* PChar) -> float
 }
 
 // required: a real player's follow. The shared path budget must not keep that search from ever starting.
-// New searches count against MOVE_PLANS_PER_TICK; continuing slices are bound only by MOVE_PLAN_MS and the shared budget.
-auto takePlanSlot(const timer::time_point tick, const bool required = false, const bool continuing = false) -> bool
+auto planAskFor(const bool required, const bool continuing) -> pathshare::PlanAsk
 {
-    // S415 R5: the 2 ms is the planner's own search time this tick (gPlanWindow), so another bot's think between
-    // two plans (a far zone-line search above all) no longer closes it.
-    // S415 R7: a plan in progress (continuing) is not one of the MOVE_PLANS_PER_TICK new plans; only the 2 ms bounds it.
-    if (!gPlanWindow.room(tickKey(tick), static_cast<int>(movePlansPerTick()), planLimitNs(), continuing))
+    pathshare::PlanAsk ask;
+    ask.maxPlans   = static_cast<int>(movePlansPerTick());
+    ask.limitNs    = planLimitNs();
+    ask.minSlices  = static_cast<int>(std::min<uint32>(movePlanMinSlices(), 1000));
+    ask.continuing = continuing;
+    ask.budgetRoom = !pathbudget::over();
+    ask.required   = required;
+    return ask;
+}
+
+// One slice of the planner (bot_path_share.h PlanWindow::grant).
+// S415 R5: the 2 ms is the planner's own search time this tick (gPlanWindow), so another bot's think between
+// two plans (a far zone-line search above all) no longer closes it.
+// S415 R7: a plan in progress (continuing) is not one of the MOVE_PLANS_PER_TICK new plans; only the 2 ms bounds it.
+// S415 R8: the first MOVE_PLAN_MIN_SLICES slices of a tick do not ask PATH_BUDGET_MS (the bots in a real player's
+// zone think first and used to spend it all, leaving the planner ~1 slice per tick). After them a slice needs budget
+// room, or is the tick's one real-player follow past a spent budget (more would let several followers blow the
+// budget every tick). A budget refusal is a deferred query, as before.
+auto takePlanSlot(const timer::time_point tick, const bool required = false, const bool continuing = false) -> pathshare::PlanGrant
+{
+    const auto grant = gPlanWindow.grant(tickKey(tick), planAskFor(required, continuing));
+    if (grant == pathshare::PlanGrant::Budget)
     {
-        return false;
+        pathbudget::noteDefer();
     }
-    // Only new searches count against MOVE_PLANS_PER_TICK (continuing slices: MOVE_PLAN_MS and the shared budget). A spent shared budget refuses the search as well,
-    // and that refusal is a deferred query. PATH_BUDGET_MS 0 leaves allow() true.
-    // A follow to a real player still takes the slot: otherwise the budget stays spent by earlier bots
-    // and the zone-line walk never starts, with no log.
-    if (!pathbudget::allow())
-    {
-        // One real-player follow search per tick may go past a spent budget, so it can't be starved
-        // for good. More than one would let several followers blow the budget every tick.
-        static timer::time_point requiredTick{};
-        if (!required || requiredTick == tick)
-        {
-            return false;
-        }
-        requiredTick = tick;
-    }
-    if (!continuing)
-    {
-        ++gPlanWindow.plans;
-    }
-    return true;
+    return grant;
+}
+
+auto granted(const pathshare::PlanGrant grant) -> bool
+{
+    return grant != pathshare::PlanGrant::No && grant != pathshare::PlanGrant::Budget;
 }
 
 // True when this tick can still start a search. Does not take the slot; resume() does.
 auto planRoom(const timer::time_point tick, const bool required = false) -> bool
 {
-    if (!gPlanWindow.room(tickKey(tick), static_cast<int>(movePlansPerTick()), planLimitNs()))
+    const auto grant = gPlanWindow.grant(tickKey(tick), planAskFor(required, false), true);
+    if (grant == pathshare::PlanGrant::Budget)
     {
-        return false;
+        pathbudget::noteDefer();
     }
-    return required || pathbudget::allow();
+    return granted(grant);
 }
 
 // A party trip that failed stands and tries again after the zone-loop hold. It does not travel.
@@ -943,6 +1008,17 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
 
 void beginSearch(Walk& walk, CCharEntity* PChar)
 {
+    // S415 R8: a search replaced before it finished is abandoned. A wait that stopped asking the planner (a hold, a
+    // fight, the closed-trip hold) is not kept: the FIFO place restarts at this search's first ask.
+    if (walk.search != nullptr && gResumeDepth == 0)
+    {
+        ++gMinuteAbandoned;
+    }
+    if (walk.planSince != timer::time_point{} && !planAskFresh(walk, timer::now()))
+    {
+        walk.planSince = {};
+    }
+    walk.planGate    = false;
     walk.meetServed  = false;
     walk.planSlices  = 0; // S415 R7: a new search starts as a new plan (planSince is kept: the wait goes on)
     walk.serviceOver = false;
@@ -1034,7 +1110,7 @@ void resetHop(Walk& walk, const HopClear clear)
     }
     if (clear.search)
     {
-        walk.search.reset();
+        dropSearch(walk); // S415 R8: counted as abandoned unless resume() is finishing it (installHops)
     }
     if (clear.touch)
     {
@@ -1320,24 +1396,6 @@ auto forEachLink(const Search& search, const uint16 node, Fn&& fn) -> bool
     });
 }
 
-// How often a bot away from players thinks: AWAY_THINK_EVERY logic ticks of 400 ms.
-auto thinkCadenceMs() -> int64
-{
-    return static_cast<int64>(awayThinkEvery()) * 400;
-}
-
-// S415 R7: a walk waits for the planner (or holds an unfinished plan) and is still driven: its caller asked within
-// max(10 s, three think intervals). A walk nobody drives any more is not a waiter.
-auto planWaiting(const Walk& walk) -> bool
-{
-    return walk.used && walk.planSince != timer::time_point{} && (walk.search != nullptr || walk.hops.empty());
-}
-
-auto planLive(const Walk& walk, const timer::time_point now) -> bool
-{
-    const auto live = std::max<int64>(10000, thinkCadenceMs() * 3);
-    return planWaiting(walk) && now - walk.routeTick <= std::chrono::milliseconds(live);
-}
 
 auto warpKind(const HopKind kind) -> bool
 {
@@ -1425,18 +1483,35 @@ auto pairedArrival(const CCharEntity* PChar, const Edge& out) -> bool
     return arrived != nullptr && pairedDoor(*arrived, out);
 }
 
-auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> PlanResult
+// S415 R8: set by resumeSearch: the last slice ran and stopped only because it settled kExpandPerPlan zones (not on
+// time, budget, a file read or a refused slot), so the same think may run another one (resume).
+bool gSliceFull = false;
+
+auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, const bool extra = false) -> PlanResult
 {
+    gSliceFull = false;
     if (!walk.search)
     {
         return PlanResult::None;
     }
     const bool required   = realFollow(walk);
     const bool continuing = walk.planSlices > 0;
-    if (!takePlanSlot(tick, required, continuing))
+    const auto grant      = takePlanSlot(tick, required, continuing);
+    if (!granted(grant))
     {
-        notePlannerWait(PChar != nullptr ? PChar->id : 0, tick);
+        // An extra slice of the same think that is refused is not a wait: this bot already had one this tick.
+        if (!extra)
+        {
+            notePlannerWait(PChar != nullptr ? PChar->id : 0, tick);
+        }
         return PlanResult::Pending;
+    }
+    // S415 R8: only a slice granted from the shared budget stops when that budget is spent. A reserved slice and the
+    // real-player follow run to MOVE_PLAN_MS (or 48 nodes / 2 file loads) whatever the shared budget says.
+    const bool budgetBound = grant == pathshare::PlanGrant::Shared;
+    if (grant == pathshare::PlanGrant::Reserved)
+    {
+        ++gMinuteReserved;
     }
     // S415 R7: minute counts; a first slice starts a plan.
     ++gMinuteSlices;
@@ -1450,22 +1525,30 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick) 
     }
     // Only the meet's "search queue" / "route search" wait line reads this. The slot is unchanged.
     walk.meetServed = true;
+    // Declared before PlanOpen: its destructor reads them.
+    int loads = 0;
+    int steps = 0;
     // S415 R5: this slice's own time is the planner's MOVE_PLAN_MS (gPlanWindow), added on every return.
     struct PlanOpen
     {
+        const int* steps{};
+        const int* loads{};
         PlanOpen()
         {
             gPlanOpen = timer::now();
         }
         ~PlanOpen()
         {
-            gPlanWindow.spentNs += planOpenNs();
+            const auto ns = planOpenNs();
+            gPlanWindow.spentNs += ns;
             gPlanOpen = {};
+            // S415 R8: what one slice costs (the minute line's slice avg / max, nodes, files).
+            gSliceStats.add(ns, steps != nullptr ? *steps : 0, loads != nullptr ? *loads : 0);
         }
         PlanOpen(const PlanOpen&)        = delete;
         auto operator=(const PlanOpen&) = delete;
     };
-    [[maybe_unused]] PlanOpen planOpen;
+    PlanOpen planOpen;
 
     // This search's wall time counts toward PATH_BUDGET_MS. Off: the charge does not read the clock.
     [[maybe_unused]] pathbudget::RouteCharge routeSpent;
@@ -1479,8 +1562,8 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick) 
     const bool citizen   = walk.tripWhat == "citizen";
     const bool noDungeon = citizen || walk.tripWhat == "shop";
     const bool jeunoCap = citizen && PChar != nullptr && jeunoCitizen(walk.tripWhat, PChar->id);
-    int  loads = 0;
-    int  steps = 0;
+    planOpen.steps = &steps;
+    planOpen.loads = &loads;
     // Type reads of zones this plan has not loaded share the file budget. Restored on every return.
     struct RestoreLoads
     {
@@ -1499,7 +1582,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick) 
 
     while (steps < kExpandPerPlan && walk.search)
     {
-        if (planOver() || (!required && pathbudget::over()))
+        if (planOver() || (budgetBound && pathbudget::over()))
         {
             return PlanResult::Pending;
         }
@@ -1575,7 +1658,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick) 
 
         if (zone >= MAX_ZONEID || gLoaded.size() != MAX_ZONEID || gLoaded[zone] == 0)
         {
-            if (loads >= kFilesPerPlan || planOver() || (!required && pathbudget::over()))
+            if (loads >= kFilesPerPlan || planOver() || (budgetBound && pathbudget::over()))
             {
                 return PlanResult::Pending;
             }
@@ -1771,6 +1854,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick) 
     {
         return none ? PlanResult::None : PlanResult::Over;
     }
+    gSliceFull = steps >= kExpandPerPlan && walk.search != nullptr;
     return PlanResult::Pending;
 }
 
@@ -1786,10 +1870,41 @@ auto resume(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> Pla
     {
         walk.planSince = tick;
     }
-    const auto result = resumeSearch(walk, PChar, tick);
+    walk.planAsk  = tick; // S415 R8: the waiter is live while it keeps asking
+    walk.planGate = false;
+    struct Depth
+    {
+        Depth()
+        {
+            ++gResumeDepth;
+        }
+        ~Depth()
+        {
+            --gResumeDepth;
+        }
+        Depth(const Depth&)            = delete;
+        auto operator=(const Depth&) = delete;
+    };
+    // S415 R8: the structural cap. resume() ran ONE slice (48 zones) per call, and a bot calls it once per think: an
+    // away bot thinks every AWAY_THINK_EVERY ticks, so a search needing 13 slices took 13 thinks (21 s at 4) at best,
+    // and the planner as a whole could never run more slices per tick than bots asking that tick. Now one think may
+    // run up to AWAY_THINK_EVERY slices (so an away bot plans as fast as one that thinks every tick), as long as each
+    // slice stopped only on the 48-zone cap and the next one is granted (MOVE_PLAN_MS, the reserved share or budget
+    // room). The FIFO puts the oldest waiter first, so the extra slices finish the oldest plans first.
+    PlanResult result = PlanResult::Pending;
+    {
+        [[maybe_unused]] Depth depth;
+        const int perThink = static_cast<int>(std::clamp<uint32>(awayThinkEvery(), 1, 8));
+        result             = resumeSearch(walk, PChar, tick);
+        for (int run = 1; run < perThink && result == PlanResult::Pending && gSliceFull && walk.search != nullptr; ++run)
+        {
+            result = resumeSearch(walk, PChar, tick, true);
+        }
+    }
     if (result != PlanResult::Pending)
     {
-        walk.planSince = {};
+        walk.planSince  = {};
+        walk.planSlices = 0;
         ++gMinuteFinished;
     }
     return result;
@@ -4508,7 +4623,7 @@ auto finishShipDrop(Walk& walk, CCharEntity* PChar) -> RouteMove
         eraseWalk(PChar->id);
         return RouteMove::Failed;
     }
-    walk.search.reset();
+    dropSearch(walk);
     walk.hops.clear();
     walk.at          = 0;
     walk.escaped     = false;
@@ -4582,7 +4697,7 @@ auto dropShipGap(Walk& walk, CCharEntity* PChar, const std::string_view why) -> 
             gFallback.erase(PChar->id);
         }
         ShowInfoFmt("bots: {} route failed ({}): {}", PChar->getName(), label, why);
-        walk.search.reset();
+        dropSearch(walk);
         walk.hops.clear();
         walk.at          = 0;
         walk.escaped     = false;
@@ -7654,7 +7769,18 @@ auto takePathShareMinute() -> PathShareMinute
         {
             ++out.plansQueued;
         }
-        out.oldestWaitSec = std::max<int64>(out.oldestWaitSec, std::chrono::duration_cast<std::chrono::seconds>(now - walk.planSince).count());
+        const auto waited = static_cast<int64>(std::chrono::duration_cast<std::chrono::seconds>(now - walk.planSince).count());
+        if (waited >= out.oldestWaitSec)
+        {
+            out.oldestWaitSec = waited;
+            // S415 R8: name the oldest waiter on the minute line (no debugger on the live server).
+            const auto* PWho = walk.routeBot != nullptr ? walk.routeBot->entity() : nullptr;
+            out.oldestWho    = fmt::format("{} ({}, goal {}, in {}, search {}, slices {}, hops {}{})",
+                                           walk.routeBot != nullptr ? walk.routeBot->name : fmt::format("#{}", id),
+                                           walk.tripWhat.empty() ? std::string("walk") : walk.tripWhat, zoneLabel(walk.goal),
+                                           PWho != nullptr ? zoneLabel(PWho->getZone()) : std::string("?"), walk.search != nullptr ? "yes" : "no",
+                                           walk.planSlices, walk.hops.size(), walk.planGate ? ", gate" : "");
+        }
     }
     out.plansStarted  = gMinuteStarted;
     out.plansFinished = gMinuteFinished;
@@ -7662,6 +7788,16 @@ auto takePathShareMinute() -> PathShareMinute
     gMinuteStarted    = 0;
     gMinuteFinished   = 0;
     gMinuteSlices     = 0;
+    // S415 R8
+    out.plansAbandoned = gMinuteAbandoned;
+    out.reservedSlices = gMinuteReserved;
+    gMinuteAbandoned   = 0;
+    gMinuteReserved    = 0;
+    const auto slices  = gSliceStats.take();
+    out.sliceAvgUs     = slices.avgNs() / 1000;
+    out.sliceMaxUs     = slices.maxNs / 1000;
+    out.sliceNodes     = slices.nodes;
+    out.sliceFiles     = slices.files;
     return out;
 }
 
@@ -8134,12 +8270,25 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         }
         // S415 R7: a new goal is a new search, but a bot that was already waiting for the planner keeps its place in
         // the FIFO (a party or follow goal that moves must not send it to the back each time).
-        const auto waitedSince = walk.used && planLive(walk, tick) ? walk.planSince : timer::time_point{};
+        // S415 R8: the old goal's unfinished search is abandoned (minute line). A kept place is a gate wait until the
+        // new search starts (planGate), and it is live only while the bot keeps asking (planAsk), so a new goal that
+        // never reaches the planner (a hold, the deck) does not age on the minute line.
+        // Only a wait still queued (no slice yet) keeps its place: a search that was being served and is replaced
+        // starts a new wait, so a follow goal that keeps moving does not carry one stamp forever.
+        const bool kept        = walk.used && planLive(walk, tick) && walk.planSlices == 0;
+        const auto waitedSince = kept ? walk.planSince : timer::time_point{};
+        const auto waitedAsk   = kept ? walk.planAsk : timer::time_point{};
+        if (walk.used && walk.search != nullptr)
+        {
+            ++gMinuteAbandoned;
+        }
         walk           = Walk{};
         walk.id        = PChar->id; // S415 R7: Walk{} cleared it, and resetHop's far-slice leave needs it
         walk.used      = true;
         walk.goal      = goal;
         walk.planSince = waitedSince;
+        walk.planAsk   = waitedAsk;
+        walk.planGate  = kept;
     }
     // The caller's spot is in the new zone. Keeping the old goal must not store those coordinates.
     if (spotSet(goalAt) && !keptGoal)
@@ -8203,7 +8352,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             // A few voyage lengths, then the hop cap and the rest-of-trip fallback run again.
             if (!walk.deckGaveUp && tick - walk.deckSince < deckWaitLimit(here))
             {
-                walk.search.reset();
+                // S415 R8: dropSearch also leaves the planner's FIFO (planSince stayed set here before, a ghost waiter).
+                dropSearch(walk);
                 walk.hops.clear();
                 walk.at         = 0;
                 walk.announced  = false;
@@ -8293,10 +8443,13 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             {
                 notePlannerWait(PChar->id, tick);
                 // S415 R7: the wait for a plan slot starts here (FIFO order), not at the first slice.
-                if (walk.planSince == timer::time_point{})
+                if (walk.planSince == timer::time_point{} || !planAskFresh(walk, tick))
                 {
                     walk.planSince = tick;
                 }
+                // S415 R8: a waiter at the gate (no search yet) that keeps asking.
+                walk.planGate = true;
+                walk.planAsk  = tick;
                 stand(PChar);
                 return RouteMove::Moving;
             }

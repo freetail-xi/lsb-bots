@@ -1417,13 +1417,26 @@ class BotModule : public CPPModule
                     {
                         ShowInfoFmt("bots: path budget: {} queries, {} deferred", budget.queries, budget.deferred);
                     }
+                    // S415 R8: where the budget went: navmesh in real-player zones, navmesh elsewhere, the route planner,
+                    // and the far slice (kept out of the shared budget). Per-tick averages, and ticks that ended spent.
+                    if (bots::pathbudget::on || budget.playerNs + budget.awayNs + budget.plannerNs + budget.farNs > 0)
+                    {
+                        const auto perTick = [&](const int64 ns) { return static_cast<double>(ns) / 1e6 / static_cast<double>(std::max<int64>(1, ticks)); };
+                        ShowInfoFmt("bots: path budget spent: player-zone {:.2f} ms, away navmesh {:.2f} ms, planner {:.2f} ms, far {:.2f} ms per tick "
+                                    "(limit {} ms, spent in {} of {} ticks)",
+                                    perTick(budget.playerNs), perTick(budget.awayNs), perTick(budget.plannerNs), perTick(budget.farNs),
+                                    bots::pathBudgetMs(), budget.ticksOver, budget.ticks);
+                    }
                     // S415 R5: how the route planner, the far zone-line slice and the meet's search queue fared.
                     {
                         const auto share = bots::takePathShareMinute();
                         ShowInfoFmt("bots: path budget: planner waited {}, far searches {} (deferred {}, waiting {}), meet queue {}, plans started {}, "
-                                    "finished {}, slices {}, in progress {}, queued {}, oldest waiter {}s",
+                                    "finished {}, slices {}, in progress {}, queued {}, oldest waiter {}s, abandoned {}, reserved slices {}, "
+                                    "slice avg {} us, max {} us, nodes {}, files {}{}{}",
                                     share.plannerWaited, share.farRun, share.farDeferred, share.farWaiting, share.meetQueue, share.plansStarted,
-                                    share.plansFinished, share.planSlices, share.plansInProgress, share.plansQueued, share.oldestWaitSec);
+                                    share.plansFinished, share.planSlices, share.plansInProgress, share.plansQueued, share.oldestWaitSec,
+                                    share.plansAbandoned, share.reservedSlices, share.sliceAvgUs, share.sliceMaxUs, share.sliceNodes, share.sliceFiles,
+                                    share.oldestWho.empty() ? "" : ", oldest ", share.oldestWho);
                     }
                     bots::reportPrepareRuns();
                     bots::townMinuteLine();
@@ -1972,7 +1985,8 @@ class BotModule : public CPPModule
             else if (auto* PChar = bot.entity(); PChar != nullptr)
             {
                 // One path-budget deferral for this bot, however many gates its think and settle refuse.
-                [[maybe_unused]] const bots::pathbudget::BotScope budgetBot(bot.charId);
+                // S415 R8: and its navmesh time counts as player-zone or away on the minute's "path budget spent" line.
+                [[maybe_unused]] const bots::pathbudget::BotScope budgetBot(bot.charId, inPlayerZone(bot));
                 // Anything slow enough to worry the server watchdog gets named in the log.
                 const auto timed = [&](const char* what, auto&& step)
                 {

@@ -404,7 +404,7 @@ Also always on, also with no switch:
 - Prepare runs when the level or the gear changed, not for every bot on every tick. The minute line `bots: prepare` is the count.
 - Logins are one bot per `LOGIN_INTERVAL`. The heavy first-login work is not piled onto party forming.
 - Who each mob is hitting is looked up once per tick and shared, including by the rest rule.
-- Route searches are capped each tick: a handful of new plans, or about 2 milliseconds. `PATH_BUDGET_MS` is the extra cap for follow and combat. The route cap is there either way.
+- Route searches are capped each tick: a handful of new plans, or about 2 milliseconds. `PATH_BUDGET_MS` is the extra cap for follow and combat. The route cap is there either way. The first `MOVE_PLAN_MIN_SLICES` (8) route-search slices of a tick do not wait for `PATH_BUDGET_MS`, so bots in a player's zone can not starve route planning.
 - A position that is not a real number, or that does not fit the character row, is repaired before it is saved.
 
 ## How to check it is working
