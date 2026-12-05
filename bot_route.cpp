@@ -184,6 +184,7 @@ struct Search
     std::vector<WarpLink>   links;
     int                     bestGoal{-1};
     float                   bestGoalTime{std::numeric_limits<float>::infinity()};
+    float                   bestGoalReal{std::numeric_limits<float>::infinity()}; // S415 R12: bestGoalTime less its line penalties
     uint32                  bestGoalGil{};
     bool                    serviceOver{}; // the over-cap chain used a ship or a dungeon exit
     uint16                  overAt{};
@@ -194,6 +195,7 @@ struct Search
     std::vector<uint8>      mounted;    // best path into this node is on a rental chocobo
     std::vector<float>      mountEpoch; // dist when that rental started
     std::vector<float>      mountCap;   // seconds of ride from that epoch
+    std::vector<float>      pen;        // S415 R12: the learned line-stall seconds inside dist (the hop cap ignores them)
     uint8                   level{};
     bool                    chocoboNoted{};
     bool                    outpostNoted{};
@@ -327,6 +329,7 @@ struct Walk
     timer::time_point       progressAt{};
     timer::time_point       progressCheck{};
     timer::time_point       stallNotedAt{}; // progressAt of the stand that already logged "stalled at"
+    timer::time_point       lineStallAt{};  // S415 R12: progressAt of the stall already counted toward the line's penalty
     bool                    stepOn{};       // a party walk is stepping on from the snapped stand toward the line
     uint32                  stepOnLine{};   // ...for this line index
     std::size_t             stepOnHop{static_cast<std::size_t>(-1)}; // ...and this hop
@@ -463,6 +466,26 @@ struct FarCached
     std::vector<position_t> fwd;
 };
 pathshare::FarRouteCache<FarCached> gFarCache;
+
+// S415 R12: the learned per-line stall penalty (bot_stall.h LineStall), by gEdges index. This process only.
+std::unordered_map<uint32, LineStall> gLineStalls;
+
+// The planner's extra seconds for this line now. 0 for a line that never stalled.
+auto linePenalty(const uint32 index, const int64 nowMs) -> float
+{
+    if (gLineStalls.empty())
+    {
+        return 0.0f;
+    }
+    const auto it = gLineStalls.find(index);
+    return it == gLineStalls.end() ? 0.0f : lineStallPenaltyAt(it->second, nowMs);
+}
+
+// The label's real seconds: dist less the line penalties on its chain.
+auto realCost(const Search& search, const uint16 node) -> float
+{
+    return node < search.pen.size() ? search.dist[node] - search.pen[node] : search.dist[node];
+}
 struct FarCacheMinute
 {
     int64 hits{};     // plans built from a cached route (no far search)
@@ -1169,6 +1192,7 @@ void beginSearch(Walk& walk, CCharEntity* PChar)
     search->mounted.assign(wide, 0);
     search->mountEpoch.assign(wide, 0);
     search->mountCap.assign(wide, 0);
+    search->pen.assign(wide, 0.0f);
     search->level = PChar->GetMLevel();
     if (moveServicesOn())
     {
@@ -1351,7 +1375,8 @@ auto chainHasService(const Search& search, uint16 node) -> bool;
 
 // Take the new label when it is faster by more than the tie band, or faster without costing more gil,
 // or within the band and cheaper. A settled node is left alone. An over-cap label does not replace a legal one.
-void relaxNode(Search& search, uint16 v, float next, uint32 gil, int32 via, uint16 prevNode, const position_t& entry, float cap, float tie)
+// S415 R12: addPen is the part of next that is a learned line penalty (relaxLine). The cap compares real seconds.
+void relaxNode(Search& search, uint16 v, float next, uint32 gil, int32 via, uint16 prevNode, const position_t& entry, float cap, float tie, const float addPen = 0.0f)
 {
     if (v >= search.width || search.settled[v] != 0)
     {
@@ -1360,8 +1385,9 @@ void relaxNode(Search& search, uint16 v, float next, uint32 gil, int32 via, uint
     const float  old    = search.dist[v];
     const uint32 oldGil = search.gil[v];
     const bool   have   = old < std::numeric_limits<float>::infinity();
+    const float  newPen = (prevNode < search.pen.size() ? search.pen[prevNode] : 0.0f) + addPen;
     bool         take   = !have;
-    if (have && old <= cap && next > cap)
+    if (have && realCost(search, v) <= cap && next - newPen > cap)
     {
         take = false;
     }
@@ -1386,6 +1412,10 @@ void relaxNode(Search& search, uint16 v, float next, uint32 gil, int32 via, uint
     search.via[v]   = via;
     search.prev[v]  = prevNode;
     search.entry[v] = entry;
+    if (v < search.pen.size())
+    {
+        search.pen[v] = newPen;
+    }
     // A warp or a foot line that replaces a mounted label must not keep the old ride.
     if (v < search.mounted.size())
     {
@@ -1775,7 +1805,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             break;
         }
         // A legal route is already in hand, and everything left is outside the tie band.
-        if (search.bestGoal >= 0 && search.bestGoalTime <= cap && bestCost > search.bestGoalTime + tie)
+        if (search.bestGoal >= 0 && search.bestGoalReal <= cap && bestCost > search.bestGoalTime + tie)
         {
             done = true;
             break;
@@ -1789,7 +1819,8 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             // A Jeuno-home citizen uses the same cap as footReach. A straight line that still
             // fits the raw hop cap does not fit the walk across the city and the fields.
             const float allow = jeunoCap ? cap / kJeunoSlack : cap;
-            if (search.dist[u] > allow && (search.bestGoal < 0 || search.bestGoalTime > allow))
+            const float real  = realCost(search, u); // S415 R12: line penalties are a preference, not seconds
+            if (real > allow && (search.bestGoal < 0 || search.bestGoalReal > allow))
             {
                 search.overAt = u;
                 const bool service = moveShipsOn() && chainHasService(search, u);
@@ -1799,6 +1830,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
                     search.serviceOver  = true;
                     search.bestGoal     = static_cast<int>(u);
                     search.bestGoalTime = search.dist[u];
+                    search.bestGoalReal = real;
                     search.bestGoalGil  = search.gil[u];
                     search.settled[u]   = 1;
                     done                = true;
@@ -1811,10 +1843,11 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             const bool better = search.bestGoal < 0 || search.dist[u] + tie < search.bestGoalTime ||
                                 (search.dist[u] < search.bestGoalTime && search.gil[u] <= search.bestGoalGil) ||
                                 (search.gil[u] < search.bestGoalGil && search.dist[u] <= search.bestGoalTime + tie);
-            if (search.dist[u] <= allow && better)
+            if (real <= allow && better)
             {
                 search.bestGoal     = static_cast<int>(u);
                 search.bestGoalTime = search.dist[u];
+                search.bestGoalReal = real;
                 search.bestGoalGil  = search.gil[u];
             }
             search.settled[u] = 1;
@@ -1976,7 +2009,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         }
         const auto dockHops = search.rideNode == search.start ? 0u : chainOf(search, search.rideNode).size();
         const bool nearDock = dockHops <= 1;
-        const bool noWalk   = !(search.bestGoal >= 0 && search.bestGoalTime <= cap);
+        const bool noWalk   = !(search.bestGoal >= 0 && search.bestGoalReal <= cap);
         const bool faster   = search.bestGoal < 0 || search.rideReal + tie < search.bestGoalTime;
         // The dock used to beat a homepoint whose last hop was a zone line. Near the dock, the ship
         // wins only when that walk has no crystal, guide, or Warp anywhere on it.
@@ -2001,7 +2034,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     {
         std::vector<Planned> hops;
         bool                 warpThere = false;
-        if (walk.search->bestGoal >= 0 && walk.search->bestGoalTime <= cap)
+        if (walk.search->bestGoal >= 0 && walk.search->bestGoalReal <= cap)
         {
             hops      = chainOf(*walk.search, static_cast<uint16>(walk.search->bestGoal));
             warpThere = chainLandsByWarp(*walk.search, static_cast<uint16>(walk.search->bestGoal));
@@ -2020,7 +2053,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         }
         // A goal under the cap whose chain broke used to be no route, so the escape hop still runs.
         // Falling through to Over made that a hop-cap failure.
-        const bool noGoal = walk.search->bestGoal < 0 || walk.search->bestGoalTime <= cap;
+        const bool noGoal = walk.search->bestGoal < 0 || walk.search->bestGoalReal <= cap;
         walk.serviceOver  = walk.search->serviceOver;
         walk.search.reset();
         return noGoal ? PlanResult::None : PlanResult::Over;
@@ -5334,7 +5367,8 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
         {
             continue;
         }
-        const float sec = walkSeconds(PChar, PChar->loc.p, edge.origin);
+        // S415 R12: another line to the same zone wins over one that keeps stalling walkers.
+        const float sec = walkSeconds(PChar, PChar->loc.p, edge.origin) + linePenalty(ei, tickMs(timer::now()));
         // The door the bot just came through is the last choice. Another exit actually goes somewhere.
         if (distance(PChar->loc.p, edge.origin, true) <= kLineRange && pairedArrival(PChar, edge))
         {
@@ -6357,6 +6391,8 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     const bool fromMount = nodeMounted(search, u) || (rental && u == search.start);
     const bool mountDest = zoneMountOk(edge.to);
     const auto here      = u < search.entry.size() ? search.entry[u] : position_t{};
+    // S415 R12: a line that keeps stalling walkers costs its learned seconds on every way across it.
+    const float pen      = linePenalty(ei, tickMs(timer::now()));
     if (!planServicesOn())
     {
         // The switch off keeps the old foot price, and a rental still cannot enter a no-mount zone.
@@ -6364,16 +6400,16 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
         {
             return;
         }
-        const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
-        relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+        const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds + pen;
+        relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie, pen);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
     }
     if (fromMount && !mountDest)
     {
         // A rental is not ridden across this line. Dismount, then walk it.
-        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
-        relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds + pen;
+        relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie, pen);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
     }
@@ -6381,21 +6417,22 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     {
         const float epoch = u < search.mountEpoch.size() ? search.mountEpoch[u] : 0.0f;
         const float allow = u < search.mountCap.size() ? search.mountCap[u] : 0.0f;
-        const float next  = search.dist[u] + secondsAt(PChar, here, edge.origin, true) + kZoneSeconds;
-        if (next <= epoch + allow)
+        const float ride  = search.dist[u] + secondsAt(PChar, here, edge.origin, true) + kZoneSeconds;
+        if (ride <= epoch + allow)
         {
-            relaxNode(search, v, next, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
-            markMount(search, v, next, true, epoch, allow, static_cast<int32>(ei), u, search.gil[u]);
+            const float next = ride + pen;
+            relaxNode(search, v, next, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie, pen);
+            markMount(search, v, next, true, epoch, allow + pen, static_cast<int32>(ei), u, search.gil[u]);
             return;
         }
-        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
-        relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds + pen;
+        relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie, pen);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
     }
 
-    const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
-    relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+    const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds + pen;
+    relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie, pen);
     markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
 
     const auto* stable = pickStable(PChar, nodeZone(search, u));
@@ -6424,11 +6461,11 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     const auto stand = placed(stable->x, stable->y, stable->z);
     const auto rent  = secondsAt(PChar, here, stand, false) + kZoneSeconds;
     const auto ride  = secondsAt(PChar, stand, edge.origin, true);
-    const auto next  = search.dist[u] + rent + ride + kZoneSeconds;
+    const auto next  = search.dist[u] + rent + ride + kZoneSeconds + pen;
     const auto price = stable->past ? 0u : chocoPrice(PChar->GetMLevel(), stable->premium);
     const auto spent = search.gil[u] + price;
-    relaxNode(search, v, next, spent, static_cast<int32>(ei), u, edge.destination, cap, tie);
-    markMount(search, v, next, true, search.dist[u] + rent, rideSeconds(PChar), static_cast<int32>(ei), u, spent);
+    relaxNode(search, v, next, spent, static_cast<int32>(ei), u, edge.destination, cap, tie, pen);
+    markMount(search, v, next, true, search.dist[u] + rent, rideSeconds(PChar) + pen, static_cast<int32>(ei), u, spent);
 }
 
 void considerServices(Search& search, CCharEntity* PChar, const uint16 node, const bool rental, const float cap, const float tie, const std::string_view what)
@@ -6924,6 +6961,43 @@ void logPartyStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const std::s
                     "stand {} mode {} path {}",
                     PChar->getName(), hop.tag, walk.tripWhat, stallSeconds(walk), hop.lineId, static_cast<uint16>(hop.from), static_cast<uint16>(hop.to), at.x, at.y,
                     at.z, hop.origin.x, hop.origin.y, hop.origin.z, hop.scaleX, hop.scaleZ, flat, dy, stand, mode, pathDebug(PChar->id));
+    }
+}
+
+// S415 R12: one stall (the 60 s clock on a line hop, any trip) toward the line's learned planner penalty
+// (bot_stall.h LineStall). Counted once per stall window, like the "stalled at" line.
+// Line: "bots: zone line <tag> <id> <from>-><to> penalised (<k> stalls, +<s>s; <n> counted, last <bot> (<trip>))".
+void noteLineStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex, const timer::time_point tick)
+{
+    if (PChar == nullptr || walk.lineStallAt == walk.progressAt)
+    {
+        return;
+    }
+    walk.lineStallAt = walk.progressAt;
+    const auto nowMs = tickMs(tick);
+    auto&      row   = gLineStalls[lineIndex];
+    const auto score = lineStallAdd(row, nowMs);
+    const auto pen   = lineStallPenalty(score);
+    if (lineStallLogDue(row, pen, nowMs))
+    {
+        row.loggedPen = pen;
+        row.loggedMs  = nowMs;
+        ShowInfoFmt("bots: zone line {} {} {}->{} penalised ({:.1f} stalls, +{:.0f}s; {} counted, last {} ({}))", hop.tag, hop.lineId,
+                    static_cast<uint16>(hop.from), static_cast<uint16>(hop.to), score, pen, row.stalls, PChar->getName(), walk.tripWhat);
+    }
+}
+
+// S415 R12: a walk that crossed a line pays back part of its stall score.
+void noteLineCross(const uint32 lineIndex, const timer::time_point tick)
+{
+    const auto it = gLineStalls.find(lineIndex);
+    if (it == gLineStalls.end())
+    {
+        return;
+    }
+    if (lineStallCross(it->second, tickMs(tick)) <= kLineStallForget)
+    {
+        gLineStalls.erase(it);
     }
 }
 
@@ -9066,6 +9140,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 return RouteMove::Moving;
             }
             // This process is about to lose the bot. The next map plans again from the arrival.
+            noteLineCross(lineIndex, tick);
             gCityStuck.erase(PChar->id);
             if (splitMode() && !zoneLocal(hop.to))
             {
@@ -9165,6 +9240,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             {
                 if (progressStalled(walk, PChar, hop.origin, tick))
                 {
+                    noteLineStall(walk, PChar, hop, lineIndex, tick);
                     if (anotherExit())
                     {
                         continue;
@@ -9220,6 +9296,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         const bool stepOnLine = walk.stepOn && walk.stepOnLine == lineIndex && walk.stepOnHop == walk.at;
         if (progressStalled(walk, PChar, stepOnLine ? hop.origin : walk.meshAt, tick, true))
         {
+            noteLineStall(walk, PChar, hop, lineIndex, tick);
             if (anotherExit())
             {
                 continue;

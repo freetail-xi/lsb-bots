@@ -8,6 +8,7 @@
 #include "bot_wage.h"
 #include "bot_solo_pick.h"
 #include "bot_party_gather.h"
+#include "bot_join_guard.h"
 #include "bot_camps_data.h"
 #include "bot_helm_data.h"
 #include "bot_harem_data.h"
@@ -739,8 +740,100 @@ void sendAction(Bot& bot, PacketSystem& packets, const GP_CLI_COMMAND_ACTION_ACT
 void noteInviteAsked(const std::string& name, timer::time_point now, uint8 side);
 void noteInviteAccepted(const std::string& name);
 
-void acceptInvite(Bot& bot, PacketSystem& packets)
+// S415 R12: the accept's party rows (bot_join_guard.h). A held invite remembers its inviter and since when.
+struct JoinHold
 {
+    uint32            from{};
+    timer::time_point since{};
+    timer::time_point seen{}; // the last ask; a hold not asked for 5 s (the invite went away) starts over
+};
+
+auto joinHolds() -> std::map<uint32, JoinHold>&
+{
+    static std::map<uint32, JoinHold> holds;
+    return holds;
+}
+
+// One side's rows. releaseStaleParty drops a leftover pool row first (it refuses inside a gap or while zoning).
+auto joinSide(CCharEntity* PWho) -> JoinSide
+{
+    JoinSide side;
+    if (PWho == nullptr)
+    {
+        return side;
+    }
+    side.inParty      = PWho->PParty != nullptr;
+    const bool zoning = charZoning(PWho);
+    if (!side.inParty)
+    {
+        side.row = partyRow(PWho->id) && !releaseStaleParty(PWho);
+    }
+    side.gap = zoning || (side.row && partyGapOpen(PWho->id));
+    return side;
+}
+
+// False: the accept was not sent (held this tick, or declined). Alliance accepts are not checked here: both
+// sides already have parties and the server only updates rows.
+auto joinRowsOk(Bot& bot, PacketSystem& packets) -> bool
+{
+    auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->InvitePending.entity.UniqueNo == 0 || PChar->InvitePending.kind != PartyKind::Party)
+    {
+        joinHolds().erase(bot.charId);
+        return true;
+    }
+    const auto fromId = PChar->InvitePending.entity.UniqueNo;
+    CCharEntity* PFrom = nullptr;
+    if (auto* inviter = missionBot(fromId); inviter != nullptr)
+    {
+        PFrom = inviter->entity();
+    }
+    if (PFrom == nullptr)
+    {
+        PFrom = zoneutils::GetChar(fromId);
+    }
+    const auto now  = timer::now();
+    auto&      hold = joinHolds()[bot.charId];
+    if (hold.from != fromId || hold.since == timer::time_point{} || now - hold.seen > std::chrono::seconds(5))
+    {
+        hold = JoinHold{ fromId, now, now };
+    }
+    hold.seen = now;
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - hold.since).count();
+    const auto check  = joinGuard(joinSide(PChar), PFrom != nullptr, joinSide(PFrom), waited);
+    if (check.step == JoinGuard::Accept)
+    {
+        joinHolds().erase(bot.charId);
+        return true;
+    }
+    const std::string who  = check.inviterSide ? (PFrom != nullptr ? std::string(PFrom->getName()) : std::to_string(fromId)) : bot.name;
+    const std::string with = check.inviterSide ? bot.name : (PFrom != nullptr ? std::string(PFrom->getName()) : std::to_string(fromId));
+    if (check.step == JoinGuard::Wait)
+    {
+        if (throttle(bot, 0xE2103u, fromId, std::chrono::minutes(1), now))
+        {
+            ShowInfoFmt("bots: {} already in a party, join held ({}; {} accepting {}'s invite)", who, joinGuardText(check), bot.name,
+                        PFrom != nullptr ? PFrom->getName() : std::to_string(fromId));
+        }
+        return false;
+    }
+    joinHolds().erase(bot.charId);
+    if (throttle(bot, 0xE2104u, fromId, std::chrono::minutes(1), now))
+    {
+        ShowInfoFmt("bots: {} already in a party, join skipped ({}; {} with {})", who, joinGuardText(check), check.inviterSide ? "invite to" : "invite from",
+                    with);
+    }
+    declineInvite(bot, packets);
+    return false;
+}
+
+auto acceptInvite(Bot& bot, PacketSystem& packets) -> bool
+{
+    // S415 R12: a row the accept would insert a second time holds or declines the invite first.
+    if (!joinRowsOk(bot, packets))
+    {
+        return false;
+    }
     // They joined. A later leave (band, leader away) can be asked again.
     // Fishing stops here, after the decline paths. A bot invite that is turned down
     // (a solo beastmaster, a citizen, a weapon buy that does not start) leaves the trip up.
@@ -770,6 +863,7 @@ void acceptInvite(Bot& bot, PacketSystem& packets)
     auto packet                                         = makePacket<GP_CLI_COMMAND_GROUP_SOLICIT_RES>();
     packet->as<GP_CLI_COMMAND_GROUP_SOLICIT_RES>()->Res = static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_SOLICIT_RES_RES::Accept);
     send(bot, packets, *packet);
+    return true;
 }
 
 // Ends a cutscene with its default choice, as a client skipping through it would.
@@ -23741,8 +23835,8 @@ auto takeInvite(Bot& bot, PacketSystem& packets, const timer::time_point tick) -
         case InviteWeapon::Declined:
             return true;
         case InviteWeapon::Accept:
-            acceptInvite(bot, packets);
-            return true;
+            // S415 R12: false = held on a party row gap (the claim stays) or declined (the invite is gone).
+            return acceptInvite(bot, packets) || PChar->InvitePending.entity.UniqueNo == 0;
     }
     return true;
 }

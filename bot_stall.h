@@ -347,4 +347,91 @@ inline auto stallRetryOk(const bool partyWalk, const bool alreadyRetried, const 
     return partyWalk && !alreadyRetried && otherLine;
 }
 
+// S415 R12 (routing fix, no switch): a learned, decaying per-line stall penalty for the hop planner.
+// Every "stalled at" a line (the 60 s no-progress clock firing on a line hop, any trip) adds one to the line's
+// score; the score halves every kLineStallHalfLifeMs; a walk that crosses the line takes kLineStallCredit off.
+// The planner prices the line kLineStallSeconds per stall above the first kLineStallFree (one stall can be the
+// bot's own: a fight, a pull), at most kLineStallMax. The penalty is a preference only: the hop cap is judged
+// on the walk's real seconds (Search.pen), so a penalised only road is still taken.
+inline constexpr std::int64_t kLineStallHalfLifeMs = 30LL * 60 * 1000;
+inline constexpr float        kLineStallFree       = 1.0f;
+inline constexpr float        kLineStallSeconds    = 60.0f;
+inline constexpr float        kLineStallMax        = 600.0f;
+inline constexpr float        kLineStallCredit     = 0.5f;
+inline constexpr float        kLineStallForget     = 0.05f; // below this the entry is dropped
+
+struct LineStall
+{
+    float        score{};    // decayed stall count at atMs
+    std::int64_t atMs{};
+    int          stalls{};   // stalls counted in total (the log line)
+    float        loggedPen{}; // penalty the last "penalised" line named
+    std::int64_t loggedMs{};
+};
+
+inline auto lineStallDecayed(const float score, const std::int64_t fromMs, const std::int64_t nowMs, const std::int64_t halfLifeMs = kLineStallHalfLifeMs) -> float
+{
+    if (score <= 0.0f)
+    {
+        return 0.0f;
+    }
+    if (nowMs <= fromMs || halfLifeMs <= 0)
+    {
+        return score;
+    }
+    return score * static_cast<float>(std::exp2(-static_cast<double>(nowMs - fromMs) / static_cast<double>(halfLifeMs)));
+}
+
+inline auto lineStallPenalty(const float score, const float freeStalls = kLineStallFree, const float perStall = kLineStallSeconds, const float maxSeconds = kLineStallMax)
+    -> float
+{
+    const float over = score - freeStalls;
+    if (!(over > 0.0f))
+    {
+        return 0.0f;
+    }
+    const float pen = over * perStall;
+    return pen > maxSeconds ? maxSeconds : pen;
+}
+
+// The penalty now (decayed to nowMs). Read-only: the planner prices lines with it.
+inline auto lineStallPenaltyAt(const LineStall& row, const std::int64_t nowMs) -> float
+{
+    return lineStallPenalty(lineStallDecayed(row.score, row.atMs, nowMs));
+}
+
+// One stall at the line. Returns the new decayed score.
+inline auto lineStallAdd(LineStall& row, const std::int64_t nowMs) -> float
+{
+    row.score = lineStallDecayed(row.score, row.atMs, nowMs) + 1.0f;
+    row.atMs  = nowMs;
+    ++row.stalls;
+    return row.score;
+}
+
+// A walk crossed the line. Returns the new score; at or under kLineStallForget the caller drops the row.
+inline auto lineStallCross(LineStall& row, const std::int64_t nowMs) -> float
+{
+    const float left = lineStallDecayed(row.score, row.atMs, nowMs) - kLineStallCredit;
+    row.score        = left > 0.0f ? left : 0.0f;
+    row.atMs         = nowMs;
+    return row.score;
+}
+
+// "line N penalised" once the penalty is on, then again when it has grown by about a stall's seconds (90%: the
+// decay between two stalls takes a little off), or a minute after the last line when it grew at all. A falling
+// penalty is not logged.
+inline auto lineStallLogDue(const LineStall& row, const float pen, const std::int64_t nowMs) -> bool
+{
+    if (!(pen > 0.0f))
+    {
+        return false;
+    }
+    if (row.loggedMs == 0 || pen >= row.loggedPen + 0.9f * kLineStallSeconds)
+    {
+        return true;
+    }
+    return nowMs - row.loggedMs >= 60'000 && pen > row.loggedPen;
+}
+
 } // namespace bots
