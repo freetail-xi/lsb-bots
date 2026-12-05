@@ -2442,13 +2442,24 @@ auto leaderOnCircle(CCharEntity* PChar) -> const Circle*
     return circleFor(nextFact(lead, nationId(lead)));
 }
 
-// S415 R25: the leader stands in the zone of its next mission's circle (a battlefield it is actually at, not one its
-// next step only names).
+// S415 R25: the leader is at its next mission's circle (a battlefield it is actually at, not one its next step only
+// names). S415 R26: standing in the circle's zone is not enough (a party camped in that zone released its members'
+// trips): the leader is inside a battlefield, or within kAtCircleRange of the circle's door. A bot leader on a mission
+// trip of its own is the caller's other test (memberTripHeld's leaderTrip). bot_party_ready.h atCircle.
 auto leaderAtCircle(CCharEntity* PChar) -> bool
 {
-    const auto* lead   = leaderChar(PChar);
+    const auto* lead = leaderChar(PChar);
+    if (lead == nullptr || lead->loc.zone == nullptr)
+    {
+        return false;
+    }
     const auto* circle = leaderOnCircle(PChar);
-    return lead != nullptr && circle != nullptr && lead->loc.zone != nullptr && static_cast<uint16>(lead->getZone()) == circle->zone;
+    if (circle == nullptr)
+    {
+        return false;
+    }
+    const bool zone = static_cast<uint16>(lead->getZone()) == circle->zone;
+    return partyready::atCircle(zone, lead->PBattlefield != nullptr, zone ? distance(lead->loc.p, spotAt(circle->ex, circle->ey, circle->ez)) : 0.0f);
 }
 
 auto partyOnCircle(CCharEntity* PChar, const Circle& circle) -> bool

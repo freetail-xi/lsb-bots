@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace
@@ -255,6 +256,41 @@ auto main() -> int
         check(extendTo<std::int64_t>(0, 30) == 30, "no backoff: the hold sets the next check");
         check(extendTo<std::int64_t>(2400, 30) == 2400, "R24: a 40-min backoff is not cut back to the check gap");
         check(extendTo<std::int64_t>(20, 30) == 30, "a shorter one is pushed out");
+    }
+
+    // ---- S415 R26 items 2+5: the ready cap only on soft holds; dead and weak never waived; one clock per hold ----
+    {
+        check(softHold(Hold::NewCamp) && softHold(Hold::NotAtCamp) && softHold(Hold::Settling) && softHold(Hold::HealerMP) && softHold(Hold::TankHP),
+              "R26: new camp, not at camp, settling, healer MP, tank HP are capped");
+        check(!softHold(Hold::Dead) && !softHold(Hold::Weak) && !softHold(Hold::None), "R26: dead and weak are never capped");
+        check(memberHoldCapped(MemberHold::Away, false, false), "R26: a bot away (alive, another zone): capped and waived at 5 min");
+        check(!memberHoldCapped(MemberHold::Dead, false, false), "R26: a dead healer: waited on, never waived");
+        check(!memberHoldCapped(MemberHold::Weak, false, false), "R26: the puller weakened: waited on, never waived");
+        check(!memberHoldCapped(MemberHold::Away, false, true), "R26: a real player away: never waived");
+        check(!memberHoldCapped(MemberHold::Away, true, false), "R26: a party with a real player: absent bots waited on as before R25");
+        check(!memberHoldCapped(MemberHold::Dead, true, false), "R26: a party with a real player: dead members waited on");
+
+        std::int64_t since = 0;
+        std::string  key;
+        const std::int64_t t0 = 50 * kSec;
+        check(!readyHoldStep(since, key, "mp:Ann", t0) && since == t0, "R26: healer MP hold starts a clock");
+        check(!readyHoldStep(since, key, "mp:Ann", t0 + 200 * kSec) && since == t0, "R26: same hold: the clock keeps running");
+        check(!readyHoldStep(since, key, "mp:Bob", t0 + 250 * kSec) && since == t0 + 250 * kSec, "R26: another member: the clock restarts");
+        check(!readyHoldStep(since, key, "hp:Bob", t0 + 260 * kSec) && since == t0 + 260 * kSec, "R26: another reason: the clock restarts");
+        check(readyHoldStep(since, key, "hp:Bob", t0 + 560 * kSec), "R26: 5 min on the same hold: capped");
+        // The caller zeroes the clock on an untimed (dead/weak) hold: the next timed hold starts fresh even with the same key.
+        since = 0;
+        check(!readyHoldStep(since, key, "hp:Bob", t0 + 600 * kSec) && since == t0 + 600 * kSec, "R26: after an untimed hold: a fresh clock");
+        check(!readyHoldStep(since, key, "", t0 + 601 * kSec) && since == 0 && key.empty(), "R26: ready: clock and key cleared");
+    }
+
+    // ---- S415 R26 item 6: leaderAtCircle needs the leader at the circle, not just in its zone ----
+    {
+        check(!atCircle(true, false, 300.0f), "R26: leader camped in the circle's zone, far from the door: not at the circle");
+        check(atCircle(true, false, kAtCircleRange), "R26: within the circle's range: at the circle");
+        check(atCircle(true, true, 500.0f), "R26: inside the battlefield: at the circle");
+        check(!atCircle(false, true, 0.0f), "R26: another zone: not at the circle");
+        check(memberTripHeld(true, true, false, atCircle(true, false, 300.0f)), "R26: a camped member's following trip is held");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

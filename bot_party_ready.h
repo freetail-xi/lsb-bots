@@ -207,21 +207,62 @@ inline auto readyCapped(const std::int64_t since, const std::int64_t now) -> boo
     return since != 0 && now - since >= kReadyCapMs;
 }
 
-// S415 R25: one look at a ready hold of ANY reason (dead, away, weak, a new camp, not back at camp, settling, MP, HP):
-// the clock runs across reason changes and stops only when the party is ready. True: the cap ran out at this look.
-inline auto readyHoldStep(std::int64_t& since, const bool holding, const std::int64_t now) -> bool
+// S415 R25/R26: one look at a ready hold. hold: the hold's key (its reason and member, "" when the party is ready).
+// The clock restarts when the key changes (another member, or another reason), so each hold gets its own 5 minutes;
+// R25's one clock across reasons let a hold on one member run out on the clock another member's hold had started.
+// True: the cap ran out at this look. Only soft holds are timed (softHold, memberHoldCapped); a dead or weakened
+// member is waited on, untimed, and the next timed hold starts a new clock (its key differs).
+inline auto readyHoldStep(std::int64_t& since, std::string& key, const std::string& hold, const std::int64_t now) -> bool
 {
-    if (!holding)
+    if (hold.empty())
     {
         since = 0;
+        key.clear();
         return false;
     }
-    since = readyClock(since, now);
+    if (since == 0 || key != hold)
+    {
+        since = now;
+        key   = hold;
+    }
     return readyCapped(since, now);
 }
 
-// S415 R25: a member the ready cap waived (dead, in another zone, weakened at the cap) is waited on again once it stands
-// at camp alive, in the zone and without weakness.
+// S415 R26: the ready check's holds the 5-minute cap may run out on: a new camp settling, a member not back at camp
+// (alive) or settling after it arrived, a healer's MP, the tank's HP. A death or weakness is never capped (Dead/Weak).
+inline auto softHold(const Hold h) -> bool
+{
+    switch (h)
+    {
+        case Hold::NewCamp:
+        case Hold::NotAtCamp:
+        case Hold::Settling:
+        case Hold::HealerMP:
+        case Hold::TankHP: return true;
+        case Hold::None:
+        case Hold::Dead:
+        case Hold::Weak: return false;
+    }
+    return false;
+}
+
+// S415 R26: waitingOn's member holds before the ready check.
+enum class MemberHold : std::uint8_t
+{
+    Dead,  // a dead member (the puller's healer among them): waited on, never waived
+    Away,  // alive, out of the camp zone
+    Weak,  // weakened (the puller too): waited on, never waived
+};
+
+// The cap may run out on (and waive) only an away member that is alive, and never in a party with a real player
+// (there the pre-R25 wait holds for absent and dead members alike). realPlayer: this member is a real player.
+inline auto memberHoldCapped(const MemberHold h, const bool realPlayerParty, const bool realPlayer) -> bool
+{
+    return h == MemberHold::Away && !realPlayerParty && !realPlayer;
+}
+
+// S415 R25: a member the ready cap waived (R26: alive and away at the cap) is waited on again once it stands at camp
+// alive, in the zone and without weakness.
 inline auto waiverEnds(const bool gone, const bool atCamp, const bool weak) -> bool
 {
     return !gone && atCamp && !weak;
@@ -367,6 +408,15 @@ inline auto extendTo(const T current, const T until) -> T
 inline auto memberTripHeld(const bool member, const bool camped, const bool leaderTrip, const bool leaderAtCircle) -> bool
 {
     return member && camped && !leaderTrip && !leaderAtCircle;
+}
+
+// S415 R26: leaderAtCircle (bot_mission.cpp). Standing in the circle's zone is not enough (a camp in that zone): the
+// leader is inside a battlefield there, or within kAtCircleRange of the circle's door.
+inline constexpr float kAtCircleRange = 25.0f;
+
+inline auto atCircle(const bool circleZone, const bool inBattlefield, const float doorDistance) -> bool
+{
+    return circleZone && (inBattlefield || doorDistance <= kAtCircleRange);
 }
 
 // ---- S415 R24: the camp rule in combatTarget ----

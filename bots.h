@@ -2726,6 +2726,9 @@ struct Bot
     std::vector<Heard>          heard;           // chat received this tick, for bot_chat.cpp
     position_t                  settledAt{};     // where it was last put on the ground
     std::vector<std::string>    invites;         // people to invite, one per tick: players who asked, or bots it's grouping with
+    // S415 R26: /prcmd join requests that came in while this leader held its invites (zoning, or within 3 s of a zone-in):
+    // asker char id and when it asked. Replayed one per tick through the join-request handling once the hold ends.
+    std::vector<std::pair<uint32, timer::time_point>> heldJoins;
     std::vector<std::string>    pearlFor;        // players who asked it for a linkpearl
     uint32                      entranceId{};    // the battlefield entrance the leader last opened, to follow them in by
     uint16                      entranceTargid{};
@@ -3804,7 +3807,11 @@ auto farmSupplyZone(CCharEntity* PChar, uint16 itemId) -> std::optional<xi::Zone
 auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot>;   // a loaded, safe HELM point that yields it
 void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
 void leaveParty(Bot& bot, PacketSystem& packets);
-void inviteChar(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // party invite by char id (hunt help)
+// party invite by char id (hunt help, party swap). S415 R26: false when it was not sent (the inviter's zoning hold among
+// others); a caller that kicks or marks something for the invite checks invitesHeld first and retries later.
+auto inviteChar(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId) -> bool;
+// S415 R25/R26: this leader is zoning or within 3 s of a zone-in: no party invite goes out (bot_join_guard.h inviterHolds).
+auto invitesHeld(const Bot& bot) -> bool;
 // Drops a free-time trip so a hunt-help walk can start. A real player's party is left in place.
 void pauseForHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
 // True when this bot is in a party with another member of the same cohort. Solo errands do not pull them out.

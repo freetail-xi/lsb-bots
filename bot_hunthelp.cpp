@@ -1544,8 +1544,11 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
             endHelp(bot, &packets, PChar, "party full");
             return;
         }
+        // S415 R26: a lead zoning or just zoned in sends no invite (invitesHeld); it neither leaves its party nor marks
+        // the ask until it can (the follow below still runs).
+        const bool held = help.lead && invitesHeld(bot);
         // Leave a bot-only party first, so the player is not pulled into it and the rest of the crew is not walked off.
-        if (PChar->PParty != nullptr)
+        if (!held && PChar->PParty != nullptr)
         {
             if (help.leftAt == timer::time_point{} || timer::now() > help.leftAt + std::chrono::seconds(5))
             {
@@ -1554,16 +1557,18 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
             }
             return;
         }
-        if (player->PParty == nullptr && !invitesRefused(player->id) && help.lead && !charZoning(PChar) && !charZoning(player) &&
+        if (!held && player->PParty == nullptr && !invitesRefused(player->id) && help.lead && !charZoning(PChar) && !charZoning(player) &&
             (help.askedAt == timer::time_point{} || timer::now() > help.askedAt + std::chrono::seconds(15)))
         {
             // The ordinary invite list refuses a gap wider than PARTY_LEVEL_SPREAD. A level 75 helping
             // on a level 29 NM is the point of this, so the packet goes out here.
+            // S415 R26: the zoning hold is checked above (held); another refusal is retried after 15 s as before.
             inviteChar(bot, packets, player->id, player->getZone() == PChar->getZone() ? player->targid : 0);
             help.askedAt = timer::now();
         }
     }
-    else if (help.lead && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && !PChar->PParty->IsFull() && PChar->PParty->members.size() < 6)
+    else if (help.lead && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && !PChar->PParty->IsFull() && PChar->PParty->members.size() < 6 &&
+             !invitesHeld(bot)) // S415 R26
     {
         for (const auto& [id, other] : gHelp)
         {
@@ -1580,7 +1585,11 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
             {
                 continue;
             }
-            inviteChar(bot, packets, who->id, who->getZone() == PChar->getZone() ? who->targid : 0);
+            // S415 R26: marked as brought only when the invite went out (the zoning hold retries it on a later tick).
+            if (!inviteChar(bot, packets, who->id, who->getZone() == PChar->getZone() ? who->targid : 0))
+            {
+                break;
+            }
             if (help.brought[0] == 0)
             {
                 help.brought[0] = id;

@@ -952,15 +952,17 @@ auto invitesHeldByZoning(const Bot& bot, const CCharEntity* PChar) -> bool
 }
 
 // Answers a join request (the newer /prcmd system) with a normal invite.
-void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId)
+// S415 R26: true when the invite went out. A caller that kicks a bot or marks something for this invite checks
+// invitesHeldByZoning first (and keeps the request for a later tick), so the hold here is only a safety net.
+auto invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId) -> bool
 {
     auto* PChar = bot.entity();
     // A zone-loop drop clears PParty and leaves the leader's row. The next recruit creates a party
     // and that insert is the duplicate. Alliance invites do not come through here.
-    // S415 R25: nor within 3 s of a zone-in (the queue above holds its invite; a join request here is answered later).
+    // S415 R25: nor within 3 s of a zone-in (the queue above holds its invite; a join request is kept, heldJoins).
     if (PChar == nullptr || groupedWith(PChar, charId) || charZoning(PChar) || charId == 0 || invitesHeldByZoning(bot, PChar))
     {
-        return;
+        return false;
     }
     if (PChar->PParty == nullptr)
     {
@@ -968,11 +970,11 @@ void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 t
     }
     if (PChar->PParty == nullptr && partyRow(PChar->id))
     {
-        return;
+        return false;
     }
     if (auto* PTarget = zoneutils::GetChar(charId); PTarget != nullptr && charZoning(PTarget))
     {
-        return;
+        return false;
     }
     solicit(bot, packets, charId, targId, PartyKind::Party);
     // A bot who does not accept is not asked again. Recorded when the invite goes out.
@@ -986,6 +988,7 @@ void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 t
         }
         noteInviteAsked(PTarget->getName(), timer::now(), side);
     }
+    return true;
 }
 
 // Only the party leader may take the party out of an alliance (0x06f_group_leave.cpp).
@@ -12972,10 +12975,16 @@ auto startGausebitFarm(Bot& bot, CCharEntity* PChar, const uint8 goal, const tim
     return true;
 }
 
-// The anonymous invite() for callers outside this file.
-void inviteChar(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId)
+// The anonymous invite() for callers outside this file. S415 R26: true when it was sent.
+auto inviteChar(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId) -> bool
 {
-    invite(bot, packets, charId, targId);
+    return invite(bot, packets, charId, targId);
+}
+
+// S415 R26: the inviter's zoning hold, for callers outside this file that kick or mark before inviting.
+auto invitesHeld(const Bot& bot) -> bool
+{
+    return invitesHeldByZoning(bot, bot.entity());
 }
 
 void followStep(CCharEntity* PChar, const timer::time_point tick)
@@ -20655,6 +20664,34 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     pktSpan.finish();
 
+    // S415 R26: a /prcmd join request that came in while this leader held its invites (zoning, or within 3 s of a
+    // zone-in) is answered once the hold ends, one per tick, through the same handling as a fresh one (the room kick,
+    // the harem mark). The row leaves heldJoins only when that handling runs (joinReplayed), so a tick that takes
+    // another branch keeps it. Five minutes at most.
+    bool joinReplayed = false;
+    if (!bot.heldJoins.empty())
+    {
+        std::erase_if(bot.heldJoins,
+                      [&](const auto& row)
+                      {
+                          if (tick - row.second < std::chrono::minutes(5))
+                          {
+                              return false;
+                          }
+                          const auto* PAsk = zoneutils::GetChar(row.first);
+                          ShowInfoFmt("bots: {} drops a held join request from {} (5 min)", bot.name, PAsk != nullptr ? PAsk->getName() : std::to_string(row.first));
+                          return true;
+                      });
+        if (!joinRequest && !bot.heldJoins.empty() && !invitesHeldByZoning(bot, PChar))
+        {
+            const auto  id   = bot.heldJoins.front().first;
+            const auto* PAsk = zoneutils::GetChar(id);
+            const bool  same = PAsk != nullptr && PAsk->loc.zone != nullptr && PChar->loc.zone != nullptr && PAsk->getZone() == PChar->getZone();
+            joinRequest      = { id, same ? PAsk->targid : uint16{ 0 } };
+            joinReplayed     = true;
+        }
+    }
+
     // A trade request is answered before a zone-out, so the player's window does not sit on a character that just left.
     if (PChar->loc.zone != nullptr)
     {
@@ -21583,6 +21620,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (joinRequest && (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar))
     {
+        // S415 R26: a held request being answered now leaves the held list (held again below if the hold is back).
+        if (joinReplayed && !bot.heldJoins.empty() && bot.heldJoins.front().first == joinRequest->first)
+        {
+            bot.heldJoins.erase(bot.heldJoins.begin());
+        }
         // A player who asked in with /prcmd. Same band as every other invite. Unknown level: let it through.
         const auto span   = partySpan(PChar);
         const int  lo     = span.lo;
@@ -21615,7 +21657,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 const auto* who = missionBot(joinRequest->first);
                 return who != nullptr && who->mission.has_value();
             }();
-            if (charZoning(PChar) || askZoning || askTrip || groupedWith(PChar, joinRequest->first))
+            if (invitesHeldByZoning(bot, PChar))
+            {
+                // S415 R26: the leader is zoning or just zoned in. Nothing is kicked or marked; the request is kept and
+                // answered once the hold ends (above). A real player's join request is never dropped here.
+                if (std::ranges::none_of(bot.heldJoins, [&](const auto& row) { return row.first == joinRequest->first; }))
+                {
+                    bot.heldJoins.emplace_back(joinRequest->first, tick);
+                    ShowInfoFmt("bots: {} keeps {}'s join request: just zoned", bot.name,
+                                PAsk != nullptr ? PAsk->getName() : std::to_string(joinRequest->first));
+                }
+            }
+            else if (charZoning(PChar) || askZoning || askTrip || groupedWith(PChar, joinRequest->first))
             {
                 // Already in this party or alliance, mid-zone, or walking a mission. The invite would duplicate the row.
             }
@@ -21635,8 +21688,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     }
                 }
             }
-            invite(bot, packets, joinRequest->first, joinRequest->second);
-            if (haremAsk && PAsk != nullptr)
+            // S415 R26: marked only when the invite went out.
+            if (invite(bot, packets, joinRequest->first, joinRequest->second) && haremAsk && PAsk != nullptr)
             {
                 haremMarkYes(bot.charId, PAsk->id);
             }

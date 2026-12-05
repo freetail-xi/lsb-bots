@@ -262,6 +262,78 @@ inline auto shortStallStep(ShortStall& s, const bool isShort, const int present,
     return StallEvent::Lift;
 }
 
+// ---- S415 R26 (PARTY_LOCAL_FIRST): the composition cap's stall ----
+// The composition cap (bot_party_comp.h: no healer avg + 0, a low healer with a melee tank avg + 1) gets the short cap's
+// escape: its refusals (the mob only it kept the puller off) feed a clock; nothing pullable for kCompDryMs: one level
+// more (step 1); still nothing for kCompDryMs more: the composition cap allows up to the short cap's window (step 2:
+// shortCapOver(present), with the short cap's step-up, never past kShortNever; a full party: kShortNever). The
+// stall starts over when the camp moves (the caller resets it) or the cap itself changes (a healer arrives or leaves).
+inline constexpr std::int64_t kCompDryMs = 4 * 60 * 1000;
+
+struct CompStall
+{
+    std::int64_t since{};     // ms the composition cap first left nothing pullable at this step (0: not running)
+    int          step{};      // 0: the cap as is; 1: one level more; 2: up to the short cap's window
+    int          over{ -1 };  // the cap's own over this stall runs for (-1: no cap)
+};
+
+// The short cap's window over the present average: what step 2 allows.
+inline auto shortWindowOver(const int present, const bool notch) -> int
+{
+    const auto over = shortCapOver(present);
+    if (!over)
+    {
+        return kShortNever;
+    }
+    return std::min(*over + (notch ? 1 : 0), kShortNever);
+}
+
+// The composition cap's over after its stall's step. nullopt in, nullopt out. Never below the cap's own over, and the
+// steps never past the short cap's window.
+inline auto compStallOver(const std::optional<int> over, const int step, const int present, const bool notch) -> std::optional<int>
+{
+    if (!over || step <= 0)
+    {
+        return over;
+    }
+    const int window = std::max(*over, shortWindowOver(present, notch));
+    return step == 1 ? std::min(*over + 1, window) : window;
+}
+
+// One step per Waiting check. over: the composition cap's own over (nullopt: none); pullable: a mob was picked;
+// skipped: the composition cap kept the puller off a mob this look. Returns the new step when it goes up (1 or 2),
+// else 0. A clock keeps running while the refused mob is briefly missing; only something pullable stops it.
+inline auto compStallStep(CompStall& s, const std::optional<int> over, const bool pullable, const bool skipped, const std::int64_t now) -> int
+{
+    const int key = over ? *over : -1;
+    if (key != s.over)
+    {
+        s      = CompStall{};
+        s.over = key;
+    }
+    if (!over || s.step >= 2)
+    {
+        return 0;
+    }
+    if (pullable)
+    {
+        s.since = 0;
+        return 0;
+    }
+    if (s.since == 0)
+    {
+        s.since = skipped ? now : 0;
+        return 0;
+    }
+    if (now - s.since < kCompDryMs)
+    {
+        return 0;
+    }
+    ++s.step;
+    s.since = s.step < 2 ? now : 0;
+    return s.step;
+}
+
 // ---- Party rest ----
 
 inline constexpr int          kHeavyHPP  = 25;

@@ -688,10 +688,11 @@ void noteAway(Bot& leaver, CCharEntity* PLeaver, const uint32 leaderId, const ti
     away[leaver.charId] = std::move(row);
 }
 
-void sendInvite(Bot& leader, PacketSystem& packets, CCharEntity* PLeader, CCharEntity* player)
+// S415 R26: true when the invite went out.
+auto sendInvite(Bot& leader, PacketSystem& packets, CCharEntity* PLeader, CCharEntity* player) -> bool
 {
     const auto targ = player->loc.zone != nullptr && PLeader->loc.zone != nullptr && player->getZone() == PLeader->getZone() ? player->targid : static_cast<uint16>(0);
-    inviteChar(leader, packets, player->id, targ);
+    return inviteChar(leader, packets, player->id, targ);
 }
 
 // True when this room is finished and should be dropped.
@@ -706,6 +707,13 @@ auto advance(Room& room, Bot& leader, CCharEntity* PLeader, PacketSystem& packet
         room.active.reset();
         room.wait.clear();
         return true;
+    }
+
+    // S415 R26: a leader zoning or just zoned in (invitesHeld) neither makes a member leave nor invites: the room waits
+    // for a later tick (its expiry clocks still run), so no bot is sent off for an invite that would not go out.
+    if (invitesHeld(leader))
+    {
+        return false;
     }
 
     auto startNext = [&]() -> bool
@@ -734,6 +742,8 @@ auto advance(Room& room, Bot& leader, CCharEntity* PLeader, PacketSystem& packet
             }
             if (!partyFull(PLeader->PParty))
             {
+                // S415 R26: the zoning hold is checked above; a refusal for another reason (a stale party row)
+                // expires as before (kAcceptFor), so it cannot loop.
                 sendInvite(leader, packets, PLeader, player);
                 Active active;
                 active.asker      = std::move(asker);
@@ -831,7 +841,10 @@ auto advance(Room& room, Bot& leader, CCharEntity* PLeader, PacketSystem& packet
             room.active.reset();
             return startNext();
         }
-        sendInvite(leader, packets, PLeader, player);
+        if (!sendInvite(leader, packets, PLeader, player))
+        {
+            return false; // S415 R26: not sent: retried on a later tick (kLeaveFor still bounds it)
+        }
         active.invited   = true;
         active.invitedAt = now;
         return false;

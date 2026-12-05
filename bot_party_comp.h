@@ -69,6 +69,10 @@ struct Member
 {
     std::uint8_t job{};
     int          level{};
+    // S415 R26: counts as a healer only when true. The composition cap and its log pass "alive and standing at camp"
+    // (bot_pull.cpp standsAtCamp), so a dead healer or one still on its way does not lift the cap. Recruit and head-out
+    // keep counting every member (true).
+    bool         healerHere{ true };
 };
 
 struct Comp
@@ -86,7 +90,7 @@ inline auto compOf(const std::vector<Member>& members) -> Comp
     for (const auto& m : members)
     {
         ++out.members;
-        if (castsCureAt(m.job, m.level))
+        if (m.healerHere && castsCureAt(m.job, m.level))
         {
             out.healer    = true;
             out.healerTop = std::max(out.healerTop, m.level);

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <iostream>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace
@@ -131,23 +132,82 @@ int main()
         check(!headOutWaitsForHealer(with, 0), "with a healer: no wait");
     }
 
-    // ---- The ready cap clock across hold reasons (Olympe: 870 s on "Waiting for Gumgar to get here") ----
+    // ---- The ready cap clock (Olympe: 870 s on "Waiting for Gumgar to get here"). S415 R26: one clock per hold ----
     {
         using bots::partyready::readyHoldStep;
         std::int64_t since = 0;
+        std::string  key;
         const std::int64_t t0 = 100 * kSec;
-        check(!readyHoldStep(since, true, t0) && since == t0, "new camp hold starts the clock");
-        check(!readyHoldStep(since, true, t0 + 5 * kSec) && since == t0, "reason changes to 'away': the clock keeps running");
-        check(!readyHoldStep(since, true, t0 + 299 * kSec), "away 4:59: still held");
-        check(readyHoldStep(since, true, t0 + 300 * kSec), "away at 5:00: the cap runs out (not 870 s)");
+        check(!readyHoldStep(since, key, "camp", t0) && since == t0, "new camp hold starts the clock");
+        check(!readyHoldStep(since, key, "away:Gumgar", t0 + 5 * kSec) && since == t0 + 5 * kSec, "R26: reason changes to 'away': a new clock");
+        check(!readyHoldStep(since, key, "away:Gumgar", t0 + 304 * kSec), "away 4:59: still held");
+        check(readyHoldStep(since, key, "away:Gumgar", t0 + 305 * kSec), "away at 5:00: the cap runs out (not 870 s)");
         std::int64_t other = t0;
-        check(!readyHoldStep(other, false, t0 + 10 * kSec) && other == 0, "a ready look stops the clock");
-        check(!readyHoldStep(other, true, t0 + 11 * kSec) && other == t0 + 11 * kSec, "the next hold starts a new clock");
+        std::string  okey  = "x";
+        check(!readyHoldStep(other, okey, "", t0 + 10 * kSec) && other == 0 && okey.empty(), "a ready look stops the clock");
+        check(!readyHoldStep(other, okey, "x", t0 + 11 * kSec) && other == t0 + 11 * kSec, "the next hold starts a new clock");
         using bots::partyready::waiverEnds;
         check(!waiverEnds(true, false, false), "waived and still away: stays waived");
         check(!waiverEnds(false, false, false), "in the zone, not at camp: stays waived");
         check(!waiverEnds(false, true, true), "at camp, weakened: stays waived");
         check(waiverEnds(false, true, false), "at camp alive: waited on again");
+    }
+
+    // ---- S415 R26 item 3: a healer counts for the composition cap only alive and at camp ----
+    {
+        const std::vector<Member> deadHealer{ { kWAR, 10 }, { kWAR, 10 }, { kWHM, 12, false }, { kMNK, 10 } };
+        const auto dead = compOf(deadHealer);
+        check(!dead.healer && dead.healerTop == 0 && healerCapOver(dead) == 0, "R26: a dead / away WHM12: no healer, cap avg + 0");
+        const std::vector<Member> back{ { kWAR, 10 }, { kWAR, 10 }, { kWHM, 12, true }, { kMNK, 10 } };
+        check(compOf(back).healer && healerCapOver(compOf(back)) == 1, "R26: the WHM12 back at camp: a low healer, avg + 1");
+        const std::vector<Member> twoRdm{ { kWAR, 10 }, { kRDM, 20, false }, { kRDM, 10, true } };
+        check(compOf(twoRdm).healerTop == 10, "R26: the healer level is the present healer's (RDM20 away, RDM10 here)");
+        check(compOf({ { kPLD, 10, false }, { kWAR, 10 } }).meleeTank == false, "R26: the tank is read from every member (an away PLD still tanks)");
+        check(compOf(ghaali).members == 6, "R26: every member still counted");
+    }
+
+    // ---- S415 R26 item 1: the composition cap's escape (Ghaali camped forever on +1..+5 prey) ----
+    {
+        using namespace bots::pullcap;
+        const auto c    = compOf(ghaali);
+        const auto over = healerCapOver(c); // 0
+        CompStall  st;
+        const std::int64_t t0 = 1000 * kSec;
+        const std::int64_t m4 = 4 * 60 * kSec;
+        check(compStallStep(st, over, false, true, t0) == 0 && st.since == t0, "R26: a composition refusal starts the clock");
+        check(compStallStep(st, over, false, false, t0 + m4 - 1) == 0, "R26: 3:59 nothing pullable: no step");
+        check(compStallStep(st, over, false, false, t0 + m4) == 1 && st.step == 1, "R26: 4 min: one level more");
+        // 5 here, avg 10: step 1 = lv11, step 2 = the short cap's window (5 here: +2 = lv12).
+        auto lv = pullLevels(10, 6, 10, true, 5, 10, false, false, healerCapTop(compStallOver(over, st.step, 5, false), 10, 10));
+        check(maxPullLevel(lv) == 11 && lv.healerCapped, "R26: step 1: Ghaali pulls up to lv11");
+        check(compStallStep(st, over, false, false, t0 + 2 * m4 - 1) == 0, "R26: 7:59: still step 1");
+        check(compStallStep(st, over, false, false, t0 + 2 * m4) == 2 && st.step == 2, "R26: 8 min: up to the short cap");
+        lv = pullLevels(10, 6, 10, true, 5, 10, false, false, healerCapTop(compStallOver(over, st.step, 5, false), 10, 10));
+        check(maxPullLevel(lv) == 12 && !lv.healerCapped, "R26: step 2: the short cap's lv12, the composition cap no longer lower");
+        // A lifted short cap: step 2 still never past the short cap's window.
+        const auto lifted = pullLevels(10, 6, 10, true, 5, 10, false, true, healerCapTop(compStallOver(over, 2, 5, false), 10, 10));
+        check(maxPullLevel(lifted) == 12 && lifted.healerCapped, "R26: short cap lifted: step 2 stops at the short window (lv12)");
+        // A full melee party: the window is kShortNever (avg + 3).
+        const auto full = pullLevels(10, 6, 10, true, 6, 10, false, false, healerCapTop(compStallOver(over, 2, 6, false), 10, 10));
+        check(maxPullLevel(full) == 13, "R26: full party, step 2: up to avg + 3 (never the band's +5)");
+        check(compStallStep(st, over, false, true, t0 + 3 * m4) == 0 && st.step == 2, "R26: no step past 2");
+        // A healer arrives: the cap changes, the stall starts over.
+        check(compStallStep(st, std::optional<int>(1), false, true, t0 + 3 * m4) == 0 && st.step == 0 && st.since == t0 + 3 * m4,
+              "R26: a low healer arrives (cap 0 -> 1): the stall starts over");
+        check(compStallStep(st, std::nullopt, false, false, t0 + 3 * m4) == 0 && st.step == 0 && st.over == -1, "R26: a real healer: no cap, no stall");
+        // Something pullable stops the clock.
+        CompStall p;
+        compStallStep(p, over, false, true, t0);
+        check(compStallStep(p, over, true, false, t0 + m4) == 0 && p.since == 0, "R26: a pull resets the clock");
+        // Nothing refused: the clock never starts (camp empty of prey is not the cap's doing).
+        CompStall e;
+        check(compStallStep(e, over, false, false, t0) == 0 && e.since == 0 && compStallStep(e, over, false, false, t0 + 2 * m4) == 0,
+              "R26: no refusal: no clock");
+        // Low healer (avg + 1), 3 here: the short window (avg + 0) is lower; the steps never raise past the cap's own over.
+        check(compStallOver(1, 1, 3, false) == 1 && compStallOver(1, 2, 3, false) == 1, "R26: low healer, 3 here: steps stay at avg + 1");
+        check(compStallOver(0, 1, 3, false) == 0, "R26: no healer, 3 here: step 1 never past the short window (avg + 0)");
+        check(compStallOver(0, 1, 4, true) == 1 && compStallOver(0, 2, 4, true) == 2, "R26: 4 here with the short step-up: +1 then +2");
+        check(!compStallOver(std::nullopt, 2, 5, false).has_value(), "R26: no cap stays no cap");
     }
 
     // ---- Member mission trips while camped (Gumgar's "following" trip) ----
