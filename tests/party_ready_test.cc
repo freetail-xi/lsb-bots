@@ -182,12 +182,79 @@ auto main() -> int
         check(linkRule(3, 0, 13, 20) == LinkRule::Ok, "no linker: ok");
         check(linkRule(5, 1, 13, 16) == LinkRule::Short, "five present, a linker: skipped");
         check(linkRule(4, 2, 10, 11) == LinkRule::Short, "four present: skipped");
-        // Olympe: six present, avg 11, top pull 16; Night_Bats lv13 with one linker = 26 > 16.
-        check(linkRule(6, 1, 13, 16) == LinkRule::Band, "evidence Olympe: a full party skips Night_Bats lv13 x2 (26 > lv16)");
-        check(linkRule(6, 1, 12, 25) == LinkRule::Ok, "a full party avg 20 (top lv25) takes two lv12 (24)");
-        check(linkRule(6, 2, 12, 25) == LinkRule::Band, "but not three (36)");
-        check(linkRule(6, 1, 8, 16) == LinkRule::Ok && linkRule(6, 1, 9, 16) == LinkRule::Band, "the band edge: 16 ok, 18 not");
+        // S415 R24: a full party is refused only a pack over half of those present, or a mob above top - 2.
+        // Olympe: six present, avg 11, top pull 16; Night_Bats lv13 with one linker (a pack of 2, 13 <= 14): taken now.
+        check(linkRule(6, 1, 13, 16) == LinkRule::Ok, "R24 Olympe: a full party takes Night_Bats lv13 x2 (2 <= 3, lv13 <= lv14)");
+        check(linkRule(6, 1, 12, 25) == LinkRule::Ok, "a full party avg 20 (top lv25) takes two lv12");
+        check(linkRule(6, 2, 12, 25) == LinkRule::Ok, "R24: and three (3 <= 6/2): no level x count arithmetic");
+        check(linkRule(6, 3, 12, 25) == LinkRule::Pack, "R24: not four (4 > 3)");
+        check(linkRule(6, 2, 20, 16) == LinkRule::High, "R24: a pack above top - 2 (lv20 > lv14)");
+        check(linkRule(6, 1, 14, 16) == LinkRule::Ok && linkRule(6, 1, 15, 16) == LinkRule::High, "R24: the level edge: top - 2 ok, top - 1 not");
+        check(linkRule(7, 3, 5, 10) == LinkRule::Pack && linkRule(8, 3, 5, 10) == LinkRule::Ok, "R24: half of present, rounded down (7 -> 3, 8 -> 4)");
+        check(linkRule(6, 3, 30, 10) == LinkRule::Pack, "R24: the pack rule comes before the level rule");
+        check(linkRule(6, 1, 9, 16) == LinkRule::Ok, "R24: the old band edge (2 x lv9 = 18 > 16) no longer refuses");
+        check(linkRule(5, 1, 13, 16, true) == LinkRule::Ok && linkRule(6, 5, 40, 16, true) == LinkRule::Ok, "R24: lifted: the rule is off");
         check(linkRule(7, 1, 5, 10) == LinkRule::Ok, "an alliance-sized count is a full party");
+    }
+
+    // ---- S415 R24: the link stall (item 1) ----
+    {
+        LinkStall st;
+        check(!linkStallStep(st, false, false, 1 * kSec) && st.since == 0, "nothing refused, nothing pullable: no clock");
+        check(!linkStallStep(st, false, true, 10 * kSec) && st.since == 10 * kSec, "a link skip with nothing pullable starts the clock");
+        check(!linkStallStep(st, false, false, 100 * kSec) && st.since == 10 * kSec, "the refused mob briefly missing keeps the clock");
+        check(!linkStallStep(st, false, true, 10 * kSec + kLinkLiftMs - 1) && !st.lifted, "not before 4 min");
+        check(linkStallStep(st, false, true, 10 * kSec + kLinkLiftMs) && st.lifted, "4 min with nothing pullable: the rule lifts");
+        check(!linkStallStep(st, false, true, 10 * kSec + kLinkLiftMs + 1) && st.lifted, "the lift fires once (logged once) and holds");
+        check(!linkStallStep(st, true, false, 999 * kSec) && st.lifted, "a pull after the lift keeps it (until the camp moves)");
+        LinkStall b;
+        linkStallStep(b, false, true, 1 * kSec);
+        check(!linkStallStep(b, true, false, 2 * kSec) && b.since == 0, "something pullable stops the clock");
+        check(!linkStallStep(b, false, true, 3 * kSec) && !linkStallStep(b, false, true, 3 * kSec + kLinkLiftMs - 1) && !b.lifted,
+              "a new clock from the next skip");
+        st = LinkStall{};
+        check(!st.lifted && st.since == 0, "a camp move resets the stall (caller: linkStall = {})");
+    }
+
+    // ---- S415 R24: the camp rule (item 2, item 5) ----
+    {
+        check(campRuleHolds(true, true, false, false), "camped, leader near: the camp rule");
+        check(campRuleHolds(true, false, true, false), "R24: the leading puller 20+ y out on its pull: still the camp rule");
+        check(!campRuleHolds(true, false, false, false), "a leader (not the puller) away from camp: no camp rule");
+        check(!campRuleHolds(false, true, true, false), "no camp in this zone (or a city): no camp rule");
+        check(!campRuleHolds(true, true, true, true), "R24: an assist order (bot.assistId) beats the camp rule");
+    }
+
+    // ---- S415 R24: the ready cap is cleared (item 3) ----
+    {
+        Arrival a;
+        check(!noteArrival(a, true, false, 1 * kSec), "never seen and gone: not newly away");
+        check(!noteArrival(a, false, true, 2 * kSec) && !a.away, "arrives: not away");
+        check(!noteArrival(a, false, false, 3 * kSec), "steps out of the gather range alive: not away");
+        check(noteArrival(a, true, false, 4 * kSec) && a.away, "dies: newly away (clears readyCapped)");
+        check(!noteArrival(a, true, false, 5 * kSec), "still dead: not newly again");
+        noteArrival(a, false, true, 6 * kSec);
+        check(noteArrival(a, true, false, 7 * kSec), "homepoints after coming back: newly away again");
+        settleNow(a, 8 * kSec);
+        check(noteArrival(a, true, false, 9 * kSec), "a member counted settled by the cap who then dies: newly away");
+        check(campMoved(true, 0.0f) && campMoved(false, 10.5f), "another zone or more than 10 y: the camp moved (clears readyCapped)");
+        check(!campMoved(false, 10.0f) && !campMoved(false, 3.0f), "a nudge of 10 y or less: the same camp (cap kept)");
+    }
+
+    // ---- S415 R24: the healer-dry abort (item 4) ----
+    {
+        check(dryAborts(false, true, true), "a dry healer kneeling at camp ends the pull");
+        check(!dryAborts(true, true, true), "R24: not on the first pull after a capped hold (would undo the cap)");
+        check(!dryAborts(false, false, true), "R24: a healer that cannot rest there (beyond 6 y of camp) does not count");
+        check(!dryAborts(false, true, false), "not dry: no abort");
+        check(kKneelSpread == 6.0f, "the kneel spread is bot_ai.cpp's kCampSpread (6 y)");
+    }
+
+    // ---- S415 R24: the mission hold (item 6) ----
+    {
+        check(extendTo<std::int64_t>(0, 30) == 30, "no backoff: the hold sets the next check");
+        check(extendTo<std::int64_t>(2400, 30) == 2400, "R24: a 40-min backoff is not cut back to the check gap");
+        check(extendTo<std::int64_t>(20, 30) == 30, "a shorter one is pushed out");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

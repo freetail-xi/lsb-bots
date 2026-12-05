@@ -1299,11 +1299,14 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
     // is bringing in (beingPulled), or the leading puller's target out on a pull that is not on the party yet, is
     // left alone: members hold the camp. Any other leader target comes after a monster on a party member here, so
     // the members at camp assist on what is hitting the camp instead of leaving one member to tank it alone.
+    // S415 R24: the camp is the party's Pull (campRuleFor), not campSpot: campSpot is nullopt while a leading puller is
+    // more than 20 y out on its pull, which let members chase its opener. A bot with an assist order (bot.assistId,
+    // PLeader is then that member) keeps the old order: no camp rule.
     CBattleEntity* PLeadTarget = nullptr;
     if (!eventFight && PLeader != nullptr && PLeader->PAI != nullptr && PLeader->PAI->IsEngaged() && valid(PLeader->GetBattleTarget()))
     {
         auto*      PTarget  = PLeader->GetBattleTarget();
-        const bool campRule = partyLocalFirstOn() && PChar->PParty != nullptr && campSpot(PChar).has_value();
+        const bool campRule = partyLocalFirstOn() && PChar->PParty != nullptr && campRuleFor(PChar, bot.assistId != 0);
         if (!campRule)
         {
             return PTarget;
@@ -1360,7 +1363,8 @@ auto combatTarget(Bot& bot, CCharEntity* PChar, CCharEntity* PLeader) -> CBattle
         {
             said              = PNearest->id;
             const auto* POn   = PNearest->GetBattleTarget();
-            ShowInfoFmt("bots: {} assists at camp on {} (on {}) before {}'s target {}", PChar->getName(), PNearest->getName(),
+            // R24: the leader's target, not an assist order (the camp rule is off with one).
+            ShowInfoFmt("bots: {} defends camp: {} on {} first, before leader {}'s target {}", PChar->getName(), PNearest->getName(),
                         POn != nullptr ? memberName(POn) : std::string("?"), PLeader->getName(), PLeadTarget->getName());
         }
     }

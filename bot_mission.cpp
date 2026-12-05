@@ -24,6 +24,7 @@
 
 #include "bot_job_data.h"
 #include "bot_mission_data.h"
+#include "bot_party_ready.h"
 #include "bot_route.h"
 #include "bot_solo_pick.h"
 
@@ -9515,7 +9516,8 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
             {
                 ShowInfoFmt("bots: {} holds its mission trip: {} (waits until it leaves the party)", bot.name, held);
             }
-            bot.missionNext = tick + checkGap();
+            // S415 R24: never shortens a longer backoff already set (a failed step's 5-40 min wait): armMissionWait's extend.
+            bot.missionNext = partyready::extendTo(bot.missionNext, tick + checkGap());
             return false;
         }
     }

@@ -4210,6 +4210,7 @@ auto campPlace(const CCharEntity* PChar) -> std::optional<Place>; // copy of the
 auto beingPulled(const CCharEntity* PChar, const CBattleEntity* PMob) -> bool;
 auto linkersBeside(CMobEntity* PMob) -> int; // S415 R23: roaming camp-mates that would link (linkBeside counted)
 auto pullerOut(const CCharEntity* PChar) -> bool; // S415 R23: the party's puller is out on a pull (not Waiting)
+auto campRuleFor(const CCharEntity* PChar, bool assistOrder) -> bool; // S415 R24: combatTarget's camp rule (the Pull, not campSpot)
 auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, timer::time_point tick) -> bool;
 // PARTY_GATHER: starts (or restarts) this leader's gather clock. Called at "heading to camp" and at a
 // wipe's "heading back". No-op while the switch is off.

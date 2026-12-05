@@ -2,6 +2,7 @@
 // Not part of the xi_map build. From the repo root:
 //   g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/pull_cap_test.cc -o /tmp/pull_cap_test && /tmp/pull_cap_test
 
+#include "bot_party_ready.h"
 #include "bot_pull_cap.h"
 
 #include <cstdint>
@@ -406,6 +407,29 @@ auto main() -> int
         check(carriedForParty(kPartyA, 11, partyA), "R22 carried: a lead change inside the party (the old leader still in it)");
         check(!carriedForParty(kPartyA, kPartyB, partyB), "R22 carried: a former member in a new party does not carry it");
         check(!carriedForParty(0, kPartyA, partyA), "R22 carried: no leader stored (pre-R22 mark): no match");
+    }
+
+    // S415 R24: a camp whose in-band mobs are all linking packs. The link rule's refusals feed the short stall (the caller
+    // passes skipped = cap skip || link skip) and the link stall; both lift at 4 min, so the camp is pulled again.
+    {
+        using bots::partyready::LinkStall;
+        using bots::partyready::linkStallStep;
+        ShortStall s;
+        LinkStall  l;
+        const std::int64_t t0 = 50 * 1000;
+        const bool capSkip = false, linkSkip = true; // only the link rule refused anything
+        check(shortStallStep(s, true, 4, false, capSkip || linkSkip, t0) == StallEvent::None && s.drySince == t0,
+              "R24: a link skip starts the short stall clock (it did not before)");
+        check(!linkStallStep(l, false, linkSkip, t0) && l.since == t0, "R24: and the link stall's");
+        check(shortStallStep(s, true, 4, false, capSkip || linkSkip, t0 + kShortDryMs) == StallEvent::Notch, "R24: 2 min: the step-up");
+        check(!linkStallStep(l, false, linkSkip, t0 + kShortDryMs), "R24: the link rule still holds at 2 min");
+        shortStallStep(s, true, 4, false, capSkip || linkSkip, t0 + kShortDryMs + 1);
+        check(shortStallStep(s, true, 4, false, capSkip || linkSkip, t0 + 2 * kShortDryMs + 1) == StallEvent::Lift, "R24: 4 min: the short cap lifts");
+        check(linkStallStep(l, false, linkSkip, t0 + 2 * kShortDryMs) && l.lifted, "R24: 4 min: the link rule lifts (once)");
+        check(bots::partyready::linkRule(4, 2, 12, 14, l.lifted) == bots::partyready::LinkRule::Ok, "R24: lifted: the pack is pullable");
+        LinkStall full;
+        check(!linkStallStep(full, false, true, t0) && linkStallStep(full, false, true, t0 + bots::partyready::kLinkLiftMs),
+              "R24: a full party (no short stall) lifts the link rule at 4 min too");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

@@ -140,6 +140,9 @@ struct Pull
     bool                                  readyKneel{};   // a healer MP / tank HP hold: partyRestAsked kneels the party
     bool                                  readyCapped{};  // the cap ran out: no ready check until the next pull leaves
     bool                                  linkSkipSaid{}; // "skips X: links" said since the last pull went out
+    // S415 R24 (PARTY_LOCAL_FIRST).
+    partyready::LinkStall                 linkStall;      // the link rule's 4-min stall and lift (reset when the camp moves)
+    bool                                  afterCap{};     // this pull left on a capped ready hold: no healer-dry abort
 };
 
 // By party leader.
@@ -580,16 +583,19 @@ auto cheapestCureCost(CBattleEntity* PHealer) -> int32
 
 // S415 R23 (PARTY_LOCAL_FIRST): a healer at camp has run dry (bot_party_ready.h healerDry): the pull on its way out
 // comes back, and the ready check holds the next one. Returns that healer.
+// S415 R24: only a healer that can rest counts (alive in the camp zone, within kKneelSpread of camp: where it kneels);
+// the caller skips this on the first pull after a capped ready hold (Pull::afterCap).
 auto healerDryAtCamp(CCharEntity* PChar, const Pull& pull) -> const CBattleEntity*
 {
     auto* PHealer = partyHealer(PChar);
     for (auto* PMember : withTrusts(PChar))
     {
-        if (PMember == PChar || !castsCure(PMember, PHealer) || !standsAtCamp(PMember, pull.zone, pull.camp))
+        if (PMember == PChar || !castsCure(PMember, PHealer))
         {
             continue;
         }
-        if (partyready::healerDry(PMember->GetMPP(), PMember->health.mp, cheapestCureCost(PMember)))
+        const bool canRest = standsAtCamp(PMember, pull.zone, pull.camp) && distance(PMember->loc.p, pull.camp) <= partyready::kKneelSpread;
+        if (partyready::dryAborts(pull.afterCap, canRest, partyready::healerDry(PMember->GetMPP(), PMember->health.mp, cheapestCureCost(PMember))))
         {
             return PMember;
         }
@@ -1080,7 +1086,8 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
     const int   level = lv.level;
     const float link2    = kLinkRadius * kLinkRadius;
     const int   toughest = lv.toughest;
-    const bool  linkRuleOn = partyLocalFirstOn() && PChar->PParty != nullptr; // S415 R23
+    // S415 R23. R24: off once the link stall has lifted it at this camp (Pull::linkStall).
+    const bool  linkRuleOn = partyLocalFirstOn() && PChar->PParty != nullptr && !pull.linkStall.lifted;
 
     // "Crowded" = another live, spawned mob within kLinkRadius. Asked of up to every candidate in up to 8 passes, so
     // the live list is sorted by x once per call (built on first use) and each ask only looks at the mobs whose x is
@@ -1165,9 +1172,9 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                     if (PBest == nullptr || (bestCrowded && !crowded) || (crowded == bestCrowded && away2 < bestAway2))
                     {
                         // S415 R23 (PARTY_LOCAL_FIRST): a linking pack (a roaming camp-mate that would link, linkBeside's
-                        // test): skipped by a party with fewer than six present; a full party counts it as
-                        // (1 + linkers) x level against its top pull level. Asked of a would-be best only (it walks the
-                        // mob's party). An asked-for mob is not refused.
+                        // test): skipped by a party with fewer than six present. R24: a full party skips only a pack of
+                        // more than half of those present or a mob above top - 2. Asked of a would-be best only (it walks
+                        // the mob's party). An asked-for mob is not refused.
                         if (linkRuleOn && !asked(PChar, PMob))
                         {
                             const int  linkers = linkersBeside(PMob);
@@ -1534,9 +1541,13 @@ void moveCamp(CBattleEntity* PLeader, const position_t& pos)
         return;
     }
     // S415 R23: a camp that really moved settles again once the party gathers there (kNewCampSettleMs).
-    if (it->second.zone != PLeader->getZone() || distance(it->second.camp, pos) > 10.0f)
+    // R24: and a capped ready hold ends (the cap does not carry to the new camp), and the link rule's stall starts over.
+    if (partyready::campMoved(it->second.zone != PLeader->getZone(), distance(it->second.camp, pos)))
     {
-        it->second.campAtMs = 0;
+        it->second.campAtMs     = 0;
+        it->second.readyCapped  = false;
+        it->second.readySinceMs = 0;
+        it->second.linkStall    = {};
     }
     it->second.camp = pos;
     it->second.zone = PLeader->getZone();
@@ -1603,9 +1614,12 @@ void setCamp(CBattleEntity* PLeader)
         return;
     }
     auto& pull   = pulls[PLeader->id];
-    if (pull.zone != PLeader->getZone() || distance(pull.camp, PLeader->loc.p) > 10.0f)
+    if (partyready::campMoved(pull.zone != PLeader->getZone(), distance(pull.camp, PLeader->loc.p)))
     {
-        pull.campAtMs = 0; // S415 R23: a new camp settles again
+        pull.campAtMs     = 0; // S415 R23: a new camp settles again
+        pull.readyCapped  = false; // S415 R24: a capped ready hold ends with the camp move
+        pull.readySinceMs = 0;
+        pull.linkStall    = {}; // S415 R24: the link rule's stall starts over at the new camp
     }
     pull.zone    = PLeader->getZone();
     pull.camp    = PLeader->loc.p;
@@ -1660,6 +1674,20 @@ auto pullerOut(const CCharEntity* PChar) -> bool
 {
     const auto* pull = PChar != nullptr ? pullFor(PChar) : nullptr;
     return pull != nullptr && pull->pullerId != 0 && pull->stage != Stage::Waiting;
+}
+
+// S415 R24: combatTarget's camp rule holds (partyready::campRuleHolds): the party holds a camp in this bot's zone
+// (not a city), the bot has no assist order, and the leader is within the camp drift or is the puller (a leading
+// puller out on a pull drifts past kCampDrift, which campSpot reads as no camp).
+auto campRuleFor(const CCharEntity* PChar, const bool assistOrder) -> bool
+{
+    const auto* pull    = PChar != nullptr ? pullFor(PChar) : nullptr;
+    const auto* PLeader = PChar != nullptr ? leaderOfParty(PChar) : nullptr;
+    const bool  camped  = pull != nullptr && PLeader != nullptr && pull->zone == PChar->getZone() && PChar->loc.zone != nullptr &&
+                         (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) == 0;
+    const bool leaderNear  = camped && PLeader->getZone() == PChar->getZone() && distance(PLeader->loc.p, pull->camp) <= kCampDrift;
+    const bool leaderPulls = camped && pull->pullerId != 0 && pull->pullerId == PLeader->id;
+    return partyready::campRuleHolds(camped, leaderNear, leaderPulls, assistOrder);
 }
 
 auto hasPull(const CCharEntity* PChar) -> bool
@@ -2340,6 +2368,7 @@ void watchReady(CCharEntity* PChar, Pull& pull)
     const auto now     = partyLocalMs(timer::now());
     int        present = 0;
     int        size    = 0;
+    bool       newAway = false; // S415 R24: a member died, left the zone, or joined since the last look
     forEachWithTrusts(PChar,
                       [&](const CBattleEntity* PMember)
                       {
@@ -2351,8 +2380,15 @@ void watchReady(CCharEntity* PChar, Pull& pull)
                           const bool gone = PMember->isDead() || PMember->loc.zone == nullptr || PMember->getZone() != pull.zone;
                           const bool at   = standsAtCamp(PMember, pull.zone, pull.camp);
                           present += at ? 1 : 0;
-                          partyready::noteArrival(pull.arrivals[PMember->id], gone, at, now);
+                          const auto [row, joined] = pull.arrivals.try_emplace(PMember->id);
+                          newAway |= partyready::noteArrival(row->second, gone, at, now) || joined;
                       });
+    // S415 R24: a capped ready hold ends when a member newly becomes away, so its return is waited on again.
+    if (newAway && pull.readyCapped)
+    {
+        pull.readyCapped  = false;
+        pull.readySinceMs = 0;
+    }
     pull.campAtMs = partyready::campGathered(pull.campAtMs, present, size, now);
     if (static_cast<int>(pull.arrivals.size()) > size)
     {
@@ -2674,11 +2710,12 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 pull->linkSkipSaid = true;
                 const auto lv      = pullLevels(PChar, pull, camp);
                 const int  level   = static_cast<int>(skipped.linkMob->GetMLevel());
+                // R24: a full party's two rules (a pack over half of those here, or a mob above top - 2).
                 ShowInfoFmt("bots: {} skips {} lv{}: links ({} beside it; {} here{})", PChar->getName(), skipped.linkMob->getName(), level, skipped.linkers,
                             lv.present,
-                            skipped.linkWhy == partyready::LinkRule::Short
-                                ? std::string(", party short")
-                                : fmt::format(", pack {} x lv{} over lv{}", 1 + skipped.linkers, level, pullcap::maxPullLevel(lv)));
+                            skipped.linkWhy == partyready::LinkRule::Short  ? std::string(", party short")
+                            : skipped.linkWhy == partyready::LinkRule::Pack ? fmt::format(", pack of {} over half of {}", 1 + skipped.linkers, lv.present)
+                                                                            : fmt::format(", pack above lv{}", pullcap::maxPullLevel(lv) - partyready::kPackTopUnder));
             }
             // S415 R20 (PARTY_LOCAL_FIRST): the short cap has left nothing pullable but kept the puller off a mob for
             // 2 minutes: one level more (the step-up). R22: with the step-up in force and still nothing pullable for 2
@@ -2686,8 +2723,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             // band) until more members stand at camp or the camp moves. No spot move: nothing else reads it.
             {
                 const auto lv    = pullLevels(PChar, pull, camp);
-                const auto event = pullcap::shortStallStep(pull->shortStall, lv.isShort, lv.present, PMob != nullptr, skipped.mob != nullptr,
-                                                           partyLocalMs(tick));
+                // S415 R24: a mob the link rule refused feeds the same clocks (a camp of linking packs only).
+                const bool anySkip = skipped.mob != nullptr || skipped.linkMob != nullptr;
+                const auto event   = pullcap::shortStallStep(pull->shortStall, lv.isShort, lv.present, PMob != nullptr, anySkip, partyLocalMs(tick));
                 const auto* PLead = leaderOfParty(PChar);
                 if (event == pullcap::StallEvent::Notch)
                 {
@@ -2700,6 +2738,13 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 else if (event == pullcap::StallEvent::Lift)
                 {
                     ShowInfoFmt("bots: {} lifts the short-party cap: nothing pullable under it for 4 min ({} here)", PChar->getName(), lv.present);
+                    PMob = pickTarget(PChar, *pull, tick);
+                }
+                // S415 R24 (PARTY_LOCAL_FIRST): the link rule has left nothing pullable for 4 min (short or full party):
+                // it lifts for this party at this camp until the camp moves. Logged once (linkStallStep fires once).
+                if (partyLocalFirstOn() && partyready::linkStallStep(pull->linkStall, PMob != nullptr, skipped.linkMob != nullptr, partyLocalMs(tick)))
+                {
+                    ShowInfoFmt("bots: {} lifts the linking-pack rule: nothing pullable for 4 min ({} here)", PChar->getName(), lv.present);
                     PMob = pickTarget(PChar, *pull, tick);
                 }
             }
@@ -2781,6 +2826,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             startSample(PChar, *pull);
             pull->shortSkipSaid = false;
             pull->linkSkipSaid  = false; // S415 R23
+            pull->afterCap      = pull->readyCapped; // S415 R24: the healer-dry abort leaves this one alone
             pull->readyCapped   = false;
             pull->readyKneel    = false;
             pull->readySinceMs  = 0;
@@ -2832,7 +2878,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             // Gone, taken by someone else, wandered out of reach, too long getting there, or trouble back at camp: back to waiting.
             const bool trouble = !pull->force && danger(PChar);
             // S415 R23 (PARTY_LOCAL_FIRST): a healer at camp out of MP (under 15% or short of a Cure) brings it back too.
-            const CBattleEntity* PDry = !pull->force && !trouble && partyLocalFirstOn() ? healerDryAtCamp(PChar, *pull) : nullptr;
+            // R24: not on the first pull after a capped ready hold (it would undo the cap; dryAborts).
+            const CBattleEntity* PDry = !pull->force && !trouble && !pull->afterCap && partyLocalFirstOn() ? healerDryAtCamp(PChar, *pull) : nullptr;
             const char* why    = PMob == nullptr || !PMob->isAlive() || !PMob->PAI->IsSpawned()        ? "target gone"
                                  : (PMob->m_OwnerID.isSet() && !partyOwns) || PMob->PAI->IsEngaged() ? "target taken"
                                  : !pull->force && distance(camp, PMob->loc.p) > spotPullReach(PChar) + 10.0f ? "target wandered off"

@@ -14,7 +14,8 @@
 //   and keeps its MP for cures (WHM: Dia only at kEnfeebleMPP or more, no Slow/Paralyze; RDM: debuffs and nukes only
 //   at kEnfeebleMPP or more).
 // - Linking packs (pickTarget): a mob with a roaming camp-mate that would link (linkBeside's test) is skipped by a
-//   party with fewer than six present; a full party counts the pack as (1 + linkers) x level against its top pull level.
+//   party with fewer than six present. S415 R24: a full party skips only a pack of more than half of those present, or
+//   a mob above its top pull level - 2; and after 4 min with nothing pullable the rule lifts at that camp (LinkStall).
 
 #include <cstdint>
 #include <string>
@@ -43,18 +44,22 @@ struct Arrival
 };
 
 // gone: dead, or not in the camp zone. atCamp: standing within the gather range of the camp.
-inline void noteArrival(Arrival& a, const bool gone, const bool atCamp, const std::int64_t now)
+// S415 R24: true when this member has just become away (was back at camp, now dead or out of the zone): the caller
+// clears a capped ready hold (readyCapped), so the new arrival is waited on again.
+inline auto noteArrival(Arrival& a, const bool gone, const bool atCamp, const std::int64_t now) -> bool
 {
     if (gone)
     {
-        a.away = true;
-        return;
+        const bool newly = !a.away;
+        a.away           = true;
+        return newly;
     }
     if (a.away && atCamp)
     {
         a.away  = false;
         a.since = now;
     }
+    return false;
 }
 
 // ms left before this member is settled at camp; 0 settled; -1 not back at camp yet.
@@ -202,12 +207,32 @@ inline auto readyCapped(const std::int64_t since, const std::int64_t now) -> boo
     return since != 0 && now - since >= kReadyCapMs;
 }
 
+// S415 R24: a camp that really moved (another zone, or more than kCampMoved away): the new camp settles again, and a
+// capped ready hold is cleared (readyCapped / readySinceMs), so the cap does not carry over to the new camp.
+inline constexpr float kCampMoved = 10.0f;
+
+inline auto campMoved(const bool otherZone, const float distance) -> bool
+{
+    return otherZone || distance > kCampMoved;
+}
+
 // ---- Healer pacing ----
 
 // A healer this low ends a pull on its way out: under kHealerOutMPP, or short of its cheapest Cure (cureCost 0: none known).
 inline auto healerDry(const int mpp, const int mp, const int cureCost) -> bool
 {
     return mpp < kHealerOutMPP || (cureCost > 0 && mp < cureCost);
+}
+
+// S415 R24: how far from the camp a member kneels to rest (bot_ai.cpp kCampSpread). Only a healer this close can
+// rest its MP back, so only such a healer ends a pull on its way out.
+inline constexpr float kKneelSpread = 6.0f;
+
+// S415 R24: the healer-dry Outbound abort. Not on the first pull after a capped ready hold (the cap let it go on
+// purpose: aborting would undo it), and only for a healer that can rest (kneels within kKneelSpread of camp).
+inline auto dryAborts(const bool afterCap, const bool canRest, const bool dry) -> bool
+{
+    return !afterCap && canRest && dry;
 }
 
 // HP a cure is chosen to cover. Before R23 (and above kLowHealerLevel, or under 50% HP): half the missing HP at 50% or
@@ -239,13 +264,20 @@ enum class LinkRule : std::uint8_t
 {
     Ok,
     Short, // fewer than six present: no linking pack
-    Band,  // a full party: the pack's (count x level) is over its top pull level
+    Pack,  // S415 R24, a full party: the pack (1 + linkers) is more than half of those present
+    High,  // S415 R24, a full party: a pack of a mob above the top pull level - kPackTopUnder
 };
 
+// S415 R24: a full party takes a linking pack of a mob no higher than this under its top pull level.
+inline constexpr int kPackTopUnder = 2;
+
 // linkers: roaming camp-mates that would link (linkBeside's test, counted). maxPull: the party's top pull level.
-inline auto linkRule(const int present, const int linkers, const int mobLevel, const int maxPull) -> LinkRule
+// lifted (S415 R24): nothing pullable for kLinkLiftMs with the rule refusing packs: the rule is off (LinkStall).
+// S415 R24: a full party is refused only a pack bigger than half of those present, or a mob above top - 2; the old
+// (1 + linkers) x level against the top refused nearly every pack.
+inline auto linkRule(const int present, const int linkers, const int mobLevel, const int maxPull, const bool lifted = false) -> LinkRule
 {
-    if (linkers <= 0)
+    if (linkers <= 0 || lifted)
     {
         return LinkRule::Ok;
     }
@@ -253,7 +285,69 @@ inline auto linkRule(const int present, const int linkers, const int mobLevel, c
     {
         return LinkRule::Short;
     }
-    return (1 + linkers) * mobLevel > maxPull ? LinkRule::Band : LinkRule::Ok;
+    if (linkers + 1 > present / 2)
+    {
+        return LinkRule::Pack;
+    }
+    return mobLevel > maxPull - kPackTopUnder ? LinkRule::High : LinkRule::Ok;
+}
+
+// S415 R24: the link rule's stall, one step per Waiting check (the short cap's two 2-min clocks, pullcap::kShortDryMs x 2).
+// The rule refused a pack and nothing was pullable since `since`; after kLinkLiftMs the rule lifts for this party at
+// this camp until the camp moves (the caller resets it). A clock keeps running while the refused mob is briefly
+// missing; only something pullable stops it.
+inline constexpr std::int64_t kLinkLiftMs = 4 * 60 * 1000;
+
+struct LinkStall
+{
+    std::int64_t since{};  // ms the link rule first left nothing pullable (0: not running)
+    bool         lifted{}; // the link rule is off at this camp
+};
+
+// pullable: a mob was picked; linkSkipped: the link rule refused a mob this look. True once, when the rule lifts.
+inline auto linkStallStep(LinkStall& s, const bool pullable, const bool linkSkipped, const std::int64_t now) -> bool
+{
+    if (s.lifted)
+    {
+        return false;
+    }
+    if (pullable)
+    {
+        s.since = 0;
+        return false;
+    }
+    if (s.since == 0)
+    {
+        s.since = linkSkipped ? now : 0;
+        return false;
+    }
+    if (now - s.since < kLinkLiftMs)
+    {
+        return false;
+    }
+    s.since  = 0;
+    s.lifted = true;
+    return true;
+}
+
+// ---- S415 R24: the mission hold (bot_mission.cpp onMission) ----
+
+// A hold pushes a "not before" clock out to `until`, never pulls a later one back (a failed step's 5-40 min backoff):
+// armMissionWait's extend.
+template <typename T>
+inline auto extendTo(const T current, const T until) -> T
+{
+    return current < until ? until : current;
+}
+
+// ---- S415 R24: the camp rule in combatTarget ----
+
+// camped: the party holds a camp (a Pull) in this bot's zone, not a city. leaderNear: the leader within the camp drift
+// (campSpot's test). leaderPulls: the leader is the party's puller (its drift on a pull does not pause the camp).
+// assistOrder: the bot was told to assist a member (bot.assistId): that order beats the camp rule.
+inline auto campRuleHolds(const bool camped, const bool leaderNear, const bool leaderPulls, const bool assistOrder) -> bool
+{
+    return camped && !assistOrder && (leaderNear || leaderPulls);
 }
 
 } // namespace bots::partyready
