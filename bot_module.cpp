@@ -1415,16 +1415,20 @@ class BotModule : public CPPModule
                             }
                         }
                         const auto fights = bots::partylocal::takeMinute(bots::partylocal::partyFights(), partied);
-                        ShowInfoFmt("bots: party fights: pulls {}, kills {}, parties fighting {} (meet fights {}, partied bots {})", fights.minute.pulls,
-                                    fights.minute.kills, fights.minute.parties.size(), fights.minute.meetSolos, partied);
+                        ShowInfoFmt("bots: party fights: pulls {}, kills {}, parties fighting {} (meet fights {}, meet kills {}, partied bots {})",
+                                    fights.minute.pulls, fights.minute.kills, fights.minute.parties.size(), fights.minute.meetSolos,
+                                    fights.minute.meetSoloKills, partied);
                         if (fights.hourDue)
                         {
-                            ShowInfoFmt("bots: party fights hour: pulls {}, kills {}, parties fighting {}, meet fights {}, partied bot-hours {:.1f}, "
+                            ShowInfoFmt("bots: party fights hour: pulls {}, kills {}, parties fighting {}, meet fights {}, meet kills {}, partied bot-hours {:.1f}, "
                                         "pulls per partied bot-hour {:.2f}, kills per partied bot-hour {:.2f}",
-                                        fights.hour.pulls, fights.hour.kills, fights.hour.parties.size(), fights.hour.meetSolos, fights.partiedBotHours,
+                                        fights.hour.pulls, fights.hour.kills, fights.hour.parties.size(), fights.hour.meetSolos, fights.hour.meetSoloKills,
+                                        fights.partiedBotHours,
                                         bots::partylocal::perBotHour(fights.hour.pulls, fights.partiedBotHours),
                                         bots::partylocal::perBotHour(fights.hour.kills, fights.partiedBotHours));
                         }
+                        // S415 R16: PARTY_LOCAL_FIRST's tables, every leader, once a minute (rows kept either way, so pruned either way).
+                        bots::prunePartyLocal(timer::now());
                         if (const auto local = bots::partylocal::takeLocalStats(); bots::partyLocalFirstOn() || local.any())
                         {
                             ShowInfoFmt("bots: party local: invites local {} far {}, far refused: at cap {}, bots with a stalled walk {}, bots on a blocked road {}; "
@@ -3649,6 +3653,12 @@ class BotModule : public CPPModule
                 {
                     return false;
                 }
+                // S415 R16 PARTY_LOCAL_FIRST: a member this leader dropped (can't reach, never reached) is not invited back
+                // for 10 minutes, local or far: the kick sets no invite cooldown, so the same stuck bot came straight back.
+                if (bots::partyLocalFirstOn() && bots::partylocal::dropHeld(PChar->id, candidate.charId, bots::partyLocalMs(now)))
+                {
+                    return false;
+                }
                 // S415 R1 (ZONE_PRESENCE): a pinned fill (walking to its zone, or inside its stay there) is only taken by a
                 // party whose camp is that zone, with the fill standing in it. busyBot covered the far bands only.
                 if (const auto pin = bots::presencePinned(candidate, now);
@@ -3698,17 +3708,23 @@ class BotModule : public CPPModule
                        bots::partylocal::localRecruit(static_cast<uint16>(PCand->getZone()), leaderZone, static_cast<uint16>(rec->zone),
                                                       static_cast<uint16>(rec->meetTown), static_cast<uint16>(rec->meetDoor), static_cast<uint16>(rec->meetDoor2));
             };
+            // S415 R16: far is decided at invite time (partylocal::inviteOrigins), so a far member crossing a zone line
+            // (no zone now) or one that already arrived still holds its seat. A member with no row counts by where it is
+            // now, and as far while zoning.
             int farMembers = 0;
             if (localOn && PChar->PParty != nullptr)
             {
                 for (const auto* PMember : PChar->PParty->members)
                 {
-                    if (PMember == nullptr || PMember == PChar || PMember->objtype != TYPE_PC || PMember->loc.zone == nullptr)
+                    if (PMember == nullptr || PMember == PChar || PMember->objtype != TYPE_PC)
                     {
                         continue;
                     }
-                    if (!bots::partylocal::localRecruit(static_cast<uint16>(PMember->getZone()), leaderZone, static_cast<uint16>(rec->zone),
-                                                        static_cast<uint16>(rec->meetTown), static_cast<uint16>(rec->meetDoor), static_cast<uint16>(rec->meetDoor2)))
+                    const bool zoning  = PMember->loc.zone == nullptr;
+                    const bool localNw = !zoning && bots::partylocal::localRecruit(static_cast<uint16>(PMember->getZone()), leaderZone, static_cast<uint16>(rec->zone),
+                                                                                  static_cast<uint16>(rec->meetTown), static_cast<uint16>(rec->meetDoor),
+                                                                                  static_cast<uint16>(rec->meetDoor2));
+                    if (bots::partylocal::memberFar(PChar->id, PMember->id, zoning, localNw))
                     {
                         ++farMembers;
                     }
@@ -3737,6 +3753,13 @@ class BotModule : public CPPModule
                 {
                     stats.farRoad.insert(candidate.charId);
                     static std::map<uint32, timer::time_point> told;
+                    // S415 R16: rows past their 30 minutes are pruned once a minute.
+                    static timer::time_point toldPruned{};
+                    if (now - toldPruned >= std::chrono::minutes(1))
+                    {
+                        toldPruned = now;
+                        std::erase_if(told, [&](const auto& row) { return now - row.second >= std::chrono::minutes(30); });
+                    }
                     if (auto& at = told[candidate.charId]; at == timer::time_point{} || now - at >= std::chrono::minutes(30))
                     {
                         at = now;
@@ -4009,8 +4032,11 @@ class BotModule : public CPPModule
                 pending.insert(pick->name);
                 if (localOn)
                 {
-                    auto& stats = bots::partylocal::localStats();
-                    ++(isLocal(*pick) ? stats.localInvites : stats.farInvites);
+                    auto&      stats   = bots::partylocal::localStats();
+                    const bool pickFar = !isLocal(*pick);
+                    ++(pickFar ? stats.farInvites : stats.localInvites);
+                    // S415 R16: where it was invited from decides its far seat until it leaves the party.
+                    bots::partylocal::noteInviteOrigin(PChar->id, pick->charId, pickFar, nowMs);
                 }
             }
             bots::recruitInvited(PChar->id, now);

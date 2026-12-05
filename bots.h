@@ -1850,6 +1850,9 @@ inline auto partyLocalFirstOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_LOCAL_FIRST", false); });
 }
 
+// S415 R16 PARTY_LOCAL_FIRST: prune startHeadOut's apart tables and the drop holds / invite origins (once a minute).
+void prunePartyLocal(timer::time_point tick);
+
 // The clock bot_party_local.h's walk-trouble table and fight counter use.
 inline auto partyLocalMs(const timer::time_point tick) -> std::int64_t
 {
@@ -2655,6 +2658,7 @@ struct Bot
     timer::time_point           soloAt{};
     uint32                      meetSoloMob{};   // PARTY_LOCAL_FIRST: the mob this member took while the party waits at the meet
     uint32                      partyFightMob{}; // the mob this partied bot is fighting (the party fight counter's kill check)
+    bool                        partyFightMeet{}; // S415 R16: partyFightMob is a meet fight (its kill is a meet kill, not a party kill)
     bool                        loginNoted{};    // this login is already a diary line
     bool                        loginPrepare{};  // the first gear prepare is still owed. A tick runs only a few of these
     bool                        loginSort{};     // the first inventory sort is still owed. Same budget, separate from later sorts
