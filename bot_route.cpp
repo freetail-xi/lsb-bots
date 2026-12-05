@@ -7774,9 +7774,10 @@ auto takePathShareMinute() -> PathShareMinute
         {
             out.oldestWaitSec = waited;
             // S415 R8: name the oldest waiter on the minute line (no debugger on the live server).
-            const auto* PWho = walk.routeBot != nullptr ? walk.routeBot->entity() : nullptr;
+            // By id, never walk.routeBot: that Bot* points into online_, which logouts and logins move.
+            const auto* PWho = zoneutils::GetChar(id);
             out.oldestWho    = fmt::format("{} ({}, goal {}, in {}, search {}, slices {}, hops {}{})",
-                                           walk.routeBot != nullptr ? walk.routeBot->name : fmt::format("#{}", id),
+                                           PWho != nullptr ? std::string(PWho->getName()) : fmt::format("#{}", id),
                                            walk.tripWhat.empty() ? std::string("walk") : walk.tripWhat, zoneLabel(walk.goal),
                                            PWho != nullptr ? zoneLabel(PWho->getZone()) : std::string("?"), walk.search != nullptr ? "yes" : "no",
                                            walk.planSlices, walk.hops.size(), walk.planGate ? ", gate" : "");
