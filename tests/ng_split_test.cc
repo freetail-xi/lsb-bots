@@ -39,6 +39,10 @@ constexpr std::uint16_t kZones      = 300;
 constexpr std::uint16_t kNG         = 106;
 constexpr std::uint16_t kSG         = 107;
 constexpr std::uint16_t kKonschtat  = 108;
+constexpr std::uint16_t kOldton     = 11;
+constexpr std::uint16_t kGusgen     = 196;
+constexpr std::uint16_t kValkurm    = 103;
+constexpr std::uint16_t kSelbina    = 248;
 constexpr std::uint16_t kDangruf    = 191;
 constexpr std::uint16_t kMarkets    = 235;
 constexpr std::uint16_t kPortBastok = 236;
@@ -71,6 +75,20 @@ const std::vector<Line> kLines = {
     { kSG, "z2z6", kNG, { -440.465f, 33.268f, -118.436f }, { -440.792f, 35.531f, -272.901f } },
     { kKonschtat, "z300", kNG, { 101.199f, -77.595f, -611.982f }, { -518.867f, 35.538f, 588.640f } },
     { kDangruf, "z5b2", kNG, { 7.124f, -6.431f, 619.315f }, { -694.542f, 93.097f, 314.168f } },
+    // S415 R31: North Gustaberg <-> Oldton Movalpolos (a dungeon), Oldton <-> Gusgen Mines <-> Konschtat, Konschtat <->
+    // Valkurm Dunes <-> Selbina (server-ref zone.yaml)
+    { kNG, "z2yc", kOldton, { 580.986f, -17.809f, 695.899f }, { -322.031f, 6.251f, -259.946f } },
+    { kNG, "z2ye", kOldton, { 461.255f, -8.139f, 736.063f }, { -304.061f, -8.651f, -99.272f } },
+    { kOldton, "z0b0", kNG, { -325.112f, 4.409f, -259.658f }, { 575.589f, -16.677f, 692.864f } },
+    { kOldton, "z0b2", kNG, { -307.079f, -10.849f, -100.008f }, { 455.859f, -6.690f, 733.027f } },
+    { kOldton, "z0b4", kGusgen, { -375.326f, -14.094f, 464.797f }, { 100.007f, -61.630f, -237.441f } },
+    { kGusgen, "z5g2", kOldton, { 100.204f, -63.562f, -240.494f }, { -372.562f, -12.814f, 462.226f } },
+    { kGusgen, "z5g0", kKonschtat, { 44.028f, -71.118f, -340.120f }, { 703.532f, 17.044f, 216.502f } },
+    { kKonschtat, "z306", kGusgen, { 707.646f, 16.174f, 217.545f }, { 45.982f, -69.651f, -340.094f } },
+    { kKonschtat, "z304", kValkurm, { -160.469f, 64.883f, 887.731f }, { 919.989f, -2.101f, -436.816f } },
+    { kValkurm, "z2v0", kKonschtat, { 919.212f, -4.639f, -440.003f }, { -160.124f, 68.250f, 883.812f } },
+    { kValkurm, "z2v4", kSelbina, { 60.003f, -7.529f, -154.537f }, { 17.981f, -16.806f, 99.830f } },
+    { kSelbina, "z6w0", kValkurm, { 16.895f, -19.333f, 104.284f }, { 60.989f, -4.898f, -151.001f } },
     // Bastok Markets <-> South Gustaberg (positions only matter for the price)
     { kMarkets, "zmsg", kSG, { -360.0f, -10.0f, -170.0f }, { 400.0f, 0.0f, -380.0f } },
     { kSG, "zsgm", kMarkets, { 405.0f, 0.0f, -385.0f }, { -355.0f, -10.0f, -165.0f } },
@@ -89,7 +107,8 @@ struct Result
 };
 
 // One label per node; a node's lines are those lineTarget lets out of it; a landing picks the node by its y.
-auto plan(const NgNodes& nodes, const std::uint16_t startZone, const P& at, const std::uint16_t goal, const bool split = true) -> Result
+// oldtonRule: S415 R31's oldtonThrough (the planner's exitOpen / relax skip); false is the R30 planner.
+auto plan(const NgNodes& nodes, const std::uint16_t startZone, const P& at, const std::uint16_t goal, const bool split = true, const bool oldtonRule = true) -> Result
 {
     const auto          width = nodes.width();
     std::vector<float>  dist(width, std::numeric_limits<float>::infinity());
@@ -131,6 +150,10 @@ auto plan(const NgNodes& nodes, const std::uint16_t startZone, const P& at, cons
         {
             const auto& line = kLines[li];
             if (line.from != nodes.zone(u))
+            {
+                continue;
+            }
+            if (oldtonRule && oldtonThrough(line.to, goal))
             {
                 continue;
             }
@@ -323,6 +346,41 @@ int main()
         check(bands.size() == 3 && bands[0].hops == 1 && bands[0].zones == std::vector<std::uint16_t>{ kNG } && bands[1].zones == std::vector<std::uint16_t>{ kSG } &&
                   bands[2].hops == 3 && bands[2].zones == std::vector<std::uint16_t>{ kNG },
               "R30: North Gustaberg sits in band 1 (terrace candidates) and band 3 (lowland ones), South Gustaberg between");
+    }
+    // ---- R31: North Gustaberg's Oldton lines are a road only to Oldton ----
+    {
+        const P pbAt{ 140.0f, 5.0f, 0.0f };
+        const auto oldSel = plan(one, kPortBastok, pbAt, kSelbina, true, false);
+        check(oldSel.found && oldSel.tags.size() > 1 && oldSel.tags[1] == "z2yc",
+              "R31 (the bug): R30's planner sends Port Bastok -> Selbina through Oldton (" + joined(oldSel.tags) + ")");
+        const auto sel = plan(one, kPortBastok, pbAt, kSelbina);
+        check(sel.found && joined(sel.tags) == "z6k0 z2y2 z2z6 z2y6 z304 z2v4", "R31: Port Bastok -> Selbina: lowland, SG, z2z6, terrace, Konschtat, Valkurm (" + joined(sel.tags) + ")");
+        const auto val = plan(one, kPortBastok, pbAt, kValkurm);
+        check(val.found && joined(val.tags) == "z6k0 z2y2 z2z6 z2y6 z304", "R31: Port Bastok -> Valkurm by SG's west line (" + joined(val.tags) + ")");
+        const auto kon = plan(one, kPortBastok, pbAt, kKonschtat);
+        check(kon.found && joined(kon.tags) == "z6k0 z2y2 z2z6 z2y6", "R31: Port Bastok -> Konschtat unchanged (" + joined(kon.tags) + ")");
+        const auto konOld = plan(one, kPortBastok, pbAt, kKonschtat, true, false);
+        check(konOld.found && joined(konOld.tags) == "z6k0 z2yc z0b4 z5g0", "R31 (the bug): R30's Port Bastok -> Konschtat crossed Oldton too (" + joined(konOld.tags) + ")");
+        const auto ngSel = plan(one, kNG, { 457.0f, ngStandY(kNG, std::optional<bool>(false), 457.0f, -22.3f, 734.5f), 734.5f }, kSelbina);
+        check(ngSel.found && ngSel.tags.front() == "z2y2", "R31: from the live stuck spot under z2ye (NG lowland) -> Selbina leaves by z2y2 (" + joined(ngSel.tags) + ")");
+        const auto gus = plan(one, kPortBastok, pbAt, kGusgen);
+        check(gus.found && joined(gus.tags) == "z6k0 z2y2 z2z6 z2y6 z306", "R31: Port Bastok -> Gusgen Mines: not through Oldton either (" + joined(gus.tags) + ")");
+        const auto old = plan(one, kPortBastok, pbAt, kOldton);
+        check(old.found && joined(old.tags) == "z6k0 z2yc", "R31: Port Bastok -> Oldton (the goal) still takes z2yc (" + joined(old.tags) + ")");
+        const auto oldR30 = plan(one, kPortBastok, pbAt, kOldton, true, false);
+        check(joined(oldR30.tags) == joined(old.tags), "R31: ... the same as R30's");
+        const auto out = plan(one, kOldton, { -300.0f, 0.0f, -200.0f }, kPortBastok);
+        check(out.found && joined(out.tags) == joined(plan(one, kOldton, { -300.0f, 0.0f, -200.0f }, kPortBastok, true, false).tags),
+              "R31: a walk starting in Oldton leaves it as before (" + joined(out.tags) + ")");
+        const auto selBack = plan(one, kSelbina, { 17.0f, -16.8f, 99.8f }, kPortBastok);
+        check(selBack.found && joined(selBack.tags) == "z6w0 z2v0 z300 z2y4 z2z4 z2y0", "R31: Selbina -> Port Bastok (" + joined(selBack.tags) + ")");
+        const auto selOld = plan(one, kSelbina, { 17.0f, -16.8f, 99.8f }, kPortBastok, true, false);
+        check(selOld.found && joined(selOld.tags) == "z6w0 z2v0 z306 z5g2 z0b2 z2y0", "R31 (the bug): R30's Selbina -> Port Bastok crossed Oldton (" + joined(selOld.tags) + ")");
+        const auto gusOld = plan(one, kGusgen, { 46.0f, -69.7f, -340.0f }, kPortBastok);
+        check(gusOld.found && gusOld.tags.front() == "z5g0", "R31: Gusgen Mines -> Port Bastok goes up to Konschtat, not through Oldton (" + joined(gusOld.tags) + ")");
+        check(oldtonThrough(kOldton, kSelbina) && oldtonThrough(kOldton, kKonschtat) && !oldtonThrough(kOldton, kOldton) && !oldtonThrough(kSG, kSelbina) &&
+                  !oldtonThrough(kGusgen, kSelbina) && !oldtonThrough(kOldton, 12) && !oldtonThrough(kOldton, 13),
+              "R31: a road only to Oldton itself and what lies behind it (Newton Movalpolos, Mine Shaft #2716)");
     }
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;

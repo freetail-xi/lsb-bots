@@ -288,6 +288,25 @@ inline auto ngLineOffLevel(const std::uint16_t from, const std::string_view tag,
     return from == kNorthGustaberg && ngTerraceLine(from, tag) != terrace;
 }
 
+// S415 R31 (routing fix, no switch): Oldton Movalpolos is a road only to itself. It is a dungeon whose zone lines sit
+// close together, so the planner's straight-line price makes it a shortcut (bot_route.cpp dungeonZone: "the walk does
+// not finish them"): Port Bastok -> North Gustaberg z2yc / z2ye -> Oldton -> Gusgen Mines -> Konschtat prices ~500 s to
+// Selbina against ~770 s round by South Gustaberg's west line, and back the same way (Gusgen z5g2 -> Oldton -> NG). NG's
+// two Oldton lines (z2yc 581.0,-17.8,695.9; z2ye 461.3,-8.1,736.1) sit in the north-east over the lowland's -20 canyon
+// floor (regions e_58 y -20 under the e_329 / e_334 shelf y -11..1); live (41.5.14/15) the walk reaches neither from the
+// lowland (far route partial 158 yalms out; stuck at 457,-22.3,734.5 under z2ye). Citizen and shop trips already skip
+// every dungeon; every other walk now skips a line INTO Oldton unless the walk's goal is Oldton or behind it (Newton
+// Movalpolos, whose only lines are Oldton's and Mine Shaft #2716's, with the Newton camp; and Mine Shaft #2716, entered
+// from Newton). Other dungeons, and lines out of Oldton (a bot standing in it), are unchanged.
+inline constexpr std::uint16_t kOldtonMovalpolos = 11;
+inline constexpr std::uint16_t kNewtonMovalpolos = 12;
+inline constexpr std::uint16_t kMineShaft2716    = 13;
+
+inline auto oldtonThrough(const std::uint16_t to, const std::uint16_t goal) -> bool
+{
+    return to == kOldtonMovalpolos && goal != kOldtonMovalpolos && goal != kNewtonMovalpolos && goal != kMineShaft2716;
+}
+
 // The next-line pick (nearestExit) for a bot standing in the zone at `standY`: the same split as the planner.
 inline auto ngLineOffStand(const std::uint16_t from, const std::string_view tag, const float standY) -> bool
 {

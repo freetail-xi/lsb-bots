@@ -1967,6 +1967,11 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 return false;
             }
+            // S415 R31: Oldton Movalpolos is a road only to itself (partylocal::oldtonThrough).
+            if (partylocal::oldtonThrough(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal)))
+            {
+                return false;
+            }
             const auto dest = zoneIndex(out.to);
             if (dest < 0)
             {
@@ -2014,6 +2019,10 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
                 continue;
             }
             if (noDungeon && dungeonZone(edge.to).value_or(false) && edge.to != walk.goal)
+            {
+                continue;
+            }
+            if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal)))
             {
                 continue;
             }
@@ -5410,6 +5419,9 @@ auto lineStandPoint(CZone* zone, const position_t& origin, const position_t& bot
 
 // Nearest unblocked exit. onlyTo set means another line to that same destination zone.
 static_assert(partylocal::kNorthGustaberg == static_cast<uint16>(xi::ZoneId::NorthGustaberg), "S415 R28: North Gustaberg's id");
+static_assert(partylocal::kOldtonMovalpolos == static_cast<uint16>(xi::ZoneId::OldtonMovalpolos), "S415 R31: Oldton Movalpolos's id");
+static_assert(partylocal::kNewtonMovalpolos == static_cast<uint16>(xi::ZoneId::NewtonMovalpolos), "S415 R31: Newton Movalpolos's id");
+static_assert(partylocal::kMineShaft2716 == static_cast<uint16>(xi::ZoneId::MineShaft2716), "S415 R31: Mine Shaft #2716's id");
 
 // S415 R30 (2): sameLandY set (a failed line into North Gustaberg) also requires the alternative to land on that level.
 auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId from, const std::optional<xi::ZoneId> onlyTo,
@@ -5446,6 +5458,11 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
         // terrace, lowland / plateau lines on it) is not a next-best line: it is cliffs away (the planner's node split).
         // S415 R30 (1): "where it stands" is the level it entered the zone on (ngStandY), not its y on the slope.
         if (inFrom && partylocal::ngLineOffStand(static_cast<uint16>(from), edge.tag, standY))
+        {
+            continue;
+        }
+        // S415 R31: nor is a line into Oldton Movalpolos unless Oldton is the walk's goal.
+        if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal)))
         {
             continue;
         }
