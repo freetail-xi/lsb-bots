@@ -112,6 +112,14 @@ auto main() -> int
     check(ngOffTerrace(3.3f) && ngOffTerrace(-4.4f), "North Gustaberg lowland is off the terrace");
     check(ngOffTerrace(97.1f), "the upper plateau is off the terrace");
     check(!ngOffTerrace(40.1f) && !ngOffTerrace(35.5f), "the terrace (line z2y6) is not");
+    // S415 R28 Part B 4: the terrace lines are not offered from off the terrace.
+    check(ngLineUnusable(kNorthGustaberg, "z2y6", 3.3f), "R28: NG lowland stuck spot (-537.5,3.3,577.5): no Konschtat line");
+    check(ngLineUnusable(kNorthGustaberg, "z2y4", -5.0f), "R28: NG lowland: no SG west line either (terrace)");
+    check(ngLineUnusable(kNorthGustaberg, "z2y6", 97.1f), "R28: the upper plateau: no Konschtat line");
+    check(!ngLineUnusable(kNorthGustaberg, "z2y6", 35.5f), "R28: landed on the terrace from SG's west line: Konschtat line open");
+    check(!ngLineUnusable(kNorthGustaberg, "z2y2", 3.3f), "R28: NG lowland: the SG lowland line stays open");
+    check(!ngLineUnusable(kNorthGustaberg, "z2y8", 3.3f), "R28: NG lowland: Palborough stays open");
+    check(!ngLineUnusable(108, "z2y6", 3.3f), "R28: another zone's tag is not NG's");
 
     // ---- 2. head out with who's here ----
     check(localHeadOut({ true, 4, 30 }), "timeline 1: full, 4 of 6 in Selbina, leaves at once");

@@ -171,6 +171,13 @@ struct Pull
     pullcap::CompStall                    compStall;      // S415 R26: the composition cap's 4-min step-up and 4 more to the short cap
     bool                                  healerSkipSaid{}; // "skips X: no healer" said since the last pull went out
     pullcap::TooFew                       tooFew;         // S415 R27: under kTooFewMin present at camp since (watchTooFew)
+    // S415 R28 (A1, A6): set by the leader's watchTooFew, read by every too-few look.
+    bool                                  leadWithPlayer{}; // the leader bot's withPlayer
+    int                                   loadSize{};       // split mode: LoadPartySize() (members on every process)
+    std::int64_t                          loadSizeAtMs{-1}; // when it was last read (one query per kLoadSizeMs)
+    int                                   tooFewSaid{-1};   // the last too-few answer (present, or -1: may pull)
+    std::int64_t                          tooFewAtMs{-1};   // when it was computed (reused for kTooFewReuseMs)
+    std::int64_t                          tooFewLookMs{-1}; // the leader's last watchTooFew look
     // S415 R27 item 4 (logging only): the last hold, for the idle-party line (watchIdleParty).
     std::string                           lastWaitKey;    // the last wait key (waitSay, the gather wait "gather:k/N")
     std::int64_t                          lastWaitAtMs{}; // when it was last judged (partyLocalMs)
@@ -635,7 +642,7 @@ auto healerDryAtCamp(CCharEntity* PChar, const Pull& pull) -> const CBattleEntit
     return nullptr;
 }
 
-auto tooFewAtCamp(const CCharEntity* PChar, const Pull& pull) -> int;
+auto tooFewAtCamp(const CCharEntity* PChar, Pull& pull, timer::time_point tick) -> int;
 
 // What the puller waits on before going out: a key (each reason is said once) and the party line, or an empty key when
 // it's ready. Judged the way a puller times it: on where the party will be when a monster `trip` seconds out gets to
@@ -678,7 +685,7 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
     // S415 R27 (PARTY_LOCAL_FIRST): fewer than 3 present at camp (the short cap's count; trusts count): no pull. Nothing
     // releases this (not the short cap's lift, the composition escape or the ready cap); the ready clock starts over
     // once enough are here. After 10 min the leader breaks the party up (watchTooFew).
-    if (const int few = tooFewAtCamp(PChar, pull); few >= 0)
+    if (const int few = tooFewAtCamp(PChar, pull, tick); few >= 0)
     {
         pull.readySinceMs = 0;
         pull.readyHoldKey.clear();
@@ -1178,28 +1185,49 @@ auto pullLevels(const CCharEntity* PChar, const Pull* pull, const position_t& ca
     return pullLevels(PChar, zone, camp, pull);
 }
 
-// S415 R27 (PARTY_LOCAL_FIRST): too few at camp. Exempt: switch off, no party, a party with a real player (the player
-// decides), an endgame farm party. Present is the short cap's (pullLevels: standing at camp, alive, trusts count,
-// smoothed over 10 s). Returns `present` when the party may not pull, -1 when it may.
-auto tooFewExempt(const CCharEntity* PChar) -> bool
+// S415 R27 (PARTY_LOCAL_FIRST): too few at camp. Present is the short cap's (pullLevels: standing at camp, alive,
+// trusts count, smoothed over 10 s). Returns `present` when the party may not pull, -1 when it may.
+// S415 R28: exempt (pullcap::tooFewExempt): switch off, no party, a real player (listed, or the leader's withPlayer: A1),
+// split mode with members this process does not list (A1), an endgame farm, and a party with no camp picked yet (A4).
+// The answer is computed once and reused for kTooFewReuseMs (A6): watchTooFew, waitingOn and pull() all ask it.
+constexpr std::int64_t kTooFewReuseMs = 1'000;
+constexpr std::int64_t kLoadSizeMs    = 30'000;
+
+auto tooFewExempt(const CCharEntity* PChar, const Pull& pull) -> bool
 {
-    if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || partyHasRealPlayer(PChar->PParty))
+    pullcap::TooFewFacts f;
+    f.on      = partyLocalFirstOn();
+    f.partied = PChar != nullptr && PChar->PParty != nullptr;
+    if (!f.on || !f.partied)
     {
         return true;
     }
+    f.realPlayer   = partyHasRealPlayer(PChar->PParty);
+    f.withPlayer   = pull.leadWithPlayer;
+    f.remoteUnseen = splitMode() && pull.loadSize > static_cast<int>(PChar->PParty->members.size());
     const auto* PLead = PChar->PParty->GetLeader();
     const auto* rec   = recruitByLeader(PLead != nullptr ? PLead->id : PChar->id);
-    return rec != nullptr && rec->farm;
+    f.farm    = rec != nullptr && rec->farm;
+    f.hasCamp = rec != nullptr && (rec->campAvg > 0 || rec->atCamp);
+    return pullcap::tooFewExempt(f);
 }
 
-auto tooFewAtCamp(const CCharEntity* PChar, const Pull& pull) -> int
+auto tooFewAtCamp(const CCharEntity* PChar, Pull& pull, const timer::time_point tick) -> int
 {
-    if (tooFewExempt(PChar))
+    const auto now = partyLocalMs(tick);
+    if (pull.tooFewAtMs >= 0 && now >= pull.tooFewAtMs && now - pull.tooFewAtMs < kTooFewReuseMs)
     {
-        return -1;
+        return pull.tooFewSaid;
     }
-    const int present = pullLevels(PChar, &pull, pull.camp).present;
-    return pullcap::tooFewHolds(true, false, present) ? present : -1;
+    int few = -1;
+    if (!tooFewExempt(PChar, pull))
+    {
+        const int present = pullLevels(PChar, &pull, pull.camp).present;
+        few               = pullcap::tooFewHolds(true, false, present) ? present : -1;
+    }
+    pull.tooFewSaid = few;
+    pull.tooFewAtMs = now;
+    return few;
 }
 
 // Another party's puller is already on this monster: its Pull still holds that target (outbound or bringing it back).
@@ -2646,6 +2674,10 @@ void watchPull(CCharEntity* PChar)
 // S415 R27 (PARTY_LOCAL_FIRST): the leader's too-few clock (pullcap::tooFewStep). Fewer than 3 present at camp holds
 // pulls (waitingOn); 10 min of that with no member on the way back (alive in another zone, or zoning) and no mob on the
 // party: the leader breaks the party up, so the members go back to solo and recruiting. Recruiting goes on meanwhile.
+// S415 R28: once a second (A6; the answer is shared with waitingOn and pull()). The leader stamps its withPlayer and,
+// in split mode, the party's full size on the Pull (A1: either exempts). A member walking to camp inside the camp zone
+// (a route or a path in hand, not standing at camp) is on the way too (A5). On the way holds the break-up for at most
+// 20 min from the clock's start (A3).
 void watchTooFew(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
     if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || PChar->loc.zone == nullptr)
@@ -2657,24 +2689,61 @@ void watchTooFew(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     {
         return;
     }
-    const bool exempt  = tooFewExempt(PChar);
-    const int  present = exempt ? pullcap::kTooFewMin : pullLevels(PChar, pull, pull->camp).present;
-    bool       onTheWay = false;
-    for (const auto* PMember : PChar->PParty->members)
+    const auto now = partyLocalMs(tick);
+    if (pull->tooFewLookMs >= 0 && now >= pull->tooFewLookMs && now - pull->tooFewLookMs < kTooFewReuseMs)
     {
-        if (PMember != nullptr && !PMember->isDead() && (PMember->loc.zone == nullptr || PMember->getZone() != pull->zone))
+        return;
+    }
+    pull->tooFewLookMs = now;
+    if (pull->leadWithPlayer != bot.withPlayer)
+    {
+        pull->leadWithPlayer = bot.withPlayer;
+        pull->tooFewAtMs     = -1; // the exemption changed: no reuse
+    }
+    if (!partyLocalFirstOn())
+    {
+        pull->tooFew = {};
+        return;
+    }
+    if (splitMode() && (pull->loadSizeAtMs < 0 || now < pull->loadSizeAtMs || now - pull->loadSizeAtMs >= kLoadSizeMs))
+    {
+        pull->loadSizeAtMs = now;
+        pull->loadSize     = static_cast<int>(PChar->PParty->LoadPartySize());
+        pull->tooFewAtMs   = -1;
+    }
+    const int  few     = tooFewAtCamp(PChar, *pull, tick);
+    const bool exempt  = few < 0 && tooFewExempt(PChar, *pull);
+    const int  present = few >= 0 ? few : pullcap::kTooFewMin;
+    bool       onTheWay = false;
+    if (few >= 0)
+    {
+        for (const auto* PMember : PChar->PParty->members)
         {
-            onTheWay = true;
-            break;
+            if (PMember == nullptr || PMember->isDead())
+            {
+                continue;
+            }
+            if (PMember->loc.zone == nullptr || PMember->getZone() != pull->zone)
+            {
+                onTheWay = true;
+                break;
+            }
+            // R28 (A5): walking to camp inside the camp zone.
+            if (PMember != PChar && !standsAtCamp(PMember, pull->zone, pull->camp) &&
+                (routeActive(PMember->id) || (PMember->PAI != nullptr && PMember->PAI->PathFind != nullptr && PMember->PAI->PathFind->IsFollowingPath())))
+            {
+                onTheWay = true;
+                break;
+            }
         }
     }
-    const auto now  = partyLocalMs(tick);
-    const auto step = pullcap::tooFewStep(pull->tooFew, partyLocalFirstOn(), exempt, present, onTheWay, now);
+    const auto step = pullcap::tooFewStep(pull->tooFew, true, exempt, present, onTheWay, now);
     if (step != pullcap::TooFewStep::BreakUp || !partyMobs(PChar).empty() || charZoning(PChar))
     {
         return;
     }
-    ShowInfoFmt("bots: {}'s party breaks up: too few at camp for {} min ({})", PChar->getName(), (now - pull->tooFew.since) / 60'000, present);
+    ShowInfoFmt("bots: {}'s party breaks up: too few at camp for {} min ({}{})", PChar->getName(), (now - pull->tooFew.since) / 60'000, present,
+                onTheWay ? ", on the way too long" : "");
     partySay(bot, "Not enough of us here to pull. Let's split up and find other groups.");
     breakCamp(PChar); // pull is gone from here on
     bot.invites.clear();
@@ -3118,7 +3187,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             }
             // S415 R27 (PARTY_LOCAL_FIRST): too few at camp holds every pull (waitingOn). Meanwhile no cap's stall runs:
             // the short cap's step-up and lift, the composition escape and the link lift start over once enough are here.
-            const bool tooFewNow = !pull->force && tooFewAtCamp(PChar, *pull) >= 0;
+            const bool tooFewNow = !pull->force && tooFewAtCamp(PChar, *pull, tick) >= 0;
             if (tooFewNow)
             {
                 pull->shortStall = {};

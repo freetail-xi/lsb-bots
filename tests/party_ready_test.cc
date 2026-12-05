@@ -293,6 +293,30 @@ auto main() -> int
         check(memberTripHeld(true, true, false, atCircle(true, false, 300.0f)), "R26: a camped member's following trip is held");
     }
 
+    // ---- S415 R28 Part B 3: the mission hold covers the leader and a party still forming ----
+    {
+        TripFacts lead{ true, true, false, false, false };
+        check(partyTripHeld(lead), "R28: a bot leader of a camp party (Natah, 6 members) starts no mission trip");
+        check(partyTripDrops(lead, true, false), "R28: and drops the one it is walking");
+        check(!partyTripDrops(lead, true, true), "R28: not inside a battlefield or an event");
+        check(!partyTripDrops(lead, false, false), "R28: nothing to drop without a trip");
+        auto real = lead;
+        real.realPlayer = true;
+        check(!partyTripHeld(real), "R28: a real player in the party: not held");
+        auto loose = lead;
+        loose.campParty = false;
+        check(!partyTripHeld(loose), "R28: no recruit row, pull or head-out (a mission party): not held");
+        TripFacts member{ false, true, false, false, false };
+        check(partyTripHeld(member), "R28: a member of a forming party starts no trip");
+        auto withLeadTrip = member;
+        withLeadTrip.leaderTrip = true;
+        check(!partyTripHeld(withLeadTrip) && !partyTripDrops(withLeadTrip, true, false), "R28: a member follows a leader on a trip (R25)");
+        auto atDoor = member;
+        atDoor.leaderAtCircle = true;
+        check(!partyTripHeld(atDoor), "R28: a member follows a leader at its circle (R26)");
+        check(partyTripDrops(member, true, false), "R28: a member's own trip in a camp party is dropped");
+    }
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

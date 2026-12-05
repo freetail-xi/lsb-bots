@@ -9488,6 +9488,63 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
+    // (S415 R28: ahead of the cohort walk and the recruiting hold below, which keep a trip set: a set trip is
+    // missionHolds in think and stops the leader's recruit walk and head-out.)
+    // S415 R23 (PARTY_LOCAL_FIRST): a member of a camped party starts no mission trip: after a homepoint it walks back
+    // to camp (startReturn), and a trip waits until it leaves the party. Camped: this bot or its leader is walking back
+    // or heading out to the camp, or (a member, not the leader) the party holds a camp while its leader is on no
+    // mission trip of its own.
+    // S415 R28 (Part B 3): extended to the leader and to a party still forming (partyready::partyTripHeld). A bot-led
+    // camp party with no real player (a recruit row that is not a farm, a Pull, or a head-out / walk back under way):
+    // its leader starts no trip and drops one it is on (Natah walked a mission with 6 members); a member starts none
+    // and drops its own unless the leader is on a mission. Missions resume once the party ends. A bot inside a
+    // battlefield or an event keeps its trip.
+    static std::set<uint32> missionHeldSaid;
+    if (partyLocalFirstOn() && PChar->PParty != nullptr && !withRealPlayer)
+    {
+        const char* held    = nullptr;
+        const auto* PLead   = PChar->PParty->GetLeader();
+        const auto* leadBot = PLead != nullptr && PLead != PChar ? missionBot(PLead->id) : nullptr;
+        const bool  leader  = PLead == PChar;
+        const auto* rec     = recruitFor(PChar);
+        const bool  forming = rec != nullptr && !rec->farm;
+        const bool  walking = bot.returnUntil != timer::time_point{} || (leadBot != nullptr && leadBot->returnUntil != timer::time_point{});
+        const bool  heading = bot.headingOut || (leadBot != nullptr && leadBot->headingOut);
+        const bool  camped  = hasPull(PChar);
+        const bool  leaderTrip = leadBot != nullptr && leadBot->mission.has_value();
+        partyready::TripFacts facts{ leader, forming || walking || heading || camped, bot.withPlayer, leaderTrip, false };
+        // R25: a member is let through by a leader actually at its next mission's circle (looked up only when needed).
+        if (!leader && facts.campParty && !leaderTrip)
+        {
+            facts.leaderAtCircle = leaderAtCircle(PChar);
+        }
+        if (partyready::partyTripHeld(facts))
+        {
+            held = walking   ? "walking back to camp"
+                   : heading ? "heading out to camp"
+                   : camped  ? (pullZoneIs(PChar, PChar->getZone()) ? "party camped" : "party camped elsewhere (walking to it)")
+                   : leader  ? "leading a party that is forming"
+                             : "party forming";
+        }
+        const bool inFight = PChar->PBattlefield != nullptr || PChar->isInEvent() || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+        if (held != nullptr && bot.mission && !bot.mission->job && !bot.mission->subjob && !bot.mission->lb &&
+            partyready::partyTripDrops(facts, true, inFight))
+        {
+            ShowInfoFmt("bots: {} drops its mission trip: {} ({}; resumes once the party ends)", bot.name, leader ? "leads a party" : "partied", held);
+            dropTrip(bot);
+        }
+        if (held != nullptr && !bot.mission)
+        {
+            if (missionHeldSaid.insert(bot.charId).second)
+            {
+                ShowInfoFmt("bots: {} holds its mission trip: {} (waits until it leaves the party)", bot.name, held);
+            }
+            // S415 R24: never shortens a longer backoff already set (a failed step's 5-40 min wait): armMissionWait's extend.
+            bot.missionNext = partyready::extendTo(bot.missionNext, tick + checkGap());
+            return false;
+        }
+    }
+    missionHeldSaid.erase(bot.charId);
     // Outside the meeting zone a solo cohort member walks home first. The mission trip stays set.
     if (cohortMeetFirst(bot, PChar) && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
     {
@@ -9508,45 +9565,6 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
-    // S415 R23 (PARTY_LOCAL_FIRST): a member of a camped party starts no mission trip: after a homepoint it walks back
-    // to camp (startReturn), and a trip waits until it leaves the party. Camped: this bot or its leader is walking back
-    // or heading out to the camp, or (a member, not the leader) the party holds a camp while its leader is on no
-    // mission trip of its own. A leader's own trip still starts from a camp, and its members then follow it.
-    static std::set<uint32> missionHeldSaid;
-    if (!bot.mission && partyLocalFirstOn() && PChar->PParty != nullptr)
-    {
-        const char* held    = nullptr;
-        const auto* PLead   = PChar->PParty->GetLeader();
-        const auto* leadBot = PLead != nullptr && PLead != PChar ? missionBot(PLead->id) : nullptr;
-        if (bot.returnUntil != timer::time_point{} || (leadBot != nullptr && leadBot->returnUntil != timer::time_point{}))
-        {
-            held = "walking back to camp";
-        }
-        else if (bot.headingOut || (leadBot != nullptr && leadBot->headingOut))
-        {
-            held = "heading out to camp";
-        }
-        // R24 audit: only a camp in this bot's own zone held it, so a just-joined member still walking to the camp started
-        // a "following" trip (Gumgar, 12 min, its leader on no mission). S415 R25: the camp holds it in any zone; only a
-        // leader actually on a mission lets it go: a bot leader with a trip of its own, or a leader standing in the zone of
-        // its next mission's circle (leaderOnCircle; a real-player leader at a BCNM circle is still followed).
-        else if (const bool member = PLead != PChar, camped = member && hasPull(PChar), leaderTrip = leadBot != nullptr && leadBot->mission.has_value();
-                 camped && !leaderTrip && partyready::memberTripHeld(member, camped, leaderTrip, leaderAtCircle(PChar)))
-        {
-            held = pullZoneIs(PChar, PChar->getZone()) ? "party camped" : "party camped elsewhere (walking to it)";
-        }
-        if (held != nullptr)
-        {
-            if (missionHeldSaid.insert(bot.charId).second)
-            {
-                ShowInfoFmt("bots: {} holds its mission trip: {} (waits until it leaves the party)", bot.name, held);
-            }
-            // S415 R24: never shortens a longer backoff already set (a failed step's 5-40 min wait): armMissionWait's extend.
-            bot.missionNext = partyready::extendTo(bot.missionNext, tick + checkGap());
-            return false;
-        }
-    }
-    missionHeldSaid.erase(bot.charId);
     if (withRealPlayer)
     {
         if (bot.mission && bot.mission->rank && bot.mission->rankFarm != timer::time_point{} && bot.mission->rankPause == timer::time_point{})

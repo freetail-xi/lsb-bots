@@ -30,6 +30,7 @@
 #include <set>
 #include <unordered_map>
 #include <utility>
+#include <string_view>
 #include <vector>
 
 namespace bots::partylocal
@@ -260,6 +261,23 @@ inline auto walkTroubledRecently(const std::uint32_t charId, const std::int64_t 
 inline auto ngOffTerrace(const float y) -> bool
 {
     return y < 25.0f || y > 70.0f;
+}
+
+// S415 R28 (Part B 4, routing fix, no switch): North Gustaberg's two terrace lines, z2y6 (to Konschtat) and z2y4 (to
+// South Gustaberg's west side), are on the terrace. A walker that stands (or entered the zone) off the terrace can't
+// reach them: live, members bound for a Konschtat camp stood at -537.5,3.3,577.5 (lowland, under the line) for an
+// hour. The hop planner and the next-line pick don't offer them from an off-terrace position. kNorthGustaberg is
+// xi::ZoneId::NorthGustaberg (106).
+inline constexpr std::uint16_t kNorthGustaberg = 106;
+
+inline auto ngTerraceLine(const std::uint16_t from, const std::string_view tag) -> bool
+{
+    return from == kNorthGustaberg && (tag == "z2y6" || tag == "z2y4");
+}
+
+inline auto ngLineUnusable(const std::uint16_t from, const std::string_view tag, const float standY) -> bool
+{
+    return ngTerraceLine(from, tag) && ngOffTerrace(standY);
 }
 
 // ---- 2. Head out with who's here ----

@@ -410,6 +410,37 @@ inline auto memberTripHeld(const bool member, const bool camped, const bool lead
     return member && camped && !leaderTrip && !leaderAtCircle;
 }
 
+// S415 R28 (Part B 3, PARTY_LOCAL_FIRST): R25's member hold extended to the leader and to a party still forming. A
+// camp party (a recruit row that is not a farm, a Pull, or a head-out / walk back under way) with no real player:
+// - its bot leader starts no mission trip, and drops one it is on (missions resume once the party ends);
+// - a member starts no trip and drops one of its own unless its leader is on a mission (R25's leaderTrip /
+//   leaderAtCircle).
+// inFight: inside a battlefield or a cutscene: a trip already there is left alone.
+struct TripFacts
+{
+    bool leader{};      // this bot leads the party
+    bool campParty{};   // forming / heading out / camped (see above)
+    bool realPlayer{};  // a real player in the party or alliance
+    bool leaderTrip{};  // (member) the bot leader has a trip of its own
+    bool leaderAtCircle{};
+};
+
+inline auto partyTripHeld(const TripFacts& f) -> bool
+{
+    if (!f.campParty || f.realPlayer)
+    {
+        return false;
+    }
+    return f.leader || (!f.leaderTrip && !f.leaderAtCircle);
+}
+
+// A trip already under way is dropped when the hold applies (a member's "following" trip too: the hold applies only
+// when its leader is on no mission), unless the bot is inside a battlefield or an event.
+inline auto partyTripDrops(const TripFacts& f, const bool hasTrip, const bool inFight) -> bool
+{
+    return hasTrip && !inFight && partyTripHeld(f);
+}
+
 // S415 R26: leaderAtCircle (bot_mission.cpp). Standing in the circle's zone is not enough (a camp in that zone): the
 // leader is inside a battlefield there, or within kAtCircleRange of the circle's door.
 inline constexpr float kAtCircleRange = 25.0f;

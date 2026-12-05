@@ -520,8 +520,13 @@ enum class TooFewStep
     BreakUp, // too few for kTooFewBreakMs and nobody on the way back: the leader breaks the party up
 };
 
+// S415 R28 (A3): a member on the way holds the break-up for at most this long from the clock's start.
+inline constexpr std::int64_t kTooFewWayCapMs = 20 * 60 * 1000;
+
 // One look. A member on the way back holds the break-up but not the clock (the apart rules drop one that never
-// arrives, and then the party breaks up at once). Enough present again clears the clock.
+// arrives, and then the party breaks up at once). Enough present again clears the clock. R28 (A3): the apart rules do
+// not judge every member (no recruit row, a held leader, the odd-one-out hold), so "on the way" holds the break-up for
+// at most kTooFewWayCapMs from s.since; after that the party breaks up anyway.
 inline auto tooFewStep(TooFew& s, const bool on, const bool exempt, const int present, const bool onTheWay, const std::int64_t now) -> TooFewStep
 {
     if (!tooFewHolds(on, exempt, present))
@@ -533,15 +538,75 @@ inline auto tooFewStep(TooFew& s, const bool on, const bool exempt, const int pr
     {
         s.since = now;
     }
-    return now - s.since >= kTooFewBreakMs && !onTheWay ? TooFewStep::BreakUp : TooFewStep::Hold;
+    const auto under = now - s.since;
+    return under >= kTooFewBreakMs && (!onTheWay || under >= kTooFewWayCapMs) ? TooFewStep::BreakUp : TooFewStep::Hold;
+}
+
+// S415 R28 (A1, A4): who the too-few hold and break-up leave alone. Exempt: the switch off, no party, a real player in
+// the party (listed here, or this leader's withPlayer), a split party with members this process does not list
+// (LoadPartySize above the local count: a real player or a bot on another map), an endgame farm, and a party with no
+// camp picked yet (no recruit row, or one with campAvg 0 and not at camp: still forming, it recruits as before).
+struct TooFewFacts
+{
+    bool on{};
+    bool partied{};
+    bool realPlayer{};   // partyHasRealPlayer over the listed members
+    bool withPlayer{};   // the leader bot's withPlayer
+    bool remoteUnseen{}; // split mode and LoadPartySize() > members listed here
+    bool farm{};
+    bool hasCamp{};      // recruit row with campAvg > 0 or atCamp
+};
+
+inline auto tooFewExempt(const TooFewFacts& f) -> bool
+{
+    return !f.on || !f.partied || f.realPlayer || f.withPlayer || f.remoteUnseen || f.farm || !f.hasCamp;
 }
 
 // S415 R27 (PARTY_LOCAL_FIRST): a partied bot starts no solo fight (hunt, prey seek, wander) outside its party's camp
 // zone. hasCamp: the party has picked a camp (its recruit row's zone is that camp's). A fight on the bot is still fought
 // (the combat path runs before the hunt).
-inline auto huntHeldAway(const bool on, const bool partied, const bool hasCamp, const bool inCampZone) -> bool
+// S415 R28 (A2): and only while the walk to the camp zone can run (walkable: not a split-mode zone this process can't
+// walk to, not held after a failed recruit route, no real player in the party or the alliance).
+inline auto huntHeldAway(const bool on, const bool partied, const bool hasCamp, const bool inCampZone, const bool walkable = true,
+                         const bool realPlayer = false) -> bool
 {
-    return on && partied && hasCamp && !inCampZone;
+    return on && partied && hasCamp && !inCampZone && walkable && !realPlayer;
+}
+
+// S415 R28 (A2): the hunt hold has a time limit. Held for kHuntHoldDropMs without a break (the leader still outside
+// the camp zone): the leader drops the camp (breakCamp, the recruit row back to no camp, the zone avoided 30 min), so
+// it can hunt or pick another camp. Any tick not held clears the clock.
+inline constexpr std::int64_t kHuntHoldDropMs = 10 * 60 * 1000;
+
+struct HuntHold
+{
+    std::int64_t since{}; // ms the hold started (0: not held)
+};
+
+enum class HuntHoldStep
+{
+    None, // not held: the clock is cleared
+    Hold, // held: no hunt
+    Drop, // held for kHuntHoldDropMs: drop the camp (the clock is cleared)
+};
+
+inline auto huntHoldStep(HuntHold& s, const bool held, const std::int64_t now) -> HuntHoldStep
+{
+    if (!held)
+    {
+        s.since = 0;
+        return HuntHoldStep::None;
+    }
+    if (s.since == 0)
+    {
+        s.since = now;
+    }
+    if (now - s.since >= kHuntHoldDropMs)
+    {
+        s.since = 0;
+        return HuntHoldStep::Drop;
+    }
+    return HuntHoldStep::Hold;
 }
 
 } // namespace bots::pullcap

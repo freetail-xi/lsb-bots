@@ -500,6 +500,58 @@ auto main() -> int
         check(!huntHeldAway(false, true, true, false), "R27: switch off: as before");
     }
 
+    // ---- S415 R28 Part A (R27 audit) ----
+    {
+        const std::int64_t t0 = 5'000'000;
+        // A3: on the way holds the break-up for at most 20 min.
+        TooFew w;
+        tooFewStep(w, true, false, 2, true, t0);
+        check(tooFewStep(w, true, false, 2, true, t0 + 19 * kMin) == TooFewStep::Hold, "R28 A3: 19 min, a member on the way: holding");
+        check(tooFewStep(w, true, false, 2, true, t0 + 20 * kMin) == TooFewStep::BreakUp, "R28 A3: 20 min, still 'on the way': break up anyway");
+        TooFew n;
+        tooFewStep(n, true, false, 2, false, t0);
+        check(tooFewStep(n, true, false, 2, false, t0 + 10 * kMin) == TooFewStep::BreakUp, "R28 A3: nobody on the way: 10 min as before");
+
+        // A1 / A4: the exemptions.
+        TooFewFacts f;
+        f.on      = true;
+        f.partied = true;
+        f.hasCamp = true;
+        check(!tooFewExempt(f), "R28: a bot party with a camp picked: held");
+        auto g = f;
+        g.withPlayer = true;
+        check(tooFewExempt(g), "R28 A1: the leader's withPlayer (a real player on another map): exempt");
+        g = f;
+        g.remoteUnseen = true;
+        check(tooFewExempt(g), "R28 A1: split, LoadPartySize above the members listed here: exempt");
+        g = f;
+        g.realPlayer = true;
+        check(tooFewExempt(g), "R28: a real player listed: exempt");
+        g = f;
+        g.hasCamp = false;
+        check(tooFewExempt(g), "R28 A4: no camp picked (band-8 duo recruiting with an autoCamp Pull): exempt");
+        g = f;
+        g.farm = true;
+        check(tooFewExempt(g), "R28: farm: exempt");
+        g = f;
+        g.on = false;
+        check(tooFewExempt(g), "R28: switch off: exempt");
+        g = f;
+        g.partied = false;
+        check(tooFewExempt(g), "R28: no party: exempt");
+
+        // A2: the hunt hold only while the walk can run, never with a real player, and 10 min at most.
+        check(huntHeldAway(true, true, true, false, true, false), "R28 A2: walk can run: held");
+        check(!huntHeldAway(true, true, true, false, false, false), "R28 A2: split, camp on another map, MOVE_PARTY off: not held (hunts)");
+        check(!huntHeldAway(true, true, true, false, true, true), "R28 A2: a real player in the party: not held");
+        HuntHold h;
+        check(huntHoldStep(h, true, t0) == HuntHoldStep::Hold && h.since == t0, "R28 A2: the hold clock starts");
+        check(huntHoldStep(h, true, t0 + 9 * kMin) == HuntHoldStep::Hold, "R28 A2: 9 min: holding");
+        check(huntHoldStep(h, true, t0 + 10 * kMin) == HuntHoldStep::Drop && h.since == 0, "R28 A2: 10 min held: drop the camp");
+        check(huntHoldStep(h, true, t0 + 10 * kMin + 1) == HuntHoldStep::Hold && h.since == t0 + 10 * kMin + 1, "R28 A2: a new hold starts a new clock");
+        check(huntHoldStep(h, false, t0 + 12 * kMin) == HuntHoldStep::None && h.since == 0, "R28 A2: not held: the clock clears");
+    }
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

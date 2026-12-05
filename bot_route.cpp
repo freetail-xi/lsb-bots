@@ -1970,6 +1970,12 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 continue;
             }
+            // S415 R28 (Part B 4): North Gustaberg's terrace lines are not reached from where this label stands (the
+            // bot off the terrace at the start, or a landing on the lowland / plateau).
+            if (u < search.entry.size() && partylocal::ngLineUnusable(zone, edge.tag, search.entry[u].y))
+            {
+                continue;
+            }
             const auto v = static_cast<uint16>(layer1 ? dest + MAX_ZONEID : dest);
             if (v >= search.width || search.settled[v] != 0)
             {
@@ -5335,6 +5341,8 @@ auto lineStandPoint(CZone* zone, const position_t& origin, const position_t& bot
 }
 
 // Nearest unblocked exit. onlyTo set means another line to that same destination zone.
+static_assert(partylocal::kNorthGustaberg == static_cast<uint16>(xi::ZoneId::NorthGustaberg), "S415 R28: North Gustaberg's id");
+
 auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId from, const std::optional<xi::ZoneId> onlyTo) -> std::optional<uint32>
 {
     const auto zone = zoneIndex(from);
@@ -5359,6 +5367,11 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
             continue;
         }
         if (onlyTo && edge.to != *onlyTo)
+        {
+            continue;
+        }
+        // S415 R28 (Part B 4): no North Gustaberg terrace line for a bot standing off the terrace.
+        if (PChar->loc.zone != nullptr && PChar->getZone() == from && partylocal::ngLineUnusable(static_cast<uint16>(from), edge.tag, PChar->loc.p.y))
         {
             continue;
         }
