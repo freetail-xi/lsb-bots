@@ -922,13 +922,43 @@ void solicit(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 
     send(bot, packets, *packet);
 }
 
+// S415 R25: when each bot last zoned in (notePartyGap, the zone-in), for the inviter's hold (bot_join_guard.h).
+auto inviterZoneIns() -> std::unordered_map<uint32, timer::time_point>&
+{
+    static std::unordered_map<uint32, timer::time_point> rows;
+    return rows;
+}
+
+// S415 R25 (bug fix, no switch): a leader zoning or within kInviterSettleMs of a zone-in sends no party invite (its
+// accounts_parties row is being re-saved; an accept then re-inserts it). Logged once per hold, with the queue.
+auto invitesHeldByZoning(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    static std::unordered_set<uint32> said;
+    const auto& rows  = inviterZoneIns();
+    const auto  it    = rows.find(bot.charId);
+    const auto  since = it == rows.end() ? std::int64_t{ -1 }
+                                         : static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(timer::now() - it->second).count());
+    if (!inviterHolds(charZoning(PChar), since))
+    {
+        said.erase(bot.charId);
+        return false;
+    }
+    if (said.insert(bot.charId).second)
+    {
+        ShowInfoFmt("bots: {} holds invites: just zoned ({} queued{})", bot.name, bot.invites.size(),
+                    bot.invites.empty() ? std::string() : fmt::format(", next {}", bot.invites.front()));
+    }
+    return true;
+}
+
 // Answers a join request (the newer /prcmd system) with a normal invite.
 void invite(Bot& bot, PacketSystem& packets, const uint32 charId, const uint16 targId)
 {
     auto* PChar = bot.entity();
     // A zone-loop drop clears PParty and leaves the leader's row. The next recruit creates a party
     // and that insert is the duplicate. Alliance invites do not come through here.
-    if (PChar == nullptr || groupedWith(PChar, charId) || charZoning(PChar) || charId == 0)
+    // S415 R25: nor within 3 s of a zone-in (the queue above holds its invite; a join request here is answered later).
+    if (PChar == nullptr || groupedWith(PChar, charId) || charZoning(PChar) || charId == 0 || invitesHeldByZoning(bot, PChar))
     {
         return;
     }
@@ -6429,6 +6459,35 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     if ((heldPull || !(full || localGo)) && !depart)
     {
         return;
+    }
+    // S415 R25 (PARTY_LOCAL_FIRST): a party heads out with a healer (a main job that casts Cure at its level, trusts
+    // included; bot_party_comp.h). Without one it keeps recruiting (formParties looks for a healer first and keeps the last
+    // seat for one) for up to partycomp::kHealerWaitSec, then goes anyway: its pulls are capped at the average at camp
+    // (avg + 0) and it goes on recruiting one. A player's "let's go", a farm, a party with a real player: as before.
+    static std::unordered_map<uint32, uint8> healerHoldSaid; // 1: the hold said, 2: the leave-without said
+    if (partyLocalFirstOn() && !depart && !heldPull && rec != nullptr && !rec->farm && !bot.egFarm && !partyHasRealPlayer(PChar->PParty))
+    {
+        const auto comp = partyComp(PChar);
+        if (partycomp::headOutWaitsForHealer(comp, static_cast<std::int64_t>(recruitingSec)))
+        {
+            if (healerHoldSaid[PChar->id] != 1)
+            {
+                healerHoldSaid[PChar->id] = 1;
+                ShowInfoFmt("bots: {}'s party holds its head-out: no healer yet ({} members, recruiting {} s; leaves without one after {} min)",
+                            PChar->getName(), comp.members, recruitingSec, partycomp::kHealerWaitSec / 60);
+            }
+            return;
+        }
+        if (!comp.healer && healerHoldSaid[PChar->id] != 2)
+        {
+            healerHoldSaid[PChar->id] = 2;
+            ShowInfoFmt("bots: {}'s party heads out without a healer after {} min: pulls capped at the average, still recruiting one", PChar->getName(),
+                        recruitingSec / 60);
+        }
+        if (comp.healer)
+        {
+            healerHoldSaid.erase(PChar->id);
+        }
     }
     const auto applyDepart = [&](const bool clear)
     {
@@ -16589,6 +16648,7 @@ void notePartyGap(const uint32 charId)
         return;
     }
     partyGaps()[charId] = timer::now() + std::chrono::seconds(2);
+    inviterZoneIns()[charId] = timer::now(); // S415 R25: the inviter's hold (invitesHeldByZoning)
     // A miss cached on the way out would hide the row that is still there.
     partyRowCache().erase(charId);
 }
@@ -21583,10 +21643,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
         }
     }
-    else if (!bot.invites.empty() && (PChar->PParty == nullptr ||
-                                      (PChar->PParty->GetLeader() == PChar &&
-                                       (!PChar->PParty->IsFull() || (jpBotsOn() && bot.jpBot && jpInviteQueued(bot.charId, bot.invites.front())) ||
-                                        (haremNmOn() && bot.haremBot && haremAccepted(bot.charId, bot.invites.front()))))))
+    else if (!bot.invites.empty() &&
+             (PChar->PParty == nullptr ||
+              (PChar->PParty->GetLeader() == PChar &&
+               (!PChar->PParty->IsFull() || (jpBotsOn() && bot.jpBot && jpInviteQueued(bot.charId, bot.invites.front())) ||
+                (haremNmOn() && bot.haremBot && haremAccepted(bot.charId, bot.invites.front()))))) &&
+             // S415 R25: a leader zoning or just zoned in keeps its invites queued (no pop, no send) until it settles.
+             !invitesHeldByZoning(bot, PChar))
     {
         const auto name     = bot.invites.front();
         const bool jpQueued = jpBotsOn() && bot.jpBot && jpInviteQueued(bot.charId, name);

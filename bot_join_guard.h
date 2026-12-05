@@ -150,4 +150,16 @@ inline constexpr auto joinGuardText(const JoinCheck check) -> const char*
     return "accept";
 }
 
+// S415 R25 (bug fix, no switch): the inviter's side. A leader that zones re-saves its accounts_parties row (ReloadParty),
+// and an invite it sent in that window is accepted against a null party pointer: the accept inserts the leader's row
+// again ("Duplicate entry '274'": Mahvi homepointed, invited 1.1 s after the zone-in to Windurst Woods, zoned on 0.4 s
+// later, the accept landed 34 ms after its next zone-in). So a leader sends no party invite while zoning or within
+// kInviterSettleMs of a zone-in; the invite stays queued. sinceZoneInMs: since its last zone-in (negative: none known).
+inline constexpr std::int64_t kInviterSettleMs = 3'000;
+
+inline auto inviterHolds(const bool zoning, const std::int64_t sinceZoneInMs) -> bool
+{
+    return zoning || (sinceZoneInMs >= 0 && sinceZoneInMs < kInviterSettleMs);
+}
+
 } // namespace bots

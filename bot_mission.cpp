@@ -2442,6 +2442,15 @@ auto leaderOnCircle(CCharEntity* PChar) -> const Circle*
     return circleFor(nextFact(lead, nationId(lead)));
 }
 
+// S415 R25: the leader stands in the zone of its next mission's circle (a battlefield it is actually at, not one its
+// next step only names).
+auto leaderAtCircle(CCharEntity* PChar) -> bool
+{
+    const auto* lead   = leaderChar(PChar);
+    const auto* circle = leaderOnCircle(PChar);
+    return lead != nullptr && circle != nullptr && lead->loc.zone != nullptr && static_cast<uint16>(lead->getZone()) == circle->zone;
+}
+
 auto partyOnCircle(CCharEntity* PChar, const Circle& circle) -> bool
 {
     auto on = [&](CCharEntity* who) -> bool {
@@ -9506,10 +9515,14 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         {
             held = "heading out to camp";
         }
-        // R24 audit: only a camp in this bot's own zone holds it (a real-player leader at a BCNM circle is still followed).
-        else if (PLead != PChar && hasPull(PChar) && pullZoneIs(PChar, PChar->getZone()) && (leadBot == nullptr || !leadBot->mission))
+        // R24 audit: only a camp in this bot's own zone held it, so a just-joined member still walking to the camp started
+        // a "following" trip (Gumgar, 12 min, its leader on no mission). S415 R25: the camp holds it in any zone; only a
+        // leader actually on a mission lets it go: a bot leader with a trip of its own, or a leader standing in the zone of
+        // its next mission's circle (leaderOnCircle; a real-player leader at a BCNM circle is still followed).
+        else if (const bool member = PLead != PChar, camped = member && hasPull(PChar), leaderTrip = leadBot != nullptr && leadBot->mission.has_value();
+                 camped && !leaderTrip && partyready::memberTripHeld(member, camped, leaderTrip, leaderAtCircle(PChar)))
         {
-            held = "party camped";
+            held = pullZoneIs(PChar, PChar->getZone()) ? "party camped" : "party camped elsewhere (walking to it)";
         }
         if (held != nullptr)
         {

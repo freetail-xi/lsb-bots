@@ -497,6 +497,30 @@ auto pickRole(const Roles& roles, const std::vector<bots::Bot*>& candidates, con
     return nullptr;
 }
 
+// S415 R25 (PARTY_LOCAL_FIRST): the best healer among candidates already in the band: a main job that casts Cure at its
+// level (bot_party_comp.h; WHM, then RDM/SCH, then PLD), then the higher level. nullptr: none. Candidates come in char
+// id order, which breaks what is left.
+auto pickHealer(const std::vector<bots::Bot*>& candidates) -> bots::Bot*
+{
+    const auto rank = [](const xi::Job job) { return job == xi::Job::WHM ? 3 : job == xi::Job::RDM || job == xi::Job::SCH ? 2 : job == xi::Job::PLD ? 1 : 0; };
+    bots::Bot* best = nullptr;
+    for (auto* bot : candidates)
+    {
+        const auto* PChar = bot != nullptr ? bot->entity() : nullptr;
+        if (PChar == nullptr || !bots::partycomp::castsCureAt(static_cast<std::uint8_t>(PChar->GetMJob()), static_cast<int>(PChar->GetMLevel())))
+        {
+            continue;
+        }
+        const auto* PBest = best != nullptr ? best->entity() : nullptr;
+        if (PBest == nullptr || rank(PChar->GetMJob()) > rank(PBest->GetMJob()) ||
+            (rank(PChar->GetMJob()) == rank(PBest->GetMJob()) && PChar->GetMLevel() > PBest->GetMLevel()))
+        {
+            best = bot;
+        }
+    }
+    return best;
+}
+
 // Tank, then one healer (from 15 up), then one support, then damage dealers, up to 6.
 // A party of one is the leader on their own: recruiting invites the rest, it does not wait for a healer to already be standing there.
 auto fillParty(const std::vector<bots::Bot*>& pool) -> std::vector<bots::Bot*>
@@ -3981,7 +4005,82 @@ class BotModule : public CPPModule
             const auto folded = rolesOfChar(PChar, false);
 
             bots::Bot* pick = nullptr;
-            if (PChar->PParty == nullptr)
+            // S415 R25 (PARTY_LOCAL_FIRST): a party with no healer (no member whose main job casts Cure at its level, trusts
+            // included) looks for one before any other role: local first, then the far bands (the far cap and farOk
+            // still apply). Its last open seat is kept for a healer. A farm, or a party with a real player, is left as before.
+            const bool compOn     = localOn && !rec->farm && !bot->egFarm && !bots::partyHasRealPlayer(PChar->PParty);
+            const auto comp       = bots::partyComp(PChar);
+            const int  seats      = PChar->PParty != nullptr ? static_cast<int>(PChar->PParty->members.size()) : 1;
+            const bool healerHunt = compOn && bots::partycomp::healerFirst(comp);
+            const bool seatHeld   = compOn && bots::partycomp::seatHeldForHealer(comp, seats);
+            bool       healerPick = false;
+            static std::set<uint32> huntSaid; // "no healer: recruiting one" said for this leader (until a healer is in)
+            if (!healerHunt)
+            {
+                huntSaid.erase(PChar->id);
+            }
+            if (healerHunt)
+            {
+                const auto banded = [&](std::vector<bots::Bot*> band)
+                {
+                    bots::recruitSortById(band, [](const bots::Bot* one) { return one->charId; });
+                    auto narrowed = nearLeader(&*bot, band, rec->center, lo, hi);
+                    std::erase(narrowed, &*bot);
+                    return narrowed;
+                };
+                pick = pickHealer(banded(same));
+                if (pick == nullptr && nearOn && !localOnly)
+                {
+                    (void)bots::recruitFirstBand(nearBands, [&](const bots::RecruitBand& band) -> bool
+                    {
+                        std::vector<bots::Bot*> cands;
+                        for (const auto key : band.zones)
+                        {
+                            const auto at = atZone.find(key);
+                            if (at == atZone.end())
+                            {
+                                continue;
+                            }
+                            for (const auto i : at->second)
+                            {
+                                if (i >= online_.size())
+                                {
+                                    continue;
+                                }
+                                const auto* PLevel = online_[i].entity();
+                                if (PLevel == nullptr || !bots::fitsBand(rec->center, lo, hi, static_cast<int>(PLevel->GetMLevel())) ||
+                                    !bots::partycomp::castsCureAt(static_cast<std::uint8_t>(PLevel->GetMJob()), static_cast<int>(PLevel->GetMLevel())))
+                                {
+                                    continue;
+                                }
+                                if (farFree(i) && freeAgent(online_[i]) && farOk(online_[i]))
+                                {
+                                    cands.push_back(&online_[i]);
+                                }
+                            }
+                        }
+                        pick = pickHealer(banded(std::move(cands)));
+                        return pick != nullptr;
+                    });
+                }
+                else if (pick == nullptr && !localOnly)
+                {
+                    pick = pickHealer(banded(far));
+                }
+                healerPick = pick != nullptr;
+                if (!healerPick && huntSaid.insert(PChar->id).second)
+                {
+                    ShowInfoFmt("bots: {}'s party has no healer: recruiting one (none free in the band yet{})", bot->name,
+                                seatHeld ? "; last seat kept for one" : "");
+                }
+            }
+            if (pick == nullptr && seatHeld)
+            {
+                // The last seat waits for a healer (the line above says so once).
+                bots::recruitInvited(PChar->id, now);
+                continue;
+            }
+            if (pick == nullptr && PChar->PParty == nullptr)
             {
                 auto pool = same;
                 pool.push_back(&*bot);
@@ -4064,6 +4163,12 @@ class BotModule : public CPPModule
             {
                 // Already in this party (including mid-zone, when PParty is null) or still on a trip.
                 pick = nullptr;
+            }
+            if (pick != nullptr && healerPick)
+            {
+                const auto* PPick = pick->entity();
+                ShowInfoFmt("bots: {}'s party has no healer: invites {} ({}{}, {}) first", bot->name, pick->name, jobAbbr(PPick->GetMJob()),
+                            static_cast<int>(PPick->GetMLevel()), isLocal(*pick) ? "local" : "far");
             }
             if (pick != nullptr)
             {

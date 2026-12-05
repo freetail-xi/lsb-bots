@@ -66,6 +66,10 @@ struct PullLevels
     int  presentAvg{};
     bool shortCapped{}; // the short-party cap is in force
     bool isShort{};     // S415 R22: the short cap would apply (in force, or lifted)
+    // S415 R25 (PARTY_LOCAL_FIRST): the composition cap (bot_party_comp.h): no healer, or only a low one with a melee
+    // tank. beforeHealer: toughest without it (the short cap's own top, for the skip lines and the short stall).
+    bool healerCapped{}; // the composition cap lowered toughest
+    int  beforeHealer{};
 };
 
 // level: levelOf() (highest; lowest with a real player). size: the party as before (with trusts). avgAll: the party's
@@ -74,8 +78,8 @@ struct PullLevels
 // kShortDryMs, so it allows one level more (still never past kShortNever). lifted (S415 R22): the step-up found
 // nothing either, so the short cap is off for this party at this spot: the window before R19 (size, levelOf), still
 // under the camp band (avg + kBandOver).
-inline auto pullLevels(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
-                       const bool notch = false, const bool lifted = false) -> PullLevels
+inline auto pullLevelsBase(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
+                           const bool notch, const bool lifted) -> PullLevels
 {
     PullLevels out;
     out.present    = present;
@@ -111,6 +115,34 @@ inline auto pullLevels(const int level, const int size, const int avgAll, const 
         const int capOver = notch ? std::min(*over + 1, kShortNever) : *over;
         out.toughest    = std::min(out.toughest, presentAvg + capOver - out.level);
         out.shortCapped = true;
+    }
+    return out;
+}
+
+// S415 R25: healerTop (bot_party_comp.h healerCapTop): the highest mob level the composition cap allows; nullopt: none.
+// Applied after every other rule, the lifted short cap included (the lift is the short cap's, not this one's). The
+// weakest side is measured from `level`, so a cap under it leaves toughest negative only when the camp has nothing
+// at or under the average; then the gap is 0 (an even match).
+inline auto pullLevels(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
+                       const bool notch = false, const bool lifted = false, const std::optional<int> healerTop = std::nullopt) -> PullLevels
+{
+    auto out         = pullLevelsBase(level, size, avgAll, localFirst, present, presentAvg, notch, lifted);
+    out.beforeHealer = out.toughest;
+    if (localFirst && healerTop)
+    {
+        // A cap under the measuring level moves the level down to it, as the short cap does with presentAvg.
+        if (*healerTop < out.level)
+        {
+            out.uncapped += out.level - *healerTop;
+            out.beforeHealer += out.level - *healerTop;
+            out.level = *healerTop;
+        }
+        const int top = *healerTop - out.level;
+        if (top < out.toughest)
+        {
+            out.toughest     = top;
+            out.healerCapped = true;
+        }
     }
     return out;
 }

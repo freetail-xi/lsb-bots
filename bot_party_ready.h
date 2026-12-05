@@ -207,6 +207,26 @@ inline auto readyCapped(const std::int64_t since, const std::int64_t now) -> boo
     return since != 0 && now - since >= kReadyCapMs;
 }
 
+// S415 R25: one look at a ready hold of ANY reason (dead, away, weak, a new camp, not back at camp, settling, MP, HP):
+// the clock runs across reason changes and stops only when the party is ready. True: the cap ran out at this look.
+inline auto readyHoldStep(std::int64_t& since, const bool holding, const std::int64_t now) -> bool
+{
+    if (!holding)
+    {
+        since = 0;
+        return false;
+    }
+    since = readyClock(since, now);
+    return readyCapped(since, now);
+}
+
+// S415 R25: a member the ready cap waived (dead, in another zone, weakened at the cap) is waited on again once it stands
+// at camp alive, in the zone and without weakness.
+inline auto waiverEnds(const bool gone, const bool atCamp, const bool weak) -> bool
+{
+    return !gone && atCamp && !weak;
+}
+
 // S415 R24: a camp that really moved (another zone, or more than kCampMoved away): the new camp settles again, and a
 // capped ready hold is cleared (readyCapped / readySinceMs), so the cap does not carry over to the new camp.
 inline constexpr float kCampMoved = 10.0f;
@@ -338,6 +358,15 @@ template <typename T>
 inline auto extendTo(const T current, const T until) -> T
 {
     return current < until ? until : current;
+}
+
+// S415 R25 (PARTY_LOCAL_FIRST): a party member's mission trip, "following" ones included, waits while its party holds
+// a camp (anywhere: a just-joined member still walking to it too) unless its leader is on a mission itself: a bot
+// leader with a trip of its own, or a leader actually at its next mission's circle (in that circle's zone). member: not
+// the leader.
+inline auto memberTripHeld(const bool member, const bool camped, const bool leaderTrip, const bool leaderAtCircle) -> bool
+{
+    return member && camped && !leaderTrip && !leaderAtCircle;
 }
 
 // ---- S415 R24: the camp rule in combatTarget ----

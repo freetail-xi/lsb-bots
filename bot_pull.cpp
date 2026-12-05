@@ -16,6 +16,7 @@
 //
 
 #include "bots.h"
+#include "bot_party_comp.h"
 #include "bot_party_gather.h"
 #include "bot_party_ready.h"
 #include "bot_pull_cap.h"
@@ -59,6 +60,23 @@
 
 namespace bots
 {
+
+// S415 R25: the party and its trusts by main job and level (bot_party_comp.h). With no party, the character alone.
+auto partyComp(const CCharEntity* PChar) -> partycomp::Comp
+{
+    std::vector<partycomp::Member> members;
+    if (PChar != nullptr)
+    {
+        for (const auto* PMember : withTrusts(PChar))
+        {
+            if (PMember != nullptr)
+            {
+                members.push_back({ static_cast<std::uint8_t>(PMember->GetMJob()), static_cast<int>(PMember->GetMLevel()) });
+            }
+        }
+    }
+    return partycomp::compOf(members);
+}
 
 namespace
 {
@@ -144,6 +162,11 @@ struct Pull
     // S415 R24 (PARTY_LOCAL_FIRST).
     partyready::LinkStall                 linkStall;      // the link rule's 4-min stall and lift (reset when the camp moves)
     bool                                  afterCap{};     // this pull left on a capped ready hold: no healer-dry abort
+    // S415 R25 (PARTY_LOCAL_FIRST).
+    std::set<uint32>                      readyWaived;    // dead/away/weak members the ready cap ran out on: not waited on
+                                                          // again until they stand at camp alive (watchReady)
+    int                                   compCapSaid{ -1 }; // the composition cap's top last logged (-1: none in force)
+    bool                                  healerSkipSaid{}; // "skips X: no healer" said since the last pull went out
 };
 
 // By party leader.
@@ -648,21 +671,75 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
         Outlook        ahead;
         Needs          need;
     };
+    // S415 R23/R24: the ready cap ran out. Every member still held is settled, the new camp counts as settled, and no
+    // ready check runs for kReadyCapPassMs (or until the next pull leaves).
+    const auto capReady = [&](const std::int64_t now, const std::string& what)
+    {
+        const auto* PLead = leaderOfParty(PChar);
+        ShowInfoFmt("bots: {}'s party stops the ready check (cap) after {} s ({})", PLead != nullptr ? PLead->getName() : PChar->getName(),
+                    (now - pull.readySinceMs) / 1000, what);
+        pull.readyCapped     = true;
+        pull.readyCappedAtMs = now;
+        pull.readyKneel      = false;
+        pull.readySinceMs    = 0;
+        for (auto& [id, arrival] : pull.arrivals)
+        {
+            if (arrival.away || partyready::settleLeft(arrival, now) > 0)
+            {
+                partyready::settleNow(arrival, now);
+            }
+        }
+        if (pull.campAtMs == 0 || partyready::campLeft(pull.campAtMs, now) > 0)
+        {
+            pull.campAtMs = now - partyready::kNewCampSettleMs;
+        }
+    };
+
+    // S415 R25 (PARTY_LOCAL_FIRST): a dead, away (another zone) or weakened member is a ready hold too: it runs the same
+    // 5-minute cap clock as the ready check below, whatever the reason was before (Olympe waited 870 s on "Waiting for
+    // Gumgar to get here"). At the cap the members held now are waived (Pull::readyWaived): not waited on again until
+    // they stand at camp alive and unweakened (watchReady). One away for good is the apart rules' (kApartKick) matter.
+    const bool readyOn   = partyLocalFirstOn();
+    const auto readyNow  = partyLocalMs(tick);
+    bool       cappedNow = false;
     std::vector<Member> party;
     for (auto* PMember : members)
     {
         const auto name = memberName(PMember);
+        std::pair<std::string, std::string> hold;
         if (PMember->isDead())
         {
-            return { fmt::format("dead:{}", name), fmt::format("Waiting: {} is down.", name) };
+            hold = { fmt::format("dead:{}", name), fmt::format("Waiting: {} is down.", name) };
         }
-        if (PMember->getZone() != PChar->getZone())
+        else if (PMember->getZone() != PChar->getZone())
         {
-            return { fmt::format("away:{}", name), fmt::format("Waiting for {} to get here.", name) };
+            hold = { fmt::format("away:{}", name), fmt::format("Waiting for {} to get here.", name) };
         }
-        if (PMember->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Weakness))
+        else if (PMember->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Weakness))
         {
-            return { fmt::format("weak:{}", name), fmt::format("Waiting for {}'s weakness to wear off.", name) };
+            hold = { fmt::format("weak:{}", name), fmt::format("Waiting for {}'s weakness to wear off.", name) };
+        }
+        if (!hold.first.empty())
+        {
+            if (!readyOn)
+            {
+                return hold;
+            }
+            if (pull.readyWaived.contains(PMember->id))
+            {
+                continue;
+            }
+            if (!cappedNow)
+            {
+                if (!partyready::readyHoldStep(pull.readySinceMs, true, readyNow))
+                {
+                    return hold;
+                }
+                capReady(readyNow, fmt::format("{}: {}", name, hold.first.substr(0, hold.first.find(':'))));
+                cappedNow = true;
+            }
+            pull.readyWaived.insert(PMember->id);
+            continue;
         }
         party.push_back({ PMember, outlook(PMember, PMember == PChar, fighting, trip, tick),
                           needsOf(pull, PMember, PMember == PHealer, PMember == PTank, fighting) });
@@ -752,25 +829,7 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
             pull.readySinceMs = partyready::readyClock(pull.readySinceMs, now);
             if (partyready::readyCapped(pull.readySinceMs, now))
             {
-                const auto* PLead = leaderOfParty(PChar);
-                ShowInfoFmt("bots: {}'s party stops the ready check (cap) after {} s ({})", PLead != nullptr ? PLead->getName() : PChar->getName(),
-                            (now - pull.readySinceMs) / 1000,
-                            verdict.hold == partyready::Hold::NewCamp ? std::string("new camp") : ready[verdict.who].name);
-                pull.readyCapped  = true;
-                pull.readyCappedAtMs = now;
-                pull.readyKneel   = false;
-                pull.readySinceMs = 0;
-                for (auto& [id, arrival] : pull.arrivals)
-                {
-                    if (arrival.away || partyready::settleLeft(arrival, now) > 0)
-                    {
-                        partyready::settleNow(arrival, now);
-                    }
-                }
-                if (pull.campAtMs == 0 || partyready::campLeft(pull.campAtMs, now) > 0)
-                {
-                    pull.campAtMs = now - partyready::kNewCampSettleMs;
-                }
+                capReady(now, verdict.hold == partyready::Hold::NewCamp ? std::string("new camp") : ready[verdict.who].name);
             }
             else
             {
@@ -988,6 +1047,22 @@ auto unpullable(const CCharEntity* PChar, CMobEntity* PMob, const position_t& ca
     return nullptr;
 }
 
+// S415 R25 (PARTY_LOCAL_FIRST): the composition cap's levels over the present average (bot_party_comp.h), nullopt when
+// none applies: switch off, no party, a party with a real player (the player decides), or an endgame farm party.
+auto compCapOver(const CCharEntity* PChar) -> std::optional<int>
+{
+    if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || partyHasRealPlayer(PChar->PParty))
+    {
+        return std::nullopt;
+    }
+    const auto* PLead = PChar->PParty->GetLeader();
+    if (const auto* rec = recruitByLeader(PLead != nullptr ? PLead->id : PChar->id); rec != nullptr && rec->farm)
+    {
+        return std::nullopt;
+    }
+    return partycomp::healerCapOver(partyComp(PChar));
+}
+
 // Exp parties pull above themselves: a full party up to very tough, a small one not much past an even match.
 auto toughestGap(const CCharEntity* PChar) -> int
 {
@@ -1024,13 +1099,14 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     int presentAvg = present > 0 ? (presSum + present / 2) / present : 0;
     if (pull == nullptr)
     {
-        return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg);
+        return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, false, false,
+                                   partycomp::healerCapTop(compCapOver(PChar), presentAvg, avgAll));
     }
     const auto seen = pullcap::smoothPresent(pull->presentSeen, partyLocalMs(timer::now()), present, presentAvg);
     present         = seen.present;
     presentAvg      = seen.avg;
     return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, pull->shortStall.notch,
-                               pullcap::shortLifted(pull->shortStall));
+                               pullcap::shortLifted(pull->shortStall), partycomp::healerCapTop(compCapOver(PChar), presentAvg, avgAll));
 }
 
 // The camp's levels for this pull (or the puller's zone and `camp` with none).
@@ -1084,6 +1160,9 @@ struct ShortSkip
     float                linkAway2{};
     int                  linkers{};
     partyready::LinkRule linkWhy{};
+    // S415 R25: the nearest mob only the composition cap (no healer / a low healer) kept it off.
+    CMobEntity* healerMob{};
+    float       healerAway2{};
 };
 
 auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point tick, ShortSkip* skipped = nullptr) -> CMobEntity*
@@ -1160,13 +1239,24 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                     if (unpullable(PChar, PMob, camp, level, weakest, toughest) != nullptr)
                     {
                         // S415 R19: one only the short-party cap refused is remembered for the skip line.
+                        // S415 R25: while the composition cap (no healer / a low healer) is the lower one, a mob it refused
+                        // is remembered for its own skip line instead and does not feed the short stall: lifting the
+                        // short cap would not make it pullable.
                         const int gap = static_cast<int>(PMob->GetMLevel()) - level;
-                        if (skipped != nullptr && lv.shortCapped && gap > toughest && gap <= lv.uncapped && !asked(PChar, PMob) &&
+                        if (skipped != nullptr && lv.shortCapped && !lv.healerCapped && gap > toughest && gap <= lv.uncapped && !asked(PChar, PMob) &&
                             (skipped->mob == nullptr || away2 < skipped->away2) && unpullable(PChar, PMob, camp, level, weakest, lv.uncapped) == nullptr &&
                             !takenByPuller(PChar, PMob))
                         {
                             skipped->mob   = PMob;
                             skipped->away2 = away2;
+                        }
+                        else if (skipped != nullptr && lv.healerCapped && gap > toughest && gap <= std::max(lv.beforeHealer, lv.uncapped) &&
+                                 !asked(PChar, PMob) && (skipped->healerMob == nullptr || away2 < skipped->healerAway2) &&
+                                 unpullable(PChar, PMob, camp, level, weakest, std::max(lv.beforeHealer, lv.uncapped)) == nullptr &&
+                                 !takenByPuller(PChar, PMob))
+                        {
+                            skipped->healerMob   = PMob;
+                            skipped->healerAway2 = away2;
                         }
                         return;
                     }
@@ -1555,6 +1645,7 @@ void moveCamp(CBattleEntity* PLeader, const position_t& pos)
         it->second.readyCapped  = false;
         it->second.readySinceMs = 0;
         it->second.linkStall    = {};
+        it->second.readyWaived.clear(); // S415 R25
     }
     it->second.camp = pos;
     it->second.zone = PLeader->getZone();
@@ -1627,6 +1718,7 @@ void setCamp(CBattleEntity* PLeader)
         pull.readyCapped  = false; // S415 R24: a capped ready hold ends with the camp move
         pull.readySinceMs = 0;
         pull.linkStall    = {}; // S415 R24: the link rule's stall starts over at the new camp
+        pull.readyWaived.clear(); // S415 R25
     }
     pull.zone    = PLeader->getZone();
     pull.camp    = PLeader->loc.p;
@@ -2396,6 +2488,13 @@ void watchReady(CCharEntity* PChar, Pull& pull)
                           present += at ? 1 : 0;
                           const auto [row, joined] = pull.arrivals.try_emplace(PMember->id);
                           newAway |= partyready::noteArrival(row->second, gone, at, now) || joined;
+                          // S415 R25: a member the ready cap waived is waited on again once it stands at camp alive and
+                          // unweakened (its next death or zone-out is a new hold).
+                          if (partyready::waiverEnds(gone, at, PMember->StatusEffectContainer != nullptr &&
+                                                                  PMember->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Weakness)))
+                          {
+                              pull.readyWaived.erase(PMember->id);
+                          }
                       });
     // S415 R24: a capped ready hold ends when a member newly becomes away, so its return is waited on again.
     if (newAway && pull.readyCapped)
@@ -2410,6 +2509,7 @@ void watchReady(CCharEntity* PChar, Pull& pull)
         std::set<uint32> ids;
         forEachWithTrusts(PChar, [&](const CBattleEntity* PMember) { if (PMember != nullptr) { ids.insert(PMember->id); } });
         std::erase_if(pull.arrivals, [&](const auto& row) { return !ids.contains(row.first); });
+        std::erase_if(pull.readyWaived, [&](const uint32 id) { return !ids.contains(id); }); // S415 R25
     }
 }
 
@@ -2731,6 +2831,43 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                             : skipped.linkWhy == partyready::LinkRule::Pack ? fmt::format(", pack of {} over half of {}", 1 + skipped.linkers, lv.present)
                                                                             : fmt::format(", pack above lv{}", pullcap::maxPullLevel(lv) - partyready::kPackTopUnder));
             }
+            // S415 R25 (PARTY_LOCAL_FIRST): the composition cap. Its top is logged when it starts or changes (and once when
+            // it ends); the nearest mob it kept the puller off, once per pull. The leader keeps recruiting a healer
+            // (formParties, healer first).
+            {
+                const auto  lv    = pullLevels(PChar, pull, camp);
+                const auto* PLead = leaderOfParty(PChar);
+                const auto  lead  = PLead != nullptr ? PLead->getName() : PChar->getName();
+                const auto  over  = compCapOver(PChar);
+                const int   top   = over ? pullcap::maxPullLevel(lv) : -1;
+                if (top != pull->compCapSaid)
+                {
+                    const auto comp = partyComp(PChar);
+                    if (!over)
+                    {
+                        ShowInfoFmt("bots: {}'s party composition cap is off ({})", lead,
+                                    comp.healer ? fmt::format("healer lv{}", comp.healerTop) : std::string("exempt"));
+                    }
+                    else if (!comp.healer)
+                    {
+                        ShowInfoFmt("bots: {}'s party has no healer: recruiting one / pulls capped at lv{} (avg {}, {} here)", lead, top, lv.presentAvg,
+                                    lv.present);
+                    }
+                    else
+                    {
+                        ShowInfoFmt("bots: {}'s party healer is lv{} with a melee tank: pulls capped at lv{} (avg {}, {} here)", lead, comp.healerTop, top,
+                                    lv.presentAvg, lv.present);
+                    }
+                    pull->compCapSaid = top;
+                }
+                if (skipped.healerMob != nullptr && !pull->healerSkipSaid)
+                {
+                    pull->healerSkipSaid = true;
+                    ShowInfoFmt("bots: {} skips {} lv{}: {} (pulls up to lv{})", PChar->getName(), skipped.healerMob->getName(),
+                                static_cast<int>(skipped.healerMob->GetMLevel()), partyComp(PChar).healer ? "low healer, melee tank" : "no healer",
+                                pullcap::maxPullLevel(lv));
+                }
+            }
             // S415 R20 (PARTY_LOCAL_FIRST): the short cap has left nothing pullable but kept the puller off a mob for
             // 2 minutes: one level more (the step-up). R22: with the step-up in force and still nothing pullable for 2
             // minutes more, the short cap is lifted for this party at this spot (the pre-R19 window under the camp
@@ -2841,6 +2978,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             startSample(PChar, *pull);
             pull->shortSkipSaid = false;
             pull->linkSkipSaid  = false; // S415 R23
+            pull->healerSkipSaid = false; // S415 R25
             pull->afterCap      = pull->readyCapped; // S415 R24: the healer-dry abort leaves this one alone
             pull->readyCapped   = false;
             pull->readyKneel    = false;

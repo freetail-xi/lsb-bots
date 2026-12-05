@@ -12,6 +12,7 @@
 #include "bot_camps_data.h"
 #include "bot_join_words.h"
 #include "bot_party_local.h"
+#include "bot_party_comp.h"
 
 #include "common/cbasetypes.h"
 #include "common/database.h"
@@ -4149,6 +4150,7 @@ auto chasedOffTank(CCharEntity* PChar) -> bool;
 auto healingWanted(CCharEntity* PChar) -> bool;
 auto partyHealer(CCharEntity* PChar) -> CBattleEntity*;
 auto withTrusts(const CCharEntity* PChar) -> std::vector<CBattleEntity*>; // the party, then each member's trusts
+auto partyComp(const CCharEntity* PChar) -> partycomp::Comp; // S415 R25: healers (Cure at their level) and the tank, party + trusts
 auto memberName(const CBattleEntity* PMember) -> std::string;               // a trust as players see it ("Iron Eater")
 auto namedAs(const CBattleEntity* PMember, std::string_view name) -> bool;  // ignoring case, spaces and underscores
 auto signetWorks(const CBattleEntity* PEntity) -> bool; // resting heals more and costs no TP here
