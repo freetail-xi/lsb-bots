@@ -452,8 +452,9 @@ std::map<uint32, CityStuck>       gCityStuck;
 pathshare::PlanWindow             gPlanWindow;
 timer::time_point                 gPlanOpen{}; // start of the resume() slice running now; zero when none
 // S415 R5: the far zone-line plans' own slice (bot_path_share.h FarSlice). S415 R10: adaptive (kFarCapsR10).
-// S415 R11: plus the head-wait bound (kFarCapsR11).
-pathshare::FarSlice               gFarSlice{ pathshare::kFarCapsR11 };
+// S415 R11: the head-wait bound (kFarCapsR11) is off for now: its audit found a held head freezes the window and
+// continuing asks reset its clock. headWaitMs = 0 is the R10 rule.
+pathshare::FarSlice               gFarSlice{ pathshare::FarCaps{ .perTick = 1, .perSecond = 15, .maxTick = 6, .window = 12, .headWaitMs = 0 } };
 // S415 R10: successful (Full) far routes per zone line and start cell (bot_path_share.h FarRouteCache).
 struct FarCached
 {
