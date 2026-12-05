@@ -1968,7 +1968,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
                 return false;
             }
             // S415 R31: Oldton Movalpolos is a road only to itself (partylocal::oldtonThrough).
-            if (partylocal::oldtonThrough(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal)))
+            if (partylocal::oldtonThrough(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal), static_cast<uint16>(out.from)))
             {
                 return false;
             }
@@ -2022,7 +2022,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 continue;
             }
-            if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal)))
+            if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), static_cast<uint16>(edge.from)))
             {
                 continue;
             }
@@ -5461,8 +5461,9 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
         {
             continue;
         }
-        // S415 R31: nor is a line into Oldton Movalpolos unless Oldton is the walk's goal.
-        if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal)))
+        // S415 R31: nor is a line into Oldton Movalpolos unless the goal is Oldton or behind it (Newton, Mine Shaft #2716),
+        // or the line leaves Newton / Mine Shaft (their only way out).
+        if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), static_cast<uint16>(edge.from)))
         {
             continue;
         }

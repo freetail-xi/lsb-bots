@@ -302,8 +302,13 @@ inline constexpr std::uint16_t kOldtonMovalpolos = 11;
 inline constexpr std::uint16_t kNewtonMovalpolos = 12;
 inline constexpr std::uint16_t kMineShaft2716    = 13;
 
-inline auto oldtonThrough(const std::uint16_t to, const std::uint16_t goal) -> bool
+// R31 audit: `from` is the zone the line leaves. Newton and Mine Shaft #2716 are behind Oldton: their way out IS Oldton.
+inline auto oldtonThrough(const std::uint16_t to, const std::uint16_t goal, const std::uint16_t from = 0) -> bool
 {
+    if (from == kNewtonMovalpolos || from == kMineShaft2716)
+    {
+        return false;
+    }
     return to == kOldtonMovalpolos && goal != kOldtonMovalpolos && goal != kNewtonMovalpolos && goal != kMineShaft2716;
 }
 

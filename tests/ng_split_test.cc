@@ -379,7 +379,8 @@ int main()
         const auto gusOld = plan(one, kGusgen, { 46.0f, -69.7f, -340.0f }, kPortBastok);
         check(gusOld.found && gusOld.tags.front() == "z5g0", "R31: Gusgen Mines -> Port Bastok goes up to Konschtat, not through Oldton (" + joined(gusOld.tags) + ")");
         check(oldtonThrough(kOldton, kSelbina) && oldtonThrough(kOldton, kKonschtat) && !oldtonThrough(kOldton, kOldton) && !oldtonThrough(kSG, kSelbina) &&
-                  !oldtonThrough(kGusgen, kSelbina) && !oldtonThrough(kOldton, 12) && !oldtonThrough(kOldton, 13),
+                  !oldtonThrough(kGusgen, kSelbina) && !oldtonThrough(kOldton, 12) && !oldtonThrough(kOldton, 13) &&
+                  !oldtonThrough(kOldton, kSelbina, 12) && !oldtonThrough(kOldton, kSelbina, 13),
               "R31: a road only to Oldton itself and what lies behind it (Newton Movalpolos, Mine Shaft #2716)");
     }
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
