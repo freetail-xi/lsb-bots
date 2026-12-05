@@ -13,7 +13,8 @@
 // - Party rest (PARTY_LOCAL_FIRST): a pull where any member fell under kHeavyHPP (a death counts as 0) has the
 //   party rest to full before the next one, for at most kRestCapMs.
 // - Wipe (PARTY_LOCAL_FIRST): kWipeDead or more members dead within kWipeWindowMs, with at most one of the party
-//   at camp left standing, marks the camp zone unsafe for that level and below for kUnsafeMs.
+//   at camp left standing, marks the camp zone unsafe for that level and below for kUnsafeMs. S415 R20: the process
+//   table, plus char vars on the party's bots (packMark/carriedLeft) so a head-out on another map process sees it.
 
 #include <algorithm>
 #include <cstdint>
@@ -27,6 +28,8 @@ namespace bots::pullcap
 inline constexpr int kFullParty = 6;
 inline constexpr int kBandOver  = 5; // the camp band's top above the party average
 inline constexpr int kShortNever = 3; // a short party never pulls above its present average + this
+// S415 R20: nothing pullable under the short cap for this long allows one more level (the notch).
+inline constexpr std::int64_t kShortDryMs = 2 * 60 * 1000;
 
 // Levels above the present average a party with `present` members at camp may pull; nullopt: not short (as before).
 // <= 3: the average (Easy Prey to Even Match by con); 4: +1; 5: +2. Never past kShortNever.
@@ -57,8 +60,11 @@ struct PullLevels
 };
 
 // level: levelOf() (highest; lowest with a real player). size: the party as before (with trusts). avgAll: the party's
-// average. present/presentAvg: members (and trusts) in the camp zone and alive, and their average level.
-inline auto pullLevels(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg) -> PullLevels
+// average. present/presentAvg: members (and trusts) at camp (alive, in the camp zone, within the gather range of the
+// camp: membersAtCamp's test), and their average level. notch (S415 R20): the short cap has left nothing pullable for
+// kShortDryMs, so it allows one level more (still never past kShortNever).
+inline auto pullLevels(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
+                       const bool notch = false) -> PullLevels
 {
     PullLevels out;
     out.present    = present;
@@ -83,7 +89,8 @@ inline auto pullLevels(const int level, const int size, const int avgAll, const 
     out.toughest = out.uncapped;
     if (over && presentAvg > 0)
     {
-        out.toughest    = std::min(out.toughest, presentAvg + *over - out.level);
+        const int capOver = notch ? std::min(*over + 1, kShortNever) : *over;
+        out.toughest    = std::min(out.toughest, presentAvg + capOver - out.level);
         out.shortCapped = true;
     }
     return out;
@@ -93,6 +100,12 @@ inline auto pullLevels(const int level, const int size, const int avgAll, const 
 inline auto maxPullLevel(const PullLevels& lv) -> int
 {
     return lv.level + lv.toughest;
+}
+
+// S415 R20: the short cap has refused every mob in reach since `since` (ms, 0: not dry): the notch is due.
+inline auto shortNotchDue(const std::int64_t since, const std::int64_t now) -> bool
+{
+    return since != 0 && now - since >= kShortDryMs;
 }
 
 // ---- Party rest ----
@@ -106,6 +119,13 @@ inline auto heavyPull(const std::vector<int>& lowPct) -> bool
 {
     const auto dead = std::ranges::count(lowPct, 0);
     return dead >= kHeavyDead || std::ranges::any_of(lowPct, [](const int p) { return p < kHeavyHPP; });
+}
+
+// S415 R20: the cap clock starts the first time the rest is actually judged (waitingOn gets past the dead and the weak),
+// not when the heavy pull ended. since: 0 when not started yet.
+inline auto restClock(const std::int64_t since, const std::int64_t now) -> std::int64_t
+{
+    return since == 0 ? now : since;
 }
 
 // The party rest is over: everyone present is full, or the cap has run out.
@@ -124,6 +144,31 @@ inline constexpr std::int64_t kUnsafeMs     = 30 * 60 * 1000;
 inline auto isWipe(const int involved, const int dead) -> bool
 {
     return dead >= kWipeDead && dead >= involved - 1;
+}
+
+// S415 R20: one check of the wipe watch, after the deaths were pruned. True: mark the camp now. Once per wipe: `wiped`
+// stays set until no recorded death is left in the window (the raised or homepointed dead stay recorded until then).
+inline auto wipeStep(bool& wiped, const int involved, const int dead) -> bool
+{
+    if (dead == 0)
+    {
+        wiped = false;
+        return false;
+    }
+    if (wiped || !isWipe(involved, dead))
+    {
+        return false;
+    }
+    wiped = true;
+    return true;
+}
+
+// S415 R20: the mark's level. partyAvg is the whole party's average (averageLevel, what startHeadOut asks with: a
+// member away from camp raises it); campAvg the average of those in the camp zone. The higher one, so the party that
+// wiped is always covered.
+inline auto wipeMarkLevel(const int partyAvg, const int campAvg) -> int
+{
+    return std::max(partyAvg, campAvg);
 }
 
 // Deaths by member id (ms when first seen dead); entries older than the window are dropped.
@@ -163,6 +208,27 @@ inline auto unsafeLeft(const std::vector<UnsafeCamp>& rows, const std::uint16_t 
         }
     }
     return left;
+}
+
+// ---- S415 R20: the mark carried on the party's characters (char vars), for a head-out on another map process ----
+// value: zone << 8 | level; until: unix seconds. Both char vars expire with the mark.
+
+inline auto packMark(const std::uint16_t zone, const int level) -> std::int32_t
+{
+    return (static_cast<std::int32_t>(zone) << 8) | std::clamp(level, 0, 255);
+}
+
+// Ms left on a carried mark for this zone and a party of `level`, 0 when none (or another zone, or expired).
+inline auto carriedLeft(const std::int32_t packed, const std::int64_t untilUnix, const std::uint16_t zone, const int level, const std::int64_t nowUnix)
+    -> std::int64_t
+{
+    if (packed <= 0 || untilUnix <= nowUnix)
+    {
+        return 0;
+    }
+    const auto markZone  = static_cast<std::uint16_t>(packed >> 8);
+    const int  markLevel = packed & 0xFF;
+    return markZone == zone && level <= markLevel ? (untilUnix - nowUnix) * 1000 : 0;
 }
 
 } // namespace bots::pullcap

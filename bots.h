@@ -4218,8 +4218,9 @@ auto gatherPartySize(const CCharEntity* PChar) -> int;
 void watchPull(CCharEntity* PChar); // every tick: what the pull under way is taking out of the party
 // S415 R19 (PARTY_LOCAL_FIRST): the party rests to full after a heavy pull (rest() kneels this member), and a wiped
 // camp zone is unsafe for that level and below for 30 min (ms left, 0 when none). Both false / 0 with the switch off.
+// S415 R20: the mark is this process's table and the one PLeader carries (char vars set at the wipe; another process).
 auto partyRestAsked(const CCharEntity* PChar) -> bool;
-auto campUnsafeFor(xi::ZoneId zone, int level, timer::time_point tick) -> std::int64_t;
+auto campUnsafeFor(const CCharEntity* PLeader, xi::ZoneId zone, int level, timer::time_point tick) -> std::int64_t;
 auto pullStatus(const CCharEntity* PChar) -> std::string;
 auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>; // the note to answer with, when the line says what to pull
 auto pullChoiceText(const CCharEntity* PChar) -> std::string; // "Pulling only Siege Bat." or ""

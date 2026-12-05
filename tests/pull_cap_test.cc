@@ -138,6 +138,92 @@ auto main() -> int
         check(rows.size() == 1 && rows.front().zone == kWSaru, "unsafe: expired rows are pruned on mark");
     }
 
+    // ---- S415 R20 ----
+    // 1: a wipe is marked once; raised/homepointed dead stay recorded, so `wiped` holds until the window is empty.
+    {
+        bool wiped = false;
+        check(wipeStep(wiped, 4, 3), "R20 wipe: three of four dead marks");
+        check(!wipeStep(wiped, 4, 3), "R20 wipe: the next tick (dead raised, deaths still recorded) does not mark again");
+        int marks = 0;
+        for (int t = 0; t < 1000; ++t)
+        {
+            marks += wipeStep(wiped, 4, 3) ? 1 : 0;
+        }
+        check(marks == 0 && wiped, "R20 wipe: no re-mark while a recorded death is in the window");
+        check(!wipeStep(wiped, 4, 0) && !wiped, "R20 wipe: cleared once no recorded death is left");
+        check(wipeStep(wiped, 4, 3), "R20 wipe: a new wipe after that marks again");
+        bool fresh = false;
+        check(!wipeStep(fresh, 6, 4) && !fresh, "R20 wipe: no wipe, not marked");
+        std::map<std::uint32_t, std::int64_t> deaths{ { 1, 0 }, { 2, 0 }, { 3, 0 } };
+        pruneDeaths(deaths, kWipeWindowMs);
+        check(deaths.size() == 3, "R20 wipe: deaths kept for the full window");
+        pruneDeaths(deaths, kWipeWindowMs + 1);
+        check(deaths.empty(), "R20 wipe: then dropped");
+    }
+    // 2: the rest cap clock starts when the rest is first judged, not at the pull's end.
+    {
+        const std::int64_t pullEnd = 10 * kMin;
+        const std::int64_t judged  = pullEnd + 6 * kMin; // dead, raised, weak for 6 min
+        const auto         since   = restClock(0, judged);
+        check(since == judged, "R20 rest: the clock starts at the first judgment");
+        check(restClock(since, judged + kMin) == since, "R20 rest: and keeps its start");
+        check(!restOver(false, since, judged), "R20 rest: not over at once after 6 min dead/weak");
+        check(!restOver(false, since, judged + kRestCapMs - 1) && restOver(false, since, judged + kRestCapMs), "R20 rest: 5 min from the first judgment");
+    }
+    // 3: the mark covers the party's head-out average.
+    {
+        // Five lv11 at Valkurm and one lv17 elsewhere: camp avg 11, party avg (55+17)/6 rounded = 12.
+        const int partyAvg = (55 + 17 + 3) / 6;
+        check(partyAvg == 12, "R20 mark: the evidence party averages 12");
+        const int level = wipeMarkLevel(partyAvg, 11);
+        check(level == 12, "R20 mark: marked at the higher of party and camp average");
+        std::vector<UnsafeCamp> rows;
+        markUnsafe(rows, kValkurm, level, 0);
+        check(unsafeLeft(rows, kValkurm, partyAvg, kMin) > 0, "R20 mark: the head-out average is covered");
+        check(wipeMarkLevel(10, 11) == 11, "R20 mark: camp average when higher");
+    }
+    // 4: the carried mark (char vars).
+    {
+        const auto packed = packMark(kValkurm, 12);
+        const std::int64_t now = 1'800'000'000;
+        check(carriedLeft(packed, now + 1800, kValkurm, 12, now) == kUnsafeMs, "R20 carried: 30 min for that level");
+        check(carriedLeft(packed, now + 1800, kValkurm, 9, now) > 0, "R20 carried: and below");
+        check(carriedLeft(packed, now + 1800, kValkurm, 13, now) == 0, "R20 carried: not above");
+        check(carriedLeft(packed, now + 1800, kWSaru, 12, now) == 0, "R20 carried: other zones are not marked");
+        check(carriedLeft(packed, now, kValkurm, 12, now) == 0, "R20 carried: expired");
+        check(carriedLeft(0, now + 1800, kValkurm, 12, now) == 0, "R20 carried: no mark");
+        check(packMark(291, 75) > 0 && carriedLeft(packMark(291, 75), now + 60, 291, 75, now) == kMin, "R20 carried: a high zone id packs");
+    }
+    // 5: the notch after 2 minutes dry under the short cap.
+    {
+        check(!shortNotchDue(0, 10 * kMin), "R20 notch: no clock, no notch");
+        check(!shortNotchDue(kMin, kMin + kShortDryMs - 1) && shortNotchDue(kMin, kMin + kShortDryMs), "R20 notch: due after 2 min");
+        // Three present at a boxed Valkurm spot, avg 11: lv12-16 targets. Cap: lv11; notch: lv12.
+        const auto capped  = pullLevels(11, 6, 11, true, 3, 11);
+        const auto notched = pullLevels(11, 6, 11, true, 3, 11, true);
+        check(maxPullLevel(capped) == 11 && maxPullLevel(notched) == 12, "R20 notch: three present, avg 11: lv11 -> lv12");
+        check(notched.shortCapped, "R20 notch: still the short cap");
+        check(maxPullLevel(pullLevels(11, 6, 11, true, 4, 11, true)) == 13, "R20 notch: four present: avg + 2");
+        check(maxPullLevel(pullLevels(11, 6, 11, true, 5, 11, true)) == 14, "R20 notch: five present: avg + 3 (kShortNever)");
+        check(maxPullLevel(pullLevels(13, 6, 11, true, 6, 11, true)) == maxPullLevel(pullLevels(13, 6, 11, true, 6, 11)), "R20 notch: no effect when not short");
+        check(maxPullLevel(pullLevels(11, 6, 11, false, 3, 11, true)) == maxPullLevel(pullLevels(11, 6, 11, false, 3, 11)), "R20 notch: no effect with the switch off");
+        for (int p = 1; p < kFullParty; ++p)
+        {
+            const auto lv = pullLevels(11, 6, 11, true, p, 11, true);
+            check(maxPullLevel(lv) <= 11 + kShortNever, "R20 notch: never past average + 3");
+        }
+    }
+    // 6: present at camp (the count passed in) decides the cap: 6 in the party, 4 at camp.
+    {
+        const auto lv = pullLevels(16, 6, 11, true, 4, 11);
+        check(lv.shortCapped && maxPullLevel(lv) == 12, "R20 present: four at camp of six: avg + 1");
+    }
+    // 7: switch off, an unskewed party with one member at avg + 2 (the camp band, as intended).
+    {
+        const auto lv = pullLevels(12, 6, 10, false, 6, 10);
+        check(maxPullLevel(lv) == 15, "R20 band: lv10x5 + lv12, switch off: max lv15 (was 17)");
+    }
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

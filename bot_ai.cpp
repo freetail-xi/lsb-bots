@@ -4059,6 +4059,27 @@ constexpr auto   kSeenFor   = std::chrono::minutes(5);
 constexpr float  kCluster   = 40.0f; // campBlocked's distance: mobs this close are one spot
 constexpr int    kRemoteHopWeight = 40; // zone-line hops, added to the level-fit cost. Local camps pay none of it.
 
+// S415 R20 (PARTY_LOCAL_FIRST): a head-out's camp pickers leave out every zone marked unsafe after a wipe for this
+// party (campUnsafeFor), so the next fitting camp is chosen instead of the marked one being dropped afterwards.
+struct CampAvoid
+{
+    const CCharEntity*             leader{};
+    int                            level{};
+    timer::time_point              tick{};
+    std::map<uint16, std::int64_t> skipped; // zone -> ms left on its mark, for the head-out's line
+
+    auto avoids(const xi::ZoneId zone) -> bool
+    {
+        const auto left = campUnsafeFor(leader, zone, level, tick);
+        if (left <= 0)
+        {
+            return false;
+        }
+        skipped[static_cast<uint16>(zone)] = left;
+        return true;
+    }
+};
+
 struct TablePin
 {
     Place  place{};
@@ -4721,7 +4742,8 @@ auto leavingMeetTown(const CCharEntity* PLeader) -> bool;
 // why (optional): PARTY_GATHER's reason for the camp returned, from the remote list. With the switch
 // on and the party leaving its meet town, a present-day remote camp beats a [S] one; only [S] fits:
 // it stays. Off: the ranking is 54082621's and why is Off.
-auto bestRemoteCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex, PastCampWhy* why = nullptr) -> std::optional<RemoteCamp>
+auto bestRemoteCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex, PastCampWhy* why = nullptr, CampAvoid* avoid = nullptr)
+    -> std::optional<RemoteCamp>
 {
     tickprof::Span camp(tickprof::Part::Camp);
     if (!splitMode() || PLeader == nullptr || PLeader->loc.zone == nullptr)
@@ -4748,7 +4770,7 @@ auto bestRemoteCamp(CCharEntity* PLeader, const int level, const uint16 exceptIn
             continue;
         }
         const auto zone = static_cast<xi::ZoneId>(row.zone);
-        if (zoneLocal(zone))
+        if (zoneLocal(zone) || (avoid != nullptr && avoid->avoids(zone)))
         {
             continue;
         }
@@ -4871,14 +4893,15 @@ auto preferPresentCamps(const CCharEntity* PLeader, std::vector<T>& rows, ZoneOf
     return preferPresentRows(on, on && leavingMeetTown(PLeader), rows, [&](const T& row) { return pastZone(zoneOf(row)); });
 }
 
-auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Place>
+auto pickPartyCamp(CCharEntity* PLeader, const uint8 level, CampAvoid* avoid = nullptr) -> std::optional<Place>
 {
     tickprof::Span camp(tickprof::Part::Camp);
     std::vector<Place> open;
     // Loaded camps. A zone on another map is not in findCamps. bestRemoteCamp ranks those by hops and level fit.
     for (const auto& camp : findCamps(level))
     {
-        if (zoneLocal(camp.zone) && partyCampZone(static_cast<uint16>(camp.zone)) && !campBlocked(camp.zone, camp.pos, PLeader->id))
+        if (zoneLocal(camp.zone) && partyCampZone(static_cast<uint16>(camp.zone)) && !campBlocked(camp.zone, camp.pos, PLeader->id) &&
+            (avoid == nullptr || !avoid->avoids(camp.zone)))
         {
             open.push_back(camp);
         }
@@ -4891,7 +4914,7 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level) -> std::optional<Pla
     if (open.empty() || (splitMode() && !localRowCovers(open, partyLevel)))
     {
         // PARTY_GATHER: the remote pick prefers a present-day camp too, and names its own reason.
-        if (const auto remote = bestRemoteCamp(PLeader, partyLevel, kNoTable, &why))
+        if (const auto remote = bestRemoteCamp(PLeader, partyLevel, kNoTable, &why, avoid))
         {
             return remote->place;
         }
@@ -5490,7 +5513,7 @@ auto pickLivePartySpot(CCharEntity* PChar, const uint16 row, const uint32 except
 
 // lo <= L <= hi, this process's zone, at least one target alive at L+1..L+5. Fewest other parties, then a middle a
 // little above L, then a neighbour of where the party is. One of the two best, so overlapping camps both get used.
-auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex) -> std::optional<TablePin>
+auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex, CampAvoid* avoid = nullptr) -> std::optional<TablePin>
 {
     tickprof::Span       camp(tickprof::Part::Camp);
     std::set<xi::ZoneId> managed;
@@ -5518,7 +5541,7 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
         }
         const auto& row = camps::kCamps[index];
         if (!campRowSeen(row) || level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi) || afterEra(row.zone) || !partyCampZone(row.zone) ||
-            !zoneLocal(row.zone, managed))
+            !zoneLocal(row.zone, managed) || (avoid != nullptr && avoid->avoids(static_cast<xi::ZoneId>(row.zone))))
         {
             continue;
         }
@@ -5600,7 +5623,7 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
     }
     // Not in the list above: the zone is not loaded here. Used when no local row still covers the level.
     auto       remoteWhy = PastCampWhy::Off;
-    const auto remote    = splitMode() ? bestRemoteCamp(PLeader, level, exceptIndex, &remoteWhy) : std::nullopt;
+    const auto remote    = splitMode() ? bestRemoteCamp(PLeader, level, exceptIndex, &remoteWhy, avoid) : std::nullopt;
     const auto remotePin = [&]() -> std::optional<TablePin>
     {
         if (!remote)
@@ -6360,6 +6383,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     // Only a pick made below names a camp-choice reason. A stored pin or a farm place has none.
     lastPastCampWhy() = PastCampWhy::Off;
     const bool farmParty = bot.egFarm || (rec != nullptr && rec->farm);
+    CampAvoid  avoid{ PChar, average, tick, {} };
     if (farmParty)
     {
         camp = egPlace(PChar, tick);
@@ -6370,27 +6394,15 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     }
     else if (campTableOn())
     {
-        if (auto* stay = stayOf(PChar->id); stay != nullptr && stay->go && stay->pin)
+        if (auto* stay = stayOf(PChar->id); stay != nullptr && stay->go && stay->pin && !avoid.avoids(stay->pin->place.zone))
         {
             table      = stay->pin;
             storedPin  = true;
         }
         else
         {
-            table = pickTableCamp(PChar, average, kNoTable);
-        }
-        // S415 R19 (PARTY_LOCAL_FIRST): a camp zone this level wiped in within 30 min is skipped once for the next row.
-        if (table && campUnsafeFor(table->place.zone, average, tick) > 0)
-        {
-            ShowInfoFmt("bots: {}'s party skips camp in zone {} (unsafe after a wipe, {} min left, avg {})", PChar->getName(),
-                        static_cast<uint16>(table->place.zone), (campUnsafeFor(table->place.zone, average, tick) + 59999) / 60000, average);
-            const auto unsafeIndex = table->index;
-            storedPin              = false;
-            table                  = pickTableCamp(PChar, average, unsafeIndex);
-            if (table && campUnsafeFor(table->place.zone, average, tick) > 0)
-            {
-                table.reset();
-            }
+            // S415 R20 (PARTY_LOCAL_FIRST): every zone this party wiped in within 30 min is left out of the pick.
+            table = pickTableCamp(PChar, average, kNoTable, &avoid);
         }
         if (table)
         {
@@ -6399,13 +6411,12 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     }
     if (!camp)
     {
-        camp = pickPartyCamp(PChar, level);
-        if (camp && !farmParty && campUnsafeFor(camp->zone, average, tick) > 0)
-        {
-            ShowInfoFmt("bots: {}'s party skips camp in zone {} (unsafe after a wipe, {} min left, avg {})", PChar->getName(),
-                        static_cast<uint16>(camp->zone), (campUnsafeFor(camp->zone, average, tick) + 59999) / 60000, average);
-            camp.reset();
-        }
+        camp = pickPartyCamp(PChar, level, farmParty ? nullptr : &avoid);
+    }
+    for (const auto& [zone, left] : avoid.skipped)
+    {
+        ShowInfoFmt("bots: {}'s party skips camp in zone {} (unsafe after a wipe, {} min left, avg {})", PChar->getName(), zone, (left + 59999) / 60000,
+                    average);
     }
     if (!camp)
     {

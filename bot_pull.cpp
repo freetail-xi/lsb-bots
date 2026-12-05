@@ -19,6 +19,7 @@
 #include "bot_party_gather.h"
 #include "bot_pull_cap.h"
 
+#include "common/earth_time.h"
 #include "common/logging.h"
 #include "common/settings.h"
 
@@ -121,7 +122,9 @@ struct Pull
     // S415 R19 (PARTY_LOCAL_FIRST).
     bool                                 shortSkipSaid{}; // "skips X: party short" said since the last pull went out
     bool                                 restFull{};      // a heavy pull: the party rests to full before the next
-    timer::time_point                    restSince{};
+    std::int64_t                         restSinceMs{};   // R20: set when waitingOn first judges the rest (0: not yet)
+    std::int64_t                         shortDrySince{}; // R20: ms the short cap first left nothing pullable (0: not dry)
+    int                                  shortNotch{};    // R20: present count the notch (one level more) was given for, 0 off
     std::map<uint32, std::int64_t>       deaths;          // members seen dead at camp, ms (partyLocalMs), kWipeWindowMs
     bool                                 wiped{};         // this wipe is marked; cleared once nobody at camp is dead
 };
@@ -144,6 +147,13 @@ struct GatherClock
 constexpr auto kGatherClockStale = std::chrono::minutes(30);
 std::map<uint32, GatherClock> gatherClocks;
 
+// Alive, in the camp zone, within kGatherRange of the camp: membersAtCamp's test (and pullLevels' present, S415 R20).
+auto standsAtCamp(const CBattleEntity* PMember, const xi::ZoneId zone, const position_t& camp) -> bool
+{
+    return PMember != nullptr && !PMember->isDead() && PMember->loc.zone != nullptr && PMember->getZone() == zone &&
+           distance(PMember->loc.p, camp) <= kGatherRange;
+}
+
 // Members of this party standing in the camp zone within kGatherRange of the camp, alive. The leader counts.
 auto membersAtCamp(const CCharEntity* PChar, const xi::ZoneId zone, const position_t& camp) -> int
 {
@@ -151,19 +161,7 @@ auto membersAtCamp(const CCharEntity* PChar, const xi::ZoneId zone, const positi
     {
         return 1;
     }
-    int n = 0;
-    for (const auto* PMember : PChar->PParty->members)
-    {
-        if (PMember == nullptr || PMember->isDead() || PMember->loc.zone == nullptr || PMember->getZone() != zone)
-        {
-            continue;
-        }
-        if (distance(PMember->loc.p, camp) <= kGatherRange)
-        {
-            ++n;
-        }
-    }
-    return n;
+    return static_cast<int>(std::ranges::count_if(PChar->PParty->members, [&](const CBattleEntity* PMember) { return standsAtCamp(PMember, zone, camp); }));
 }
 
 // Leaders camping in each zone. Rebuilt when a camp is set, moved, or dropped.
@@ -502,8 +500,8 @@ void endSample(CCharEntity* PChar, Pull& pull)
         // S415 R19 (PARTY_LOCAL_FIRST): a pull that put someone under 25% (or two down) has the party rest to full.
         if (partyLocalFirstOn() && !pull.restFull && pullcap::heavyPull(lowPct))
         {
-            pull.restFull  = true;
-            pull.restSince = timer::now();
+            pull.restFull    = true;
+            pull.restSinceMs = 0; // S415 R20: the cap clock starts when waitingOn first judges the rest
             const auto* PLead = leaderOfParty(PChar);
             ShowInfoFmt("bots: {}'s party rests to full before the next pull ({})", PLead != nullptr ? PLead->getName() : PChar->getName(),
                         fmt::join(hurt, ", "));
@@ -599,6 +597,12 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
 
     // S415 R19 (PARTY_LOCAL_FIRST): after a heavy pull everyone here rests to full (partyRestAsked kneels them), at
     // most pullcap::kRestCapMs. A mage with nothing to cast is full on HP, as rest() stands it.
+    // S415 R20: the switch turned off mid-rest ends it (partyRestAsked no longer kneels anyone).
+    if (pull.restFull && !partyLocalFirstOn())
+    {
+        pull.restFull    = false;
+        pull.restSinceMs = 0;
+    }
     if (pull.restFull)
     {
         const bool allFull = std::ranges::all_of(party,
@@ -608,13 +612,16 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
                                                      const bool  spellless = PBot != nullptr && spelllessMelee(PBot);
                                                      return m.who->GetHPP() >= 100 && (spellless || m.who->GetMaxMP() == 0 || m.who->GetMPP() >= 100);
                                                  });
-        const auto since = partyLocalMs(pull.restSince);
+        // S415 R20: the 5-minute cap runs from here, not from the pull's end (time dead or weak is not rest time).
         const auto now   = partyLocalMs(tick);
+        pull.restSinceMs = pullcap::restClock(pull.restSinceMs, now);
+        const auto since = pull.restSinceMs;
         if (!pullcap::restOver(allFull, since, now))
         {
             return { "rest full", "Resting up to full after that one before pulling again." };
         }
         pull.restFull     = false;
+        pull.restSinceMs  = 0;
         const auto* PLead = leaderOfParty(PChar);
         ShowInfoFmt("bots: {}'s party {} after {} s", PLead != nullptr ? PLead->getName() : PChar->getName(),
                     allFull ? "is rested to full" : "stops the party rest (cap)", (now - since) / 1000);
@@ -703,6 +710,22 @@ auto asked(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
 {
     const auto* choice = choiceFor(PChar);
     return choice != nullptr && std::ranges::contains(choice->only, prettyName(PMob->getName()));
+}
+
+// The party's average level, rounded: bot_ai.cpp's averageLevel (what startHeadOut and the camp table ask with).
+auto partyAverage(const CCharEntity* PChar) -> int
+{
+    if (PChar->PParty == nullptr || PChar->PParty->members.empty())
+    {
+        return static_cast<int>(PChar->GetMLevel());
+    }
+    int sum = 0;
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        sum += static_cast<int>(PMember->GetMLevel());
+    }
+    const auto count = static_cast<int>(PChar->PParty->members.size());
+    return (sum + count / 2) / count;
 }
 
 // Highest level in the party. With a real player in it, the lowest instead, so a level 1 player is not offered the bots' prey.
@@ -802,34 +825,37 @@ auto toughestGap(const CCharEntity* PChar) -> int
 // S415 R19: the level a pull is measured from and the toughest gap, for pickTarget, pullBlocker and noTargetReason.
 // Any party: never above its average + 5 (the camp band; see bot_pull_cap.h). PARTY_LOCAL_FIRST: sized and capped by
 // the members present (alive, in the puller's zone).
-auto pullLevels(const CCharEntity* PChar) -> pullcap::PullLevels
+// S415 R20: present = members and trusts standing at camp (standsAtCamp: alive, camp zone, within the gather range of
+// `camp`), not everyone in the zone. notch: the short cap's one level more (Pull::shortNotch).
+auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_t& camp, const bool notch = false) -> pullcap::PullLevels
 {
-    const int level = levelOf(PChar);
     if (PChar->PParty == nullptr)
     {
-        return pullcap::pullLevels(level, 1, level, false, 1, level);
+        const int own = static_cast<int>(PChar->GetMLevel()); // levelOf reads the party
+        return pullcap::pullLevels(own, 1, own, false, 1, own);
     }
+    const int  level   = levelOf(PChar);
     const auto members = withTrusts(PChar);
-    int        sum     = 0;
-    int        n       = 0;
-    for (const auto* PMember : PChar->PParty->members)
-    {
-        sum += static_cast<int>(PMember->GetMLevel());
-        ++n;
-    }
-    const int avgAll  = n > 0 ? (sum + n / 2) / n : level;
-    int       present = 0;
-    int       presSum = 0;
+    const int  avgAll  = partyAverage(PChar);
+    int        present = 0;
+    int        presSum = 0;
     for (const auto* PMember : members)
     {
-        if (PMember != nullptr && !PMember->isDead() && PMember->loc.zone != nullptr && PMember->getZone() == PChar->getZone())
+        if (standsAtCamp(PMember, zone, camp))
         {
             ++present;
             presSum += static_cast<int>(PMember->GetMLevel());
         }
     }
     const int presentAvg = present > 0 ? (presSum + present / 2) / present : 0;
-    return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg);
+    return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, notch);
+}
+
+// The camp's levels for this pull (or the puller's zone and `camp` with none).
+auto pullLevels(const CCharEntity* PChar, const Pull* pull, const position_t& camp) -> pullcap::PullLevels
+{
+    const auto zone = pull != nullptr ? pull->zone : (PChar->loc.zone != nullptr ? PChar->getZone() : xi::ZoneId{});
+    return pullLevels(PChar, zone, camp, pull != nullptr && pull->shortNotch > 0);
 }
 
 // Another party's puller is already on this monster: its Pull still holds that target (outbound or bringing it back).
@@ -876,7 +902,7 @@ struct ShortSkip
 auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point tick, ShortSkip* skipped = nullptr) -> CMobEntity*
 {
     const auto& camp  = pull.camp;
-    const auto  lv    = pullLevels(PChar); // party size and level; fixed for the call, so not rebuilt per candidate
+    const auto  lv    = pullLevels(PChar, &pull, camp); // party size and level; fixed for the call, so not rebuilt per candidate
     const int   level = lv.level;
     const float link2    = kLinkRadius * kLinkRadius;
     const int   toughest = lv.toughest;
@@ -1736,7 +1762,7 @@ auto pullBlocker(CCharEntity* PPuller) -> std::string
 
     const auto* pull     = pullFor(PPuller);
     const auto  camp     = pull != nullptr ? pull->camp : PLeader->loc.p;
-    const auto  lv       = pullLevels(PPuller);
+    const auto  lv       = pullLevels(PPuller, pull, camp);
     const int   level    = lv.level;
     const int   toughest = lv.toughest;
     const auto* choice   = choiceFor(PPuller);
@@ -1976,6 +2002,10 @@ auto beingPulled(const CCharEntity* PChar, const CBattleEntity* PMob) -> bool
 namespace
 {
 
+// S415 R20: the wipe mark carried on a bot (see campUnsafeFor).
+const std::string kWipeMarkVar  = "bot-wipe-mark";
+const std::string kWipeUntilVar = "bot-wipe-until";
+
 // S415 R19 (PARTY_LOCAL_FIRST): deaths at camp in the last 3 minutes; a wipe marks the camp zone unsafe for the
 // party's level for 30 minutes (startHeadOut asks campUnsafeFor).
 void watchWipe(CCharEntity* PChar, Pull& pull)
@@ -1984,10 +2014,9 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
     {
         return;
     }
-    const auto      now     = partyLocalMs(timer::now());
+    const auto       now = partyLocalMs(timer::now());
     std::set<uint32> atCamp;
-    int              deadNow = 0;
-    int              sum     = 0;
+    int              sum = 0;
     for (const auto* PMember : withTrusts(PChar))
     {
         if (PMember == nullptr || PMember->loc.zone == nullptr || PMember->getZone() != pull.zone)
@@ -1998,36 +2027,44 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
         sum += static_cast<int>(PMember->GetMLevel());
         if (PMember->isDead())
         {
-            ++deadNow;
             pull.deaths.try_emplace(PMember->id, now);
         }
     }
     pullcap::pruneDeaths(pull.deaths, now);
-    if (deadNow == 0)
-    {
-        pull.wiped = false;
-    }
-    if (pull.wiped)
-    {
-        return;
-    }
     std::set<uint32> involved = atCamp;
     for (const auto& [id, at] : pull.deaths)
     {
         involved.insert(id);
     }
     const int dead = static_cast<int>(pull.deaths.size());
-    if (!pullcap::isWipe(static_cast<int>(involved.size()), dead))
+    // S415 R20: marked and logged once per wipe; `wiped` clears only when no recorded death is left in the window.
+    if (!pullcap::wipeStep(pull.wiped, static_cast<int>(involved.size()), dead))
     {
         return;
     }
-    pull.wiped       = true;
-    const int level  = atCamp.empty() ? static_cast<int>(PChar->GetMLevel()) : (sum + static_cast<int>(atCamp.size()) / 2) / static_cast<int>(atCamp.size());
-    const auto zone  = static_cast<uint16>(pull.zone);
+    // S415 R20: the higher of the whole party's average (what startHeadOut asks with) and the camp zone's average.
+    const int  campAvg = atCamp.empty() ? static_cast<int>(PChar->GetMLevel()) : (sum + static_cast<int>(atCamp.size()) / 2) / static_cast<int>(atCamp.size());
+    const int  level   = pullcap::wipeMarkLevel(partyAverage(PChar), campAvg);
+    const auto zone    = static_cast<uint16>(pull.zone);
     pullcap::markUnsafe(pullcap::unsafeCamps(), zone, level, now);
+    // S415 R20: carried on the party's bots too (char vars, kept in the database), so a head-out on another map
+    // process (split mode: the dead homepoint to a town another process runs) sees the mark.
+    const auto untilUnix = static_cast<std::int64_t>(earth_time::timestamp()) + pullcap::kUnsafeMs / 1000;
+    int        carried   = 0;
+    for (auto* PMember : PChar->PParty->members)
+    {
+        auto* PBot = dynamic_cast<CCharEntity*>(PMember);
+        if (PBot != nullptr && isPoolChar(PBot->id))
+        {
+            PBot->setCharVar(kWipeMarkVar, pullcap::packMark(zone, level), static_cast<uint32>(untilUnix));
+            PBot->setCharVar(kWipeUntilVar, static_cast<int32>(untilUnix), static_cast<uint32>(untilUnix));
+            ++carried;
+        }
+    }
     const auto* PLead = leaderOfParty(PChar);
-    ShowInfoFmt("bots: {}'s party wiped at camp in zone {} ({} of {} dead in 3 min, avg {}): camp unsafe for level {} and below for 30 min",
-                PLead != nullptr ? PLead->getName() : PChar->getName(), zone, dead, involved.size(), level, level);
+    ShowInfoFmt("bots: {}'s party wiped at camp in zone {} ({} of {} dead in 3 min, avg {}, here {}): camp unsafe for level {} and below for 30 min "
+                "(this process, and carried by {} bots for other processes)",
+                PLead != nullptr ? PLead->getName() : PChar->getName(), zone, dead, involved.size(), partyAverage(PChar), campAvg, level, carried);
 }
 
 } // namespace
@@ -2081,13 +2118,24 @@ auto partyRestAsked(const CCharEntity* PChar) -> bool
     return pull != nullptr && pull->restFull && pull->zone == PChar->getZone();
 }
 
-auto campUnsafeFor(const xi::ZoneId zone, const int level, const timer::time_point tick) -> std::int64_t
+auto campUnsafeFor(const CCharEntity* PLeader, const xi::ZoneId zone, const int level, const timer::time_point tick) -> std::int64_t
 {
     if (!partyLocalFirstOn())
     {
         return 0;
     }
-    return pullcap::unsafeLeft(pullcap::unsafeCamps(), static_cast<uint16>(zone), level, partyLocalMs(tick));
+    auto left = pullcap::unsafeLeft(pullcap::unsafeCamps(), static_cast<uint16>(zone), level, partyLocalMs(tick));
+    // S415 R20: the mark the leader carries from a wipe on another map process (or from before a zone change).
+    if (PLeader != nullptr)
+    {
+        const auto packed = PLeader->getCharVar(kWipeMarkVar);
+        if (packed > 0)
+        {
+            left = std::max(left, pullcap::carriedLeft(packed, PLeader->getCharVar(kWipeUntilVar), static_cast<uint16>(zone), level,
+                                                       static_cast<std::int64_t>(earth_time::timestamp())));
+        }
+    }
+    return left;
 }
 
 namespace
@@ -2101,7 +2149,7 @@ auto noTargetReason(CCharEntity* PChar, const position_t& camp) -> std::string
         return "no mob in range";
     }
 
-    const auto  lv     = pullLevels(PChar);
+    const auto  lv     = pullLevels(PChar, pullFor(PChar), camp);
     const int   level  = lv.level;
     const int   tough  = lv.toughest;
     const auto* choice = choiceFor(PChar);
@@ -2290,9 +2338,41 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             {
                 // S415 R19 (PARTY_LOCAL_FIRST): once per pull, the nearest mob the short-party cap kept it off.
                 pull->shortSkipSaid = true;
-                const auto lv       = pullLevels(PChar);
+                const auto lv       = pullLevels(PChar, pull, camp);
                 ShowInfoFmt("bots: {} skips {} lv{}: party short ({} here, avg {}, pulls up to lv{})", PChar->getName(), skipped.mob->getName(),
                             static_cast<int>(skipped.mob->GetMLevel()), lv.present, lv.presentAvg, pullcap::maxPullLevel(lv));
+            }
+            // S415 R20 (PARTY_LOCAL_FIRST): the short cap has left nothing pullable but kept the puller off a mob for
+            // 2 minutes: one level more (the notch) until the number at camp changes or the cap no longer applies.
+            {
+                const auto lv  = pullLevels(PChar, pull, camp);
+                const auto now = partyLocalMs(tick);
+                if (!lv.shortCapped || (pull->shortNotch > 0 && pull->shortNotch != lv.present))
+                {
+                    pull->shortNotch = 0;
+                }
+                if (PMob != nullptr || skipped.mob == nullptr || !lv.shortCapped)
+                {
+                    pull->shortDrySince = 0;
+                }
+                else if (pull->shortNotch == 0)
+                {
+                    if (pull->shortDrySince == 0)
+                    {
+                        pull->shortDrySince = now;
+                    }
+                    else if (pullcap::shortNotchDue(pull->shortDrySince, now))
+                    {
+                        pull->shortNotch    = lv.present;
+                        pull->shortDrySince = 0;
+                        const auto notched  = pullLevels(PChar, pull, camp);
+                        const auto* PLead   = leaderOfParty(PChar);
+                        ShowInfoFmt("bots: {}'s party short ({} here, avg {}): nothing pullable under the cap for 2 min, pulls up to lv{} (was lv{})",
+                                    PLead != nullptr ? PLead->getName() : PChar->getName(), lv.present, lv.presentAvg, pullcap::maxPullLevel(notched),
+                                    pullcap::maxPullLevel(lv));
+                        PMob = pickTarget(PChar, *pull, tick);
+                    }
+                }
             }
             if (PMob == nullptr && pull->force)
             {
@@ -2373,7 +2453,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             pull->shortSkipSaid = false;
             if (pull->force)
             {
-                pull->restFull = false; // "pull anyway" ends a party rest
+                pull->restFull    = false; // "pull anyway" ends a party rest
+                pull->restSinceMs = 0;
             }
             ShowInfoFmt("bots: {} is going for {} (level {}, {:.0f} yalms from camp, back in ~{:.0f}s{})", PChar->getName(), PMob->getName(), PMob->GetMLevel(),
                         distance(camp, PMob->loc.p), pull->expected * pull->pace, pull->force ? ", told to pull anyway" : "");
