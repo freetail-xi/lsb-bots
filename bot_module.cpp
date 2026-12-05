@@ -1451,18 +1451,29 @@ class BotModule : public CPPModule
                         // and the far route cache (plans that needed no search).
                         if (share.farRun > 0 || share.farWaiting > 0 || share.farCacheHits + share.farCacheMisses + share.farCacheStores > 0)
                         {
-                            ShowInfoFmt("bots: far routes: searches {} (extra {}, behind head {}, window {}), cache hits {}, misses {}, refused {}, "
-                                        "stored {}, entries {}",
-                                        share.farRun, share.farExtra, share.farBehind, share.farWindow, share.farCacheHits, share.farCacheMisses,
-                                        share.farCacheRefused, share.farCacheStores, share.farCacheSize);
+                            // S415 R11: head held (window asks held for a long-waiting head), the longest head wait
+                            // before its grant, and cache entries evicted to make room.
+                            ShowInfoFmt("bots: far routes: searches {} (extra {}, behind head {}, window {}, head held {}, head wait max {} ms), "
+                                        "cache hits {}, misses {}, refused {}, stored {}, evicted {}, entries {}",
+                                        share.farRun, share.farExtra, share.farBehind, share.farWindow, share.farHeld, share.farHeadWaitMs,
+                                        share.farCacheHits, share.farCacheMisses, share.farCacheRefused, share.farCacheStores, share.farCacheEvicted,
+                                        share.farCacheSize);
                         }
                     }
                     // S415 R10: settle's floor searches (bot_ground.h floorBisect): rays cast per search (13 before R10)
                     // and how often the bot's own height bracketed the floor.
-                    if (const auto ground = std::exchange(bots::ground::gMinute, {}); ground.searches > 0)
+                    // S415 R11: with PATH_GUARD on settle runs groundNearest (bot_ground.h nearestFloor): its point
+                    // queries per search (4 before R11) go on the same line.
+                    if (const auto ground = std::exchange(bots::ground::gMinute, {}); ground.searches > 0 || ground.nearSearches > 0)
                     {
-                        ShowInfoFmt("bots: settle: {} floor searches, {} rays ({:.1f} per search, 13 before R10), guess held {}",
-                                    ground.searches, ground.rays, static_cast<double>(ground.rays) / static_cast<double>(ground.searches), ground.held);
+                        const auto per = [](const std::int64_t n, const std::int64_t of)
+                        {
+                            return of > 0 ? static_cast<double>(n) / static_cast<double>(of) : 0.0;
+                        };
+                        ShowInfoFmt("bots: settle: {} floor searches, {} rays ({:.1f} per search, 13 before R10), guess held {}; "
+                                    "nearest {} searches, {} queries ({:.2f} per search, 4 before R11)",
+                                    ground.searches, ground.rays, per(ground.rays, ground.searches), ground.held, ground.nearSearches,
+                                    ground.nearQueries, per(ground.nearQueries, ground.nearSearches));
                     }
                     bots::reportPrepareRuns();
                     bots::townMinuteLine();

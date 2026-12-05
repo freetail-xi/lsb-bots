@@ -372,6 +372,15 @@ struct Walk
         bool                    revOk{};
         bool                    revPartial{};
         bool                    cached{}; // S415 R10: built from gFarCache (not stored again)
+        // S415 R11: the plan's start, before the snaps and any wait on them. The searched Full route is stored under
+        // the bot's own (raw) cell at this point, the cell the next walker from here looks up. The cache outcome
+        // (hit, miss, refused) is counted once per plan, not on every retry after a wait.
+        bool                    begun{};
+        bool                    firstPlan{};
+        std::uint64_t           rawKey{};
+        bool                    rawLooked{};  // the raw cell's entry was looked up and missed or refused
+        bool                    snapLooked{}; // the snapped start's cell too
+        bool                    refusedOne{}; // an entry was found but its start was not reachable
     } farPend;
     bool                    rejudging{}; // a far None is being judged again near the line (logged when it answers)
     float                   progressDist{};
@@ -443,7 +452,8 @@ std::map<uint32, CityStuck>       gCityStuck;
 pathshare::PlanWindow             gPlanWindow;
 timer::time_point                 gPlanOpen{}; // start of the resume() slice running now; zero when none
 // S415 R5: the far zone-line plans' own slice (bot_path_share.h FarSlice). S415 R10: adaptive (kFarCapsR10).
-pathshare::FarSlice               gFarSlice{ pathshare::kFarCapsR10 };
+// S415 R11: plus the head-wait bound (kFarCapsR11).
+pathshare::FarSlice               gFarSlice{ pathshare::kFarCapsR11 };
 // S415 R10: successful (Full) far routes per zone line and start cell (bot_path_share.h FarRouteCache).
 struct FarCached
 {
@@ -457,6 +467,7 @@ struct FarCacheMinute
     int64 hits{};     // plans built from a cached route (no far search)
     int64 misses{};   // first plans on a hop with no live entry for the line and cell
     int64 refused{};  // an entry the bot could not reach in a straight walk along the mesh (moveAlongSurface)
+                      // S415 R11: hits, misses and refusals are counted once per plan (not per retry after a wait)
     int64 stores{};   // Full routes stored
 } gFarCacheMinute;
 // S415 R5: route searches refused a plan slot, one per bot per tick ("planner waited" on the minute line).
@@ -7044,70 +7055,83 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
     // ask in the far queue: queue and starve waits can not throw away a paid search or the kept aim / start snaps.
     // The age limit is also above the slice's stale time, so a slow-thinking bot's next ask still finds its plan.
     const auto replanMs = std::max<int64>(std::chrono::duration_cast<std::chrono::milliseconds>(kFarReplan).count(), gFarSlice.staleAfter());
-    if (pend.on && (pend.line != lineIndex || pend.hop != walk.at ||
-                    pathshare::farPendExpired(gFarSlice.holds(id), tickMs(pend.since), tickMs(tick), replanMs)))
+    if ((pend.on || pend.begun) && (pend.line != lineIndex || pend.hop != walk.at ||
+                                    pathshare::farPendExpired(gFarSlice.holds(id), tickMs(pend.since), tickMs(tick), replanMs)))
     {
         pend = {};
         leaveFarSlice(id);
     }
-    // S415 R10: the hop's first plan takes a cached Full route for this line from this start cell, when the bot can
-    // reach its start along the mesh. A replan on the same hop (the cached or searched route did not get it there)
-    // always searches, as before.
-    const bool firstPlan = !(walk.farLine == lineIndex && walk.farHop == walk.at && walk.farPlans > 0);
-    if (!pend.on && firstPlan)
+    // S415 R11: the plan starts here. The raw cell is taken now, so a plan that waits on a snap or the budget still
+    // stores its route where it began (and where the next walker from here looks).
+    if (!pend.on && !pend.begun)
     {
-        const auto key = pathshare::farCellKey(lineIndex, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
-        if (const auto* hit = gFarCache.find(key, tickMs(tick)); hit == nullptr)
+        pend.begun  = true;
+        pend.line   = lineIndex;
+        pend.hop    = walk.at;
+        pend.since  = tick;
+        pend.rawKey = pathshare::farCellKey(lineIndex, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
+        // S415 R10: the hop's first plan takes a cached Full route for this line from this start cell, when the bot
+        // can reach its start along the mesh. A replan on the same hop (the cached or searched route did not get it
+        // there) always searches, as before.
+        pend.firstPlan = !(walk.farLine == lineIndex && walk.farHop == walk.at && walk.farPlans > 0);
+    }
+    // A cached route, taken when the bot reaches its start along the mesh from start (the bot itself, or its snapped
+    // start). Detour returns the end point's own y when it reaches it in x/z, so the bot's height is compared too
+    // (stacked floors). looked: this cell's lookup is settled for the plan (missed, refused or taken).
+    enum class CacheTake : uint8
+    {
+        None,
+        Hit,
+        Later, // the reach check waits on the path budget
+    };
+    const auto takeCached = [&](const std::uint64_t key, const position_t& start, bool& looked) -> CacheTake
+    {
+        if (looked)
         {
-            ++gFarCacheMinute.misses;
+            return CacheTake::None;
         }
-        else
+        const auto* hit = gFarCache.find(key, tickMs(tick));
+        if (hit == nullptr)
         {
-            if (!pathbudget::allow())
-            {
-                return wait();
-            }
-            Maybe<position_t> reached;
-            {
-                pathbudget::Charge charge;
-                reached = mesh->findFurthestValidPoint(PChar->loc.p, hit->from);
-            }
-            // Detour returns the end point's own y when it reaches it in x/z, so compare the bot's height too (stacked floors).
-            if (reached && distance(*reached, hit->from, true) <= kFarCacheReach && std::fabs(PChar->loc.p.y - hit->from.y) <= kFarCacheReachDy)
-            {
-                pend.on         = true;
-                pend.line       = lineIndex;
-                pend.hop        = walk.at;
-                pend.since      = tick;
-                pend.aim        = hit->aim;
-                pend.from       = hit->from;
-                pend.fwd        = hit->fwd;
-                pend.fwdDone    = true;
-                pend.fwdOk      = true;
-                pend.fwdPartial = false;
-                pend.cached     = true;
-                ++gFarCacheMinute.hits; // one forward far search (and its aim / start snaps) saved
-            }
-            else
-            {
-                ++gFarCacheMinute.refused;
-            }
+            looked = true;
+            return CacheTake::None;
         }
+        if (!pathbudget::allow())
+        {
+            return CacheTake::Later;
+        }
+        Maybe<position_t> reached;
+        {
+            pathbudget::Charge charge;
+            reached = mesh->findFurthestValidPoint(start, hit->from);
+        }
+        looked = true;
+        if (!(reached && distance(*reached, hit->from, true) <= kFarCacheReach && std::fabs(PChar->loc.p.y - hit->from.y) <= kFarCacheReachDy))
+        {
+            pend.refusedOne = true;
+            return CacheTake::None;
+        }
+        pend.on         = true;
+        pend.since      = tick;
+        pend.aim        = hit->aim;
+        pend.from       = hit->from;
+        pend.fwd        = hit->fwd;
+        pend.fwdDone    = true;
+        pend.fwdOk      = true;
+        pend.fwdPartial = false;
+        pend.cached     = true;
+        ++gFarCacheMinute.hits; // one forward far search (and its aim / start snaps) saved
+        return CacheTake::Hit;
+    };
+    if (!pend.on && pend.firstPlan && takeCached(pend.rawKey, PChar->loc.p, pend.rawLooked) == CacheTake::Later)
+    {
+        return wait();
     }
     if (!pend.on)
     {
-        position_t aim  = hop.origin;
-        const auto snap = farAimPoint(PChar->loc.zone, hop.origin);
-        if (snap.take == MeshTake::Later)
-        {
-            return wait();
-        }
-        if (snap.take == MeshTake::Point)
-        {
-            aim = snap.point;
-        }
         // findPath wants both ends on a poly (2.5 yalms). A bot standing just off the mesh (a zone-in spot) starts
         // from the nearest mesh point, the same fallback CPathFind's builder uses.
+        // S415 R11: the start snap runs before the aim snap, so a hit on the snapped start's cell saves the aim snap.
         position_t from = PChar->loc.p;
         if (!mesh->validPosition(from))
         {
@@ -7121,12 +7145,35 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
                 from = *near.point;
             }
         }
-        pend.on    = true;
-        pend.line  = lineIndex;
-        pend.hop   = walk.at;
-        pend.since = tick;
-        pend.aim   = aim;
-        pend.from  = from;
+        // S415 R11: also the snapped start's cell, when it is another cell than the bot's own (an on-mesh walker
+        // there stored its route under it).
+        if (const auto snapKey = pathshare::farCellKey(lineIndex, from.x, from.y, from.z);
+            pend.firstPlan && snapKey != pend.rawKey && takeCached(snapKey, from, pend.snapLooked) == CacheTake::Later)
+        {
+            return wait();
+        }
+        if (!pend.on)
+        {
+            position_t aim  = hop.origin;
+            const auto snap = farAimPoint(PChar->loc.zone, hop.origin);
+            if (snap.take == MeshTake::Later)
+            {
+                return wait();
+            }
+            if (snap.take == MeshTake::Point)
+            {
+                aim = snap.point;
+            }
+            // The first plan searches: one miss (or refusal) for the plan, whatever the waits before this point.
+            if (pend.firstPlan)
+            {
+                ++(pend.refusedOne ? gFarCacheMinute.refused : gFarCacheMinute.misses);
+            }
+            pend.on    = true;
+            pend.since = tick;
+            pend.aim   = aim;
+            pend.from  = from;
+        }
     }
     if (!pend.fwdDone)
     {
@@ -7210,9 +7257,10 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
         }
     }
     // S415 R10: a searched Full route is kept for later walkers on this line from the same start cell.
+    // S415 R11: under the bot's own cell at the plan's start (R10 used the snapped start, which the lookup never saw).
     if (walk.farKind == FarRoute::Full && !pend.cached && !pend.fwd.empty())
     {
-        if (gFarCache.store(pathshare::farCellKey(lineIndex, pend.from.x, pend.from.y, pend.from.z), FarCached{ pend.from, pend.aim, pend.fwd }, tickMs(tick)))
+        if (gFarCache.store(pend.rawKey, FarCached{ pend.from, pend.aim, pend.fwd }, tickMs(tick)))
         {
             ++gFarCacheMinute.stores;
         }
@@ -8002,6 +8050,10 @@ auto takePathShareMinute() -> PathShareMinute
     out.farCacheStores  = gFarCacheMinute.stores;
     out.farCacheSize    = static_cast<int64>(gFarCache.size());
     gFarCacheMinute     = {};
+    // S415 R11
+    out.farCacheEvicted = gFarCache.takeEvicted();
+    out.farHeld         = far.held;
+    out.farHeadWaitMs   = far.headWaitMaxMs;
     // The meet's "search queue": a party walk whose search has never had a plan slot.
     // S415 R7: plans in progress (a slice run, not finished) and the oldest live wait for the planner.
     const auto now = timer::now();

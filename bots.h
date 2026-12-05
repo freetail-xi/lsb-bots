@@ -3876,6 +3876,10 @@ struct PathShareMinute
     int64  farCacheRefused{}; // a cached route whose start the bot could not reach along the mesh
     int64  farCacheStores{};
     int64  farCacheSize{};
+    // S415 R11
+    int64  farCacheEvicted{}; // live entries dropped (oldest first) to store a new route in a full cache
+    int64  farHeld{};         // window asks turned away because the head had waited past the head-wait bound
+    int64  farHeadWaitMs{};   // the longest a granted head had been the head
     // S415 R8: who the oldest live waiter is: "name (trip, goal X, in Y, search yes/no, slices n, hops h, gate)".
     std::string oldestWho;
 };

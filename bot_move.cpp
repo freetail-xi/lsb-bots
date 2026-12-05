@@ -164,23 +164,18 @@ auto groundNearest(CZone* PZone, const position_t& pos) -> float
         return pos.y;
     }
     // Same repair as groundBelow: a deferred sample must not be stored as the settled height.
-
-    float best    = pos.y;
-    float bestGap = 6.0f;
-    for (const float probe : { pos.y - 8.0f, pos.y - 4.0f, pos.y, pos.y + 2.0f })
+    // S415 R11: bot_ground.h nearestFloor asks the same four probes (y-8, y-4, y, y+2) with the same answer, but a
+    // query already made answers the probes it covers, and a probe that cannot be closer is not made.
+    const auto query = [&](const float probe) -> std::optional<float>
     {
         pathbudget::Charge charge;
         if (const auto hit = mesh->query(pos.x, probe, pos.z))
         {
-            const float gap = std::fabs(hit->y - pos.y);
-            if (gap < bestGap)
-            {
-                bestGap = gap;
-                best    = hit->y;
-            }
+            return hit->y;
         }
-    }
-    return best;
+        return std::nullopt;
+    };
+    return ground::nearestFloor(pos.y, query, &ground::gMinute);
 }
 
 constexpr float kRingNear     = 1.25f; // a destination this close to an NPC is that NPC

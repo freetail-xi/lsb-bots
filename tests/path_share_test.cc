@@ -610,6 +610,12 @@ void farSliceThinkModel()
     const auto [newDone, newAt] = run(adaptive, true);
     check(oldDone < 60, "R5..R9 rule: under 60 of 150 served in a minute", std::to_string(oldDone) + " by tick " + std::to_string(oldAt));
     check(newDone == 150 && newAt <= 50, "R10: all 150 served within 50 ticks (20 s) with room", std::to_string(newDone) + " by tick " + std::to_string(newAt));
+    // S415 R11: the head-wait bound keeps that throughput.
+    FarSlice r11(kFarCapsR11);
+    r11.setThinkMs(4 * 400);
+    r11.setWindow(farWindow(kFarCapsR11.maxTick, 4 * 400));
+    const auto [r11Done, r11At] = run(r11, true);
+    check(r11Done == 150 && r11At <= 50, "R11: all 150 served within 50 ticks (20 s) with room", std::to_string(r11Done) + " by tick " + std::to_string(r11At));
 }
 
 void farExtraRoomRule()
@@ -637,9 +643,81 @@ void farCache()
     check(cache.find(a, 500) != nullptr && cache.find(a, 500)->id == 7, "hit inside the ttl");
     check(cache.find(a, 1000) == nullptr && cache.size() == 0, "expired: miss and dropped");
     cache.store(1, R{ 1 }, 0);
-    cache.store(2, R{ 2 }, 0);
-    check(!cache.store(3, R{ 3 }, 500), "full of live entries: not stored");
-    check(cache.store(3, R{ 3 }, 1200) && cache.size() == 1, "full of expired entries: pruned, stored");
+    cache.store(2, R{ 2 }, 100);
+    // S415 R11: a full cache drops its oldest entry instead of refusing the new one.
+    check(cache.store(3, R{ 3 }, 500) && cache.size() == 2, "full of live entries: stored (R10 refused)");
+    check(cache.find(1, 500) == nullptr && cache.find(2, 500) != nullptr && cache.find(3, 500) != nullptr, "the oldest entry was evicted");
+    check(cache.takeEvicted() == 1 && cache.takeEvicted() == 0, "eviction counted once");
+    cache.store(2, R{ 22 }, 600); // a refresh makes 2 the newest
+    cache.store(4, R{ 4 }, 700);
+    check(cache.find(3, 700) == nullptr && cache.find(2, 700) != nullptr && cache.find(2, 700)->id == 22 && cache.find(4, 700) != nullptr,
+          "a refreshed entry is the newest: the other one goes");
+    check(cache.takeEvicted() == 1, "that store evicted one");
+    check(cache.store(5, R{ 5 }, 1650) && cache.size() == 2 && cache.takeEvicted() == 0, "full with an expired entry: it is pruned, no live one evicted");
+    check(cache.find(4, 1650) != nullptr && cache.find(5, 1650) != nullptr, "the live entry and the new one are kept");
+    cache.prune(10000);
+    check(cache.size() == 0, "prune drops every expired entry");
+    cache.drop(5);
+    check(cache.store(6, R{ 6 }, 10000) && cache.size() == 1, "store after drop");
+}
+
+// S415 R11: a long-waiting head is not starved by the window. The head (bot 1, at the front since ms 0) asks once per
+// think (every 4 ticks) and last in its tick; 20 window bots ask every tick before it and re-join at the back after each grant. Without
+// room, one search a tick: R10 gave every one to the window. With the head-wait bound the head runs within it.
+void farSliceHeadWait()
+{
+    const auto run = [](FarSlice slice) -> std::int64_t
+    {
+        slice.setThinkMs(4 * 400);
+        slice.setWindow(48);
+        slice.ask(1, 0, 0, false, false, false); // the head: first in the queue (a spent budget kept it waiting)
+        for (std::uint64_t tick = 1; tick <= 100; ++tick)
+        {
+            const auto ms = static_cast<std::int64_t>(tick) * 400;
+            for (std::uint32_t bot = 2; bot <= 21; ++bot)
+            {
+                slice.ask(bot, tick, ms, false, true, false);
+            }
+            if (tick % 4 == 0 && slice.ask(1, tick, ms, false, true, false) == FarAsk::Run)
+            {
+                return ms;
+            }
+        }
+        return -1;
+    };
+    const auto r10 = run(FarSlice(kFarCapsR10));
+    const auto r11 = run(FarSlice(kFarCapsR11));
+    check(r10 < 0, "R10: the head starves behind window bots that ask earlier in the tick", std::to_string(r10));
+    check(r11 > 0 && r11 <= 2000 + 1600 + 1000, "R11: the head runs within the head-wait bound", std::to_string(r11) + " ms");
+    // With room (6 a tick, 15 a second) the per-second cap is what the window uses up; the head still runs in the bound.
+    FarSlice   roomy(kFarCapsR11);
+    roomy.setThinkMs(4 * 400);
+    roomy.setWindow(48);
+    roomy.ask(1, 0, 0, false, false, true);
+    std::int64_t at = -1;
+    for (std::uint64_t tick = 1; tick <= 100 && at < 0; ++tick)
+    {
+        const auto ms = static_cast<std::int64_t>(tick) * 400;
+        for (std::uint32_t bot = 2; bot <= 41; ++bot)
+        {
+            roomy.ask(bot, tick, ms, false, true, true);
+        }
+        if (tick % 4 == 0 && roomy.ask(1, tick, ms, false, true, true) == FarAsk::Run)
+        {
+            at = ms;
+        }
+    }
+    check(at > 0 && at <= 2000 + 1600 + 1000, "R11 with room: the head runs within the bound", std::to_string(at) + " ms");
+    const auto minute = roomy.takeMinute();
+    check(minute.held > 0 && minute.headWaitMaxMs == at, "minute: window asks held and the head's wait", std::to_string(minute.held) + " held, " + std::to_string(minute.headWaitMaxMs) + " ms");
+    // Off (headWaitMs 0) and under the bound nothing changes: a window bot still runs while the head is not asking.
+    FarSlice fresh(kFarCapsR11);
+    fresh.setThinkMs(4 * 400);
+    fresh.setWindow(48);
+    check(fresh.ask(1, 1, 0, false, true, false) == FarAsk::Run, "first asker runs");
+    fresh.ask(2, 2, 400, false, true, false);
+    check(fresh.ask(3, 2, 400, false, true, false) == FarAsk::Full && fresh.ask(4, 3, 800, false, true, false) == FarAsk::Run,
+          "under the bound: a window bot behind the head runs when the head is not asking");
 }
 
 int main()
@@ -656,6 +734,7 @@ int main()
     farSliceThinkModel();
     farExtraRoomRule();
     farCache();
+    farSliceHeadWait();
     planWindow();
     planWindowKeep();
     planFifo();

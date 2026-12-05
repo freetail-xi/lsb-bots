@@ -11,7 +11,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
+#include <list>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace bots::pathshare
@@ -40,6 +43,10 @@ struct FarCaps
     std::int64_t staleMs{ 3000 };  // floor: a queued bot that has not asked for staleAfter() left the queue (walk ended)
     std::int64_t starveMs{ 5000 }; // the head runs past a spent shared budget after this long at the head
     std::int64_t thinkMs{ 400 };   // S415 R6: the slowest bot's think interval (AWAY_THINK_EVERY x 400 ms)
+    // S415 R11: once the head has been the head this long (and at least one think interval), only the head may take
+    // the next grant: the window waits until it runs. 0 = off (R10: a window bot asking earlier in the tick could take
+    // every grant the head would have had, tick after tick).
+    std::int64_t headWaitMs{ 0 };
 };
 
 // S415 R6: how long a queued bot may go without asking before it counts as gone. Always more than the starve wait
@@ -119,6 +126,10 @@ public:
             {
                 ++minuteBehind_;
             }
+            else
+            {
+                minuteHeadWait_ = std::max(minuteHeadWait_, nowMs - headSince_);
+            }
             ++usedTick_;
             grants_.push_back(nowMs);
             ++minuteRun_;
@@ -188,15 +199,19 @@ public:
         std::int64_t deferred{};
         std::int64_t extra{};  // S415 R10: runs above the base share (perTick) this minute
         std::int64_t behind{}; // S415 R10: runs by a bot behind the head (inside the window)
+        std::int64_t held{};   // S415 R11: window asks turned away because the head had waited past headWaitMs
+        std::int64_t headWaitMaxMs{}; // S415 R11: the longest a granted head had been the head
     };
 
     auto takeMinute() -> Minute
     {
-        const Minute held{ minuteRun_, minuteDeferred_, minuteExtra_, minuteBehind_ };
+        const Minute held{ minuteRun_, minuteDeferred_, minuteExtra_, minuteBehind_, minuteHeld_, minuteHeadWait_ };
         minuteRun_      = 0;
         minuteDeferred_ = 0;
         minuteExtra_    = 0;
         minuteBehind_   = 0;
+        minuteHeld_     = 0;
+        minuteHeadWait_ = 0;
         return held;
     }
 
@@ -280,10 +295,21 @@ private:
         noteHead(nowMs);
     }
 
-    auto decide(const std::size_t at, const std::int64_t nowMs, const bool budgetRoom, const bool extraRoom) const -> FarAsk
+    // S415 R11: the head has waited past the head-wait threshold, so the rest of the window holds off until it runs.
+    [[nodiscard]] auto headHeld(const std::int64_t nowMs) const -> bool
+    {
+        return caps_.headWaitMs > 0 && !queue_.empty() && nowMs - headSince_ >= std::max(caps_.headWaitMs, caps_.thinkMs);
+    }
+
+    auto decide(const std::size_t at, const std::int64_t nowMs, const bool budgetRoom, const bool extraRoom) -> FarAsk
     {
         if (at >= queue_.size() || at >= static_cast<std::size_t>(std::max(1, caps_.window)))
         {
+            return FarAsk::Queued;
+        }
+        if (at != 0 && headHeld(nowMs))
+        {
+            ++minuteHeld_;
             return FarAsk::Queued;
         }
         const int ceiling = std::max(caps_.perTick, caps_.maxTick);
@@ -329,6 +355,8 @@ private:
     std::int64_t                                minuteDeferred_{};
     std::int64_t                                minuteExtra_{};
     std::int64_t                                minuteBehind_{};
+    std::int64_t                                minuteHeld_{};
+    std::int64_t                                minuteHeadWait_{};
 };
 
 // S415 R10: the far slice's production caps and window. One search a tick is the base share (R5); up to 6 a tick and
@@ -336,6 +364,11 @@ private:
 // ticks (at most 64): a waiting bot asks once per think, and bots that joined the queue on the same tick share a
 // think phase, so twice the bare need keeps about maxTick askers in the window on any tick.
 inline constexpr FarCaps kFarCapsR10{ .perTick = 1, .perSecond = 15, .maxTick = 6, .window = 12 };
+
+// S415 R11: R10 plus the head-wait bound. After 2 s at the head (or one think interval, if longer) only the head may
+// take the next grant. The head then runs on its next ask that the caps allow: with budget room within about
+// max(2 s, think) + think + 1 s (the per-second cap draining), and on a spent budget by the R5 starve rule as before.
+inline constexpr FarCaps kFarCapsR11{ .perTick = 1, .perSecond = 15, .maxTick = 6, .window = 12, .headWaitMs = 2000 };
 
 inline auto farWindow(const int maxTick, const std::int64_t thinkMs, const std::int64_t tickMs = 400) -> int
 {
@@ -378,13 +411,15 @@ inline auto farCellKey(const std::uint32_t line, const float x, const float y, c
     return (static_cast<std::uint64_t>(line & 0xFFFFu) << 48) | (cell(x, kFarCellXZ) << 32) | (cell(z, kFarCellXZ) << 16) | cell(y, kFarCellY);
 }
 
+// S415 R11: a full cache drops its oldest entry (by store time) for the new one instead of refusing it. order_ keeps
+// the keys oldest first; a refreshed key moves to the back.
 template <class Route>
 class FarRouteCache
 {
 public:
     explicit FarRouteCache(const std::int64_t ttlMs = kFarCacheTtl, const std::size_t cap = kFarCacheCap)
     : ttlMs_(ttlMs)
-    , cap_(cap)
+    , cap_(std::max<std::size_t>(1, cap))
     {
     }
 
@@ -398,49 +433,56 @@ public:
         }
         if (nowMs - it->second.storedMs >= ttlMs_)
         {
-            rows_.erase(it);
+            erase(it);
             return nullptr;
         }
         return &it->second.route;
     }
 
-    // Keep (or refresh) a route. False when the cache is full of live entries.
+    // Keep (or refresh) a route. When the cache is full of live entries the oldest one is dropped (counted in
+    // evicted()). Always true (R10 returned false when full).
     auto store(const std::uint64_t key, Route route, const std::int64_t nowMs) -> bool
     {
         if (const auto it = rows_.find(key); it != rows_.end())
         {
-            it->second = Entry{ std::move(route), nowMs };
+            it->second.route    = std::move(route);
+            it->second.storedMs = nowMs;
+            order_.splice(order_.end(), order_, it->second.at);
             return true;
         }
         if (rows_.size() >= cap_)
         {
             prune(nowMs);
-            if (rows_.size() >= cap_)
-            {
-                return false;
-            }
         }
-        rows_.emplace(key, Entry{ std::move(route), nowMs });
+        while (rows_.size() >= cap_ && !order_.empty())
+        {
+            erase(rows_.find(order_.front()));
+            ++evicted_;
+        }
+        order_.push_back(key);
+        rows_.emplace(key, Entry{ std::move(route), nowMs, std::prev(order_.end()) });
         return true;
     }
 
     void drop(const std::uint64_t key)
     {
-        rows_.erase(key);
+        if (const auto it = rows_.find(key); it != rows_.end())
+        {
+            erase(it);
+        }
     }
 
+    // Entries are stored in time order (a refresh moves to the back), so the expired ones are at the front.
     void prune(const std::int64_t nowMs)
     {
-        for (auto it = rows_.begin(); it != rows_.end();)
+        while (!order_.empty())
         {
-            if (nowMs - it->second.storedMs >= ttlMs_)
+            const auto it = rows_.find(order_.front());
+            if (nowMs - it->second.storedMs < ttlMs_)
             {
-                it = rows_.erase(it);
+                break;
             }
-            else
-            {
-                ++it;
-            }
+            erase(it);
         }
     }
 
@@ -449,16 +491,31 @@ public:
         return rows_.size();
     }
 
+    // S415 R11: live entries dropped to make room since the last takeEvicted().
+    auto takeEvicted() -> std::int64_t
+    {
+        return std::exchange(evicted_, 0);
+    }
+
 private:
     struct Entry
     {
-        Route        route;
-        std::int64_t storedMs{};
+        Route                                   route;
+        std::int64_t                            storedMs{};
+        std::list<std::uint64_t>::iterator      at;
     };
+
+    void erase(const typename std::unordered_map<std::uint64_t, Entry>::iterator it)
+    {
+        order_.erase(it->second.at);
+        rows_.erase(it);
+    }
 
     std::int64_t                               ttlMs_;
     std::size_t                                cap_;
     std::unordered_map<std::uint64_t, Entry>   rows_;
+    std::list<std::uint64_t>                   order_;
+    std::int64_t                               evicted_{};
 };
 
 // The route planner's per-tick cap (MOVE_PLANS_PER_TICK plans, MOVE_PLAN_MS of search). Before R5 the milliseconds
