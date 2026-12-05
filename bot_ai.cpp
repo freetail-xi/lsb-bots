@@ -19774,6 +19774,8 @@ auto dropToughPick(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const b
     // A Kind::Farm leg's ordinary drop mob is not the mission's own target (an NM, a slay, a battlefield).
     script.tripFarmLeg = script.tripFight && bot.mission->act == MissionAct::Farm && bot.mission->farmLeg;
     facts.scripted     = scriptedFight(script);
+    // S415 R10: the exemption came from a nation-mission trip alone (missionFightRefused refuses its IT fights).
+    facts.tripOwned    = facts.scripted && !script.battlefield && !script.hourglass && !script.tripRunner;
     facts.company  = bot.withPlayer || bot.playerFollowParty != 0;
     facts.farm     = activityFarmKeeps(bot.activity == Activity::Farm, script.tripFarmLeg);
     const auto diff = charutils::CheckMob(PChar->GetMLevel(), PMob);

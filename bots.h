@@ -795,6 +795,9 @@ inline int                                        straightLeft = 0;
 // Its time goes to farNs, not to spentNs: the far plans can never use the planner's or the meet's share.
 inline int                                        farDepth = 0;
 inline int64                                      farNs    = 0;
+// S415 R10: far search time this tick (reset in begin). The adaptive far slice grants extra searches only while
+// spentNs + farTickNs is under the budget (bot_path_share.h farExtraRoom).
+inline int64                                      farTickNs = 0;
 // S415 R8: where the budget went this minute (the "path budget spent" minute line). playerZone is set while a bot in
 // a real player's zone thinks (BotScope). Navmesh queries count as player-zone or away; route search (RouteCharge)
 // as planner; far searches (FarScope) as far. tickOver: ticks that ended with the budget spent.
@@ -821,6 +824,7 @@ inline void begin()
     on            = ms > 0;
     limitNs       = static_cast<int64>(ms) * 1000000;
     spentNs       = 0;
+    farTickNs     = 0;
     openAt        = {};
     straightLeft  = kStraightRays;
     deferredBots.clear();
@@ -946,6 +950,7 @@ struct Charge
         if (farDepth > 0)
         {
             farNs += ns;
+            farTickNs += ns;
             minuteFarNs += ns;
         }
         else
@@ -3861,6 +3866,15 @@ struct PathShareMinute
     double servicesUs{};
     double linesUs{};
     int64  miscFiles{};
+    // S415 R10: the adaptive far slice and the far route cache (bot_route.cpp gFarCache) this minute.
+    int64  farExtra{};      // far searches above one a tick (budget room)
+    int64  farBehind{};     // far searches by a bot behind the queue head (inside the window)
+    int64  farWindow{};     // the window right now (queue places that may run)
+    int64  farCacheHits{};  // far plans built from a cached route (no search)
+    int64  farCacheMisses{}; // first plans on a hop with no cached route for the line and start cell
+    int64  farCacheRefused{}; // a cached route whose start the bot could not reach along the mesh
+    int64  farCacheStores{};
+    int64  farCacheSize{};
     // S415 R8: who the oldest live waiter is: "name (trip, goal X, in Y, search yes/no, slices n, hops h, gate)".
     std::string oldestWho;
 };

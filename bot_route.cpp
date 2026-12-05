@@ -371,6 +371,7 @@ struct Walk
         bool                    revDone{};
         bool                    revOk{};
         bool                    revPartial{};
+        bool                    cached{}; // S415 R10: built from gFarCache (not stored again)
     } farPend;
     bool                    rejudging{}; // a far None is being judged again near the line (logged when it answers)
     float                   progressDist{};
@@ -441,8 +442,23 @@ std::map<uint32, CityStuck>       gCityStuck;
 // S415 R5: the planner's own per-tick search time (bot_path_share.h PlanWindow), not a wall-clock window.
 pathshare::PlanWindow             gPlanWindow;
 timer::time_point                 gPlanOpen{}; // start of the resume() slice running now; zero when none
-// S415 R5: the far zone-line plans' own slice (bot_path_share.h FarSlice).
-pathshare::FarSlice               gFarSlice;
+// S415 R5: the far zone-line plans' own slice (bot_path_share.h FarSlice). S415 R10: adaptive (kFarCapsR10).
+pathshare::FarSlice               gFarSlice{ pathshare::kFarCapsR10 };
+// S415 R10: successful (Full) far routes per zone line and start cell (bot_path_share.h FarRouteCache).
+struct FarCached
+{
+    position_t              from{};
+    position_t              aim{};
+    std::vector<position_t> fwd;
+};
+pathshare::FarRouteCache<FarCached> gFarCache;
+struct FarCacheMinute
+{
+    int64 hits{};     // plans built from a cached route (no far search)
+    int64 misses{};   // first plans on a hop with no live entry for the line and cell
+    int64 refused{};  // an entry the bot could not reach in a straight walk along the mesh (moveAlongSurface)
+    int64 stores{};   // Full routes stored
+} gFarCacheMinute;
 // S415 R5: route searches refused a plan slot, one per bot per tick ("planner waited" on the minute line).
 uint64                            gWaitedTick{};
 std::set<uint32>                  gWaitedBots;
@@ -6931,6 +6947,10 @@ constexpr std::size_t kFarLeg    = 48;    // CPathFind::AddPoints keeps 50 point
 constexpr int         kFarChainMax  = 4;     // S415 R4: chained partial links per hop
 constexpr float       kFarChainGain = 20.0f; // ...each must end this much closer (flat, to the aim) than its bar
 constexpr float       kFarChainEndAt = 5.0f; // ...and counts as reached within this (flat) of its end
+// S415 R10: with PATH_BUDGET_MS off, extra far searches (above one a tick) stop once this tick's far time reaches this.
+constexpr int64       kFarOffTickNs  = 4'000'000;
+constexpr float       kFarCacheReach = 1.0f;  // a cached route's start must be reached along the mesh to within this (flat)
+constexpr float       kFarCacheReachDy = 2.0f;
 
 enum class FarPath : uint8
 {
@@ -6951,7 +6971,10 @@ auto farPath(NavMesh* mesh, const position_t& from, const position_t& to, std::v
     {
         return FarPath::Miss;
     }
-    if (gFarSlice.ask(id, tickKey(tick), tickMs(tick), continuing, !pathbudget::over()) != pathshare::FarAsk::Run)
+    // S415 R10: above one search a tick, a search runs only while the tick's shared path time has room.
+    const bool extraRoom = pathshare::farExtraRoom(pathbudget::on, pathbudget::spentNs + pathbudget::openElapsed(), pathbudget::farTickNs, pathbudget::limitNs,
+                                                   kFarOffTickNs);
+    if (gFarSlice.ask(id, tickKey(tick), tickMs(tick), continuing, !pathbudget::over(), extraRoom) != pathshare::FarAsk::Run)
     {
         return FarPath::Later;
     }
@@ -7016,6 +7039,7 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
     };
     const uint32 id = PChar->id;
     gFarSlice.setThinkMs(thinkCadenceMs()); // S415 R6: a slow-thinking head is never dropped as stale between its asks
+    gFarSlice.setWindow(pathshare::farWindow(gFarSlice.caps().maxTick, thinkCadenceMs())); // S415 R10
     // S415 R6: the plan's age runs from its last granted search (re-stamped below), and never while the bot holds an
     // ask in the far queue: queue and starve waits can not throw away a paid search or the kept aim / start snaps.
     // The age limit is also above the slice's stale time, so a slow-thinking bot's next ask still finds its plan.
@@ -7025,6 +7049,49 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
     {
         pend = {};
         leaveFarSlice(id);
+    }
+    // S415 R10: the hop's first plan takes a cached Full route for this line from this start cell, when the bot can
+    // reach its start along the mesh. A replan on the same hop (the cached or searched route did not get it there)
+    // always searches, as before.
+    const bool firstPlan = !(walk.farLine == lineIndex && walk.farHop == walk.at && walk.farPlans > 0);
+    if (!pend.on && firstPlan)
+    {
+        const auto key = pathshare::farCellKey(lineIndex, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
+        if (const auto* hit = gFarCache.find(key, tickMs(tick)); hit == nullptr)
+        {
+            ++gFarCacheMinute.misses;
+        }
+        else
+        {
+            if (!pathbudget::allow())
+            {
+                return wait();
+            }
+            Maybe<position_t> reached;
+            {
+                pathbudget::Charge charge;
+                reached = mesh->findFurthestValidPoint(PChar->loc.p, hit->from);
+            }
+            if (reached && distance(*reached, hit->from, true) <= kFarCacheReach && std::fabs(reached->y - hit->from.y) <= kFarCacheReachDy)
+            {
+                pend.on         = true;
+                pend.line       = lineIndex;
+                pend.hop        = walk.at;
+                pend.since      = tick;
+                pend.aim        = hit->aim;
+                pend.from       = hit->from;
+                pend.fwd        = hit->fwd;
+                pend.fwdDone    = true;
+                pend.fwdOk      = true;
+                pend.fwdPartial = false;
+                pend.cached     = true;
+                ++gFarCacheMinute.hits; // one forward far search (and its aim / start snaps) saved
+            }
+            else
+            {
+                ++gFarCacheMinute.refused;
+            }
+        }
     }
     if (!pend.on)
     {
@@ -7119,7 +7186,8 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
     {
         walk.farRoute.insert(walk.farRoute.begin(), pend.from);
     }
-    walk.farStarted = distance(PChar->loc.p, pend.from, true) > 3.0f;
+    // S415 R10: a cached route starts at its own first point, which the bot was checked to reach along the mesh.
+    walk.farStarted = !pend.cached && distance(PChar->loc.p, pend.from, true) > 3.0f;
     walk.farChain   = static_cast<uint8>(links);
     walk.farChainOn = false;
     if (walk.farKind == FarRoute::Partial && !walk.farRoute.empty())
@@ -7138,6 +7206,14 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
         {
             ShowInfoFmt("bots: {} far route to zone line {} ({}): partial final after {} links (ends flat {:.1f}, bar {:.1f}) at {:.1f},{:.1f},{:.1f}", PChar->getName(),
                         hop.tag, walk.tripWhat, links, endFlat, bar, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
+        }
+    }
+    // S415 R10: a searched Full route is kept for later walkers on this line from the same start cell.
+    if (walk.farKind == FarRoute::Full && !pend.cached && !pend.fwd.empty())
+    {
+        if (gFarCache.store(pathshare::farCellKey(lineIndex, pend.from.x, pend.from.y, pend.from.z), FarCached{ pend.from, pend.aim, pend.fwd }, tickMs(tick)))
+        {
+            ++gFarCacheMinute.stores;
         }
     }
     pend            = {};
@@ -7914,6 +7990,17 @@ auto takePathShareMinute() -> PathShareMinute
     out.farRun        = far.run;
     out.farDeferred   = far.deferred;
     out.farWaiting    = static_cast<int64>(gFarSlice.waiting());
+    // S415 R10
+    out.farExtra        = far.extra;
+    out.farBehind       = far.behind;
+    out.farWindow       = gFarSlice.caps().window;
+    gFarCache.prune(tickMs(timer::now()));
+    out.farCacheHits    = gFarCacheMinute.hits;
+    out.farCacheMisses  = gFarCacheMinute.misses;
+    out.farCacheRefused = gFarCacheMinute.refused;
+    out.farCacheStores  = gFarCacheMinute.stores;
+    out.farCacheSize    = static_cast<int64>(gFarCache.size());
+    gFarCacheMinute     = {};
     // The meet's "search queue": a party walk whose search has never had a plan slot.
     // S415 R7: plans in progress (a slice run, not finished) and the oldest live wait for the planner.
     const auto now = timer::now();

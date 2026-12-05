@@ -3,6 +3,7 @@
 //
 
 #include "bots.h"
+#include "bot_ground.h"
 
 #include "common/logging.h"
 #include "common/utils.h"
@@ -129,12 +130,13 @@ private:
 };
 
 // Height of the collision mesh's floor under pos (y grows downward), by bisecting a downward ray.
+// S415 R10: bot_ground.h floorBisect runs the same bisection with the same answer, but first brackets the bot's own
+// height (a path step leaves it on or next to the floor), so most probes are answered by a ray already cast.
 auto groundBelow(CZone* PZone, const position_t& pos) -> float
 {
     const auto* mesh = PZone->xiMesh();
     const float top  = pos.y - 1.5f;
-    float       low  = top;
-    float       high = pos.y + 6.0f;
+    const float high = pos.y + 6.0f;
 
     if (mesh == nullptr)
     {
@@ -148,24 +150,7 @@ auto groundBelow(CZone* PZone, const position_t& pos) -> float
         pathbudget::Charge charge;
         return mesh->rayIntersect({ pos.x, top, pos.z }, { pos.x, y, pos.z });
     };
-    if (!blocked(high))
-    {
-        return pos.y;
-    }
-
-    for (int step = 0; step < 12; ++step)
-    {
-        const float mid = (low + high) / 2.0f;
-        if (blocked(mid))
-        {
-            high = mid;
-        }
-        else
-        {
-            low = mid;
-        }
-    }
-    return high;
+    return ground::floorBisect(top, high, pos.y, blocked, &ground::gMinute).value_or(pos.y);
 }
 
 // Floors near the path's own y. The downward ray in groundBelow can hit a lower floor when the

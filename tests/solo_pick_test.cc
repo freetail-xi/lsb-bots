@@ -759,6 +759,55 @@ int main()
         }
     }
 
+    // S415 R10: Warchief Vatgit lv16 (a nation mission's NM leg) killed three unpartied bots, kept as "(kept: mission)".
+    // An unpartied, unordered nation-mission fight at Incredibly Tough is refused (walkHunt and the engage check);
+    // Tough / Very Tough mission fights, a battlefield, an hourglass, a runner, an order, a party and the switch off keep it.
+    {
+        using bots::EngageKept;
+        using bots::missionFightRefused;
+        const auto con = [](const SoloCon c) { return static_cast<std::uint8_t>(c); };
+        bool       ok  = true;
+        ok = ok && missionFightRefused(true, false, false, false, con(SoloCon::IncrediblyTough));
+        ok = ok && !missionFightRefused(true, false, false, false, con(SoloCon::VeryTough));
+        ok = ok && !missionFightRefused(true, false, false, false, con(SoloCon::Tough));
+        ok = ok && !missionFightRefused(false, false, false, false, con(SoloCon::IncrediblyTough)); // switch off
+        ok = ok && !missionFightRefused(true, true, false, false, con(SoloCon::IncrediblyTough));  // a party
+        ok = ok && !missionFightRefused(true, false, true, false, con(SoloCon::IncrediblyTough));  // a runner
+        ok = ok && !missionFightRefused(true, false, false, true, con(SoloCon::IncrediblyTough));  // ordered at it
+        bots::ToughPickFacts trip;
+        trip.safe      = true;
+        trip.focus     = true;
+        trip.scripted  = true;
+        trip.tripOwned = true;
+        trip.con       = con(SoloCon::IncrediblyTough);
+        ok = ok && bots::toughPickKept(trip) == EngageKept::Refused;
+        trip.con = con(SoloCon::VeryTough);
+        ok = ok && bots::toughPickKept(trip) == EngageKept::Scripted && std::string(bots::engageKeptNote(trip, "pick")) == "mission";
+        // A battlefield / hourglass / runner (scripted, not trip-owned) keeps IT as before.
+        auto field      = trip;
+        field.tripOwned = false;
+        field.con       = con(SoloCon::IncrediblyTough);
+        ok = ok && bots::toughPickKept(field) == EngageKept::Scripted;
+        // Company (a real player) still keeps the mission's IT fight; an order and a party return earlier.
+        auto company    = trip;
+        company.con     = con(SoloCon::IncrediblyTough);
+        company.company = true;
+        ok = ok && bots::toughPickKept(company) == EngageKept::Company;
+        auto ordered    = trip;
+        ordered.con     = con(SoloCon::IncrediblyTough);
+        ordered.ordered = true;
+        ok = ok && bots::toughPickKept(ordered) == EngageKept::Ordered;
+        auto off = trip;
+        off.con  = con(SoloCon::IncrediblyTough);
+        off.safe = false;
+        ok = ok && bots::toughPickKept(off) == EngageKept::Off;
+        if (!ok)
+        {
+            fail("mission IT fight refusal");
+            ++failed;
+        }
+    }
+
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";

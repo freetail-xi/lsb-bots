@@ -524,6 +524,124 @@ void planReserveCeiling()
     check(window.grant(2, ask) == PlanGrant::Shared, "no reserve, budget room: shared");
 }
 
+
+// S415 R10: the adaptive slice. Extra searches above one a tick run only with extraRoom, up to maxTick a tick and
+// perSecond a second; the window lets the bots behind the head run when they ask (a bot asks only on its think).
+void farSliceAdaptive()
+{
+    FarSlice slice(kFarCapsR10);
+    slice.setWindow(farWindow(kFarCapsR10.maxTick, 4 * 400));
+    check(slice.caps().window == 48, "window: 2 x 6 a tick x 4 think ticks", std::to_string(slice.caps().window));
+    check(farWindow(6, 8 * 400) == 64 && farWindow(6, 400) == 12 && farWindow(0, 0) == 2, "window clamps");
+    // Tick 1: 8 bots ask once each (as their thinks fall), with room: 6 run (the tick ceiling), 2 wait.
+    int ran = 0;
+    for (std::uint32_t bot = 1; bot <= 8; ++bot)
+    {
+        ran += slice.ask(bot, 1, 0, false, true, true) == FarAsk::Run ? 1 : 0;
+    }
+    check(ran == 6, "with room: 6 searches in one tick", std::to_string(ran));
+    // Without room only the base share runs.
+    FarSlice noRoom(kFarCapsR10);
+    noRoom.setWindow(24);
+    int base = 0;
+    for (std::uint32_t bot = 1; bot <= 8; ++bot)
+    {
+        base += noRoom.ask(bot, 1, 0, false, true, false) == FarAsk::Run ? 1 : 0;
+    }
+    check(base == 1, "no room: one search a tick (the R5 base share)", std::to_string(base));
+    // Per second: 15 at most, whatever the ticks.
+    FarSlice second(kFarCapsR10);
+    second.setWindow(64);
+    int inSecond = 0;
+    for (std::uint64_t tick = 1; tick <= 3; ++tick)
+    {
+        for (std::uint32_t bot = 1; bot <= 30; ++bot)
+        {
+            inSecond += second.ask(bot + static_cast<std::uint32_t>(tick) * 100, tick, static_cast<std::int64_t>(tick) * 300, false, true, true) == FarAsk::Run ? 1 : 0;
+        }
+    }
+    check(inSecond == 15, "15 a second at most", std::to_string(inSecond));
+    const auto minute = second.takeMinute();
+    check(minute.run == 15 && minute.extra == 12, "minute: run and extra (above one a tick)", std::to_string(minute.run) + " run, " + std::to_string(minute.extra) + " extra");
+    // A spent shared budget: extra searches never run, only the head after the starve wait (R5 rule).
+    FarSlice spent(kFarCapsR10);
+    spent.setWindow(24);
+    check(spent.ask(1, 1, 0, false, false, true) == FarAsk::Budget, "spent budget: the head waits");
+    check(spent.ask(2, 1, 0, false, false, true) == FarAsk::Queued, "spent budget: the window waits behind the head");
+    check(spent.ask(1, 20, 6000, false, false, true) == FarAsk::Run, "starved head runs");
+    check(spent.ask(2, 20, 6000, false, false, true) == FarAsk::Full, "no extra search on the starve rule");
+}
+
+// S415 R10: the live shape. 150 walkers each ask only on their think (every 4 ticks, staggered by id), each needs
+// one search. R5..R9 (head only, 1 a tick, 2 a second): the head is asking on only 1 tick in 4. R10 with room serves
+// them all within the minute, in queue order.
+void farSliceThinkModel()
+{
+    const auto run = [](FarSlice slice, const bool room) -> std::pair<int, int>
+    {
+        std::vector<bool> served(150, false);
+        int               done   = 0;
+        int               doneAt = -1;
+        for (std::uint64_t tick = 1; tick <= 150 && done < 150; ++tick)
+        {
+            const auto ms = static_cast<std::int64_t>(tick) * 400;
+            for (std::uint32_t bot = 0; bot < 150; ++bot)
+            {
+                if (served[bot] || (bot % 4) != (tick % 4))
+                {
+                    continue;
+                }
+                if (slice.ask(bot + 1, tick, ms, false, true, room) == FarAsk::Run)
+                {
+                    served[bot] = true;
+                    ++done;
+                    doneAt = static_cast<int>(tick);
+                }
+            }
+        }
+        return { done, doneAt };
+    };
+    FarSlice old(FarCaps{ .perTick = 1, .perSecond = 2, .staleMs = 3000, .starveMs = 5000 });
+    old.setThinkMs(4 * 400);
+    FarSlice adaptive(kFarCapsR10);
+    adaptive.setThinkMs(4 * 400);
+    adaptive.setWindow(farWindow(kFarCapsR10.maxTick, 4 * 400));
+    const auto [oldDone, oldAt] = run(old, true);
+    const auto [newDone, newAt] = run(adaptive, true);
+    check(oldDone < 60, "R5..R9 rule: under 60 of 150 served in a minute", std::to_string(oldDone) + " by tick " + std::to_string(oldAt));
+    check(newDone == 150 && newAt <= 50, "R10: all 150 served within 50 ticks (20 s) with room", std::to_string(newDone) + " by tick " + std::to_string(newAt));
+}
+
+void farExtraRoomRule()
+{
+    check(farExtraRoom(true, 1000000, 500000, 4000000, 4000000), "budget on: spent + far under the budget");
+    check(!farExtraRoom(true, 3000000, 1000000, 4000000, 4000000), "budget on: spent + far at the budget");
+    check(farExtraRoom(false, 9000000, 3000000, 0, 4000000) && !farExtraRoom(false, 0, 4000000, 0, 4000000), "budget off: far time alone");
+}
+
+void farCache()
+{
+    struct R
+    {
+        int id{};
+    };
+    FarRouteCache<R> cache(1000, 2);
+    const auto       a = farCellKey(5, 100.0f, -3.0f, 200.0f);
+    check(a == farCellKey(5, 109.9f, -0.1f, 209.9f), "same cell: same key");
+    check(a != farCellKey(5, 110.1f, -3.0f, 200.0f), "next cell flat: other key");
+    check(a != farCellKey(5, 100.0f, 2.1f, 200.0f), "another floor (5 yalms): other key");
+    check(a != farCellKey(6, 100.0f, -3.0f, 200.0f), "another line: other key");
+    check(farCellKey(1, -0.5f, 0.0f, 0.0f) != farCellKey(1, 0.5f, 0.0f, 0.0f), "negative cells floor (no shared cell at 0)");
+    check(cache.find(a, 0) == nullptr, "empty: miss");
+    check(cache.store(a, R{ 7 }, 0), "store");
+    check(cache.find(a, 500) != nullptr && cache.find(a, 500)->id == 7, "hit inside the ttl");
+    check(cache.find(a, 1000) == nullptr && cache.size() == 0, "expired: miss and dropped");
+    cache.store(1, R{ 1 }, 0);
+    cache.store(2, R{ 2 }, 0);
+    check(!cache.store(3, R{ 3 }, 500), "full of live entries: not stored");
+    check(cache.store(3, R{ 3 }, 1200) && cache.size() == 1, "full of expired entries: pruned, stored");
+}
+
 int main()
 {
     farSliceCaps();
@@ -534,6 +652,10 @@ int main()
     farSliceSlowHeadOnBudget();
     farSliceThreeSearchPlan();
     farSliceLeaveHead();
+    farSliceAdaptive();
+    farSliceThinkModel();
+    farExtraRoomRule();
+    farCache();
     planWindow();
     planWindowKeep();
     planFifo();

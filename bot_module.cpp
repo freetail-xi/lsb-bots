@@ -6,6 +6,7 @@
 //
 
 #include "bots.h"
+#include "bot_ground.h"
 #include "bot_recruit.h"
 #include "bot_route.h"
 #include "bot_presence.h"
@@ -1446,6 +1447,22 @@ class BotModule : public CPPModule
                                         share.usPerNode, share.pickUs, share.loadUs, share.warpsUs, share.ridesUs, share.servicesUs, share.linesUs,
                                         share.miscFiles);
                         }
+                        // S415 R10: the adaptive far slice (searches above one a tick, searches by a bot behind the head)
+                        // and the far route cache (plans that needed no search).
+                        if (share.farRun > 0 || share.farWaiting > 0 || share.farCacheHits + share.farCacheMisses + share.farCacheStores > 0)
+                        {
+                            ShowInfoFmt("bots: far routes: searches {} (extra {}, behind head {}, window {}), cache hits {}, misses {}, refused {}, "
+                                        "stored {}, entries {}",
+                                        share.farRun, share.farExtra, share.farBehind, share.farWindow, share.farCacheHits, share.farCacheMisses,
+                                        share.farCacheRefused, share.farCacheStores, share.farCacheSize);
+                        }
+                    }
+                    // S415 R10: settle's floor searches (bot_ground.h floorBisect): rays cast per search (13 before R10)
+                    // and how often the bot's own height bracketed the floor.
+                    if (const auto ground = std::exchange(bots::ground::gMinute, {}); ground.searches > 0)
+                    {
+                        ShowInfoFmt("bots: settle: {} floor searches, {} rays ({:.1f} per search, 13 before R10), guess held {}",
+                                    ground.searches, ground.rays, static_cast<double>(ground.rays) / static_cast<double>(ground.searches), ground.held);
                     }
                     bots::reportPrepareRuns();
                     bots::townMinuteLine();

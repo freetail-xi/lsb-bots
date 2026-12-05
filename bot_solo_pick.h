@@ -262,8 +262,21 @@ struct ToughPickFacts
     bool         scripted{}; // mission, hourglass, battlefield
     bool         company{};  // with a real player
     bool         farm{};     // Activity::Farm
+    // S415 R10: scripted comes from a nation-mission trip alone (not a battlefield, an hourglass, or a job, subjob or
+    // limit-break runner). That exemption no longer covers Incredibly Tough (missionFightRefused).
+    bool         tripOwned{};
     std::uint8_t con{};
 };
+
+// S415 R10 (SAFE_SOLO_PICKS). Warchief Vatgit lv16 killed three unpartied bots: a nation mission's NM leg (walkNm)
+// set the focus and the engage check kept the fight as "(kept: mission)". An unpartied nation-mission bot that was
+// not ordered at that mob no longer takes an Incredibly Tough fight: walkHunt stops the step like a battlefield
+// below its solo floor (stopTrip, then the backoff), and the engage check refuses it. Tough and Very Tough mission
+// fights are kept as before. Off, a party, an attack order for the mob, or a job / subjob / limit-break runner: kept.
+inline auto missionFightRefused(const bool safe, const bool party, const bool runner, const bool ordered, const std::uint8_t con) -> bool
+{
+    return safe && !party && !runner && !ordered && con >= static_cast<std::uint8_t>(SoloCon::IncrediblyTough);
+}
 
 // Why the engage-point check kept a fight. Refused is the only answer that drops it. The order is
 // the order the check reads the facts, so each kept fight names the first exemption that held it.
@@ -308,7 +321,8 @@ inline auto toughPickKept(const ToughPickFacts& f) -> EngageKept
     {
         return EngageKept::Helping;
     }
-    if (f.scripted)
+    // S415 R10: a nation-mission trip's own fight is not kept at Incredibly Tough (party and order already returned).
+    if (f.scripted && !(f.tripOwned && missionFightRefused(f.safe, f.party, false, f.ordered, f.con)))
     {
         return EngageKept::Scripted;
     }

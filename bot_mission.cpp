@@ -3622,6 +3622,22 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     }
     if (mob != nullptr)
     {
+        // S415 R10 (SAFE_SOLO_PICKS): an unpartied nation-mission bot does not take an Incredibly Tough mission fight
+        // (Warchief Vatgit lv16 on L10-12 bots). The step stops like a battlefield below its solo floor: stopTrip and
+        // the 5/10/20/40-minute backoff, so the bot levels or joins a party and comes back.
+        const auto con = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), mob));
+        if (missionFightRefused(safeSoloPicksOn(), PChar->PParty != nullptr, trip.job || trip.subjob || trip.lb, orderedThisMob(bot.orderedFocus, mob->id), con))
+        {
+            static std::map<uint32, uint32> hardSaid;
+            if (const auto said = hardSaid.find(bot.charId); said == hardSaid.end() || said->second != mob->id)
+            {
+                hardSaid[bot.charId] = mob->id;
+                ShowInfoFmt("bots: {} mission fight too hard solo: {} (lv {}, Incredibly Tough, needs a party)", bot.name, prettyName(mob->getName()),
+                            static_cast<int>(mob->GetMLevel()));
+            }
+            stopTrip(bot, tick, "fight too hard solo");
+            return true;
+        }
         if (clearNoted)
         {
             trip.farmNoted = false;

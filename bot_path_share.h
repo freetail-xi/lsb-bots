@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -23,10 +24,19 @@ namespace bots::pathshare
 // one bot at a time in round-robin order (the head of the queue). Its time is kept out of the shared budget and the
 // planner's window, so it can never use their share; it is still the lowest priority: while the shared budget is
 // spent it waits, unless the head has waited starveMs (then it runs anyway, still inside the caps).
+// S415 R10: the slice is adaptive. perTick searches a tick are the base share (the R5 rule: they need only budget
+// room, or the starve wait at the head). Past them, up to maxTick a tick run only while the tick's shared path time
+// (PATH_BUDGET_MS spent plus this tick's far time) has room (the caller's extraRoom), always under perSecond in any
+// 1000 ms. window: how many bots at the front of the queue may run when they ask. R5..R9 ran only the head, and a
+// waiting bot asks only on its think (every AWAY_THINK_EVERY ticks), so the head was often not asking when the slice
+// had room: ~40 searches a minute whatever the caps. The order stays FIFO: nobody behind the window runs before the
+// window does, and a bot granted a search goes to the back as before. The defaults are the R5..R9 rule exactly.
 struct FarCaps
 {
     int          perTick{ 1 };
     int          perSecond{ 2 };
+    int          maxTick{ 1 };  // S415 R10: hard per-tick ceiling, extra grants above perTick need extraRoom
+    int          window{ 1 };   // S415 R10: queue positions that may run (1 = the head only)
     std::int64_t staleMs{ 3000 };  // floor: a queued bot that has not asked for staleAfter() left the queue (walk ended)
     std::int64_t starveMs{ 5000 }; // the head runs past a spent shared budget after this long at the head
     std::int64_t thinkMs{ 400 };   // S415 R6: the slowest bot's think interval (AWAY_THINK_EVERY x 400 ms)
@@ -70,7 +80,10 @@ public:
     // continuing: the bot holds a plan with a search already paid (farPend). It goes to the front of the queue,
     // so a plan's forward / reverse / join searches run on consecutive turns and the pending plan never goes stale.
     // budgetRoom: the shared PATH_BUDGET_MS budget is not spent (always true while it is off).
-    auto ask(const std::uint32_t bot, const std::uint64_t tickId, const std::int64_t nowMs, const bool continuing, const bool budgetRoom) -> FarAsk
+    // S415 R10: extraRoom: the tick's shared path time (PATH_BUDGET_MS spent plus far time this tick) has room for
+    // one more search above the base share (perTick). False keeps the R5..R9 rule.
+    auto ask(const std::uint32_t bot, const std::uint64_t tickId, const std::int64_t nowMs, const bool continuing, const bool budgetRoom,
+             const bool extraRoom = false) -> FarAsk
     {
         roll(tickId, nowMs);
         if (const auto it = asked_.find(bot); it == asked_.end())
@@ -89,19 +102,28 @@ public:
         {
             it->second.lastAsk = nowMs;
         }
-        dropStaleHeads(bot, nowMs);
-        const auto answer = decide(bot, nowMs, budgetRoom);
+        dropStale(bot, nowMs);
+        const auto at     = position(bot);
+        const auto answer = decide(at, nowMs, budgetRoom, extraRoom);
         if (const auto it = asked_.find(bot); it != asked_.end())
         {
             it->second.budget = answer == FarAsk::Budget;
         }
         if (answer == FarAsk::Run)
         {
+            if (usedTick_ >= caps_.perTick)
+            {
+                ++minuteExtra_;
+            }
+            if (at > 0)
+            {
+                ++minuteBehind_;
+            }
             ++usedTick_;
             grants_.push_back(nowMs);
             ++minuteRun_;
             asked_.erase(bot);
-            queue_.pop_front();
+            queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(at));
             noteHead(nowMs);
         }
         else
@@ -115,6 +137,18 @@ public:
     void setThinkMs(const std::int64_t thinkMs)
     {
         caps_.thinkMs = thinkMs;
+    }
+
+    // S415 R10: queue positions that may run (the caller sets maxTick x think ticks, so the bots in the window ask
+    // about maxTick times a tick between them). At least 1.
+    void setWindow(const int window)
+    {
+        caps_.window = std::max(1, window);
+    }
+
+    [[nodiscard]] auto caps() const -> const FarCaps&
+    {
+        return caps_;
     }
 
     [[nodiscard]] auto staleAfter() const -> std::int64_t
@@ -152,13 +186,17 @@ public:
     {
         std::int64_t run{};
         std::int64_t deferred{};
+        std::int64_t extra{};  // S415 R10: runs above the base share (perTick) this minute
+        std::int64_t behind{}; // S415 R10: runs by a bot behind the head (inside the window)
     };
 
     auto takeMinute() -> Minute
     {
-        const Minute held{ minuteRun_, minuteDeferred_ };
+        const Minute held{ minuteRun_, minuteDeferred_, minuteExtra_, minuteBehind_ };
         minuteRun_      = 0;
         minuteDeferred_ = 0;
+        minuteExtra_    = 0;
+        minuteBehind_   = 0;
         return held;
     }
 
@@ -191,45 +229,84 @@ private:
         }
     }
 
-    // A head is stale when it has not asked for staleAfter(). S415 R6: the time a head spends waiting out the starve
-    // rule on a spent budget never counts: its staleness is measured from max(last ask, head since + starveMs).
-    void dropStaleHeads(const std::uint32_t asking, const std::int64_t nowMs)
+    // S415 R10: the bot's place in the queue (queue_.size() when it is not queued).
+    [[nodiscard]] auto position(const std::uint32_t bot) const -> std::size_t
+    {
+        const auto limit = std::min(queue_.size(), static_cast<std::size_t>(std::max(1, caps_.window)));
+        for (std::size_t i = 0; i < limit; ++i)
+        {
+            if (queue_[i] == bot)
+            {
+                return i;
+            }
+        }
+        return queue_.size();
+    }
+
+    // A queued bot is stale when it has not asked for staleAfter(). S415 R6: the time a head spends waiting out the
+    // starve rule on a spent budget never counts: its staleness is measured from max(last ask, head since + starveMs).
+    // S415 R10: every bot inside the window is checked (any of them may run), not only the head; the asking bot never.
+    void dropStale(const std::uint32_t asking, const std::int64_t nowMs)
     {
         const auto staleMs = staleAfter();
-        while (!queue_.empty() && queue_.front() != asking)
+        noteHead(nowMs);
+        std::size_t i = 0;
+        while (i < queue_.size() && i < static_cast<std::size_t>(std::max(1, caps_.window)))
         {
-            noteHead(nowMs);
-            const auto it = asked_.find(queue_.front());
+            const auto id = queue_[i];
+            if (id == asking)
+            {
+                ++i;
+                continue;
+            }
+            const auto it = asked_.find(id);
             if (it != asked_.end())
             {
-                const auto from = it->second.budget ? std::max(it->second.lastAsk, headSince_ + caps_.starveMs) : it->second.lastAsk;
+                const bool head = i == 0;
+                const auto from = head && it->second.budget ? std::max(it->second.lastAsk, headSince_ + caps_.starveMs) : it->second.lastAsk;
                 if (nowMs - from < staleMs)
                 {
-                    break;
+                    ++i;
+                    continue;
                 }
-            }
-            if (it != asked_.end())
-            {
                 asked_.erase(it);
             }
-            queue_.pop_front();
+            queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(i));
+            if (i == 0)
+            {
+                noteHead(nowMs);
+            }
         }
         noteHead(nowMs);
     }
 
-    auto decide(const std::uint32_t bot, const std::int64_t nowMs, const bool budgetRoom) const -> FarAsk
+    auto decide(const std::size_t at, const std::int64_t nowMs, const bool budgetRoom, const bool extraRoom) const -> FarAsk
     {
-        if (queue_.empty() || queue_.front() != bot)
+        if (at >= queue_.size() || at >= static_cast<std::size_t>(std::max(1, caps_.window)))
         {
             return FarAsk::Queued;
         }
-        if (usedTick_ >= caps_.perTick || static_cast<int>(grants_.size()) >= caps_.perSecond)
+        const int ceiling = std::max(caps_.perTick, caps_.maxTick);
+        if (usedTick_ >= ceiling || static_cast<int>(grants_.size()) >= caps_.perSecond)
         {
             return FarAsk::Full;
         }
-        if (!budgetRoom && nowMs - headSince_ < caps_.starveMs)
+        // Above the base share: only while the tick's shared path time has room (never on the starve rule).
+        if (usedTick_ >= caps_.perTick && !(extraRoom && budgetRoom))
         {
-            return FarAsk::Budget;
+            return FarAsk::Full;
+        }
+        if (!budgetRoom)
+        {
+            // Lowest priority. Only the head waits out the starve rule; the rest of the window waits behind it.
+            if (at != 0)
+            {
+                return FarAsk::Queued;
+            }
+            if (nowMs - headSince_ < caps_.starveMs)
+            {
+                return FarAsk::Budget;
+            }
         }
         return FarAsk::Run;
     }
@@ -250,6 +327,138 @@ private:
     std::int64_t                                headSince_{};
     std::int64_t                                minuteRun_{};
     std::int64_t                                minuteDeferred_{};
+    std::int64_t                                minuteExtra_{};
+    std::int64_t                                minuteBehind_{};
+};
+
+// S415 R10: the far slice's production caps and window. One search a tick is the base share (R5); up to 6 a tick and
+// 15 in any second while the tick's shared path time has room. The window is 2 x maxTick x the think interval in
+// ticks (at most 64): a waiting bot asks once per think, and bots that joined the queue on the same tick share a
+// think phase, so twice the bare need keeps about maxTick askers in the window on any tick.
+inline constexpr FarCaps kFarCapsR10{ .perTick = 1, .perSecond = 15, .maxTick = 6, .window = 12 };
+
+inline auto farWindow(const int maxTick, const std::int64_t thinkMs, const std::int64_t tickMs = 400) -> int
+{
+    const auto thinkTicks = std::max<std::int64_t>(1, (thinkMs + tickMs - 1) / std::max<std::int64_t>(1, tickMs));
+    return static_cast<int>(std::clamp<std::int64_t>(2 * static_cast<std::int64_t>(std::max(1, maxTick)) * thinkTicks, 1, 64));
+}
+
+// S415 R10: extra far searches need room in the tick's shared path time. Budget on: PATH_BUDGET_MS spent (navmesh +
+// planner, the shared spentNs) plus this tick's far time is under the budget. Budget off: the far time alone is under
+// offLimitNs (there is no shared budget to measure against).
+inline auto farExtraRoom(const bool budgetOn, const std::int64_t sharedSpentNs, const std::int64_t farTickNs, const std::int64_t limitNs,
+                         const std::int64_t offLimitNs) -> bool
+{
+    if (!budgetOn)
+    {
+        return farTickNs < offLimitNs;
+    }
+    return sharedSpentNs + farTickNs < limitNs;
+}
+
+// S415 R10: a successful (Full) far route kept per zone line and coarse start cell, so later walkers on the same line
+// from the same place reuse it instead of a new 2048-node search. The key packs the line and a cell of cellXZ yalms
+// flat and cellY yalms high. Entries expire after ttlMs and the cache holds at most cap of them.
+inline constexpr float        kFarCellXZ   = 10.0f;
+inline constexpr float        kFarCellY    = 5.0f;
+inline constexpr std::int64_t kFarCacheTtl = 30LL * 60 * 1000;
+inline constexpr std::size_t  kFarCacheCap = 8192;
+
+inline auto farCellKey(const std::uint32_t line, const float x, const float y, const float z) -> std::uint64_t
+{
+    const auto cell = [](const float v, const float size) -> std::uint64_t
+    {
+        if (!std::isfinite(v))
+        {
+            return 0;
+        }
+        const auto c = static_cast<std::int64_t>(std::floor(std::clamp(v / size, -32768.0f, 32767.0f)));
+        return static_cast<std::uint64_t>(static_cast<std::uint16_t>(static_cast<std::int16_t>(std::clamp<std::int64_t>(c, -32768, 32767))));
+    };
+    return (static_cast<std::uint64_t>(line & 0xFFFFu) << 48) | (cell(x, kFarCellXZ) << 32) | (cell(z, kFarCellXZ) << 16) | cell(y, kFarCellY);
+}
+
+template <class Route>
+class FarRouteCache
+{
+public:
+    explicit FarRouteCache(const std::int64_t ttlMs = kFarCacheTtl, const std::size_t cap = kFarCacheCap)
+    : ttlMs_(ttlMs)
+    , cap_(cap)
+    {
+    }
+
+    // The route for this key, or nullptr (none, or expired: an expired entry is dropped).
+    auto find(const std::uint64_t key, const std::int64_t nowMs) -> const Route*
+    {
+        const auto it = rows_.find(key);
+        if (it == rows_.end())
+        {
+            return nullptr;
+        }
+        if (nowMs - it->second.storedMs >= ttlMs_)
+        {
+            rows_.erase(it);
+            return nullptr;
+        }
+        return &it->second.route;
+    }
+
+    // Keep (or refresh) a route. False when the cache is full of live entries.
+    auto store(const std::uint64_t key, Route route, const std::int64_t nowMs) -> bool
+    {
+        if (const auto it = rows_.find(key); it != rows_.end())
+        {
+            it->second = Entry{ std::move(route), nowMs };
+            return true;
+        }
+        if (rows_.size() >= cap_)
+        {
+            prune(nowMs);
+            if (rows_.size() >= cap_)
+            {
+                return false;
+            }
+        }
+        rows_.emplace(key, Entry{ std::move(route), nowMs });
+        return true;
+    }
+
+    void drop(const std::uint64_t key)
+    {
+        rows_.erase(key);
+    }
+
+    void prune(const std::int64_t nowMs)
+    {
+        for (auto it = rows_.begin(); it != rows_.end();)
+        {
+            if (nowMs - it->second.storedMs >= ttlMs_)
+            {
+                it = rows_.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
+
+    [[nodiscard]] auto size() const -> std::size_t
+    {
+        return rows_.size();
+    }
+
+private:
+    struct Entry
+    {
+        Route        route;
+        std::int64_t storedMs{};
+    };
+
+    std::int64_t                               ttlMs_;
+    std::size_t                                cap_;
+    std::unordered_map<std::uint64_t, Entry>   rows_;
 };
 
 // The route planner's per-tick cap (MOVE_PLANS_PER_TICK plans, MOVE_PLAN_MS of search). Before R5 the milliseconds
