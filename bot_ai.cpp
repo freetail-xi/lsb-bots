@@ -4450,6 +4450,10 @@ struct TableStay
     bool                           spotLogged{};
     int                            spotLive{}; // fitting prey inside the spot on the last look
     timer::time_point              spotDry{}; // no fitting prey inside the built spot since this
+    // S415 R32 (PARTY_LOCAL_FIRST): spots this stay left as dry after a lift (capSpotDry): never picked again this stay, so
+    // the party does not move between two dry spots and back; every spot tried: the camp is outgrown.
+    std::set<uint32>               leftDry;
+    bool                           capDrySaid{}; // the "looks for another camp" line for a bound-dry camp, once per stay
     timer::time_point              nextCheck{};
     std::optional<TablePin>        pin;
     std::map<uint32, timer::time_point> seen; // mob id, last time it was alive in the level window
@@ -5838,7 +5842,7 @@ auto pickLiveSpot(const CCharEntity* PChar, CZone* PZone, const std::vector<camp
 }
 
 // The next built spot of this row that is free and has live camp prey. Empty when every other opening is dry or full.
-auto pickLivePartySpot(CCharEntity* PChar, const uint16 row, const uint32 exceptId) -> std::optional<camps::Spot>
+auto pickLivePartySpot(CCharEntity* PChar, const uint16 row, const uint32 exceptId, const std::set<uint32>* leftDry = nullptr) -> std::optional<camps::Spot>
 {
     if (PChar == nullptr || row >= camps::kCamps.size())
     {
@@ -5850,8 +5854,13 @@ auto pickLivePartySpot(CCharEntity* PChar, const uint16 row, const uint32 except
     {
         return std::nullopt;
     }
-    const int  level = averageLevel(PChar);
-    const auto pick  = pickLiveSpot(PChar, PZone, campSpotsForRow(row), true, [&](CMobEntity* PMob) { return campMob(PMob, campRow.targets, level); }, exceptId);
+    const int level = averageLevel(PChar);
+    auto      built = campSpotsForRow(row);
+    if (leftDry != nullptr)
+    {
+        pullcap::dropTriedSpots(built, *leftDry); // S415 R32: not back to a spot this stay left dry
+    }
+    const auto pick = pickLiveSpot(PChar, PZone, built, true, [&](CMobEntity* PMob) { return campMob(PMob, campRow.targets, level); }, exceptId);
     return pick.spot;
 }
 
@@ -6128,25 +6137,40 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             const int level = averageLevel(PChar);
             noteSeen(*stay, PChar->loc.zone, level, tick);
             stay->outgrown = level > static_cast<int>(stay->hi);
+            // S415 R32 (PARTY_LOCAL_FIRST): after a lift the bounded window has found only prey above it (capSpotDry):
+            // the spot counts as dry now, though it has prey the bound refuses (the puller already waited the stall out).
+            const bool capDry = capSpotDry(PChar);
             // A built spot that has been empty for a few minutes tries another spot of the same row
             // before the party gives the zone up. No spots at all keeps the old "fewer than two mobs" leave.
             if (!stay->outgrown && stay->spotId != 0)
             {
                 // spotLive is this look. seen keeps a mob for five minutes after it dies, which is too slow to leave a spot.
-                if (stay->spotLive == 0)
+                if (stay->spotLive == 0 || capDry)
                 {
+                    if (capDry && (stay->spotDry == timer::time_point{} || tick - stay->spotDry < kSpotDry))
+                    {
+                        stay->spotDry = tick - kSpotDry;
+                    }
                     if (stay->spotDry == timer::time_point{})
                     {
                         stay->spotDry = tick;
                     }
                     if (!busy && partyRested(PChar) && tick - stay->spotDry >= kSpotDry)
                     {
-                        if (const auto next = pickLivePartySpot(PChar, stay->index, stay->spotId))
+                        if (const auto next = pickLivePartySpot(PChar, stay->index, stay->spotId, &stay->leftDry))
                         {
                             // The spot underfoot stays claimed. The next one is pending until they arrive.
                             // A second party that took it in the same check does not start this walk.
                             if (claimNextSpot(PChar->id, next->id, campKeyForParty(PChar->PParty->GetPartyID())))
                             {
+                                if (capDry)
+                                {
+                                    // S415 R32: this spot is not picked again this stay (no ping-pong between dry spots).
+                                    stay->leftDry.insert(stay->spotId);
+                                    ShowInfoFmt("bots: {}'s party: only prey above the bounded window here, moves to spot {} ({} of the row left dry)",
+                                                PChar->getName(), next->id, stay->leftDry.size());
+                                    clearCapDry(PChar);
+                                }
                                 stay->spotNext   = next->id;
                                 stay->spotDry    = {};
                                 stay->seen.clear();
@@ -6182,7 +6206,17 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             }
             else if (!stay->outgrown)
             {
-                stay->outgrown = stay->seen.size() < 2;
+                stay->outgrown = stay->seen.size() < 2 || capDry;
+            }
+            if (capDry && stay->outgrown && !stay->capDrySaid)
+            {
+                stay->capDrySaid = true;
+                if (stay->spotId != 0)
+                {
+                    stay->leftDry.insert(stay->spotId);
+                }
+                ShowInfoFmt("bots: {}'s party: only prey above the bounded window at this camp ({} spot(s) left dry), looks for another camp",
+                            PChar->getName(), stay->leftDry.size());
             }
             if (!stay->outgrown)
             {
@@ -21575,6 +21609,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
 
+    // S415 R32 (PARTY_LOCAL_FIRST): a leader drops its shop trip as a member does on joining: when it begins recruiting
+    // (the trip is older than its recruit row), leads a party at a camp or heading out, or the vendor is in another zone.
+    if (bot.shop)
+    {
+        dropLeadShop(bot, PChar);
+    }
     // A real player's party is not the solo grind. Drop a half-finished walk so leaving later starts clean.
     if (bot.withPlayer || PChar->PParty != nullptr)
     {

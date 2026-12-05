@@ -129,6 +129,30 @@ int main()
         check(countsText(c) == "at camp 3, gathering at camp 3, forming (recruiting) 1", "summary counts, largest first");
         check(countsText({}) == "none", "summary, empty");
     }
+
+    // ---- S415 R32: a leader's shop trip ----
+    {
+        using bots::idleparty::LeadShopFacts;
+        using bots::idleparty::leadDropsShop;
+        LeadShopFacts f;
+        f.on    = true;
+        f.leads = true;
+        check(!leadDropsShop(f), "R32 shop: leader recruiting in town, trip begun after, same zone: kept");
+        f.tripBefore = true;
+        check(leadDropsShop(f), "R32 shop: trip from before the recruit row: dropped (begins recruiting)");
+        f.tripBefore = false;
+        f.campOrOut  = true;
+        check(leadDropsShop(f), "R32 shop: party holds a camp / heads out: dropped");
+        f.campOrOut = false;
+        f.otherZone = true;
+        check(leadDropsShop(f), "R32 shop: vendor in another zone: dropped");
+        f.leads = false;
+        check(!leadDropsShop(f), "R32 shop: not leading: the member rules (onShopTrip) apply, not this");
+        f.leads = true;
+        f.on    = false;
+        check(!leadDropsShop(f), "R32 shop: switch off: kept");
+    }
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

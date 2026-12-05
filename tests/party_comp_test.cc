@@ -229,6 +229,40 @@ int main()
         check(!inviterHolds(false, -1), "no zone-in known, not zoning: sent");
     }
 
+
+    // ---- S415 R32: Lirasha's party (5 here, avg 12, WHM10 + WAR tank): no stall releases it past avg + 2 ----
+    {
+        using namespace bots::pullcap;
+        const std::vector<Member> lirasha{ { kWHM, 10 }, { kWAR, 13 }, { kWAR, 12 }, { kMNK, 13 }, { kTHF, 12 } };
+        const auto c    = compOf(lirasha);
+        const auto over = healerCapOver(c);
+        check(c.healer && c.healerTop == 10 && c.meleeTank && over == 1, "R32 Lirasha: low healer with a melee tank, avg + 1");
+        CompStall          cs;
+        ShortStall         ss;
+        const std::int64_t t0    = 1000 * kSec;
+        int                top   = 0;
+        bool               cap14 = true;
+        // 20 min of looks every 5 s with Sylvestre lv17 the only prey (refused by whichever cap is lowest).
+        for (std::int64_t t = t0; t <= t0 + 20 * 60 * kSec; t += 5 * kSec)
+        {
+            const bool released = ss.notch || shortLifted(ss) || cs.step > 0;
+            const auto lv = pullLevels(13, 6, 12, true, 5, 12, ss.notch, shortLifted(ss), healerCapTop(compStallOver(over, cs.step, 5, ss.notch), 12, 12),
+                                       released, !over.has_value());
+            top           = maxPullLevel(lv);
+            cap14         = cap14 && top <= 14;
+            const bool sk = 17 > top;
+            (void)compStallStep(cs, over, false, sk && lv.healerCapped, t);
+            (void)shortStallStep(ss, lv.isShort, 5, false, sk && lv.shortCapped && !lv.healerCapped, t);
+        }
+        check(cap14 && top == 14, "R32 Lirasha: 20 min of stalls (step-up, lift, escape): never past lv14, Sylvestre lv17 never pullable");
+        check(cs.step == 2 && shortLifted(ss), "R32 Lirasha: both the escape and the lift ran (the bound holds after them)");
+        // A healer at 13 on a full party: no composition cap; a released window would be avg + 3, unreleased the band.
+        const std::vector<Member> six{ { kWHM, 13 }, { kWAR, 13 }, { kWAR, 12 }, { kMNK, 13 }, { kTHF, 12 }, { kWHM, 10 } };
+        check(!healerCapOver(compOf(six)).has_value(), "R32: a lv13 WHM: no composition cap");
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 6, 12, false, false, std::nullopt, true, true)) == 15, "R32: full + real healer, released: avg + 3");
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 6, 12, false, false, std::nullopt, false, true)) == 17, "R32: full + real healer: the camp band");
+    }
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

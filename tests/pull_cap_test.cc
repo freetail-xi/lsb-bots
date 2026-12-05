@@ -592,6 +592,75 @@ auto main() -> int
         check(huntHoldStep(fastOld, true, t0 + 5200, 400) == HuntHoldStep::Hold && fastOld.since == t0 + 5200, "R30: a 400 ms thinker: 5.2 s unseen restarts");
     }
 
+
+    // ---- S415 R32: the bound on a released window (Lirasha, Buburimu: 5 here, avg 12, WHM10 + WAR tank) ----
+    {
+        // levelOf 13 (highest), six listed (one away), party average 12, present 5 at avg 12. Composition cap: low healer
+        // with a melee tank, avg + 1 = lv13. R26 step 2 (cap off) and R22's lift (short cap off): before R32 the window was
+        // levelOf + sizeGap(6) under the band = min(18, 17) = lv17 (Sylvestre lv17, four dead).
+        const auto pre = pullLevels(13, 6, 12, true, 5, 12, true, true, std::nullopt);
+        check(maxPullLevel(pre) == 17, "R32: evidence: unbounded lift + escape gave lv17");
+        const auto lv = pullLevels(13, 6, 12, true, 5, 12, true, true, std::nullopt, true, false);
+        check(maxPullLevel(lv) == 14 && lv.boundCapped, "R32: lifted + escaped, low healer, 5 here: bounded at avg + 2 = lv14");
+        check(lv.level + lv.beforeBound == 17, "R32: the bound's skip window reaches the lifted top (Sylvestre counts as bound-skipped)");
+        check(!lv.shortCapped && !lv.healerCapped, "R32: only the bound holds it (short lifted, composition off)");
+        // Escape step 1 (low healer: +1 -> +2 = lv14) under a lifted short cap: the composition cap is the binding one.
+        const auto s1 = pullLevels(13, 6, 12, true, 5, 12, true, true, std::optional<int>(14), true, false);
+        check(maxPullLevel(s1) == 14 && s1.healerCapped && !s1.boundCapped, "R32: step 1 at lv14, the bound not lower");
+        // The short step-up alone (5 here: +3 before R32) with a real healer: bounded at +2 for a short party.
+        const auto notch = pullLevels(13, 6, 12, true, 5, 12, true, false, std::nullopt, true, true);
+        check(maxPullLevel(notch) == 14 && notch.shortCapped, "R32: short step-up at five: avg + 2 (was avg + 3)");
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 5, 12, true, false)) == 15, "R32: ... (the unbounded step-up was lv15)");
+        // Short party, real healer, lifted: still avg + 2.
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 4, 12, true, true, std::nullopt, true, true)) == 14, "R32: four here, real healer, lifted: avg + 2");
+        // Three here, no healer, lifted and escaped: avg 10 + 2.
+        check(maxPullLevel(pullLevels(11, 6, 10, true, 3, 10, true, true, std::nullopt, true, false)) == 12, "R32: three here, no healer, lifted: avg + 2");
+        // A full party: no healer escaped to step 2: avg + 2; a real healer (released): avg + 3; never released: the band.
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 6, 12, false, false, std::nullopt, true, false)) == 14, "R32: full, no/low healer, escaped: avg + 2");
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 6, 12, false, false, std::nullopt, true, true)) == 15, "R32: full, real healer, released: avg + 3");
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 6, 12)) == 17, "R32: full, real healer, nothing released: the camp band avg + 5");
+        check(releaseBoundOver(5, true) == 2 && releaseBoundOver(6, false) == 2 && releaseBoundOver(6, true) == 3 && releaseBoundOver(1, true) == 2,
+              "R32: releaseBoundOver table");
+        // Switch off: no bound.
+        check(maxPullLevel(pullLevels(13, 6, 12, false, 5, 12, true, true, std::nullopt, true, false)) == 17, "R32: switch off: no bound");
+        // A bound under the measuring level moves the level down (the weak side follows), toughest 0.
+        const auto low = pullLevels(15, 6, 12, true, 5, 10, true, true, std::nullopt, true, false);
+        check(low.level == 12 && maxPullLevel(low) == 12 && low.toughest == 0, "R32: bound under levelOf: measured from the bound (avg 10 + 2)");
+        // Nobody at camp: the bound is from the party average.
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 0, 0, false, true, std::nullopt, true, false)) <= 14, "R32: nobody here: bound from avgAll");
+    }
+
+    // ---- S415 R32: only prey above the bound after a lift: the spot is dry ----
+    {
+        const std::int64_t t0 = 50 * kMin;
+        BoundDry d;
+        check(!boundDryStep(d, false, false, true, t0) && d.since == 0, "R32 dry: no lift: no clock");
+        check(!boundDryStep(d, true, false, false, t0) && d.since == 0, "R32 dry: lifted, nothing refused: no clock");
+        check(!boundDryStep(d, true, false, true, t0) && d.since == t0, "R32 dry: a bound refusal starts the clock");
+        check(!boundDryStep(d, true, false, false, t0 + kBoundDryMs - 1) && !d.dry, "R32 dry: the mob briefly missing keeps it; 59 s: not dry");
+        check(boundDryStep(d, true, false, false, t0 + kBoundDryMs) && d.dry, "R32 dry: 1 min: the spot is dry");
+        check(!boundDryStep(d, true, false, true, t0 + 2 * kBoundDryMs) && d.dry, "R32 dry: said once, held");
+        check(!boundDryStep(d, true, true, false, t0 + 2 * kBoundDryMs) && !d.dry && d.since == 0, "R32 dry: something pullable clears it");
+        BoundDry e;
+        (void)boundDryStep(e, true, false, true, t0);
+        (void)boundDryStep(e, true, false, true, t0 + kBoundDryMs);
+        check(e.dry && !boundDryStep(e, false, false, true, t0 + kBoundDryMs + 1) && !e.dry, "R32 dry: the lift ending (tier up, too few) resets it");
+
+        struct S
+        {
+            std::uint32_t id{};
+        };
+        std::vector<S>          row{ { 1 }, { 2 }, { 3 } };
+        std::set<std::uint32_t> left{ 1 };
+        dropTriedSpots(row, left);
+        check(row.size() == 2 && row[0].id == 2 && row[1].id == 3, "R32 spots: a spot left dry is not picked again (no A -> B -> A)");
+        left.insert(2);
+        left.insert(3);
+        std::vector<S> all{ { 1 }, { 2 }, { 3 } };
+        dropTriedSpots(all, left);
+        check(all.empty(), "R32 spots: every spot tried: nothing left (the camp is outgrown)");
+    }
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

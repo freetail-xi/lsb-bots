@@ -228,4 +228,24 @@ inline auto countsText(const std::map<std::string, int>& counts) -> std::string
     return text.empty() ? std::string("none") : text;
 }
 
+// ---- S415 R32 (PARTY_LOCAL_FIRST): a leader's shop trip ----
+// A member's trip ends when it joins a party ("stops shopping: joined a party"); a leader kept its own, and its party sat
+// "at camp - leader busy (shop)". A bot that leads (a recruit row, or a party of two or more it leads) drops its shop trip
+// ("stops shopping: leads a party") when the trip began before the lead (its recruit row), or the party holds a camp, is
+// heading out or walking back, or the trip's vendor is in another zone. A trip begun while recruiting in the same town
+// (a weapon buy beside the party) may finish. The same rule refuses a new trip while leading.
+struct LeadShopFacts
+{
+    bool on{};          // PARTY_LOCAL_FIRST
+    bool leads{};       // a recruit row, or leader of a party of 2+
+    bool tripBefore{};  // the trip began before the recruit row
+    bool campOrOut{};   // the party holds a camp (recruit campAvg / atCamp), heads out, or walks back
+    bool otherZone{};   // the vendor is not in the leader's zone
+};
+
+inline auto leadDropsShop(const LeadShopFacts& f) -> bool
+{
+    return f.on && f.leads && (f.tripBefore || f.campOrOut || f.otherZone);
+}
+
 } // namespace bots::idleparty

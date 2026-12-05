@@ -12,6 +12,7 @@
 #include "bot_meet.h"
 #include "bot_route.h"
 #include "bot_wage.h"
+#include "bot_idle_party.h"
 #include "bot_shops_data.h"
 
 #include "common/database.h"
@@ -722,9 +723,50 @@ auto freeRoom(CCharEntity* PChar) -> int
     return PBag != nullptr ? static_cast<int>(PBag->GetFreeSlotsCount()) : -1;
 }
 
+} // namespace
+
+// S415 R32 (PARTY_LOCAL_FIRST): see bots.h. A member's trip ends on joining (onShopTrip, notePlayerFollow); this is the
+// leader's: recruiting, leading a party, its party heading out.
+auto leadHoldsShop(const Bot& bot, const CCharEntity* PChar, const xi::ZoneId vendorZone, const timer::time_point begun) -> bool
+{
+    if (!partyLocalFirstOn() || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    const bool leadsParty = PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->members.size() >= 2;
+    const auto* rec       = recruitByLeader(PChar->id);
+    if (rec == nullptr && leadsParty)
+    {
+        rec = recruitFor(PChar);
+    }
+    idleparty::LeadShopFacts f;
+    f.on         = true;
+    f.leads      = leadsParty || rec != nullptr;
+    f.tripBefore = rec != nullptr && begun != timer::time_point{} && begun < rec->since;
+    f.campOrOut  = (rec != nullptr && (rec->campAvg > 0 || rec->atCamp)) || bot.headingOut || bot.returnUntil != timer::time_point{};
+    f.otherZone  = vendorZone != PChar->getZone();
+    return idleparty::leadDropsShop(f);
+}
+
+void dropLeadShop(Bot& bot, const CCharEntity* PChar)
+{
+    if (bot.shop && leadHoldsShop(bot, PChar, bot.shop->zone, bot.shop->begun))
+    {
+        noteShopStop(bot, "leads a party");
+    }
+}
+
+namespace
+{
+
 void beginTrip(Bot& bot, CCharEntity* PChar, const uint16 vendorIndex, const bool selling, const timer::time_point tick)
 {
     const auto& vendor = shops::kVendors[vendorIndex];
+    // S415 R32: no new trip that a leader would drop at once (the callers see no bot.shop: no trip).
+    if (leadHoldsShop(bot, PChar, static_cast<xi::ZoneId>(vendor.zone), tick))
+    {
+        return;
+    }
     ShopTrip    trip;
     trip.selling  = selling;
     trip.vendor   = vendorIndex;
@@ -736,6 +778,7 @@ void beginTrip(Bot& bot, CCharEntity* PChar, const uint16 vendorIndex, const boo
     trip.guild    = vendor.guild != 0;
     trip.budget   = budgetOf(PChar);
     trip.until    = tick + kShopCap;
+    trip.begun    = tick;
     // A cross-zone walk the hop cap already accepted was dying on the 20 minute shop cap.
     if (PChar != nullptr && static_cast<uint16>(PChar->getZone()) != vendor.zone)
     {
@@ -2077,6 +2120,10 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
         return false;
     }
     beginTrip(bot, PChar, static_cast<uint16>(best), false, timer::now());
+    if (!bot.shop) // S415 R32: a leader's trip refused (leadHoldsShop)
+    {
+        return false;
+    }
     auto&       trip = *bot.shop;
     if (ownGil || early)
     {

@@ -2413,6 +2413,7 @@ struct ShopTrip
     bool              started{};    // the walk, the zone change, or the talk actually began. A decision alone is not a trip
     bool              stopLogged{}; // noteShopStop already wrote the stop line
     timer::time_point until{};
+    timer::time_point begun{};     // S415 R32: when beginTrip made it (a trip from before the leader's recruit row is dropped)
     bool              partyTown{}; // a weapon buy that may finish while a party is idle in this town
     bool              smallPurse{}; // log "(small purse)": the purse was under the old 1000 reserve
     bool              earlyBuy{};   // SMALL_PURSE trip. One that spends nothing waits before another ask
@@ -4036,6 +4037,12 @@ auto regineCutscene(const CCharEntity* PChar) -> bool;
 auto shopMenuToClose(const CCharEntity* PChar, uint32 shopNpc) -> bool;
 // Logs the stop only after the walk started, then drops the trip.
 void noteShopStop(Bot& bot, const char* why);
+// S415 R32 (PARTY_LOCAL_FIRST): a bot that leads a party (recruit row, or leader of 2+) keeps no shop trip that began
+// before the lead, or while its party holds a camp / heads out / walks back, or to a vendor in another zone
+// (bot_idle_party.h leadDropsShop). leadHoldsShop: that rule for a trip to vendorZone begun at `begun` (beginTrip refuses
+// a new one); dropLeadShop: ends the trip it holds ("stops shopping: leads a party"). False / nothing with the switch off.
+auto leadHoldsShop(const Bot& bot, const CCharEntity* PChar, xi::ZoneId vendorZone, timer::time_point begun) -> bool;
+void dropLeadShop(Bot& bot, const CCharEntity* PChar);
 void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the menu and drop the walk
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 // GIL_WAGE: sell surplus, or buy the next scroll or bronze piece, when the purse cannot pay.
@@ -4237,6 +4244,11 @@ void noteIdleBlocker(uint32 leaderId, const std::string& why, timer::time_point 
 // camp zone is unsafe for that level and below for 30 min (ms left, 0 when none). Both false / 0 with the switch off.
 // S415 R20: the mark is this process's table and the one PLeader carries (char vars set at the wipe; another process).
 auto partyRestAsked(const CCharEntity* PChar) -> bool;
+// S415 R32 (PARTY_LOCAL_FIRST): after a lift (the short cap lifted, or the composition escape at step 2) the bounded
+// window found only prey above it for a minute: the spot is dry. watchCampLevel moves the party (another spot of the row
+// it has not left dry this stay, or another camp). clearCapDry starts it over (after the move).
+auto capSpotDry(const CCharEntity* PLeader) -> bool;
+void clearCapDry(const CCharEntity* PLeader);
 // S415 R21: the mark is the asking party's own only (its leader's row, and the marks its own bots carry).
 // S415 R22: a carried mark counts only when the leader it was set under leads this party or is still a member.
 auto campUnsafeFor(const CCharEntity* PLeader, xi::ZoneId zone, int level, timer::time_point tick) -> std::int64_t;

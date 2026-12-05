@@ -170,6 +170,9 @@ struct Pull
     int                                   compCapSaid{ -1 }; // the composition cap's top last logged (-1: none in force)
     pullcap::CompStall                    compStall;      // S415 R26: the composition cap's 4-min step-up and 4 more to the short cap
     bool                                  healerSkipSaid{}; // "skips X: no healer" said since the last pull went out
+    // S415 R32 (PARTY_LOCAL_FIRST): the bound on a released window (pullcap::releaseBoundOver).
+    bool                                  boundSkipSaid{};  // "skips X: bounded after the lift" said since the last pull went out
+    pullcap::BoundDry                     boundDry;         // only prey above the bound after a lift: the spot is dry (capSpotDry)
     pullcap::TooFew                       tooFew;         // S415 R27: under kTooFewMin present at camp since (watchTooFew)
     // S415 R28 (A1, A6): set by the leader's watchTooFew, read by every too-few look.
     bool                                  leadWithPlayer{}; // the leader bot's withPlayer
@@ -1175,9 +1178,13 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     present         = seen.present;
     presentAvg      = seen.avg;
     // S415 R26: the composition cap's stall (Pull::compStall) steps it up, never past the short cap's window.
-    const auto compOver = pullcap::compStallOver(compCapOver(PChar, zone, camp), pull->compStall.step, present, pull->shortStall.notch);
-    return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, pull->shortStall.notch,
-                               pullcap::shortLifted(pull->shortStall), partycomp::healerCapTop(compOver, presentAvg, avgAll));
+    const auto rawOver  = compCapOver(PChar, zone, camp);
+    const auto compOver = pullcap::compStallOver(rawOver, pull->compStall.step, present, pull->shortStall.notch);
+    // S415 R32: a released window (the short step-up or lift, the composition escape) is bounded (pullcap::releaseBoundOver).
+    const bool lifted   = pullcap::shortLifted(pull->shortStall);
+    const bool released = pull->shortStall.notch || lifted || pull->compStall.step > 0;
+    return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, pull->shortStall.notch, lifted,
+                               partycomp::healerCapTop(compOver, presentAvg, avgAll), released, !rawOver.has_value());
 }
 
 // The camp's levels for this pull (or the puller's zone and `camp` with none).
@@ -1279,6 +1286,9 @@ struct ShortSkip
     // S415 R25: the nearest mob only the composition cap (no healer / a low healer) kept it off.
     CMobEntity* healerMob{};
     float       healerAway2{};
+    // S415 R32: the nearest mob only the bound on a released window kept it off.
+    CMobEntity* boundMob{};
+    float       boundAway2{};
 };
 
 auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point tick, ShortSkip* skipped = nullptr) -> CMobEntity*
@@ -1373,6 +1383,14 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                         {
                             skipped->healerMob   = PMob;
                             skipped->healerAway2 = away2;
+                        }
+                        // S415 R32: the bound on a released window (after the short cap and the composition cap let go).
+                        else if (skipped != nullptr && lv.boundCapped && !lv.shortCapped && !lv.healerCapped && gap > toughest && gap <= lv.beforeBound &&
+                                 !asked(PChar, PMob) && (skipped->boundMob == nullptr || away2 < skipped->boundAway2) &&
+                                 unpullable(PChar, PMob, camp, level, weakest, lv.beforeBound) == nullptr && !takenByPuller(PChar, PMob))
+                        {
+                            skipped->boundMob   = PMob;
+                            skipped->boundAway2 = away2;
                         }
                         return;
                     }
@@ -1767,6 +1785,7 @@ void moveCamp(CBattleEntity* PLeader, const position_t& pos)
     it->second.camp = pos;
     it->second.zone = PLeader->getZone();
     it->second.shortStall = {}; // S415 R21: a new spot starts the short party's stall over (R22: and ends a lift)
+    it->second.boundDry   = {}; // S415 R32: and the bound-dry mark
     notePullZones();
 }
 
@@ -1842,6 +1861,7 @@ void setCamp(CBattleEntity* PLeader)
     pull.camp    = PLeader->loc.p;
     pull.ordered = true; // a set_camp order. autoCamp leaves this spot alone.
     pull.shortStall = {}; // S415 R22: a new spot ends a lifted short cap
+    pull.boundDry   = {}; // S415 R32
     notePullZones();
     ShowInfoFmt("bots: {}'s party camps at {:.0f},{:.0f}", PLeader->getName(), pull.camp.x, pull.camp.z);
 }
@@ -2931,6 +2951,29 @@ void watchIdleParty(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     idleHour.seen[PChar->id] = { state, v.category };
 }
 
+// S415 R32 (PARTY_LOCAL_FIRST): the leader's camp is dry after a lift (only prey above the bounded window).
+auto capSpotDry(const CCharEntity* PLeader) -> bool
+{
+    if (PLeader == nullptr || PLeader->loc.zone == nullptr || !partyLocalFirstOn())
+    {
+        return false;
+    }
+    const auto it = pulls.find(PLeader->id);
+    return it != pulls.end() && it->second.boundDry.dry && it->second.zone == PLeader->getZone();
+}
+
+void clearCapDry(const CCharEntity* PLeader)
+{
+    if (PLeader == nullptr)
+    {
+        return;
+    }
+    if (const auto it = pulls.find(PLeader->id); it != pulls.end())
+    {
+        it->second.boundDry = {};
+    }
+}
+
 auto partyRestAsked(const CCharEntity* PChar) -> bool
 {
     if (PChar == nullptr || PChar->PParty == nullptr || PChar->loc.zone == nullptr || !partyLocalFirstOn())
@@ -3235,7 +3278,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 {
                     const auto stepped = pullLevels(PChar, pull, camp);
                     ShowInfoFmt("bots: {}'s party composition cap: nothing pullable under it for {} min, pulls up to lv{} ({})", lead, step * 4,
-                                pullcap::maxPullLevel(stepped), step == 1 ? "one level more" : "up to the short cap");
+                                pullcap::maxPullLevel(stepped), step == 1 ? "one level more" : "cap off, bounded at the released window");
                     skipped.healerMob = nullptr;
                     PMob              = pickTarget(PChar, *pull, tick);
                 }
@@ -3291,7 +3334,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 }
                 else if (event == pullcap::StallEvent::Lift)
                 {
-                    ShowInfoFmt("bots: {} lifts the short-party cap: nothing pullable under it for 4 min ({} here)", PChar->getName(), lv.present);
+                    // S415 R32: the lifted window is bounded (pullcap::releaseBoundOver), not the full camp band.
+                    ShowInfoFmt("bots: {} lifts the short-party cap: nothing pullable under it for 4 min ({} here, pulls up to lv{})", PChar->getName(),
+                                lv.present, pullcap::maxPullLevel(pullLevels(PChar, pull, camp)));
                     PMob = pickTarget(PChar, *pull, tick);
                 }
                 // S415 R24 (PARTY_LOCAL_FIRST): the link rule has left nothing pullable for 4 min (short or full party):
@@ -3300,6 +3345,27 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 {
                     ShowInfoFmt("bots: {} lifts the linking-pack rule: nothing pullable for 4 min ({} here)", PChar->getName(), lv.present);
                     PMob = pickTarget(PChar, *pull, tick);
+                }
+            }
+            // S415 R32 (PARTY_LOCAL_FIRST): the released window is bounded (pullcap::releaseBoundOver). The nearest mob only
+            // the bound refused, once per pull; after a lift (short cap lifted, or the composition escape at step 2) with
+            // only such prey for kBoundDryMs, the spot is dry: watchCampLevel moves the party (capSpotDry).
+            {
+                const auto lv    = pullLevels(PChar, pull, camp);
+                const auto* PLead = leaderOfParty(PChar);
+                const auto  lead  = PLead != nullptr ? PLead->getName() : PChar->getName();
+                if (skipped.boundMob != nullptr && !pull->boundSkipSaid)
+                {
+                    pull->boundSkipSaid = true;
+                    ShowInfoFmt("bots: {} skips {} lv{}: bounded after the lift ({} here, avg {}, pulls up to lv{})", PChar->getName(),
+                                skipped.boundMob->getName(), static_cast<int>(skipped.boundMob->GetMLevel()), lv.present, lv.presentAvg,
+                                pullcap::maxPullLevel(lv));
+                }
+                const bool liftedNow = partyLocalFirstOn() && !tooFewNow && (pullcap::shortLifted(pull->shortStall) || pull->compStall.step >= 2);
+                if (pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr, skipped.boundMob != nullptr, partyLocalMs(tick)))
+                {
+                    ShowInfoFmt("bots: {}'s party: nothing pullable up to lv{} after the lift ({} here, avg {}; only prey above it), the spot is dry",
+                                lead, pullcap::maxPullLevel(lv), lv.present, lv.presentAvg);
                 }
             }
             if (PMob == nullptr && pull->force)
@@ -3385,6 +3451,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             pull->shortSkipSaid = false;
             pull->linkSkipSaid  = false; // S415 R23
             pull->healerSkipSaid = false; // S415 R25
+            pull->boundSkipSaid  = false; // S415 R32
             pull->lastWaitKey.clear();    // S415 R27 item 4
             pull->nothingAtMs = 0;
             if (const auto* PIdleLead = leaderOfParty(PChar); PIdleLead != nullptr)

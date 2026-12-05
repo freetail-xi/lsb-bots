@@ -70,7 +70,27 @@ struct PullLevels
     // tank. beforeHealer: toughest without it (the short cap's own top, for the skip lines and the short stall).
     bool healerCapped{}; // the composition cap lowered toughest
     int  beforeHealer{};
+    // S415 R32 (PARTY_LOCAL_FIRST): a released window (the short cap's step-up or lift, the composition escape) is bounded
+    // (releaseBoundOver). boundCapped: the bound lowered toughest; beforeBound: toughest without it (the skip window).
+    bool boundCapped{};
+    int  beforeBound{};
 };
+
+// ---- S415 R32 (PARTY_LOCAL_FIRST): the bound on a released window ----
+// R22's lift and R26's step 2 handed a stalled party the full window (levelOf + sizeGap, up to avg + 5): Lirasha's
+// party (5 here, avg 12, a lv10 healer with a melee tank) went from lv13 to a lv17 pull and wiped. Whenever a stall has
+// released a cap (the short cap's step-up or lift, the composition cap's escape at any step), the top is at most the
+// present average + kReleaseShortOver for a short party (fewer than kFullParty present) or a party with no / a low
+// healer, and + kReleaseFullOver for a full party with a real healer. The camp band (avg + kBandOver) stays for a full
+// party with a healer that no cap ever held.
+inline constexpr int kReleaseShortOver = 2;
+inline constexpr int kReleaseFullOver  = 3;
+
+// healerOk: no composition cap applies (a real healer, or an exempt party: a real player's, a farm).
+inline auto releaseBoundOver(const int present, const bool healerOk) -> int
+{
+    return present < kFullParty || !healerOk ? kReleaseShortOver : kReleaseFullOver;
+}
 
 // level: levelOf() (highest; lowest with a real player). size: the party as before (with trusts). avgAll: the party's
 // average. present/presentAvg: members (and trusts) at camp (alive, in the camp zone, within the gather range of the
@@ -123,8 +143,12 @@ inline auto pullLevelsBase(const int level, const int size, const int avgAll, co
 // Applied after every other rule, the lifted short cap included (the lift is the short cap's, not this one's). The
 // weakest side is measured from `level`, so a cap under it leaves toughest negative only when the camp has nothing
 // at or under the average; then the gap is 0 (an even match).
+// S415 R32: released: a stall has released a cap (the short step-up or lift, the composition escape's step > 0); healerOk:
+// no composition cap applies. A released window is bounded at (present average, or avgAll with nobody at camp) +
+// releaseBoundOver, after every other rule.
 inline auto pullLevels(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
-                       const bool notch = false, const bool lifted = false, const std::optional<int> healerTop = std::nullopt) -> PullLevels
+                       const bool notch = false, const bool lifted = false, const std::optional<int> healerTop = std::nullopt,
+                       const bool released = false, const bool healerOk = true) -> PullLevels
 {
     auto out         = pullLevelsBase(level, size, avgAll, localFirst, present, presentAvg, notch, lifted);
     out.beforeHealer = out.toughest;
@@ -142,6 +166,24 @@ inline auto pullLevels(const int level, const int size, const int avgAll, const 
         {
             out.toughest     = top;
             out.healerCapped = true;
+        }
+    }
+    out.beforeBound = out.toughest;
+    if (localFirst && released)
+    {
+        const int boundTop = (presentAvg > 0 ? presentAvg : avgAll) + releaseBoundOver(present, healerOk);
+        if (boundTop < out.level)
+        {
+            const int down = out.level - boundTop;
+            out.uncapped += down;
+            out.beforeHealer += down;
+            out.beforeBound += down;
+            out.level = boundTop;
+        }
+        if (boundTop - out.level < out.toughest)
+        {
+            out.toughest    = boundTop - out.level;
+            out.boundCapped = true;
         }
     }
     return out;
@@ -337,6 +379,58 @@ inline auto compStallStep(CompStall& s, const std::optional<int> over, const boo
     ++s.step;
     s.since = s.step < 2 ? now : 0;
     return s.step;
+}
+
+// ---- S415 R32 (PARTY_LOCAL_FIRST): a released party with only prey above the bound: the spot is dry ----
+// After a lift (the short cap lifted, or the composition escape at step 2), the bounded window found nothing pullable
+// while the bound kept the puller off a mob for kBoundDryMs: the spot is dry (watchCampLevel moves the party to another
+// spot of the row it has not left dry, or, none left, to another camp). The clock keeps running while the refused mob
+// is briefly missing; something pullable clears it (and an earlier dry), the end of the lift resets it.
+inline constexpr std::int64_t kBoundDryMs = 60 * 1000;
+
+struct BoundDry
+{
+    std::int64_t since{}; // ms the bound first left nothing pullable after the lift (0: not running)
+    bool         dry{};   // the spot is dry (until something is pullable, the lift ends, or the camp moves)
+};
+
+// lifted: the short cap is lifted or the composition escape is at step 2. Returns true once, when the spot goes dry.
+inline auto boundDryStep(BoundDry& s, const bool lifted, const bool pullable, const bool skipped, const std::int64_t now) -> bool
+{
+    if (!lifted)
+    {
+        s = BoundDry{};
+        return false;
+    }
+    if (pullable)
+    {
+        s = BoundDry{};
+        return false;
+    }
+    if (s.dry)
+    {
+        return false;
+    }
+    if (s.since == 0)
+    {
+        s.since = skipped ? now : 0;
+        return false;
+    }
+    if (now - s.since < kBoundDryMs)
+    {
+        return false;
+    }
+    s.dry = true;
+    return true;
+}
+
+// The row's spots a bound-dry move may pick: the spots this stay already left dry are out (R21 moved between two dry
+// spots of a row and back). None left: pickLivePartySpot finds nothing and the camp is outgrown (a new camp is picked).
+// Spot: anything with an `id` (camps::Spot).
+template <typename Spot>
+inline void dropTriedSpots(std::vector<Spot>& spots, const std::set<std::uint32_t>& leftDry)
+{
+    std::erase_if(spots, [&](const Spot& sp) { return leftDry.contains(static_cast<std::uint32_t>(sp.id)); });
 }
 
 // ---- Party rest ----
