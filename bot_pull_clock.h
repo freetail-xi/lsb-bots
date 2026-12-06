@@ -136,12 +136,13 @@ inline void onPullFailed(Clock& c, const std::int64_t leftMs, const std::int64_t
     c.last   = Reason::NoPreyInWindow;
 }
 
-// S415 R37c: a hold while the look's target is Very Tough or harder and a pool-bot healer is under the hard floor
-// (kHardHealerFloorMPP), or the capped pass found nothing easier (capNone): the target is barred, not a rest. Counted as
-// OnlyUnsafe so a healer that never reaches the floor cannot pause the party forever.
-inline auto holdReason(const Reason r, const bool hardBarred) -> Reason
+// S415 R37c/d: the reason for a waitingOn hold. Only the healer-MP hold of the pool-bot healer that bars a Very Tough or
+// harder target (`barredKey`: "ready:mp:<that healer>", empty when nothing is barred) is OnlyUnsafe, so a healer that
+// never reaches the hard floor cannot pause the party forever. Every other hold keeps reasonOfWait (a fight, busy, tank
+// HP, the rest to full, ready:hp: stay Resting). The capped pass with nothing easier is the caller's OnlyUnsafe.
+inline auto holdReason(const std::string_view key, const std::string_view barredKey) -> Reason
 {
-    return hardBarred && r == Reason::Resting ? Reason::OnlyUnsafe : r;
+    return !barredKey.empty() && key == barredKey ? Reason::OnlyUnsafe : reasonOfWait(key);
 }
 
 // S415 R37c: the first look with the switch on (a live settings reload mid-stay) starts a new stay, so no escape the old
@@ -194,6 +195,12 @@ inline auto dueOf(const Clock& c) -> Due
     return c.idleMs >= kMoveAfterMs ? Due::Move : Due::None;
 }
 
+// S415 R37d: no move falls due while a pull is out (it left and has not landed or failed, or the puller is not Waiting).
+inline auto dueNow(const Clock& c, const bool pullOut) -> Due
+{
+    return pullOut ? Due::None : dueOf(c);
+}
+
 // ---- The Full window (rule 4, R37b) ----
 // A Full party (6+ at camp with a real healer, not exempt) pulls its whole Very Tough .. Incredibly Tough window from the
 // start, and the link rule is off for it. A family mark active for the party in the zone (or a death: fewer than 6 here)
@@ -236,6 +243,13 @@ enum class MoveKind : std::uint8_t
     Offer, // a camp a player put there (set_camp) or a real player's party: said once per due, never forced
     Stay,  // S415 R37c: not a camp (a Pull made on a mission trip, a leader on egSit / mission / hourglass / bag): no move
 };
+
+// S415 R37d: the clock does not step while the kind is Stay; leaving Stay (the trip ended, the stop became a camp) starts a
+// new stay.
+inline auto leavesStay(const MoveKind before, const MoveKind after) -> bool
+{
+    return before == MoveKind::Stay && after != MoveKind::Stay;
+}
 
 inline auto moveKindFor(const bool tableStay, const bool realPlayer, const bool ordered, const bool farm, const bool notCamp = false) -> MoveKind
 {

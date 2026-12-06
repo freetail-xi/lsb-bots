@@ -13,6 +13,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -485,9 +486,9 @@ void r37c()
     }
 
     // 4. A bot healer that never reaches 70% before a VT+ pull: the hold is OnlyUnsafe (the clock runs), not a rest.
-    check(holdReason(Reason::Resting, true) == Reason::OnlyUnsafe && holdReason(Reason::Resting, false) == Reason::Resting &&
-              holdReason(Reason::WaitingMembers, true) == Reason::WaitingMembers,
-          "hold reason: a barred hard target turns a rest into OnlyUnsafe only");
+    check(holdReason("ready:mp:Thaddeus", "ready:mp:Thaddeus") == Reason::OnlyUnsafe && holdReason("ready:mp:Thaddeus", "") == Reason::Resting &&
+              holdReason("dead:Thaddeus", "ready:mp:Thaddeus") == Reason::WaitingMembers,
+          "hold reason: only the barring healer's MP hold is OnlyUnsafe");
     {
         Clock        c;
         std::int64_t movedAt = -1;
@@ -496,7 +497,7 @@ void r37c()
             // Full party, Enoch's lizards (VT) in the window, the bot healer stuck at 60%: waitingOn's HealerMP hold, and
             // every 5 min the capped pass's capNone look.
             const bool capNone = (now / kLook) % 60 == 0;
-            step(c, capNone ? Reason::OnlyUnsafe : holdReason(reasonOfWait("ready:mp:Thaddeus"), true), now);
+            step(c, capNone ? Reason::OnlyUnsafe : holdReason("ready:mp:Thaddeus", "ready:mp:Thaddeus"), now);
             if (dueOf(c) != Due::None && movedAt < 0)
             {
                 movedAt = now;
@@ -506,7 +507,7 @@ void r37c()
         Clock rest;
         for (std::int64_t now = 1'000; now < 10 * kMin; now += kLook)
         {
-            step(rest, holdReason(reasonOfWait("ready:mp:Thaddeus"), false), now);
+            step(rest, holdReason("ready:mp:Thaddeus", ""), now);
         }
         check(rest.idleMs == 0, "a healer rest before a soft pull still pauses");
     }
@@ -551,6 +552,59 @@ void r37c()
     }
 }
 
+// ---- R37d (the re-audit of R37c) ----
+void r37d()
+{
+    const std::string_view barred = "ready:mp:Thaddeus"; // the bot WHM under 70% before a VT+ pull
+    // 1. Only the barring healer's MP hold runs the clock; fight, busy, tank:, rest full, ready:hp: stay Resting.
+    for (const char* k : { "fight", "busy", "tank:Enoch", "rest full", "ready:hp:Enoch", "HP:Enoch", "MP:Thaddeus", "ready:mp:Kiyoko" })
+    {
+        check(holdReason(k, barred) == Reason::Resting, std::string("R37d: ") + k + " stays Resting while the healer bars a VT+ target");
+    }
+    {
+        // A Full party, the bot WHM at 40%: a 3-min fight (busy / fight / tank:), then a 3-min rest on its MP hold.
+        Clock        c;
+        std::int64_t now = 1'000;
+        for (; now < 1'000 + 3 * kMin; now += kLook)
+        {
+            const char* k = (now / kLook) % 3 == 0 ? "fight" : (now / kLook) % 3 == 1 ? "busy" : "tank:Enoch";
+            step(c, holdReason(k, barred), now);
+        }
+        for (; now < 1'000 + 6 * kMin; now += kLook)
+        {
+            step(c, holdReason("ready:mp:Thaddeus", barred), now);
+        }
+        check(dueOf(c) == Due::None && c.idleMs < kMoveAfterMs, "R37d: WHM at 40%, 3-min fight + 3-min rest: no move (" + std::to_string(c.idleMs / 1000) + " s idle)");
+        Clock        stuck;
+        std::int64_t movedAt = -1;
+        for (std::int64_t t = 1'000; t < 8 * kMin; t += kLook)
+        {
+            step(stuck, holdReason("ready:mp:Thaddeus", barred), t);
+            movedAt = movedAt < 0 && dueOf(stuck) != Due::None ? t : movedAt;
+        }
+        check(near(movedAt, 1'000 + kMoveAfterMs), "R37d: a healer stuck under 70% for 6 min still moves");
+    }
+    // 2. No move falls due while a pull is out.
+    {
+        Clock c;
+        c.idleMs = kMoveAfterMs + 10'000;
+        check(dueNow(c, true) == Due::None && dueNow(c, false) == Due::Move, "R37d: a due clock is not due while a pull is out");
+        // The pull lands: reset, no move. The pull fails: due again.
+        Clock landed = c;
+        onPulled(landed, 100'000);
+        check(dueNow(landed, false) == Due::None, "R37d: the pull lands: no move");
+        Clock failed = c;
+        onPullFailed(failed, 100'000, 130'000);
+        check(dueNow(failed, false) == Due::Move, "R37d: the pull fails: the move is due again");
+        c.idleMs = kMoveAfterMs + kGiveUpAfterMs;
+        check(dueNow(c, true) == Due::None, "R37d: nor the give-up while a pull is out");
+    }
+    // 3. Stay: leaving it starts a new stay.
+    check(leavesStay(MoveKind::Stay, MoveKind::Spot) && leavesStay(MoveKind::Stay, MoveKind::Drop) && !leavesStay(MoveKind::Spot, MoveKind::Drop) &&
+              !leavesStay(MoveKind::Stay, MoveKind::Stay) && !leavesStay(MoveKind::Spot, MoveKind::Stay),
+          "R37d: only leaving Stay resets the stay");
+}
+
 } // namespace
 
 auto main() -> int
@@ -560,6 +614,7 @@ auto main() -> int
     cases();
     dropped();
     r37c();
+    r37d();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

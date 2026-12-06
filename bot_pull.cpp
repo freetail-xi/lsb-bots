@@ -215,6 +215,7 @@ struct Pull
 void resetStay(Pull& pull)
 {
     pull.campClock       = {};
+    pull.clockLeftMs     = 0; // R37d
     pull.fullSaid        = -1;
     pull.campAtMs        = 0;
     pull.readyCapped     = false;
@@ -234,6 +235,13 @@ void resetStay(Pull& pull)
     pull.healerSkipSaid = false;
     pull.boundSkipSaid  = false;
     pull.waitSaid.clear();
+}
+
+// S415 R37d (PULL_CLOCK_V2): the camp-stay clock's due, never while a pull is out (it left and has not landed or failed,
+// or the puller is not Waiting): pullClockState, capSpotDry and capDryGaveUp read this.
+auto clockDue(const Pull& pull) -> pullclock::Due
+{
+    return pullclock::dueNow(pull.campClock, pull.clockLeftMs != 0 || pull.stage != Stage::Waiting);
 }
 
 // By party leader.
@@ -700,14 +708,19 @@ auto tooFewAtCamp(const CCharEntity* PChar, Pull& pull, timer::time_point tick) 
 // healers: castsCure, with an MP pool); 100 with none. The capped ready pass's hard-floor test (capPassSoftOnly).
 // S415 R36c: healers that can rest only: pool bots. Trusts and real players are left out, and a party with a real
 // player gets 100 (exempt, as rangeHolds / R26).
-auto lowestHealerMPP(CCharEntity* PChar, const Pull& pull) -> int
+// S415 R37d: lowest (optional): that healer (nullptr with none).
+auto lowestHealerMPP(CCharEntity* PChar, const Pull& pull, const CBattleEntity** lowest = nullptr) -> int
 {
+    if (lowest != nullptr)
+    {
+        *lowest = nullptr;
+    }
     if (PChar->PParty == nullptr || partyHasRealPlayer(PChar->PParty))
     {
         return 100;
     }
     auto* PHealer = partyHealer(PChar);
-    int   lowest  = 100;
+    int   low     = 100;
     for (auto* PMember : withTrusts(PChar))
     {
         if (PMember == nullptr || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id) || PMember->isDead() || PMember->loc.zone == nullptr ||
@@ -715,9 +728,16 @@ auto lowestHealerMPP(CCharEntity* PChar, const Pull& pull) -> int
         {
             continue;
         }
-        lowest = std::min(lowest, static_cast<int>(PMember->GetMPP()));
+        if (static_cast<int>(PMember->GetMPP()) < low)
+        {
+            low = static_cast<int>(PMember->GetMPP());
+            if (lowest != nullptr)
+            {
+                *lowest = PMember;
+            }
+        }
     }
-    return lowest;
+    return low;
 }
 
 // What the puller waits on before going out: a key (each reason is said once) and the party line, or an empty key when
@@ -1932,7 +1952,7 @@ void finish(Pull& pull, const timer::time_point tick, const char* why)
     // the healer dry) is not a pull for the clock: its time out counts as NoPreyInWindow.
     if (pull.clockLeftMs != 0)
     {
-        if (pullClockV2On())
+        if (pullClockV2On() && pull.clockKind != pullclock::MoveKind::Stay)
         {
             pullclock::onPullFailed(pull.campClock, pull.clockLeftMs, partyLocalMs(tick));
         }
@@ -3205,7 +3225,7 @@ auto capSpotDry(const CCharEntity* PLeader) -> bool
     {
         // S415 R37: the camp-stay clock's move (a bot-only table stay: MoveKind::Spot).
         return it != pulls.end() && it->second.zone == PLeader->getZone() && it->second.clockKind == pullclock::MoveKind::Spot &&
-               pullclock::dueOf(it->second.campClock) != pullclock::Due::None;
+               clockDue(it->second) != pullclock::Due::None;
     }
     return it != pulls.end() && it->second.boundHere && it->second.boundDry.dry && it->second.zone == PLeader->getZone();
 }
@@ -3223,7 +3243,7 @@ auto pullClockState(const CCharEntity* PLeader) -> std::optional<PullClockState>
         return std::nullopt;
     }
     const auto& c = it->second.campClock;
-    return PullClockState{ static_cast<int>(pullclock::dueOf(c)), static_cast<int>(it->second.clockKind), c.idleMs, pullclock::nameOf(c.last) };
+    return PullClockState{ static_cast<int>(clockDue(it->second)), static_cast<int>(it->second.clockKind), c.idleMs, pullclock::nameOf(c.last) };
 }
 
 // S415 R37b (PULL_CLOCK_V2): see bots.h. Per process, by leader id (as DryRows).
@@ -3277,7 +3297,7 @@ auto capDryGaveUp(const CCharEntity* PLeader) -> bool
     {
         // S415 R37: the move was due kGiveUpAfterMs ago and nothing moved the party (bot-only table stays only).
         return it != pulls.end() && it->second.zone == PLeader->getZone() && it->second.clockKind == pullclock::MoveKind::Spot &&
-               pullclock::dueOf(it->second.campClock) == pullclock::Due::GiveUp;
+               clockDue(it->second) == pullclock::Due::GiveUp;
     }
     return it != pulls.end() && it->second.boundHere && it->second.boundDry.gaveUp && it->second.zone == PLeader->getZone();
 }
@@ -3698,7 +3718,12 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             if (v2)
             {
                 pull->clockMarks = !unsafeFamiliesFor(PChar, tick).empty();
-                pull->clockKind  = clockKindFor(PChar, *pull);
+                const auto kind = clockKindFor(PChar, *pull);
+                if (pullclock::leavesStay(pull->clockKind, kind))
+                {
+                    resetStay(*pull); // S415 R37d: the trip's stop became a camp: a new stay
+                }
+                pull->clockKind = kind;
             }
             PMob = pickTarget(PChar, *pull, tick, &skipped);
             if (skipped.mob != nullptr && !pull->shortSkipSaid)
@@ -3893,7 +3918,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             bool capSoftOnly = false; // this look re-picked soft (the pull keeps the healer-dry abort on)
             bool capBarred   = false; // the hard target is not pullable for the dry clock
             bool capNone     = false; // the capped pass found nothing easier: no pull this look
-            bool hardBarred  = false; // S415 R37c (v2): the target is VT+ and a pool-bot healer is under the hard floor
+            std::string barredKey; // S415 R37c/d (v2): "ready:mp:<pool-bot healer>" when that healer under the hard floor bars a VT+ target
             // S415 R36d: the pass expires here too (a capNone look returns before waitingOn, which expired it alone).
             if (partyready::capPassOver(pull->readyCapped, pull->readyCappedAtMs, partyLocalMs(tick)))
             {
@@ -3902,7 +3927,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             if (partyLocalFirstOn() && !pull->force && PMob != nullptr)
             {
                 const bool hardLook  = hardPull(PChar, lvLook, PMob);
-                const int  lowHealer = lowestHealerMPP(PChar, *pull);
+                const CBattleEntity* PLowHealer = nullptr;
+                const int  lowHealer = lowestHealerMPP(PChar, *pull, &PLowHealer);
                 if (partyready::capPassSoftOnly(pull->readyCapped && (v2 || !pull->capStuck.gaveUp), hardLook, lowHealer))
                 {
                     capSoftOnly = true;
@@ -3922,7 +3948,11 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 capBarred = capBarred && !tooFewNow;
                 // S415 R37c: with the switch on such a look is OnlyUnsafe, not a rest (pullclock::holdReason): a bot healer
                 // that never reaches the floor must not pause the clock forever.
-                hardBarred = v2 && !tooFewNow && lowHealer < partyready::kHardHealerFloorMPP && (capSoftOnly ? capNone : hardLook);
+                // R37d: only that healer's MP hold (the ready check's "ready:mp:<name>" key) counts, not other rests.
+                if (v2 && !tooFewNow && PLowHealer != nullptr && lowHealer < partyready::kHardHealerFloorMPP && (capSoftOnly ? capNone : hardLook))
+                {
+                    barredKey = fmt::format("ready:mp:{}", memberName(PLowHealer));
+                }
                 if (!v2 && preywin::capStuckStep(pull->capStuck, capBarred, pull->boundHere, partyLocalMs(tick))) // S415 R37: no give-up with v2
                 {
                     const auto* PLead = leaderOfParty(PChar);
@@ -4022,7 +4052,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             // camps); a player's camp is only offered the move (said here).
             const auto clockLook = [&](const pullclock::Reason why)
             {
-                if (!v2)
+                if (!v2 || pull->clockKind == pullclock::MoveKind::Stay) // R37d: not a camp: the clock does not step
                 {
                     return;
                 }
@@ -4056,7 +4086,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R36c: the capped pass found nothing easier: no pull. Off the pass the ready check runs as usual (its
                 // HealerMP hold at the hard floor kneels the party), and a healer back at 70% lets the hard pull go.
                 waitSay("ready:hardmp", "Healer's MP is too low for that one, and nothing easier is up.");
-                clockLook(pullclock::Reason::OnlyUnsafe); // S415 R37c: the hard target is barred (holdReason), the clock runs
+                // S415 R37c: the hard target is barred, the clock runs. R37d: too few at camp is a member wait.
+                clockLook(tooFewNow ? pullclock::Reason::WaitingMembers : pullclock::Reason::OnlyUnsafe);
                 return false;
             }
             if (PMob == nullptr && pull->force)
@@ -4120,14 +4151,14 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 {
                     waitSay(key, line);
                     // S415 R37: a rest or a member wait pauses the clock. R37c: a rest for a barred hard target runs it.
-                    clockLook(pullclock::holdReason(pullclock::reasonOfWait(key), hardBarred && PMob != nullptr && hard));
+                    clockLook(pullclock::holdReason(key, PMob != nullptr && hard ? std::string_view(barredKey) : std::string_view()));
                     return false;
                 }
                 // S415 R36c: the soft re-pick is the look's (above). The cap that ran out inside this waitingOn, or a target
                 // re-picked after the look (a dropped restriction), is judged at the next look: no hard pull goes now.
                 if (partyready::capPassSoftOnly(pull->readyCapped && (v2 || !pull->capStuck.gaveUp), hard, lowestHealerMPP(PChar, *pull)))
                 {
-                    clockLook(pullclock::Reason::OnlyUnsafe); // S415 R37c: the hard target is barred, not a rest
+                    clockLook(tooFewNow ? pullclock::Reason::WaitingMembers : pullclock::Reason::OnlyUnsafe); // R37c/d: barred, not a rest
                     return false;
                 }
             }
@@ -4204,7 +4235,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             const bool ours = PMob != nullptr && (PMob->GetBattleTarget() == PChar || (PMob->PAI->IsEngaged() && inPartyOf(PChar, PMob->GetBattleTarget())));
             if (ours)
             {
-                if (pull->clockLeftMs != 0)
+                if (pull->clockLeftMs != 0 && pull->clockKind != pullclock::MoveKind::Stay)
                 {
                     pullclock::onPulled(pull->campClock, partyLocalMs(tick)); // S415 R37c: it landed: the stay's idle starts over
                     pull->clockLeftMs = 0;
