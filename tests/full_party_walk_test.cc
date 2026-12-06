@@ -193,7 +193,8 @@ int main()
         check(fit.tier == Tier::Full, "R38: tier logic agrees: a low healer at 6 is Full, not Mid");
         check(fit.win.lo == 16 && fit.win.hi == 17, "R38: Harman's camp window VT..IT = lv16-17");
         check(preyFits(kValkurm, fit) && fitScore(kValkurm, fit) >= 0, "R38: Harman picks Valkurm (lizards in the VT..IT window)");
-        // R38b: partyPreyFit takes packs out for a low-healer Full party (the link rule stays on for it)
+        // R38b: partyPreyFit takes packs out for a low-healer Full party (the link rule stays on for it).
+        // NOTE R39: live Family::packed is always false; the low-healer refusal happens at pull time (linksNone).
         auto camp = fit;
         if (kNewRule && lowHealerFull(comp, false))
         {

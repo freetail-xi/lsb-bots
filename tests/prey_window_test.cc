@@ -218,6 +218,8 @@ int main()
         check(full.win.lo == 16 && full.win.hi == 17, "its camp window is VT..IT (lv16-17)");
         check(fitScore(kValkurm, full) >= 0 && fitScore(kValkurm, campRule(10, 6, kRealHealer)) >= 0, "the lizards fit avg 10 and 11");
         // A short avg-11 party with a healer does not count the linking bats: no Valkurm.
+        // NOTE R39: the header still honours Family::packed, but live code never sets it (packedMob() is false: one
+        // zone-wide mob party per linking family). Packs are refused at pull time by linkersBeside / linkRule.
         const auto five = campRule(11, 5, kRealHealer);
         check(!five.packsOk && !preyFits(kValkurmOld, five), "a 5-man avg-11 party does not pick Valkurm on its linking bats");
         // Prefer prey mid-window.
