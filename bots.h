@@ -4316,6 +4316,8 @@ auto pullAnyway(const std::string& text, CCharEntity* PSpeaker) -> std::optional
 auto pullOutlook(CCharEntity* PPuller) -> std::string; // why there's nothing to pull, or ""
 auto pullReport(CCharEntity* PPuller) -> std::string;  // what the puller is doing, for its answer
 auto pullerOf(const CCharEntity* PChar) -> uint32;             // 0 when nobody pulls
+auto playerWaivedCap(const CCharEntity* PChar) -> bool;        // S415 R44b: a player said "pull anyway" (composition cap off)
+void askHealerSwap(uint32 leaderId);                           // S415 R44b: "swap for a healer" (bot_ai.cpp watchHealerSwap acts)
 auto pullZoneIs(const CCharEntity* PChar, xi::ZoneId zone) -> bool; // the party's Pull camp is in this zone
 auto hasPull(const CCharEntity* PChar) -> bool;                // the party has a Pull, whether or not anyone is pulling
 auto pullMadeOnTrip(const CCharEntity* PChar) -> bool;         // S415 R29: that Pull was made by autoCamp while the leader bot was on a mission trip
@@ -4804,7 +4806,7 @@ auto chatReplyDue(uint32 charId) -> bool;
 // replies so the first is not before `until` and each later one is a logic tick after that.
 // Tells are left where they are.
 void holdChatReplies(uint32 charId, timer::time_point until);
-void callout(const Bot& bot, const std::string& text, bool macro);
+auto callout(const Bot& bot, const std::string& text, bool macro) -> bool; // S415 R44b: true when queued
 void partySay(const Bot& bot, const std::string& text); // a fixed party line, bot party or not; other bots don't answer it
 auto lfmLine(const CCharEntity* PChar, uint8 center) -> std::string; // "LFM 18-24, need WHM + 2 DD"
 void tell(const Bot& bot, const std::string& to, const std::string& text);

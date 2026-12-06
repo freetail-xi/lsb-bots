@@ -252,6 +252,13 @@ inline auto healerHuntUseful(const Comp& c, const int bandTop) -> bool
     return !c.healer || (c.lowHealer && bandTop >= kFirstStrongHealer);
 }
 
+// S415 R42b/R44b: the band's top level for healerHuntUseful (bot_module.cpp fitsBand: centre + spread, at most lo + 2 x
+// spread; lo > hi: an empty member list). Shared by formParties and the healing answer (bot_chat.cpp).
+inline auto healerBandTop(const int center, const int lo, const int hi, const int spread) -> int
+{
+    return lo > hi ? center + spread : std::min(center + spread, lo + 2 * spread);
+}
+
 // S415 R42: whether the healer hunt takes this candidate: any healer for a party with none, only one that is not low
 // for a party whose healers are all low.
 inline auto healerWanted(const Comp& c, const std::uint8_t job, const int level) -> bool
@@ -289,22 +296,22 @@ inline auto chainPullOk(const std::optional<int> compOver) -> bool
     return !compOver.has_value();
 }
 
-// S415 R44: what a party line says about healing. Healer: asks about a (better) healer ("healer", "whm", "white mage").
-// Heal: any other healing word ("heal", "cure", "rdm", ...; "rdm, cure me" is an order for a party's own RDM). lower:
-// lower case; whole words only.
-enum class HealAsk : std::uint8_t
+// S415 R44b: the chain guard holds only for monsters on the party AT camp (nearMobs: within the gather range of the camp,
+// bot_pull.cpp standsAtCamp). A monster on a member far from camp (a straggler's add) neither holds the pull nor, as a
+// "busy" wait, pauses the camp clock.
+inline auto chainHolds(const std::optional<int> compOver, const int nearMobs) -> bool
 {
-    None,
-    Heal,
-    Healer,
-};
+    return !chainPullOk(compOver) && nearMobs > 0;
+}
 
+// Whole-word find in lower-case text (bots.h saysPhrase without the server header).
 inline auto saysWord(const std::string& text, const std::string_view word) -> bool
 {
     for (auto at = text.find(word); at != std::string::npos; at = text.find(word, at + 1))
     {
         const auto end = at + word.size();
-        if ((at == 0 || !std::isalpha(static_cast<unsigned char>(text[at - 1]))) && (end >= text.size() || !std::isalpha(static_cast<unsigned char>(text[end]))))
+        const bool openOk = at == 0 || !std::isalpha(static_cast<unsigned char>(text[at - 1])) || !std::isalpha(static_cast<unsigned char>(word.front()));
+        if (openOk && (end >= text.size() || !std::isalpha(static_cast<unsigned char>(text[end]))))
         {
             return true;
         }
@@ -312,27 +319,58 @@ inline auto saysWord(const std::string& text, const std::string_view word) -> bo
     return false;
 }
 
-inline auto healAsk(const std::string& lower) -> HealAsk
+template <typename Words>
+inline auto saysAnyWord(const std::string& text, const Words& words) -> bool
 {
-    for (const auto word : { "healer", "healers", "whm", "white mage", "whitemage" })
+    for (const auto word : words)
     {
-        if (saysWord(lower, word))
+        if (saysWord(text, word))
         {
-            return HealAsk::Healer;
+            return true;
         }
     }
-    for (const auto word : { "heal", "heals", "healing", "healed", "cure", "cures", "curing", "cured", "rdm", "red mage", "redmage" })
-    {
-        if (saysWord(lower, word))
-        {
-            return HealAsk::Heal;
-        }
-    }
-    return HealAsk::None;
+    return false;
 }
 
-// S415 R44: the party answers a healing line when it has no healer (any healing word), or only low healers and the line
-// names a healer (a plain "cure me" is an order for the low healer it has).
+// S415 R44b: a line asks or requests (not a statement): a question mark, why, need, can someone, anyone, no healer, who
+// heals ...; or it names a bot of the party (namesBot, the caller's test).
+inline auto asksOrRequests(const std::string& lower, const bool namesBot) -> bool
+{
+    static constexpr std::string_view kForms[] = { "why", "need", "needs", "can someone", "can somebody", "can anyone", "anyone", "anybody",
+                                                   "someone", "somebody", "no healer", "no whm", "no rdm", "who heals", "who's healing", "whos healing",
+                                                   "who is healing", "who's the healer", "whos the healer", "who is the healer" };
+    return namesBot || lower.find('?') != std::string::npos || saysAnyWord(lower, kForms);
+}
+
+// S415 R44: what a party line says about healing (lower case, whole words). R44b: only in a question or request form
+// (asksOrRequests); no past tense; a job name only inside a request ("need a whm", "no whm"); a Rest order ("heal up",
+// "/heal", "rest") is not about a healer. Healer: asks about a (better) healer. Heal: asks for healing.
+enum class HealAsk : std::uint8_t
+{
+    None,
+    Heal,
+    Healer,
+};
+
+inline auto healAsk(const std::string& lower, const bool namesBot = false) -> HealAsk
+{
+    static constexpr std::string_view kRest[]   = { "heal up", "/heal", "rest", "resting" };
+    static constexpr std::string_view kHealer[] = { "healer", "healers", "need a whm", "need whm", "need a white mage", "need a rdm", "need an rdm",
+                                                    "need a red mage", "no whm", "no rdm", "get a whm", "find a whm" };
+    static constexpr std::string_view kHeal[]   = { "heal", "heals", "healing", "cure", "cures", "curing" };
+    if (saysAnyWord(lower, kRest) || !asksOrRequests(lower, namesBot))
+    {
+        return HealAsk::None;
+    }
+    if (saysAnyWord(lower, kHealer))
+    {
+        return HealAsk::Healer;
+    }
+    return saysAnyWord(lower, kHeal) ? HealAsk::Heal : HealAsk::None;
+}
+
+// S415 R44: the party answers a healing line when it has no healer (any healing ask), or only low healers and the line
+// asks about a healer (a plain "cure me" is an order for the low healer it has).
 inline auto healAnswerDue(const Comp& c, const HealAsk ask) -> bool
 {
     if (ask == HealAsk::None)
@@ -342,33 +380,98 @@ inline auto healAnswerDue(const Comp& c, const HealAsk ask) -> bool
     return !c.healer || (c.lowHealer && ask == HealAsk::Healer);
 }
 
-enum class HealReply : std::uint8_t
+// S415 R44b: what will actually run, for the answer (healReplyFor / healReplyText).
+struct HealFacts
 {
-    Hunt,   // a bot leader with a recruit row and a free seat: its recruit pass looks for a healer first
-    Full,   // that leader's party is full: a seat must open first
-    Invite, // no bot leader recruiting (a player leads, or no recruit row): the party asks for one
+    bool botLeads{};   // a pool bot leads the party
+    bool recruits{};   // and has a recruit row (not a farm): formParties will hunt
+    int  members{};    // party members now
+    bool huntUseful{}; // healerHuntUseful for its band (false: no better healer can be in range)
+    bool waived{};     // the player said "pull anyway": no "keeping pulls easy"
 };
 
-inline auto healReplyFor(const bool botRecruits, const int members) -> HealReply
+enum class HealReply : std::uint8_t
 {
-    if (!botRecruits)
+    Hunt,    // a bot leader recruiting with a free seat: its recruit pass looks for a healer first (now)
+    Swap,    // that leader's party is full: it offers a seat ("swap for a healer")
+    NoneNear, // the hunt cannot find a better healer in the band right now (healerHuntUseful false)
+    Invite,  // no bot leader recruiting (a player leads, or no recruit row): the party asks for one
+};
+
+inline auto healReplyFor(const HealFacts& f) -> HealReply
+{
+    if (!f.botLeads || !f.recruits)
     {
         return HealReply::Invite;
     }
-    return members < kFullParty ? HealReply::Hunt : HealReply::Full;
+    if (!f.huntUseful)
+    {
+        return HealReply::NoneNear;
+    }
+    return f.members < kFullParty ? HealReply::Hunt : HealReply::Swap;
 }
 
 // One line, said in party chat.
-inline auto healReplyText(const HealReply reply, const Comp& c) -> std::string
+inline auto healReplyText(const HealReply reply, const Comp& c, const bool waived) -> std::string
 {
     const std::string head = c.healer ? std::string("Only a low healer here") : std::string("No healer yet");
     switch (reply)
     {
         case HealReply::Hunt: return head + (c.healer ? " - I'll look for a better one." : " - I'll look for one.");
-        case HealReply::Full: return head + " - we're full, so kick one of us and I'll find a WHM/RDM for the seat.";
-        case HealReply::Invite: return head + " - invite a WHM/RDM; I'm keeping pulls easy till then.";
+        case HealReply::Swap: return head + " and we're full. I can step out for a WHM/RDM - say 'swap for a healer'.";
+        case HealReply::NoneNear: return head + " - no better healer in range right now.";
+        case HealReply::Invite: return head + (waived ? " - invite a WHM/RDM if you can." : " - invite a WHM/RDM; I'm keeping pulls easy till then.");
     }
     return head + ".";
+}
+
+// S415 R44b: "swap for a healer" from a real player in the party (the Swap reply's phrase).
+inline auto asksHealerSwap(const std::string& lower) -> bool
+{
+    static constexpr std::string_view kSwap[] = { "swap for a healer", "swap for healer", "swap in a healer", "swap for a whm", "swap for a rdm" };
+    return saysAnyWord(lower, kSwap);
+}
+
+// S415 R44b: the member who steps out for a healer: a pool bot, not the leader, not the puller, not the party's only
+// tank (tankRank > 0 with no other tank), never a healer (castsCureAt); the lowest level, then the last listed. -1: none.
+struct SwapCand
+{
+    std::uint8_t job{};
+    int          level{};
+    bool         poolBot{};
+    bool         leader{};
+    bool         puller{};
+};
+
+inline auto swapLeaver(const std::vector<SwapCand>& m) -> int
+{
+    int tanks = 0;
+    for (const auto& one : m)
+    {
+        tanks += tankRank(one.job) > 0 ? 1 : 0;
+    }
+    int pick = -1;
+    for (int i = 0; i < static_cast<int>(m.size()); ++i)
+    {
+        const auto& one = m[static_cast<std::size_t>(i)];
+        if (!one.poolBot || one.leader || one.puller || castsCureAt(one.job, one.level) || (tankRank(one.job) > 0 && tanks <= 1))
+        {
+            continue;
+        }
+        if (pick < 0 || one.level <= m[static_cast<std::size_t>(pick)].level)
+        {
+            pick = i;
+        }
+    }
+    return pick;
+}
+
+// S415 R44b: "pull anyway" from a real player who does not lead: explicit phrases only, never a question.
+inline auto playerPullAnyway(const std::string& lower) -> bool
+{
+    static constexpr std::string_view kSay[] = { "pull anyway", "pull anyways", "just pull", "pull harder", "go ahead and pull" };
+    static constexpr std::string_view kAsk[] = { "who", "why", "when" };
+    return saysAnyWord(lower, kSay) && lower.find('?') == std::string::npos && !saysAnyWord(lower, kAsk);
 }
 
 // S415 R44: the party chat line when the composition cap starts for a party with a real player (once per camp).
@@ -379,6 +482,19 @@ inline auto capToldText(const Comp& c) -> std::string
         return "No healer here, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM/RDM.";
     }
     return "Our healer can't carry tough pulls yet, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM.";
+}
+
+// S415 R44b: the camp clock's Offer line (a player leads, or a set_camp camp); capped: it names the player's way out.
+inline auto clockOfferText(const bool capped) -> std::string
+{
+    return capped ? "Nothing here we can pull for a while. Might be time to find another camp - or say 'pull anyway' to take harder ones."
+                  : "Nothing here we can pull for a while. Might be time to find another camp.";
+}
+
+// S415 R44b: what a bot leader of a party with a real player says before the camp clock moves or drops its camp.
+inline auto clockMoveText(const std::string& where) -> std::string
+{
+    return "Nothing we can pull safely here - heading to " + where + ".";
 }
 
 } // namespace bots::partycomp

@@ -750,10 +750,10 @@ auto lowestHealerMPP(CCharEntity* PChar, const Pull& pull, const CBattleEntity**
 // camp. The fight at camp will be over, resting and Refresh go on meanwhile, the healer tops up anyone a Cure short,
 // and the main tank needs no more than one of its biggest. A fight with no end in sight has a key but no line.
 // S415 R36: healerFloor: the ready check's healer MP floor for the pull it would let go (partyready::healerFloorFor).
-// S415 R44: chainOk false (partycomp::chainPullOk: the composition cap holds this party) waits out every monster on the
-// party before the next pull leaves: no chain pull.
+// S415 R44: compOver (this look's composition cap; set: no healer or only low ones) waits out every monster on the party
+// at camp before the next pull leaves: no chain pull (partycomp::chainHolds).
 auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::time_point tick, const int healerFloor = partyready::kHealerFloorMPP,
-               const bool chainOk = true) -> std::pair<std::string, std::string>
+               const std::optional<int> compOver = std::nullopt) -> std::pair<std::string, std::string>
 {
     const auto members = withTrusts(PChar);
     for (const auto* PMember : members)
@@ -769,9 +769,14 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
     {
         return { "fight", "Waiting: the party has more than one monster on it." };
     }
-    if (!mobs.empty() && !chainOk)
+    // S415 R44b: only monsters at camp hold it (a far add on a straggler neither holds nor pauses the camp clock).
+    if (!partycomp::chainPullOk(compOver))
     {
-        return { "busy", {} };
+        const auto near = static_cast<int>(std::ranges::count_if(mobs, [&](const CMobEntity* PMob) { return standsAtCamp(PMob, pull.zone, pull.camp); }));
+        if (partycomp::chainHolds(compOver, near))
+        {
+            return { "busy", {} };
+        }
     }
     float fighting = 0.0f;
     if (mobs.size() == 1 && mobs.front()->GetHPP() > kLeaveAtHPP)
@@ -1423,7 +1428,9 @@ auto clockKindFor(const CCharEntity* PChar, const Pull& pull) -> pullclock::Move
     // S415 R37c: not a camp: a Pull autoCamp made on a mission trip, or a leader on an errand that owns its stop.
     const auto* who     = missionBot(PLead != nullptr ? PLead->id : PChar->id);
     const bool  notCamp = pull.madeOnTrip || (who != nullptr && (who->egSit || who->mission || who->hourglass || who->bag));
-    return pullclock::moveKindFor(!farm && tableStayActive(PChar), realPlayer, pull.ordered, farm, notCamp);
+    // S415 R44b (PARTY_LOCAL_FIRST): a pool bot leading a party with a real player moves like a bot-only party.
+    const bool botLeads = partyLocalFirstOn() && PLead != nullptr && isPoolChar(PLead->id);
+    return pullclock::moveKindFor(!farm && tableStayActive(PChar), realPlayer, pull.ordered, farm, notCamp, botLeads);
 }
 
 auto tooFewExempt(const CCharEntity* PChar, const Pull& pull) -> bool
@@ -2186,6 +2193,13 @@ auto pullerOf(const CCharEntity* PChar) -> uint32
     return pull != nullptr ? pull->pullerId : 0;
 }
 
+// S415 R44b: a real player in this party waived the composition cap ("pull anyway", Pull::playerWaived).
+auto playerWaivedCap(const CCharEntity* PChar) -> bool
+{
+    const auto* pull = PChar != nullptr ? pullFor(PChar) : nullptr;
+    return pull != nullptr && pull->playerWaived;
+}
+
 // S415 R23: the party's puller is out on a pull (heading out or bringing it back).
 auto pullerOut(const CCharEntity* PChar) -> bool
 {
@@ -2510,16 +2524,21 @@ auto recallPuller(const std::string& text, CCharEntity* PSpeaker) -> std::option
 auto pullAnyway(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>
 {
     // S415 R44: a real player in the party may say it too, not only the leader (a bot often leads a player's party).
-    const bool real = PSpeaker != nullptr && !isPoolChar(PSpeaker->id);
-    auto* pull = PSpeaker != nullptr && PSpeaker->PParty != nullptr && (PSpeaker->PParty->GetLeader() == PSpeaker || real) ? pullFor(PSpeaker) : nullptr;
+    // R44b: that non-leader path only with PARTY_LOCAL_FIRST, and only on explicit phrases (partycomp::playerPullAnyway:
+    // "pull anyway", "just pull", "pull harder", "go ahead and pull"; never a question).
+    const bool real   = PSpeaker != nullptr && !isPoolChar(PSpeaker->id);
+    const bool leads  = PSpeaker != nullptr && PSpeaker->PParty != nullptr && PSpeaker->PParty->GetLeader() == PSpeaker;
+    const bool member = !leads && real && PSpeaker->PParty != nullptr && partyLocalFirstOn();
+    auto* pull = leads || member ? pullFor(PSpeaker) : nullptr;
     if (pull == nullptr || pull->pullerId == 0)
     {
         return std::nullopt;
     }
 
     const auto said = lowerCase(text);
-    const bool now  = (saysPhrase(said, { "pull", "pulling", "go" }) && saysPhrase(said, { "anyway", "anyways", "regardless", "already", "now" })) ||
-                     saysPhrase(said, { "just pull", "don't wait", "dont wait", "do not wait", "stop waiting" });
+    const bool now  = member ? partycomp::playerPullAnyway(said)
+                             : (saysPhrase(said, { "pull", "pulling", "go" }) && saysPhrase(said, { "anyway", "anyways", "regardless", "already", "now" })) ||
+                                  saysPhrase(said, { "just pull", "don't wait", "dont wait", "do not wait", "stop waiting" });
     if (!now)
     {
         return std::nullopt;
@@ -3900,10 +3919,13 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     // S415 R44: a party with a real player hears why, once per Pull (capToldText).
                     if (over && !pull->capTold && PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty))
                     {
-                        pull->capTold   = true;
                         const auto told = partycomp::capToldText(partyComp(PChar));
-                        ShowInfoFmt("bots: {}'s party (with a player) is told: {}", lead, told);
-                        callout(bot, told, false);
+                        // S415 R44b: marked told only when the line was queued (callout: not quiet, withPlayer).
+                        if (callout(bot, told, false))
+                        {
+                            pull->capTold = true;
+                            ShowInfoFmt("bots: {}'s party (with a player) is told: {}", lead, told);
+                        }
                     }
                 }
                 if (skipped.healerMob != nullptr && !pull->healerSkipSaid)
@@ -4139,7 +4161,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                                                                     : "offers a move (a player's camp)");
                     if (kind == pullclock::MoveKind::Offer)
                     {
-                        callout(bot, "Nothing here we can pull for a while. Might be time to find another camp.", false);
+                        callout(bot, partycomp::clockOfferText(lookOver.has_value()), false); // S415 R44b: capped: "pull anyway"
                     }
                 }
                 if (due == pullclock::Due::GiveUp && !clock.giveUpSaid && pull->clockKind == pullclock::MoveKind::Spot)
@@ -4216,7 +4238,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 const bool hard        = PMob != nullptr && partyLocalFirstOn() && hardPull(PChar, lvLook, PMob);
                 const int  healerFloor = partyready::healerFloorFor(hard && !(PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty))); // R36 final audit: real-player parties keep the 60% floor
                 // S415 R44: no chain pull under the composition cap (this look's lookOver).
-                if (const auto [key, line] = waitingOn(PChar, *pull, trip, tick, healerFloor, partycomp::chainPullOk(lookOver)); !key.empty())
+                if (const auto [key, line] = waitingOn(PChar, *pull, trip, tick, healerFloor, lookOver); !key.empty())
                 {
                     waitSay(key, line);
                     // S415 R37: a rest or a member wait pauses the clock. R37c: a rest for a barred hard target runs it.

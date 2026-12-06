@@ -397,18 +397,65 @@ int main()
         // No chain pull under the cap.
         check(!chainPullOk(0) && !chainPullOk(1) && chainPullOk(std::nullopt), "R44 chain pull only without the composition cap");
 
-        // Party chat about healing.
-        check(healAsk("why are you not healing kokotori?") == HealAsk::Heal, "R44 words: 'healing'");
-        check(healAsk("no whm in party yet") == HealAsk::Healer && healAsk("we need a healer") == HealAsk::Healer, "R44 words: whm / healer");
-        check(healAsk("rdm cure me") == HealAsk::Heal && healAsk("cure pls") == HealAsk::Heal, "R44 words: rdm / cure");
-        check(healAsk("nice pull") == HealAsk::None && healAsk("secure the camp") == HealAsk::None && healAsk("swhmx") == HealAsk::None,
-              "R44 words: none (whole words only)");
-        check(healAnswerDue(pokes, HealAsk::Heal) && healAnswerDue(pokes, HealAsk::Healer), "R44 no healer: any healing line is answered");
+        // Party chat about healing (R44b: question or request form only; job names only in a request; no past tense).
+        check(healAsk("why are you not healing kokotori?") == HealAsk::Heal, "R44 words: 'why ... healing?'");
+        check(healAsk("we need a healer") == HealAsk::Healer && healAsk("no healer?") == HealAsk::Healer && healAsk("need a whm") == HealAsk::Healer,
+              "R44b words: need a healer / no healer? / need a whm");
+        check(healAsk("can someone cure kokotori") == HealAsk::Heal && healAsk("anyone healing?") == HealAsk::Heal, "R44b words: can someone / anyone");
+        check(healAsk("no whm in party yet") == HealAsk::Healer, "R44b words: 'no whm' (a request form)");
+        check(healAsk("whm") == HealAsk::None && healAsk("rdm cure me") == HealAsk::None && healAsk("i healed up earlier") == HealAsk::None,
+              "R44b words: plain job name, statement, past tense: none");
+        check(healAsk("kokotori is healing") == HealAsk::None && healAsk("kokotori healing", true) == HealAsk::Heal,
+              "R44b words: a statement is not asked; a bot named in it is");
+        check(healAsk("heal up?") == HealAsk::None && healAsk("/heal please, anyone") == HealAsk::None && healAsk("need to rest?") == HealAsk::None,
+              "R44b words: Rest phrases are not about a healer");
+        check(healAsk("nice pull") == HealAsk::None && healAsk("secure the camp?") == HealAsk::None, "R44 words: none (whole words only)");
+        check(healAnswerDue(pokes, HealAsk::Heal) && healAnswerDue(pokes, HealAsk::Healer), "R44 no healer: any healing ask is answered");
         check(!healAnswerDue(lowRdm, HealAsk::Heal) && healAnswerDue(lowRdm, HealAsk::Healer), "R44 low healer: only a healer question (not 'cure me')");
         check(!healAnswerDue(whm, HealAsk::Healer) && !healAnswerDue(pokes, HealAsk::None), "R44 real healer / no words: no answer");
-        check(healReplyFor(true, 5) == HealReply::Hunt && healReplyFor(true, 6) == HealReply::Full && healReplyFor(false, 3) == HealReply::Invite,
-              "R44 reply kind: hunt / full / invite");
-        check(healReplyText(HealReply::Hunt, pokes) == "No healer yet - I'll look for one.", "R44 reply text: the owner's line");
+        // R44b: the reply from who leads and what will run.
+        check(healReplyFor(HealFacts{ true, true, 5, true, false }) == HealReply::Hunt, "R44b reply: bot leads, seat free: hunt");
+        check(healReplyFor(HealFacts{ true, true, 6, true, false }) == HealReply::Swap, "R44b reply: bot leads, full: swap offer");
+        check(healReplyFor(HealFacts{ true, true, 5, false, false }) == HealReply::NoneNear, "R44b reply: hunt useless: none in range");
+        check(healReplyFor(HealFacts{ false, false, 3, true, false }) == HealReply::Invite && healReplyFor(HealFacts{ true, false, 5, true, false }) == HealReply::Invite,
+              "R44b reply: a player leads / no recruit row: invite");
+        check(healReplyText(HealReply::Hunt, pokes, false) == "No healer yet - I'll look for one.", "R44 reply text: the owner's line");
+        check(healReplyText(HealReply::Swap, pokes, false).find("say 'swap for a healer'") != std::string::npos, "R44b swap text names the phrase");
+        check(healReplyText(HealReply::NoneNear, lowRdm, false).find("no better healer in range") != std::string::npos, "R44b none-near text");
+        check(healReplyText(HealReply::Invite, pokes, false).find("keeping pulls easy") != std::string::npos &&
+                  healReplyText(HealReply::Invite, pokes, true).find("keeping pulls easy") == std::string::npos,
+              "R44b waived: no 'keeping pulls easy'");
+        check(healerBandTop(15, 12, 16, 3) == 18 && healerBandTop(12, 10, 10, 2) == 14 && healerBandTop(10, 255, 0, 3) == 13, "R44b band top (formParties' rule)");
+        // R44b: "swap for a healer".
+        check(asksHealerSwap("ok swap for a healer") && !asksHealerSwap("swap places") && !asksHealerSwap("healer"), "R44b swap phrase");
+        {
+            constexpr std::uint8_t kTHFj = 6;
+            // Pokes (player), Amore WAR15 leads, Beryl WAR16, Violet THF16 pulls, Zahza WAR15, Kokotori BLM12.
+            const std::vector<SwapCand> m{ { kTHFj, 15, false, false, false }, { kWAR, 15, true, true, false }, { kWAR, 16, true, false, false },
+                                           { kTHFj, 16, true, false, true },  { kWAR, 15, true, false, false }, { kBLM, 12, true, false, false } };
+            check(swapLeaver(m) == 5, "R44b swap: Kokotori BLM12 steps out (lowest; not the player, leader or puller)");
+            const std::vector<SwapCand> tank{ { kTHFj, 15, false, false, false }, { kWAR, 15, true, true, false }, { kPLD, 10, true, false, false },
+                                              { kRDM, 9, true, false, false }, { kTHFj, 16, true, false, true }, { kBLM, 14, true, false, false } };
+            check(swapLeaver(tank) == 5, "R44b swap: never a healer (RDM9, a curing PLD10): BLM14 steps out");
+            const std::vector<SwapCand> onlyTank{ { kTHFj, 15, false, false, false }, { kTHFj, 16, true, true, false }, { kWAR, 10, true, false, false },
+                                                  { kTHFj, 16, true, false, true }, { kBLM, 14, true, false, false }, { kBLM, 13, true, false, false } };
+            check(swapLeaver(onlyTank) == 5, "R44b swap: the only tank (WAR10) stays");
+            const std::vector<SwapCand> none{ { kTHFj, 15, false, false, false }, { kWAR, 15, true, true, false }, { kTHFj, 16, true, false, true } };
+            check(swapLeaver(none) == -1, "R44b swap: nobody can step out");
+        }
+        // R44b: "pull anyway" from a non-leader: explicit phrases only, never a question.
+        check(playerPullAnyway("pull anyway") && playerPullAnyway("just pull") && playerPullAnyway("pull harder pls") &&
+                  playerPullAnyway("go ahead and pull"),
+              "R44b non-leader pull anyway: explicit phrases");
+        check(!playerPullAnyway("why pull anyway?") && !playerPullAnyway("who will just pull") && !playerPullAnyway("pull anyway?") &&
+                  !playerPullAnyway("pull now") && !playerPullAnyway("go now"),
+              "R44b non-leader pull anyway: no question, no loose 'now'");
+        // R44b: chain guard only for monsters at camp.
+        check(chainHolds(0, 1) && !chainHolds(0, 0) && !chainHolds(std::nullopt, 2), "R44b chain guard: at-camp monsters under the cap only");
+        check(clockOfferText(true).find("say 'pull anyway' to take harder ones") != std::string::npos &&
+                  clockOfferText(false).find("pull anyway") == std::string::npos,
+              "R44b Offer line: capped names 'pull anyway'");
+        check(clockMoveText("valkurm dunes") == "Nothing we can pull safely here - heading to valkurm dunes.", "R44b move line");
         check(capToldText(pokes) == "No healer here, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM/RDM.", "R44 cap line");
     }
 

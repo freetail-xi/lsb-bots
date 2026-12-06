@@ -241,6 +241,13 @@ void stateMachine()
     check(moveKindFor(true, false, true, false) == MoveKind::Offer && moveKindFor(false, true, false, false) == MoveKind::Offer,
           "move: a set_camp camp or a real player's camp is offered");
     check(moveKindFor(true, true, false, false) == MoveKind::Offer, "move: a real player's table stay is offered too (never forced)");
+    // S415 R44b: a bot leading a party with a real player moves like a bot-only party (it is capped like one since R44);
+    // a set_camp camp and a player-led party keep the Offer.
+    check(moveKindFor(true, true, false, false, false, true) == MoveKind::Spot && moveKindFor(false, true, false, false, false, true) == MoveKind::Drop,
+          "R44b move: bot-led party with a player: Spot / Drop");
+    check(moveKindFor(true, true, true, false, false, true) == MoveKind::Offer && moveKindFor(true, true, false, false, false, false) == MoveKind::Offer,
+          "R44b move: set_camp or a player-led party: Offer");
+    check(moveKindFor(true, true, false, false, true, true) == MoveKind::Stay, "R44b move: not a camp stays Stay");
 }
 
 // The red check: the old stalls widen a non-Full party (R22 lift, R35b bound): Saphvi (4 here, avg 11) gets lv13

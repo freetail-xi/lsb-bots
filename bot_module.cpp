@@ -4051,7 +4051,7 @@ class BotModule : public CPPModule
             // S415 R42b: a low-healer party skips the hunt when no candidate in its band could be a healer that is not low
             // (the band's top under partycomp::kFirstStrongHealer: fitsBand's centre + spread, at most lo + 2 x spread).
             const int  spread     = bots::partySpread();
-            const int  bandTop    = lo > hi ? static_cast<int>(rec->center) + spread : std::min(static_cast<int>(rec->center) + spread, lo + 2 * spread);
+            const int  bandTop    = bots::partycomp::healerBandTop(static_cast<int>(rec->center), lo, hi, spread);
             const bool healerHunt = compOn && bots::partycomp::healerFirst(comp) && bots::partycomp::healerHuntUseful(comp, bandTop);
             const bool seatHeld   = compOn && bots::partycomp::seatHeldForHealer(comp, seats);
             bool       healerPick = false;

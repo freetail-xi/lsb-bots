@@ -247,7 +247,7 @@ enum class MoveKind : std::uint8_t
 {
     Spot,  // a bot-only table stay: watchCampLevel's ladder (next spot, next camp with DryRows, then the give-up drop)
     Drop,  // a non-table bot-only camp (or a farm): drop the camp, the head-out re-picks
-    Offer, // a camp a player put there (set_camp) or a real player's party: said once per due, never forced
+    Offer, // a camp a player put there (set_camp) or a party a real player leads (R44b): said once per due, never forced
     Stay,  // S415 R37c: not a camp (a Pull made on a mission trip, a leader on egSit / mission / hourglass / bag): no move
 };
 
@@ -258,15 +258,19 @@ inline auto leavesStay(const MoveKind before, const MoveKind after) -> bool
     return before == MoveKind::Stay && after != MoveKind::Stay;
 }
 
-inline auto moveKindFor(const bool tableStay, const bool realPlayer, const bool ordered, const bool farm, const bool notCamp = false) -> MoveKind
+// S415 R44b: botLeads (a pool bot leads a party with a real player): since R44 such a party is capped like a bot-only one,
+// so it is moved like one too (Spot / Drop; bot_ai.cpp says clockMoveText in party chat first). JOB_FINDINGS R33: a bound
+// only where something moves the party. A player-led party keeps the Offer (the player moves it, or says "pull anyway").
+inline auto moveKindFor(const bool tableStay, const bool realPlayer, const bool ordered, const bool farm, const bool notCamp = false,
+                        const bool botLeads = false) -> MoveKind
 {
     if (notCamp)
     {
         return MoveKind::Stay; // the trip owns the stop; the clock never drops or offers it
     }
-    if (ordered || realPlayer)
+    if (ordered || (realPlayer && !botLeads))
     {
-        return MoveKind::Offer; // the player decides (watchCampLevel never runs for a party with a real player either)
+        return MoveKind::Offer; // the player decides
     }
     if (farm)
     {

@@ -6485,6 +6485,10 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             if (capDryGaveUp(PChar))
             {
                 pullcap::noteDryRow(boundDryRows, PChar->id, stay->index, tickMs(tick));
+                if (partyHasRealPlayer(PChar->PParty)) // S415 R44b: a bot-led party with a player hears it first
+                {
+                    partySay(bot, partycomp::clockMoveText("another camp"));
+                }
                 dropPartyCamp(bot, PChar, PChar->getZone(),
                               pullClockV2On() ? "camp clock: nothing pulled and no other camp for 5 min after the move was due"
                                               : "no prey inside its window and no other camp for 5 min",
@@ -6527,6 +6531,10 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
                             {
                                 if (capDry)
                                 {
+                                    if (partyHasRealPlayer(PChar->PParty)) // S415 R44b
+                                    {
+                                        partySay(bot, partycomp::clockMoveText(fmt::format("another spot in {}", campZoneText(PChar, PChar->getZone()))));
+                                    }
                                     // S415 R32: this spot is not picked again this stay (no ping-pong between dry spots).
                                     stay->leftDry.insert(stay->spotId);
                                     ShowInfoFmt("bots: {}'s party: {}, moves to spot {} ({} of the row left dry)", PChar->getName(),
@@ -6616,7 +6624,9 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
     }
 
     const auto where = campZoneText(PChar, stay->pin->place.zone);
-    if (hasRealPlayer(PChar->PParty, botIds))
+    // S415 R44b: a bot-led party with a player whose camp clock is due (capSpotDry: MoveKind::Spot, so a bot leads) moves
+    // like a bot-only party and says so; any other outgrown camp with a player is still only offered.
+    if (hasRealPlayer(PChar->PParty, botIds) && !capSpotDry(PChar))
     {
         if (!stay->offered)
         {
@@ -6624,6 +6634,11 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             stay->offered = true;
         }
         return;
+    }
+    if (hasRealPlayer(PChar->PParty, botIds) && !stay->offered)
+    {
+        partySay(bot, partycomp::clockMoveText(where)); // S415 R44b
+        stay->offered = true;
     }
     // Said from startHeadOut, after the pin is known to be claimable or to have a fallback.
     // Saying it here announced a move that a refused pin then abandoned.
@@ -6663,11 +6678,90 @@ void watchPullClock(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         noteClockDrop(PChar, center->zone, center->pos, tick);
     }
     noteClockDrop(PChar, place->zone, place->pos, tick);
+    if (partyHasRealPlayer(PChar->PParty)) // S415 R44b: a bot-led party with a player (MoveKind::Drop) hears it first
+    {
+        partySay(bot, partycomp::clockMoveText("another camp"));
+    }
     dropPartyCamp(bot, PChar, PChar->getZone(),
                   fmt::format("camp clock: nothing pulled for {} min (last: {}), no table camp here", st->idleMs / 60'000, st->reason), tick);
 }
 
 void kickFromParty(Bot& bot, PacketSystem& packets, const CCharEntity* PVictim);
+
+// S415 R44b (PARTY_LOCAL_FIRST): "swap for a healer" (bot_chat.cpp answerHealerSwap). Leader id -> when it was asked (ms).
+// The leader acts on its next tick out of a fight, within kHealerSwapMs: one non-healer pool bot leaves
+// (partycomp::swapLeaver; holdDropped keeps it from being invited back for 10 min) and the recruit pass runs at once
+// (formParties hunts a healer first; with 5 left and no healer the last seat is kept for one).
+constexpr std::int64_t kHealerSwapMs = 5 * 60'000;
+
+auto healerSwapAsks() -> std::map<uint32, std::int64_t>&
+{
+    static std::map<uint32, std::int64_t> asks;
+    return asks;
+}
+
+void watchHealerSwap(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
+{
+    auto&      asks = healerSwapAsks();
+    const auto it   = asks.find(bot.charId);
+    if (it == asks.end())
+    {
+        return;
+    }
+    const auto nowMs = partyLocalMs(tick);
+    if (nowMs - it->second > kHealerSwapMs || !partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr ||
+        PChar->PParty->GetLeader() != PChar || !partyHasRealPlayer(PChar->PParty))
+    {
+        asks.erase(it);
+        return;
+    }
+    if (partyBusy(PChar) || charZoning(PChar))
+    {
+        return; // after the fight (the ask lasts kHealerSwapMs)
+    }
+    asks.erase(it);
+    if (!partycomp::healerFirst(partyComp(PChar)) || PChar->PParty->members.size() < static_cast<std::size_t>(partycomp::kFullParty))
+    {
+        return; // a healer joined, or a seat opened meanwhile
+    }
+    const auto                        puller = pullerOf(PChar);
+    std::vector<partycomp::SwapCand>  cands;
+    std::vector<CBattleEntity*>       who;
+    for (auto* PMember : PChar->PParty->members)
+    {
+        cands.push_back({ static_cast<std::uint8_t>(PMember->GetMJob()), static_cast<int>(PMember->GetMLevel()),
+                          PMember->objtype == TYPE_PC && isPoolChar(PMember->id), PMember == PChar, PMember->id == puller });
+        who.push_back(PMember);
+    }
+    const int pick = partycomp::swapLeaver(cands);
+    if (pick < 0)
+    {
+        ShowInfoFmt("bots: {}'s party: no bot can step out for a healer", bot.name);
+        partySay(bot, "Nobody here can step out for a healer right now.");
+        return;
+    }
+    const auto* PLeaver = static_cast<const CCharEntity*>(who[static_cast<std::size_t>(pick)]);
+    kickFromParty(bot, packets, PLeaver);
+    partylocal::holdDropped(PChar->id, PLeaver->id, nowMs);
+    if (auto* rec = recruitFor(PChar); rec != nullptr && rec->nextInvite > tick)
+    {
+        rec->nextInvite = tick;
+    }
+    ShowInfoFmt("bots: {}'s party: {} (job {} lv{}) steps out for a healer (asked by a player)", bot.name, PLeaver->getName(),
+                static_cast<int>(PLeaver->GetMJob()), static_cast<int>(PLeaver->GetMLevel()));
+    partySay(bot, fmt::format("{} steps out - looking for a healer now.", PLeaver->getName()));
+}
+
+} // namespace
+
+// S415 R44b: bots.h (bot_chat.cpp answerHealerSwap); watchHealerSwap acts on it.
+void askHealerSwap(const uint32 leaderId)
+{
+    healerSwapAsks()[leaderId] = partyLocalMs(timer::now());
+}
+
+namespace
+{
 
 // Leader id -> the camp zone they arrived in. Stops playerGo from starting another trip the moment
 // arrival clears returnCamp. Not set when the trip starts: a failed walk has to be allowed to try again.
@@ -21682,6 +21776,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     watchPull(PChar);
     watchTooFew(bot, packets, PChar, tick); // S415 R27: a party under 3 at camp for 10 min breaks up
     watchPullClock(bot, PChar, tick);       // S415 R37 (PULL_CLOCK_V2): a non-table camp the clock says to leave
+    watchHealerSwap(bot, packets, PChar, tick); // S415 R44b: "swap for a healer"
     watchIdleParty(bot, PChar, tick);       // S415 R27 item 4: logging only
 
     // Prices stay up while the bot is still in the zone. Leaving clears them, then the zone change that was waiting runs.
