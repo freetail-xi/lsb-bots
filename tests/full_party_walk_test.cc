@@ -188,13 +188,14 @@ int main()
         check(healerCapOver(comp, false) == 1 && capWhy(comp, false) == CapWhy::LowHealer, "switch off: the R25 low-healer cap (avg+1) as before");
         check(lowHealerFull(comp, false) && !lowHealerFull(comp, true), "Harman: a Full party with a low healer (never for an exempt party)");
         const auto over = healerCapOver(comp, kNewRule);
-        // R41 (41.5.23 Valkurm deaths): a low-healer Full party is capped at avg+3 and sized Mid (Tough), not Full VT..IT.
-        check(over == kLowHealerFullOver, "R41: Full with a low healer: capped at avg+3");
+        // R41 (41.5.23 Valkurm deaths): a low-healer Full party is capped and sized Mid (Tough), not Full VT..IT.
+        // S415 R42 (41.5.24: avg+3 wiped two avg-12 parties on lv13 bats / lv15 lizards): avg+1 again.
+        check(over == kLowHealerFullOver && over == 1, "R42: Full with a low healer: capped at avg+1 (R41: avg+3)");
         const auto fit = fitFor(11, 6, over, exp);
         check(fit.tier == Tier::Mid, "R41: a low healer at 6 is Mid (Tough), not Full");
-        check(fit.live.hi <= 14, "R41: Harman (avg 11) pulls no higher than lv14");
+        check(fit.live.hi <= 12, "R42: Harman (avg 11) pulls no higher than lv12");
         check(!preyFits(kValkurm, fit), "R41: avg-11 low-healer party does not pick Valkurm's lv15+ lizards");
-        check(preyFits(kValkurm, fitFor(12, 6, over, exp)), "R41: avg-12 low-healer party reaches Valkurm's lv15 lizards");
+        check(!preyFits(kValkurm, fitFor(12, 6, over, exp)), "R42: avg-12 low-healer party no longer picks Valkurm's lv15 lizards (41.5.24 wipe)");
         const auto old = fitFor(11, 6, healerCapOver(comp, false), exp);
         check(old.tier == Tier::Mid && old.live.hi == 12 && !preyFits(kValkurm, old), "old R25 rule: capped at lv12 (avg+1)");
         check(!pullclock::fullFor(6, over, false), "R41: the pull's Full window stays shut for a low healer");

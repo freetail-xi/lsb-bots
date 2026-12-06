@@ -6814,6 +6814,23 @@ auto partyHere(const CCharEntity* PChar) -> int
     return here;
 }
 
+// S415 R42: a real player (not a pool bot, not in a Mog House) is in this zone (realPlayerIds, built once a tick). A zone
+// not loaded here (split mode) has none.
+auto realPlayerInZone(const xi::ZoneId zone) -> bool
+{
+    auto* PZone = zoneutils::GetZone(zone);
+    if (PZone == nullptr)
+    {
+        return false;
+    }
+    return std::ranges::any_of(realPlayerIds(zone),
+                               [&](const uint32 id)
+                               {
+                                   const auto* POther = PZone->GetCharByID(id);
+                                   return POther != nullptr && !POther->inMogHouse();
+                               });
+}
+
 // A party still forming: a recruit row with no camp picked yet (not a farm). The rule PARTY_LOCAL_FIRST changes.
 auto localForming(const CCharEntity* PChar, const PartyRecruit* rec) -> bool
 {
@@ -6940,7 +6957,27 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     const bool localOn       = partyLocalFirstOn() && !bot.egFarm && localForming(PChar, rec);
     const int  here          = localOn ? partyHere(PChar) : 0;
     const auto recruitingSec = rec != nullptr ? std::chrono::duration_cast<std::chrono::seconds>(tick - rec->since).count() : 0;
-    const bool localGo       = localOn && partylocal::localHeadOut({ full, here, static_cast<std::int64_t>(recruitingSec) });
+    const partylocal::HeadOutFacts headFacts{ full, here, static_cast<std::int64_t>(recruitingSec) };
+    // S415 R42 (PARTY_LOCAL_FIRST): a bot-only party forming at avg 10-14 with 3+ here that today's rule does not send yet
+    // tries the early go: it picks its camp (below) and heads out now only with a real player in that camp's zone. One
+    // try per kEarlyLookSec per leader, only when the head-out look is not throttled. Otherwise today's rule.
+    static std::unordered_map<uint32, timer::time_point> earlyLookAt;
+    const int  formAvg  = localOn ? averageLevel(PChar) : 0;
+    bool       earlyTry = false;
+    if (localOn && !throttled && !depart && !partyHasRealPlayer(PChar->PParty) && partylocal::earlyGoTry(headFacts, formAvg))
+    {
+        auto& at = earlyLookAt[PChar->id];
+        if (at == timer::time_point{} || tick >= at)
+        {
+            earlyTry = true;
+            at       = tick + std::chrono::seconds(partylocal::kEarlyLookSec);
+        }
+        if (earlyLookAt.size() > 4096)
+        {
+            std::erase_if(earlyLookAt, [&](const auto& row) { return tick - row.second > std::chrono::minutes(5); });
+        }
+    }
+    const bool localGo       = localOn && (partylocal::localHeadOut(headFacts) || earlyTry);
     const auto memberAway = [&](const CBattleEntity* PMember)
     {
         return PMember->loc.zone == nullptr || PMember->status == xi::Status::Disappear ||
@@ -7187,6 +7224,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     // The camp ask uses the working cap. A party past 75 needs a row in that band, not the level-75 camps.
     const auto ask     = static_cast<int>(levelCap());
     const auto level   = static_cast<uint8>(std::clamp(average, 1, ask > 0 ? ask : 1));
+    const auto priorNextHeadOut = bot.nextHeadOut; // S415 R42: restored when an early try stays (today's rule untouched)
     bot.nextHeadOut    = tick + kHeadOutWait;
 
     std::optional<Place> camp;
@@ -7262,6 +7300,33 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         table.reset();
         storedPin = false;
         pickCamp();
+    }
+    // S415 R42: an early try goes only with a real player in the picked camp's zone. Otherwise it stays and keeps
+    // recruiting: nothing is claimed or released, and the head-out throttle is as it was, so today's rule (full at once,
+    // short after kShortWaitSec) runs on time. Said once per leader and camp zone.
+    bool earlyGo = false;
+    if (earlyTry && !farmParty)
+    {
+        const bool playerThere = camp.has_value() && realPlayerInZone(camp->zone);
+        if (!partylocal::formingHeadOut(headFacts, formAvg, playerThere))
+        {
+            bot.nextHeadOut = priorNextHeadOut;
+            static std::unordered_map<uint32, uint16> earlyWaitSaid;
+            const auto zoneId = camp ? static_cast<uint16>(camp->zone) : static_cast<uint16>(0);
+            if (const auto [it, added] = earlyWaitSaid.try_emplace(PChar->id, zoneId); added || it->second != zoneId)
+            {
+                it->second = zoneId;
+                ShowInfoFmt("bots: {}'s party keeps recruiting ({} of {} here, avg {}): no player in camp zone {}", PChar->getName(), here,
+                            static_cast<int>(PChar->PParty->members.size()), formAvg,
+                            camp ? campZoneText(PChar, camp->zone) : std::string("(no camp)"));
+            }
+            if (earlyWaitSaid.size() > 4096)
+            {
+                earlyWaitSaid.clear();
+            }
+            return;
+        }
+        earlyGo = true;
     }
     if (!camp)
     {
@@ -7500,6 +7565,13 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         else if (recamp)
         {
             ShowInfoFmt("bots: {}'s party heads to a new camp in zone {} (avg {})", PChar->getName(), campZoneText(PChar, camp->zone), average);
+        }
+        else if (earlyGo)
+        {
+            // S415 R42: left early with who's here, a real player in the camp zone; recruiting goes on.
+            ++partylocal::localStats().headOuts;
+            ShowInfoFmt("bots: {}'s party heads out early with {} of {} here: a player is in zone {} (avg {}, recruiting {} s)", PChar->getName(), here,
+                        static_cast<int>(PChar->PParty->members.size()), campZoneText(PChar, camp->zone), average, recruitingSec);
         }
         else if (localGo && (!full || apart))
         {

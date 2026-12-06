@@ -3860,8 +3860,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     }
                     else
                     {
-                        ShowInfoFmt("bots: {}'s party healer is lv{} with a melee tank: pulls capped at lv{} (avg {}, {} here)", lead, comp.healerTop, top,
-                                    lv.presentAvg, lv.present);
+                        // S415 R42: the job too (an RDM under 35 is low): "healer is lv20 RDM with a melee tank".
+                        ShowInfoFmt("bots: {}'s party healer is lv{} {} with a melee tank: pulls capped at lv{} (avg {}, {} here)", lead, comp.healerTop,
+                                    partycomp::healerName(comp.healerJob), top, lv.presentAvg, lv.present);
                     }
                     pull->compCapSaid = top;
                 }

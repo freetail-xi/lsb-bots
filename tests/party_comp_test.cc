@@ -7,6 +7,7 @@
 #include "bot_join_guard.h"
 #include "bot_party_comp.h"
 #include "bot_party_ready.h"
+#include "bot_prey_window.h"
 #include "bot_pull_cap.h"
 
 #include <cstdint>
@@ -98,7 +99,8 @@ int main()
         const auto c = compOf(mahvi);
         check(c.healer && c.healerTop == 10 && c.meleeTank, "Mahvi: RDM10 healer, WAR tank");
         check(healerCapOver(c) == 1 && capWhy(c) == CapWhy::LowHealer, "Mahvi: cap at avg + 1");
-        check(!healerFirst(c), "Mahvi: has a healer (no healer-first recruit)");
+        // S415 R42: an RDM10 is a low healer: the recruit pass looks for one that is not (a WHM13+) first.
+        check(healerFirst(c) && c.lowHealer, "R42 Mahvi: only a low healer (RDM10): healer-first recruit for a better one");
         const auto lv = bots::pullcap::pullLevels(10, 5, 10, true, 5, 10, false, false, healerCapTop(healerCapOver(c), 10, 10));
         check(bots::pullcap::maxPullLevel(lv) == 11, "Mahvi: 5 here: up to lv11 (the short cap alone: lv12)");
         const auto three = bots::pullcap::pullLevels(10, 5, 10, true, 3, 10, false, false, healerCapTop(healerCapOver(c), 10, 10));
@@ -109,7 +111,7 @@ int main()
         auto six = mahvi;
         six.push_back({ kWAR, 10 });
         const auto c6 = compOf(six);
-        check(lowHealerFull(c6, false) && healerCapOver(c6, true) == kLowHealerFullOver, "R41: Mahvi + 1 (6): low-healer Full cap avg+3 (was R38: none)");
+        check(lowHealerFull(c6, false) && healerCapOver(c6, true) == kLowHealerFullOver, "R42: Mahvi + 1 (6): low-healer Full cap avg+1 (R41: avg+3, R38: none)");
         check(healerCapOver(c6) == 1, "R38: Mahvi + 1 (6), switch off: the R25 cap as before");
         // 6 in the party, 5 here (one away): the cap stays.
         six.back().healerHere = false;
@@ -272,6 +274,73 @@ int main()
         check(!healerCapOver(compOf(six)).has_value(), "R32: a lv13 WHM: no composition cap");
         check(maxPullLevel(pullLevels(13, 6, 12, true, 6, 12, false, false, std::nullopt, true, true)) == 15, "R32: full + real healer, released: avg + 3");
         check(maxPullLevel(pullLevels(13, 6, 12, true, 6, 12, false, false, std::nullopt, false, true)) == 17, "R32: full + real healer: the camp band");
+    }
+
+    // ---- S415 R42: the low-healer test per job (RDM / SCH under 35, WHM 12 or under, PLD always; melee tank kept) ----
+    {
+        using bots::preywin::Tier;
+        using bots::preywin::tierOf;
+        const auto party = [](const std::uint8_t job, const int level, const int size)
+        {
+            std::vector<Member> out{ { kWAR, level }, { job, level } };
+            while (static_cast<int>(out.size()) < size)
+            {
+                out.push_back({ kMNK, level });
+            }
+            return out;
+        };
+        check(healerLowAt(kRDM, 34) && !healerLowAt(kRDM, 35) && healerLowAt(kSCH, 34) && !healerLowAt(kSCH, 35), "R42: RDM / SCH low under 35");
+        check(healerLowAt(kWHM, 12) && !healerLowAt(kWHM, 13), "R42: WHM low at 12 or under (kLowHealerTop)");
+        check(healerLowAt(kPLD, 75), "R42: a PLD is never a party's healer on its own");
+
+        // RDM20: low. 5: avg + 1; Full (6 here, PULL_CLOCK_V2): avg + kLowHealerFullOver, Mid, no linking packs.
+        const auto r20  = compOf(party(kRDM, 20, 5));
+        const auto r20f = compOf(party(kRDM, 20, 6));
+        check(r20.lowHealer && r20.meleeTank && healerCapOver(r20, true) == 1 && capWhy(r20, true) == CapWhy::LowHealer, "R42 RDM20 (5): low healer, avg + 1");
+        check(healerCapOver(r20f, true) == kLowHealerFullOver && tierOf(6, healerCapOver(r20f, true)) == Tier::Mid, "R42 RDM20 (6): avg + 1, Mid");
+        check(lowHealerFull(r20f, false) && !lowHealerFull(r20f, true), "R42 RDM20 (6): linksNone (lowHealerFull), not for an exempt party");
+        check(!linkRealHealer(r20f, healerCapOver(r20f, true), false), "R42 RDM20 (6): not a real healer for the link rule");
+        check(kLowHealerFullOver == 1 && healerCapTop(healerCapOver(r20f, true), 20, 20) == 21, "R42 RDM20 (6): pulls up to lv21");
+        // RDM34: still low. RDM36: a real healer (no cap, Full).
+        const auto r34f = compOf(party(kRDM, 34, 6));
+        const auto r36f = compOf(party(kRDM, 36, 6));
+        check(r34f.lowHealer && healerCapOver(r34f, true) == kLowHealerFullOver && lowHealerFull(r34f, false), "R42 RDM34 (6): low, avg + 1");
+        check(healerCapOver(compOf(party(kRDM, 34, 5)), true) == 1, "R42 RDM34 (5): avg + 1");
+        check(!r36f.lowHealer && !healerCapOver(r36f, true).has_value() && tierOf(6, healerCapOver(r36f, true)) == Tier::Full,
+              "R42 RDM36 (6): a real healer: no cap, Full");
+        check(!healerCapOver(compOf(party(kRDM, 36, 5)), true).has_value() && !lowHealerFull(r36f, false), "R42 RDM36 (5): no cap, links allowed");
+        // WHM12: low as before R42. WHM13: real.
+        const auto w12f = compOf(party(kWHM, 12, 6));
+        check(healerCapOver(compOf(party(kWHM, 12, 5)), true) == 1 && healerCapOver(w12f, true) == kLowHealerFullOver && lowHealerFull(w12f, false),
+              "R42 WHM12: low (5 and 6: avg + 1)");
+        check(!healerCapOver(compOf(party(kWHM, 13, 5)), true).has_value() && !healerCapOver(compOf(party(kWHM, 13, 6)), true).has_value(),
+              "R42 WHM13: no cap");
+        // No healer: avg + 0, as before.
+        check(healerCapOver(compOf(party(kMNK, 20, 6)), true) == 0, "R42 no healer: avg + 0");
+        // A real healer beside a low one lifts it; the melee tank condition is kept (a curing PLD tank: no cap).
+        check(!healerCapOver(compOf({ { kWAR, 20 }, { kRDM, 20 }, { kWHM, 20 }, { kMNK, 20 } }), true).has_value(), "R42 RDM20 + WHM20: no cap");
+        check(healerCapOver(compOf({ { kWAR, 12 }, { kRDM, 20 }, { kWHM, 12 }, { kMNK, 12 } }), true) == 1, "R42 RDM20 + WHM12 (both low): avg + 1");
+        check(!healerCapOver(compOf({ { kPLD, 20 }, { kRDM, 20 }, { kMNK, 20 } }), true).has_value(), "R42 PLD20 tank + RDM20: no cap (PLD cures itself)");
+        check(healerCapOver(compOf({ { kWAR, 34 }, { kSCH, 34 }, { kMNK, 34 } }), true) == 1 &&
+                  !healerCapOver(compOf({ { kWAR, 35 }, { kSCH, 35 }, { kMNK, 35 } }), true).has_value(),
+              "R42 SCH34 low, SCH35 not");
+        // An away RDM36 does not lift the cap of an RDM20 here.
+        check(compOf({ { kWAR, 20 }, { kRDM, 20 }, { kRDM, 36, false } }).lowHealer, "R42 RDM36 away, RDM20 here: low");
+        // The log names the healer: a real one first, then the highest.
+        check(compOf({ { kWAR, 20 }, { kRDM, 20 }, { kWHM, 13 } }).healerJob == kWHM, "R42 log: WHM13 over RDM20 (real first)");
+        check(compOf({ { kWAR, 20 }, { kWHM, 12 }, { kRDM, 20 } }).healerJob == kRDM, "R42 log: RDM20 over WHM12 (both low: highest)");
+
+        // Recruit: an RDM20-only party looks for a healer first and takes only one that is not low (a WHM ranks first in
+        // bot_module.cpp pickHealer); no seat is held for it. A party with no healer takes any healer, as before.
+        check(healerFirst(r20) && !seatHeldForHealer(r20, 5), "R42 RDM20: healer-first recruit, last seat not held");
+        check(healerWanted(r20, kWHM, 20) && healerWanted(r20, kWHM, 13) && !healerWanted(r20, kWHM, 12), "R42 RDM20: wants a WHM13+, not a WHM12");
+        check(!healerWanted(r20, kRDM, 22) && !healerWanted(r20, kPLD, 20) && !healerWanted(r20, kWAR, 20), "R42 RDM20: not another low RDM, a PLD or a WAR");
+        check(!healerFirst(r36f) && !healerFirst(compOf(party(kWHM, 13, 5))), "R42 RDM36 / WHM13: no healer-first recruit");
+        check(healerFirst(compOf(party(kWHM, 12, 5))) && healerFirst(compOf(party(kRDM, 34, 5))), "R42 WHM12 / RDM34: healer-first recruit");
+        const auto none = compOf(ghaali);
+        check(healerWanted(none, kRDM, 10) && healerWanted(none, kWHM, 10) && !healerWanted(none, kRDM, 2), "R42 no healer: any healer, as before");
+        // The head-out hold is for a party with no healer only (unchanged): a low healer goes.
+        check(!headOutWaitsForHealer(r20, 0), "R42 RDM20: the healer hold does not apply");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

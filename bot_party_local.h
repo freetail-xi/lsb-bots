@@ -12,6 +12,8 @@
 //   not invited; an apart member with two incidents since it went apart is dropped.
 // - localHeadOut: three or more members in the leader's zone head out (full at once, short after
 //   kShortWaitSec of recruiting); apart members follow to the camp.
+//   R42: earlyGoTry / formingHeadOut: at avg 10-14 a short party (3+ here) goes before kShortWaitSec only when a real
+//   player is in its camp's zone.
 // - apartDrop: the hopeless-member rule, kApartKick stays the upper bound for everyone.
 // - PartyFights: pulls, kills and parties fighting per minute and per hour.
 // R16: dropHeld (a dropped member is not invited back for 10 min), InviteOrigin (far is decided at invite time),
@@ -736,6 +738,27 @@ inline auto localHeadOut(const HeadOutFacts& facts) -> bool
         return false;
     }
     return facts.full || facts.recruitingSec >= kShortWaitSec;
+}
+
+// S415 R42 (owner, 2026-12-06: "Fight closer while recruiting, but only when a player is in the zone"). A bot-only party
+// still recruiting at avg kEarlyGoLo..kEarlyGoHi, short, with kHereToGo or more here, that localHeadOut does not send
+// yet (under kShortWaitSec) may head out NOW to the camp it would pick, with its current tier, and keep recruiting, but
+// only when a real player (not a pool bot) is in that camp's zone. No player there: nothing changes (localHeadOut's
+// wait and bound, as before). earlyGoTry: a camp is picked to look for a player (at most every kEarlyLookSec).
+inline constexpr int          kEarlyGoLo    = 10;
+inline constexpr int          kEarlyGoHi    = 14;
+inline constexpr std::int64_t kEarlyLookSec = 30;
+
+inline auto earlyGoTry(const HeadOutFacts& facts, const int avg) -> bool
+{
+    return avg >= kEarlyGoLo && avg <= kEarlyGoHi && !facts.full && facts.here >= kHereToGo && !localHeadOut(facts);
+}
+
+// The head-out decision for a forming party once its camp is known: today's rule, or the early go with a real player in
+// the camp's zone.
+inline auto formingHeadOut(const HeadOutFacts& facts, const int avg, const bool playerInCampZone) -> bool
+{
+    return localHeadOut(facts) || (earlyGoTry(facts, avg) && playerInCampZone);
 }
 
 // ---- 3. Drop the hopeless sooner ----

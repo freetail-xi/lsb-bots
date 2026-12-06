@@ -500,15 +500,16 @@ auto pickRole(const Roles& roles, const std::vector<bots::Bot*>& candidates, con
 
 // S415 R25 (PARTY_LOCAL_FIRST): the best healer among candidates already in the band: a main job that casts Cure at its
 // level (bot_party_comp.h; WHM, then RDM/SCH, then PLD), then the higher level. nullptr: none. Candidates come in char
-// id order, which breaks what is left.
-auto pickHealer(const std::vector<bots::Bot*>& candidates) -> bots::Bot*
+// id order, which breaks what is left. S415 R42: only candidates partycomp::healerWanted takes for this party (a party
+// whose healers are all low takes only one that is not low).
+auto pickHealer(const std::vector<bots::Bot*>& candidates, const bots::partycomp::Comp& comp) -> bots::Bot*
 {
     const auto rank = [](const xi::Job job) { return job == xi::Job::WHM ? 3 : job == xi::Job::RDM || job == xi::Job::SCH ? 2 : job == xi::Job::PLD ? 1 : 0; };
     bots::Bot* best = nullptr;
     for (auto* bot : candidates)
     {
         const auto* PChar = bot != nullptr ? bot->entity() : nullptr;
-        if (PChar == nullptr || !bots::partycomp::castsCureAt(static_cast<std::uint8_t>(PChar->GetMJob()), static_cast<int>(PChar->GetMLevel())))
+        if (PChar == nullptr || !bots::partycomp::healerWanted(comp, static_cast<std::uint8_t>(PChar->GetMJob()), static_cast<int>(PChar->GetMLevel())))
         {
             continue;
         }
@@ -4062,7 +4063,7 @@ class BotModule : public CPPModule
                     std::erase(narrowed, &*bot);
                     return narrowed;
                 };
-                pick = pickHealer(banded(same));
+                pick = pickHealer(banded(same), comp);
                 if (pick == nullptr && nearOn && !localOnly)
                 {
                     (void)bots::recruitFirstBand(nearBands, [&](const bots::RecruitBand& band) -> bool
@@ -4083,7 +4084,7 @@ class BotModule : public CPPModule
                                 }
                                 const auto* PLevel = online_[i].entity();
                                 if (PLevel == nullptr || !bots::fitsBand(rec->center, lo, hi, static_cast<int>(PLevel->GetMLevel())) ||
-                                    !bots::partycomp::castsCureAt(static_cast<std::uint8_t>(PLevel->GetMJob()), static_cast<int>(PLevel->GetMLevel())))
+                                    !bots::partycomp::healerWanted(comp, static_cast<std::uint8_t>(PLevel->GetMJob()), static_cast<int>(PLevel->GetMLevel())))
                                 {
                                     continue;
                                 }
@@ -4093,19 +4094,28 @@ class BotModule : public CPPModule
                                 }
                             }
                         }
-                        pick = pickHealer(banded(std::move(cands)));
+                        pick = pickHealer(banded(std::move(cands)), comp);
                         return pick != nullptr;
                     });
                 }
                 else if (pick == nullptr && !localOnly)
                 {
-                    pick = pickHealer(banded(far));
+                    pick = pickHealer(banded(far), comp);
                 }
                 healerPick = pick != nullptr;
                 if (!healerPick && huntSaid.insert(PChar->id).second)
                 {
-                    ShowInfoFmt("bots: {}'s party has no healer: recruiting one (none free in the band yet{})", bot->name,
-                                seatHeld ? "; last seat kept for one" : "");
+                    if (comp.healer)
+                    {
+                        // S415 R42: every healer is low by its job (an RDM under 35): look for one that is not; no seat held.
+                        ShowInfoFmt("bots: {}'s party has only a low healer ({}{}): recruiting a better one (none free in the band yet)", bot->name,
+                                    bots::partycomp::healerName(comp.healerJob), comp.healerTop);
+                    }
+                    else
+                    {
+                        ShowInfoFmt("bots: {}'s party has no healer: recruiting one (none free in the band yet{})", bot->name,
+                                    seatHeld ? "; last seat kept for one" : "");
+                    }
                 }
             }
             if (pick == nullptr && seatHeld)

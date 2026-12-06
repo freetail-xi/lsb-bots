@@ -134,6 +134,18 @@ auto main() -> int
     check(localHeadOut({ false, 3, kShortWaitSec }), "a short party of three leaves after two minutes");
     check(localHeadOut({ false, 5, 600 }), "five here, short, leaves");
 
+    // ---- S415 R42: the early head-out at avg 10-14 with a real player in the camp's zone ----
+    check(earlyGoTry({ false, 3, 30 }, 12) && formingHeadOut({ false, 3, 30 }, 12, true), "R42: avg 12, 3 of 5 here, 30 s: player in the camp zone: goes now");
+    check(!formingHeadOut({ false, 3, 30 }, 12, false), "R42: avg 12, 30 s, no player in the camp zone: keeps recruiting");
+    check(!formingHeadOut({ false, 5, kShortWaitSec - 1 }, 14, false), "R42: avg 14, 5 here, no player: still recruiting before the bound");
+    check(formingHeadOut({ false, 3, kShortWaitSec }, 12, false), "R42: no player: today's bound (kShortWaitSec) still sends it");
+    check(formingHeadOut({ true, 4, 0 }, 12, false) && !earlyGoTry({ true, 4, 0 }, 12), "R42: full: today's rule (at once), no early try");
+    check(!earlyGoTry({ false, 3, 30 }, 9) && !formingHeadOut({ false, 3, 30 }, 9, true), "R42: avg 9: no early go, even with a player");
+    check(!earlyGoTry({ false, 3, 30 }, 15) && !formingHeadOut({ false, 3, 30 }, 15, true), "R42: avg 15: no early go, even with a player");
+    check(earlyGoTry({ false, 3, 0 }, 10) && earlyGoTry({ false, 3, 0 }, 14), "R42: avg 10 and 14 are in the band");
+    check(!earlyGoTry({ false, 2, 30 }, 12) && !formingHeadOut({ false, 2, 30 }, 12, true), "R42: 2 here: never early (kHereToGo)");
+    check(!earlyGoTry({ false, 3, kShortWaitSec }, 12), "R42: past the bound no early try (today's rule decides)");
+
     // ---- 3. drop the hopeless ----
     check(apartDrop({ 15 * kMin, 0, 0 }, false) == ApartDrop::Timeout, "switch off: 15 minutes is the kick");
     check(apartDrop({ 14 * kMin, 14 * kMin, 5 }, false) == ApartDrop::Keep, "switch off: nothing earlier");
