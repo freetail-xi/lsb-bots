@@ -6141,7 +6141,7 @@ void sayPreySkip(const CCharEntity* PLeader, const uint16 index, const preywin::
     }
     ShowInfoFmt("bots: {}'s party skips camp {}: no prey in lv{}-{} (floor {}{})", PLeader->getName(),
                 campZoneText(PLeader, static_cast<xi::ZoneId>(camps::kCamps[index].zone)), fit.live.lo, fit.live.hi, preywin::preyFloor(prey, fit),
-                fit.packsOk ? "" : ", no packs");
+                "");
 }
 
 // lo <= L <= hi, this process's zone, at least one target alive in the party's prey window (S415 R35: partyPreyFit; the

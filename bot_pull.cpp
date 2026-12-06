@@ -3938,7 +3938,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // it lifts for this party at this camp until the camp moves. Logged once (linkStallStep fires once).
                 // S415 R35: never for a short party or one without a healer at camp (preywin::linkLiftOk): its linking packs are
                 // prey above what it may take, and the dry clock below moves it instead.
-                if (partyLocalFirstOn() && !v2 && !stallsHeld && (!pull->boundHere || preywin::linkLiftOk(lv.present, lookOver)) &&
+                if (partyLocalFirstOn() && !v2 && !stallsHeld && (capExempt(PChar) || preywin::linkLiftOk(lv.present, lookOver)) /* R39 audit: every non-exempt party, not only bound ones */ &&
                     partyready::linkStallStep(pull->linkStall, PMob != nullptr, skipped.linkMob != nullptr, partyLocalMs(tick)))
                 {
                     ShowInfoFmt("bots: {} lifts the linking-pack rule: nothing pullable for 4 min ({} here)", PChar->getName(), lv.present);
