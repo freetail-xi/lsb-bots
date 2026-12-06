@@ -70,6 +70,8 @@
 #include "map/packets/c2s/0x05d_motion.h"
 #include "map/packets/c2s/0x0e8_camp.h"
 #include "map/packets/c2s/0x0ea_sit.h"
+#include "map/enums/msg_std.h"
+#include "map/packets/s2c/0x009_message.h"
 #include "map/packets/s2c/0x017_chat_std.h"
 #include "map/packets/s2c/0x029_battle_message.h"
 #include "map/packets/s2c/0x05a_motionmes.h"
@@ -761,6 +763,35 @@ auto joinHolds() -> std::map<uint32, JoinHold>&
     return holds;
 }
 
+// S415 R36: the rows sharing this character's partyid (its own included); 0 when it has no row or partyid 0.
+auto partyRowCount(const uint32 charId) -> int
+{
+    const auto row = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT partyid FROM accounts_parties WHERE charid = ? LIMIT 1", charId);
+    }());
+    if (!row || row->rowsCount() == 0 || !row->next())
+    {
+        return 0;
+    }
+    const auto partyId = row->get<uint32>("partyid");
+    if (partyId == 0)
+    {
+        return 0;
+    }
+    const auto count = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT COUNT(*) AS n FROM accounts_parties WHERE partyid = ?", partyId);
+    }());
+    if (!count || !count->next())
+    {
+        return 0;
+    }
+    return static_cast<int>(count->get<uint32>("n"));
+}
+
 // One side's rows. releaseStaleParty drops a leftover pool row first (it refuses inside a gap or while zoning).
 auto joinSide(CCharEntity* PWho) -> JoinSide
 {
@@ -822,6 +853,19 @@ auto joinGuardStep(Bot& bot, PacketSystem& packets) -> JoinGuard
     const bool away   = PFrom == nullptr && !hold.inviterHeld && (hold.seenHere || partyRow(fromId));
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - hold.since).count();
     const auto check  = joinGuard(joinSide(PChar), PFrom != nullptr, joinSide(PFrom), waited, hold.inviterHeld, away);
+    // S415 R36: check first. The accept after the Away wait makes the inviter's map run new CParty(inviter) when its
+    // pointer is null; an inviter row alone in its party is such a stale row, and that insert is the duplicate.
+    if (check.step == JoinGuard::Accept && check.why == JoinWhy::Away && inviterRowAlone(partyRowCount(fromId)))
+    {
+        holds.erase(bot.charId);
+        if (throttle(bot, 0xE2106u, fromId, std::chrono::minutes(1), now))
+        {
+            ShowInfoFmt("bots: {} declines {}'s invite: the inviter's party row has no party (stale row on its map; accept would insert it twice)",
+                        bot.name, fromId);
+        }
+        declineInvite(bot, packets);
+        return JoinGuard::Skip;
+    }
     if (check.step == JoinGuard::Accept)
     {
         if (check.why == JoinWhy::Away && throttle(bot, 0xE2105u, fromId, std::chrono::minutes(1), now))
@@ -858,6 +902,49 @@ auto joinGuardStep(Bot& bot, PacketSystem& packets) -> JoinGuard
     declineInvite(bot, packets);
     return JoinGuard::Skip;
 }
+
+// S415 R36 (bug fix, no switch): a real player's party accept (0x074, OnIncomingPacket) of a pool bot's invite. Check
+// first (bot_join_guard.h playerAcceptHeld): a bot inviter on this map with a party row and no party pointer would be
+// inserted again by new CParty(inviter). True: the accept is held (not processed); the player's pending invite is
+// cleared with the server's own "cannot be processed" message, and the bot invites again later.
+// Outside the anonymous namespace: bot_module.cpp calls it (bots.h).
+} // namespace
+
+auto holdPlayerAccept(CCharEntity* PPlayer) -> bool
+{
+    if (PPlayer == nullptr || isPoolChar(PPlayer->id) || PPlayer->InvitePending.entity.UniqueNo == 0 || PPlayer->InvitePending.kind != PartyKind::Party ||
+        PPlayer->PParty != nullptr)
+    {
+        return false;
+    }
+    const auto fromId = PPlayer->InvitePending.entity.UniqueNo;
+    if (!isPoolChar(fromId))
+    {
+        return false;
+    }
+    CCharEntity* PFrom = nullptr;
+    if (auto* inviter = missionBot(fromId); inviter != nullptr)
+    {
+        PFrom = inviter->entity();
+    }
+    if (PFrom == nullptr || PFrom->PParty != nullptr)
+    {
+        return false;
+    }
+    const auto side = joinSide(PFrom);
+    if (!playerAcceptHeld(side))
+    {
+        return false;
+    }
+    ShowInfoFmt("bots: {}'s accept of {}'s invite held: {} ({}; the accept would insert {}'s party row twice)", PPlayer->getName(), PFrom->getName(),
+                PFrom->getName(), side.gap ? "party row, between zones" : "party row with no party", PFrom->getName());
+    PPlayer->pushPacket<GP_SERV_COMMAND_MESSAGE>(PPlayer, 0, 0, MsgStd::CannotBeProcessed);
+    PPlayer->InvitePending.clean();
+    return true;
+}
+
+namespace
+{
 
 // Sends the accept. The join guard (joinGuardStep) already ran this tick, before any work was stopped.
 void acceptInvite(Bot& bot, PacketSystem& packets)
@@ -3615,6 +3702,9 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
         toughest = 0;
     }
     const float hunt2 = kHuntRange * kHuntRange;
+    // S415 R36 (PARTY_LOCAL_FIRST): a partied hunt (a field party with no camp) skips a family that killed its party here
+    // twice in 15 min (bot_party_deaths.h). Empty for a solo bot and nearly always for a party.
+    const auto unsafeFams = party ? unsafeFamiliesFor(PChar, tick) : std::vector<uint16>{};
     // linkBeside walks the mob's party. One pass collects the legal prey; only the nearest is asked, then the next.
     struct Near
     {
@@ -3636,7 +3726,8 @@ auto huntTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> C
             }
             const int gap = PMob->GetMLevel() - level;
             if (gap < -6 || gap > toughest || PMob->isDead() || !PMob->PAI->IsSpawned() || PMob->animation == xi::Animation::Attack ||
-                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob) || preySkipped(PChar->id, PMob->id, tick))
+                PMob->m_OwnerID.isSet() || PMob->m_Type != xi::MobType::Normal || leaveForPlayers(PChar, PMob) || preySkipped(PChar->id, PMob->id, tick) ||
+                (!unsafeFams.empty() && std::ranges::contains(unsafeFams, static_cast<uint16>(PMob->m_Family))))
             {
                 return;
             }
@@ -21397,6 +21488,17 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (!bot.deathNoted)
             {
                 bot.deathNoted = true;
+                // S415 R36 (PARTY_LOCAL_FIRST): the party's death memory (bot_party_deaths.h). The killing blow's mob,
+                // else the mob this bot was fighting.
+                if (PChar->PParty != nullptr)
+                {
+                    const CBattleEntity* PKiller = dynamic_cast<CMobEntity*>(PChar->lastAttackerId_.resolve());
+                    if (PKiller == nullptr)
+                    {
+                        PKiller = dynamic_cast<CMobEntity*>(PChar->GetBattleTarget());
+                    }
+                    notePartyDeath(PChar, PKiller, tick);
+                }
                 // SAFE_SOLO_PICKS off does neither: the focus stays, and the book is not written.
                 // Before noteSoloDeath clears the fight, so the name is still there when the log is off.
                 const bool safe     = safeSoloPicksOn();

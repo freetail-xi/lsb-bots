@@ -115,6 +115,7 @@ struct ReadyMember
     bool         dead{};
     bool         weak{};
     std::int64_t settle{}; // settleLeft
+    bool         atCamp{ true }; // S415 R36: standing at the camp anchor (standsAtCamp); read for healers only
 };
 
 enum class Hold : std::uint8_t
@@ -143,9 +144,20 @@ inline auto kneels(const Hold h) -> bool
     return h == Hold::HealerMP || h == Hold::TankHP;
 }
 
+// S415 R36: the healer MP floor by the next pull's con. Enoch's full party (avg 11) pulled Hill_Lizard lv16 (Very Tough
+// / Incredibly Tough, allowed for Full) with its healer just over 60%; the healer ran dry in that fight and the party
+// wiped. hard: the next pull checks Very Tough or harder against the party. Tough and easier keep kHealerFloorMPP.
+inline constexpr int kHardHealerFloorMPP = 70;
+
+inline constexpr auto healerFloorFor(const bool hard) -> int
+{
+    return hard ? kHardHealerFloorMPP : kHealerFloorMPP;
+}
+
 // The first reason the party is not ready for a pull, in this order: a death, weakness, a new camp still settling,
-// a member not back at camp, a member still settling, a healer under the MP floor, the tank under the HP floor.
-inline auto readyCheck(const std::vector<ReadyMember>& members, const std::int64_t campLeftMs) -> Verdict
+// a member not back at camp (S415 R36: or a healer alive in the camp zone but not standing at camp), a member still
+// settling, a healer under the MP floor (healerFloor, healerFloorFor), the tank under the HP floor.
+inline auto readyCheck(const std::vector<ReadyMember>& members, const std::int64_t campLeftMs, const int healerFloor = kHealerFloorMPP) -> Verdict
 {
     for (std::size_t i = 0; i < members.size(); ++i)
     {
@@ -167,7 +179,7 @@ inline auto readyCheck(const std::vector<ReadyMember>& members, const std::int64
     }
     for (std::size_t i = 0; i < members.size(); ++i)
     {
-        if (members[i].settle < 0)
+        if (members[i].settle < 0 || (members[i].healer && !members[i].atCamp))
         {
             return { Hold::NotAtCamp, i, 0, 0 };
         }
@@ -181,7 +193,7 @@ inline auto readyCheck(const std::vector<ReadyMember>& members, const std::int64
     }
     for (std::size_t i = 0; i < members.size(); ++i)
     {
-        if (members[i].healer && members[i].hasMP && members[i].mpp < kHealerFloorMPP)
+        if (members[i].healer && members[i].hasMP && members[i].mpp < healerFloor)
         {
             return { Hold::HealerMP, i, members[i].mpp, 0 };
         }

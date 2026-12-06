@@ -18,6 +18,7 @@
 #include "bots.h"
 #include "bot_idle_party.h"
 #include "bot_party_comp.h"
+#include "bot_party_deaths.h"
 #include "bot_party_gather.h"
 #include "bot_party_ready.h"
 #include "bot_pull_cap.h"
@@ -661,7 +662,9 @@ auto tooFewAtCamp(const CCharEntity* PChar, Pull& pull, timer::time_point tick) 
 // it's ready. Judged the way a puller times it: on where the party will be when a monster `trip` seconds out gets to
 // camp. The fight at camp will be over, resting and Refresh go on meanwhile, the healer tops up anyone a Cure short,
 // and the main tank needs no more than one of its biggest. A fight with no end in sight has a key but no line.
-auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::time_point tick) -> std::pair<std::string, std::string>
+// S415 R36: healerFloor: the ready check's healer MP floor for the pull it would let go (partyready::healerFloorFor).
+auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::time_point tick, const int healerFloor = partyready::kHealerFloorMPP)
+    -> std::pair<std::string, std::string>
 {
     const auto members = withTrusts(PChar);
     for (const auto* PMember : members)
@@ -868,9 +871,12 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
             r.hasMP       = m.who->GetMaxMP() > 0;
             const auto it = pull.arrivals.find(m.who->id);
             r.settle      = it != pull.arrivals.end() ? partyready::settleLeft(it->second, now) : 0;
+            // S415 R36: a healer's range to the camp anchor (Thaddeus was out of range when Enoch's party wiped). The
+            // puller is judged by the pull itself (it leaves camp on every pull), so it is never held here.
+            r.atCamp = !r.healer || m.who == PChar || standsAtCamp(m.who, pull.zone, pull.camp);
             ready.push_back(std::move(r));
         }
-        const auto verdict = partyready::readyCheck(ready, partyready::campLeft(pull.campAtMs, now));
+        const auto verdict = partyready::readyCheck(ready, partyready::campLeft(pull.campAtMs, now), healerFloor);
         if (verdict.hold == partyready::Hold::None)
         {
             pull.readySinceMs = 0;
@@ -1369,6 +1375,8 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
     const int   toughest = lv.toughest;
     // S415 R23. R24: off once the link stall has lifted it at this camp (Pull::linkStall).
     const bool  linkRuleOn = partyLocalFirstOn() && PChar->PParty != nullptr && !pull.linkStall.lifted;
+    // S415 R36: families that killed this party here twice in 15 min (bot_party_deaths.h). "Pull anyway" ignores it.
+    const auto  unsafeFams = pull.force ? std::vector<uint16>{} : unsafeFamiliesFor(PChar, tick);
 
     // "Crowded" = another live, spawned mob within kLinkRadius. Asked of up to every candidate in up to 8 passes, so
     // the live list is sorted by x once per call (built on first use) and each ask only looks at the mobs whose x is
@@ -1427,7 +1435,8 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                     const float away2 = distanceSquared(camp, PMob->loc.p);
                     // A lone best is only beaten by a closer lone mob, so a farther one is out before any check.
                     if (away2 > radius2 || (PBest != nullptr && !bestCrowded && away2 >= bestAway2) || (preferred && !campPreferredMob(PChar, PMob)) ||
-                        !egAllowsPull(PChar, PMob) || (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn))
+                        !egAllowsPull(PChar, PMob) || (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) ||
+                        (!unsafeFams.empty() && std::ranges::contains(unsafeFams, static_cast<uint16>(PMob->m_Family))))
                     {
                         return;
                     }
@@ -2604,6 +2613,32 @@ void forEachWithTrusts(const CCharEntity* PChar, F&& f)
     }
 }
 
+// S415 R20/R21 (moved out of watchWipe in S415 R36, unchanged): mark `zone` unsafe for this party at `level` and below
+// for pullcap::kUnsafeMs: the process table row under the leader's id, and the char vars carried by the party's bots
+// (a head-out on another map process sees the mark). Returns how many bots carry it.
+auto markCampUnsafe(const CCharEntity* PChar, const uint16 zone, const int level, const std::int64_t now) -> int
+{
+    const auto* PLead = leaderOfParty(PChar);
+    // S415 R21: the mark is this party's (by leader id), not the zone's for every party.
+    pullcap::markUnsafe(pullcap::unsafeCamps(), PLead != nullptr ? PLead->id : PChar->id, zone, level, now);
+    // S415 R20: carried on the party's bots too (char vars, kept in the database), so a head-out on another map
+    // process (split mode: the dead homepoint to a town another process runs) sees the mark.
+    const auto untilUnix = static_cast<std::int64_t>(earth_time::timestamp()) + pullcap::kUnsafeMs / 1000;
+    int        carried   = 0;
+    for (auto* PMember : PChar->PParty->members)
+    {
+        auto* PBot = dynamic_cast<CCharEntity*>(PMember);
+        if (PBot != nullptr && isPoolChar(PBot->id))
+        {
+            PBot->setCharVar(kWipeMarkVar, pullcap::packMark(zone, level), static_cast<uint32>(untilUnix));
+            PBot->setCharVar(kWipeUntilVar, static_cast<int32>(untilUnix), static_cast<uint32>(untilUnix));
+            PBot->setCharVar(kWipePartyVar, static_cast<int32>(PLead != nullptr ? PLead->id : PChar->id), static_cast<uint32>(untilUnix));
+            ++carried;
+        }
+    }
+    return carried;
+}
+
 // S415 R19 (PARTY_LOCAL_FIRST): deaths at camp in the last 3 minutes; a wipe marks the camp zone unsafe for the
 // party's level for 30 minutes (startHeadOut asks campUnsafeFor).
 void watchWipe(CCharEntity* PChar, Pull& pull)
@@ -2672,23 +2707,7 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
     const int  level   = pullcap::wipeMarkLevel(partyAverage(PChar), campAvg);
     const auto zone    = static_cast<uint16>(pull.zone);
     const auto* PLead  = leaderOfParty(PChar);
-    // S415 R21: the mark is this party's (by leader id), not the zone's for every party.
-    pullcap::markUnsafe(pullcap::unsafeCamps(), PLead != nullptr ? PLead->id : PChar->id, zone, level, now);
-    // S415 R20: carried on the party's bots too (char vars, kept in the database), so a head-out on another map
-    // process (split mode: the dead homepoint to a town another process runs) sees the mark.
-    const auto untilUnix = static_cast<std::int64_t>(earth_time::timestamp()) + pullcap::kUnsafeMs / 1000;
-    int        carried   = 0;
-    for (auto* PMember : PChar->PParty->members)
-    {
-        auto* PBot = dynamic_cast<CCharEntity*>(PMember);
-        if (PBot != nullptr && isPoolChar(PBot->id))
-        {
-            PBot->setCharVar(kWipeMarkVar, pullcap::packMark(zone, level), static_cast<uint32>(untilUnix));
-            PBot->setCharVar(kWipeUntilVar, static_cast<int32>(untilUnix), static_cast<uint32>(untilUnix));
-            PBot->setCharVar(kWipePartyVar, static_cast<int32>(PLead != nullptr ? PLead->id : PChar->id), static_cast<uint32>(untilUnix));
-            ++carried;
-        }
-    }
+    const int  carried = markCampUnsafe(PChar, zone, level, now);
     ShowInfoFmt("bots: {}'s party wiped at camp in zone {} ({} of {} dead in 3 min, avg {}, here {}): camp unsafe for this party at level {} and below "
                 "for 30 min (this process, and carried by {} of its bots for other processes)",
                 PLead != nullptr ? PLead->getName() : PChar->getName(), zone, dead, involved.size(), partyAverage(PChar), campAvg, level, carried);
@@ -3093,6 +3112,54 @@ auto partyRestAsked(const CCharEntity* PChar) -> bool
     return pull != nullptr && (pull->restFull || pull->readyKneel) && pull->pullerId != 0 && pull->zone == PChar->getZone();
 }
 
+// S415 R36 (PARTY_LOCAL_FIRST): a partied bot died (think's dead branch, once per death). The death memory is the
+// process's (bot_party_deaths.h), not the Pull's, so a Pull dropped when the leader homepoints, a party with no camp,
+// and deaths spread over minutes all count. Two deaths in 15 min to one mob family in one zone: the family is unsafe
+// there for this party 30 min (pickTarget, huntTarget). The distinct dead over the same 15 min judged with the wipe rule:
+// the zone is marked as watchWipe marks it (campUnsafeFor).
+void notePartyDeath(const CCharEntity* PChar, const CBattleEntity* PKiller, const timer::time_point tick)
+{
+    if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    const auto* PLead  = leaderOfParty(PChar);
+    const auto  party  = PLead != nullptr ? PLead->id : PChar->id;
+    const auto  zone   = static_cast<uint16>(PChar->getZone());
+    const auto* PMob   = dynamic_cast<const CMobEntity*>(PKiller);
+    const auto  family = PMob != nullptr ? static_cast<uint16>(PMob->m_Family) : uint16{ 0 };
+    const auto  now    = partyLocalMs(tick);
+    const int   size   = static_cast<int>(PChar->PParty->members.size());
+    const auto  noted  = partydeath::noteDeath(partydeath::book(), party, PChar->id, zone, family, size, now);
+    const auto  name   = PLead != nullptr ? PLead->getName() : PChar->getName();
+    if (noted.familyMarked)
+    {
+        ShowInfoFmt("bots: {}'s party lost {} to {} (family {}) in zone {} within 15 min: family unsafe here for this party 30 min", name,
+                    noted.familyDeaths, PMob->getName(), family, zone);
+    }
+    if (noted.spreadWipe)
+    {
+        const int level   = partyAverage(PChar);
+        const int carried = markCampUnsafe(PChar, zone, level, now);
+        ShowInfoFmt("bots: {}'s party wiped in zone {} over 15 min ({} of {} dead, avg {}): camp unsafe for this party at level {} and below for 30 min "
+                    "(this process, and carried by {} of its bots for other processes)",
+                    name, zone, noted.zoneDead, size, level, level, carried);
+    }
+}
+
+// S415 R36 (PARTY_LOCAL_FIRST): the mob families this party may not pull or hunt in its zone now (usually empty).
+// A party with a real player picks its own fights: never held.
+auto unsafeFamiliesFor(const CCharEntity* PChar, const timer::time_point tick) -> std::vector<uint16>
+{
+    if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || PChar->loc.zone == nullptr || partydeath::book().marks.empty() ||
+        partyHasRealPlayer(PChar->PParty))
+    {
+        return {};
+    }
+    const auto* PLead = leaderOfParty(PChar);
+    return partydeath::unsafeFamilies(partydeath::book(), PLead != nullptr ? PLead->id : PChar->id, static_cast<uint16>(PChar->getZone()), partyLocalMs(tick));
+}
+
 auto campUnsafeFor(const CCharEntity* PLeader, const xi::ZoneId zone, const int level, const timer::time_point tick) -> std::int64_t
 {
     if (!partyLocalFirstOn())
@@ -3236,6 +3303,19 @@ auto noTargetReason(CCharEntity* PChar, const position_t& camp) -> std::string
 }
 
 } // namespace
+
+// S415 R36 (PARTY_LOCAL_FIRST): the next pull checks Very Tough or harder against the party (the con measured as
+// conTopAt measures it: the present average, the whole party's when nobody is at camp).
+auto hardPull(const CCharEntity* PChar, const Pull& pull, const CMobEntity* PMob) -> bool
+{
+    if (PChar == nullptr || PMob == nullptr)
+    {
+        return false;
+    }
+    const auto lv    = pullLevels(PChar, &pull, pull.camp);
+    const int  level = lv.presentAvg > 0 ? lv.presentAvg : partyAverage(PChar);
+    return preywin::conOf(level, static_cast<int>(PMob->GetMLevel()), baseExpOf) >= SoloCon::VeryTough;
+}
 
 auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick) -> bool
 {
@@ -3620,7 +3700,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             if (!pull->force)
             {
                 const float trip = PMob != nullptr ? tripSeconds(PChar, *pull, PMob) * pull->pace : 0.0f;
-                if (const auto [key, line] = waitingOn(PChar, *pull, trip, tick); !key.empty())
+                // S415 R36 (PARTY_LOCAL_FIRST): a Very Tough or harder pull asks the healer for kHardHealerFloorMPP.
+                const int healerFloor = partyready::healerFloorFor(PMob != nullptr && partyLocalFirstOn() && hardPull(PChar, *pull, PMob));
+                if (const auto [key, line] = waitingOn(PChar, *pull, trip, tick, healerFloor); !key.empty())
                 {
                     waitSay(key, line);
                     return false;

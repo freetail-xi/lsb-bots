@@ -162,4 +162,26 @@ inline auto inviterHolds(const bool zoning, const std::int64_t sinceZoneInMs) ->
     return zoning || (sinceZoneInMs >= 0 && sinceZoneInMs < kInviterSettleMs);
 }
 
+// S415 R36 (bug fix, no switch): check first, as the server's own cross-map path does (ipc_client.cpp
+// handleMessage_PartyInviteResponse SELECTs the invitee's row before AddMember(id)). The module never INSERTs into
+// accounts_parties; CParty::AddMember does, and `new CParty(PInviter)` (inviter with no party pointer) inserts the
+// inviter's row. Two accepts reach that insert with the inviter's row already there and no guard on it:
+// - inviterRowAlone: the R14 "Away" accept after the 10 s wait (the inviter on another map). partyRows: the rows that
+//   share the inviter's partyid (its own included; 0: it has no row). A row alone in its party is a party of one,
+//   which the server never keeps (DisbandParty at one member): the other map has a stale row and no pointer, and the
+//   accept would insert it again. A row with company is a live party (AddMember only) or one coming back (R14's wait).
+inline auto inviterRowAlone(const int partyRows) -> bool
+{
+    return partyRows == 1;
+}
+
+// - playerAcceptHeld: a real player's accept of a pool bot's party invite, the bot on this map. The R12 guard runs
+//   only for bot accepts; a player's accept reaches the server unchecked. Held (the accept is not processed, the
+//   player gets "cannot be processed" as the server's own refusals do) when the bot inviter has a row and no party
+//   pointer: joinGuard's inviter side would not Accept. The bot invites again later.
+inline auto playerAcceptHeld(const JoinSide inviter) -> bool
+{
+    return joinGuard(JoinSide{}, true, inviter, 0).step != JoinGuard::Accept;
+}
+
 } // namespace bots

@@ -37,6 +37,7 @@
 #include "map/enums/party_kind.h"
 #include "map/packets/c2s/0x00a_login.h"
 #include "map/packets/c2s/0x06e_group_solicit_req.h"
+#include "map/packets/c2s/0x074_group_solicit_res.h"
 #include "map/persist_batch.h"
 #include "map/utils/charutils.h"
 #include "map/utils/moduleutils.h"
@@ -1230,6 +1231,15 @@ class BotModule : public CPPModule
     // An alliance invite is left alone when ALLIANCE is on and this bot already leads a party.
     auto OnIncomingPacket(MapSession* PSession, CCharEntity* PChar, CBasicPacket& packet) -> bool override
     {
+        // S415 R36 (bug fix, no switch): a real player's accept of a pool bot's party invite is checked first; one that
+        // would insert the bot's accounts_parties row twice is held (bots::holdPlayerAccept).
+        if (enabled_ && PChar != nullptr && !poolIds_.contains(PChar->id) &&
+            packet.getType() == static_cast<uint16>(PacketC2S::GP_CLI_COMMAND_GROUP_SOLICIT_RES) &&
+            packet.as<GP_CLI_COMMAND_GROUP_SOLICIT_RES>()->Res == static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_SOLICIT_RES_RES::Accept) &&
+            bots::holdPlayerAccept(PChar))
+        {
+            return true;
+        }
         if (!enabled_ || packet.getType() != static_cast<uint16>(PacketC2S::GP_CLI_COMMAND_GROUP_SOLICIT_REQ) || poolIds_.contains(PChar->id))
         {
             return false;

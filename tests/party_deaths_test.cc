@@ -1,0 +1,171 @@
+// S415 R36: the party's death memory (bot_party_deaths.h) and the R36 ready-check changes (bot_party_ready.h).
+// Not part of the xi_map build. From the repo root:
+//   g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/party_deaths_test.cc -o /tmp/party_deaths_test && /tmp/party_deaths_test
+
+#include "bot_party_deaths.h"
+#include "bot_party_ready.h"
+#include "bot_pull_cap.h"
+
+#include <cstdint>
+#include <iostream>
+#include <map>
+#include <set>
+#include <vector>
+
+namespace
+{
+
+int gFailed = 0;
+int gPassed = 0;
+
+void check(const bool ok, const char* name)
+{
+    if (ok)
+    {
+        ++gPassed;
+        std::cout << "PASS  " << name << "\n";
+        return;
+    }
+    ++gFailed;
+    std::cout << "FAIL  " << name << "\n";
+}
+
+using namespace bots;
+
+constexpr std::int64_t  kSec      = 1000;
+constexpr std::int64_t  kMin      = 60 * kSec;
+constexpr std::uint16_t kWSaruS   = 95;
+constexpr std::uint16_t kValkurm  = 103;
+constexpr std::uint16_t kLycopod  = 158; // a family id (any non-zero id works)
+constexpr std::uint16_t kRabbit   = 206;
+constexpr std::uint32_t kMamhi    = 1001;
+constexpr std::uint32_t kBelley   = 1002;
+constexpr std::uint32_t kMadere   = 1003;
+constexpr std::uint32_t kOther    = 2001;
+
+// The pre-R36 watch (the Pull's deaths map, 3-min window) on one death timeline, the Pull kept the whole time.
+auto oldWatchMarks(const std::vector<std::int64_t>& deathAt, const int size) -> bool
+{
+    std::map<std::uint32_t, std::int64_t> deaths;
+    std::set<std::uint32_t>               seen;
+    bool                                  wiped  = false;
+    bool                                  marked = false;
+    for (std::int64_t now = 0; now <= deathAt.back() + kMin; now += kSec)
+    {
+        for (std::size_t i = 0; i < deathAt.size(); ++i)
+        {
+            pullcap::noteMember(deaths, seen, static_cast<std::uint32_t>(100 + i), now >= deathAt[i], now);
+        }
+        pullcap::pruneDeaths(deaths, now);
+        marked |= pullcap::wipeStep(wiped, size, static_cast<int>(deaths.size()), true);
+    }
+    return marked;
+}
+
+void mamhiLoop()
+{
+    // 41.5.19: Tiny_Lycopodium lv11 killed Mamhi, Belley and Madere at 00:32, 00:36 and 00:41 in West Sarutabaruta [S].
+    // The healer runs dry and the three die one after another (0 s, 100 s, 200 s here).
+    check(!oldWatchMarks({ 0, 100 * kSec, 200 * kSec }, 3), "old 3-min watch misses a spread wipe of 3 (the R36 gap)");
+    check(oldWatchMarks({ 0, 20 * kSec, 40 * kSec }, 3), "old watch still marks a wipe inside 3 min");
+
+    partydeath::Book b;
+    auto n1 = partydeath::noteDeath(b, kMamhi, kMadere, kWSaruS, kLycopod, 3, 0);
+    check(!n1.familyMarked && n1.familyDeaths == 1 && n1.zoneDead == 1 && !n1.spreadWipe, "first death: nothing marked");
+    auto n2 = partydeath::noteDeath(b, kMamhi, kBelley, kWSaruS, kLycopod, 3, 100 * kSec);
+    check(n2.familyMarked && n2.familyDeaths == 2, "second death to the same family in 15 min marks the family");
+    check(partydeath::familyUnsafeLeft(b, kMamhi, kWSaruS, kLycopod, 100 * kSec) == partydeath::kFamilyUnsafeMs, "mark lasts 30 min");
+    auto n3 = partydeath::noteDeath(b, kMamhi, kMamhi, kWSaruS, kLycopod, 3, 200 * kSec);
+    check(n3.spreadWipe && n3.zoneDead == 3, "third distinct death spread over 200 s is a wipe");
+    check(n3.familyRenewed && !n3.familyMarked, "a later death renews the family mark, logs no new mark");
+    check(partydeath::familyUnsafeLeft(b, kMamhi, kWSaruS, kLycopod, 200 * kSec) == partydeath::kFamilyUnsafeMs, "renewed from the last death");
+
+    // Back from the homepoint 4 min later: the family is still marked, so the same lv11 mob is not pulled again.
+    const auto fams = partydeath::unsafeFamilies(b, kMamhi, kWSaruS, 4 * kMin);
+    check(fams.size() == 1 && fams.front() == kLycopod, "returning party skips the killing family");
+    check(partydeath::unsafeFamilies(b, kMamhi, kWSaruS, 200 * kSec + 30 * kMin).empty(), "mark expires after 30 min");
+    check(partydeath::unsafeFamilies(b, kMamhi, kValkurm, 4 * kMin).empty(), "other zone not marked");
+    check(partydeath::unsafeFamilies(b, kOther, kWSaruS, 4 * kMin).empty(), "other party not marked");
+}
+
+void partialAndWindow()
+{
+    // Two deaths 16 min apart: outside the window, no mark.
+    partydeath::Book b;
+    partydeath::noteDeath(b, kMamhi, kBelley, kWSaruS, kLycopod, 6, 0);
+    auto late = partydeath::noteDeath(b, kMamhi, kMadere, kWSaruS, kLycopod, 6, 16 * kMin);
+    check(!late.familyMarked && late.familyDeaths == 1, "deaths 16 min apart do not mark");
+
+    // The same member twice to the same family in 15 min marks the family (2 deaths), not a wipe (one member).
+    partydeath::Book c;
+    partydeath::noteDeath(c, kMamhi, kBelley, kWSaruS, kLycopod, 6, 0);
+    auto again = partydeath::noteDeath(c, kMamhi, kBelley, kWSaruS, kLycopod, 6, 5 * kMin);
+    check(again.familyMarked && again.zoneDead == 1 && !again.spreadWipe, "one member dying twice marks the family, not a wipe");
+
+    // Different families: no family mark.
+    partydeath::Book d;
+    partydeath::noteDeath(d, kMamhi, kBelley, kWSaruS, kLycopod, 6, 0);
+    auto other = partydeath::noteDeath(d, kMamhi, kMadere, kWSaruS, kRabbit, 6, kMin);
+    check(!other.familyMarked, "two families, one death each: no mark");
+
+    // Unknown killer (family 0): counts toward the wipe, never marks a family.
+    partydeath::Book e;
+    partydeath::noteDeath(e, kMamhi, kBelley, kWSaruS, 0, 3, 0);
+    auto unk = partydeath::noteDeath(e, kMamhi, kMadere, kWSaruS, 0, 3, kMin);
+    check(!unk.familyMarked && unk.zoneDead == 2 && partydeath::unsafeFamilies(e, kMamhi, kWSaruS, kMin).empty(), "unknown killer: no family mark");
+
+    // A full party: 5 of 6 dead over 10 min is a wipe once; the sixth does not fire it again.
+    partydeath::Book f;
+    bool fired = false;
+    int  fires = 0;
+    for (std::uint32_t i = 0; i < 6; ++i)
+    {
+        const auto n = partydeath::noteDeath(f, kOther, 3000 + i, kValkurm, kRabbit, 6, static_cast<std::int64_t>(i) * 2 * kMin);
+        fired |= n.spreadWipe;
+        fires += n.spreadWipe ? 1 : 0;
+    }
+    check(fired && fires == 1, "full party spread wipe fires once");
+    // Old marks are pruned on the next note.
+    partydeath::noteDeath(f, kOther, 3000, kValkurm, kRabbit, 6, 60 * kMin);
+    check(f.deaths.size() == 1 && f.marks.empty(), "rows and marks pruned after the window and the mark");
+}
+
+void readyFloor()
+{
+    using partyready::Hold;
+    std::vector<partyready::ReadyMember> m(2);
+    m[0].name   = "Thaddeus";
+    m[0].healer = true;
+    m[0].mpp    = 65;
+    m[1].name   = "Enoch";
+    m[1].tank   = true;
+    // 65% MP: enough for a Tough pull (60), not for Very Tough / Incredibly Tough (70).
+    check(partyready::readyCheck(m, 0).hold == Hold::None, "healer 65% passes the default floor");
+    check(partyready::readyCheck(m, 0, partyready::healerFloorFor(false)).hold == Hold::None, "healer 65% passes for a Tough pull");
+    const auto vt = partyready::readyCheck(m, 0, partyready::healerFloorFor(true));
+    check(vt.hold == Hold::HealerMP && vt.who == 0 && vt.value == 65, "healer 65% holds a VT/IT pull");
+    m[0].mpp = 70;
+    check(partyready::readyCheck(m, 0, partyready::healerFloorFor(true)).hold == Hold::None, "healer 70% passes a VT/IT pull");
+    check(partyready::healerFloorFor(true) == 70 && partyready::healerFloorFor(false) == partyready::kHealerFloorMPP, "floors 70 / 60");
+
+    // The healer alive in the camp zone but off the camp anchor: NotAtCamp (soft, capped like the other holds).
+    m[0].atCamp = false;
+    const auto far = partyready::readyCheck(m, 0, partyready::healerFloorFor(true));
+    check(far.hold == Hold::NotAtCamp && far.who == 0, "healer off camp holds the pull");
+    check(partyready::softHold(far.hold), "off-camp healer hold is soft (the cap still runs)");
+    // A non-healer off camp is not this rule's business (the gather and short caps count who is present).
+    m[0].atCamp = true;
+    m[1].atCamp = false;
+    check(partyready::readyCheck(m, 0).hold == Hold::None, "non-healer off camp: no healer range hold");
+}
+
+} // namespace
+
+int main()
+{
+    mamhiLoop();
+    partialAndWindow();
+    readyFloor();
+    std::cout << gPassed << " passed, " << gFailed << " failed\n";
+    return gFailed == 0 ? 0 : 1;
+}

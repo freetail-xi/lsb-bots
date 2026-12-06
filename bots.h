@@ -4275,6 +4275,10 @@ auto tableStayTier(const CCharEntity* PChar) -> std::optional<StayTier>;
 // S415 R21: the mark is the asking party's own only (its leader's row, and the marks its own bots carry).
 // S415 R22: a carried mark counts only when the leader it was set under leads this party or is still a member.
 auto campUnsafeFor(const CCharEntity* PLeader, xi::ZoneId zone, int level, timer::time_point tick) -> std::int64_t;
+// S415 R36 (PARTY_LOCAL_FIRST): a partied bot died (killer: the mob that killed it, or null). bot_party_deaths.h.
+void notePartyDeath(const CCharEntity* PChar, const CBattleEntity* PKiller, timer::time_point tick);
+// S415 R36: the mob families this party may not pull or hunt in its zone now (2 deaths to it here in 15 min).
+auto unsafeFamiliesFor(const CCharEntity* PChar, timer::time_point tick) -> std::vector<uint16>;
 auto pullStatus(const CCharEntity* PChar) -> std::string;
 auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>; // the note to answer with, when the line says what to pull
 auto pullChoiceText(const CCharEntity* PChar) -> std::string; // "Pulling only Siege Bat." or ""
@@ -4361,6 +4365,9 @@ auto groupedWith(const CCharEntity* PLeader, uint32 charId) -> bool;
 // Any accounts_parties row for this character. groupedWith(self) does not look, and a leftover row
 // still makes the next party insert fail.
 auto partyRow(uint32 charId) -> bool;
+// S415 R36: a real player's party accept of a pool bot's invite that would insert the bot's party row twice is held
+// (bot_join_guard.h playerAcceptHeld). OnIncomingPacket swallows the packet when true.
+auto holdPlayerAccept(CCharEntity* PPlayer) -> bool;
 // partyRow, remembered for two seconds after a hit and one second after a miss.
 // A zone-in clears PParty before that row is loaded again. The idle home walk
 // must not treat that gap as free, and it must not SELECT on every later tick.

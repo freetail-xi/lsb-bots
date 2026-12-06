@@ -140,6 +140,16 @@ int main()
         check(step == JoinGuard::Skip, "stuck zoning inviter declined within the wait");
     }
 
+    // S415 R36: check first, as the server's IPC path does before AddMember(id).
+    check(inviterRowAlone(1), "away inviter's row alone in its party: stale, declined");
+    check(!inviterRowAlone(0), "away inviter with no row: a new party, accepted");
+    check(!inviterRowAlone(3), "away inviter's row in a live party: accepted");
+    check(playerAcceptHeld(JoinSide{ false, true, false }), "player accept: bot inviter with a row and no party is held");
+    check(playerAcceptHeld(JoinSide{ false, true, true }), "player accept: bot inviter's row between zones is held");
+    check(playerAcceptHeld(JoinSide{ false, false, true }), "player accept: bot inviter zoning is held");
+    check(!playerAcceptHeld(JoinSide{ true, true, false }), "player accept: bot inviter with its party goes through");
+    check(!playerAcceptHeld(JoinSide{ false, false, false }), "player accept: bot inviter with no row goes through");
+
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";
