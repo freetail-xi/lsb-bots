@@ -124,19 +124,6 @@ struct Progress
     std::int64_t               walk{};
     int                        fromHops{-1};
     std::vector<std::uint16_t> zones; // zones this camp's head-outs started or stopped in
-    // S415 R38 (judgeWalk): the walk window, kept across this camp's head-outs. Hops left when it started (-1 unknown),
-    // the walking time it has run (capped head-outs only: time stood between head-outs never counts), the strikes it gave
-    // since the last progress. R38b: when the last strike and the last cap were (staleness, kAvoidMs), the distance to the
-    // next line toward the camp when the window started (-1 unknown: "moving" = it shrank), and whether the one
-    // NearMoving window was used.
-    int                        winHops{-1};
-    std::int64_t               winWalkedMs{};
-    int                        strikes{};
-    std::int64_t               walkStartMs{-1};
-    std::int64_t               lastStrikeMs{-1};
-    std::int64_t               lastJudgeMs{-1};
-    float                      winLineDist{-1.0f};
-    bool                       nearUsed{};
 };
 
 inline auto progressSeen(const Progress& p, const std::uint16_t zone) -> bool
@@ -144,27 +131,8 @@ inline auto progressSeen(const Progress& p, const std::uint16_t zone) -> bool
     return std::find(p.zones.begin(), p.zones.end(), zone) != p.zones.end();
 }
 
-// S415 R38b: a new walk window from here (hops left, the distance to the next line); strikes kept unless `fresh`.
-inline void newWindow(Progress& p, const int hops, const float lineDist, const bool fresh)
-{
-    p.winHops     = hops;
-    p.winWalkedMs = 0;
-    p.winLineDist = lineDist;
-    p.nearUsed    = false;
-    if (fresh)
-    {
-        p.strikes      = 0;
-        p.lastStrikeMs = -1;
-    }
-}
-
 // Called on the head-out's ticks: the first tick of a new head-out records where it started.
-// S415 R38: now (ms) starts the head-out's walking time. R38b: lineDist = the leader's distance to the next line toward
-// the camp (bot_route.cpp footLineDistance; -1 unknown). A fresh window (strikes forgotten) on another camp, a head-out
-// that starts farther out than the window's hops, or a window idle kAvoidMs (no cap judged toward this camp that long);
-// strikes alone are forgotten kAvoidMs after the last one.
-inline void progressStart(Progress& p, const std::uint16_t camp, const std::int64_t walk, const std::uint16_t zone, const int hops,
-                          const std::int64_t now = -1, const float lineDist = -1.0f)
+inline void progressStart(Progress& p, const std::uint16_t camp, const std::int64_t walk, const std::uint16_t zone, const int hops)
 {
     if (p.camp == camp && p.walk == walk)
     {
@@ -173,26 +141,10 @@ inline void progressStart(Progress& p, const std::uint16_t camp, const std::int6
     if (p.camp != camp)
     {
         p.zones.clear();
-        newWindow(p, hops, lineDist, true);
-        p.lastJudgeMs = -1;
     }
-    else if (now >= 0 && p.lastJudgeMs >= 0 && now - p.lastJudgeMs > kAvoidMs)
-    {
-        newWindow(p, hops, lineDist, true);
-    }
-    else if (hops >= 0 && (p.winHops < 0 || hops > p.winHops))
-    {
-        newWindow(p, hops, lineDist, true);
-    }
-    if (now >= 0 && p.lastStrikeMs >= 0 && now - p.lastStrikeMs > kAvoidMs)
-    {
-        p.strikes      = 0;
-        p.lastStrikeMs = -1;
-    }
-    p.walkStartMs = now;
-    p.camp        = camp;
-    p.walk        = walk;
-    p.fromHops    = hops;
+    p.camp     = camp;
+    p.walk     = walk;
+    p.fromHops = hops;
     if (!progressSeen(p, zone))
     {
         p.zones.push_back(zone);
@@ -223,115 +175,125 @@ inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64
     return made;
 }
 
-// S415 R38: the camp walk judge. Zone crossings take a median 12-20 min live (Valkurm -> La Theine 12.1, La Theine ->
-// W.Ronfaure 19.8), so a capped 10-min head-out with no hop progress was most often a walk half way across one zone, and
-// two of them dropped camps one hop short. A walk now strikes only when it made NO hop progress (hops to camp not
-// reduced; hops unknown: no new zone) over a window of max(10 min, 1.6 x the planner's priced time for the current hop),
-// at most 30 min, of walking time (capped head-outs added up; standing between head-outs does not count). Progress resets
-// the window and the strikes.
-// R38b:
-// - NearMoving: the window ran out within 1 hop of the camp while the leader got nearer the next line toward the camp
-//   than it was when the window started (by kMovedYalms; bouncing between zones or back to the same stall point is not
-//   moving): one more window, once. Then it strikes as any other walk.
-// - After a strike the next window is kWalkWindowMinMs: the first strike already proved a whole window with no progress.
-// - The second strike within kAvoidMs of the first forces the drop (`drop`); older strikes are forgotten (progressStart).
-inline constexpr std::int64_t kWalkWindowMinMs = 10 * 60 * 1000;
-inline constexpr std::int64_t kWalkWindowMaxMs = 30 * 60 * 1000;
-inline constexpr int          kWalkWindowTenths = 16; // 1.6 x the hop's priced time
-inline constexpr float        kMovedYalms      = 10.0f;
+// S415 R38c: the camp walk judge (replaces R29 (4)'s per-head-out progress and R38 / R38b's walk windows and strikes,
+// whose accounting - per-head-out walking time, strikes, fresh windows - kept missing cases, as the pull escapes did).
+// Zone crossings take a median 12-20 min live, so a 10-min head-out judged alone dropped camps one hop short.
+// One record per party leader and camp zone, in WALL time (gather waits, gaps between head-outs and per-tick rounding do
+// not matter):
+// - bestHops: the fewest foot hops to the camp seen on this walk; lastProgressMs: when bestHops last went down (or the
+//   walk started); startMs. Progress = hops < bestHops (hops unknown: a zone not seen on this walk). A head-out that
+//   starts farther out resets nothing: bestHops stays the lowest of the chain, so bouncing between two zones, or going
+//   back to the same stall point, is never progress.
+// - Drop the camp when now - lastProgressMs > stallLimit = clamp(1.6 x the priced time of the hop from bestHops, 30 min,
+//   45 min) (the existing drop path: noteCampWalkFail, the 30-min avoid). The floor covers the live p90 crossing (up to
+//   40 min, Valkurm -> La Theine) when the planner prices the hop low.
+// - The record is reset only on arriving in the camp zone (the caller erases it), another camp zone, or an age of 2 h
+//   (and by the caller when it drops the camp: the walk is over).
+// - The 10-min head-out cadence (kReturnCap) only decides when to re-head-out; it never strikes.
+inline constexpr std::int64_t kStallMinMs      = 30 * 60 * 1000; // live 41.5.20-21: median zone crossing 12-20 min, p90 up to 40
+inline constexpr std::int64_t kStallMaxMs      = 45 * 60 * 1000;
+inline constexpr int          kStallTenths     = 16; // 1.6 x the hop's priced time
+inline constexpr std::int64_t kWalkRecordMaxMs = 2 * 60 * 60 * 1000;
+inline constexpr std::int64_t kOldCapMs        = 10 * 60 * 1000; // the old judge's 10 min (the line said once past it)
 
-// hopSecs: the planner's priced seconds for the hop from where the leader stands (<= 0: unknown -> the 10-min floor).
-inline auto walkWindowMs(const double hopSecs) -> std::int64_t
+struct WalkRecord
+{
+    std::uint16_t              camp{};
+    int                        bestHops{-1};
+    double                     bestHopSecs{-1.0}; // the priced time of the hop from bestHops (<= 0 unknown)
+    std::int64_t               startMs{-1};
+    std::int64_t               lastProgressMs{-1};
+    std::uint16_t              lastZone{};
+    bool                       past10Said{};
+    std::vector<std::uint16_t> zones; // zones seen on this walk (progress when the hops are unknown)
+};
+
+// hopSecs: the planner's priced seconds for the hop from where the walk stands best (<= 0: unknown -> the 30-min floor).
+inline auto stallLimitMs(const double hopSecs) -> std::int64_t
 {
     if (!(hopSecs > 0.0))
     {
-        return kWalkWindowMinMs;
+        return kStallMinMs;
     }
-    const auto priced = static_cast<std::int64_t>(hopSecs * 1000.0 * kWalkWindowTenths / 10.0);
-    return std::clamp(priced, kWalkWindowMinMs, kWalkWindowMaxMs);
+    const auto priced = static_cast<std::int64_t>(hopSecs * 1000.0 * kStallTenths / 10.0);
+    return std::clamp(priced, kStallMinMs, kStallMaxMs);
 }
 
-enum class WalkKind : std::uint8_t
+inline auto walkFresh(const WalkRecord& r, const std::uint16_t camp, const std::int64_t now) -> bool
 {
-    Progress,   // hops reduced (or a new zone): not counted, window reset
-    InWindow,   // no progress yet, the window has not run out: not counted
-    NearMoving, // within 1 hop, nearer the next line: one more window, not counted
-    Strike,     // counted (noteCampWalkFail)
-};
+    return r.startMs < 0 || r.camp != camp || now - r.startMs > kWalkRecordMaxMs;
+}
 
-struct WalkVerdict
+// The caller computes the hops and the hop price only when this is true (a new record or another zone).
+inline auto walkNeedsNote(const WalkRecord& r, const std::uint16_t camp, const std::uint16_t zone, const std::int64_t now) -> bool
 {
-    WalkKind     kind{ WalkKind::Strike };
-    int          fromHops{-1}; // the window's hops (Progress: before the reset)
-    int          toHops{-1};
-    std::int64_t walkedMs{};   // walking time in the window at this cap
-    std::int64_t windowMs{};
-    bool         drop{};       // Strike: the second strike within kAvoidMs
-    bool         oldStrike{};  // the R29 judge (progress over this head-out alone) would have counted it
-};
+    return walkFresh(r, camp, now) || r.lastZone != zone;
+}
 
-// A capped head-out toward `camp` in `zone` with `hops` left, `lineDist` from the next line toward the camp, at `now`.
-inline auto judgeWalk(Progress& p, const std::uint16_t camp, const std::int64_t walk, const std::uint16_t zone, const int hops, const double hopSecs,
-                      const float lineDist, const std::int64_t now) -> WalkVerdict
+// The leader heading out toward `camp` stands in `zone`, `hops` from it (-1 unknown), the hop from there priced hopSecs.
+inline void walkNote(WalkRecord& r, const std::uint16_t camp, const std::uint16_t zone, const int hops, const double hopSecs, const std::int64_t now)
 {
-    WalkVerdict v;
-    v.toHops   = hops;
-    v.windowMs = walkWindowMs(hopSecs);
-    if (p.camp != camp || p.walk != walk)
+    if (walkFresh(r, camp, now))
     {
-        v.oldStrike = true;
-        return v; // a head-out whose start was not seen counts as before
+        r                = WalkRecord{};
+        r.camp           = camp;
+        r.bestHops       = hops;
+        r.bestHopSecs    = hopSecs;
+        r.startMs        = now;
+        r.lastProgressMs = now;
+        r.lastZone       = zone;
+        r.zones.push_back(zone);
+        return;
     }
-    if (p.walkStartMs >= 0 && now > p.walkStartMs)
-    {
-        p.winWalkedMs += now - p.walkStartMs;
-    }
-    p.walkStartMs = -1;
-    p.lastJudgeMs = now;
-    v.fromHops    = p.winHops;
-    v.walkedMs    = p.winWalkedMs;
-    const bool seen = progressSeen(p, zone);
-    v.oldStrike     = !(hops >= 0 && p.fromHops >= 0 ? hops < p.fromHops : !seen);
-    const bool made = hops >= 0 && p.winHops >= 0 ? hops < p.winHops : !seen;
+    r.lastZone      = zone;
+    const bool seen = std::find(r.zones.begin(), r.zones.end(), zone) != r.zones.end();
     if (!seen)
     {
-        p.zones.push_back(zone);
+        r.zones.push_back(zone);
     }
+    const bool made = hops >= 0 ? (r.bestHops < 0 || hops < r.bestHops) : !seen;
     if (made)
     {
-        newWindow(p, hops, lineDist, true);
-        v.kind = WalkKind::Progress;
-        return v;
+        if (hops >= 0)
+        {
+            r.bestHops = hops;
+        }
+        r.bestHopSecs    = hopSecs;
+        r.lastProgressMs = now;
+        r.past10Said     = false;
     }
-    if (p.winHops < 0 && hops >= 0)
+}
+
+struct WalkStall
+{
+    bool         drop{};      // now - lastProgressMs > the limit
+    bool         say{};       // drop, or the first look past the old 10 min with no progress (once per stall)
+    std::int64_t stalledMs{};
+    std::int64_t limitMs{};
+    int          bestHops{-1};
+};
+
+inline auto walkStall(WalkRecord& r, const std::int64_t now) -> WalkStall
+{
+    WalkStall out;
+    if (r.startMs < 0)
     {
-        p.winHops = hops;
+        return out;
     }
-    const auto window = p.strikes > 0 ? kWalkWindowMinMs : v.windowMs;
-    v.windowMs        = window;
-    if (p.winWalkedMs < window)
+    out.stalledMs = now - r.lastProgressMs;
+    out.limitMs   = stallLimitMs(r.bestHopSecs);
+    out.bestHops  = r.bestHops;
+    out.drop      = out.stalledMs > out.limitMs;
+    if (out.drop)
     {
-        v.kind = WalkKind::InWindow;
-        return v;
+        out.say = true;
     }
-    const bool nearer = lineDist >= 0.0f && p.winLineDist >= 0.0f && lineDist <= p.winLineDist - kMovedYalms;
-    if (hops >= 0 && hops <= 1 && nearer && !p.nearUsed && p.strikes == 0)
+    else if (!r.past10Said && out.stalledMs >= kOldCapMs)
     {
-        p.nearUsed    = true;
-        p.winWalkedMs = 0; // one more window
-        p.winLineDist = lineDist;
-        v.kind        = WalkKind::NearMoving;
-        return v;
+        r.past10Said = true;
+        out.say      = true;
     }
-    const bool recent = p.lastStrikeMs >= 0 && now - p.lastStrikeMs <= kAvoidMs;
-    p.strikes         = recent ? p.strikes + 1 : 1;
-    p.lastStrikeMs    = now;
-    const bool used   = p.nearUsed;
-    newWindow(p, hops, lineDist, false);
-    p.nearUsed = used; // no second NearMoving before progress
-    v.kind     = WalkKind::Strike;
-    v.drop     = p.strikes >= kFailsToAvoid;
-    return v;
+    return out;
 }
 
 // S415 R29 (5): the head-out pickers' fallback, shared by startHeadOut's shape and watchCampLevel. `avoid` has `reach`

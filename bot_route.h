@@ -42,8 +42,6 @@ auto partyWalkOver(uint32 charId, xi::ZoneId from, xi::ZoneId goal) -> bool;
 // Nearest outbound zone line in this zone. A flee walks toward it. Empty when the zone has none.
 // The position is a copy. The caller does not keep a pointer into the route graph.
 auto nearestZoneLine(const CCharEntity* PChar) -> std::optional<position_t>;
-// S415 R38b: distance to the nearest line of the bot's zone one foot hop nearer `camp` (-1: none / in the camp zone).
-auto footLineDistance(const CCharEntity* PChar, xi::ZoneId camp) -> float;
 
 // A pass, permit, or ferry fare this character does not have. Empty when the pair is the same
 // continent, or they already hold the item, so a search may still use an outpost, a ferry, or a warp.

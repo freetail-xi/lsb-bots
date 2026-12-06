@@ -8172,48 +8172,6 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
 }
 } // namespace
 
-// S415 R38b: the leader's distance to the nearest line of its zone that leads one foot hop nearer `camp` (into the camp
-// zone, or into a zone recruitFootHops puts one hop nearer). -1: none known (or already in the camp zone).
-auto footLineDistance(const CCharEntity* PChar, const xi::ZoneId camp) -> float
-{
-    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->getZone() == camp)
-    {
-        return -1.0f;
-    }
-    const int hops = recruitFootHops(camp, PChar->getZone(), ngStandY(PChar));
-    if (hops <= 0)
-    {
-        return -1.0f;
-    }
-    const auto id = static_cast<uint16>(PChar->getZone());
-    loadZone(id, true);
-    if (id >= gExits.size())
-    {
-        return -1.0f;
-    }
-    float best = -1.0f;
-    for (const auto ei : gExits[id])
-    {
-        if (ei >= gEdges.size())
-        {
-            continue;
-        }
-        const auto  to     = gEdges[ei].to;
-        const auto  origin = gEdges[ei].origin;
-        const bool  nearer = to == camp || recruitFootHops(camp, to, gEdges[ei].destination.y) == hops - 1;
-        if (!nearer)
-        {
-            continue;
-        }
-        const float away = distance(PChar->loc.p, origin);
-        if (best < 0.0f || away < best)
-        {
-            best = away;
-        }
-    }
-    return best;
-}
-
 auto nearestZoneLine(const CCharEntity* PChar) -> std::optional<position_t>
 {
     if (PChar == nullptr || PChar->loc.zone == nullptr)

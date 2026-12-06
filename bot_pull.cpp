@@ -3873,26 +3873,27 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 const int  full      = pullclock::fullOpen(lvLook.present, lookOver, exemptNow, pull->clockMarks) ? 1
                                        : pullclock::fullFor(lvLook.present, lookOver, exemptNow)                 ? 2
                                                                                                                   : 0;
+                // S415 R38c: a Full window over a low healer keeps the link rule on (R38b: linkRealHealer); the line says so.
+                // Read only when the Full line is about to be said (the state changed), not every look.
+                const auto comp   = full == 1 && full != pull->fullSaid ? partyCompAt(PChar, pull->zone, camp) : partycomp::Comp{};
+                const bool lowFull = full == 1 && partycomp::lowHealerFull(comp, exemptNow);
                 if (full != pull->fullSaid && (full != 0 || pull->fullSaid > 0))
                 {
                     const auto* PLead = leaderOfParty(PChar);
                     ShowInfoFmt("bots: {}'s party {} ({} here, avg {}): pulls up to lv{}", PLead != nullptr ? PLead->getName() : PChar->getName(),
-                                full == 1   ? "Full window VT..IT, link rule off"
+                                full == 1   ? (lowFull ? "Full window VT..IT, link rule on (low healer)" : "Full window VT..IT, link rule off")
                                 : full == 2 ? "Full but a family mark is active here: Mid window"
                                             : "no longer Full here",
                                 lvLook.present, lvLook.presentAvg, pullcap::maxPullLevel(lvLook));
                 }
                 pull->fullSaid = full;
-                // S415 R38: the Full window opened over a low healer (no low-healer cap): once per stay.
-                if (full == 1 && !pull->lowFullSaid)
+                // S415 R38: the Full window opened over a low healer (no low-healer cap): once per stay, set when said.
+                if (lowFull && !pull->lowFullSaid)
                 {
-                    pull->lowFullSaid = true; // R38b: evaluated once per stay
-                    if (const auto comp = partyCompAt(PChar, pull->zone, camp); partycomp::lowHealerFull(comp, exemptNow))
-                    {
-                        const auto* PLead = leaderOfParty(PChar);
-                        ShowInfoFmt("bots: {}'s party Full with a low healer: no low-healer cap (healer lv{})",
-                                    PLead != nullptr ? PLead->getName() : PChar->getName(), comp.healerTop);
-                    }
+                    pull->lowFullSaid = true;
+                    const auto* PLead = leaderOfParty(PChar);
+                    ShowInfoFmt("bots: {}'s party Full with a low healer: no low-healer cap (healer lv{})",
+                                PLead != nullptr ? PLead->getName() : PChar->getName(), comp.healerTop);
                 }
             }
             // S415 R20 (PARTY_LOCAL_FIRST): the short cap has left nothing pullable but kept the puller off a mob for
