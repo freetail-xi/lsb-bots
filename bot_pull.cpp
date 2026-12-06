@@ -241,7 +241,8 @@ void resetStay(Pull& pull)
 // or the puller is not Waiting): pullClockState, capSpotDry and capDryGaveUp read this.
 auto clockDue(const Pull& pull) -> pullclock::Due
 {
-    return pullclock::dueNow(pull.campClock, pull.clockLeftMs != 0 || pull.stage != Stage::Waiting);
+    // R37d audit: the stage alone says a pull is out (a reassigned/stopped puller leaves clockLeftMs set but is Waiting).
+    return pullclock::dueNow(pull.campClock, pull.stage != Stage::Waiting);
 }
 
 // By party leader.
@@ -3724,6 +3725,12 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     resetStay(*pull); // S415 R37d: the trip's stop became a camp: a new stay
                 }
                 pull->clockKind = kind;
+                // R37d audit: a due Spot/Drop clock starts no new pull, so the stage stays Waiting until watchCampLevel /
+                // watchPullClock act on it (they check once a minute and never while a pull is out).
+                if ((kind == pullclock::MoveKind::Spot || kind == pullclock::MoveKind::Drop) && pullclock::dueOf(pull->campClock) != pullclock::Due::None)
+                {
+                    return false;
+                }
             }
             PMob = pickTarget(PChar, *pull, tick, &skipped);
             if (skipped.mob != nullptr && !pull->shortSkipSaid)

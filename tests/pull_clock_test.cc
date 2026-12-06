@@ -557,10 +557,13 @@ void r37d()
 {
     const std::string_view barred = "ready:mp:Thaddeus"; // the bot WHM under 70% before a VT+ pull
     // 1. Only the barring healer's MP hold runs the clock; fight, busy, tank:, rest full, ready:hp: stay Resting.
-    for (const char* k : { "fight", "busy", "tank:Enoch", "rest full", "ready:hp:Enoch", "HP:Enoch", "MP:Thaddeus", "ready:mp:Kiyoko" })
+    for (const char* k : { "fight", "busy", "tank:Enoch", "rest full", "ready:hp:Enoch", "HP:Enoch", "MP:Thaddeus" })
     {
         check(holdReason(k, barred) == Reason::Resting, std::string("R37d: ") + k + " stays Resting while the healer bars a VT+ target");
     }
+    // R37d audit: the ready check names the FIRST healer under its floor; any healer's MP hold counts while one bars the pull.
+    check(holdReason("ready:mp:Kiyoko", barred) == Reason::OnlyUnsafe, "R37d audit: another healer's MP hold runs the clock while one bars a VT+ pull");
+    check(holdReason("ready:mp:Kiyoko", "") == Reason::Resting, "R37d audit: an MP hold with nothing barred stays Resting");
     {
         // A Full party, the bot WHM at 40%: a 3-min fight (busy / fight / tank:), then a 3-min rest on its MP hold.
         Clock        c;

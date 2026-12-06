@@ -142,7 +142,9 @@ inline void onPullFailed(Clock& c, const std::int64_t leftMs, const std::int64_t
 // HP, the rest to full, ready:hp: stay Resting). The capped pass with nothing easier is the caller's OnlyUnsafe.
 inline auto holdReason(const std::string_view key, const std::string_view barredKey) -> Reason
 {
-    return !barredKey.empty() && key == barredKey ? Reason::OnlyUnsafe : reasonOfWait(key);
+    // R37d audit: any healer's MP hold while a pool-bot healer under the hard floor bars the target (the ready check names
+    // the FIRST healer under its floor, which need not be the lowest one barredKey was built from).
+    return !barredKey.empty() && key.starts_with("ready:mp:") ? Reason::OnlyUnsafe : reasonOfWait(key);
 }
 
 // S415 R37c: the first look with the switch on (a live settings reload mid-stay) starts a new stay, so no escape the old
