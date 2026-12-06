@@ -1027,24 +1027,61 @@ auto inviterZoneIns() -> std::unordered_map<uint32, timer::time_point>&
 
 // S415 R25 (bug fix, no switch): a leader zoning or within kInviterSettleMs of a zone-in sends no party invite (its
 // accounts_parties row is being re-saved; an accept then re-inserts it). Logged once per hold, with the queue.
+// S415 R40 (bug fix, no switch): nor while its party gap is open, its route's current hop is a zone line within
+// kInviteLineNear, or it snapped a stand to a zone line within kInviteSnapMs (the invite went out just before the
+// zone-out and was accepted during the hand-off: Voth '445', 41.5.22). The line hold is bounded (bot_join_guard.h
+// inviterLineHold): moved away, or kInviteLineHoldMaxMs on the same line.
 auto invitesHeldByZoning(const Bot& bot, const CCharEntity* PChar) -> bool
 {
-    static std::unordered_set<uint32> said;
+    static std::unordered_map<uint32, InviterHold> said;
+    static std::unordered_map<uint32, LineHoldClock> clocks;
     const auto& rows  = inviterZoneIns();
     const auto  it    = rows.find(bot.charId);
     const auto  since = it == rows.end() ? std::int64_t{ -1 }
                                          : static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(timer::now() - it->second).count());
-    if (!inviterHolds(charZoning(PChar), since))
+    InviterLine at;
+    at.zoning = inviterHolds(charZoning(PChar), since) || partyGapOpen(bot.charId);
+    if (!at.zoning)
     {
+        const auto near = routeLineNear(PChar);
+        at.lineFlat     = near.lineFlat;
+        at.line         = near.line;
+        at.sinceSnapMs  = near.sinceSnapMs;
+        at.snapLine     = near.snapLine;
+    }
+    const auto nowMs = static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(timer::now().time_since_epoch()).count());
+    const auto hold  = inviterLineHold(at, clocks[bot.charId], nowMs);
+    if (hold == InviterHold::Send)
+    {
+        clocks.erase(bot.charId);
         said.erase(bot.charId);
         return false;
     }
-    if (said.insert(bot.charId).second)
+    if (const auto prev = said.find(bot.charId); prev == said.end() || prev->second != hold)
     {
-        ShowInfoFmt("bots: {} holds invites: just zoned ({} queued{})", bot.name, bot.invites.size(),
-                    bot.invites.empty() ? std::string() : fmt::format(", next {}", bot.invites.front()));
+        said[bot.charId] = hold;
+        const auto next  = bot.invites.empty() ? std::string() : fmt::format(", next {}", bot.invites.front());
+        switch (hold)
+        {
+            case InviterHold::Zoning:
+                ShowInfoFmt("bots: {} holds invites: just zoned ({} queued{})", bot.name, bot.invites.size(), next);
+                break;
+            case InviterHold::Line:
+                ShowInfoFmt("bots: {} holds invites: at a zone line (line {}, flat {:.1f}; {} queued{})", bot.name, at.line, at.lineFlat, bot.invites.size(), next);
+                break;
+            case InviterHold::Snap:
+                ShowInfoFmt("bots: {} holds invites: snapped to a zone line (line {}, {} ms ago; {} queued{})", bot.name, at.snapLine, at.sinceSnapMs,
+                            bot.invites.size(), next);
+                break;
+            case InviterHold::Bound:
+                ShowInfoFmt("bots: {} holds invites: at a zone line too long ({} s), sending ({} queued{})", bot.name, kInviteLineHoldMaxMs / 1000,
+                            bot.invites.size(), next);
+                break;
+            case InviterHold::Send:
+                break;
+        }
     }
-    return true;
+    return !inviterHoldSends(hold);
 }
 
 // Answers a join request (the newer /prcmd system) with a normal invite.

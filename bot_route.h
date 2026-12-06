@@ -5,6 +5,7 @@
 #include "common/types/position.h"
 #include "data/enums/zone.h"
 
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
@@ -38,6 +39,17 @@ auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
 // S415 R34c/R34d: this bot's fresh party-type plan (party, pfollow, follow, camp, recruit) from `from` to `goal` came back
 // over the hop cap in the last 10 min. A caller that then travel()s treats the pair as not walkable (the instant move at once).
 auto partyWalkOver(uint32 charId, xi::ZoneId from, xi::ZoneId goal) -> bool;
+
+// S415 R40: the inviter's line hold. lineFlat: flat distance to the current route hop's zone line in this zone
+// (negative: none). sinceSnapMs: since the last stand snap to a zone line (negative: none).
+struct RouteLineNear
+{
+    float        lineFlat{ -1.0f };
+    uint32       line{};
+    std::int64_t sinceSnapMs{ -1 };
+    uint32       snapLine{};
+};
+auto routeLineNear(const CCharEntity* PChar) -> RouteLineNear;
 
 // Nearest outbound zone line in this zone. A flee walks toward it. Empty when the zone has none.
 // The position is a copy. The caller does not keep a pointer into the route graph.

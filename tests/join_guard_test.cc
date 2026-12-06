@@ -153,6 +153,79 @@ int main()
     check(!playerAcceptHeld(JoinSide{ true, true, false }), "player accept: bot inviter with its party goes through");
     check(!playerAcceptHeld(JoinSide{ false, false, false }), "player accept: bot inviter with no row goes through");
 
+    // S415 R40: the inviter's line hold (Voth '445', 41.5.22: invited 3.5 s before zoning out at z310).
+    {
+        const auto line = [](const float flat, const std::int64_t snapMs = -1)
+        {
+            InviterLine at;
+            at.lineFlat    = flat;
+            at.line        = 310;
+            at.sinceSnapMs = snapMs;
+            at.snapLine    = 310;
+            return at;
+        };
+        LineHoldClock clock;
+        check(inviterLineHold(line(-1.0f), clock, 0) == InviterHold::Send, "no line hop, no snap: sent");
+        check(!clock.on, "no hold: no clock");
+        check(inviterLineHold(line(60.0f), clock, 0) == InviterHold::Send, "line 60 yalms off: sent");
+        // Voth at 07:58:08.345: walking to z310, close to it, before the snap.
+        check(inviterLineHold(line(18.0f), clock, 1'000) == InviterHold::Line, "Voth: line hop 18 yalms off: held");
+        check(inviterLineHold(line(kInviteLineNear), clock, 1'400) == InviterHold::Line, "line hop at exactly the near edge: held");
+        check(clock.on && clock.sinceMs == 1'000, "the hold clock starts at the first held check");
+        check(!inviterHoldSends(InviterHold::Line) && !inviterHoldSends(InviterHold::Snap) && !inviterHoldSends(InviterHold::Zoning), "held kinds do not send");
+        check(inviterHoldSends(InviterHold::Bound) && inviterHoldSends(InviterHold::Send), "send kinds send");
+        // Snapped, then the walk target moved on (or no line hop left): the snap window holds alone.
+        check(inviterLineHold(line(-1.0f, 0), clock, 2'000) == InviterHold::Snap, "snapped just now: held");
+        check(inviterLineHold(line(-1.0f, kInviteSnapMs - 1), clock, 3'000) == InviterHold::Snap, "snapped 4.999 s ago: held");
+        check(inviterLineHold(line(-1.0f, kInviteSnapMs), clock, 4'000) == InviterHold::Send, "snapped 5 s ago, no line near: sent");
+        check(!clock.on, "sent: clock off");
+        // Zoning wins and is not bounded here.
+        InviterLine zoning = line(10.0f, 0);
+        zoning.zoning      = true;
+        check(inviterLineHold(zoning, clock, 5'000) == InviterHold::Zoning, "zoning: held");
+        check(!clock.on, "zoning: the line clock starts over after the zone-in");
+        zoning.lineFlat = -1.0f;
+        zoning.sinceSnapMs = -1;
+        check(inviterLineHold(zoning, clock, 99'000'000) == InviterHold::Zoning, "zoning (or gap) with nothing else: held");
+    }
+    {
+        // Bounded: a leader stuck at a line invites again after kInviteLineHoldMaxMs on that same line.
+        LineHoldClock clock;
+        InviterLine   at;
+        at.lineFlat = 4.0f;
+        at.line     = 7;
+        std::int64_t t = 100'000;
+        check(inviterLineHold(at, clock, t) == InviterHold::Line, "stuck at a line: held at first");
+        for (; t < 100'000 + kInviteLineHoldMaxMs - 400; t += 400)
+        {
+            if (inviterLineHold(at, clock, t) != InviterHold::Line)
+            {
+                break;
+            }
+        }
+        check(t >= 100'000 + kInviteLineHoldMaxMs - 400, "held every 400 ms tick up to the bound");
+        check(inviterLineHold(at, clock, 100'000 + kInviteLineHoldMaxMs) == InviterHold::Bound, "stuck at a line for the bound: sent");
+        check(inviterLineHold(at, clock, 100'000 + kInviteLineHoldMaxMs + 400) == InviterHold::Bound, "still stuck there next tick: keeps sending");
+        // A slow think (AWAY_THINK_EVERY) checks seldom; the clock still reaches the bound.
+        LineHoldClock slow;
+        check(inviterLineHold(at, slow, 0) == InviterHold::Line, "slow think: held");
+        check(inviterLineHold(at, slow, 12'000) == InviterHold::Line, "slow think 12 s later: held, same clock");
+        check(inviterLineHold(at, slow, 24'000) == InviterHold::Bound, "slow think 24 s later: sent (not restarted)");
+        // Moved away: sent at once, and the next approach is held afresh.
+        InviterLine away = at;
+        away.lineFlat    = 40.0f;
+        check(inviterLineHold(away, clock, 200'000) == InviterHold::Send, "moved away from the line: sent");
+        check(inviterLineHold(at, clock, 200'400) == InviterHold::Line, "back near the line: held again");
+        // A different line restarts the hold (the next crossing).
+        InviterLine next = at;
+        next.line        = 8;
+        check(inviterLineHold(next, clock, 200'000 + kInviteLineHoldMaxMs + 400) == InviterHold::Line, "next line: held afresh");
+        // A clock not seen for over kInviteLineSeenGapMs starts over.
+        LineHoldClock old{ true, 7, 0, 0 };
+        check(inviterLineHold(at, old, kInviteLineSeenGapMs + 1) == InviterHold::Line && old.sinceMs == kInviteLineSeenGapMs + 1,
+              "a stale clock starts over");
+    }
+
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";

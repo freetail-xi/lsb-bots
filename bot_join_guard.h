@@ -162,6 +162,80 @@ inline auto inviterHolds(const bool zoning, const std::int64_t sinceZoneInMs) ->
     return zoning || (sinceZoneInMs >= 0 && sinceZoneInMs < kInviterSettleMs);
 }
 
+// S415 R40 (bug fix, no switch): the inviter's side BEFORE the zone-out. Voth (445) invited a far member 3.5 s before
+// zoning (walking to z310, 1.5 s before snapping to its stand); the accept came back across processes during the
+// hand-off, PParty was null, and `new CParty(PInviter)` inserted the leader's row again ("Duplicate entry '445'",
+// 41.5.22). So a leader also sends no party invite while its route's current hop is a zone line within
+// kInviteLineNear (flat), or within kInviteSnapMs of snapping a stand to a zone line. The invite stays queued.
+// Bounded: the line hold ends when neither holds (moved away), and after kInviteLineHoldMaxMs on the same line (a
+// leader standing at a line invites again). A clock not seen for kInviteLineSeenGapMs starts over (no continuity);
+// it must outlast the slowest think, or a slow leader's clock would restart on every check and never reach the bound.
+inline constexpr float        kInviteLineNear       = 25.0f;
+inline constexpr std::int64_t kInviteSnapMs         = 5'000;
+inline constexpr std::int64_t kInviteLineHoldMaxMs  = 20'000;
+inline constexpr std::int64_t kInviteLineSeenGapMs  = 60'000; // over the slowest think (AWAY_THINK_EVERY), as joinHoldStaleMs
+
+// What the inviter's route says now. lineFlat: flat distance to the current hop's zone line (negative: no line hop in
+// this zone). sinceSnapMs: since its last stand snap to a zone line (negative: none known).
+struct InviterLine
+{
+    bool          zoning{};      // charZoning, the R25 zone-in settle, or partyGapOpen
+    float         lineFlat{ -1.0f };
+    std::uint32_t line{};        // the line lineFlat is for
+    std::int64_t  sinceSnapMs{ -1 };
+    std::uint32_t snapLine{};    // the line that snap was for
+};
+
+// The per-leader line hold clock (kept by the caller between checks).
+struct LineHoldClock
+{
+    bool          on{};
+    std::uint32_t line{};
+    std::int64_t  sinceMs{};
+    std::int64_t  seenMs{};
+};
+
+enum class InviterHold : std::uint8_t
+{
+    Send,
+    Zoning, // zoning / settle / gap: held, unbounded here (it ends by itself)
+    Line,   // current hop is a zone line within kInviteLineNear
+    Snap,   // snapped a stand to a zone line within kInviteSnapMs
+    Bound,  // would hold for Line/Snap, but this line's hold is over kInviteLineHoldMaxMs: send
+};
+
+inline auto inviterHoldSends(const InviterHold hold) -> bool
+{
+    return hold == InviterHold::Send || hold == InviterHold::Bound;
+}
+
+inline auto inviterLineHold(const InviterLine& at, LineHoldClock& clock, const std::int64_t nowMs) -> InviterHold
+{
+    if (at.zoning)
+    {
+        clock.on = false;
+        return InviterHold::Zoning;
+    }
+    const bool nearLine = at.lineFlat >= 0.0f && at.lineFlat <= kInviteLineNear;
+    const bool snapped  = at.sinceSnapMs >= 0 && at.sinceSnapMs < kInviteSnapMs;
+    if (!nearLine && !snapped)
+    {
+        clock.on = false;
+        return InviterHold::Send;
+    }
+    const auto line = nearLine ? at.line : at.snapLine;
+    if (!clock.on || clock.line != line || nowMs - clock.seenMs > kInviteLineSeenGapMs)
+    {
+        clock = { true, line, nowMs, nowMs };
+    }
+    clock.seenMs = nowMs;
+    if (nowMs - clock.sinceMs >= kInviteLineHoldMaxMs)
+    {
+        return InviterHold::Bound;
+    }
+    return nearLine ? InviterHold::Line : InviterHold::Snap;
+}
+
 // S415 R36 (bug fix, no switch): check first, as the server's own cross-map path does (ipc_client.cpp
 // handleMessage_PartyInviteResponse SELECTs the invitee's row before AddMember(id)). The module never INSERTs into
 // accounts_parties; CParty::AddMember does, and `new CParty(PInviter)` (inviter with no party pointer) inserts the

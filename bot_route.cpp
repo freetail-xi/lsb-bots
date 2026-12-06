@@ -477,6 +477,9 @@ std::vector<uint8>                gLoaded;
 // same step, so the index never goes stale. try_emplace keeps the first match, as the old scan did.
 std::unordered_map<uint32, uint32> gLineIndex;
 std::map<uint32, Walk>            gWalks;
+// S415 R40: each bot's last stand snap to a zone line (line index, when), for the inviter's line hold (routeLineNear).
+// One row per bot that ever walked a line; overwritten, never needs a sweep.
+std::unordered_map<uint32, std::pair<uint32, timer::time_point>> gLineSnaps;
 std::map<uint32, Fallback>        gFallback;
 std::set<uint16>                  gGuideMiss; // a survival guide in this zone could not be walked to
 std::set<uint16>                  gCrystalMiss; // a home point index the mesh walk could not reach
@@ -8452,6 +8455,35 @@ auto routeStepping(const uint32 charId) -> bool
     return it != gWalks.end() && it->second.used && (it->second.shipHold || !it->second.hops.empty());
 }
 
+// S415 R40: the inviter's line hold (bot_join_guard.h inviterLineHold). The current hop's zone line when it is a line
+// hop in the bot's zone, and the last stand snap to a zone line.
+auto routeLineNear(const CCharEntity* PChar) -> RouteLineNear
+{
+    RouteLineNear out;
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return out;
+    }
+    if (const auto snap = gLineSnaps.find(PChar->id); snap != gLineSnaps.end())
+    {
+        out.snapLine    = snap->second.first;
+        out.sinceSnapMs = std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(timer::now() - snap->second.second).count());
+    }
+    const auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end() || !it->second.used || it->second.at >= it->second.hops.size())
+    {
+        return out;
+    }
+    const auto& planned = it->second.hops[it->second.at];
+    if (planned.kind != HopKind::Line || planned.line >= gEdges.size() || gEdges[planned.line].from != PChar->getZone())
+    {
+        return out;
+    }
+    out.line     = planned.line;
+    out.lineFlat = distance(PChar->loc.p, gEdges[planned.line].origin, true);
+    return out;
+}
+
 auto routeShipHeld(const uint32 charId) -> bool
 {
     const auto it = gWalks.find(charId);
@@ -9593,6 +9625,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 {
                     walk.meshOk = true;
                     walk.meshAt = at.point;
+                    gLineSnaps[PChar->id] = { lineIndex, timer::now() }; // S415 R40: the inviter's line hold
                     if (resnapFrom && distance(*resnapFrom, at.point) > 0.05f)
                     {
                         // Gains toward the new stand are measured from here, not against the old stand's minimum.
