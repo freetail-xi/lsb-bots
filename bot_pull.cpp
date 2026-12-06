@@ -3869,7 +3869,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R36 (PARTY_LOCAL_FIRST): a Very Tough or harder pull asks the healer for kHardHealerFloorMPP.
                 // R36b: judged on this look's levels (lvLook), so no second compCapOver per Waiting tick.
                 const bool hard        = PMob != nullptr && partyLocalFirstOn() && hardPull(PChar, lvLook, PMob);
-                const int  healerFloor = partyready::healerFloorFor(hard);
+                const int  healerFloor = partyready::healerFloorFor(hard && !(PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty))); // R36 final audit: real-player parties keep the 60% floor
                 if (const auto [key, line] = waitingOn(PChar, *pull, trip, tick, healerFloor); !key.empty())
                 {
                     waitSay(key, line);

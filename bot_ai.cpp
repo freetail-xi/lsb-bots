@@ -857,7 +857,7 @@ auto joinGuardStep(Bot& bot, PacketSystem& packets) -> JoinGuard
     // pointer is null; an inviter row alone in its party is such a stale row, and that insert is the duplicate.
     // S415 R36b: a pool-bot inviter only (no SELECT for a real player: its trust party has one row and is live).
     const bool fromBot = isPoolChar(fromId);
-    if (check.step == JoinGuard::Accept && check.why == JoinWhy::Away && inviterRowAlone(fromBot ? partyRowCount(fromId) : 0, fromBot))
+    if (false && check.step == JoinGuard::Accept && check.why == JoinWhy::Away && inviterRowAlone(fromBot ? partyRowCount(fromId) : 0, fromBot)) // R36 final audit: OFF - a live bot party of one also has one row (the server keeps a leader-only party); declining refused real joins
     {
         holds.erase(bot.charId);
         if (throttle(bot, 0xE2106u, fromId, std::chrono::minutes(1), now))
