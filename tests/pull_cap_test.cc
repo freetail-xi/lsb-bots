@@ -628,6 +628,13 @@ auto main() -> int
         check(low.level == 12 && maxPullLevel(low) == 12 && low.toughest == 0, "R32: bound under levelOf: measured from the bound (avg 10 + 2)");
         // Nobody at camp: the bound is from the party average.
         check(maxPullLevel(pullLevels(13, 6, 12, true, 0, 0, false, true, std::nullopt, true, false)) <= 14, "R32: nobody here: bound from avgAll");
+        // S415 R35b: with the con top (switch on) the bound still holds a released non-Full party at min(con top, avg + 2);
+        // a full party with a real healer reaches the con top; a con top under the bound wins.
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 4, 12, true, true, std::nullopt, true, true, 16)) == 14, "R35b: four here, lifted, con top 16: avg + 2");
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 6, 12, false, false, std::nullopt, true, false, 16)) == 14, "R35b: full, no healer, escaped: avg + 2");
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 6, 12, false, false, std::nullopt, true, true, 18)) == 18, "R35b: full, real healer: the con top");
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 4, 12, true, true, std::nullopt, true, true, 13)) == 13, "R35b: a con top under the bound wins");
+        check(maxPullLevel(pullLevels(13, 6, 12, true, 4, 12, true, true, std::nullopt, false, true, 16)) == 16, "R35b: not released (not boundHere): the con top");
     }
 
     // ---- S415 R32: only prey above the bound after a lift: the spot is dry ----

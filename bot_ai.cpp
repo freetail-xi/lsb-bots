@@ -6036,7 +6036,7 @@ void sayPreySkip(const CCharEntity* PLeader, const uint16 index, const preywin::
         std::erase_if(said, [&](const auto& row) { return tick - row.second > std::chrono::minutes(30); });
     }
     ShowInfoFmt("bots: {}'s party skips camp {}: no prey in lv{}-{} (floor {}{})", PLeader->getName(),
-                campZoneText(PLeader, static_cast<xi::ZoneId>(camps::kCamps[index].zone)), fit.win.lo, fit.win.hi, preywin::preyFloor(prey, fit),
+                campZoneText(PLeader, static_cast<xi::ZoneId>(camps::kCamps[index].zone)), fit.live.lo, fit.live.hi, preywin::preyFloor(prey, fit),
                 fit.packsOk ? "" : ", no packs");
 }
 
@@ -6083,17 +6083,18 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
             continue;
         }
         // S415 R35 (PARTY_LOCAL_FIRST): the row's spawned prey must meet the party's window, or it is not a camp for it.
-        int fitScore = -1;
+        // S415 R35b: admitted on the pull window (fit.live), ranked on one scale (preywin::rankScore): prey centred in the
+        // narrow camp window first, then prey only in the pull window, then rows with no prey data yet; an outgrow penalty
+        // for a row the party leaves within a few levels.
+        int grow = preywin::legacyGrow(level, static_cast<int>(row.lo), static_cast<int>(row.hi));
         if (partyLocalFirstOn())
         {
-            if (const auto* prey = rowPrey(index))
+            const auto* prey = rowPrey(index);
+            grow             = preywin::rankScore(prey, fit, level, static_cast<int>(row.lo), static_cast<int>(row.hi));
+            if (grow < 0)
             {
-                fitScore = preywin::fitScore(*prey, fit);
-                if (fitScore < 0)
-                {
-                    sayPreySkip(PLeader, index, fit, *prey, timer::now());
-                    continue;
-                }
+                sayPreySkip(PLeader, index, fit, *prey, timer::now());
+                continue;
             }
         }
 
@@ -6136,8 +6137,6 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
             continue;
         }
 
-        const int      mid  = (static_cast<int>(row.lo) + static_cast<int>(row.hi)) / 2;
-        const int      grow = fitScore >= 0 ? fitScore : (mid > level ? mid - level : 100 + (level - mid));
         int            travel = 2;
         const auto     zone   = static_cast<xi::ZoneId>(row.zone);
         if (PLeader->loc.zone != nullptr)
@@ -13173,6 +13172,27 @@ auto tableStayActive(const CCharEntity* PChar) -> bool
     return stayActiveFor(PChar);
 }
 
+// S415 R35b: the tier this party's active table stay was picked for (stay.fit, the whole party: partyPreyFit), as an int
+// (preywin::Tier); nullopt: no active stay.
+auto tableStayTier(const CCharEntity* PChar) -> std::optional<int>
+{
+    if (!campTableOn() || PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto key = campKeyForParty(PChar->PParty->GetPartyID());
+    if (key == 0)
+    {
+        return std::nullopt;
+    }
+    const auto stay = tableStays.find(key);
+    if (stay == tableStays.end() || !stay->second.active)
+    {
+        return std::nullopt;
+    }
+    return static_cast<int>(stay->second.fit.tier);
+}
+
 auto campKeyForParty(const uint32 partyId) -> uint32
 {
     if (partyId == 0)
@@ -15541,8 +15561,9 @@ auto campPreferredMob(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
         return false;
     }
     // S415 R35: the row's families inside the stay's prey window (partyPreyFit; PARTY_LOCAL_FIRST off: the average +1..+5).
+    // S415 R35b: the narrow camp window (mobRanks): preference ranks; liveness is the pull window (mobFits).
     const auto* stay = stayOf(PChar->PParty->GetLeader()->id);
-    if (stay == nullptr || !preywin::mobFits(stay->fit, static_cast<int>(PMob->GetMLevel()), packedMob(PMob)))
+    if (stay == nullptr || !preywin::mobRanks(stay->fit, static_cast<int>(PMob->GetMLevel()), packedMob(PMob)))
     {
         return false;
     }

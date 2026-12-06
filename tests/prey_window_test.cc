@@ -208,7 +208,7 @@ int main()
             bool      any = false;
             for (const auto& f : kValkurmOld.families)
             {
-                any = any || ((fit.packsOk || !f.packed) && f.lo <= top && f.hi >= fit.win.lo && (n >= 6 || !f.packed));
+                any = any || ((fit.packsOk || !f.packed) && f.lo <= top && f.hi >= fit.live.lo && (n >= 6 || !f.packed));
             }
             check(any, name);
         }
@@ -269,15 +269,114 @@ int main()
         pullcap::BoundDry d;
         const auto        lv = pullcap::pullLevels(11, 6, 11, true, 6, 11, false, false, std::nullopt, false, true, 17);
         check(windowExhausted(lv.shortCapped, lv.healerCapped), "full party: nothing left to release");
-        check(!pullcap::boundDryStep(d, true, false, true, kMin, dryAfterMs(false)), "stall: the clock starts on prey above the window");
-        check(!pullcap::boundDryStep(d, true, false, true, 4 * kMin, dryAfterMs(false)), "stall: not dry before 4 min");
-        check(pullcap::boundDryStep(d, true, false, true, 5 * kMin, dryAfterMs(false)) && d.dry, "stall: dry at 4 min: the party moves");
+        check(!pullcap::boundDryStep(d, true, false, true, kMin, dryAfterMs()), "stall: the clock starts on prey above the window");
+        check(!pullcap::boundDryStep(d, true, false, true, 6 * kMin, dryAfterMs()), "stall: not dry before 6 min (R35b)");
+        check(pullcap::boundDryStep(d, true, false, true, 7 * kMin, dryAfterMs()) && d.dry, "stall: dry at 6 min: the party moves");
         const auto after = pullcap::pullLevels(11, 6, 11, true, 6, 11, false, false, std::nullopt, true, true, 17);
         check(pullcap::maxPullLevel(after) == pullcap::maxPullLevel(lv), "stall: the window did not widen");
-        check(pullcap::boundGiveUpStep(d, 5 * kMin + pullcap::kBoundGiveUpMs) && d.gaveUp, "give-up: still dry 5 min later (the caller drops the camp)");
+        check(pullcap::boundGiveUpStep(d, 7 * kMin + pullcap::kBoundGiveUpMs) && d.gaveUp, "give-up: still dry 5 min later (the caller drops the camp)");
         const auto given = pullcap::pullLevels(11, 6, 11, true, 4, 11, true, true, std::nullopt, false, true, conWindow(Tier::Low, 11, baseExp).hi);
         check(pullcap::maxPullLevel(given) <= 15, "give-up: the bound being 'off' widens nothing past the con top");
-        check(dryAfterMs(true) == pullcap::kBoundDryMs, "after a release the old 1-min dry clock");
+        check(dryAfterMs() > 5 * kMin, "R35b: the dry clock is longer than a 5-min respawn");
+    }
+
+    // ==== S415 R35b (audit of R35) ====
+    // ---- item 1: liveness over the pull window; the narrow con window only ranks ----
+    {
+        // Full avg-40 party with a healer: the camp window is 1-2 levels wide; the spot's Tough lv42-44 prey is live.
+        const auto full40 = fitFor(40, 6, kRealHealer, baseExp);
+        check(full40.win.hi - full40.win.lo <= 1, "R35b 1: full avg-40 camp window is narrow (VT..IT)");
+        check(full40.live.lo == 37 && full40.live.hi == full40.con.hi, "R35b 1: its live window is the pull window (avg-3 .. con top)");
+        check(mobFits(full40, 42, false) && mobFits(full40, 44, false), "R35b 1: lv42-44 Tough prey keeps the spot live (noteSeen / pickLiveSpot)");
+        check(!mobRanks(full40, 42, false), "R35b 1: ... but does not rank as preferred prey");
+        check(!mobFits(full40, full40.con.hi + 1, false), "R35b 1: prey above the con top is not live");
+        const RowPrey tough{ { { "Tough_Prey", 42, 44, false, 20 } } };
+        const RowPrey centred{ { { "VT_Prey", full40.win.lo, full40.win.hi, false, 20 } } };
+        check(preyFits(tough, full40), "R35b 1: a row of Tough prey is still a camp for the full party (admitted on the pull window)");
+        check(rankScore(&centred, full40, 40, 38, 48) < rankScore(&tough, full40, 40, 38, 48), "R35b 1: the VT..IT row ranks first");
+        // The short and capped parties keep their R35 admissions (the Valkurm checks above): their live window ends at their cap.
+        const auto harman = fitFor(10, 6, kNoHealer, baseExp);
+        check(harman.live.hi == 10 && !preyFits(kValkurm, harman), "R35b 1: no-healer avg 10: live window ends at its cap (no Valkurm)");
+    }
+
+    // ---- item 2: real-player / farm parties camp on their pull ceiling ----
+    {
+        const auto player = fitFor(55, 6, std::nullopt, baseExp, true);
+        check(player.win.hi <= 60, "R35b 2: real player's avg-55 party: camp window ends at avg+5 (its pull ceiling)");
+        check(player.win.lo <= 56, "R35b 2: ... and starts no higher than avg+1");
+        const RowPrey mid56{ { { "Mid_Prey", 56, 60, false, 20 } } };
+        const RowPrey high62{ { { "High_Prey", 62, 63, false, 20 } } };
+        check(preyFits(mid56, player) && rankScore(&mid56, player, 55, 50, 60) < kOffWindow, "R35b 2: prey at 56-60 is in its window");
+        check(rankScore(&high62, player, 55, 50, 60) < 0, "R35b 2: a row of prey above what it may pull is not a camp for it");
+        const auto shortPlayer = fitFor(20, 3, std::nullopt, baseExp, true);
+        check(shortPlayer.win.lo == 17 && shortPlayer.win.hi == 20, "R35b 2: a 3-man real player's party camps on its pull window (17-20), not [L,L]");
+        const auto bots3 = fitFor(20, 3, kRealHealer, baseExp);
+        check(bots3.win.lo == 20 && bots3.win.hi == 20 && bots3.live.lo == 17, "R35b 2: a 3-man bot party: narrow [L,L], live from L-3");
+    }
+
+    // ---- item 3: non-Full tiers after a release stay at min(con top, avg + 2) ----
+    {
+        // Lirasha: 5 here, low healer with a melee tank, avg 12: Low tier. The composition escape at step 2 (cap off).
+        const int liraTop = conWindow(tierOf(5, kLowHealer), 12, baseExp).hi;
+        check(liraTop >= 15, "R35b 3: Lirasha's con top is Tough (lv15-16)");
+        const auto lira = pullcap::pullLevels(12, 6, 12, true, 5, 12, false, false, std::nullopt, true, false, liraTop);
+        check(pullcap::maxPullLevel(lira) == 14, "R35b 3: Lirasha after the composition escape pulls up to lv14 (avg+2), not the con top");
+        // Its short cap lifted as well: only the release bound holds it, and prey up to the con top counts as refused by it.
+        const auto liraLifted = pullcap::pullLevels(12, 6, 12, true, 5, 12, true, true, std::nullopt, true, false, liraTop);
+        check(pullcap::maxPullLevel(liraLifted) == 14 && liraLifted.boundCapped && !liraLifted.shortCapped && !liraLifted.healerCapped &&
+                  liraLifted.level + liraLifted.beforeBound >= liraTop,
+              "R35b 3: lifted too: still lv14, and prey up to the con top counts as refused (dry clock)");
+        // Saphvi / Beryl: 4 here, no healer, avg 11, the short cap lifted.
+        const int lowTop = conWindow(tierOf(4, kNoHealer), 11, baseExp).hi;
+        const auto beryl = pullcap::pullLevels(11, 4, 11, true, 4, 11, true, true, std::nullopt, true, false, lowTop);
+        check(pullcap::maxPullLevel(beryl) == 13, "R35b 3: a no-healer 4-man avg 11 after the lift pulls up to lv13 (avg+2), not lv15");
+        // A five-man with a healer: Mid. The step-up stays at avg+2.
+        const auto five = pullcap::pullLevels(11, 6, 11, true, 5, 11, true, true, std::nullopt, true, true, conWindow(Tier::Mid, 11, baseExp).hi);
+        check(pullcap::maxPullLevel(five) == 13, "R35b 3: a 5-man with a healer after the lift: lv13 (avg+2)");
+        // Full with a real healer: the con top (never bounded).
+        const auto full = pullcap::pullLevels(11, 6, 11, true, 6, 11, false, false, std::nullopt, true, true, conWindow(Tier::Full, 11, baseExp).hi);
+        check(pullcap::maxPullLevel(full) == 17, "R35b 3: a full party with a real healer reaches its con top (IT lv17)");
+        // Unreleased: unchanged (the cap holds it).
+        const auto noRel = pullcap::pullLevels(11, 4, 11, true, 4, 11, false, false, std::nullopt, false, false, lowTop);
+        check(pullcap::maxPullLevel(noRel) == 12, "R35b 3: before any release the 4-man short cap holds (lv12)");
+    }
+
+    // ---- item 4: the dry clock waits longer than a respawn ----
+    {
+        constexpr std::int64_t kMin = 60'000;
+        pullcap::BoundDry d;
+        pullcap::boundDryStep(d, true, false, true, kMin, dryAfterMs());
+        check(!pullcap::boundDryStep(d, true, false, true, kMin + 5 * kMin + kMin / 2, dryAfterMs()), "R35b 4: not dry 5.5 min in (kills respawn at 5)");
+        check(!pullcap::boundDryStep(d, true, true, false, kMin + 5 * kMin + 40'000, dryAfterMs()) && d.since == 0, "R35b 4: a respawn pullable clears the clock");
+        check(!pullcap::boundDryStep(d, false, false, true, 20 * kMin, dryAfterMs()) && d.since == 0,
+              "R35b 4: no release (lifted false): the clock never runs");
+    }
+
+    // ---- item 5: fewer at camp than the stay's tier holds the clocks ----
+    {
+        constexpr std::int64_t kMin = 60'000;
+        check(belowTier(tierOf(5, kRealHealer), tierOf(6, kRealHealer)), "R35b 5: a full party with one dead is below its camp's tier");
+        check(belowTier(tierOf(6, kNoHealer), tierOf(6, kRealHealer)), "R35b 5: the healer dead: below");
+        check(!belowTier(tierOf(6, kRealHealer), tierOf(6, kRealHealer)), "R35b 5: all here: not below");
+        std::int64_t since = 0;
+        check(belowTierHolds(since, true, 10 * kMin), "R35b 5: below: the clocks hold");
+        check(belowTierHolds(since, true, 14 * kMin), "R35b 5: still held at 4 min");
+        check(!belowTierHolds(since, true, 15 * kMin), "R35b 5: after 5 min the party is the party it is (clocks run)");
+        check(!belowTierHolds(since, false, 16 * kMin) && since == 0, "R35b 5: the member back: cleared");
+        check(belowTierHolds(since, true, 17 * kMin), "R35b 5: a new death holds again");
+    }
+
+    // ---- item 6: one ranking scale ----
+    {
+        const auto    full = fitFor(11, 6, kRealHealer, baseExp);
+        const RowPrey lizards{ { { "Hill_Lizard", 15, 19, false, 42 } } };
+        const RowPrey low{ { { "Low_Prey", 8, 12, false, 30 } } };
+        check(rankScore(&lizards, full, 11, 10, 16) < rankScore(nullptr, full, 11, 10, 16), "R35b 6: a known row ranks before an unknown one");
+        check(rankScore(&low, full, 11, 8, 16) >= kOffWindow && rankScore(&low, full, 11, 8, 16) < kUnknownPrey,
+              "R35b 6: prey only in the pull window ranks after the camp window, before unknown");
+        check(rankScore(nullptr, full, 11, 12, 16) < rankScore(nullptr, full, 11, 4, 11), "R35b 6: unknown rows keep the old order among themselves");
+        check(rankScore(&lizards, full, 11, 10, 16) < rankScore(&lizards, full, 11, 10, 11), "R35b 6: a row the party outgrows now ranks behind");
+        check(rankScore(&lizards, full, 11, 10, 14) == rankScore(&lizards, full, 11, 10, 16), "R35b 6: no penalty with 3+ levels left");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

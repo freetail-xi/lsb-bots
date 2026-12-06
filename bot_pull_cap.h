@@ -183,11 +183,34 @@ inline auto pullLevels(const int level, const int size, const int avgAll, const 
     out.beforeBound = out.toughest;
     if (localFirst && conTop)
     {
-        // S415 R35: the con top is the only bound (already the ceiling above); R32's release bound (avg + 2 / + 3) is gone
-        // and `released` no longer widens or narrows anything. With no cap left in force the con top is what limits: a
-        // mob up to kConSkipOver above it counts as refused by the bound (the dry clock: the party moves, never widens).
+        // S415 R35: the con top is the ceiling (above). With no cap left in force it is what limits: a mob up to
+        // kConSkipOver above it counts as refused by the bound (the dry clock: the party moves, never widens).
+        // S415 R35b: after any release (step-up, lift, composition escape) a party that is not Full at camp (fewer than
+        // kFullParty here, or no real healer) is held at min(con top, present average + releaseBoundOver), R32's bound:
+        // only a full party with a real healer reaches its con top. A mob above the bound up to the con top + kConSkipOver
+        // counts as refused by it.
         out.boundCapped = !out.shortCapped && !out.healerCapped;
-        out.beforeBound = out.toughest + (out.boundCapped ? kConSkipOver : 0);
+        int skipTop     = out.toughest + (out.boundCapped ? kConSkipOver : 0);
+        if (released && (present < kFullParty || !healerOk))
+        {
+            const int boundTop = (presentAvg > 0 ? presentAvg : avgAll) + releaseBoundOver(present, healerOk);
+            if (boundTop < out.level)
+            {
+                const int down = out.level - boundTop;
+                out.uncapped += down;
+                out.beforeHealer += down;
+                skipTop += down;
+                out.level       = boundTop;
+                out.boundCapped = true;
+            }
+            if (boundTop - out.level < out.toughest)
+            {
+                out.toughest    = boundTop - out.level;
+                out.boundCapped = true;
+            }
+            skipTop = std::max(skipTop, out.toughest + (out.boundCapped ? kConSkipOver : 0));
+        }
+        out.beforeBound = skipTop;
         return out;
     }
     if (localFirst && released)
@@ -421,7 +444,7 @@ struct BoundDry
 };
 
 // lifted: the short cap is lifted or the composition escape is at step 2. Returns true once, when the spot goes dry.
-// S415 R35: needMs: how long (bot_prey_window.h dryAfterMs; kBoundDryMs after a release).
+// S415 R35: needMs: how long (bot_prey_window.h dryAfterMs: R35b 6 min, longer than a respawn).
 inline auto boundDryStep(BoundDry& s, const bool lifted, const bool pullable, const bool skipped, const std::int64_t now,
                          const std::int64_t needMs = kBoundDryMs) -> bool
 {
