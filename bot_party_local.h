@@ -395,7 +395,8 @@ struct OverPairs
     void clear(const std::uint32_t charId)
     {
         const auto lo = static_cast<std::uint64_t>(charId) << 32;
-        until.erase(until.lower_bound(lo), until.lower_bound(lo + (static_cast<std::uint64_t>(1) << 32)));
+        const auto last = charId == UINT32_MAX ? until.end() : until.lower_bound(lo + (static_cast<std::uint64_t>(1) << 32));
+        until.erase(until.lower_bound(lo), last);
     }
 };
 

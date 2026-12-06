@@ -217,6 +217,9 @@ struct Search
     bool                    dungeonPass{};
     // S415 R34d (a): the first pass left out at least one counted dungeon line. Without one, a second pass is the same.
     bool                    skippedDungeon{};
+    // R34d audit: whether this search counts dungeons, fixed when it begins (routeToZone may relabel walk.tripWhat
+    // mid-search, e.g. a mission walk and a pfollow to the same goal; the search must not flip between rules).
+    bool                    countDungeons{};
     // S415 R29: the node layout (zones on layer 0 and, with warps, layer 1, then North Gustaberg's terrace nodes).
     partylocal::NgNodes     nodes{ MAX_ZONEID, false };
     std::vector<float>      dist;
@@ -1224,8 +1227,11 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
     walk.meetServed  = false;
     walk.planSlices  = 0; // S415 R7: a new search starts as a new plan (planSince is kept: the wait goes on)
     walk.serviceOver = false;
+    const bool keepCount = dungeonPass && walk.search ? walk.search->countDungeons : false;
     auto search    = std::make_unique<Search>();
     search->goal   = static_cast<uint16>(walk.goal);
+    search->countDungeons = dungeonPass ? keepCount
+                                        : (walk.tripWhat != "citizen" && walk.tripWhat != "shop" && partylocal::partyTypeTrip(walk.tripWhat));
     search->warps  = moveWarpsOn();
     // S415 R29: North Gustaberg's terrace is a node of its own (one per layer) after the zone nodes. A bot standing in
     // North Gustaberg starts on the node it entered the zone on (S415 R30: ngStandY, not its y mid-zone, so an in-zone
@@ -1778,7 +1784,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     // S415 R34d (2): the dungeon count (pass 1 dungeon-free, pass 2 at most kMaxRoadDungeons) is for the party-type trips
     // only, those with the instant fallback (partylocal::partyTypeTrip: party, pfollow, follow, camp, recruit). Mission, hourglass,
     // bag, home, starter and free trips plan with dungeons open as on 41.5.17 (z304 dead and the Oldton seal still apply).
-    const bool countDungeons = !noDungeon && partylocal::partyTypeTrip(walk.tripWhat);
+    const bool countDungeons = !noDungeon && walk.search->countDungeons;
     const bool jeunoCap = citizen && PChar != nullptr && jeunoCitizen(walk.tripWhat, PChar->id);
     planOpen.steps = &steps;
     planOpen.loads = &loads;
