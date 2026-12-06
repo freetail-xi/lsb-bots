@@ -8255,6 +8255,17 @@ auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at, const std::opti
     return rows.hops[id];
 }
 
+// S415 R38d: the planner node a bot stands on (footNodes: the zone id, or North Gustaberg's terrace node by its y).
+auto recruitFootNode(const xi::ZoneId at, const std::optional<float> atY) -> uint16
+{
+    const auto id = static_cast<uint16>(at);
+    if (!atY || id >= MAX_ZONEID)
+    {
+        return id;
+    }
+    return footNodes().nodeOf(id, false, *atY);
+}
+
 // S415 R38: the planner's priced seconds for the next hop from `at` toward `camp` on the recruitFootHops walk (the same
 // rows and node). -1: no walk inside the cap (or `at` is the camp).
 // The search prices a hop's step as the walk across the zone beyond its line (it runs from the camp out, so it never

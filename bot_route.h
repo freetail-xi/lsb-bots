@@ -64,6 +64,8 @@ auto onFootWithinCap(xi::ZoneId from, xi::ZoneId to) -> bool;
 // MOVE_HOP_MINUTES. Cached per camp zone, searched from the camp (zone lines are two-way). S415 R29: atY is where in
 // `at` the walker stands (North Gustaberg's lowland and terrace are separate planner nodes); without it, the nearer one.
 auto recruitFootHops(xi::ZoneId camp, xi::ZoneId at, std::optional<float> atY = std::nullopt) -> int;
+// S415 R38d: the planner node a bot stands on (the zone id; North Gustaberg's terrace or lowland node by atY).
+auto recruitFootNode(xi::ZoneId at, std::optional<float> atY = std::nullopt) -> uint16;
 // S415 R38: the planner's priced seconds for the next hop from `at` toward `camp` on that walk (-1: none / unknown).
 auto recruitFootHopSecs(xi::ZoneId camp, xi::ZoneId at, std::optional<float> atY = std::nullopt) -> float;
 // S415 R15 PARTY_LOCAL_FIRST: why a far candidate cannot walk to `meet` (every line toward it is penalised). Empty when

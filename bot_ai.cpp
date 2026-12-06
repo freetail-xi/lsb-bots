@@ -3487,10 +3487,37 @@ auto campFailMemos() -> std::unordered_map<uint32, campreach::Memo>&
 }
 
 // S415 R38c: per leader, its camp walk record (campreach::WalkRecord: best hops, last progress, wall time).
-auto campWalkRecords() -> std::unordered_map<uint32, campreach::WalkRecord>&
+auto campWalkRecords() -> std::unordered_map<uint32, campreach::LeaderWalks>&
 {
-    static std::unordered_map<uint32, campreach::WalkRecord> rows;
+    static std::unordered_map<uint32, campreach::LeaderWalks> rows;
     return rows;
+}
+
+// S415 R38d: the leader died or homepointed: its camp walk records start fresh.
+void restartCampWalks(const uint32 leaderId)
+{
+    if (const auto it = campWalkRecords().find(leaderId); it != campWalkRecords().end())
+    {
+        campreach::walkRestart(it->second);
+    }
+}
+
+// S415 R38d: a record of a bot that no longer leads a party with no real player (disband, handoff, a player joined) goes.
+void dropStaleCampWalks(const CCharEntity* PChar)
+{
+    if (campWalkRecords().empty())
+    {
+        return;
+    }
+    const auto it = campWalkRecords().find(PChar->id);
+    if (it == campWalkRecords().end())
+    {
+        return;
+    }
+    if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || partyHasRealPlayer(PChar->PParty))
+    {
+        campWalkRecords().erase(it);
+    }
 }
 } // namespace
 
@@ -21533,6 +21560,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (!bot.deathNoted)
             {
                 bot.deathNoted = true;
+                restartCampWalks(PChar->id); // S415 R38d: a leader's death (and its homepoint) restarts its camp walks
                 // S415 R36 (PARTY_LOCAL_FIRST): the party's death memory (bot_party_deaths.h). The killing blow's mob,
                 // else the mob this bot was fighting.
                 if (PChar->PParty != nullptr)
@@ -21615,6 +21643,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     bot.diedAt     = {};
     bot.deathNoted = false;
     bot.homeNoted  = false;
+    dropStaleCampWalks(PChar); // S415 R38d
 
     // Bots always carry Signet: faster resting, no TP lost to it, and the crystals and conquest points it brings.
     if (!PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Signet))
@@ -22850,21 +22879,23 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         bool walkStalled = false;
         if (leadsOut)
         {
-            auto&      rec     = campWalkRecords()[PChar->id];
+            auto&      walks   = campWalkRecords()[PChar->id];
             const auto campNo  = static_cast<uint16>(bot.returnCamp->zone);
             const auto zoneNow = static_cast<uint16>(PChar->getZone());
             const auto nowMs   = partyLocalMs(tick);
-            if (campreach::walkNeedsNote(rec, campNo, zoneNow, nowMs))
+            auto&      rec     = campreach::walkTick(walks, campNo, partyLocalMs(bot.returnUntil), nowMs);
+            const auto standY  = ngStandY(PChar);
+            const auto nodeNow = recruitFootNode(PChar->getZone(), standY);
+            if (campreach::walkNeedsNote(rec, nodeNow, nowMs))
             {
-                const auto standY = ngStandY(PChar);
-                campreach::walkNote(rec, campNo, zoneNow, recruitFootHops(bot.returnCamp->zone, PChar->getZone(), standY),
+                campreach::walkNote(rec, campNo, zoneNow, nodeNow, recruitFootHops(bot.returnCamp->zone, PChar->getZone(), standY),
                                     recruitFootHopSecs(bot.returnCamp->zone, PChar->getZone(), standY), nowMs);
             }
             // noteCampWalkFail's exemptions (a party with a real player, an endgame farm) are not judged.
             const auto* recNow = recruitFor(PChar);
             if (!bot.withPlayer && !bot.egFarm && !partyHasRealPlayer(PChar->PParty) && (recNow == nullptr || !recNow->farm))
             {
-                const auto st = campreach::walkStall(rec, nowMs);
+                const auto st = campreach::walkStall(rec, nowMs, walks.firstTick);
                 if (st.say)
                 {
                     ShowInfoFmt("bots: {}'s party camp walk to {}: best {} hops, no progress for {} min (limit {}){}", PChar->getName(),
@@ -22908,7 +22939,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 if (PChar->getZone() == bot.returnCamp->zone)
                 {
                     noteCampWalkArrived(PChar, bot.returnCamp->zone, tick);
-                    campWalkRecords().erase(PChar->id);
+                    if (const auto it = campWalkRecords().find(PChar->id); it != campWalkRecords().end())
+                    {
+                        it->second.camps.erase(static_cast<uint16>(bot.returnCamp->zone));
+                    }
                 }
                 else if (walkStalled && !arrived)
                 {
@@ -23065,7 +23099,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 // S415 R38c: the stall drops the camp at once (the 30-min avoid); the walk record is over with it.
                 noteCampWalkFail(bot, PChar, *walkFailZone, true, "no hop progress for its stall limit", tick);
-                campWalkRecords().erase(PChar->id);
+                if (const auto it = campWalkRecords().find(PChar->id); it != campWalkRecords().end())
+                {
+                    it->second.camps.erase(static_cast<uint16>(*walkFailZone));
+                }
             }
         }
     }
