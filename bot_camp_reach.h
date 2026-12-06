@@ -167,6 +167,10 @@ inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64
     {
         made = hops < p.fromHops;
     }
+    else if (p.fromHops >= 0)
+    {
+        made = false; // S415 R46: from a known road to none ("hops 4 -> -1") is not progress (roadLost)
+    }
     else
     {
         made = !progressSeen(p, zone);
@@ -178,13 +182,49 @@ inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64
     return made;
 }
 
+// S415 R46 (PARTY_LOCAL_FIRST): a head-out left the leader in a zone with no foot walk to the camp inside the hop cap
+// (recruitFootHops -1) after it started on a known road. The walk can't get there from here: re-plan (another camp) at
+// once, not after the head-out's 25 min. A head-out that started with unknown hops (the reach-off fallback) never trips it.
+inline auto roadLost(const int fromHops, const int hopsNow) -> bool
+{
+    return fromHops >= 0 && hopsNow < 0;
+}
+
+// S415 R46: the walk a camp's head-out needs, from its foot hops (recruitFootHops). Live party crossings take a median
+// 12-20 min a zone line (41.5.21/41.5.27: Valkurm -> La Theine 8-12, La Theine -> West Ronfaure 20), while the planner's
+// straight-line price says 2-4: the estimate is the hop count at the low median. A camp whose estimate is over the
+// head-out (kHeadOutCapMs, bot_ai.cpp kHeadOutCap) is left out of the pick when another camp fits (CampAvoid::fit).
+inline constexpr std::int64_t kHopWalkMs    = 12 * 60 * 1000;
+inline constexpr std::int64_t kHeadOutCapMs = 25 * 60 * 1000;
+
+inline auto walkEstimateMs(const int hops) -> std::int64_t
+{
+    return hops < 0 ? -1 : static_cast<std::int64_t>(hops) * kHopWalkMs;
+}
+
+// Unknown hops (-1) are the reach test's business, not this one's: they fit here.
+inline auto fitsHeadOut(const int hops) -> bool
+{
+    return hops < 0 || walkEstimateMs(hops) <= kHeadOutCapMs;
+}
+
 // S415 R29 (5): the head-out pickers' fallback, shared by startHeadOut's shape and watchCampLevel. `avoid` has `reach`
 // (the reach test on) and `reachCut` (a camp was left out for reach only). Nothing picked with a reach cut: pick again
 // with the reach test off (the failed-walk and wipe marks stay).
+// S415 R46: an Avoid with `fit` / `fitCut` (a camp left out only because its walk is over the head-out) first picks again
+// with that cut off and the reach test still on (the nearest-fitting rule gives way only when nothing fits).
 template <typename Avoid, typename Pick>
 auto pickWithReachFallback(Avoid& avoid, Pick&& pick) -> decltype(pick())
 {
     auto got = pick();
+    if constexpr (requires { avoid.fitCut; avoid.fit; })
+    {
+        if (!got && avoid.fitCut)
+        {
+            avoid.fit = false;
+            got       = pick();
+        }
+    }
     if (!got && avoid.reachCut)
     {
         avoid.reach = false;

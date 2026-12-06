@@ -358,6 +358,21 @@ inline auto partyTypeTrip(const std::string_view what) -> bool
     return what == "party" || what == "pfollow" || what == "follow" || what == "camp" || what == "recruit";
 }
 
+// S415 R46: the planner's return-door rule (WK4: "entering through a door and leaving through the door you are standing on
+// does not move you"). `reverse`: the line pairs the one this plan entered the node by. `onLanding`: the walker stands on
+// the landing of the line it last crossed (m_PrevZonelineID) and this line is its pair. WK4 meant the second against a walk
+// bouncing back through the door IT just came through (Pso'Xja <-> The Shrouded Maw). Applied to any start on a landing, it
+// also refused the road home to a fresh trip: 41.5.27, leaders standing on Valkurm's La Theine landing (z2u4 lands 3.4
+// yalms from z2v2) planned Fort Ghelsba as z2v0 Konschtat -> Pashhow -> ... (26.8 min straight, under the cap) instead of
+// z2v2 La Theine (9.4), walked 12-16 min to z2v0 and ran out in Konschtat (hops 4 -> -1). With PARTY_LOCAL_FIRST
+// (`localFirst`) the landing only counts when this walk crossed into the zone itself (`arrivedThisWalk`). Off: as before.
+inline auto returnDoorSkipped(const bool reverse, const bool onLanding, const bool arrivedThisWalk, const bool toGoal, const int openExits,
+                              const bool localFirst) -> bool
+{
+    const bool landing = onLanding && (arrivedThisWalk || !localFirst);
+    return (reverse || landing) && !toGoal && openExits > 1;
+}
+
 // S415 R34c/R34d (1): the Over cache, per bot. A party-type plan over the hop cap is remembered for (bot, from, goal) for
 // holdMs, and only from a fresh plan (fresh: no line blocked, no dungeon exit or ride missed on that walk). Another bot on
 // the same pair is not affected. note returns true when the row is new (not already held).

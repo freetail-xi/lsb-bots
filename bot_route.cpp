@@ -220,6 +220,8 @@ struct Search
     // R34d audit: whether this search counts dungeons, fixed when it begins (routeToZone may relabel walk.tripWhat
     // mid-search, e.g. a mission walk and a pfollow to the same goal; the search must not flip between rules).
     bool                    countDungeons{};
+    // S415 R46: the walk has left its start zone (Walk::zoned), fixed when the search begins.
+    bool                    arrivedThisWalk{};
     // S415 R29: the node layout (zones on layer 0 and, with warps, layer 1, then North Gustaberg's terrace nodes).
     partylocal::NgNodes     nodes{ MAX_ZONEID, false };
     std::vector<float>      dist;
@@ -358,6 +360,10 @@ struct Walk
     std::vector<uint16>     exitMiss; // dungeon exits that could not be walked this trip
     std::vector<uint16>     rideMiss; // ferries and airships that could not be walked this trip
     std::vector<uint32>     blocked; // line indexes that could not be walked or crossed
+    // S415 R46: the zone this walk began in, and whether it has been in another since: the bot's m_PrevZonelineID is then
+    // a line this walk crossed (partylocal::returnDoorSkipped), not one it arrived by before the trip.
+    uint16                  startZone{};
+    bool                    zoned{};
     bool                    escaped{}; // already walked out of a zone that cannot reach the goal
     bool                    shipHold{}; // search found no hop, and a pass is missing; stand instead of escaping
     bool                    meshSet{};
@@ -1236,6 +1242,7 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
     search->countDungeons = dungeonPass ? keepCount
                                         : (walk.tripWhat != "citizen" && walk.tripWhat != "shop" && partylocal::partyTypeTrip(walk.tripWhat));
     search->warps  = moveWarpsOn();
+    search->arrivedThisWalk = walk.zoned;
     // S415 R29: North Gustaberg's terrace is a node of its own (one per layer) after the zone nodes. A bot standing in
     // North Gustaberg starts on the node it entered the zone on (S415 R30: ngStandY, not its y mid-zone, so an in-zone
     // or stuck replan on the lowland-plateau slope stays on the lowland node).
@@ -2094,7 +2101,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             const auto via = u < search.via.size() ? search.via[u] : -1;
             const bool reverse = via >= 0 && static_cast<std::size_t>(via) < gEdges.size() && pairedDoor(gEdges[static_cast<std::size_t>(via)], edge);
             const bool onLanding = u < search.entry.size() && distance(search.entry[u], edge.origin, true) <= kReturnLanding && pairedArrival(PChar, edge);
-            if ((reverse || onLanding) && edge.to != walk.goal && openExits > 1)
+            if (partylocal::returnDoorSkipped(reverse, onLanding, search.arrivedThisWalk, edge.to == walk.goal, openExits, partyLocalFirstOn()))
             {
                 continue;
             }
@@ -9099,9 +9106,14 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         walk.id        = PChar->id; // S415 R7: Walk{} cleared it, and resetHop's far-slice leave needs it
         walk.used      = true;
         walk.goal      = goal;
+        walk.startZone = static_cast<uint16>(PChar->getZone()); // S415 R46
         walk.planSince = waitedSince;
         walk.planAsk   = waitedAsk;
         walk.planGate  = kept;
+    }
+    if (static_cast<uint16>(PChar->getZone()) != walk.startZone)
+    {
+        walk.zoned = true; // S415 R46: from here on the bot's last zone line is this walk's own
     }
     // The caller's spot is in the new zone. Keeping the old goal must not store those coordinates.
     if (spotSet(goalAt) && !keptGoal)
