@@ -486,6 +486,14 @@ inline auto swapStep(const std::int64_t askedMs, const std::int64_t nowMs, const
     return busy ? SwapStep::Wait : SwapStep::Act;
 }
 
+// S415 R45: the lapse line names the fight only when the lapsing check saw the party busy (the ask can also lapse when
+// the leader did not tick within kHealerSwapMs).
+inline auto swapLapseText(const bool busy) -> std::string
+{
+    return busy ? "We never got a break to swap for a healer - ask again when we're clear."
+                : "The healer swap request expired - ask again when you want it.";
+}
+
 // S415 R44b: "pull anyway" from a real player who does not lead: explicit phrases only, never a question.
 inline auto playerPullAnyway(const std::string& lower) -> bool
 {

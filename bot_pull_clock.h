@@ -284,6 +284,32 @@ inline auto moveKindFor(const bool tableStay, const bool realPlayer, const bool 
     return tableStay ? MoveKind::Spot : MoveKind::Drop;
 }
 
+// S415 R45: the give-up log's verb. A party with a real player is never dropped by the give-up (bot_ai.cpp watchCampLevel
+// offers it the move instead), so its give-up line must not say "drops the camp".
+inline auto giveUpLogWhat(const bool realPlayer) -> const char*
+{
+    return realPlayer ? "offers (party with a player)" : "drops the camp";
+}
+
+// S415 R45: the give-up offer to a party with a real player (watchCampLevel; a party line only, it moves nobody). Said
+// once per give-up; never while fighting, but it does not wait for the rest (a player low on MP still hears it).
+// offered resets when the give-up is over (over: capDryGaveUp is false and the clock is no longer idle past the give-up;
+// a pull out alone hides the give-up for a moment and must not re-arm the line), so a later give-up in the same stay is
+// offered again. Returns true when the line is said now.
+inline auto giveUpOfferStep(bool& offered, const bool gaveUp, const bool over, const bool busy) -> bool
+{
+    if (over)
+    {
+        offered = false;
+    }
+    if (!gaveUp || busy || offered)
+    {
+        return false;
+    }
+    offered = true;
+    return true;
+}
+
 // ---- Dropped non-table spots (R37b) ----
 // watchPullClock dropped a non-table camp (a farm, a starter / stranger zone spot autoCamp rebuilds): that spot (zone,
 // within kDropSpotYalms) is out for this party (leader) for kDropHoldMs, as DryRows keeps a table row. egPlace and

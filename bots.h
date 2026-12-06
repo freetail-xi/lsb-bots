@@ -4270,6 +4270,9 @@ void clearCapDry(const CCharEntity* PLeader);
 // S415 R35 (PARTY_LOCAL_FIRST): the dry mark held 5 min with no move (pullcap::boundGiveUpStep). It no longer widens the
 // window; watchCampLevel drops the camp instead (the row stays avoided 30 min), so the party re-picks or holds in town.
 auto capDryGaveUp(const CCharEntity* PLeader) -> bool;
+// S415 R45: the composition cap binds this party's Pull now and the player has not waived it ("pull anyway"): decided as
+// the Waiting look does (compCapOver on the Pull's zone and camp). false: no Pull, exempt, or no cap applies.
+auto giveUpOfferCapped(const CCharEntity* PLeader) -> bool;
 // S415 R37 (PULL_CLOCK_V2): the leader's camp-stay clock (bot_pull_clock.h), for bot_ai.cpp's watchPullClock. nullopt: switch off,
 // no Pull for this leader in its zone. due: pullclock::Due as int (0 none, 1 move, 2 give up); kind: pullclock::MoveKind
 // as int (0 spot, 1 drop, 2 offer).

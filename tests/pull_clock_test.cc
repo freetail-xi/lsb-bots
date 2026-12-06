@@ -621,10 +621,27 @@ void r37d()
           "R37d: only leaving Stay resets the stay");
 }
 
+// S415 R45: the give-up log verb and the give-up offer's once-per-give-up step.
+void r45()
+{
+    check(std::string(giveUpLogWhat(true)) == "offers (party with a player)" && std::string(giveUpLogWhat(false)) == "drops the camp",
+          "R45: a party with a player is logged as offered, never dropped");
+    bool offered = false;
+    check(!giveUpOfferStep(offered, false, true, false) && !offered, "R45: no give-up: no offer");
+    check(!giveUpOfferStep(offered, true, false, true) && !offered, "R45: not while fighting");
+    check(giveUpOfferStep(offered, true, false, false) && offered, "R45: the give-up out of a fight is offered (no rest wait)");
+    check(!giveUpOfferStep(offered, true, false, false), "R45: once per give-up");
+    check(!giveUpOfferStep(offered, false, false, false) && offered, "R45: a pull out hides the give-up: not re-armed");
+    check(!giveUpOfferStep(offered, true, false, false), "R45: the same give-up after the pull failed: still once");
+    check(!giveUpOfferStep(offered, false, true, false) && !offered, "R45: the give-up is over: re-armed");
+    check(giveUpOfferStep(offered, true, false, false), "R45: a later give-up in the same stay is offered again");
+}
+
 } // namespace
 
 auto main() -> int
 {
+    r45();
     stateMachine();
     legacyRed();
     cases();

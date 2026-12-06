@@ -447,6 +447,10 @@ int main()
         check(swapStep(0, 1000, true) == SwapStep::Wait && swapStep(0, 1000, false) == SwapStep::Act &&
                   swapStep(0, kHealerSwapMs + 1, true) == SwapStep::Lapse && swapStep(0, kHealerSwapMs + 1, false) == SwapStep::Lapse,
               "R44c swap ask: wait / act / lapse");
+        // R45: the lapse line names the fight only when the lapsing check saw the party busy.
+        check(swapLapseText(true) == "We never got a break to swap for a healer - ask again when we're clear." &&
+                  swapLapseText(false) == "The healer swap request expired - ask again when you want it.",
+              "R45 swap lapse line: still fighting only when busy");
         // R44c: a swap ask for an RDM10 party whose band tops at 12 cannot find a better healer.
         check(!healerHuntUseful(compOf({ { kWAR, 10 }, { kRDM, 10 }, { kMNK, 10 } }), healerBandTop(10, 9, 11, 1)), "R44c swap: no better healer in range (band top 11)");
         // R44b: "pull anyway" from a non-leader: explicit phrases only, never a question.

@@ -3294,6 +3294,22 @@ auto capSpotDry(const CCharEntity* PLeader) -> bool
     return it != pulls.end() && it->second.boundHere && it->second.boundDry.dry && it->second.zone == PLeader->getZone();
 }
 
+// S415 R45: see bots.h. The Waiting look's own rule: compCapOver on the Pull's zone and camp (nullopt when capExempt, the
+// player's "pull anyway" waiver included).
+auto giveUpOfferCapped(const CCharEntity* PLeader) -> bool
+{
+    if (PLeader == nullptr)
+    {
+        return false;
+    }
+    const auto it = pulls.find(PLeader->id);
+    if (it == pulls.end())
+    {
+        return false;
+    }
+    return compCapOver(PLeader, it->second.zone, it->second.camp).has_value();
+}
+
 // S415 R37 (PULL_CLOCK_V2): see bots.h.
 auto pullClockState(const CCharEntity* PLeader) -> std::optional<PullClockState>
 {
@@ -4134,8 +4150,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 if ((!belowHold || familyDry) && pullcap::boundGiveUpStep(pull->boundDry, nowMs))
                 {
                     const auto lv = pullLevels(PChar, pull, camp);
-                    ShowInfoFmt("bots: {}'s party: the spot stayed dry for 5 min with no move, drops the camp (window stays up to lv{}, {} here, avg {})",
-                                lead, pullcap::maxPullLevel(lv), lv.present, lv.presentAvg);
+                    // S415 R45: a party with a real player is offered the move (watchCampLevel), never dropped.
+                    ShowInfoFmt("bots: {}'s party: the spot stayed dry for 5 min with no move, {} (window stays up to lv{}, {} here, avg {})", lead,
+                                pullclock::giveUpLogWhat(partyHasRealPlayer(PChar->PParty)), pullcap::maxPullLevel(lv), lv.present, lv.presentAvg);
                 }
             }
             // S415 R37 (PULL_CLOCK_V2): the camp-stay clock, one step per look with the look's reason (bot_pull_clock.h). The
@@ -4168,7 +4185,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 if (due == pullclock::Due::GiveUp && !clock.giveUpSaid && pull->clockKind == pullclock::MoveKind::Spot)
                 {
                     clock.giveUpSaid = true;
-                    ShowInfoFmt("bots: {}'s party camp clock: no move {} min after it was due: drops the camp", lead, pullclock::kGiveUpAfterMs / 60'000);
+                    // S415 R45: a party with a real player (botLeads on a table stay) is offered the move, never dropped.
+                    ShowInfoFmt("bots: {}'s party camp clock: no move {} min after it was due: {}", lead, pullclock::kGiveUpAfterMs / 60'000,
+                                pullclock::giveUpLogWhat(partyHasRealPlayer(PChar->PParty)));
                 }
             };
             pull->overLook.reset(); // S415 R35c: the look's compCapOver ends with it

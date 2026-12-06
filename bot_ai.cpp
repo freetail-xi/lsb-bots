@@ -6486,16 +6486,24 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             // low camp (findCamps), or none (it holds where it is and keeps recruiting).
             // S415 R44c: never while fighting or resting (as the spot move), and never for a party with a real player:
             // it keeps its camp, its Pull and the "pull anyway" escape, and is offered the move once.
-            if (capDryGaveUp(PChar) && !busy && partyRested(PChar) && partyHasRealPlayer(PChar->PParty))
+            // S415 R45: the offer (a line only) does not wait for the rest; it is offered again after a later give-up in
+            // this stay (giveUpOfferStep: re-armed once the give-up is over, not while a pull out hides it); "pull anyway"
+            // is named only when the cap binds and the player has not waived it (giveUpOfferCapped, the Waiting look's rule).
+            const bool gaveUp = capDryGaveUp(PChar);
+            if (partyHasRealPlayer(PChar->PParty))
             {
-                if (!stay->giveUpOffered)
+                const auto clockNow = pullClockState(PChar);
+                const bool stillIdle =
+                    clockNow.has_value() && clockNow->idleMs >= pullclock::kMoveAfterMs + pullclock::kGiveUpAfterMs; // a pull out: still given up
+                if (pullclock::giveUpOfferStep(stay->giveUpOffered, gaveUp, !gaveUp && !stillIdle, busy))
                 {
-                    stay->giveUpOffered = true;
-                    ShowInfoFmt("bots: {}'s party (with a player): camp clock gave up, no camp found: offers instead of dropping", PChar->getName());
-                    partySay(bot, partycomp::clockOfferText(true));
+                    const bool capped = giveUpOfferCapped(PChar);
+                    ShowInfoFmt("bots: {}'s party (with a player): camp clock gave up, no camp found: offers instead of dropping{}", PChar->getName(),
+                                capped ? " (capped: names pull anyway)" : "");
+                    partySay(bot, partycomp::clockOfferText(capped));
                 }
             }
-            else if (capDryGaveUp(PChar) && !busy && partyRested(PChar))
+            else if (gaveUp && !busy && partyRested(PChar))
             {
                 pullcap::noteDryRow(boundDryRows, PChar->id, stay->index, tickMs(tick));
                 dropPartyCamp(bot, PChar, PChar->getZone(),
@@ -6729,8 +6737,9 @@ void watchHealerSwap(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
     asks.erase(it);
     if (step == partycomp::SwapStep::Lapse)
     {
-        ShowInfoFmt("bots: {}'s party: the healer swap lapsed (still fighting after {} min)", bot.name, partycomp::kHealerSwapMs / 60'000);
-        partySay(bot, "We never got a break to swap for a healer - ask again when we're clear.");
+        // S415 R45: "still fighting" only when this (lapsing) check saw the party busy.
+        ShowInfoFmt("bots: {}'s party: the healer swap lapsed ({} after {} min)", bot.name, busy ? "still fighting" : "expired", partycomp::kHealerSwapMs / 60'000);
+        partySay(bot, partycomp::swapLapseText(busy));
         return;
     }
     if (!partycomp::healerFirst(partyComp(PChar)) || PChar->PParty->members.size() < static_cast<std::size_t>(partycomp::kFullParty))
