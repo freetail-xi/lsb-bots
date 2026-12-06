@@ -188,27 +188,17 @@ int main()
         check(healerCapOver(comp, false) == 1 && capWhy(comp, false) == CapWhy::LowHealer, "switch off: the R25 low-healer cap (avg+1) as before");
         check(lowHealerFull(comp, false) && !lowHealerFull(comp, true), "Harman: a Full party with a low healer (never for an exempt party)");
         const auto over = healerCapOver(comp, kNewRule);
-        check(!over.has_value() && capWhy(comp, kNewRule) == CapWhy::None, "R38: Full with a low healer: no low-healer cap");
+        // R41 (41.5.23 Valkurm deaths): a low-healer Full party is capped at avg+3 and sized Mid (Tough), not Full VT..IT.
+        check(over == kLowHealerFullOver, "R41: Full with a low healer: capped at avg+3");
         const auto fit = fitFor(11, 6, over, exp);
-        check(fit.tier == Tier::Full, "R38: tier logic agrees: a low healer at 6 is Full, not Mid");
-        check(fit.win.lo == 16 && fit.win.hi == 17, "R38: Harman's camp window VT..IT = lv16-17");
-        check(preyFits(kValkurm, fit) && fitScore(kValkurm, fit) >= 0, "R38: Harman picks Valkurm (lizards in the VT..IT window)");
-        // R38b: partyPreyFit takes packs out for a low-healer Full party (the link rule stays on for it).
-        // NOTE R39: live Family::packed is always false; the low-healer refusal happens at pull time (linksNone).
-        auto camp = fit;
-        if (kNewRule && lowHealerFull(comp, false))
-        {
-            camp.packsOk = false;
-        }
-        check(!camp.packsOk && preyFits(kValkurm, camp), "R38b: low-healer Full: packs not counted, single lizards still fit");
-        // the old rule's skip, as the trace says it: "no prey in lv8-12 (floor 18)"-style window
+        check(fit.tier == Tier::Mid, "R41: a low healer at 6 is Mid (Tough), not Full");
+        check(fit.live.hi <= 14, "R41: Harman (avg 11) pulls no higher than lv14");
+        check(!preyFits(kValkurm, fit), "R41: avg-11 low-healer party does not pick Valkurm's lv15+ lizards");
+        check(preyFits(kValkurm, fitFor(12, 6, over, exp)), "R41: avg-12 low-healer party reaches Valkurm's lv15 lizards");
         const auto old = fitFor(11, 6, healerCapOver(comp, false), exp);
-        check(old.tier == Tier::Mid && old.live.lo == 8 && old.live.hi == 12 && !preyFits(kValkurm, old),
-              "old rule: Mid capped at lv12, live lv8-12: Valkurm skipped (the trace line)");
-        // the pull side: conTopAt's tier with PULL_CLOCK_V2
-        check(pullclock::fullFor(6, over, false) && pullclock::fullOpen(6, over, false, false), "R38: the pull's Full window opens (6 here)");
-        check(conWindow(pullclock::tierWith(6, over, false), 11, exp).hi == 17, "R38: Full pulls up to IT lv17");
-        check(!pullclock::linkFree(6, linkRealHealer(comp, over, false), false), "R38b: the link rule stays ON with a low healer (single lizards)");
+        check(old.tier == Tier::Mid && old.live.hi == 12 && !preyFits(kValkurm, old), "old R25 rule: capped at lv12 (avg+1)");
+        check(!pullclock::fullFor(6, over, false), "R41: the pull's Full window stays shut for a low healer");
+        check(!pullclock::linkFree(6, linkRealHealer(comp, over, false), false), "R38b/R41: the link rule stays ON with a low healer");
         // exempt parties (real player / farm): R37c unchanged: a low healer keeps the link rule on, a real one lifts it
         check(!linkRealHealer(comp, std::nullopt, true), "R38b: exempt party with a low healer: link rule on (R37c)");
         std::vector<Member> whm6 = harman({});

@@ -109,7 +109,7 @@ int main()
         auto six = mahvi;
         six.push_back({ kWAR, 10 });
         const auto c6 = compOf(six);
-        check(lowHealerFull(c6, false) && !healerCapOver(c6, true).has_value() && capWhy(c6, true) == CapWhy::None, "R38: Mahvi + 1 (6): no low-healer cap");
+        check(lowHealerFull(c6, false) && healerCapOver(c6, true) == kLowHealerFullOver, "R41: Mahvi + 1 (6): low-healer Full cap avg+3 (was R38: none)");
         check(healerCapOver(c6) == 1, "R38: Mahvi + 1 (6), switch off: the R25 cap as before");
         // 6 in the party, 5 here (one away): the cap stays.
         six.back().healerHere = false;

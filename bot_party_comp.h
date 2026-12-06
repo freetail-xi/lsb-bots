@@ -31,6 +31,7 @@ inline constexpr std::uint8_t kRUN = 22;
 
 inline constexpr int          kFullParty     = 6;
 inline constexpr int          kLowHealerTop  = 12;      // a healer at this level or under is "low"
+inline constexpr int          kLowHealerFullOver = 3;   // R41: a Full party with a low healer pulls up to avg + 3
 inline constexpr std::int64_t kHealerWaitSec = 10 * 60; // a forming party waits this long for a healer before leaving
 
 // The level a main job learns Cure (0: never).
@@ -134,9 +135,12 @@ inline auto healerCapOver(const Comp& c, const bool fullOk = false) -> std::opti
     {
         return 0;
     }
-    if (c.healerTop <= kLowHealerTop && c.meleeTank && !(fullOk && c.here >= kFullParty))
+    if (c.healerTop <= kLowHealerTop && c.meleeTank)
     {
-        return 1;
+        // R41 (41.5.23: 9 Valkurm deaths, Harman's all-lv10 party wiped on lv15-16 lizards with an RDM10): a Full party
+        // with a low healer is no longer uncapped (R38) but capped at avg + kLowHealerFullOver, sized Mid (Tough). An
+        // avg-12 party reaches Valkurm's lv15 lizards; an avg-10 one camps on lower prey. Parties of 5 or fewer: avg + 1.
+        return fullOk && c.here >= kFullParty ? kLowHealerFullOver : 1;
     }
     return std::nullopt;
 }
