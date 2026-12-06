@@ -6163,8 +6163,15 @@ auto pickLivePartySpot(CCharEntity* PChar, const uint16 row, const uint32 except
 }
 
 // S415 R35: "<leader>'s party skips camp <zone>: no prey in lv<a>-<b> (floor <f>)", once per leader and row per 30 min.
+// S415 R42b: set by startHeadOut around an early try's camp pick: the pick's lines and their said-maps stay quiet.
+bool campPickQuiet = false;
+
 void sayPreySkip(const CCharEntity* PLeader, const uint16 index, const preywin::Fit& fit, const preywin::RowPrey& prey, const timer::time_point tick)
 {
+    if (campPickQuiet)
+    {
+        return;
+    }
     static std::map<std::pair<uint32, uint16>, timer::time_point> said;
     auto& at = said[{ PLeader->id, index }];
     if (at != timer::time_point{} && tick - at < std::chrono::minutes(30))
@@ -6814,7 +6821,8 @@ auto partyHere(const CCharEntity* PChar) -> int
     return here;
 }
 
-// S415 R42: a real player (not a pool bot, not in a Mog House) is in this zone (realPlayerIds, built once a tick). A zone
+// S415 R42: a real player (not a pool bot, not in a Mog House; R42b: not a hidden GM, not invisible / disappeared, not
+// zoning) is in this zone (realPlayerIds, built once a tick). A zone
 // not loaded here (split mode) has none.
 auto realPlayerInZone(const xi::ZoneId zone) -> bool
 {
@@ -6826,8 +6834,11 @@ auto realPlayerInZone(const xi::ZoneId zone) -> bool
     return std::ranges::any_of(realPlayerIds(zone),
                                [&](const uint32 id)
                                {
+                                   // R42b: as the player panel (bot_panel_players.cpp nearby list): a hidden GM, an
+                                   // invisible or disappeared character, or one zoning is not "in the zone".
                                    const auto* POther = PZone->GetCharByID(id);
-                                   return POther != nullptr && !POther->inMogHouse();
+                                   return POther != nullptr && !POther->inMogHouse() && POther->loc.zone != nullptr && !POther->m_isGMHidden &&
+                                          POther->status != xi::Status::Invisible && POther->status != xi::Status::Disappear && !charZoning(POther);
                                });
 }
 
@@ -6964,7 +6975,9 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     static std::unordered_map<uint32, timer::time_point> earlyLookAt;
     const int  formAvg  = localOn ? averageLevel(PChar) : 0;
     bool       earlyTry = false;
-    if (localOn && !throttled && !depart && !partyHasRealPlayer(PChar->PParty) && partylocal::earlyGoTry(headFacts, formAvg))
+    // R42b: not while the R25 healer hold would hold it (no healer): that hold decides first, as before.
+    if (localOn && !throttled && !depart && !partyHasRealPlayer(PChar->PParty) && partylocal::earlyGoTry(headFacts, formAvg) &&
+        !partycomp::headOutWaitsForHealer(partyComp(PChar), static_cast<std::int64_t>(recruitingSec)))
     {
         auto& at = earlyLookAt[PChar->id];
         if (at == timer::time_point{} || tick >= at)
@@ -7266,18 +7279,35 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
             camp = pickPartyCamp(PChar, level, farmParty ? nullptr : &avoid);
         }
     };
+    // S415 R42b: an early try's pick is quiet (no skip lines, no said-map entries); it may stay without a head-out.
+    struct QuietPick
+    {
+        bool was;
+        explicit QuietPick(const bool on)
+        : was(campPickQuiet)
+        {
+            campPickQuiet = was || on;
+        }
+        ~QuietPick()
+        {
+            campPickQuiet = was;
+        }
+        QuietPick(const QuietPick&)            = delete;
+        QuietPick& operator=(const QuietPick&) = delete;
+    };
+    const QuietPick quietPick(earlyTry);
     if (!farmParty)
     {
         pickCamp();
     }
-    for (const auto& [zone, left] : avoid.skipped)
+    for (const auto& [zone, left] : earlyTry ? decltype(avoid.skipped){} : avoid.skipped)
     {
         ShowInfoFmt("bots: {}'s party skips camp in zone {} (unsafe after a wipe, {} min left, avg {})", PChar->getName(), zone, (left + 59999) / 60000,
                     average);
     }
     // S415 R28 Part B: the rejections are said once per leader and zone per 30 min.
     static std::map<std::pair<uint32, uint16>, timer::time_point> unreachSaid;
-    for (const auto& [zone, why] : avoid.unreach)
+    for (const auto& [zone, why] : earlyTry ? decltype(avoid.unreach){} : avoid.unreach)
     {
         auto& at = unreachSaid[{ PChar->id, zone }];
         if (at == timer::time_point{} || tick - at >= std::chrono::minutes(30))
@@ -7294,36 +7324,56 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     if (!farmParty && !camp && avoid.reachCut)
     {
         // Nothing in walking reach: the old pick (nearest by zone lines), still without camps whose walk failed.
-        ShowInfoFmt("bots: {}'s party has no camp in walking reach (avg {}, from {}): picks without the reach test", PChar->getName(), average,
+        if (!earlyTry)
+        {
+            ShowInfoFmt("bots: {}'s party has no camp in walking reach (avg {}, from {}): picks without the reach test", PChar->getName(), average,
                     campZoneText(PChar, PChar->getZone()));
+        }
         avoid.reach = false;
         table.reset();
         storedPin = false;
         pickCamp();
     }
-    // S415 R42: an early try goes only with a real player in the picked camp's zone. Otherwise it stays and keeps
-    // recruiting: nothing is claimed or released, and the head-out throttle is as it was, so today's rule (full at once,
-    // short after kShortWaitSec) runs on time. Said once per leader and camp zone.
+    // S415 R42: an early try goes only with a real player in the picked camp's zone. R42b: and only when every check the
+    // head-out makes before it commits passes (no camp, the zone-loop avoid, the level reject; the pin preview below).
+    // A stay changes nothing: no claim, stay or depart state is touched and the head-out throttle is as it was, so
+    // today's rule (full at once, short after kShortWaitSec) runs on time. Said once per leader, camp zone and reason.
+    static std::unordered_map<uint32, std::pair<uint16, partylocal::EarlyStay>> earlyWaitSaid;
+    const auto earlyStay = [&](const partylocal::EarlyStay why)
+    {
+        bot.nextHeadOut   = priorNextHeadOut;
+        const auto zoneId = camp ? static_cast<uint16>(camp->zone) : static_cast<uint16>(0);
+        if (const auto [it, added] = earlyWaitSaid.try_emplace(PChar->id, std::make_pair(zoneId, why)); added || it->second != std::make_pair(zoneId, why))
+        {
+            it->second = { zoneId, why };
+            ShowInfoFmt("bots: {}'s party keeps recruiting ({} of {} here, avg {}): {} ({})", PChar->getName(), here,
+                        static_cast<int>(PChar->PParty->members.size()), formAvg, partylocal::earlyStayText(why),
+                        camp ? campZoneText(PChar, camp->zone) : std::string("no camp"));
+        }
+        if (earlyWaitSaid.size() > 4096)
+        {
+            earlyWaitSaid.clear();
+        }
+    };
+    // The level reject below (a table row for this level, or a camp zone that is not a starter field or a city).
+    const auto campAllowed = [&]() -> bool
+    {
+        if (farmParty || bot.egSit || bot.mission || bot.hourglass || bot.bag || average < 10)
+        {
+            return true;
+        }
+        const auto campId = static_cast<uint16>(camp->zone);
+        return table.has_value() ? partyCampMatches(average, camp->zone) : (campId != 0 && partyCampZone(campId) && !partyQuietZone(camp->zone));
+    };
     bool earlyGo = false;
     if (earlyTry && !farmParty)
     {
-        const bool playerThere = camp.has_value() && realPlayerInZone(camp->zone);
-        if (!partylocal::formingHeadOut(headFacts, formAvg, playerThere))
+        const bool has = camp.has_value();
+        const auto why = partylocal::earlyStayWhy({ has, has && zoneLoopAvoids(bot, 0, camp->zone, tick), has && campAllowed(),
+                                                    has && realPlayerInZone(camp->zone) });
+        if (why != partylocal::EarlyStay::None)
         {
-            bot.nextHeadOut = priorNextHeadOut;
-            static std::unordered_map<uint32, uint16> earlyWaitSaid;
-            const auto zoneId = camp ? static_cast<uint16>(camp->zone) : static_cast<uint16>(0);
-            if (const auto [it, added] = earlyWaitSaid.try_emplace(PChar->id, zoneId); added || it->second != zoneId)
-            {
-                it->second = zoneId;
-                ShowInfoFmt("bots: {}'s party keeps recruiting ({} of {} here, avg {}): no player in camp zone {}", PChar->getName(), here,
-                            static_cast<int>(PChar->PParty->members.size()), formAvg,
-                            camp ? campZoneText(PChar, camp->zone) : std::string("(no camp)"));
-            }
-            if (earlyWaitSaid.size() > 4096)
-            {
-                earlyWaitSaid.clear();
-            }
+            earlyStay(why);
             return;
         }
         earlyGo = true;
@@ -7353,11 +7403,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     // Drop the table stay too: while it is still "go", the five-minute wait above is skipped.
     if (!farmParty && !bot.egSit && !bot.mission && !bot.hourglass && !bot.bag && average >= 10)
     {
-        const bool fromTable = table.has_value();
-        const auto campId    = static_cast<uint16>(camp->zone);
-        const bool allowed   = fromTable ? partyCampMatches(average, camp->zone)
-                                         : (campId != 0 && partyCampZone(campId) && !partyQuietZone(camp->zone));
-        if (!allowed)
+        if (!campAllowed())
         {
             // The camp was rejected and the claim is dropped. Same as no destination: do not keep pulling there.
             if (heldPull)
@@ -7447,6 +7493,12 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
                 }
             }
         };
+        if (side.abandon && earlyGo)
+        {
+            // S415 R42b: an early go whose pin has nowhere to walk stays as it was (nothing parked, no depart change).
+            earlyStay(partylocal::EarlyStay::PinRefused);
+            return;
+        }
         if (side.abandon)
         {
             parkStay(headOutDropsPin(plan.move));
@@ -7456,6 +7508,12 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         if (plan.move == HeadOutMove::Spot)
         {
             outingSpot = commitTable(PChar->id, *table, zoneutils::GetZone(table->place.zone), average, tick);
+            if (outingSpot == 0 && earlyGo)
+            {
+                // S415 R42b: the claim was refused, nothing was released: an early go stays as it was.
+                earlyStay(partylocal::EarlyStay::PinRefused);
+                return;
+            }
             if (outingSpot == 0)
             {
                 // The preview said the spot was free and the claim was refused. Nothing was released.
@@ -7510,6 +7568,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         erasePartyStay(PChar);
     }
 
+    earlyWaitSaid.erase(PChar->id); // S415 R42b: a head-out ends the "keeps recruiting" memory
     bot.returnCamp  = *camp;
     bot.returnUntil = tick + kHeadOutCap;
     bot.headingOut  = true;

@@ -146,6 +146,46 @@ auto main() -> int
     check(!earlyGoTry({ false, 2, 30 }, 12) && !formingHeadOut({ false, 2, 30 }, 12, true), "R42: 2 here: never early (kHereToGo)");
     check(!earlyGoTry({ false, 3, kShortWaitSec }, 12), "R42: past the bound no early try (today's rule decides)");
 
+    // ---- S415 R42b: an early try that stays changes nothing; the 120-s head-out still fires on time ----
+    check(earlyStayWhy({ false, true, false, true }) == EarlyStay::NoCamp, "R42b: no camp first");
+    check(earlyStayWhy({ true, true, true, true }) == EarlyStay::LoopAvoid, "R42b: zone-loop avoid before the player");
+    check(earlyStayWhy({ true, false, false, true }) == EarlyStay::Rejected, "R42b: level reject before the player");
+    check(earlyStayWhy({ true, false, true, false }) == EarlyStay::NoPlayer, "R42b: every check passes, no player: stays");
+    check(earlyStayWhy({ true, false, true, true }) == EarlyStay::None, "R42b: every check passes, a player: goes");
+    {
+        // A forming party (avg 12, 3 of 5 here, recruiting from t=0). Early tries every 30 s, each hitting a different
+        // reject (and a refused pin); the look's throttle would be t + 300 s (kHeadOutWait). With the throttle restored
+        // the head-out look at 120 s is not throttled and localHeadOut sends it.
+        const EarlyStay rejects[] = { EarlyStay::NoCamp, EarlyStay::LoopAvoid, EarlyStay::Rejected, EarlyStay::PinRefused, EarlyStay::NoPlayer };
+        std::int64_t next = 0; // nextHeadOut, seconds
+        bool         went = false;
+        std::int64_t at   = -1;
+        int          i    = 0;
+        for (std::int64_t t = 0; t <= 300 && !went; t += 30)
+        {
+            const bool throttled = t < next;
+            if (throttled)
+            {
+                continue;
+            }
+            const HeadOutFacts f{ false, 3, t };
+            if (earlyGoTry(f, 12))
+            {
+                next = earlyNextHeadOut(rejects[i++ % 5], next, t + 300);
+                continue;
+            }
+            if (localHeadOut(f))
+            {
+                went = true;
+                at   = t;
+            }
+        }
+        check(went && at == kShortWaitSec, "R42b: four rejected early tries (no camp, loop avoid, level reject, pin refused): the 120-s head-out fires at 120 s");
+        // Red check: a stay that kept the look's throttle would have held it to t = 300.
+        check(earlyNextHeadOut(EarlyStay::Rejected, 0, 300) == 0 && earlyNextHeadOut(EarlyStay::None, 0, 300) == 300,
+              "R42b: a stay restores the throttle, a go keeps the look's");
+    }
+
     // ---- 3. drop the hopeless ----
     check(apartDrop({ 15 * kMin, 0, 0 }, false) == ApartDrop::Timeout, "switch off: 15 minutes is the kick");
     check(apartDrop({ 14 * kMin, 14 * kMin, 5 }, false) == ApartDrop::Keep, "switch off: nothing earlier");

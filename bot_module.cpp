@@ -4046,7 +4046,11 @@ class BotModule : public CPPModule
             const bool compOn     = localOn && !rec->farm && !bot->egFarm && !bots::partyHasRealPlayer(PChar->PParty);
             const auto comp       = bots::partyComp(PChar);
             const int  seats      = PChar->PParty != nullptr ? static_cast<int>(PChar->PParty->members.size()) : 1;
-            const bool healerHunt = compOn && bots::partycomp::healerFirst(comp);
+            // S415 R42b: a low-healer party skips the hunt when no candidate in its band could be a healer that is not low
+            // (the band's top under partycomp::kFirstStrongHealer: fitsBand's centre + spread, at most lo + 2 x spread).
+            const int  spread     = bots::partySpread();
+            const int  bandTop    = lo > hi ? static_cast<int>(rec->center) + spread : std::min(static_cast<int>(rec->center) + spread, lo + 2 * spread);
+            const bool healerHunt = compOn && bots::partycomp::healerFirst(comp) && bots::partycomp::healerHuntUseful(comp, bandTop);
             const bool seatHeld   = compOn && bots::partycomp::seatHeldForHealer(comp, seats);
             bool       healerPick = false;
             static std::set<uint32> huntSaid; // "no healer: recruiting one" said for this leader (until a healer is in)
@@ -4211,8 +4215,18 @@ class BotModule : public CPPModule
             if (pick != nullptr && healerPick)
             {
                 const auto* PPick = pick->entity();
-                ShowInfoFmt("bots: {}'s party has no healer: invites {} ({}{}, {}) first", bot->name, pick->name, jobAbbr(PPick->GetMJob()),
-                            static_cast<int>(PPick->GetMLevel()), isLocal(*pick) ? "local" : "far");
+                if (comp.healer)
+                {
+                    // S415 R42b: a low-healer party's hunt found a better healer.
+                    ShowInfoFmt("bots: {}'s party has only a low healer ({}{}): invites {} ({}{}, {}) first", bot->name,
+                                bots::partycomp::healerName(comp.healerJob), comp.healerTop, pick->name, jobAbbr(PPick->GetMJob()),
+                                static_cast<int>(PPick->GetMLevel()), isLocal(*pick) ? "local" : "far");
+                }
+                else
+                {
+                    ShowInfoFmt("bots: {}'s party has no healer: invites {} ({}{}, {}) first", bot->name, pick->name, jobAbbr(PPick->GetMJob()),
+                                static_cast<int>(PPick->GetMLevel()), isLocal(*pick) ? "local" : "far");
+                }
             }
             if (pick != nullptr)
             {

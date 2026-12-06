@@ -236,6 +236,17 @@ inline auto healerFirst(const Comp& c) -> bool
     return !c.healer || c.lowHealer;
 }
 
+// S415 R42b: the lowest level at which any healer job is not low (WHM kLowHealerTop + 1; RDM / SCH kLowHalfHealerUnder).
+inline constexpr int kFirstStrongHealer = kLowHealerTop + 1;
+
+// S415 R42b: the healer hunt runs for a party with no healer, or with only low ones when the band's top level
+// (bandTop: the highest level a candidate may have) reaches kFirstStrongHealer; below it no candidate can lift the
+// low healer, so the hunt would only scan.
+inline auto healerHuntUseful(const Comp& c, const int bandTop) -> bool
+{
+    return !c.healer || (c.lowHealer && bandTop >= kFirstStrongHealer);
+}
+
 // S415 R42: whether the healer hunt takes this candidate: any healer for a party with none, only one that is not low
 // for a party whose healers are all low.
 inline auto healerWanted(const Comp& c, const std::uint8_t job, const int level) -> bool

@@ -341,6 +341,11 @@ int main()
         check(healerWanted(none, kRDM, 10) && healerWanted(none, kWHM, 10) && !healerWanted(none, kRDM, 2), "R42 no healer: any healer, as before");
         // The head-out hold is for a party with no healer only (unchanged): a low healer goes.
         check(!headOutWaitsForHealer(r20, 0), "R42 RDM20: the healer hold does not apply");
+        // R42b: the hunt only runs when the band can hold a healer that is not low (WHM13 first).
+        const auto r10 = compOf(party(kRDM, 10, 5));
+        check(!healerHuntUseful(r10, 12) && healerHuntUseful(r10, 13), "R42b RDM10: band top 12: no hunt; 13: a WHM13 may join");
+        check(healerHuntUseful(compOf(ghaali), 1), "R42b no healer: the hunt always runs (as before)");
+        check(!healerHuntUseful(r36f, 99), "R42b a real healer: no hunt");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

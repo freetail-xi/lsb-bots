@@ -754,6 +754,66 @@ inline auto earlyGoTry(const HeadOutFacts& facts, const int avg) -> bool
     return avg >= kEarlyGoLo && avg <= kEarlyGoHi && !facts.full && facts.here >= kHereToGo && !localHeadOut(facts);
 }
 
+// S415 R42b: why an early try stays in town (None: it goes). Checked in this order once the camp is picked: no camp,
+// the zone-loop avoid on that camp, the camp rejected for the level (partyCampMatches / partyCampZone), then no real
+// player in its zone. A refused table pin with nowhere to walk (PinRefused) is found later, in the pin preview. Every
+// stay leaves the head-out throttle as it was (earlyNextHeadOut) and changes no claim, stay or depart state, so today's
+// rule (full at once, short after kShortWaitSec) runs on time.
+enum class EarlyStay : std::uint8_t
+{
+    None,
+    NoCamp,
+    LoopAvoid,
+    Rejected,
+    NoPlayer,
+    PinRefused,
+};
+
+struct EarlyCheck
+{
+    bool camp{};
+    bool loopAvoid{};
+    bool allowed{};
+    bool player{};
+};
+
+inline auto earlyStayWhy(const EarlyCheck& c) -> EarlyStay
+{
+    if (!c.camp)
+    {
+        return EarlyStay::NoCamp;
+    }
+    if (c.loopAvoid)
+    {
+        return EarlyStay::LoopAvoid;
+    }
+    if (!c.allowed)
+    {
+        return EarlyStay::Rejected;
+    }
+    return c.player ? EarlyStay::None : EarlyStay::NoPlayer;
+}
+
+inline auto earlyStayText(const EarlyStay why) -> const char*
+{
+    switch (why)
+    {
+        case EarlyStay::NoCamp: return "no camp";
+        case EarlyStay::LoopAvoid: return "camp zone avoided (zone loop)";
+        case EarlyStay::Rejected: return "camp rejected for the level";
+        case EarlyStay::NoPlayer: return "no player in the camp zone";
+        case EarlyStay::PinRefused: return "camp spot refused";
+        case EarlyStay::None: break;
+    }
+    return "";
+}
+
+// The head-out throttle after an early try: the look's own value when it goes, the value before the look when it stays.
+inline auto earlyNextHeadOut(const EarlyStay why, const std::int64_t before, const std::int64_t look) -> std::int64_t
+{
+    return why == EarlyStay::None ? look : before;
+}
+
 // The head-out decision for a forming party once its camp is known: today's rule, or the early go with a real player in
 // the camp's zone.
 inline auto formingHeadOut(const HeadOutFacts& facts, const int avg, const bool playerInCampZone) -> bool
