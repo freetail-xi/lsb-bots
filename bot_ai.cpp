@@ -14598,7 +14598,12 @@ auto campLeader(const uint32 key) -> CCharEntity*
 // Point every walker of this camp key at `at`. The recruit yank uses the same centre.
 void aimPartyWalk(const uint32 key, CCharEntity* leader, const Place& at, const uint32 spotId)
 {
-    const auto until = timer::now() + kReturnCap;
+    // R38 final audit: a redirect mid-walk keeps a later deadline (a camp head-out's kHeadOutCap) instead of cutting it to 10 min.
+    auto until = timer::now() + kReturnCap;
+    if (const auto old = campWalks.find(key); old != campWalks.end() && old->second.until > until)
+    {
+        until = old->second.until;
+    }
     campWalks[key]   = Outing{ at, until, spotId, key, false };
     for (auto& outing : outings)
     {
