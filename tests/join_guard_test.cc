@@ -141,12 +141,15 @@ int main()
     }
 
     // S415 R36: check first, as the server's IPC path does before AddMember(id).
-    check(inviterRowAlone(1), "away inviter's row alone in its party: stale, declined");
-    check(!inviterRowAlone(0), "away inviter with no row: a new party, accepted");
-    check(!inviterRowAlone(3), "away inviter's row in a live party: accepted");
+    check(inviterRowAlone(1, true), "away inviter's row alone in its party: stale, declined");
+    check(!inviterRowAlone(0, true), "away inviter with no row: a new party, accepted");
+    check(!inviterRowAlone(3, true), "away inviter's row in a live party: accepted");
+    // S415 R36b: a real player's trust party has exactly one row and is live.
+    check(!inviterRowAlone(1, false), "away real-player inviter with trusts only (one row): accepted");
     check(playerAcceptHeld(JoinSide{ false, true, false }), "player accept: bot inviter with a row and no party is held");
     check(playerAcceptHeld(JoinSide{ false, true, true }), "player accept: bot inviter's row between zones is held");
-    check(playerAcceptHeld(JoinSide{ false, false, true }), "player accept: bot inviter zoning is held");
+    // S415 R36b: zoning with no row: nothing to insert twice, the accept goes through.
+    check(!playerAcceptHeld(JoinSide{ false, false, true }), "player accept: bot inviter zoning with no row goes through");
     check(!playerAcceptHeld(JoinSide{ true, true, false }), "player accept: bot inviter with its party goes through");
     check(!playerAcceptHeld(JoinSide{ false, false, false }), "player accept: bot inviter with no row goes through");
 

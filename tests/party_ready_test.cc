@@ -102,12 +102,15 @@ auto main() -> int
         const auto v  = readyCheck(party, 45 * kSec);
         check(v.hold == Hold::NewCamp && v.left == 45 * kSec, "then a new camp settling");
         party[3].settle = -1;
+        // S415 R36b: the healer's MP before a member not back at camp (an off-camp low healer is a HealerMP hold).
+        check(readyCheck(party, 0).hold == Hold::HealerMP, "then the healer's MP (R36b: before not at camp)");
+        party[0].mpp = 100;
         check(readyCheck(party, 0).hold == Hold::NotAtCamp && readyCheck(party, 0).who == 3, "then a member not back at camp");
         party[3].settle = 12 * kSec;
         const auto s    = readyCheck(party, 0);
         check(s.hold == Hold::Settling && s.who == 3 && s.left == 12 * kSec, "then a member settling, with the time left");
         party[3].settle = 0;
-        check(readyCheck(party, 0).hold == Hold::HealerMP, "then the bars");
+        check(readyCheck(party, 0).hold == Hold::TankHP, "then the tank's HP");
     }
 
     // ---- arrivals ----

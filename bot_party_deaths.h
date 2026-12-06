@@ -113,6 +113,14 @@ inline auto noteDeath(Book& book, const std::uint32_t party, const std::uint32_t
     return out;
 }
 
+// S415 R36b: one wipe, one mark. The spread wipe marks and logs only when the camp's 3-min watch (watchWipe,
+// Pull::wiped) has not already marked this wipe; otherwise the hour report counts it twice and the second mark
+// rewrites the carried level. watchMarked: the leader's Pull in this zone has `wiped` set.
+inline auto spreadWipeMarks(const Noted& noted, const bool watchMarked) -> bool
+{
+    return noted.spreadWipe && !watchMarked;
+}
+
 // The families this party may not pull or hunt in this zone now (usually empty).
 inline auto unsafeFamilies(const Book& book, const std::uint32_t party, const std::uint16_t zone, const std::int64_t now) -> std::vector<std::uint16_t>
 {

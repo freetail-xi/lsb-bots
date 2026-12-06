@@ -658,6 +658,24 @@ auto healerDryAtCamp(CCharEntity* PChar, const Pull& pull) -> const CBattleEntit
 
 auto tooFewAtCamp(const CCharEntity* PChar, Pull& pull, timer::time_point tick) -> int;
 
+// S415 R36b (PARTY_LOCAL_FIRST): the lowest MP% of the party's healers alive in the camp zone (the ready check's
+// healers: castsCure, with an MP pool); 100 with none. The capped ready pass's hard-floor test (capPassSoftOnly).
+auto lowestHealerMPP(CCharEntity* PChar, const Pull& pull) -> int
+{
+    auto* PHealer = partyHealer(PChar);
+    int   lowest  = 100;
+    for (auto* PMember : withTrusts(PChar))
+    {
+        if (PMember == nullptr || PMember->isDead() || PMember->loc.zone == nullptr || PMember->getZone() != pull.zone || PMember->GetMaxMP() == 0 ||
+            !castsCure(PMember, PHealer))
+        {
+            continue;
+        }
+        lowest = std::min(lowest, static_cast<int>(PMember->GetMPP()));
+    }
+    return lowest;
+}
+
 // What the puller waits on before going out: a key (each reason is said once) and the party line, or an empty key when
 // it's ready. Judged the way a puller times it: on where the party will be when a monster `trip` seconds out gets to
 // camp. The fight at camp will be over, resting and Refresh go on meanwhile, the healer tops up anyone a Cure short,
@@ -873,7 +891,9 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
             r.settle      = it != pull.arrivals.end() ? partyready::settleLeft(it->second, now) : 0;
             // S415 R36: a healer's range to the camp anchor (Thaddeus was out of range when Enoch's party wiped). The
             // puller is judged by the pull itself (it leaves camp on every pull), so it is never held here.
-            r.atCamp = !r.healer || m.who == PChar || standsAtCamp(m.who, pull.zone, pull.camp);
+            // S415 R36b: never a real player, nor anyone in a party with a real player (as memberHoldCapped, R26).
+            const bool realMember = m.who->objtype == TYPE_PC && !isPoolChar(m.who->id);
+            r.atCamp = !partyready::rangeHolds(r.healer, m.who == PChar, realInParty, realMember) || standsAtCamp(m.who, pull.zone, pull.camp);
             ready.push_back(std::move(r));
         }
         const auto verdict = partyready::readyCheck(ready, partyready::campLeft(pull.campAtMs, now), healerFloor);
@@ -1364,9 +1384,15 @@ struct ShortSkip
     // S415 R32: the nearest mob only the bound on a released window kept it off.
     CMobEntity* boundMob{};
     float       boundAway2{};
+    // S415 R36b: the nearest mob only its family's death mark (bot_party_deaths.h) kept it off: in the window otherwise.
+    CMobEntity* familyMob{};
+    float       familyAway2{};
+    bool        familyMarks{}; // the party has a family mark in this zone now (unsafeFamiliesFor not empty)
 };
 
-auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point tick, ShortSkip* skipped = nullptr) -> CMobEntity*
+// S415 R36b: softOnly: no mob that checks Very Tough or harder against the party (hardPull's con): the capped ready
+// pass's pull while a healer is under kHardHealerFloorMPP (partyready::capPassSoftOnly).
+auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point tick, ShortSkip* skipped = nullptr, const bool softOnly = false) -> CMobEntity*
 {
     const auto& camp  = pull.camp;
     const auto  lv    = pullLevels(PChar, &pull, camp); // party size and level; fixed for the call, so not rebuilt per candidate
@@ -1377,6 +1403,12 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
     const bool  linkRuleOn = partyLocalFirstOn() && PChar->PParty != nullptr && !pull.linkStall.lifted;
     // S415 R36: families that killed this party here twice in 15 min (bot_party_deaths.h). "Pull anyway" ignores it.
     const auto  unsafeFams = pull.force ? std::vector<uint16>{} : unsafeFamiliesFor(PChar, tick);
+    // S415 R36b: the con level hardPull measures from (the present average; the whole party's when nobody is at camp).
+    const int   conLevel   = lv.presentAvg > 0 ? lv.presentAvg : partyAverage(PChar);
+    if (skipped != nullptr)
+    {
+        skipped->familyMarks = !unsafeFams.empty();
+    }
 
     // "Crowded" = another live, spawned mob within kLinkRadius. Asked of up to every candidate in up to 8 passes, so
     // the live list is sorted by x once per call (built on first use) and each ask only looks at the mobs whose x is
@@ -1436,8 +1468,20 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                     // A lone best is only beaten by a closer lone mob, so a farther one is out before any check.
                     if (away2 > radius2 || (PBest != nullptr && !bestCrowded && away2 >= bestAway2) || (preferred && !campPreferredMob(PChar, PMob)) ||
                         !egAllowsPull(PChar, PMob) || (tick < pull.gaveUpUntil && EntityId(PMob) == pull.gaveUpOn) ||
-                        (!unsafeFams.empty() && std::ranges::contains(unsafeFams, static_cast<uint16>(PMob->m_Family))))
+                        (softOnly && preywin::conOf(conLevel, static_cast<int>(PMob->GetMLevel()), baseExpOf) >= SoloCon::VeryTough))
                     {
+                        return;
+                    }
+                    // S415 R36b: a marked family is skipped, and one that is otherwise in the window is remembered
+                    // (ShortSkip::familyMob): it freezes the stall clocks and feeds the dry clock (pull's look).
+                    if (!unsafeFams.empty() && std::ranges::contains(unsafeFams, static_cast<uint16>(PMob->m_Family)))
+                    {
+                        if (skipped != nullptr && (skipped->familyMob == nullptr || away2 < skipped->familyAway2) &&
+                            unpullable(PChar, PMob, camp, level, weakest, toughest) == nullptr && !takenByPuller(PChar, PMob))
+                        {
+                            skipped->familyMob   = PMob;
+                            skipped->familyAway2 = away2;
+                        }
                         return;
                     }
                     if (unpullable(PChar, PMob, camp, level, weakest, toughest) != nullptr)
@@ -3137,13 +3181,33 @@ void notePartyDeath(const CCharEntity* PChar, const CBattleEntity* PKiller, cons
         ShowInfoFmt("bots: {}'s party lost {} to {} (family {}) in zone {} within 15 min: family unsafe here for this party 30 min", name,
                     noted.familyDeaths, PMob->getName(), family, zone);
     }
-    if (noted.spreadWipe)
+    // S415 R36b: one wipe, one mark. watchWipe already marked this one (the leader's Pull here has `wiped`): no second
+    // mark or line. Marked here first: `wiped` is set on that Pull so watchWipe's 3-min step does not mark it again.
+    // The level as watchWipe sets it (pullcap::wipeMarkLevel: the higher of the party's and the camp zone's average).
+    auto* pull = pullFor(PChar);
+    const bool watchMarked = pull != nullptr && pull->wiped && static_cast<uint16>(pull->zone) == zone;
+    if (partydeath::spreadWipeMarks(noted, watchMarked))
     {
-        const int level   = partyAverage(PChar);
+        int sum  = 0;
+        int here = 0;
+        for (const auto* PMember : PChar->PParty->members)
+        {
+            if (PMember != nullptr && PMember->loc.zone != nullptr && PMember->getZone() == PChar->getZone())
+            {
+                sum += static_cast<int>(PMember->GetMLevel());
+                ++here;
+            }
+        }
+        const int campAvg = here == 0 ? static_cast<int>(PChar->GetMLevel()) : (sum + here / 2) / here;
+        const int level   = pullcap::wipeMarkLevel(partyAverage(PChar), campAvg);
         const int carried = markCampUnsafe(PChar, zone, level, now);
-        ShowInfoFmt("bots: {}'s party wiped in zone {} over 15 min ({} of {} dead, avg {}): camp unsafe for this party at level {} and below for 30 min "
-                    "(this process, and carried by {} of its bots for other processes)",
-                    name, zone, noted.zoneDead, size, level, level, carried);
+        if (pull != nullptr && static_cast<uint16>(pull->zone) == zone)
+        {
+            pull->wiped = true;
+        }
+        ShowInfoFmt("bots: {}'s party wiped in zone {} over 15 min ({} of {} dead, avg {}, here {}): camp unsafe for this party at level {} and below "
+                    "for 30 min (this process, and carried by {} of its bots for other processes)",
+                    name, zone, noted.zoneDead, size, partyAverage(PChar), campAvg, level, carried);
     }
 }
 
@@ -3229,6 +3293,8 @@ auto noTargetReason(CCharEntity* PChar, const position_t& camp) -> std::string
     int strong  = 0;
     int claimed = 0;
     int ready   = 0;
+    int unsafe  = 0; // S415 R36b: in the window but of a family unsafe for this party (bot_party_deaths.h)
+    const auto unsafeFams = unsafeFamiliesFor(PChar, timer::now());
     const float limit  = spotPullReach(PChar);
     const float limit2 = limit * limit;
     snapshotLive(PChar->loc.zone,
@@ -3257,62 +3323,76 @@ auto noTargetReason(CCharEntity* PChar, const position_t& camp) -> std::string
             {
                 ++claimed;
             }
+            else if (!unsafeFams.empty() && std::ranges::contains(unsafeFams, static_cast<uint16>(PMob->m_Family)))
+            {
+                ++unsafe;
+            }
             else
             {
                 ++ready;
             }
         });
 
-    if (inRange == 0)
+    // S415 R36b: the usual reason over the rest; marked-family mobs are named first (they are not "ready").
+    const auto reason = [&]() -> std::string
     {
+        if (inRange == 0)
+        {
+            return "no mob in range";
+        }
+        if (named && weak + strong + claimed + ready == 0)
+        {
+            return fmt::format("restricted to {}", listed(choice->only));
+        }
+        if (ready == 0 && claimed > 0 && weak == 0 && strong == 0)
+        {
+            return "claimed";
+        }
+        if (ready == 0 && weak > 0 && weak >= strong && claimed == 0)
+        {
+            return "all too weak";
+        }
+        if (ready == 0 && strong > 0 && claimed == 0)
+        {
+            return "all too strong";
+        }
+        if (claimed > 0 && claimed >= weak && claimed >= strong)
+        {
+            return "claimed";
+        }
+        if (weak > strong)
+        {
+            return "all too weak";
+        }
+        if (strong > 0)
+        {
+            return "all too strong";
+        }
+        if (named)
+        {
+            return fmt::format("restricted to {}", listed(choice->only));
+        }
         return "no mob in range";
-    }
-    if (named && weak + strong + claimed + ready == 0)
+    }();
+    if (unsafe > 0)
     {
-        return fmt::format("restricted to {}", listed(choice->only));
+        const int others = weak + strong + claimed + ready;
+        return fmt::format("{} in a family unsafe for this party{}", unsafe, others > 0 ? fmt::format("; others: {}", reason) : std::string());
     }
-    if (ready == 0 && claimed > 0 && weak == 0 && strong == 0)
-    {
-        return "claimed";
-    }
-    if (ready == 0 && weak > 0 && weak >= strong && claimed == 0)
-    {
-        return "all too weak";
-    }
-    if (ready == 0 && strong > 0 && claimed == 0)
-    {
-        return "all too strong";
-    }
-    if (claimed > 0 && claimed >= weak && claimed >= strong)
-    {
-        return "claimed";
-    }
-    if (weak > strong)
-    {
-        return "all too weak";
-    }
-    if (strong > 0)
-    {
-        return "all too strong";
-    }
-    if (named)
-    {
-        return fmt::format("restricted to {}", listed(choice->only));
-    }
-    return "no mob in range";
+    return reason;
 }
 
 } // namespace
 
 // S415 R36 (PARTY_LOCAL_FIRST): the next pull checks Very Tough or harder against the party (the con measured as
 // conTopAt measures it: the present average, the whole party's when nobody is at camp).
-auto hardPull(const CCharEntity* PChar, const Pull& pull, const CMobEntity* PMob) -> bool
+// S415 R36b: lv is the Waiting look's levels (lvLook, built on the look's one compCapOver): no pullLevels here.
+auto hardPull(const CCharEntity* PChar, const pullcap::PullLevels& lv, const CMobEntity* PMob) -> bool
 {
     if (PChar == nullptr || PMob == nullptr)
     {
         return false;
     }
-    const auto lv    = pullLevels(PChar, &pull, pull.camp);
     const int  level = lv.presentAvg > 0 ? lv.presentAvg : partyAverage(PChar);
     return preywin::conOf(level, static_cast<int>(PMob->GetMLevel()), baseExpOf) >= SoloCon::VeryTough;
 }
@@ -3466,16 +3546,26 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 belowHold = preywin::belowHoldStep(pull->belowHold, stayTier ? stayTier->serial : pull->belowHold.stay, below, partyLocalMs(tick));
             }
             const bool tooFewNow = tooFewAtCampNow || belowHold;
+            // S415 R36b (PARTY_LOCAL_FIRST): marked-family prey is all that is in the window: no stall widens it (frozen),
+            // the dry clock runs instead (familyDry, below), also while the party is held.
+            const bool familyOnly = partyLocalFirstOn() && !pull->force && preywin::familyOnly(PMob != nullptr, skipped.familyMob != nullptr);
+            const bool familyDry  = partyLocalFirstOn() &&
+                                   preywin::familyDryRuns(pull->boundHere, pull->force, PMob != nullptr, skipped.familyMob != nullptr, skipped.familyMarks);
             if (tooFewAtCampNow)
             {
                 pull->shortStall = {};
                 pull->compStall  = {};
                 pull->linkStall  = {};
             }
-            else if (belowHold)
+            else if (belowHold && !familyDry)
             {
                 preywin::freezeClocks(pull->shortStall, pull->compStall, pull->linkStall, pull->boundDry);
             }
+            else if (belowHold || familyOnly)
+            {
+                preywin::freezeStalls(pull->shortStall, pull->compStall, pull->linkStall);
+            }
+            const bool stallsHeld = tooFewNow || familyOnly;
             // S415 R35b: the levels after this look's escapes: set by the composition block, updated by the short cap's
             // step-up / lift below, reused by the short stall and the dry clock (one pullLevels per look when nothing fires).
             pullcap::PullLevels lvLook;
@@ -3489,7 +3579,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R26: the composition cap's escape (the short cap's, pullcap::compStallStep): its refusals feed a
                 // clock; nothing pullable for 4 min: one level more; 4 more: up to the short cap's window. Starts over
                 // on a camp move or when the cap changes (a healer arrives at camp).
-                if (const int step = tooFewNow ? 0 : pullcap::compStallStep(pull->compStall, over, PMob != nullptr, skipped.healerMob != nullptr, partyLocalMs(tick));
+                if (const int step = stallsHeld ? 0 : pullcap::compStallStep(pull->compStall, over, PMob != nullptr, skipped.healerMob != nullptr, partyLocalMs(tick));
                     step > 0)
                 {
                     const auto stepped = pullLevels(PChar, pull, camp);
@@ -3543,7 +3633,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R24: a mob the link rule refused feeds the same clocks (a camp of linking packs only).
                 // R24 audit: only the cap's own refusals drive the short-cap stall; link-only stalls lift through LinkStall.
                 const bool anySkip = skipped.mob != nullptr;
-                const auto event   = tooFewNow ? pullcap::StallEvent::None
+                const auto event   = stallsHeld ? pullcap::StallEvent::None
                                                    : pullcap::shortStallStep(pull->shortStall, lv.isShort, lv.present, PMob != nullptr, anySkip, partyLocalMs(tick));
                 const auto* PLead = leaderOfParty(PChar);
                 if (event == pullcap::StallEvent::Notch)
@@ -3569,7 +3659,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // it lifts for this party at this camp until the camp moves. Logged once (linkStallStep fires once).
                 // S415 R35: never for a short party or one without a healer at camp (preywin::linkLiftOk): its linking packs are
                 // prey above what it may take, and the dry clock below moves it instead.
-                if (partyLocalFirstOn() && !tooFewNow && (!pull->boundHere || preywin::linkLiftOk(lv.present, lookOver)) &&
+                if (partyLocalFirstOn() && !stallsHeld && (!pull->boundHere || preywin::linkLiftOk(lv.present, lookOver)) &&
                     partyready::linkStallStep(pull->linkStall, PMob != nullptr, skipped.linkMob != nullptr, partyLocalMs(tick)))
                 {
                     ShowInfoFmt("bots: {} lifts the linking-pack rule: nothing pullable for 4 min ({} here)", PChar->getName(), lv.present);
@@ -3607,12 +3697,14 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R35c: also a party the link rule never lifts for (noLift), fed by its refused linking packs, so a
                 // pack-only camp ends in a move (preywin::dryClockRuns). The below-tier hold freezes it (freezeClocks above:
                 // no step, a dry mark already set is kept).
-                const bool  liftedNow = preywin::dryClockRuns(pull->boundHere, tooFewNow, released,
-                                                              preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped), noLift);
+                // S415 R36b: or marked-family prey is all that is in the window (familyDry; runs while held too).
+                const bool  liftedNow = familyDry || preywin::dryClockRuns(pull->boundHere, tooFewNow, released,
+                                                                           preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped), noLift);
                 const bool  linkStuck = skipped.linkMob != nullptr && noLift;
                 const auto  nowMs     = partyLocalMs(tick);
-                if (!belowHold && pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr, skipped.boundMob != nullptr || linkStuck, nowMs,
-                                                        preywin::dryAfterMs()))
+                if ((!belowHold || familyDry) &&
+                    pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr, skipped.boundMob != nullptr || linkStuck || skipped.familyMob != nullptr,
+                                          nowMs, preywin::dryAfterMs()))
                 {
                     // R35c: the line names the release that let the clock run.
                     std::string why;
@@ -3633,13 +3725,18 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     {
                         add("the link rule never lifts here");
                     }
+                    if (familyDry)
+                    {
+                        add("a family unsafe for this party is all that is in the window"); // S415 R36b
+                    }
                     ShowInfoFmt("bots: {}'s party: nothing pullable up to lv{} {} ({} here, avg {}; only prey above it{}), the spot is dry", lead,
                                 pullcap::maxPullLevel(lvNow), why, lvNow.present, lvNow.presentAvg,
                                 linkStuck && skipped.boundMob == nullptr ? " or linking packs" : "");
                 }
                 // S415 R35: the give-up no longer takes the bound off (R33 widened to the pre-R32 window and Saphvi's party
                 // pulled a lv16 Sand_Hare): the window stays at the con top, and watchCampLevel drops the camp (capDryGaveUp).
-                if (!belowHold && pullcap::boundGiveUpStep(pull->boundDry, nowMs)) // R35c: never while the below-tier hold runs
+                // R35c: never while the below-tier hold runs (R36b: except on marked-family prey only: no hold keeps it there).
+                if ((!belowHold || familyDry) && pullcap::boundGiveUpStep(pull->boundDry, nowMs))
                 {
                     const auto lv = pullLevels(PChar, pull, camp);
                     ShowInfoFmt("bots: {}'s party: the spot stayed dry for 5 min with no move, drops the camp (window stays up to lv{}, {} here, avg {})",
@@ -3697,15 +3794,36 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 ShowInfoFmt("bots: {}'s party has nothing to pull: {}", PNamed != nullptr ? PNamed->getName() : PChar->getName(), noTargetReason(PChar, camp));
             }
 
+            bool capSoftOnly = false; // S415 R36b: this pull is the capped pass's soft pull (the healer-dry abort stays on)
             if (!pull->force)
             {
                 const float trip = PMob != nullptr ? tripSeconds(PChar, *pull, PMob) * pull->pace : 0.0f;
                 // S415 R36 (PARTY_LOCAL_FIRST): a Very Tough or harder pull asks the healer for kHardHealerFloorMPP.
-                const int healerFloor = partyready::healerFloorFor(PMob != nullptr && partyLocalFirstOn() && hardPull(PChar, *pull, PMob));
+                // R36b: judged on this look's levels (lvLook), so no second compCapOver per Waiting tick.
+                const bool hard        = PMob != nullptr && partyLocalFirstOn() && hardPull(PChar, lvLook, PMob);
+                const int  healerFloor = partyready::healerFloorFor(hard);
                 if (const auto [key, line] = waitingOn(PChar, *pull, trip, tick, healerFloor); !key.empty())
                 {
                     waitSay(key, line);
                     return false;
+                }
+                // S415 R36b (PARTY_LOCAL_FIRST): a capped ready pass never waives the hard floor. A healer under
+                // kHardHealerFloorMPP after the cap: only a Tough-or-easier target this pull, with the healer-dry abort on.
+                if (partyready::capPassSoftOnly(pull->readyCapped, hard, lowestHealerMPP(PChar, *pull)))
+                {
+                    capSoftOnly = true;
+                    PMob        = pickTarget(PChar, *pull, tick, nullptr, true);
+                    if (PMob == nullptr)
+                    {
+                        waitSay("ready:hardmp", "Healer's MP is too low for that one, and nothing easier is up.");
+                        return false;
+                    }
+                    const float softTrip = tripSeconds(PChar, *pull, PMob) * pull->pace;
+                    if (const auto [key, line] = waitingOn(PChar, *pull, softTrip, tick); !key.empty())
+                    {
+                        waitSay(key, line);
+                        return false;
+                    }
                 }
             }
             if (PMob == nullptr)
@@ -3739,7 +3857,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             {
                 noteIdlePull(PIdleLead->id, tick);
             }
-            pull->afterCap      = pull->readyCapped; // S415 R24: the healer-dry abort leaves this one alone
+            pull->afterCap      = pull->readyCapped && !capSoftOnly; // S415 R24: the healer-dry abort leaves this one alone (R36b: not a soft pass)
             pull->readyCapped   = false;
             pull->readyKneel    = false;
             pull->readySinceMs  = 0;

@@ -154,9 +154,27 @@ inline constexpr auto healerFloorFor(const bool hard) -> int
     return hard ? kHardHealerFloorMPP : kHealerFloorMPP;
 }
 
+// S415 R36b: whether the R36 range hold (a healer off the camp anchor: NotAtCamp) applies to this member. Never the
+// puller (it leaves camp on every pull), never a real player, nor anyone in a party with a real player (as
+// memberHoldCapped, R26: a real player stands where it likes and the party must not stall 5 min per pull on it).
+inline constexpr auto rangeHolds(const bool healer, const bool puller, const bool realInParty, const bool realMember) -> bool
+{
+    return healer && !puller && !realInParty && !realMember;
+}
+
+// S415 R36b: the ready cap's pass (readyCapped: no ready check for 60 s) never waives the hard floor. capped: the pass is
+// on; hard: the target checks Very Tough or harder; lowestHealerMpp: the lowest present healer's MP% (100 with none).
+// True: the puller may take only a Tough-or-easier target this pull, and the healer-dry abort stays on (no afterCap).
+inline constexpr auto capPassSoftOnly(const bool capped, const bool hard, const int lowestHealerMpp) -> bool
+{
+    return capped && hard && lowestHealerMpp < kHardHealerFloorMPP;
+}
+
 // The first reason the party is not ready for a pull, in this order: a death, weakness, a new camp still settling,
-// a member not back at camp (S415 R36: or a healer alive in the camp zone but not standing at camp), a member still
-// settling, a healer under the MP floor (healerFloor, healerFloorFor), the tank under the HP floor.
+// a healer under the MP floor (healerFloor, healerFloorFor), a member not back at camp (S415 R36: or a healer alive in
+// the camp zone but not standing at camp), a member still settling, the tank under the HP floor.
+// S415 R36b: the healer's MP comes before NotAtCamp: an off-camp healer low on MP is a HealerMP hold (it kneels, by
+// partyRestAsked, once back within the camp spread), and its 5-min cap runs on the MP key, not hidden behind the range.
 inline auto readyCheck(const std::vector<ReadyMember>& members, const std::int64_t campLeftMs, const int healerFloor = kHealerFloorMPP) -> Verdict
 {
     for (std::size_t i = 0; i < members.size(); ++i)
@@ -179,6 +197,13 @@ inline auto readyCheck(const std::vector<ReadyMember>& members, const std::int64
     }
     for (std::size_t i = 0; i < members.size(); ++i)
     {
+        if (members[i].healer && members[i].hasMP && members[i].mpp < healerFloor)
+        {
+            return { Hold::HealerMP, i, members[i].mpp, 0 };
+        }
+    }
+    for (std::size_t i = 0; i < members.size(); ++i)
+    {
         if (members[i].settle < 0 || (members[i].healer && !members[i].atCamp))
         {
             return { Hold::NotAtCamp, i, 0, 0 };
@@ -189,13 +214,6 @@ inline auto readyCheck(const std::vector<ReadyMember>& members, const std::int64
         if (members[i].settle > 0)
         {
             return { Hold::Settling, i, 0, members[i].settle };
-        }
-    }
-    for (std::size_t i = 0; i < members.size(); ++i)
-    {
-        if (members[i].healer && members[i].hasMP && members[i].mpp < healerFloor)
-        {
-            return { Hold::HealerMP, i, members[i].mpp, 0 };
         }
     }
     for (std::size_t i = 0; i < members.size(); ++i)

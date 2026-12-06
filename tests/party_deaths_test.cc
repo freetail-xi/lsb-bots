@@ -4,6 +4,7 @@
 
 #include "bot_party_deaths.h"
 #include "bot_party_ready.h"
+#include "bot_prey_window.h"
 #include "bot_pull_cap.h"
 
 #include <cstdint>
@@ -153,10 +154,76 @@ void readyFloor()
     const auto far = partyready::readyCheck(m, 0, partyready::healerFloorFor(true));
     check(far.hold == Hold::NotAtCamp && far.who == 0, "healer off camp holds the pull");
     check(partyready::softHold(far.hold), "off-camp healer hold is soft (the cap still runs)");
-    // A non-healer off camp is not this rule's business (the gather and short caps count who is present).
+    // S415 R36b: an off-camp healer under the floor is a HealerMP hold (kneels), not hidden behind NotAtCamp.
+    m[0].mpp           = 20;
+    const auto farLow  = partyready::readyCheck(m, 0, partyready::healerFloorFor(true));
+    check(farLow.hold == Hold::HealerMP && farLow.value == 20 && partyready::kneels(farLow.hold), "off-camp healer at 20% MP: HealerMP (kneels), not NotAtCamp");
+    m[0].mpp = 70;
+    // S415 R36b: the capped pass never waives the hard floor.
+    check(partyready::capPassSoftOnly(true, true, 20), "capped pass, VT target, healer 20%: soft target only");
+    check(partyready::capPassSoftOnly(true, true, 69), "capped pass, VT target, healer 69%: soft target only");
+    check(!partyready::capPassSoftOnly(true, true, 70), "capped pass, VT target, healer 70%: goes");
+    check(!partyready::capPassSoftOnly(true, false, 20), "capped pass, Tough target: goes (60% floor waived by the cap as before)");
+    check(!partyready::capPassSoftOnly(false, true, 20), "no capped pass: the ready check holds it");
+        // A non-healer off camp is not this rule's business (the gather and short caps count who is present).
     m[0].atCamp = true;
     m[1].atCamp = false;
     check(partyready::readyCheck(m, 0).hold == Hold::None, "non-healer off camp: no healer range hold");
+}
+
+// S415 R36b items 2, 3, 6, 8.
+void r36b()
+{
+    // Item 6: the range hold never applies to a real player or a party with one (R26), nor the puller.
+    check(partyready::rangeHolds(true, false, false, false), "bot healer off camp in a bot party: range hold applies");
+    check(!partyready::rangeHolds(true, false, true, false), "party with a real player: no range hold");
+    check(!partyready::rangeHolds(true, false, false, true), "real-player healer: no range hold");
+    check(!partyready::rangeHolds(true, true, false, false), "the puller: no range hold");
+    check(!partyready::rangeHolds(false, false, false, false), "non-healer: no range hold");
+
+    // Items 2+3: marked-family prey is all that is in the window.
+    check(preywin::familyOnly(false, true), "nothing pullable, a marked-family mob refused: family only");
+    check(!preywin::familyOnly(true, true), "something pullable: not family only");
+    check(!preywin::familyOnly(false, false), "nothing pullable, no family refusal: not family only");
+    {
+        pullcap::ShortStall    sh;
+        pullcap::CompStall     comp;
+        partyready::LinkStall  link;
+        sh.drySince   = 5 * kMin;
+        sh.stuckSince = 6 * kMin;
+        sh.notch      = true; // an earned step-up is kept
+        comp.since    = 4 * kMin;
+        comp.step     = 1;
+        link.since    = 3 * kMin;
+        preywin::freezeStalls(sh, comp, link);
+        check(sh.drySince == 0 && sh.stuckSince == 0 && comp.since == 0 && link.since == 0, "family only: stall clocks frozen (no step-up / lift)");
+        check(sh.notch && comp.step == 1, "family only: earned escapes kept");
+    }
+    check(preywin::familyDryRuns(true, false, false, true, true), "table camp, family only: dry clock runs");
+    check(preywin::familyDryRuns(true, false, false, false, true), "table camp, mark here, marked mobs briefly gone: dry clock keeps running");
+    check(!preywin::familyDryRuns(true, false, true, true, true), "something pullable: no family dry");
+    check(!preywin::familyDryRuns(false, false, false, true, true), "not a table camp (nothing moves it): no family dry");
+    check(!preywin::familyDryRuns(true, true, false, true, true), "pull anyway: no family dry");
+    check(!preywin::familyDryRuns(true, false, false, false, false), "no mark: no family dry");
+    {
+        // Mamhi-type short party: family-only for 6 min, a death at the idle camp in between: the dry clock is never reset.
+        pullcap::BoundDry dry;
+        bool              fired = false;
+        for (std::int64_t t = 0; t <= 7 * kMin && !fired; t += 10 * kSec)
+        {
+            const bool lifted = preywin::familyDryRuns(true, false, false, true, true); // held (too few) does not matter
+            fired             = pullcap::boundDryStep(dry, lifted, false, true, t, preywin::dryAfterMs());
+        }
+        check(fired && dry.dry, "family only for the dry time: the spot goes dry (watchCampLevel moves the party)");
+    }
+
+    // Item 8: one wipe, one mark.
+    partydeath::Noted wipe;
+    wipe.spreadWipe = true;
+    check(!partydeath::spreadWipeMarks(wipe, true), "spread wipe already marked by watchWipe: no second mark or line");
+    check(partydeath::spreadWipeMarks(wipe, false), "spread wipe watchWipe missed: marked");
+    check(!partydeath::spreadWipeMarks(partydeath::Noted{}, false), "no spread wipe: nothing");
+    check(pullcap::wipeMarkLevel(10, 12) == 12 && pullcap::wipeMarkLevel(13, 12) == 13, "spread wipe mark level: max(party avg, camp avg)");
 }
 
 } // namespace
@@ -166,6 +233,7 @@ int main()
     mamhiLoop();
     partialAndWindow();
     readyFloor();
+    r36b();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

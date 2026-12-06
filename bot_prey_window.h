@@ -429,6 +429,33 @@ inline void freezeClocks(pullcap::ShortStall& sh, pullcap::CompStall& comp, part
     }
 }
 
+// ---- S415 R36b: marked-family prey (bot_party_deaths.h) ----
+// A family that killed the party twice here is skipped (pickTarget). When that family's mobs are all that is in the
+// window (nothing pullable, one of them refused only for its mark), no stall may widen the window after those deaths:
+// the short cap's step-up and lift, the composition escape and the link lift are frozen (freezeStalls: their running
+// clocks restart, a finished escape is kept). The dry clock runs instead (familyDryRuns, R35's 6 min) so watchCampLevel
+// moves the party, and it runs while the party is held (too few, below tier): deaths from aggro at the camp it is about to
+// leave must not keep it there.
+inline auto familyOnly(const bool pullable, const bool familySkipped) -> bool
+{
+    return !pullable && familySkipped;
+}
+
+inline void freezeStalls(pullcap::ShortStall& sh, pullcap::CompStall& comp, partyready::LinkStall& link)
+{
+    sh.drySince   = 0;
+    sh.stuckSince = 0;
+    comp.since    = 0;
+    link.since    = 0;
+}
+
+// familyMarks: the party has a family mark in this zone now (the clock keeps running, and a dry mark is kept, while the
+// marked mobs are briefly out of the window: dead, claimed or despawned).
+inline auto familyDryRuns(const bool boundHere, const bool force, const bool pullable, const bool familySkipped, const bool familyMarks) -> bool
+{
+    return boundHere && !force && !pullable && (familySkipped || familyMarks);
+}
+
 // S415 R35c: whether the dry clock runs this look. held: too few or the below-tier hold. Released (a step-up, lift or
 // composition escape) with no cap left in force; or a party the link rule may never lift for (noLift: short, or no healer
 // at camp): its refused linking packs feed the clock (the caller passes them as skipped), so a pack-only camp ends in

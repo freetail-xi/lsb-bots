@@ -170,18 +170,23 @@ inline auto inviterHolds(const bool zoning, const std::int64_t sinceZoneInMs) ->
 //   share the inviter's partyid (its own included; 0: it has no row). A row alone in its party is a party of one,
 //   which the server never keeps (DisbandParty at one member): the other map has a stale row and no pointer, and the
 //   accept would insert it again. A row with company is a live party (AddMember only) or one coming back (R14's wait).
-inline auto inviterRowAlone(const int partyRows) -> bool
+//   S415 R36b: only for a pool-bot inviter (inviterBot). A real player's party with trusts only has exactly one
+//   accounts_parties row (trustutils::SpawnTrust: new CParty(PMaster), trusts have no row) and is live; bots never
+//   summon trusts, so a bot's lone row is the stale one.
+inline auto inviterRowAlone(const int partyRows, const bool inviterBot) -> bool
 {
-    return partyRows == 1;
+    return inviterBot && partyRows == 1;
 }
 
 // - playerAcceptHeld: a real player's accept of a pool bot's party invite, the bot on this map. The R12 guard runs
 //   only for bot accepts; a player's accept reaches the server unchecked. Held (the accept is not processed, the
 //   player gets "cannot be processed" as the server's own refusals do) when the bot inviter has a row and no party
 //   pointer: joinGuard's inviter side would not Accept. The bot invites again later.
+//   S415 R36b: only when the inviter has a row (inviter.row). A bot zoning with no row (inviter.gap alone) makes
+//   joinGuard Wait, but there is no row to insert twice: the accept goes through (the R25 Mahvi pattern).
 inline auto playerAcceptHeld(const JoinSide inviter) -> bool
 {
-    return joinGuard(JoinSide{}, true, inviter, 0).step != JoinGuard::Accept;
+    return inviter.row && joinGuard(JoinSide{}, true, inviter, 0).step != JoinGuard::Accept;
 }
 
 } // namespace bots

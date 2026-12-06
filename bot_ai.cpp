@@ -855,7 +855,9 @@ auto joinGuardStep(Bot& bot, PacketSystem& packets) -> JoinGuard
     const auto check  = joinGuard(joinSide(PChar), PFrom != nullptr, joinSide(PFrom), waited, hold.inviterHeld, away);
     // S415 R36: check first. The accept after the Away wait makes the inviter's map run new CParty(inviter) when its
     // pointer is null; an inviter row alone in its party is such a stale row, and that insert is the duplicate.
-    if (check.step == JoinGuard::Accept && check.why == JoinWhy::Away && inviterRowAlone(partyRowCount(fromId)))
+    // S415 R36b: a pool-bot inviter only (no SELECT for a real player: its trust party has one row and is live).
+    const bool fromBot = isPoolChar(fromId);
+    if (check.step == JoinGuard::Accept && check.why == JoinWhy::Away && inviterRowAlone(fromBot ? partyRowCount(fromId) : 0, fromBot))
     {
         holds.erase(bot.charId);
         if (throttle(bot, 0xE2106u, fromId, std::chrono::minutes(1), now))
@@ -937,7 +939,7 @@ auto holdPlayerAccept(CCharEntity* PPlayer) -> bool
         return false;
     }
     ShowInfoFmt("bots: {}'s accept of {}'s invite held: {} ({}; the accept would insert {}'s party row twice)", PPlayer->getName(), PFrom->getName(),
-                PFrom->getName(), side.gap ? "party row, between zones" : "party row with no party", PFrom->getName());
+                PFrom->getName(), side.row && side.gap ? "party row, between zones" : "party row with no party", PFrom->getName());
     PPlayer->pushPacket<GP_SERV_COMMAND_MESSAGE>(PPlayer, 0, 0, MsgStd::CannotBeProcessed);
     PPlayer->InvitePending.clean();
     return true;
