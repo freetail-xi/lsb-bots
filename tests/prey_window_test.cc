@@ -358,12 +358,107 @@ int main()
         check(belowTier(tierOf(5, kRealHealer), tierOf(6, kRealHealer)), "R35b 5: a full party with one dead is below its camp's tier");
         check(belowTier(tierOf(6, kNoHealer), tierOf(6, kRealHealer)), "R35b 5: the healer dead: below");
         check(!belowTier(tierOf(6, kRealHealer), tierOf(6, kRealHealer)), "R35b 5: all here: not below");
-        std::int64_t since = 0;
-        check(belowTierHolds(since, true, 10 * kMin), "R35b 5: below: the clocks hold");
-        check(belowTierHolds(since, true, 14 * kMin), "R35b 5: still held at 4 min");
-        check(!belowTierHolds(since, true, 15 * kMin), "R35b 5: after 5 min the party is the party it is (clocks run)");
-        check(!belowTierHolds(since, false, 16 * kMin) && since == 0, "R35b 5: the member back: cleared");
-        check(belowTierHolds(since, true, 17 * kMin), "R35b 5: a new death holds again");
+        constexpr std::int64_t kSec = 1000;
+        BelowHold h;
+        const std::uint32_t stay = 7;
+        check(!belowHoldStep(h, stay, true, 10 * kMin), "R35c 2: below: not held before 30 s in a row (debounce)");
+        check(!belowHoldStep(h, stay, true, 10 * kMin + 20 * kSec), "R35c 2: 20 s: still not held");
+        check(!belowHoldStep(h, stay, false, 10 * kMin + 25 * kSec), "R35c 2: a blink back: the debounce starts over");
+        check(!belowHoldStep(h, stay, true, 11 * kMin), "R35c 2: below again: debounce");
+        check(belowHoldStep(h, stay, true, 11 * kMin + 30 * kSec), "R35c 2: 30 s in a row: the clocks hold");
+        check(belowHoldStep(h, stay, true, 14 * kMin + 30 * kSec), "R35b 5: still held 3 min in");
+        check(!belowHoldStep(h, stay, false, 14 * kMin + 30 * kSec), "R35c 2: the member back (3 min of the budget used)");
+        check(!belowHoldStep(h, stay, true, 15 * kMin) && belowHoldStep(h, stay, true, 15 * kMin + 30 * kSec), "R35c 2: a new dip holds again");
+        check(belowHoldStep(h, stay, true, 17 * kMin + 20 * kSec), "R35c 2: ... while the budget lasts (4 min 50 s used)");
+        check(!belowHoldStep(h, stay, true, 17 * kMin + 31 * kSec), "R35c 2: 5 min in total per stay: no re-arm by the dip");
+        check(!belowHoldStep(h, stay, false, 18 * kMin) && !belowHoldStep(h, stay, true, 19 * kMin) && !belowHoldStep(h, stay, true, 25 * kMin),
+              "R35c 2: budget spent: later dips hold nothing this stay");
+        check(!belowHoldStep(h, stay + 1, true, 26 * kMin) && belowHoldStep(h, stay + 1, true, 26 * kMin + 30 * kSec), "R35c 2: a new stay: a new budget");
+    }
+
+    // ---- R35c 2: the hold freezes the clocks but keeps a finished escape ----
+    {
+        constexpr std::int64_t kMin = 60'000;
+        pullcap::ShortStall    sh;
+        pullcap::CompStall     comp;
+        partyready::LinkStall  link;
+        pullcap::BoundDry      dry;
+        // A full party with a healer: the link rule lifts after 4 min of linking packs only.
+        check(!partyready::linkStallStep(link, false, true, 10 * kMin), "R35c 2: link stall starts");
+        check(partyready::linkStallStep(link, false, true, 10 * kMin + partyready::kLinkLiftMs) && link.lifted, "R35c 2: the link rule lifts");
+        sh.notch      = true;
+        sh.liftTier   = 1;
+        sh.stuckSince = 5 * kMin;
+        comp.step     = 1;
+        comp.since    = 6 * kMin;
+        dry.since     = 7 * kMin;
+        // A member dies: below the stay's tier, the hold runs (debounced) -> freezeClocks.
+        BelowHold h;
+        belowHoldStep(h, 1, true, 20 * kMin);
+        check(belowHoldStep(h, 1, true, 20 * kMin + 30'000), "R35c 2: a member dead 30 s: the hold");
+        freezeClocks(sh, comp, link, dry);
+        check(link.lifted, "R35c 2: the link lift survives the member's death");
+        check(sh.notch && pullcap::shortLifted(sh) && comp.step == 1, "R35c 2: the step-up, the lift and the composition step survive");
+        check(sh.stuckSince == 0 && comp.since == 0 && dry.since == 0, "R35c 2: running clocks stop (start over after the hold)");
+        pullcap::BoundDry marked;
+        marked.dry   = true;
+        marked.since = 3 * kMin;
+        freezeClocks(sh, comp, link, marked);
+        check(marked.dry && marked.since == 3 * kMin, "R35c 2: a dry mark already set is kept");
+    }
+
+    // ---- R35c 1: a 5-present Full-picked party at a pack-only row moves ----
+    {
+        constexpr std::int64_t kMin = 60'000;
+        const auto picked  = fitFor(11, 6, kRealHealer, baseExp);
+        const RowPrey bats{ { { "Night_Bats_VD", 15, 17, true, 12 } } };
+        check(picked.tier == Tier::Full && preyFits(bats, picked), "R35c 1: the Full-picked party camps on packs");
+        const int  present = 5;
+        const bool below   = belowTier(tierOf(present, kRealHealer), picked.tier);
+        const bool noLift  = !linkLiftOk(present, kRealHealer);
+        check(below && noLift, "R35c 1: 5 here: below the stay's tier, and the link rule never lifts");
+        BelowHold          h;
+        pullcap::BoundDry  d;
+        bool               moved = false;
+        std::int64_t       movedAt = 0;
+        // Every 10 s for 20 min: nothing pullable, the packs refused (linkStuck), nothing released, nothing above the window.
+        for (std::int64_t t = kMin; t <= 21 * kMin && !moved; t += 10'000)
+        {
+            const bool held = belowHoldStep(h, 3, below, t);
+            if (held)
+            {
+                pullcap::ShortStall   sh;
+                pullcap::CompStall    comp;
+                partyready::LinkStall link;
+                freezeClocks(sh, comp, link, d); // as pull() does while held
+                continue;
+            }
+            const bool runs = dryClockRuns(true, held, false, false, noLift);
+            if (pullcap::boundDryStep(d, runs, false, true, t, dryAfterMs()))
+            {
+                moved   = true;
+                movedAt = t;
+            }
+        }
+        check(moved, "R35c 1: the party ends up moving (the spot goes dry)");
+        check(movedAt >= kMin + 30'000 + kBelowTierHoldMs + dryAfterMs(), "R35c 1: ... only after the hold (30 s + 5 min) and the 6-min clock");
+        check(!dryClockRuns(true, false, false, true, false), "R35c 1: a full party with a healer and no release: no dry clock (liveness moves it)");
+    }
+
+    // ---- R35c 3: camp pick by tier first ----
+    {
+        const auto    full = fitFor(11, 6, kRealHealer, baseExp);
+        const RowPrey centred{ { { "Hill_Lizard", 16, 17, false, 42 } } };
+        const RowPrey below{ { { "Low_Prey", 8, 12, false, 30 } } };
+        const int     sc = rankScore(&centred, full, 11, 10, 16);
+        const int     sb = rankScore(&below, full, 11, 8, 16);
+        check(rankTier(sc) == 0 && rankTier(sb) == 1 && rankTier(rankScore(nullptr, full, 11, 10, 16)) == 2, "R35c 3: tiers: camp window, pull window, unknown");
+        const RankKey busyCentred{ rankTier(sc), 2, sc, 1 };
+        const RankKey emptyBelow{ rankTier(sb), 0, sb, 0 };
+        check(rankBefore(busyCentred, emptyBelow) && !rankBefore(emptyBelow, busyCentred),
+              "R35c 3: a centred row beats a below-window row with fewer parties");
+        const RankKey quietCentred{ rankTier(sc), 0, sc + 4, 2 };
+        check(rankBefore(quietCentred, busyCentred), "R35c 3: inside a tier, fewer parties first");
     }
 
     // ---- item 6: one ranking scale ----

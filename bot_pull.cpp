@@ -176,7 +176,11 @@ struct Pull
     bool                                  boundSkipSaid{};  // "skips X: bounded after the lift" said since the last pull went out
     pullcap::BoundDry                     boundDry;         // only prey above the bound after a lift: the spot is dry (capSpotDry)
     bool                                  boundHere{};      // S415 R33: the bound applies here (pullcap::boundApplies; pull() refreshes it)
-    std::int64_t                          belowTierSince{}; // S415 R35b: ms fewer stood at camp than the stay's tier (preywin::belowTierHolds)
+    preywin::BelowHold                    belowHold;        // S415 R35b/c: fewer at camp than the stay's tier (preywin::belowHoldStep)
+    // S415 R35c: compCapOver for this Waiting look (set at its start, cleared at its end; pullLevels uses it for this zone/camp).
+    std::optional<std::optional<int>>     overLook;
+    xi::ZoneId                            overZone{};
+    position_t                            overCamp{};
     pullcap::TooFew                       tooFew;         // S415 R27: under kTooFewMin present at camp since (watchTooFew)
     // S415 R28 (A1, A6): set by the leader's watchTooFew, read by every too-few look.
     bool                                  leadWithPlayer{}; // the leader bot's withPlayer
@@ -1215,7 +1219,9 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     present         = seen.present;
     presentAvg      = seen.avg;
     // S415 R26: the composition cap's stall (Pull::compStall) steps it up, never past the short cap's window.
-    const auto rawOver  = compCapOver(PChar, zone, camp);
+    // S415 R35c: inside a Waiting look, the look's one compCapOver (Pull::overLook).
+    const bool cached   = pull->overLook && pull->overZone == zone && distance(pull->overCamp, camp) < 0.01f;
+    const auto rawOver  = cached ? *pull->overLook : compCapOver(PChar, zone, camp);
     const auto compOver = pullcap::compStallOver(rawOver, pull->compStall.step, present, pull->shortStall.notch);
     // S415 R32: a released window (the short step-up or lift, the composition escape) is bounded (pullcap::releaseBoundOver).
     // S415 R33: only where the bound applies (Pull::boundHere: a bot-only party on a table-camp stay) and until it gave up.
@@ -3335,6 +3341,11 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
 
             // Ready is judged for when this one would get to camp; with nothing to pull, on the party as it is.
             ShortSkip skipped;
+            // S415 R35c: one compCapOver per Waiting look: every pullLevels of this look (pickTarget's included) reuses it.
+            const auto lookOver = compCapOver(PChar, pull->zone, camp);
+            pull->overLook      = lookOver;
+            pull->overZone      = pull->zone;
+            pull->overCamp      = camp;
             PMob = pickTarget(PChar, *pull, tick, &skipped);
             if (skipped.mob != nullptr && !pull->shortSkipSaid)
             {
@@ -3360,30 +3371,30 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             // S415 R27 (PARTY_LOCAL_FIRST): too few at camp holds every pull (waitingOn). Meanwhile no cap's stall runs:
             // the short cap's step-up and lift, the composition escape and the link lift start over once enough are here.
             const bool tooFewAtCampNow = !pull->force && tooFewAtCamp(PChar, *pull, tick) >= 0;
-            // S415 R35b: one composition-cap look per Waiting look (the composition block, the link lift, the dry clock).
-            const auto lookOver = compCapOver(PChar, pull->zone, camp);
             // S415 R35b (PARTY_LOCAL_FIRST): fewer stand at camp than the tier the stay was picked for (a member dead, weak or
             // lagging): the present window is narrower than the camp's, and that is not the camp's fault. The stall clocks
             // and the dry clock hold (as for too few), the puller keeps taking what the present window allows, for at most
             // preywin::kBelowTierHoldMs; then the party counts as the party it is.
+            // S415 R35c: debounced (30 s below in a row) and budgeted (5 min in total per stay: preywin::belowHoldStep). The hold
+            // freezes the clocks but keeps every finished escape (preywin::freezeClocks); too few (R27) still resets them.
             bool belowHold = false;
-            if (partyLocalFirstOn() && !pull->force && !tooFewAtCampNow && pull->boundHere)
             {
-                const int  presentNow = pull->presentSeen.empty() ? 0 : pull->presentSeen.front().present; // pickTarget's smoothed look
-                const auto stayTier   = tableStayTier(PChar);
-                const bool below      = stayTier && preywin::belowTier(preywin::tierOf(presentNow, lookOver), static_cast<preywin::Tier>(*stayTier));
-                belowHold             = preywin::belowTierHolds(pull->belowTierSince, below, partyLocalMs(tick));
-            }
-            else
-            {
-                pull->belowTierSince = 0;
+                const auto stayTier = partyLocalFirstOn() && pull->boundHere ? tableStayTier(PChar) : std::nullopt;
+                const int  present  = pull->presentSeen.empty() ? 0 : pull->presentSeen.front().present; // pickTarget's smoothed look
+                const bool below    = stayTier && !pull->force && !tooFewAtCampNow &&
+                                   preywin::belowTier(preywin::tierOf(present, lookOver), static_cast<preywin::Tier>(stayTier->tier));
+                belowHold = preywin::belowHoldStep(pull->belowHold, stayTier ? stayTier->serial : pull->belowHold.stay, below, partyLocalMs(tick));
             }
             const bool tooFewNow = tooFewAtCampNow || belowHold;
-            if (tooFewNow)
+            if (tooFewAtCampNow)
             {
                 pull->shortStall = {};
                 pull->compStall  = {};
                 pull->linkStall  = {};
+            }
+            else if (belowHold)
+            {
+                preywin::freezeClocks(pull->shortStall, pull->compStall, pull->linkStall, pull->boundDry);
             }
             // S415 R35b: the levels after this look's escapes: set by the composition block, updated by the short cap's
             // step-up / lift below, reused by the short stall and the dry clock (one pullLevels per look when nothing fires).
@@ -3513,26 +3524,49 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 const auto& lvNow    = lvLook;
                 const bool  released = pull->shortStall.notch || pullcap::shortLifted(pull->shortStall) || pull->compStall.step > 0;
                 const bool  noLift   = !preywin::linkLiftOk(lvNow.present, lookOver);
-                const bool  liftedNow = pull->boundHere && !tooFewNow && released && preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped);
+                // S415 R35c: also a party the link rule never lifts for (noLift), fed by its refused linking packs, so a
+                // pack-only camp ends in a move (preywin::dryClockRuns). The below-tier hold freezes it (freezeClocks above:
+                // no step, a dry mark already set is kept).
+                const bool  liftedNow = preywin::dryClockRuns(pull->boundHere, tooFewNow, released,
+                                                              preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped), noLift);
                 const bool  linkStuck = skipped.linkMob != nullptr && noLift;
                 const auto  nowMs     = partyLocalMs(tick);
-                if (pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr, skipped.boundMob != nullptr || linkStuck, nowMs,
-                                          preywin::dryAfterMs()))
+                if (!belowHold && pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr, skipped.boundMob != nullptr || linkStuck, nowMs,
+                                                        preywin::dryAfterMs()))
                 {
-                    const auto lv = pullLevels(PChar, pull, camp);
-                    ShowInfoFmt("bots: {}'s party: nothing pullable up to lv{} after the lift ({} here, avg {}; only prey above it{}), the spot is dry",
-                                lead, pullcap::maxPullLevel(lv), lv.present, lv.presentAvg,
+                    // R35c: the line names the release that let the clock run.
+                    std::string why;
+                    const auto  add = [&](const char* what) { why += why.empty() ? what : std::string(", ") + what; };
+                    if (pullcap::shortLifted(pull->shortStall))
+                    {
+                        add("after the short cap's lift");
+                    }
+                    else if (pull->shortStall.notch)
+                    {
+                        add("after the step-up");
+                    }
+                    if (pull->compStall.step > 0)
+                    {
+                        add(pull->compStall.step >= 2 ? "after the composition escape (cap off)" : "after the composition escape (one level)");
+                    }
+                    if (noLift && !(released && preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped)))
+                    {
+                        add("the link rule never lifts here");
+                    }
+                    ShowInfoFmt("bots: {}'s party: nothing pullable up to lv{} {} ({} here, avg {}; only prey above it{}), the spot is dry", lead,
+                                pullcap::maxPullLevel(lvNow), why, lvNow.present, lvNow.presentAvg,
                                 linkStuck && skipped.boundMob == nullptr ? " or linking packs" : "");
                 }
                 // S415 R35: the give-up no longer takes the bound off (R33 widened to the pre-R32 window and Saphvi's party
                 // pulled a lv16 Sand_Hare): the window stays at the con top, and watchCampLevel drops the camp (capDryGaveUp).
-                if (pullcap::boundGiveUpStep(pull->boundDry, nowMs))
+                if (!belowHold && pullcap::boundGiveUpStep(pull->boundDry, nowMs)) // R35c: never while the below-tier hold runs
                 {
                     const auto lv = pullLevels(PChar, pull, camp);
                     ShowInfoFmt("bots: {}'s party: the spot stayed dry for 5 min with no move, drops the camp (window stays up to lv{}, {} here, avg {})",
                                 lead, pullcap::maxPullLevel(lv), lv.present, lv.presentAvg);
                 }
             }
+            pull->overLook.reset(); // S415 R35c: the look's compCapOver ends with it
             if (PMob == nullptr && pull->force)
             {
                 PMob = nearestAny(PChar, *pull);

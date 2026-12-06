@@ -4482,6 +4482,7 @@ struct TableStay
     std::map<uint32, timer::time_point> seen; // mob id, last time it was alive in the level window
     // S415 R35: the prey window this party camps on (partyPreyFit), set at the commit and on every watchCampLevel look.
     preywin::Fit                   fit{};
+    uint32                         serial{}; // S415 R35c: this stay's number (commitTable), the below-tier hold's budget key
 };
 
 std::map<uint32, TableStay> tableStays;
@@ -6195,19 +6196,13 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
     }
     why = preferPresentCamps(PLeader, cands, [](const Cand& cand) { return cand.pin.place.zone; });
 
-    std::ranges::stable_sort(cands, [](const Cand& a, const Cand& b)
-                             {
-                                 if (a.parties != b.parties)
-                                 {
-                                     return a.parties < b.parties;
-                                 }
-                                 if (a.grow != b.grow)
-                                 {
-                                     return a.grow < b.grow;
-                                 }
-                                 return a.travel < b.travel;
-                             });
-    const auto which = cands.size() >= 2 ? xirand::GetRandomNumber<std::size_t>(2) : 0;
+    // S415 R35c (PARTY_LOCAL_FIRST): the rankScore tier first (prey in the camp window, then only in the pull window, then
+    // unknown prey); inside it fewest other parties, the score, travel. The random top-2 stays inside the best tier. Off:
+    // as before (parties, grow, travel).
+    const bool tiered = partyLocalFirstOn();
+    const auto keyOf  = [&](const Cand& c) { return preywin::RankKey{ tiered ? preywin::rankTier(c.grow) : 0, c.parties, c.grow, c.travel }; };
+    std::ranges::stable_sort(cands, [&](const Cand& a, const Cand& b) { return preywin::rankBefore(keyOf(a), keyOf(b)); });
+    const auto which = cands.size() >= 2 && keyOf(cands[1]).tier == keyOf(cands[0]).tier ? xirand::GetRandomNumber<std::size_t>(2) : 0;
     // Every candidate's band contains the level. A remote row does not replace one that still covers.
     return cands[which].pin;
 }
@@ -6272,6 +6267,8 @@ auto commitTable(const uint32 leaderId, const TablePin& pin, CZone* PZone, const
     stay.spotId     = outcome == TableCommit::Claimed ? pin.spotId : 0;
     stay.fit        = partyPreyFit(PChar, level); // S415 R35
     noteSeen(stay, PZone, tick);
+    static uint32 stayCount = 0;
+    stay.serial     = ++stayCount; // S415 R35c
     tableStays[key] = std::move(stay);
     return pin.spotId;
 }
@@ -13173,8 +13170,8 @@ auto tableStayActive(const CCharEntity* PChar) -> bool
 }
 
 // S415 R35b: the tier this party's active table stay was picked for (stay.fit, the whole party: partyPreyFit), as an int
-// (preywin::Tier); nullopt: no active stay.
-auto tableStayTier(const CCharEntity* PChar) -> std::optional<int>
+// (preywin::Tier), and (R35c) the stay's serial; nullopt: no active stay.
+auto tableStayTier(const CCharEntity* PChar) -> std::optional<StayTier>
 {
     if (!campTableOn() || PChar == nullptr || PChar->PParty == nullptr)
     {
@@ -13190,7 +13187,7 @@ auto tableStayTier(const CCharEntity* PChar) -> std::optional<int>
     {
         return std::nullopt;
     }
-    return static_cast<int>(stay->second.fit.tier);
+    return StayTier{ static_cast<int>(stay->second.fit.tier), stay->second.serial };
 }
 
 auto campKeyForParty(const uint32 partyId) -> uint32

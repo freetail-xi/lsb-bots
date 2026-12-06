@@ -4264,8 +4264,14 @@ auto capDryGaveUp(const CCharEntity* PLeader) -> bool;
 auto partyPreyFit(const CCharEntity* PLeader, int level) -> preywin::Fit;
 // S415 R33: CAMP_TABLE on and this party (any member) has an active TableStay (bot_ai.cpp): where the bound applies.
 auto tableStayActive(const CCharEntity* PChar) -> bool;
-// S415 R35b: the prey tier (int of preywin::Tier) the party's active table stay was picked for; nullopt: none.
-auto tableStayTier(const CCharEntity* PChar) -> std::optional<int>;
+// S415 R35b: the prey tier (int of preywin::Tier) the party's active table stay was picked for, and (R35c) the stay's
+// serial (a new stay, a new below-tier hold budget); nullopt: none.
+struct StayTier
+{
+    int    tier{};
+    uint32 serial{};
+};
+auto tableStayTier(const CCharEntity* PChar) -> std::optional<StayTier>;
 // S415 R21: the mark is the asking party's own only (its leader's row, and the marks its own bots carry).
 // S415 R22: a carried mark counts only when the leader it was set under leads this party or is still a member.
 auto campUnsafeFor(const CCharEntity* PLeader, xi::ZoneId zone, int level, timer::time_point tick) -> std::int64_t;

@@ -17,6 +17,7 @@
 // - Con is the server's: /check grades the base exp (charutils::GetBaseExp) on the curve of
 //   scripts/globals/exp_difficulty_curve.lua (kConCurve below). The caller passes the exp function.
 
+#include "bot_party_ready.h"
 #include "bot_pull_cap.h"
 #include "bot_solo_pick.h"
 
@@ -359,7 +360,7 @@ inline auto dryAfterMs() -> std::int64_t
 // A member dead, weakened or lagging drops the present tier below the camp's (pick-time) tier, and the camp's prey sits
 // above the narrower window for a while. That must not feed the stall clocks or the dry clock (which would drop a good
 // camp): the party holds them, pulling what its present window allows, for at most kBelowTierHoldMs (a raise, a walk
-// back); after that it is the party it is and the clocks run as usual.
+// back); after that it is the party it is and the clocks run as usual. R35c: belowHoldStep (debounced, budget per stay).
 inline constexpr std::int64_t kBelowTierHoldMs = 5 * 60 * 1000;
 
 inline auto belowTier(const Tier present, const Tier picked) -> bool
@@ -367,19 +368,107 @@ inline auto belowTier(const Tier present, const Tier picked) -> bool
     return static_cast<int>(present) < static_cast<int>(picked);
 }
 
-// since: ms the present tier first fell below the pick-time tier (0: not below). True while the clocks hold.
-inline auto belowTierHolds(std::int64_t& since, const bool below, const std::int64_t now) -> bool
+// S415 R35c: the hold, debounced and budgeted per stay. Below must hold kBelowDebounceMs in a row before the hold starts
+// (a blink of the present count holds nothing); the hold is capped at kBelowTierHoldMs IN TOTAL per stay (stay: the
+// table stay's serial, a new stay starts a new budget), so dips do not re-arm it.
+inline constexpr std::int64_t kBelowDebounceMs = 30 * 1000;
+
+struct BelowHold
 {
+    std::uint32_t stay{};      // the stay this budget belongs to
+    std::int64_t  belowSince{}; // ms below began (0: not below)
+    std::int64_t  holdStart{};  // ms the current hold began (0: not holding)
+    std::int64_t  usedMs{};     // hold time spent this stay, closed holds
+};
+
+// True while the clocks hold.
+inline auto belowHoldStep(BelowHold& s, const std::uint32_t stay, const bool below, const std::int64_t now) -> bool
+{
+    if (stay != s.stay)
+    {
+        s      = BelowHold{};
+        s.stay = stay;
+    }
     if (!below)
     {
-        since = 0;
+        if (s.holdStart != 0)
+        {
+            s.usedMs += now - s.holdStart;
+        }
+        s.holdStart  = 0;
+        s.belowSince = 0;
         return false;
     }
-    if (since == 0)
+    if (s.belowSince == 0)
     {
-        since = std::max<std::int64_t>(now, 1);
+        s.belowSince = std::max<std::int64_t>(now, 1);
     }
-    return now - since < kBelowTierHoldMs;
+    if (now - s.belowSince < kBelowDebounceMs)
+    {
+        return false;
+    }
+    if (s.holdStart == 0)
+    {
+        s.holdStart = std::max<std::int64_t>(now, 1);
+    }
+    return s.usedMs + (now - s.holdStart) < kBelowTierHoldMs;
+}
+
+// S415 R35c: what the hold does to the clocks. Running timers stop (they start over after the hold, so a dip never
+// fires an escape); a finished escape is kept: the short cap's step-up and lift, the composition step reached, the
+// link lift, a dry mark already set.
+inline void freezeClocks(pullcap::ShortStall& sh, pullcap::CompStall& comp, partyready::LinkStall& link, pullcap::BoundDry& dry)
+{
+    sh.drySince   = 0;
+    sh.stuckSince = 0;
+    comp.since    = 0;
+    link.since    = 0;
+    if (!dry.dry)
+    {
+        dry.since = 0;
+    }
+}
+
+// S415 R35c: whether the dry clock runs this look. held: too few or the below-tier hold. Released (a step-up, lift or
+// composition escape) with no cap left in force; or a party the link rule may never lift for (noLift: short, or no healer
+// at camp): its refused linking packs feed the clock (the caller passes them as skipped), so a pack-only camp ends in
+// a move, not a stand-still.
+inline auto dryClockRuns(const bool boundHere, const bool held, const bool released, const bool exhausted, const bool noLift) -> bool
+{
+    return boundHere && !held && ((released && exhausted) || noLift);
+}
+
+// ---- S415 R35c: camp pick order ----
+// rankScore's tier: 0 prey in the camp window, 1 prey only in the pull window, 2 unknown prey. pickTableCamp picks from
+// the best non-empty tier only (fewest other parties, then score, then travel); its random top-2 stays inside that tier.
+inline auto rankTier(const int score) -> int
+{
+    return score >= kUnknownPrey ? 2 : score >= kOffWindow ? 1 : 0;
+}
+
+struct RankKey
+{
+    int tier{};
+    int parties{};
+    int grow{};
+    int travel{};
+};
+
+inline auto rankBefore(const RankKey& a, const RankKey& b) -> bool
+{
+    if (a.tier != b.tier)
+    {
+        return a.tier < b.tier;
+    }
+    if (a.parties != b.parties)
+    {
+        return a.parties < b.parties;
+    }
+    if (a.grow != b.grow)
+    {
+        return a.grow < b.grow;
+    }
+    return a.travel < b.travel;
 }
 
 } // namespace bots::preywin
