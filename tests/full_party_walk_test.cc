@@ -67,8 +67,9 @@ auto harman(const std::vector<bool>& here) -> std::vector<Member>
 
 // ---- walk replay ----
 // A leader walking to a camp `hops` away: crossings at the given minutes; head-outs of 10 min back to back (the
-// kReturnCap), judged at each cap. x grows 5 yalms a minute while `moving`. Returns the minute the camp was dropped (-1:
-// none) and the hops left then.
+// kReturnCap), judged at each cap. lineDist: moving = 500 yalms from the next line at each zone-in, 5 yalms a minute nearer
+// (never 0 when it does not cross); stalled = 40 yalms at every cap (the z2v0 stall point). Returns the minute the camp was
+// dropped (-1: none) and the hops left then.
 struct Replay
 {
     int dropAt{ -1 };
@@ -95,13 +96,22 @@ auto replay(const int startHops, const std::vector<int>& crossings, const bool m
         }
         return std::max(h, 0);
     };
+    const auto lastIn = [&](const int t)
+    {
+        int at = 0;
+        for (const int c : crossings)
+        {
+            at = c <= t ? c : at;
+        }
+        return at;
+    };
     const auto zoneOf = [&](const int hops) { return static_cast<std::uint16_t>(hops == 0 ? kCamp : 200 + hops); };
-    const auto xAt    = [&](const int t) { return moving ? static_cast<float>(t) * 5.0f : 0.0f; };
+    const auto lineAt = [&](const int t) { return moving ? std::max(1.0f, 500.0f - 5.0f * static_cast<float>(t - lastIn(t))) : 40.0f; };
     for (int start = 0; start < until; start += 10)
     {
         const auto walk = static_cast<std::int64_t>(start + 10) * kMin; // the head-out's returnUntil
         const int  h0   = hopsAt(start);
-        campreach::progressStart(p, kCamp, walk, zoneOf(h0), h0, static_cast<std::int64_t>(start) * kMin, xAt(start), 0.0f);
+        campreach::progressStart(p, kCamp, walk, zoneOf(h0), h0, static_cast<std::int64_t>(start) * kMin, lineAt(start));
         for (int t = start; t <= start + 10; ++t)
         {
             if (hopsAt(t) == 0)
@@ -117,7 +127,7 @@ auto replay(const int startHops, const std::vector<int>& crossings, const bool m
         bool       force = false;
         if (newJudge)
         {
-            const auto v = campreach::judgeWalk(p, kCamp, walk, zoneOf(h), h, hopSecs, xAt(cap), 0.0f, nowMs);
+            const auto v = campreach::judgeWalk(p, kCamp, walk, zoneOf(h), h, hopSecs, lineAt(cap), nowMs);
             fail         = v.kind == campreach::WalkKind::Strike;
             force        = v.drop;
         }
@@ -148,14 +158,20 @@ int main()
         const auto comp = compOf(harman({}));
         check(comp.healer && comp.healerTop == 10 && comp.meleeTank && comp.here == 6, "Harman: 6, RDM10 healer, WAR tank");
         check(healerCapOver(comp, false) == 1 && capWhy(comp, false) == CapWhy::LowHealer, "switch off: the R25 low-healer cap (avg+1) as before");
-        check(lowHealerFull(comp), "Harman: a Full party with a low healer");
+        check(lowHealerFull(comp, false) && !lowHealerFull(comp, true), "Harman: a Full party with a low healer (never for an exempt party)");
         const auto over = healerCapOver(comp, kNewRule);
         check(!over.has_value() && capWhy(comp, kNewRule) == CapWhy::None, "R38: Full with a low healer: no low-healer cap");
         const auto fit = fitFor(11, 6, over, exp);
         check(fit.tier == Tier::Full, "R38: tier logic agrees: a low healer at 6 is Full, not Mid");
         check(fit.win.lo == 16 && fit.win.hi == 17, "R38: Harman's camp window VT..IT = lv16-17");
         check(preyFits(kValkurm, fit) && fitScore(kValkurm, fit) >= 0, "R38: Harman picks Valkurm (lizards in the VT..IT window)");
-        check(fit.packsOk, "R38: Full counts packs (the lizards link)");
+        // R38b: partyPreyFit takes packs out for a low-healer Full party (the link rule stays on for it)
+        auto camp = fit;
+        if (kNewRule && lowHealerFull(comp, false))
+        {
+            camp.packsOk = false;
+        }
+        check(!camp.packsOk && preyFits(kValkurm, camp), "R38b: low-healer Full: packs not counted, single lizards still fit");
         // the old rule's skip, as the trace says it: "no prey in lv8-12 (floor 18)"-style window
         const auto old = fitFor(11, 6, healerCapOver(comp, false), exp);
         check(old.tier == Tier::Mid && old.live.lo == 8 && old.live.hi == 12 && !preyFits(kValkurm, old),
@@ -163,7 +179,13 @@ int main()
         // the pull side: conTopAt's tier with PULL_CLOCK_V2
         check(pullclock::fullFor(6, over, false) && pullclock::fullOpen(6, over, false, false), "R38: the pull's Full window opens (6 here)");
         check(conWindow(pullclock::tierWith(6, over, false), 11, exp).hi == 17, "R38: Full pulls up to IT lv17");
-        check(pullclock::linkFree(6, !over.has_value(), false), "R38: the link rule is off for the Full party (lizards link)");
+        check(!pullclock::linkFree(6, linkRealHealer(comp, over, false), false), "R38b: the link rule stays ON with a low healer (single lizards)");
+        // exempt parties (real player / farm): R37c unchanged: a low healer keeps the link rule on, a real one lifts it
+        check(!linkRealHealer(comp, std::nullopt, true), "R38b: exempt party with a low healer: link rule on (R37c)");
+        std::vector<Member> whm6 = harman({});
+        whm6[1] = { kWHM, 20, true };
+        check(linkRealHealer(compOf(whm6), std::nullopt, true) && linkRealHealer(compOf(whm6), std::nullopt, false),
+              "R38b: a real healer: link rule off (exempt or not)");
     }
     // ---- 1b. who is here: the exception needs 6 here with a healer here ----
     {
@@ -206,43 +228,56 @@ int main()
         const auto slowOld = replay(3, { 19, 39, 59 }, true, 20.0 * 60.0, false);
         check(slowOld.dropAt >= 0, "old judge: 20-min hops dropped");
     }
-    // ---- 2b. a stuck walk still drops ----
+    // ---- 2b. a stuck walk still drops (R38b: the second window after a strike is the 10-min floor) ----
     {
         const auto stuck = replay(2, {}, false, 15.0 * 60.0, true);
-        check(stuck.dropAt == 60 && stuck.strikes == 2, "stuck 2 hops out, not moving: strikes at 30 and 60 (window 24 min), dropped at 60");
-        const auto stuckNear = replay(1, {}, false, 15.0 * 60.0, true);
-        check(stuckNear.dropAt == 60, "stuck 1 hop out, not moving: dropped at 60");
+        check(stuck.dropAt == 40 && stuck.strikes == 2, "stuck 2 hops out: strike at 30 (window 24 min), second at 40: dropped at 40");
+        const auto z2v0 = replay(1, {}, false, 15.0 * 60.0, true);
+        check(z2v0.dropAt >= 20 && z2v0.dropAt <= 40, "z2v0-style stall (1 hop, back at the same stall point every cap): dropped within 20-40 min");
         const auto movingNear = replay(1, {}, true, 15.0 * 60.0, true);
-        check(movingNear.dropAt > 60 && movingNear.dropAt <= 90, "1 hop out, moving, never crossing: spared up to 60 min, dropped by 90");
+        check(movingNear.dropAt == 70, "1 hop out, nearer the line but never crossing: one more window (NearMoving once), dropped at 70");
         const auto movingFar = replay(3, {}, true, 15.0 * 60.0, true);
-        check(movingFar.dropAt == 60, "3 hops out, moving, no hop progress: not spared (dropped at 60)");
+        check(movingFar.dropAt == 40, "3 hops out, moving, no hop progress: not spared (dropped at 40)");
         const auto unknownHop = replay(2, {}, false, 0.0, true);
         check(unknownHop.dropAt == 20, "hop price unknown: 10-min window (as before: dropped at 20)");
         const auto capped = replay(2, {}, false, 60.0 * 60.0, true);
-        check(capped.dropAt == 60, "a 60-min priced hop: window capped at 30 min (dropped at 60)");
+        check(capped.dropAt == 40, "a 60-min priced hop: window capped at 30 min (strike at 30, dropped at 40)");
     }
-    // ---- 2c. the window function and verdict fields ----
+    // ---- 2c. the window function, verdicts, window reuse ----
     {
         check(campreach::walkWindowMs(0.0) == campreach::kWalkWindowMinMs, "window: unknown -> 10 min");
         check(campreach::walkWindowMs(5.0 * 60.0) == campreach::kWalkWindowMinMs, "window: 5-min hop -> 10 min floor");
         check(campreach::walkWindowMs(15.0 * 60.0) == 24 * kMin, "window: 15-min hop -> 24 min");
         check(campreach::walkWindowMs(25.0 * 60.0) == campreach::kWalkWindowMaxMs, "window: 25-min hop -> 30 min cap");
         campreach::Progress p;
-        campreach::progressStart(p, kCamp, 10 * kMin, 203, 3, 0, 0.0f, 0.0f);
-        const auto v = campreach::judgeWalk(p, kCamp, 10 * kMin, 203, 3, 15.0 * 60.0, 50.0f, 0.0f, 10 * kMin);
+        campreach::progressStart(p, kCamp, 10 * kMin, 203, 3, 0, 300.0f);
+        const auto v = campreach::judgeWalk(p, kCamp, 10 * kMin, 203, 3, 15.0 * 60.0, 250.0f, 10 * kMin);
         check(v.kind == campreach::WalkKind::InWindow && v.fromHops == 3 && v.toHops == 3 && v.walkedMs == 10 * kMin && v.windowMs == 24 * kMin,
               "verdict: in window, hop 3->3 in 10 min (window 24)");
+        check(v.oldStrike, "verdict: the R29 judge would have struck it (the line is said)");
         // standing between head-outs does not count
-        campreach::progressStart(p, kCamp, 40 * kMin, 203, 3, 30 * kMin, 50.0f, 0.0f);
-        const auto v2 = campreach::judgeWalk(p, kCamp, 40 * kMin, 203, 3, 15.0 * 60.0, 99.0f, 0.0f, 40 * kMin);
-        check(v2.kind == campreach::WalkKind::InWindow && v2.walkedMs == 20 * kMin, "a 20-min stand between head-outs is not walking time");
+        campreach::progressStart(p, kCamp, 40 * kMin, 203, 3, 30 * kMin, 250.0f);
+        const auto v2 = campreach::judgeWalk(p, kCamp, 40 * kMin, 202, 2, 15.0 * 60.0, 400.0f, 40 * kMin);
+        check(v2.kind == campreach::WalkKind::Progress && !v2.oldStrike && v2.walkedMs == 20 * kMin, "progress after 20 min walked (a 20-min stand not counted)");
+        // a head-out that starts farther out than the window's hops: a fresh window
+        campreach::progressStart(p, kCamp, 50 * kMin, 204, 4, 40 * kMin, 300.0f);
+        check(p.winHops == 4 && p.winWalkedMs == 0 && p.strikes == 0, "R38b: a head-out from farther out: new window");
+        // a strike, then a head-out 31 min later: the strike and window are stale
+        campreach::Progress q;
+        campreach::progressStart(q, kCamp, 10 * kMin, 202, 2, 0, 40.0f);
+        (void)campreach::judgeWalk(q, kCamp, 10 * kMin, 202, 2, 0.0, 40.0f, 10 * kMin);
+        check(q.strikes == 1, "a strike (10-min window, no progress)");
+        campreach::progressStart(q, kCamp, 51 * kMin, 202, 2, 41 * kMin, 40.0f);
+        check(q.strikes == 0 && q.winWalkedMs == 0, "R38b: 31 min with no cap toward this camp: strikes and window expire");
+        const auto v3 = campreach::judgeWalk(q, kCamp, 51 * kMin, 202, 2, 0.0, 40.0f, 51 * kMin);
+        check(v3.kind == campreach::WalkKind::Strike && !v3.drop, "R38b: a strike 41 min after the first is a first strike again (no forced drop)");
         // another camp resets the window
-        campreach::progressStart(p, 141, 50 * kMin, 203, 2, 40 * kMin, 0.0f, 0.0f);
+        campreach::progressStart(p, 141, 60 * kMin, 203, 2, 50 * kMin, 0.0f);
         check(p.winHops == 2 && p.winWalkedMs == 0 && p.strikes == 0, "another camp: a new window");
         // the old R29 judge keeps working (progressMade, its callers' tests)
-        campreach::Progress q;
-        campreach::progressStart(q, kCamp, 1, 203, 3);
-        check(campreach::progressMade(q, kCamp, 1, 202, 2), "R29 progressMade unchanged");
+        campreach::Progress r;
+        campreach::progressStart(r, kCamp, 1, 203, 3);
+        check(campreach::progressMade(r, kCamp, 1, 202, 2), "R29 progressMade unchanged");
     }
 
     std::cout << "\n" << gPassed << " passed, " << gFailed << " failed\n";

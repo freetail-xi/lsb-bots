@@ -104,12 +104,12 @@ int main()
         const auto three = bots::pullcap::pullLevels(10, 5, 10, true, 3, 10, false, false, healerCapTop(healerCapOver(c), 10, 10));
         check(bots::pullcap::maxPullLevel(three) == 10 && !three.healerCapped, "Mahvi: 3 here: the short cap (lv10) is the lower one");
         // S415 R38 (PULL_CLOCK_V2, fullOk): 5 is not Full: the cap stays.
-        check(healerCapOver(c, true) == 1 && !lowHealerFull(c), "R38: Mahvi (5): still capped with the Full exception on");
+        check(healerCapOver(c, true) == 1 && !lowHealerFull(c, false), "R38: Mahvi (5): still capped with the Full exception on");
         // a sixth member: Full with a low healer: no cap with the exception, the R25 cap without it.
         auto six = mahvi;
         six.push_back({ kWAR, 10 });
         const auto c6 = compOf(six);
-        check(lowHealerFull(c6) && !healerCapOver(c6, true).has_value() && capWhy(c6, true) == CapWhy::None, "R38: Mahvi + 1 (6): no low-healer cap");
+        check(lowHealerFull(c6, false) && !healerCapOver(c6, true).has_value() && capWhy(c6, true) == CapWhy::None, "R38: Mahvi + 1 (6): no low-healer cap");
         check(healerCapOver(c6) == 1, "R38: Mahvi + 1 (6), switch off: the R25 cap as before");
         // 6 in the party, 5 here (one away): the cap stays.
         six.back().healerHere = false;

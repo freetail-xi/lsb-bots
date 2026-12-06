@@ -1344,7 +1344,9 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     // ceiling is untouched). An exempt party's compCapOver is nullopt whatever its healers: read its composition (only then).
     if (v2 && !marks && present >= preywin::kFullParty)
     {
-        const bool realHealer = exempt ? !partycomp::healerCapOver(partyCompAt(PChar, zone, camp), true).has_value() : !rawOver.has_value();
+        // S415 R38b: a low healer (lowHealerFull) keeps the link rule ON: the R25 cap is lifted for the level window only;
+        // an RDM10 does not carry a linked VT+IT pair. Exempt parties: the R37c rule (healerCapOver without the R38 exception).
+        const bool realHealer = (exempt || !rawOver.has_value()) && partycomp::linkRealHealer(partyCompAt(PChar, zone, camp), rawOver, exempt);
         out.linkFree          = pullclock::linkFree(present, realHealer, marks);
     }
     return out;
@@ -3325,13 +3327,20 @@ auto partyPreyFit(const CCharEntity* PLeader, const int level) -> preywin::Fit
     // compCapOver's exemptions: a real player's party, a farm party (no composition cap). S415 R35b: their pull is never
     // raised past the camp band (conRaise false), so their camp window is cut at it too (fitFor's exempt).
     std::optional<int> over;
-    const bool         exempt = capExempt(PLeader);
+    const bool         exempt  = capExempt(PLeader);
+    const auto         comp    = partycomp::compOf(members);
     if (!exempt)
     {
         // S415 R38 (PULL_CLOCK_V2): a party of 6+ with a healer (any level) picks as Full, as it pulls with 6 at camp.
-        over = partycomp::healerCapOver(partycomp::compOf(members), pullClockV2On());
+        over = partycomp::healerCapOver(comp, pullClockV2On());
     }
-    return preywin::fitFor(level, static_cast<int>(members.size()), over, baseExpOf, exempt);
+    auto fit = preywin::fitFor(level, static_cast<int>(members.size()), over, baseExpOf, exempt);
+    // S415 R38b: with a low healer the link rule stays on at camp (pullLevels' linkFree), so linking packs are not its prey.
+    if (pullClockV2On() && partycomp::lowHealerFull(comp, exempt))
+    {
+        fit.packsOk = false;
+    }
+    return fit;
 }
 
 void clearCapDry(const CCharEntity* PLeader)
@@ -3877,9 +3886,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R38: the Full window opened over a low healer (no low-healer cap): once per stay.
                 if (full == 1 && !pull->lowFullSaid)
                 {
-                    if (const auto comp = partyCompAt(PChar, pull->zone, camp); partycomp::lowHealerFull(comp))
+                    pull->lowFullSaid = true; // R38b: evaluated once per stay
+                    if (const auto comp = partyCompAt(PChar, pull->zone, camp); partycomp::lowHealerFull(comp, exemptNow))
                     {
-                        pull->lowFullSaid = true;
                         const auto* PLead = leaderOfParty(PChar);
                         ShowInfoFmt("bots: {}'s party Full with a low healer: no low-healer cap (healer lv{})",
                                     PLead != nullptr ? PLead->getName() : PChar->getName(), comp.healerTop);

@@ -22854,8 +22854,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (prog.camp != camp || prog.walk != walkId)
             {
                 campreach::progressStart(prog, camp, walkId, static_cast<uint16>(PChar->getZone()),
-                                         recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar)), partyLocalMs(tick), PChar->loc.p.x,
-                                         PChar->loc.p.z);
+                                         recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar)), partyLocalMs(tick),
+                                         footLineDistance(PChar, bot.returnCamp->zone));
             }
         }
         // A wipe-return stops when a real player is in the party. A head-out they asked for, or a full party, keeps going.
@@ -22906,19 +22906,24 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     {
                         const double hopSecs = recruitFootHopSecs(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar));
                         const auto   v       = campreach::judgeWalk(prog, campNo, partyLocalMs(bot.returnUntil), zoneNow, hopsNow, hopSecs,
-                                                                    PChar->loc.p.x, PChar->loc.p.z, partyLocalMs(tick));
+                                                                    footLineDistance(PChar, bot.returnCamp->zone), partyLocalMs(tick));
+                        const auto   hopText = [](const int h) { return h < 0 ? std::string("?") : std::to_string(h); };
                         switch (v.kind)
                         {
                             case campreach::WalkKind::Progress:
                                 ShowInfoFmt("bots: {}'s party camp walk to {} ran out its 10 min with progress (hops {} -> {}, here {}): not counted",
-                                            PChar->getName(), campZoneText(PChar, bot.returnCamp->zone), v.fromHops, hopsNow,
+                                            PChar->getName(), campZoneText(PChar, bot.returnCamp->zone), hopText(v.fromHops), hopText(hopsNow),
                                             campZoneText(PChar, PChar->getZone()));
                                 break;
                             case campreach::WalkKind::InWindow:
                             case campreach::WalkKind::NearMoving:
-                                ShowInfoFmt("bots: {}'s party camp walk: hop {}->{} in {} min (window {} min{}): not counted", PChar->getName(), v.fromHops,
-                                            v.toHops, v.walkedMs / 60'000, v.windowMs / 60'000,
-                                            v.kind == campreach::WalkKind::NearMoving ? ", 1 hop out and moving" : "");
+                                // Said only when the R29 judge would have struck here (a strike the window avoided).
+                                if (v.oldStrike)
+                                {
+                                    ShowInfoFmt("bots: {}'s party camp walk: hop {}->{} in {} min (window {} min{}): not counted", PChar->getName(),
+                                                hopText(v.fromHops), hopText(v.toHops), v.walkedMs / 60'000, v.windowMs / 60'000,
+                                                v.kind == campreach::WalkKind::NearMoving ? ", 1 hop out and nearer the line" : "");
+                                }
                                 break;
                             case campreach::WalkKind::Strike:
                                 walkFailZone  = bot.returnCamp->zone;

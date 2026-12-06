@@ -118,9 +118,12 @@ enum class CapWhy : std::uint8_t
 // is not capped by a low healer. At lv10-12 every healer is "low", so the R25 cap held every full party off Valkurm's
 // lizards (the owner: a full party pulls VT..IT, lizards first). Healer safety is the R36 MP gate (70% for VT+ pulls)
 // and the R36 family / wipe marks now. 5 or fewer here: the cap as before. The no-healer cap is unchanged.
-inline auto lowHealerFull(const Comp& c) -> bool
+// S415 R38b: the exception lifts the LEVEL cap only: the link rule stays on for such a party (bot_pull.cpp pullLevels'
+// linkFree, partyPreyFit's packsOk): an RDM10 does not carry a linked VT+IT pair. exempt (a real player's party, a farm):
+// never (they have no composition cap; R37c's link rule for them is unchanged).
+inline auto lowHealerFull(const Comp& c, const bool exempt) -> bool
 {
-    return c.healer && c.here >= kFullParty && c.healerTop <= kLowHealerTop && c.meleeTank;
+    return !exempt && c.healer && c.here >= kFullParty && c.healerTop <= kLowHealerTop && c.meleeTank;
 }
 
 // Levels above the present average the party may pull (nullopt: no composition cap). fullOk (S415 R38, PULL_CLOCK_V2):
@@ -136,6 +139,18 @@ inline auto healerCapOver(const Comp& c, const bool fullOk = false) -> std::opti
         return 1;
     }
     return std::nullopt;
+}
+
+// S415 R38b: whether the healer at camp counts as a real one for the link rule (pullclock::linkFree). rawOver: the
+// party's compCapOver (with the R38 exception). Exempt: healerCapOver without the exception (R37c). Otherwise no cap AND
+// not a Full party over a low healer.
+inline auto linkRealHealer(const Comp& c, const std::optional<int> rawOver, const bool exempt) -> bool
+{
+    if (exempt)
+    {
+        return !healerCapOver(c, false).has_value();
+    }
+    return !rawOver.has_value() && !lowHealerFull(c, false);
 }
 
 inline auto capWhy(const Comp& c, const bool fullOk = false) -> CapWhy

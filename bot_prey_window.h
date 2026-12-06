@@ -11,6 +11,8 @@
 // - Tier (who is at camp): Full = 6+ present with a real healer: Very Tough .. Incredibly Tough (the owner: "a full pt
 //   should pull VT to IT"). Mid = 5 present with a real healer, or 6+ with only a low healer: Tough. Low = no healer,
 //   or 4 or fewer present: Even Match .. Tough. Every escape ends at the tier's top (conWindow().hi); none goes past it.
+//   S415 R38 (PULL_CLOCK_V2): 6+ with a low healer is Full too (bot_party_comp.h healerCapOver's fullOk gives nullopt),
+//   with the link rule kept on and packs not counted as camp prey (R38b: bot_pull.cpp pullLevels / partyPreyFit).
 // - Camp window: the tier's window cut at the party's own caps before any stall releases them (bot_pull_cap.h
 //   shortCapOver, bot_party_comp.h healerCapOver). A camp row is picked only when a family it lists, spawned in that
 //   zone, has levels inside it (preyFits). A party with fewer than six (or no healer) does not count linking packs.
@@ -87,7 +89,7 @@ enum class Tier : std::uint8_t
 
 // present: members (and trusts) at camp, or the party size when it picks a camp. compOver: bot_party_comp.h
 // healerCapOver (nullopt: a real healer, or an exempt party - a real player's, a farm; 0: no healer; 1: a low healer
-// with a melee tank).
+// with a melee tank). S415 R38 (PULL_CLOCK_V2): with 6+ here a low healer also gives nullopt, so such a party is Full.
 inline auto tierOf(const int present, const std::optional<int> compOver) -> Tier
 {
     if (compOver && *compOver == 0)

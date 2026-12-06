@@ -126,14 +126,17 @@ struct Progress
     std::vector<std::uint16_t> zones; // zones this camp's head-outs started or stopped in
     // S415 R38 (judgeWalk): the walk window, kept across this camp's head-outs. Hops left when it started (-1 unknown),
     // the walking time it has run (capped head-outs only: time stood between head-outs never counts), the strikes it gave
-    // since the last progress, and where the current head-out started (zone-in or 10 yalms off it = still moving).
+    // since the last progress. R38b: when the last strike and the last cap were (staleness, kAvoidMs), the distance to the
+    // next line toward the camp when the window started (-1 unknown: "moving" = it shrank), and whether the one
+    // NearMoving window was used.
     int                        winHops{-1};
     std::int64_t               winWalkedMs{};
     int                        strikes{};
     std::int64_t               walkStartMs{-1};
-    std::uint16_t              startZone{};
-    float                      startX{};
-    float                      startZ{};
+    std::int64_t               lastStrikeMs{-1};
+    std::int64_t               lastJudgeMs{-1};
+    float                      winLineDist{-1.0f};
+    bool                       nearUsed{};
 };
 
 inline auto progressSeen(const Progress& p, const std::uint16_t zone) -> bool
@@ -141,10 +144,27 @@ inline auto progressSeen(const Progress& p, const std::uint16_t zone) -> bool
     return std::find(p.zones.begin(), p.zones.end(), zone) != p.zones.end();
 }
 
+// S415 R38b: a new walk window from here (hops left, the distance to the next line); strikes kept unless `fresh`.
+inline void newWindow(Progress& p, const int hops, const float lineDist, const bool fresh)
+{
+    p.winHops     = hops;
+    p.winWalkedMs = 0;
+    p.winLineDist = lineDist;
+    p.nearUsed    = false;
+    if (fresh)
+    {
+        p.strikes      = 0;
+        p.lastStrikeMs = -1;
+    }
+}
+
 // Called on the head-out's ticks: the first tick of a new head-out records where it started.
-// S415 R38: now (ms) and the leader's x/z start the head-out's walking time and its "still moving" reference.
+// S415 R38: now (ms) starts the head-out's walking time. R38b: lineDist = the leader's distance to the next line toward
+// the camp (bot_route.cpp footLineDistance; -1 unknown). A fresh window (strikes forgotten) on another camp, a head-out
+// that starts farther out than the window's hops, or a window idle kAvoidMs (no cap judged toward this camp that long);
+// strikes alone are forgotten kAvoidMs after the last one.
 inline void progressStart(Progress& p, const std::uint16_t camp, const std::int64_t walk, const std::uint16_t zone, const int hops,
-                          const std::int64_t now = -1, const float x = 0.0f, const float z = 0.0f)
+                          const std::int64_t now = -1, const float lineDist = -1.0f)
 {
     if (p.camp == camp && p.walk == walk)
     {
@@ -153,21 +173,26 @@ inline void progressStart(Progress& p, const std::uint16_t camp, const std::int6
     if (p.camp != camp)
     {
         p.zones.clear();
-        p.winHops     = hops;
-        p.winWalkedMs = 0;
-        p.strikes     = 0;
+        newWindow(p, hops, lineDist, true);
+        p.lastJudgeMs = -1;
     }
-    else if (p.winHops < 0 && hops >= 0 && p.winWalkedMs == 0)
+    else if (now >= 0 && p.lastJudgeMs >= 0 && now - p.lastJudgeMs > kAvoidMs)
     {
-        p.winHops = hops;
+        newWindow(p, hops, lineDist, true);
+    }
+    else if (hops >= 0 && (p.winHops < 0 || hops > p.winHops))
+    {
+        newWindow(p, hops, lineDist, true);
+    }
+    if (now >= 0 && p.lastStrikeMs >= 0 && now - p.lastStrikeMs > kAvoidMs)
+    {
+        p.strikes      = 0;
+        p.lastStrikeMs = -1;
     }
     p.walkStartMs = now;
-    p.startZone   = zone;
-    p.startX      = x;
-    p.startZ      = z;
-    p.camp     = camp;
-    p.walk     = walk;
-    p.fromHops = hops;
+    p.camp        = camp;
+    p.walk        = walk;
+    p.fromHops    = hops;
     if (!progressSeen(p, zone))
     {
         p.zones.push_back(zone);
@@ -203,14 +228,16 @@ inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64
 // two of them dropped camps one hop short. A walk now strikes only when it made NO hop progress (hops to camp not
 // reduced; hops unknown: no new zone) over a window of max(10 min, 1.6 x the planner's priced time for the current hop),
 // at most 30 min, of walking time (capped head-outs added up; standing between head-outs does not count). Progress resets
-// the window and the strikes. Within 1 hop of the camp and still moving (zoned, or 10+ yalms from where the head-out
-// started) it does not strike, up to kNearMovingMaxMs of walking with no progress and only before its first strike (a
-// truly stuck walk still drops: a moving one 1 hop out by kNearMovingMaxMs + one window).
-// kFailsToAvoid strikes since the last progress drop the camp (Strike's `drop`; the caller forces the avoid).
+// the window and the strikes.
+// R38b:
+// - NearMoving: the window ran out within 1 hop of the camp while the leader got nearer the next line toward the camp
+//   than it was when the window started (by kMovedYalms; bouncing between zones or back to the same stall point is not
+//   moving): one more window, once. Then it strikes as any other walk.
+// - After a strike the next window is kWalkWindowMinMs: the first strike already proved a whole window with no progress.
+// - The second strike within kAvoidMs of the first forces the drop (`drop`); older strikes are forgotten (progressStart).
 inline constexpr std::int64_t kWalkWindowMinMs = 10 * 60 * 1000;
 inline constexpr std::int64_t kWalkWindowMaxMs = 30 * 60 * 1000;
 inline constexpr int          kWalkWindowTenths = 16; // 1.6 x the hop's priced time
-inline constexpr std::int64_t kNearMovingMaxMs = 2 * kWalkWindowMaxMs;
 inline constexpr float        kMovedYalms      = 10.0f;
 
 // hopSecs: the planner's priced seconds for the hop from where the leader stands (<= 0: unknown -> the 10-min floor).
@@ -228,7 +255,7 @@ enum class WalkKind : std::uint8_t
 {
     Progress,   // hops reduced (or a new zone): not counted, window reset
     InWindow,   // no progress yet, the window has not run out: not counted
-    NearMoving, // within 1 hop and still moving: not counted
+    NearMoving, // within 1 hop, nearer the next line: one more window, not counted
     Strike,     // counted (noteCampWalkFail)
 };
 
@@ -239,18 +266,20 @@ struct WalkVerdict
     int          toHops{-1};
     std::int64_t walkedMs{};   // walking time in the window at this cap
     std::int64_t windowMs{};
-    bool         drop{};       // Strike: kFailsToAvoid strikes since the last progress
+    bool         drop{};       // Strike: the second strike within kAvoidMs
+    bool         oldStrike{};  // the R29 judge (progress over this head-out alone) would have counted it
 };
 
-// A capped head-out toward `camp` in `zone` with `hops` left, standing at x/z at `now`.
+// A capped head-out toward `camp` in `zone` with `hops` left, `lineDist` from the next line toward the camp, at `now`.
 inline auto judgeWalk(Progress& p, const std::uint16_t camp, const std::int64_t walk, const std::uint16_t zone, const int hops, const double hopSecs,
-                      const float x, const float z, const std::int64_t now) -> WalkVerdict
+                      const float lineDist, const std::int64_t now) -> WalkVerdict
 {
     WalkVerdict v;
     v.toHops   = hops;
     v.windowMs = walkWindowMs(hopSecs);
     if (p.camp != camp || p.walk != walk)
     {
+        v.oldStrike = true;
         return v; // a head-out whose start was not seen counts as before
     }
     if (p.walkStartMs >= 0 && now > p.walkStartMs)
@@ -258,50 +287,50 @@ inline auto judgeWalk(Progress& p, const std::uint16_t camp, const std::int64_t 
         p.winWalkedMs += now - p.walkStartMs;
     }
     p.walkStartMs = -1;
+    p.lastJudgeMs = now;
     v.fromHops    = p.winHops;
     v.walkedMs    = p.winWalkedMs;
-    bool made     = false;
-    if (hops >= 0 && p.winHops >= 0)
-    {
-        made = hops < p.winHops;
-    }
-    else
-    {
-        made = !progressSeen(p, zone);
-    }
-    if (!progressSeen(p, zone))
+    const bool seen = progressSeen(p, zone);
+    v.oldStrike     = !(hops >= 0 && p.fromHops >= 0 ? hops < p.fromHops : !seen);
+    const bool made = hops >= 0 && p.winHops >= 0 ? hops < p.winHops : !seen;
+    if (!seen)
     {
         p.zones.push_back(zone);
     }
     if (made)
     {
-        p.winHops     = hops;
-        p.winWalkedMs = 0;
-        p.strikes     = 0;
-        v.kind        = WalkKind::Progress;
+        newWindow(p, hops, lineDist, true);
+        v.kind = WalkKind::Progress;
         return v;
     }
     if (p.winHops < 0 && hops >= 0)
     {
         p.winHops = hops;
     }
-    if (p.winWalkedMs < v.windowMs)
+    const auto window = p.strikes > 0 ? kWalkWindowMinMs : v.windowMs;
+    v.windowMs        = window;
+    if (p.winWalkedMs < window)
     {
         v.kind = WalkKind::InWindow;
         return v;
     }
-    const float dx    = x - p.startX;
-    const float dz    = z - p.startZ;
-    const bool  moved = zone != p.startZone || dx * dx + dz * dz >= kMovedYalms * kMovedYalms;
-    if (hops >= 0 && hops <= 1 && moved && p.strikes == 0 && p.winWalkedMs < kNearMovingMaxMs)
+    const bool nearer = lineDist >= 0.0f && p.winLineDist >= 0.0f && lineDist <= p.winLineDist - kMovedYalms;
+    if (hops >= 0 && hops <= 1 && nearer && !p.nearUsed && p.strikes == 0)
     {
-        v.kind = WalkKind::NearMoving;
+        p.nearUsed    = true;
+        p.winWalkedMs = 0; // one more window
+        p.winLineDist = lineDist;
+        v.kind        = WalkKind::NearMoving;
         return v;
     }
-    ++p.strikes;
-    p.winWalkedMs = 0; // the next strike needs a whole window more
-    v.kind        = WalkKind::Strike;
-    v.drop        = p.strikes >= kFailsToAvoid;
+    const bool recent = p.lastStrikeMs >= 0 && now - p.lastStrikeMs <= kAvoidMs;
+    p.strikes         = recent ? p.strikes + 1 : 1;
+    p.lastStrikeMs    = now;
+    const bool used   = p.nearUsed;
+    newWindow(p, hops, lineDist, false);
+    p.nearUsed = used; // no second NearMoving before progress
+    v.kind     = WalkKind::Strike;
+    v.drop     = p.strikes >= kFailsToAvoid;
     return v;
 }
 
