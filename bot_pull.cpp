@@ -3725,12 +3725,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     resetStay(*pull); // S415 R37d: the trip's stop became a camp: a new stay
                 }
                 pull->clockKind = kind;
-                // R37d audit: a due Spot/Drop clock starts no new pull, so the stage stays Waiting until watchCampLevel /
-                // watchPullClock act on it (they check once a minute and never while a pull is out).
-                if ((kind == pullclock::MoveKind::Spot || kind == pullclock::MoveKind::Drop) && pullclock::dueOf(pull->campClock) != pullclock::Due::None)
-                {
-                    return false;
-                }
+                // Known limit (R37d audit): at a contested camp where pulls keep leaving and failing, the once-a-minute move
+                // check may land inside Outbound legs and act late. Holding new pulls instead (tried) stalled kneels and
+                // stopped the clock short of its give-up, so it is not done.
             }
             PMob = pickTarget(PChar, *pull, tick, &skipped);
             if (skipped.mob != nullptr && !pull->shortSkipSaid)
@@ -3956,7 +3953,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R37c: with the switch on such a look is OnlyUnsafe, not a rest (pullclock::holdReason): a bot healer
                 // that never reaches the floor must not pause the clock forever.
                 // R37d: only that healer's MP hold (the ready check's "ready:mp:<name>" key) counts, not other rests.
-                if (v2 && !tooFewNow && PLowHealer != nullptr && lowHealer < partyready::kHardHealerFloorMPP && (capSoftOnly ? capNone : hardLook))
+                if (v2 && !tooFewNow && PLowHealer != nullptr && lowHealer < partyready::kHardHealerFloorMPP && (capSoftOnly ? capNone : hardLook) &&
+                    !(PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty))) // R37d audit: the hard floor applies (not a real-player party)
                 {
                     barredKey = fmt::format("ready:mp:{}", memberName(PLowHealer));
                 }
