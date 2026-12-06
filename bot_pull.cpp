@@ -176,6 +176,7 @@ struct Pull
     // S415 R32 (PARTY_LOCAL_FIRST): the bound on a released window (pullcap::releaseBoundOver).
     bool                                  boundSkipSaid{};  // "skips X: bounded after the lift" said since the last pull went out
     pullcap::BoundDry                     boundDry;         // only prey above the bound after a lift: the spot is dry (capSpotDry)
+    preywin::CapStuck                     capStuck;         // S415 R36c: the capped pass's hard target barred since (cleared when a pull leaves)
     bool                                  boundHere{};      // S415 R33: the bound applies here (pullcap::boundApplies; pull() refreshes it)
     preywin::BelowHold                    belowHold;        // S415 R35b/c: fewer at camp than the stay's tier (preywin::belowHoldStep)
     // S415 R35c: compCapOver for this Waiting look (set at its start, cleared at its end; pullLevels uses it for this zone/camp).
@@ -660,14 +661,20 @@ auto tooFewAtCamp(const CCharEntity* PChar, Pull& pull, timer::time_point tick) 
 
 // S415 R36b (PARTY_LOCAL_FIRST): the lowest MP% of the party's healers alive in the camp zone (the ready check's
 // healers: castsCure, with an MP pool); 100 with none. The capped ready pass's hard-floor test (capPassSoftOnly).
+// S415 R36c: healers that can rest only: pool bots. Trusts and real players are left out, and a party with a real
+// player gets 100 (exempt, as rangeHolds / R26).
 auto lowestHealerMPP(CCharEntity* PChar, const Pull& pull) -> int
 {
+    if (PChar->PParty == nullptr || partyHasRealPlayer(PChar->PParty))
+    {
+        return 100;
+    }
     auto* PHealer = partyHealer(PChar);
     int   lowest  = 100;
     for (auto* PMember : withTrusts(PChar))
     {
-        if (PMember == nullptr || PMember->isDead() || PMember->loc.zone == nullptr || PMember->getZone() != pull.zone || PMember->GetMaxMP() == 0 ||
-            !castsCure(PMember, PHealer))
+        if (PMember == nullptr || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id) || PMember->isDead() || PMember->loc.zone == nullptr ||
+            PMember->getZone() != pull.zone || PMember->GetMaxMP() == 0 || !castsCure(PMember, PHealer))
         {
             continue;
         }
@@ -3548,7 +3555,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             const bool tooFewNow = tooFewAtCampNow || belowHold;
             // S415 R36b (PARTY_LOCAL_FIRST): marked-family prey is all that is in the window: no stall widens it (frozen),
             // the dry clock runs instead (familyDry, below), also while the party is held.
-            const bool familyOnly = partyLocalFirstOn() && !pull->force && preywin::familyOnly(PMob != nullptr, skipped.familyMob != nullptr);
+            // R36c: also on the zone-wide mark alone (skipped.familyMarks, familyDry's key): marked mobs out of reach hold too.
+            const bool familyOnly = partyLocalFirstOn() && !pull->force &&
+                                    preywin::familyOnly(PMob != nullptr, skipped.familyMob != nullptr, skipped.familyMarks);
             const bool familyDry  = partyLocalFirstOn() &&
                                    preywin::familyDryRuns(pull->boundHere, pull->force, PMob != nullptr, skipped.familyMob != nullptr, skipped.familyMarks);
             if (tooFewAtCampNow)
@@ -3667,6 +3676,40 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     PMob             = pickTarget(PChar, *pull, tick);
                 }
             }
+            // S415 R36c (PARTY_LOCAL_FIRST): the capped pass's soft re-pick, decided in the look (overLook still cached).
+            // A capped ready pass never waives the hard floor for a bot healer (capPassSoftOnly): only a Tough-or-easier
+            // target. With nothing easier up the hard target is barred: not pullable for the dry clock, which a table camp
+            // then runs (the barred target is its skip); kept barred over the off-pass ticks (CapStuck) until a pull leaves.
+            // A non-table camp gives the rule up after dryAfterMs + kBoundGiveUpMs (capStuckStep).
+            bool capSoftOnly = false; // this look re-picked soft (the pull keeps the healer-dry abort on)
+            bool capBarred   = false; // the hard target is not pullable for the dry clock
+            bool capNone     = false; // the capped pass found nothing easier: no pull this look
+            if (partyLocalFirstOn() && !pull->force && PMob != nullptr)
+            {
+                const bool hardLook = hardPull(PChar, lvLook, PMob);
+                if (partyready::capPassSoftOnly(pull->readyCapped && !pull->capStuck.gaveUp, hardLook, lowestHealerMPP(PChar, *pull)))
+                {
+                    capSoftOnly = true;
+                    auto* PSoft = pickTarget(PChar, *pull, tick, nullptr, true);
+                    capBarred   = PSoft == nullptr;
+                    capNone     = capBarred;
+                    if (PSoft != nullptr)
+                    {
+                        PMob = PSoft;
+                    }
+                }
+                else
+                {
+                    capBarred = preywin::capHardBarred(pull->capStuck, hardLook);
+                }
+                if (preywin::capStuckStep(pull->capStuck, capBarred, pull->boundHere, partyLocalMs(tick)))
+                {
+                    const auto* PLead = leaderOfParty(PChar);
+                    ShowInfoFmt("bots: {}'s party: only a Very Tough or harder target with a healer under {}% after the ready cap for {} min and no "
+                                "move here: the capped pass may take it (healer-dry abort on)",
+                                PLead != nullptr ? PLead->getName() : PChar->getName(), partyready::kHardHealerFloorMPP, preywin::capStuckGiveUpMs() / 60'000);
+                }
+            }
             // S415 R32 (PARTY_LOCAL_FIRST): the released window is bounded (pullcap::releaseBoundOver). The nearest mob only
             // the bound refused, once per pull; after a lift (short cap lifted, or the composition escape at step 2) with
             // only such prey for kBoundDryMs, the spot is dry: watchCampLevel moves the party (capSpotDry).
@@ -3698,13 +3741,15 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // pack-only camp ends in a move (preywin::dryClockRuns). The below-tier hold freezes it (freezeClocks above:
                 // no step, a dry mark already set is kept).
                 // S415 R36b: or marked-family prey is all that is in the window (familyDry; runs while held too).
-                const bool  liftedNow = familyDry || preywin::dryClockRuns(pull->boundHere, tooFewNow, released,
-                                                                           preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped), noLift);
+                // S415 R36c: or the capped pass's hard target is barred (capBarred: not pullable, and the skip).
+                const bool  liftedNow = familyDry || (pull->boundHere && capBarred) ||
+                                       preywin::dryClockRuns(pull->boundHere, tooFewNow, released, preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped),
+                                                             noLift);
                 const bool  linkStuck = skipped.linkMob != nullptr && noLift;
                 const auto  nowMs     = partyLocalMs(tick);
                 if ((!belowHold || familyDry) &&
-                    pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr, skipped.boundMob != nullptr || linkStuck || skipped.familyMob != nullptr,
-                                          nowMs, preywin::dryAfterMs()))
+                    pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr && !capBarred,
+                                          skipped.boundMob != nullptr || linkStuck || skipped.familyMob != nullptr || capBarred, nowMs, preywin::dryAfterMs()))
                 {
                     // R35c: the line names the release that let the clock run.
                     std::string why;
@@ -3729,6 +3774,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     {
                         add("a family unsafe for this party is all that is in the window"); // S415 R36b
                     }
+                    if (capBarred)
+                    {
+                        add("only a Very Tough or harder target with the healer under the hard floor"); // S415 R36c
+                    }
                     ShowInfoFmt("bots: {}'s party: nothing pullable up to lv{} {} ({} here, avg {}; only prey above it{}), the spot is dry", lead,
                                 pullcap::maxPullLevel(lvNow), why, lvNow.present, lvNow.presentAvg,
                                 linkStuck && skipped.boundMob == nullptr ? " or linking packs" : "");
@@ -3744,6 +3793,13 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 }
             }
             pull->overLook.reset(); // S415 R35c: the look's compCapOver ends with it
+            if (capNone)
+            {
+                // S415 R36c: the capped pass found nothing easier: no pull. Off the pass the ready check runs as usual (its
+                // HealerMP hold at the hard floor kneels the party), and a healer back at 70% lets the hard pull go.
+                waitSay("ready:hardmp", "Healer's MP is too low for that one, and nothing easier is up.");
+                return false;
+            }
             if (PMob == nullptr && pull->force)
             {
                 PMob = nearestAny(PChar, *pull);
@@ -3794,7 +3850,6 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 ShowInfoFmt("bots: {}'s party has nothing to pull: {}", PNamed != nullptr ? PNamed->getName() : PChar->getName(), noTargetReason(PChar, camp));
             }
 
-            bool capSoftOnly = false; // S415 R36b: this pull is the capped pass's soft pull (the healer-dry abort stays on)
             if (!pull->force)
             {
                 const float trip = PMob != nullptr ? tripSeconds(PChar, *pull, PMob) * pull->pace : 0.0f;
@@ -3807,23 +3862,11 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     waitSay(key, line);
                     return false;
                 }
-                // S415 R36b (PARTY_LOCAL_FIRST): a capped ready pass never waives the hard floor. A healer under
-                // kHardHealerFloorMPP after the cap: only a Tough-or-easier target this pull, with the healer-dry abort on.
-                if (partyready::capPassSoftOnly(pull->readyCapped, hard, lowestHealerMPP(PChar, *pull)))
+                // S415 R36c: the soft re-pick is the look's (above). The cap that ran out inside this waitingOn, or a target
+                // re-picked after the look (a dropped restriction), is judged at the next look: no hard pull goes now.
+                if (partyready::capPassSoftOnly(pull->readyCapped && !pull->capStuck.gaveUp, hard, lowestHealerMPP(PChar, *pull)))
                 {
-                    capSoftOnly = true;
-                    PMob        = pickTarget(PChar, *pull, tick, nullptr, true);
-                    if (PMob == nullptr)
-                    {
-                        waitSay("ready:hardmp", "Healer's MP is too low for that one, and nothing easier is up.");
-                        return false;
-                    }
-                    const float softTrip = tripSeconds(PChar, *pull, PMob) * pull->pace;
-                    if (const auto [key, line] = waitingOn(PChar, *pull, softTrip, tick); !key.empty())
-                    {
-                        waitSay(key, line);
-                        return false;
-                    }
+                    return false;
                 }
             }
             if (PMob == nullptr)
@@ -3857,7 +3900,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             {
                 noteIdlePull(PIdleLead->id, tick);
             }
-            pull->afterCap      = pull->readyCapped && !capSoftOnly; // S415 R24: the healer-dry abort leaves this one alone (R36b: not a soft pass)
+            // S415 R24: the healer-dry abort leaves this one alone. R36b: not a soft pass. R36c: nor a hard pull the no-waive
+            // rule gave up on (capStuck.gaveUp).
+            pull->afterCap      = pull->readyCapped && !capSoftOnly && !pull->capStuck.gaveUp;
+            pull->capStuck      = {}; // S415 R36c: a pull left
             pull->readyCapped   = false;
             pull->readyKneel    = false;
             pull->readySinceMs  = 0;

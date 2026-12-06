@@ -436,9 +436,11 @@ inline void freezeClocks(pullcap::ShortStall& sh, pullcap::CompStall& comp, part
 // clocks restart, a finished escape is kept). The dry clock runs instead (familyDryRuns, R35's 6 min) so watchCampLevel
 // moves the party, and it runs while the party is held (too few, below tier): deaths from aggro at the camp it is about to
 // leave must not keep it there.
-inline auto familyOnly(const bool pullable, const bool familySkipped) -> bool
+// S415 R36c: familyMarks (the zone-wide mark, familyDryRuns' key) holds the stalls too: marked mobs roaming out of
+// reach must not let the step-up / lift widen the window while the mark lasts.
+inline auto familyOnly(const bool pullable, const bool familySkipped, const bool familyMarks) -> bool
 {
-    return !pullable && familySkipped;
+    return !pullable && (familySkipped || familyMarks);
 }
 
 inline void freezeStalls(pullcap::ShortStall& sh, pullcap::CompStall& comp, partyready::LinkStall& link)
@@ -454,6 +456,52 @@ inline void freezeStalls(pullcap::ShortStall& sh, pullcap::CompStall& comp, part
 inline auto familyDryRuns(const bool boundHere, const bool force, const bool pullable, const bool familySkipped, const bool familyMarks) -> bool
 {
     return boundHere && !force && !pullable && (familySkipped || familyMarks);
+}
+
+// ---- S415 R36c: the capped pass's barred hard target ----
+// The capped ready pass may take only a Tough-or-easier target while a bot healer is under the hard floor
+// (partyready::capPassSoftOnly). When nothing easier is up the hard target is barred, and it must not count as pullable
+// for the dry clock (else the party sits on it forever). CapStuck: since the first barred look (0: not barred); kept
+// across the off-pass ticks (the ready check's HealerMP hold) and cleared only when a pull leaves. A table camp moves
+// through the dry clock (the barred target is its skip). A non-table camp (farm, ordered, no table stay) has no mover:
+// after dryAfterMs + kBoundGiveUpMs barred the no-waive rule gives up there (gaveUp: the capped pass may take the hard
+// target as before R36b, with the healer-dry abort on) until a pull leaves.
+struct CapStuck
+{
+    std::int64_t since{};
+    bool         gaveUp{};
+};
+
+inline auto capStuckGiveUpMs() -> std::int64_t
+{
+    return dryAfterMs() + pullcap::kBoundGiveUpMs;
+}
+
+// hard: the look's target checks Very Tough or harder. True: barred (not pullable for the dry clock).
+inline auto capHardBarred(const CapStuck& s, const bool hard) -> bool
+{
+    return hard && s.since != 0 && !s.gaveUp;
+}
+
+// barred: this look's hard target is barred (the soft pass found nothing, or capHardBarred). True once, when a
+// non-table camp gives the rule up.
+inline auto capStuckStep(CapStuck& s, const bool barred, const bool tableCamp, const std::int64_t now) -> bool
+{
+    if (!barred || s.gaveUp)
+    {
+        return false;
+    }
+    if (s.since == 0)
+    {
+        s.since = now;
+        return false;
+    }
+    if (tableCamp || now - s.since < capStuckGiveUpMs())
+    {
+        return false;
+    }
+    s.gaveUp = true;
+    return true;
 }
 
 // S415 R35c: whether the dry clock runs this look. held: too few or the below-tier hold. Released (a step-up, lift or

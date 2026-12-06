@@ -11,6 +11,7 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace
@@ -182,9 +183,10 @@ void r36b()
     check(!partyready::rangeHolds(false, false, false, false), "non-healer: no range hold");
 
     // Items 2+3: marked-family prey is all that is in the window.
-    check(preywin::familyOnly(false, true), "nothing pullable, a marked-family mob refused: family only");
-    check(!preywin::familyOnly(true, true), "something pullable: not family only");
-    check(!preywin::familyOnly(false, false), "nothing pullable, no family refusal: not family only");
+    check(preywin::familyOnly(false, true, true), "nothing pullable, a marked-family mob refused: family only");
+    check(!preywin::familyOnly(true, true, true), "something pullable: not family only");
+    check(!preywin::familyOnly(false, false, false), "nothing pullable, no mark: not family only");
+    check(preywin::familyOnly(false, false, true), "R36c: nothing pullable, mark here, marked mobs out of reach: held");
     {
         pullcap::ShortStall    sh;
         pullcap::CompStall     comp;
@@ -226,6 +228,102 @@ void r36b()
     check(pullcap::wipeMarkLevel(10, 12) == 12 && pullcap::wipeMarkLevel(13, 12) == 13, "spread wipe mark level: max(party avg, camp avg)");
 }
 
+// S415 R36c: the capped pass's barred hard target (one party, 10 s looks). The ready check holds the bot healer at 50%
+// (HealerMP at the 70% floor) for its 5-min cap, then a 60 s capped pass, then holds again. Only VT+ prey is up.
+// Returns ms until the party moves (table: the dry give-up drops the camp) or the rule gives up (non-table); -1: never.
+auto capStuckRun(const bool table, const bool fixed) -> std::int64_t
+{
+    preywin::CapStuck stuck;
+    pullcap::BoundDry dry;
+    std::int64_t      holdSince = 0;
+    std::string       holdKey;
+    bool              capped    = false;
+    std::int64_t      cappedAt  = 0;
+    for (std::int64_t now = kSec; now <= 60 * kMin; now += 10 * kSec)
+    {
+        if (capped && now - cappedAt > kMin)
+        {
+            capped = false;
+        }
+        // The look (before waitingOn), as bot_pull.cpp's pull: hard target, bot healer at 50%, nothing easier up.
+        bool barred = false;
+        if (partyready::capPassSoftOnly(capped && !stuck.gaveUp, true, 50))
+        {
+            barred = true; // the soft re-pick found nothing
+        }
+        else
+        {
+            barred = preywin::capHardBarred(stuck, true);
+        }
+        if (fixed && preywin::capStuckStep(stuck, barred, table, now) && !table)
+        {
+            return now;
+        }
+        const bool pullable = fixed ? !barred : true; // R36b: the hard target always counted as pullable
+        const bool lifted   = table && fixed && barred;
+        pullcap::boundDryStep(dry, lifted, pullable, fixed && barred, now, preywin::dryAfterMs());
+        if (pullcap::boundGiveUpStep(dry, now))
+        {
+            return now; // watchCampLevel: capDryGaveUp drops the camp
+        }
+        // waitingOn off the pass: the HealerMP hold, capped at 5 min.
+        if (!capped && partyready::readyHoldStep(holdSince, holdKey, "6:Thaddeus", now))
+        {
+            capped    = true;
+            cappedAt  = now;
+            holdSince = 0;
+            holdKey.clear();
+        }
+    }
+    return -1;
+}
+
+void r36c()
+{
+    // Item 1: stuck forever before, moves within the cap + dry + give-up time now.
+    check(capStuckRun(true, false) == -1, "R36b: table camp, VT+ only, healer under 70%: never moves (red)");
+    const auto tableAt = capStuckRun(true, true);
+    check(tableAt > 0 && tableAt <= partyready::kReadyCapMs + preywin::dryAfterMs() + pullcap::kBoundGiveUpMs + kMin,
+          "R36c: table camp, VT+ only, healer under 70%: dry, then the give-up drops the camp");
+    const auto otherAt = capStuckRun(false, true);
+    check(otherAt > 0 && otherAt <= partyready::kReadyCapMs + preywin::capStuckGiveUpMs() + kMin,
+          "R36c: non-table camp: the no-waive rule gives up after dry + give-up time");
+    {
+        preywin::CapStuck st;
+        check(!preywin::capHardBarred(st, true), "not barred before a capped pass found nothing");
+        preywin::capStuckStep(st, true, true, 5 * kMin);
+        check(preywin::capHardBarred(st, true) && !preywin::capHardBarred(st, false), "barred: the hard target only, kept off the pass");
+        check(!preywin::capStuckStep(st, true, true, 60 * kMin), "a table camp never gives the rule up (the dry clock moves it)");
+        check(!preywin::capStuckStep(st, false, false, 60 * kMin) && st.since == 5 * kMin, "a look with nothing barred keeps the clock (frozen)");
+    }
+    // Exempt healers: the caller passes 100 for a real player / trust / real-player party: no soft-only.
+    check(!partyready::capPassSoftOnly(true, true, 100), "healers that can't rest (real players, trusts): exempt");
+
+    // Item 2: the marked mobs roam out of reach (no family refusal), the mark lasts 30 min, the short cap skips lv12-13.
+    {
+        pullcap::ShortStall held;
+        pullcap::ShortStall open;
+        bool                heldFired = false;
+        bool                openFired = false;
+        for (std::int64_t now = kSec; now <= 30 * kMin; now += 10 * kSec)
+        {
+            if (preywin::familyOnly(false, false, true))
+            {
+                pullcap::CompStall    comp;
+                partyready::LinkStall link;
+                preywin::freezeStalls(held, comp, link); // stallsHeld: no shortStallStep
+            }
+            else
+            {
+                heldFired |= pullcap::shortStallStep(held, true, 3, false, true, now) != pullcap::StallEvent::None;
+            }
+            openFired |= pullcap::shortStallStep(open, true, 3, false, true, now) != pullcap::StallEvent::None;
+        }
+        check(openFired, "control: without the hold the short step-up fires");
+        check(!heldFired && !held.notch && !pullcap::shortLifted(held), "R36c: mark here, marked mobs out of reach: no step-up or lift in 30 min");
+    }
+}
+
 } // namespace
 
 int main()
@@ -234,6 +332,7 @@ int main()
     partialAndWindow();
     readyFloor();
     r36b();
+    r36c();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

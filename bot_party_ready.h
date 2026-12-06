@@ -164,6 +164,8 @@ inline constexpr auto rangeHolds(const bool healer, const bool puller, const boo
 
 // S415 R36b: the ready cap's pass (readyCapped: no ready check for 60 s) never waives the hard floor. capped: the pass is
 // on; hard: the target checks Very Tough or harder; lowestHealerMpp: the lowest present healer's MP% (100 with none).
+// S415 R36c: only healers that can rest count (bot healers): a real player's or a trust's MP is not the bots' to wait on,
+// and a party with a real player is exempt (as rangeHolds / R26); the caller passes 100 for those.
 // True: the puller may take only a Tough-or-easier target this pull, and the healer-dry abort stays on (no afterCap).
 inline constexpr auto capPassSoftOnly(const bool capped, const bool hard, const int lowestHealerMpp) -> bool
 {
