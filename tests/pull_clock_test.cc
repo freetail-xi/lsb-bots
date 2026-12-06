@@ -243,8 +243,12 @@ void stateMachine()
     check(moveKindFor(true, true, false, false) == MoveKind::Offer, "move: a real player's table stay is offered too (never forced)");
     // S415 R44b: a bot leading a party with a real player moves like a bot-only party (it is capped like one since R44);
     // a set_camp camp and a player-led party keep the Offer.
-    check(moveKindFor(true, true, false, false, false, true) == MoveKind::Spot && moveKindFor(false, true, false, false, false, true) == MoveKind::Drop,
-          "R44b move: bot-led party with a player: Spot / Drop");
+    check(moveKindFor(true, true, false, false, false, true) == MoveKind::Spot, "R44b move: bot-led party with a player on a table stay: Spot");
+    // S415 R44c: never Drop a party with a real player (off a table stay, a farm too): Offer.
+    check(moveKindFor(false, true, false, false, false, true) == MoveKind::Offer && moveKindFor(false, true, false, true, false, true) == MoveKind::Offer,
+          "R44c move: bot-led party with a player off a table stay (or a farm): Offer, never Drop");
+    // R44c: botLeads false (player only in the alliance / leadWithPlayer) keeps the Offer on a table stay.
+    check(moveKindFor(true, true, false, false, false, false) == MoveKind::Offer, "R44c move: player not in this party: Offer");
     check(moveKindFor(true, true, true, false, false, true) == MoveKind::Offer && moveKindFor(true, true, false, false, false, false) == MoveKind::Offer,
           "R44b move: set_camp or a player-led party: Offer");
     check(moveKindFor(true, true, false, false, true, true) == MoveKind::Stay, "R44b move: not a camp stays Stay");

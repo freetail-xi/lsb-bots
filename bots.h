@@ -4316,6 +4316,7 @@ auto pullAnyway(const std::string& text, CCharEntity* PSpeaker) -> std::optional
 auto pullOutlook(CCharEntity* PPuller) -> std::string; // why there's nothing to pull, or ""
 auto pullReport(CCharEntity* PPuller) -> std::string;  // what the puller is doing, for its answer
 auto pullerOf(const CCharEntity* PChar) -> uint32;             // 0 when nobody pulls
+auto realPlayerInParty(const CParty* PParty) -> bool;           // S415 R44c: a real player in THIS party (not the alliance)
 auto playerWaivedCap(const CCharEntity* PChar) -> bool;        // S415 R44b: a player said "pull anyway" (composition cap off)
 void askHealerSwap(uint32 leaderId);                           // S415 R44b: "swap for a healer" (bot_ai.cpp watchHealerSwap acts)
 auto pullZoneIs(const CCharEntity* PChar, xi::ZoneId zone) -> bool; // the party's Pull camp is in this zone

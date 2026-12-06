@@ -1429,7 +1429,8 @@ auto clockKindFor(const CCharEntity* PChar, const Pull& pull) -> pullclock::Move
     const auto* who     = missionBot(PLead != nullptr ? PLead->id : PChar->id);
     const bool  notCamp = pull.madeOnTrip || (who != nullptr && (who->egSit || who->mission || who->hourglass || who->bag));
     // S415 R44b (PARTY_LOCAL_FIRST): a pool bot leading a party with a real player moves like a bot-only party.
-    const bool botLeads = partyLocalFirstOn() && PLead != nullptr && isPoolChar(PLead->id);
+    // R44c: only with the player in THIS party (realPlayerInParty), not through the alliance or leadWithPlayer.
+    const bool botLeads = partyLocalFirstOn() && PLead != nullptr && isPoolChar(PLead->id) && realPlayerInParty(PChar->PParty);
     return pullclock::moveKindFor(!farm && tableStayActive(PChar), realPlayer, pull.ordered, farm, notCamp, botLeads);
 }
 

@@ -4600,6 +4600,8 @@ struct TableStay
     bool                           active{};
     bool                           go{}; // accepted, or a bot party ready to walk
     bool                           offered{};
+    bool                           moveSaid{};    // S415 R44c: the clock move's party line (clockMoveText) was said
+    bool                           giveUpOffered{}; // S415 R44c: a real-player party's give-up was offered (never dropped)
     bool                           headingSaid{};
     bool                           outgrown{};
     bool                           wasBusy{};
@@ -6482,13 +6484,20 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             // passed): it no longer widens the window (R33's "bound is off"). The party drops this camp (the row and the
             // zone stay out of its picks for 30 min) and the head-out picks again: another camp that has prey for it, a
             // low camp (findCamps), or none (it holds where it is and keeps recruiting).
-            if (capDryGaveUp(PChar))
+            // S415 R44c: never while fighting or resting (as the spot move), and never for a party with a real player:
+            // it keeps its camp, its Pull and the "pull anyway" escape, and is offered the move once.
+            if (capDryGaveUp(PChar) && !busy && partyRested(PChar) && partyHasRealPlayer(PChar->PParty))
+            {
+                if (!stay->giveUpOffered)
+                {
+                    stay->giveUpOffered = true;
+                    ShowInfoFmt("bots: {}'s party (with a player): camp clock gave up, no camp found: offers instead of dropping", PChar->getName());
+                    partySay(bot, partycomp::clockOfferText(true));
+                }
+            }
+            else if (capDryGaveUp(PChar) && !busy && partyRested(PChar))
             {
                 pullcap::noteDryRow(boundDryRows, PChar->id, stay->index, tickMs(tick));
-                if (partyHasRealPlayer(PChar->PParty)) // S415 R44b: a bot-led party with a player hears it first
-                {
-                    partySay(bot, partycomp::clockMoveText("another camp"));
-                }
                 dropPartyCamp(bot, PChar, PChar->getZone(),
                               pullClockV2On() ? "camp clock: nothing pulled and no other camp for 5 min after the move was due"
                                               : "no prey inside its window and no other camp for 5 min",
@@ -6595,6 +6604,7 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             if (!stay->outgrown)
             {
                 stay->offered     = false;
+                stay->moveSaid    = false; // S415 R44c
                 stay->headingSaid = false;
                 stay->pin.reset();
             }
@@ -6635,10 +6645,10 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
         }
         return;
     }
-    if (hasRealPlayer(PChar->PParty, botIds) && !stay->offered)
+    if (hasRealPlayer(PChar->PParty, botIds) && !stay->moveSaid)
     {
-        partySay(bot, partycomp::clockMoveText(where)); // S415 R44b
-        stay->offered = true;
+        partySay(bot, partycomp::clockMoveText(where)); // S415 R44b (R44c: its own flag)
+        stay->moveSaid = true;
     }
     // Said from startHeadOut, after the pin is known to be claimable or to have a fallback.
     // Saying it here announced a move that a refused pin then abandoned.
@@ -6678,10 +6688,6 @@ void watchPullClock(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         noteClockDrop(PChar, center->zone, center->pos, tick);
     }
     noteClockDrop(PChar, place->zone, place->pos, tick);
-    if (partyHasRealPlayer(PChar->PParty)) // S415 R44b: a bot-led party with a player (MoveKind::Drop) hears it first
-    {
-        partySay(bot, partycomp::clockMoveText("another camp"));
-    }
     dropPartyCamp(bot, PChar, PChar->getZone(),
                   fmt::format("camp clock: nothing pulled for {} min (last: {}), no table camp here", st->idleMs / 60'000, st->reason), tick);
 }
@@ -6692,8 +6698,6 @@ void kickFromParty(Bot& bot, PacketSystem& packets, const CCharEntity* PVictim);
 // The leader acts on its next tick out of a fight, within kHealerSwapMs: one non-healer pool bot leaves
 // (partycomp::swapLeaver; holdDropped keeps it from being invited back for 10 min) and the recruit pass runs at once
 // (formParties hunts a healer first; with 5 left and no healer the last seat is kept for one).
-constexpr std::int64_t kHealerSwapMs = 5 * 60'000;
-
 auto healerSwapAsks() -> std::map<uint32, std::int64_t>&
 {
     static std::map<uint32, std::int64_t> asks;
@@ -6709,17 +6713,26 @@ void watchHealerSwap(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
         return;
     }
     const auto nowMs = partyLocalMs(tick);
-    if (nowMs - it->second > kHealerSwapMs || !partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr ||
-        PChar->PParty->GetLeader() != PChar || !partyHasRealPlayer(PChar->PParty))
+    if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || !partyHasRealPlayer(PChar->PParty))
     {
         asks.erase(it);
         return;
     }
-    if (partyBusy(PChar) || charZoning(PChar))
+    // R44c: a dead member does not hold it (partyBusy counts the dead); only a living one in a fight, or zoning.
+    const bool busy = charZoning(PChar) || std::ranges::any_of(PChar->PParty->members, [](const CBattleEntity* PMember)
+                                                               { return !PMember->isDead() && PMember->PAI != nullptr && PMember->PAI->IsEngaged(); });
+    const auto step = partycomp::swapStep(it->second, nowMs, busy);
+    if (step == partycomp::SwapStep::Wait)
     {
         return; // after the fight (the ask lasts kHealerSwapMs)
     }
     asks.erase(it);
+    if (step == partycomp::SwapStep::Lapse)
+    {
+        ShowInfoFmt("bots: {}'s party: the healer swap lapsed (still fighting after {} min)", bot.name, partycomp::kHealerSwapMs / 60'000);
+        partySay(bot, "We never got a break to swap for a healer - ask again when we're clear.");
+        return;
+    }
     if (!partycomp::healerFirst(partyComp(PChar)) || PChar->PParty->members.size() < static_cast<std::size_t>(partycomp::kFullParty))
     {
         return; // a healer joined, or a seat opened meanwhile
@@ -13655,6 +13668,12 @@ auto realMemberName(const CParty* PParty) -> std::string
 {
     const auto* PMember = namedRealMember(PParty);
     return PMember != nullptr ? PMember->getName() : std::string{};
+}
+
+// S415 R44c: bots.h. A real player in this party itself (the alliance's parties are not looked at).
+auto realPlayerInParty(const CParty* PParty) -> bool
+{
+    return PParty != nullptr && namedRealMember(PParty) != nullptr;
 }
 
 auto partyHasRealPlayer(const CParty* PParty) -> bool

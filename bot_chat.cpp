@@ -1874,14 +1874,27 @@ auto answerHealerSwap(const std::string& text, CCharEntity* PSpeaker, const std:
     }
     const auto* PLead = PSpeaker->PParty->GetLeader();
     const auto* rec   = PLead != nullptr && isPoolChar(PLead->id) ? recruitByLeader(PLead->id) : nullptr;
-    if (rec == nullptr || rec->farm || PSpeaker->PParty->members.size() < static_cast<std::size_t>(partycomp::kFullParty) ||
-        !partycomp::healerFirst(partyComp(PSpeaker)))
+    const auto comp = partyComp(PSpeaker);
+    if (rec == nullptr || rec->farm || PSpeaker->PParty->members.size() < static_cast<std::size_t>(partycomp::kFullParty) || !partycomp::healerFirst(comp))
     {
         return false;
     }
-    askHealerSwap(PLead->id);
     const auto it  = std::ranges::find(hearing, PLead->id, &Bot::charId);
     Bot*       who = it != hearing.end() ? *it : hearing.front();
+    // R44c: no swap when the hunt cannot find a better healer in the band (healerHuntUseful).
+    int lo = 255;
+    int hi = 0;
+    for (const auto* PMember : PSpeaker->PParty->members)
+    {
+        lo = std::min(lo, static_cast<int>(PMember->GetMLevel()));
+        hi = std::max(hi, static_cast<int>(PMember->GetMLevel()));
+    }
+    if (!partycomp::healerHuntUseful(comp, partycomp::healerBandTop(static_cast<int>(rec->center), lo, hi, partySpread())))
+    {
+        partySay(*who, partycomp::healReplyText(partycomp::HealReply::NoneNear, comp, playerWaivedCap(PSpeaker)));
+        return true;
+    }
+    askHealerSwap(PLead->id);
     ShowInfoFmt("bots: {} asks {}'s party to swap a bot for a healer", PSpeaker->getName(), PLead->getName());
     partySay(*who, "OK - one of us will step out for a healer.");
     return true;

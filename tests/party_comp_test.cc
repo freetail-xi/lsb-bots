@@ -443,6 +443,12 @@ int main()
             const std::vector<SwapCand> none{ { kTHFj, 15, false, false, false }, { kWAR, 15, true, true, false }, { kTHFj, 16, true, false, true } };
             check(swapLeaver(none) == -1, "R44b swap: nobody can step out");
         }
+        // R44c: the swap ask waits out a fight, lapses after kHealerSwapMs, acts when clear.
+        check(swapStep(0, 1000, true) == SwapStep::Wait && swapStep(0, 1000, false) == SwapStep::Act &&
+                  swapStep(0, kHealerSwapMs + 1, true) == SwapStep::Lapse && swapStep(0, kHealerSwapMs + 1, false) == SwapStep::Lapse,
+              "R44c swap ask: wait / act / lapse");
+        // R44c: a swap ask for an RDM10 party whose band tops at 12 cannot find a better healer.
+        check(!healerHuntUseful(compOf({ { kWAR, 10 }, { kRDM, 10 }, { kMNK, 10 } }), healerBandTop(10, 9, 11, 1)), "R44c swap: no better healer in range (band top 11)");
         // R44b: "pull anyway" from a non-leader: explicit phrases only, never a question.
         check(playerPullAnyway("pull anyway") && playerPullAnyway("just pull") && playerPullAnyway("pull harder pls") &&
                   playerPullAnyway("go ahead and pull"),

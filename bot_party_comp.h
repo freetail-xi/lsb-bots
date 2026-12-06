@@ -466,6 +466,26 @@ inline auto swapLeaver(const std::vector<SwapCand>& m) -> int
     return pick;
 }
 
+// S415 R44b/c: a "swap for a healer" ask waits out a fight (busy: a LIVING member engaged; a dead one does not hold it)
+// for up to kHealerSwapMs, then lapses (one party line) or acts.
+inline constexpr std::int64_t kHealerSwapMs = 5 * 60'000;
+
+enum class SwapStep : std::uint8_t
+{
+    Wait,
+    Lapse,
+    Act,
+};
+
+inline auto swapStep(const std::int64_t askedMs, const std::int64_t nowMs, const bool busy) -> SwapStep
+{
+    if (nowMs - askedMs > kHealerSwapMs)
+    {
+        return SwapStep::Lapse;
+    }
+    return busy ? SwapStep::Wait : SwapStep::Act;
+}
+
 // S415 R44b: "pull anyway" from a real player who does not lead: explicit phrases only, never a question.
 inline auto playerPullAnyway(const std::string& lower) -> bool
 {

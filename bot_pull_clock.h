@@ -258,9 +258,10 @@ inline auto leavesStay(const MoveKind before, const MoveKind after) -> bool
     return before == MoveKind::Stay && after != MoveKind::Stay;
 }
 
-// S415 R44b: botLeads (a pool bot leads a party with a real player): since R44 such a party is capped like a bot-only one,
-// so it is moved like one too (Spot / Drop; bot_ai.cpp says clockMoveText in party chat first). JOB_FINDINGS R33: a bound
-// only where something moves the party. A player-led party keeps the Offer (the player moves it, or says "pull anyway").
+// S415 R44b/c: botLeads (a pool bot leads, and the real player is in THIS party: not through the alliance or the leader's
+// withPlayer): since R44 such a party is capped like a bot-only one, so on a table stay it is moved like one (Spot: the
+// next spot, or a camp pickTableCamp found; bot_ai.cpp says clockMoveText first). R44c: never Drop (a drop only re-picks):
+// off a table stay, or player-led, it keeps the Offer (the player moves it, or says "pull anyway"). JOB_FINDINGS R33.
 inline auto moveKindFor(const bool tableStay, const bool realPlayer, const bool ordered, const bool farm, const bool notCamp = false,
                         const bool botLeads = false) -> MoveKind
 {
@@ -268,9 +269,13 @@ inline auto moveKindFor(const bool tableStay, const bool realPlayer, const bool 
     {
         return MoveKind::Stay; // the trip owns the stop; the clock never drops or offers it
     }
-    if (ordered || (realPlayer && !botLeads))
+    if (ordered)
     {
         return MoveKind::Offer; // the player decides
+    }
+    if (realPlayer)
+    {
+        return botLeads && tableStay ? MoveKind::Spot : MoveKind::Offer; // R44c: never Drop
     }
     if (farm)
     {
