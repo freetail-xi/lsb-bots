@@ -349,6 +349,56 @@ inline auto dungeonFreeStep(const std::uint16_t at, const std::uint16_t next) ->
     return at == kNewtonMovalpolos && next == kMineShaft2716;
 }
 
+// S415 R34d (2): the trips the dungeon count (and the Over cache) is for: the party-type walks, whose callers have the
+// instant travel() fallback. Mission, hourglass, bag, home, starter and free trips plan with dungeons open.
+inline auto partyTypeTrip(const std::string_view what) -> bool
+{
+    return what == "party" || what == "pfollow" || what == "follow" || what == "camp" || what == "recruit";
+}
+
+// S415 R34c/R34d (1): the Over cache, per bot. A party-type plan over the hop cap is remembered for (bot, from, goal) for
+// holdMs, and only from a fresh plan (fresh: no line blocked, no dungeon exit or ride missed on that walk). Another bot on
+// the same pair is not affected. note returns true when the row is new (not already held).
+struct OverPairs
+{
+    std::map<std::uint64_t, std::int64_t> until;
+
+    static auto key(const std::uint32_t charId, const std::uint16_t from, const std::uint16_t goal) -> std::uint64_t
+    {
+        return (static_cast<std::uint64_t>(charId) << 32) | (static_cast<std::uint64_t>(from) << 16) | goal;
+    }
+    auto held(const std::uint32_t charId, const std::uint16_t from, const std::uint16_t goal, const std::int64_t nowMs) -> bool
+    {
+        const auto it = until.find(key(charId, from, goal));
+        if (it == until.end())
+        {
+            return false;
+        }
+        if (nowMs >= it->second)
+        {
+            until.erase(it);
+            return false;
+        }
+        return true;
+    }
+    auto note(const std::uint32_t charId, const std::uint16_t from, const std::uint16_t goal, const std::string_view what, const bool fresh, const std::int64_t nowMs,
+              const std::int64_t holdMs) -> bool
+    {
+        if (charId == 0 || from == goal || !fresh || !partyTypeTrip(what))
+        {
+            return false;
+        }
+        const bool was                  = held(charId, from, goal, nowMs);
+        until[key(charId, from, goal)] = nowMs + holdMs;
+        return !was;
+    }
+    void clear(const std::uint32_t charId)
+    {
+        const auto lo = static_cast<std::uint64_t>(charId) << 32;
+        until.erase(until.lower_bound(lo), until.lower_bound(lo + (static_cast<std::uint64_t>(1) << 32)));
+    }
+};
+
 // S415 R34: oldtonThrough for a search with no single goal: reachFrom's hop BFS (zoneReach, partyRoutes) and footReach
 // (onFootWithinCap, recruitFootHops / camp reach). `anchor` is the zone the search starts from: the walker's own zone
 // (forward) or the goal it walks to (a search run from the camp outward). Outside Oldton / Newton / Mine Shaft #2716 the

@@ -215,6 +215,8 @@ struct Search
     // S415 R34c: the second pass (the no-dungeon road was not under the cap): up to kMaxRoadDungeons counted dungeons,
     // one node tier per dungeon used (nodes.tiers).
     bool                    dungeonPass{};
+    // S415 R34d (a): the first pass left out at least one counted dungeon line. Without one, a second pass is the same.
+    bool                    skippedDungeon{};
     // S415 R29: the node layout (zones on layer 0 and, with warps, layer 1, then North Gustaberg's terrace nodes).
     partylocal::NgNodes     nodes{ MAX_ZONEID, false };
     std::vector<float>      dist;
@@ -1773,6 +1775,10 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     // The 1.7 cap stays with a Jeuno home. A Bastok citizen leaving Lower Jeuno keeps the ordinary cap.
     const bool citizen   = walk.tripWhat == "citizen";
     const bool noDungeon = citizen || walk.tripWhat == "shop";
+    // S415 R34d (2): the dungeon count (pass 1 dungeon-free, pass 2 at most kMaxRoadDungeons) is for the party-type trips
+    // only, those with the instant fallback (partylocal::partyTypeTrip: party, pfollow, follow, camp, recruit). Mission, hourglass,
+    // bag, home, starter and free trips plan with dungeons open as on 41.5.17 (z304 dead and the Oldton seal still apply).
+    const bool countDungeons = !noDungeon && partylocal::partyTypeTrip(walk.tripWhat);
     const bool jeunoCap = citizen && PChar != nullptr && jeunoCitizen(walk.tripWhat, PChar->id);
     planOpen.steps = &steps;
     planOpen.loads = &loads;
@@ -1976,9 +1982,10 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             }
             // S415 R34c: any other walk counts the dungeons it crosses (not the goal, nor what the goal lies behind): none
             // on the first pass, up to kMaxRoadDungeons on the dungeon pass (lineTarget moves up a tier, or refuses).
-            const bool counted = !noDungeon && dungeonZone(out.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal));
+            const bool counted = countDungeons && dungeonZone(out.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal));
             if (counted && !search.dungeonPass)
             {
+                search.skippedDungeon = true;
                 return false;
             }
             // S415 R31: Oldton Movalpolos is a road only to itself (partylocal::oldtonThrough).
@@ -2041,9 +2048,10 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 continue;
             }
-            const bool counted = !noDungeon && dungeonZone(edge.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal));
+            const bool counted = countDungeons && dungeonZone(edge.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal));
             if (counted && !search.dungeonPass)
             {
+                search.skippedDungeon = true;
                 continue;
             }
             if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), static_cast<uint16>(edge.from)))
@@ -2111,9 +2119,12 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         return {};
     };
     // S415 R34c: the first pass (no counted dungeon) found no road under the cap: plan again with up to kMaxRoadDungeons.
+    // S415 R34d: party-type trips only (countDungeons), and only when pass 1 actually left a counted dungeon line out
+    // (a). (b) It runs BEFORE takeRide: pass 2 offers the same rides and its takeRide weighs the ship against the dungeon
+    // road, so a ship found by pass 1 is not installed over a road pass 2 would find.
     const auto dungeonRetry = [&]() -> bool
     {
-        if (noDungeon || !walk.search || walk.search->dungeonPass)
+        if (!countDungeons || !walk.search || walk.search->dungeonPass || !walk.search->skippedDungeon)
         {
             return false;
         }
@@ -2122,13 +2133,13 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     };
     if (over && walk.search)
     {
-        if (auto ridden = takeRide(*walk.search, false); !ridden.empty())
-        {
-            return installHops(walk, std::move(ridden), tick);
-        }
         if (dungeonRetry())
         {
             return PlanResult::Pending;
+        }
+        if (auto ridden = takeRide(*walk.search, false); !ridden.empty())
+        {
+            return installHops(walk, std::move(ridden), tick);
         }
         walk.serviceOver = walk.search->serviceOver;
         walk.search.reset();
@@ -2136,6 +2147,11 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     }
     if (done && walk.search)
     {
+        // S415 R34d (b): no road under the cap on pass 1: pass 2 first (it weighs the rides itself).
+        if (!(walk.search->bestGoal >= 0 && walk.search->bestGoalTime <= cap) && dungeonRetry())
+        {
+            return PlanResult::Pending;
+        }
         std::vector<Planned> hops;
         bool                 warpThere = false;
         if (walk.search->bestGoal >= 0 && walk.search->bestGoalTime <= cap)
@@ -7739,57 +7755,33 @@ auto zoneReach(const xi::ZoneId from, const xi::ZoneId to) -> std::optional<Zone
     return rows[id];
 }
 
-// S415 R34c: (start zone, goal zone) pairs whose party-type plan (party meet, pfollow, follow, camp, recruit) came back
-// over the hop cap. For 10 min partyWalkOver answers true for the pair, so the callers that then travel() (follow,
-// pfollow, the meet, a local recruit yank) take the instant move at once instead of planning again and holding on the
-// hop deny. Any bot: the pair is over the cap on foot for all of them (a warp or a ride was already in that search).
+// S415 R34c/R34d: (bot, start zone, goal zone) rows whose party-type plan came back over the hop cap on a FRESH plan
+// (partylocal::OverPairs). For 10 min partyWalkOver answers true for that bot and pair, so its callers that then travel()
+// (follow, pfollow, the meet, a local recruit yank) take the instant move at once instead of planning again and holding
+// on the hop deny. R34d (1): per bot, and never from a stalled replan (R34c's per-pair row let one bot move others).
 namespace
 {
-std::map<uint32, timer::time_point> gOverPairs;
-constexpr auto                      kOverPairHold = std::chrono::minutes(10);
-
-auto overPairKey(const xi::ZoneId from, const xi::ZoneId goal) -> uint32
-{
-    return (static_cast<uint32>(static_cast<uint16>(from)) << 16) | static_cast<uint16>(goal);
-}
+partylocal::OverPairs gOverPairs;
+constexpr int64       kOverPairHoldMs = 10 * 60 * 1000;
 } // namespace
 
-auto partyWalkOver(xi::ZoneId from, xi::ZoneId goal) -> bool;
-
-auto overPairTrip(const std::string_view what) -> bool
+void noteOverPair(const CCharEntity* PChar, const Walk& walk)
 {
-    return what == "party" || what == "pfollow" || what == "follow" || what == "camp" || what == "recruit";
-}
-
-void noteOverPair(const xi::ZoneId from, const xi::ZoneId goal, const std::string_view what)
-{
-    if (!overPairTrip(what) || from == goal)
+    if (PChar == nullptr)
     {
         return;
     }
-    const bool held = partyWalkOver(from, goal);
-    gOverPairs[overPairKey(from, goal)] = timer::now() + kOverPairHold;
-    if (held)
+    const bool fresh = walk.blocked.empty() && walk.exitMiss.empty() && walk.rideMiss.empty();
+    if (gOverPairs.note(PChar->id, static_cast<uint16>(PChar->getZone()), static_cast<uint16>(walk.goal), walk.tripWhat, fresh, tickMs(timer::now()), kOverPairHoldMs))
     {
-        return;
+        ShowInfoFmt("bots: {} {} -> {} over the hop cap on foot ({}): its party walks take the instant move for 10 min", PChar->getName(), zoneLabel(PChar->getZone()),
+                    zoneLabel(walk.goal), walk.tripWhat);
     }
-    ShowInfoFmt("bots: {} -> {} over the hop cap on foot ({}): party walks take the instant move for {} min", zoneLabel(from), zoneLabel(goal), what,
-                std::chrono::duration_cast<std::chrono::minutes>(kOverPairHold).count());
 }
 
-auto partyWalkOver(const xi::ZoneId from, const xi::ZoneId goal) -> bool
+auto partyWalkOver(const uint32 charId, const xi::ZoneId from, const xi::ZoneId goal) -> bool
 {
-    const auto it = gOverPairs.find(overPairKey(from, goal));
-    if (it == gOverPairs.end())
-    {
-        return false;
-    }
-    if (timer::now() >= it->second)
-    {
-        gOverPairs.erase(it);
-        return false;
-    }
-    return true;
+    return gOverPairs.held(charId, static_cast<uint16>(from), static_cast<uint16>(goal), tickMs(timer::now()));
 }
 
 void noteHopDeny(const uint32 id, const xi::ZoneId from, const xi::ZoneId goal)
@@ -7829,6 +7821,7 @@ void clearHopDeny(const uint32 charId)
         }
         gShipDrop.erase(charId);
         gCityStuck.erase(charId);
+        gOverPairs.clear(charId); // S415 R34d
     }
     pruneHopDeny(timer::now());
 }
@@ -9251,7 +9244,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             // Land route past the cap, and no ship was the crossing. Do not instant-hop a boat.
             // This start zone only. A later plan from a closer zone is not refused.
             noteHopDeny(PChar->id, PChar->getZone(), walk.goal);
-            noteOverPair(PChar->getZone(), walk.goal, walk.tripWhat);
+            noteOverPair(PChar, walk);
             return failRoute(PChar->id, PChar->getName(), "over the hop cap");
         }
         if (result == PlanResult::Same)

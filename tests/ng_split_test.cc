@@ -775,6 +775,42 @@ int main()
         const float campTer = towardSeconds(world, kTeriggan, kValkurm);
         check(campTer > 0.0f && campTer * 1.25f <= kCapSeconds, "R34c: a Cape Teriggan camp from Valkurm: " + std::to_string(static_cast<int>(campTer / 60.0f)) + " min, walkable");
         check(towardSeconds(desertOnly, kSelbina, kPortBastok) < 0.0f, "R34c: a Selbina camp from Port Bastok by the desert only: no road (4 dungeons)");
+
+        // ---- R34d ----
+        // (2) The count is for party-type trips only (partyTypeTrip); a mission / hourglass / bag trip plans with dungeons
+        // open. Port Bastok -> Cape Teriggan by the desert only: Zeruhn, Korroloka, Kuftal = 3 counted dungeons.
+        check(partyTypeTrip("party") && partyTypeTrip("pfollow") && partyTypeTrip("follow") && partyTypeTrip("camp") && partyTypeTrip("recruit") &&
+                  !partyTypeTrip("mission") && !partyTypeTrip("hourglass") && !partyTypeTrip("bag") && !partyTypeTrip("citizen") && !partyTypeTrip("starter"),
+              "R34d: the dungeon count and the Over cache are for party, pfollow, follow, camp, recruit only");
+        const auto tripPlan = [&](const std::string_view what, const std::uint16_t goal)
+        { return plan(one, kPortBastok, pbAt, goal, true, true, true, desertOnly, partyTypeTrip(what)); };
+        const auto misTer = tripPlan("mission", kTeriggan);
+        check(misTer.found && joined(misTer.tags) == "z6k2 z6j0 z6i4 z4s2 z4t4 z3h8 z4u2" && misTer.seconds <= kCapSeconds,
+              "R34d: a mission walk through 3 dungeons (Zeruhn, Korroloka, Kuftal) still plans (" + desc(misTer) + ")");
+        check(tripPlan("hourglass", kTeriggan).found && tripPlan("bag", kTeriggan).found, "R34d: hourglass and bag trips too");
+        check(!tripPlan("party", kTeriggan).found && !tripPlan("camp", kTeriggan).found && !tripPlan("pfollow", kTeriggan).found,
+              "R34d: a party / camp / pfollow walk through 3 is still refused (no road: Over -> the instant move)");
+        check(tripPlan("party", kWestAltepa).found && tripPlan("party", kWestAltepa).dungeons == 2, "R34d: a party walk through 2 (Western Altepa) still plans");
+
+        // (1) The Over cache is per bot, and only from a fresh plan.
+        {
+            OverPairs pairs;
+            constexpr std::int64_t kHold = 10 * 60 * 1000;
+            check(pairs.note(1001, kPortBastok, kSelbina, "party", true, 0, kHold), "R34d: bot 1001's fresh party plan Port Bastok -> Selbina is Over: noted");
+            check(pairs.held(1001, kPortBastok, kSelbina, 1000) && !pairs.held(1002, kPortBastok, kSelbina, 1000),
+                  "R34d: held for bot 1001; bot 1002 on the same pair still plans its own walk");
+            check(!pairs.held(1001, kPortBastok, kValkurm, 1000) && !pairs.held(1001, kSelbina, kPortBastok, 1000), "R34d: only that pair, that way");
+            check(!pairs.note(1002, kPortBastok, kSelbina, "party", false, 0, kHold) && !pairs.held(1002, kPortBastok, kSelbina, 1000),
+                  "R34d: a stalled replan (blocked line / missed exit or ride) is not cached");
+            check(!pairs.note(1003, kPortBastok, kSelbina, "mission", true, 0, kHold) && !pairs.held(1003, kPortBastok, kSelbina, 1000),
+                  "R34d: a mission plan is not cached");
+            check(!pairs.note(1001, kPortBastok, kSelbina, "pfollow", true, 5000, kHold) && pairs.held(1001, kPortBastok, kSelbina, 5000 + kHold - 1) &&
+                      !pairs.held(1001, kPortBastok, kSelbina, 5000 + kHold),
+                  "R34d: a second Over renews the row quietly; it ends after 10 min");
+            pairs.note(1004, kPortBastok, kSelbina, "camp", true, 0, kHold);
+            pairs.clear(1004);
+            check(!pairs.held(1004, kPortBastok, kSelbina, 1), "R34d: clear (logout) drops that bot's rows");
+        }
         const float campRab = towardSeconds(world, kRabao, kLowerJeuno);
         check(campRab > 0.0f && campRab <= kCapSeconds, "R34c: a Rabao camp from Lower Jeuno: " + std::to_string(static_cast<int>(campRab / 60.0f)) +
                                                            " min, inside the cap (footReach's 1.25 slack may still leave it out)");
