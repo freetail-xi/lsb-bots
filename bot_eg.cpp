@@ -1331,7 +1331,7 @@ auto egAllowsPull(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
     return PMob->loc.zone == nullptr || !crowded(PMob->loc.zone, PMob);
 }
 
-auto egPlace(CCharEntity* PLeader, timer::time_point) -> std::optional<Place>
+auto egPlace(CCharEntity* PLeader, const timer::time_point tick) -> std::optional<Place>
 {
     if (!egOn() || PLeader == nullptr)
     {
@@ -1343,6 +1343,7 @@ auto egPlace(CCharEntity* PLeader, timer::time_point) -> std::optional<Place>
         return std::nullopt;
     }
 
+    std::optional<Place> held; // S415 R37b (PULL_CLOCK_V2): a cluster the camp clock dropped for this party (30 min)
     for (std::size_t step = 0; step < std::size(kZones); ++step)
     {
         const auto& row = kZones[(run->zoneSlot + step) % std::size(kZones)];
@@ -1352,6 +1353,14 @@ auto egPlace(CCharEntity* PLeader, timer::time_point) -> std::optional<Place>
         }
         if (const auto camp = pickCluster(row))
         {
+            if (clockDropHeld(PLeader, static_cast<xi::ZoneId>(row.id), camp->first, tick, false))
+            {
+                if (!held)
+                {
+                    held = Place{ static_cast<xi::ZoneId>(row.id), camp->first };
+                }
+                continue;
+            }
             run->campZone = row.id;
             run->campName = zoneText(row.id, row.name);
             run->zoneSlot = static_cast<uint8>((run->zoneSlot + step) % std::size(kZones));
@@ -1359,6 +1368,11 @@ auto egPlace(CCharEntity* PLeader, timer::time_point) -> std::optional<Place>
             ShowInfoFmt("bots: eg party {} farms {} at {}", partyNumber(PLeader), camp->second, run->campName);
             return Place{ static_cast<xi::ZoneId>(row.id), camp->first };
         }
+    }
+    if (held)
+    {
+        clockDropHeld(PLeader, held->zone, held->pos, tick, true); // no other camp: holding (said once)
+        return std::nullopt;
     }
     if (!run->notedDry)
     {

@@ -14,6 +14,7 @@
 #include "bot_harem_data.h"
 #include "bot_route.h"
 #include "bot_pull_cap.h"
+#include "bot_pull_clock.h"
 #include "bot_prey_window.h"
 #include "bot_camp_reach.h"
 #include "map/spawn_slot.h"
@@ -6425,7 +6426,10 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             if (capDryGaveUp(PChar))
             {
                 pullcap::noteDryRow(boundDryRows, PChar->id, stay->index, tickMs(tick));
-                dropPartyCamp(bot, PChar, PChar->getZone(), "no prey inside its window and no other camp for 5 min", tick);
+                dropPartyCamp(bot, PChar, PChar->getZone(),
+                              pullClockV2On() ? "camp clock: nothing pulled and no other camp for 5 min after the move was due"
+                                              : "no prey inside its window and no other camp for 5 min",
+                              tick);
                 return;
             }
             stay->fit = partyPreyFit(PChar, level); // S415 R35: the window as the party is now (size, healers)
@@ -6466,8 +6470,9 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
                                 {
                                     // S415 R32: this spot is not picked again this stay (no ping-pong between dry spots).
                                     stay->leftDry.insert(stay->spotId);
-                                    ShowInfoFmt("bots: {}'s party: only prey above the bounded window here, moves to spot {} ({} of the row left dry)",
-                                                PChar->getName(), next->id, stay->leftDry.size());
+                                    ShowInfoFmt("bots: {}'s party: {}, moves to spot {} ({} of the row left dry)", PChar->getName(),
+                                                pullClockV2On() ? "camp clock: nothing pulled here" : "only prey above the bounded window here", next->id,
+                                                stay->leftDry.size());
                                     clearCapDry(PChar);
                                 }
                                 stay->spotNext   = next->id;
@@ -6540,8 +6545,9 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             if (dryOut && stay->pin && !stay->capDrySaid)
             {
                 stay->capDrySaid = true;
-                ShowInfoFmt("bots: {}'s party: only prey above the bounded window at this camp ({} spot(s) left dry), moves on to {}", PChar->getName(),
-                            stay->leftDry.size(), campZoneText(PChar, stay->pin->place.zone));
+                ShowInfoFmt("bots: {}'s party: {} at this camp ({} spot(s) left dry), moves on to {}", PChar->getName(),
+                            pullClockV2On() ? "camp clock: nothing pulled" : "only prey above the bounded window", stay->leftDry.size(),
+                            campZoneText(PChar, stay->pin->place.zone));
             }
         }
     }
@@ -6564,6 +6570,36 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
     // Saying it here announced a move that a refused pin then abandoned.
     stay->go = true;
     markDepart(PChar);
+}
+
+// S415 R37 (PULL_CLOCK_V2). A bot leader of a bot-only party (or a farm) on a camp with no table stay whose
+// camp-stay clock is due drops the camp (dropPartyCamp: the zone avoided 30 min), so the head-out re-picks (a table
+// row, findCamps' low camp, or "no camp to head to"). Not while the party is fighting.
+void watchPullClock(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || PChar->loc.zone == nullptr || PChar->isDead() ||
+        !pullClockV2On())
+    {
+        return;
+    }
+    const auto st = pullClockState(PChar);
+    if (!st || st->due == static_cast<int>(pullclock::Due::None) || st->kind != static_cast<int>(pullclock::MoveKind::Drop) || partyBusy(PChar))
+    {
+        return;
+    }
+    const auto place = campPlace(PChar);
+    if (!place)
+    {
+        return;
+    }
+    // S415 R37b: a spot already dropped in the last 30 min (a camp rebuilt on it anyway) is not dropped again: hold.
+    if (clockDropHeld(PChar, place->zone, place->pos, tick, true))
+    {
+        return;
+    }
+    noteClockDrop(PChar, place->zone, place->pos, tick);
+    dropPartyCamp(bot, PChar, PChar->getZone(),
+                  fmt::format("camp clock: nothing pulled for {} min (last: {}), no table camp here", st->idleMs / 60'000, st->reason), tick);
 }
 
 void kickFromParty(Bot& bot, PacketSystem& packets, const CCharEntity* PVictim);
@@ -21412,6 +21448,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     watchPull(PChar);
     watchTooFew(bot, packets, PChar, tick); // S415 R27: a party under 3 at camp for 10 min breaks up
+    watchPullClock(bot, PChar, tick);       // S415 R37 (PULL_CLOCK_V2): a non-table camp the clock says to leave
     watchIdleParty(bot, PChar, tick);       // S415 R27 item 4: logging only
 
     // Prices stay up while the bot is still in the zone. Leaving clears them, then the zone change that was waiting runs.

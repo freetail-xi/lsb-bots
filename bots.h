@@ -1855,6 +1855,17 @@ inline auto partyLocalFirstOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_LOCAL_FIRST", false); });
 }
 
+// S415 R37 (default false; read only with PARTY_LOCAL_FIRST on). On: one camp-stay clock (bot_pull_clock.h) replaces the
+// stall escapes (step-up, short lift, composition escape, link lift, dry clock and give-up, cap-stuck give-up). Each
+// Waiting look says why nothing went out; only prey reasons count; 6 min of them moves the party (spot, camp, drop);
+// nothing widens: a Full party with a real healer has VT..IT from the start (a family mark here: the Mid window).
+// Off: the R19-R36 escapes exactly as before.
+inline auto pullClockV2On() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.PULL_CLOCK_V2", false); });
+}
+
 // S415 R16 PARTY_LOCAL_FIRST: prune startHeadOut's apart tables and the drop holds / invite origins (once a minute).
 void prunePartyLocal(timer::time_point tick);
 
@@ -4258,6 +4269,22 @@ void clearCapDry(const CCharEntity* PLeader);
 // S415 R35 (PARTY_LOCAL_FIRST): the dry mark held 5 min with no move (pullcap::boundGiveUpStep). It no longer widens the
 // window; watchCampLevel drops the camp instead (the row stays avoided 30 min), so the party re-picks or holds in town.
 auto capDryGaveUp(const CCharEntity* PLeader) -> bool;
+// S415 R37 (PULL_CLOCK_V2): the leader's camp-stay clock (bot_pull_clock.h), for bot_ai.cpp's watchPullClock. nullopt: switch off,
+// no Pull for this leader in its zone. due: pullclock::Due as int (0 none, 1 move, 2 give up); kind: pullclock::MoveKind
+// as int (0 spot, 1 drop, 2 offer).
+struct PullClockState
+{
+    int          due{};
+    int          kind{};
+    std::int64_t idleMs{};
+    const char*  reason{}; // the last look's reason (pullclock::nameOf: a literal)
+};
+auto pullClockState(const CCharEntity* PLeader) -> std::optional<PullClockState>;
+// S415 R37b (PULL_CLOCK_V2): watchPullClock dropped this non-table camp spot: it is out for this party for 30 min
+// (pullclock::DroppedSpots, zone + 30 yalms). clockDropHeld: the spot is out (false with the switch off). sayHold: the
+// caller has no other spot, so "<leader>'s party: no other camp, holding" is logged (once per dropped spot).
+void noteClockDrop(const CCharEntity* PLeader, xi::ZoneId zone, const position_t& pos, timer::time_point tick);
+auto clockDropHeld(const CCharEntity* PLeader, xi::ZoneId zone, const position_t& pos, timer::time_point tick, bool sayHold) -> bool;
 // S415 R35: the prey window this party camps on (bot_prey_window.h): its con window by composition, cut at its own caps,
 // from the whole party (size and healers, as when it picks a camp). PARTY_LOCAL_FIRST off: the old band, avg +1..+5.
 // (bot_prey_window.h is included by bot_ai.cpp and bot_pull.cpp only: it brings bot_solo_pick.h along.)

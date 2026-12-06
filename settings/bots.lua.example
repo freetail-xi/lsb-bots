@@ -116,6 +116,14 @@ xi.settings.bots =
     -- dropped ("can't reach") and its seat refilled locally; the 15-minute "never reached" kick stays the limit.
     -- false keeps the 1bb8d68 rules. The test server turns this on in its own bots.lua.
     PARTY_LOCAL_FIRST     = false,
+    -- S415 R37. Needs PARTY_LOCAL_FIRST. One camp clock instead of the stall escapes (step-up, short-cap lift,
+    -- composition escape, link lift, dry clock). Each look at camp says why nothing was pulled; only "no prey it may
+    -- pull" time counts (resting and waiting for members pause it), and after 6 minutes of it the party moves: the
+    -- next spot, the next camp, a lower camp, or none (it waits in town). No window ever widens: a full party (6 at
+    -- camp with a real healer) pulls Very Tough to Incredibly Tough from the start, Tough only while a mob family that
+    -- killed it is marked there. A spot left this way is not camped again for 30 minutes. A real player's party is
+    -- told, never moved. false keeps the escapes as before.
+    PULL_CLOCK_V2         = false,
     -- A full bot-led party (the leader is a bot) makes one bot leave so a real player in the XP band can join.
     -- The player asks in a tell, or in /say or /party within 30 yalms, or stands within 40 with Seek Party on.
     -- false leaves a full party as it is. The test server turns this on.
