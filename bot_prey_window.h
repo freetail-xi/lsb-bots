@@ -451,6 +451,14 @@ inline void freezeStalls(pullcap::ShortStall& sh, pullcap::CompStall& comp, part
     link.since    = 0;
 }
 
+// S415 R36d: the dry clock's skip under familyDry. The stalls hold on the mark alone (familyOnly), so prey any other
+// rule refused (the short / composition cap, the link rule) must start the dry clock too, or the party freezes with
+// nothing to move it. familySkipped: a marked mob refused; otherRefused: skipped.mob / healerMob / linkMob.
+inline auto familyDrySkips(const bool familyDry, const bool familySkipped, const bool otherRefused) -> bool
+{
+    return familyDry && (familySkipped || otherRefused);
+}
+
 // familyMarks: the party has a family mark in this zone now (the clock keeps running, and a dry mark is kept, while the
 // marked mobs are briefly out of the window: dead, claimed or despawned).
 inline auto familyDryRuns(const bool boundHere, const bool force, const bool pullable, const bool familySkipped, const bool familyMarks) -> bool
@@ -478,9 +486,10 @@ inline auto capStuckGiveUpMs() -> std::int64_t
 }
 
 // hard: the look's target checks Very Tough or harder. True: barred (not pullable for the dry clock).
-inline auto capHardBarred(const CapStuck& s, const bool hard) -> bool
+// S415 R36d: healerLow: capPassSoftOnly's MP test still fails on this look (a bot healer under kHardHealerFloorMPP).
+inline auto capHardBarred(const CapStuck& s, const bool hard, const bool healerLow) -> bool
 {
-    return hard && s.since != 0 && !s.gaveUp;
+    return hard && healerLow && s.since != 0 && !s.gaveUp;
 }
 
 // barred: this look's hard target is barred (the soft pass found nothing, or capHardBarred). True once, when a

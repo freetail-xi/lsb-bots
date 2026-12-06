@@ -876,7 +876,7 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
     // settled (kNewCampSettleMs). An MP/HP hold kneels the party (partyRestAsked). Capped at kReadyCapMs; once capped,
     // no ready check until the next pull leaves.
     // R24 audit: the cap's pass is short: later fights at camp must not leave a dry healer unchecked.
-    if (pull.readyCapped && partyLocalMs(tick) - pull.readyCappedAtMs > 60'000)
+    if (partyready::capPassOver(pull.readyCapped, pull.readyCappedAtMs, partyLocalMs(tick)))
     {
         pull.readyCapped = false;
     }
@@ -1910,6 +1910,7 @@ void moveCamp(CBattleEntity* PLeader, const position_t& pos)
         it->second.linkStall    = {};
         it->second.readyWaived.clear(); // S415 R25
         it->second.compStall = {};      // S415 R26: the composition cap's stall starts over at the new camp
+        it->second.capStuck  = {};      // S415 R36d: with readyCapped
     }
     it->second.camp = pos;
     it->second.zone = PLeader->getZone();
@@ -1985,6 +1986,7 @@ void setCamp(CBattleEntity* PLeader)
         pull.linkStall    = {}; // S415 R24: the link rule's stall starts over at the new camp
         pull.readyWaived.clear(); // S415 R25
         pull.compStall = {};      // S415 R26
+        pull.capStuck  = {};      // S415 R36d: with readyCapped
     }
     pull.zone    = PLeader->getZone();
     pull.camp    = PLeader->loc.p;
@@ -3684,10 +3686,16 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             bool capSoftOnly = false; // this look re-picked soft (the pull keeps the healer-dry abort on)
             bool capBarred   = false; // the hard target is not pullable for the dry clock
             bool capNone     = false; // the capped pass found nothing easier: no pull this look
+            // S415 R36d: the pass expires here too (a capNone look returns before waitingOn, which expired it alone).
+            if (partyready::capPassOver(pull->readyCapped, pull->readyCappedAtMs, partyLocalMs(tick)))
+            {
+                pull->readyCapped = false;
+            }
             if (partyLocalFirstOn() && !pull->force && PMob != nullptr)
             {
-                const bool hardLook = hardPull(PChar, lvLook, PMob);
-                if (partyready::capPassSoftOnly(pull->readyCapped && !pull->capStuck.gaveUp, hardLook, lowestHealerMPP(PChar, *pull)))
+                const bool hardLook  = hardPull(PChar, lvLook, PMob);
+                const int  lowHealer = lowestHealerMPP(PChar, *pull);
+                if (partyready::capPassSoftOnly(pull->readyCapped && !pull->capStuck.gaveUp, hardLook, lowHealer))
                 {
                     capSoftOnly = true;
                     auto* PSoft = pickTarget(PChar, *pull, tick, nullptr, true);
@@ -3700,8 +3708,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 }
                 else
                 {
-                    capBarred = preywin::capHardBarred(pull->capStuck, hardLook);
+                    capBarred = preywin::capHardBarred(pull->capStuck, hardLook, lowHealer < partyready::kHardHealerFloorMPP);
                 }
+                // S415 R36d: nothing barred feeds a clock while too few are at camp.
+                capBarred = capBarred && !tooFewNow;
                 if (preywin::capStuckStep(pull->capStuck, capBarred, pull->boundHere, partyLocalMs(tick)))
                 {
                     const auto* PLead = leaderOfParty(PChar);
@@ -3749,7 +3759,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 const auto  nowMs     = partyLocalMs(tick);
                 if ((!belowHold || familyDry) &&
                     pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr && !capBarred,
-                                          skipped.boundMob != nullptr || linkStuck || skipped.familyMob != nullptr || capBarred, nowMs, preywin::dryAfterMs()))
+                                          skipped.boundMob != nullptr || linkStuck || skipped.familyMob != nullptr || capBarred ||
+                                              preywin::familyDrySkips(familyDry, skipped.familyMob != nullptr,
+                                                                      skipped.mob != nullptr || skipped.healerMob != nullptr || skipped.linkMob != nullptr),
+                                          nowMs, preywin::dryAfterMs()))
                 {
                     // R35c: the line names the release that let the clock run.
                     std::string why;

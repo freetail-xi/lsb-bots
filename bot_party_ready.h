@@ -29,6 +29,7 @@ inline constexpr int          kTankFloorHPP     = 80;
 inline constexpr std::int64_t kSettleMs         = 30 * 1000;
 inline constexpr std::int64_t kNewCampSettleMs  = 45 * 1000;
 inline constexpr std::int64_t kReadyCapMs       = 5 * 60 * 1000; // the R19 rest cap
+inline constexpr std::int64_t kReadyCapPassMs   = 60 * 1000;     // R24 audit: the capped pass lasts at most this
 inline constexpr int          kHealerOutMPP     = 15;
 inline constexpr int          kLowHealerLevel   = 30;
 inline constexpr int          kEnfeebleMPP      = 70;
@@ -160,6 +161,13 @@ inline constexpr auto healerFloorFor(const bool hard) -> int
 inline constexpr auto rangeHolds(const bool healer, const bool puller, const bool realInParty, const bool realMember) -> bool
 {
     return healer && !puller && !realInParty && !realMember;
+}
+
+// S415 R36d: the capped pass is over (cappedAtMs older than kReadyCapPassMs): the ready check runs again. Asked at the
+// start of the Waiting look too (before capPassSoftOnly): a look that returns before waitingOn must not keep the pass on.
+inline constexpr auto capPassOver(const bool capped, const std::int64_t cappedAtMs, const std::int64_t now) -> bool
+{
+    return capped && now - cappedAtMs > kReadyCapPassMs;
 }
 
 // S415 R36b: the ready cap's pass (readyCapped: no ready check for 60 s) never waives the hard floor. capped: the pass is

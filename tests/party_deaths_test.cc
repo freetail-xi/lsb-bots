@@ -228,74 +228,126 @@ void r36b()
     check(pullcap::wipeMarkLevel(10, 12) == 12 && pullcap::wipeMarkLevel(13, 12) == 13, "spread wipe mark level: max(party avg, camp avg)");
 }
 
-// S415 R36c: the capped pass's barred hard target (one party, 10 s looks). The ready check holds the bot healer at 50%
-// (HealerMP at the 70% floor) for its 5-min cap, then a 60 s capped pass, then holds again. Only VT+ prey is up.
-// Returns ms until the party moves (table: the dry give-up drops the camp) or the rule gives up (non-table); -1: never.
-auto capStuckRun(const bool table, const bool fixed) -> std::int64_t
+// S415 R36c/R36d: the capped pass's barred hard target (one party, 10 s looks), as bot_pull.cpp's pull runs it. Only VT+
+// prey is up and the bot healer stays at healerMpp. The look: (R36d, lookExpires) the pass expires; the capped pass
+// re-picks soft, finds nothing (capNone: return before waitingOn) or bars the hard target off the pass. waitingOn (not
+// on a capNone look): the pass expires; off the pass the ready check holds the healer (HealerMP, kneels) for its 5-min
+// cap, then the next 60 s capped pass. Out: ms until the party moves (table: the dry give-up) or the rule gives up
+// (non-table), -1 never; kneelAfterPass: looks the party knelt after the first pass ran out.
+struct CapRun
 {
+    std::int64_t moved{ -1 };
+    int          kneelAfterPass{};
+};
+
+auto capStuckRun(const bool table, const bool fixed, const bool lookExpires = true, const int healerMpp = 50) -> CapRun
+{
+    CapRun            out;
     preywin::CapStuck stuck;
     pullcap::BoundDry dry;
     std::int64_t      holdSince = 0;
     std::string       holdKey;
     bool              capped    = false;
     std::int64_t      cappedAt  = 0;
+    bool              passed    = false;
+    std::vector<partyready::ReadyMember> party(2);
+    party[0].name   = "Thaddeus";
+    party[0].healer = true;
+    party[0].mpp    = healerMpp;
+    party[1].name   = "Enoch";
+    party[1].tank   = true;
+    const bool low  = healerMpp < partyready::kHardHealerFloorMPP;
     for (std::int64_t now = kSec; now <= 60 * kMin; now += 10 * kSec)
     {
-        if (capped && now - cappedAt > kMin)
+        // The look.
+        if (lookExpires && partyready::capPassOver(capped, cappedAt, now))
         {
             capped = false;
         }
-        // The look (before waitingOn), as bot_pull.cpp's pull: hard target, bot healer at 50%, nothing easier up.
-        bool barred = false;
-        if (partyready::capPassSoftOnly(capped && !stuck.gaveUp, true, 50))
+        bool barred  = false;
+        bool capNone = false;
+        if (partyready::capPassSoftOnly(capped && !stuck.gaveUp, true, healerMpp))
         {
-            barred = true; // the soft re-pick found nothing
+            barred  = true; // the soft re-pick found nothing
+            capNone = true;
         }
         else
         {
-            barred = preywin::capHardBarred(stuck, true);
+            barred = preywin::capHardBarred(stuck, true, low);
         }
-        if (fixed && preywin::capStuckStep(stuck, barred, table, now) && !table)
+        if (fixed && preywin::capStuckStep(stuck, barred, table, now) && !table && out.moved < 0)
         {
-            return now;
+            out.moved = now;
         }
         const bool pullable = fixed ? !barred : true; // R36b: the hard target always counted as pullable
         const bool lifted   = table && fixed && barred;
         pullcap::boundDryStep(dry, lifted, pullable, fixed && barred, now, preywin::dryAfterMs());
-        if (pullcap::boundGiveUpStep(dry, now))
+        if (pullcap::boundGiveUpStep(dry, now) && out.moved < 0)
         {
-            return now; // watchCampLevel: capDryGaveUp drops the camp
+            out.moved = now; // watchCampLevel: capDryGaveUp drops the camp
         }
-        // waitingOn off the pass: the HealerMP hold, capped at 5 min.
-        if (!capped && partyready::readyHoldStep(holdSince, holdKey, "6:Thaddeus", now))
+        if (capNone)
+        {
+            continue; // returns before waitingOn
+        }
+        // waitingOn.
+        if (partyready::capPassOver(capped, cappedAt, now))
+        {
+            capped = false;
+        }
+        if (capped)
+        {
+            continue;
+        }
+        const auto verdict = partyready::readyCheck(party, 0, partyready::healerFloorFor(true));
+        if (verdict.hold == partyready::Hold::None)
+        {
+            holdSince = 0;
+            holdKey.clear();
+            continue;
+        }
+        if (partyready::readyHoldStep(holdSince, holdKey, "6:Thaddeus", now))
         {
             capped    = true;
             cappedAt  = now;
+            passed    = true;
             holdSince = 0;
             holdKey.clear();
         }
+        else if (passed && partyready::kneels(verdict.hold))
+        {
+            ++out.kneelAfterPass;
+        }
     }
-    return -1;
+    return out;
 }
 
 void r36c()
 {
     // Item 1: stuck forever before, moves within the cap + dry + give-up time now.
-    check(capStuckRun(true, false) == -1, "R36b: table camp, VT+ only, healer under 70%: never moves (red)");
-    const auto tableAt = capStuckRun(true, true);
+    check(capStuckRun(true, false).moved == -1, "R36b: table camp, VT+ only, healer under 70%: never moves (red)");
+    const auto tableAt = capStuckRun(true, true).moved;
     check(tableAt > 0 && tableAt <= partyready::kReadyCapMs + preywin::dryAfterMs() + pullcap::kBoundGiveUpMs + kMin,
           "R36c: table camp, VT+ only, healer under 70%: dry, then the give-up drops the camp");
-    const auto otherAt = capStuckRun(false, true);
+    const auto otherAt = capStuckRun(false, true).moved;
     check(otherAt > 0 && otherAt <= partyready::kReadyCapMs + preywin::capStuckGiveUpMs() + kMin,
           "R36c: non-table camp: the no-waive rule gives up after dry + give-up time");
     {
         preywin::CapStuck st;
-        check(!preywin::capHardBarred(st, true), "not barred before a capped pass found nothing");
+        check(!preywin::capHardBarred(st, true, true), "not barred before a capped pass found nothing");
         preywin::capStuckStep(st, true, true, 5 * kMin);
-        check(preywin::capHardBarred(st, true) && !preywin::capHardBarred(st, false), "barred: the hard target only, kept off the pass");
+        check(preywin::capHardBarred(st, true, true) && !preywin::capHardBarred(st, false, true), "barred: the hard target only, kept off the pass");
+        check(!preywin::capHardBarred(st, true, false), "R36d: healer back at the hard floor: not barred");
         check(!preywin::capStuckStep(st, true, true, 60 * kMin), "a table camp never gives the rule up (the dry clock moves it)");
         check(!preywin::capStuckStep(st, false, false, 60 * kMin) && st.since == 5 * kMin, "a look with nothing barred keeps the clock (frozen)");
     }
+    // R36d item 1: the pass expires in the look, so the HealerMP hold (kneel) runs between capped passes.
+    check(capStuckRun(true, true, false, 55).kneelAfterPass == 0, "R36c: pass expired only in waitingOn: never kneels again after the first pass (red)");
+    check(capStuckRun(true, true, true, 55).kneelAfterPass > 0, "R36d: healer at 55% kneels between capped passes");
+    check(partyready::capPassOver(true, 0, partyready::kReadyCapPassMs + 1) && !partyready::capPassOver(true, 0, partyready::kReadyCapPassMs) &&
+              !partyready::capPassOver(false, 0, kMin * 10),
+          "capPassOver: 60 s");
+
     // Exempt healers: the caller passes 100 for a real player / trust / real-player party: no soft-only.
     check(!partyready::capPassSoftOnly(true, true, 100), "healers that can't rest (real players, trusts): exempt");
 
@@ -322,6 +374,32 @@ void r36c()
         check(openFired, "control: without the hold the short step-up fires");
         check(!heldFired && !held.notch && !pullcap::shortLifted(held), "R36c: mark here, marked mobs out of reach: no step-up or lift in 30 min");
     }
+    // R36d item 2: a Full party (table camp) with a mark in the zone and only linking packs in the window (the link rule
+    // may lift for it: no linkStuck). The stalls hold on the mark; the packs must start the dry clock.
+    for (const bool fixed : { false, true })
+    {
+        pullcap::BoundDry dry;
+        std::int64_t      moved = -1;
+        for (std::int64_t now = kSec; now <= 30 * kMin && moved < 0; now += 10 * kSec)
+        {
+            const bool held      = preywin::familyOnly(false, false, true);
+            const bool familyDry = preywin::familyDryRuns(true, false, false, false, true);
+            const bool skip      = fixed ? preywin::familyDrySkips(familyDry, false, true) : false; // R36c: boundMob / linkStuck / familyMob only
+            if (held && pullcap::boundDryStep(dry, familyDry, false, skip, now, preywin::dryAfterMs()))
+            {
+                moved = now;
+            }
+        }
+        if (fixed)
+        {
+            check(moved > 0 && moved <= preywin::dryAfterMs() + kMin, "R36d: mark here, only linking packs: dry within the dry time (moves)");
+        }
+        else
+        {
+            check(moved < 0, "R36c: mark here, only linking packs: frozen, never dry (red)");
+        }
+    }
+    check(!preywin::familyDrySkips(false, true, true), "no family dry: no family skip");
 }
 
 } // namespace
