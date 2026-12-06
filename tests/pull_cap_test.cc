@@ -685,6 +685,11 @@ auto main() -> int
         const auto farmLv = maxPullLevel(pullLevels(72, 3, 72, true, 3, 72, true, true, std::nullopt, false, true));
         check(farmLv > 74 && farmLv <= 77, "R33 bound: a farm party's lift opens the old window (past avg+2, within the band)");
         check(maxPullLevel(pullLevels(72, 3, 72, true, 3, 72, true, true, std::nullopt, true, true)) == 74, "R33 bound: at a table camp: avg+2");
+        {
+            // R33 audit: a top member exactly at the camp band (toughest 0): the bound lowers the level and must flag it.
+            const auto lv = pullLevels(16, 5, 11, true, 5, 11, true, true, std::nullopt, true, false);
+            check(maxPullLevel(lv) == 13 && lv.boundCapped, "R33 audit: level lowered by the bound is boundCapped");
+        }
 
         const std::int64_t t0 = 80 * kMin;
         BoundDry d;

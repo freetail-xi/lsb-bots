@@ -179,6 +179,7 @@ inline auto pullLevels(const int level, const int size, const int avgAll, const 
             out.beforeHealer += down;
             out.beforeBound += down;
             out.level = boundTop;
+            out.boundCapped = true; // R33 audit: lowering the level alone is a bound (toughest may already be 0)
         }
         if (boundTop - out.level < out.toughest)
         {

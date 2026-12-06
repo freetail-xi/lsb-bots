@@ -3301,7 +3301,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 {
                     const auto stepped = pullLevels(PChar, pull, camp);
                     ShowInfoFmt("bots: {}'s party composition cap: nothing pullable under it for {} min, pulls up to lv{} ({})", lead, step * 4,
-                                pullcap::maxPullLevel(stepped), step == 1 ? "one level more" : "cap off, bounded at the released window");
+                                pullcap::maxPullLevel(stepped), step == 1 ? "one level more" : (pull->boundHere && !pull->boundDry.gaveUp ? "cap off, bounded at the released window" : "cap off"));
                     skipped.healerMob = nullptr;
                     skipped.boundMob  = nullptr; // S415 R33: the widened window may now allow it
                     PMob              = pickTarget(PChar, *pull, tick);

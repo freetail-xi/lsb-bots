@@ -14319,7 +14319,7 @@ auto claimLiveReplacement(CCharEntity* leader, const TableStay& stay, const uint
     {
         return std::nullopt;
     }
-    const auto next = pickLivePartySpot(leader, stay.index, exceptId);
+    const auto next = pickLivePartySpot(leader, stay.index, exceptId, &stay.leftDry);
     if (!next || next->id == exceptId || !campSpotById(next->id))
     {
         return std::nullopt;
@@ -14564,7 +14564,7 @@ void noteDeadCampMarks()
             std::optional<camps::Spot> replacement;
             if (leaderOnline && !alreadyHeld && !claimed)
             {
-                if (const auto next = pickLivePartySpot(leader, stay.index, stay.spotNext))
+                if (const auto next = pickLivePartySpot(leader, stay.index, stay.spotNext, &stay.leftDry))
                 {
                     if (next->id != stay.spotNext && campSpotById(next->id).has_value())
                     {
