@@ -312,17 +312,19 @@ inline auto oldtonThrough(const std::uint16_t to, const std::uint16_t goal, cons
     return to == kOldtonMovalpolos && goal != kOldtonMovalpolos && goal != kNewtonMovalpolos && goal != kMineShaft2716;
 }
 
-// S415 R34b (routing fix, no switch): a dungeon toll. Every line INTO a dungeon zone that is not the walk's goal (nor a
-// zone the goal lies behind: Oldton for a Newton / Mine Shaft #2716 goal, Newton for a Mine Shaft goal) adds 10 min to
-// the planner's price on every walk that may cross dungeons (citizen and shop keep noDungeon: no dungeon at all). The
-// straight-line price makes a dungeon a shortcut the walk does not finish (R31 Oldton); R34 closed Konschtat z304 and
-// the planner then offered Port Bastok -> Selbina as a 10-line road through Zeruhn, Korroloka, Kuftal and Gustav (~21 min
-// straight, under the 30 min cap) to lv10-15 parties. Four tolls put it at ~61 min: over the cap. One-dungeon roads that
-// fit stay (Valkurm -> Gustav -> Cape Teriggan). The same toll goes into footReach toward a camp (recruitFootHops: camp
-// reach, recruit bands, partyRoutes' priced check).
-inline constexpr float kDungeonTollSeconds = 600.0f;
+// S415 R34c (routing fix, no switch; replaces R34b's +10 min toll, which cut off the deserts, Rabao, Cape Teriggan and
+// the Valley of Sorrows): a dungeon COUNT. On every walk but citizen / shop (those keep noDungeon: no dungeon at all) a
+// road may cross at most kMaxRoadDungeons dungeon zones that are not the walk's goal (nor a zone the goal lies behind:
+// Oldton for a Newton / Mine Shaft #2716 goal, Newton for a Mine Shaft goal). The planner first plans with no such
+// dungeon and keeps that road when it fits the cap; otherwise it plans again with the limit (a state-expanded search:
+// node x dungeons used 0..2, NgNodes::tiers). The reach searches (reachFrom, footReach toward a camp) take the same limit
+// and price the best road under it, no toll. Why: with Konschtat z304 closed (R34) the planner offered Port Bastok ->
+// Selbina as Zeruhn, Korroloka, (Altepa,) Kuftal, Gustav: four dungeons, ~21 min straight, to lv10-15 parties. Two
+// dungeons still let Bastok reach Western Altepa (Zeruhn + Korroloka) and Jeuno reach Rabao (Gustav + Kuftal).
+inline constexpr std::uint8_t kMaxRoadDungeons = 2;
 
-inline auto dungeonTollFree(const std::uint16_t into, const std::uint16_t goal) -> bool
+// Entering dungeon `into` on a walk to `goal` does not count: it is the goal, or the goal lies behind it.
+inline auto dungeonFree(const std::uint16_t into, const std::uint16_t goal) -> bool
 {
     if (into == goal)
     {
@@ -335,10 +337,16 @@ inline auto dungeonTollFree(const std::uint16_t into, const std::uint16_t goal) 
     return into == kNewtonMovalpolos && goal == kMineShaft2716;
 }
 
-// The toll for a line into `into` (a dungeon or not) on a walk to `goal`.
-inline auto dungeonToll(const bool dungeon, const std::uint16_t into, const std::uint16_t goal) -> float
+// A search with no single goal (reachFrom's BFS): a dungeon `at` passed THROUGH on the way on to `next` is free only when
+// `next` lies behind it (the walk's goal is then `next` or further behind: Oldton -> Newton / Mine Shaft, Newton -> Mine
+// Shaft; R31's seal keeps such a walk from going on anywhere else).
+inline auto dungeonFreeStep(const std::uint16_t at, const std::uint16_t next) -> bool
 {
-    return dungeon && !dungeonTollFree(into, goal) ? kDungeonTollSeconds : 0.0f;
+    if (at == kOldtonMovalpolos)
+    {
+        return next == kNewtonMovalpolos || next == kMineShaft2716;
+    }
+    return at == kNewtonMovalpolos && next == kMineShaft2716;
 }
 
 // S415 R34: oldtonThrough for a search with no single goal: reachFrom's hop BFS (zoneReach, partyRoutes) and footReach
@@ -490,53 +498,78 @@ struct NgNodes
 {
     std::uint16_t zones{};
     bool          layers{};
+    // S415 R34c: copies of the whole layout, one per count of non-goal dungeons crossed so far (0 .. tiers-1). 1 is the
+    // plain layout; the planner's dungeon pass and footReach toward a camp use kMaxRoadDungeons + 1.
+    std::uint8_t  tiers{ 1 };
 
     [[nodiscard]] auto base() const -> std::uint16_t
     {
         return static_cast<std::uint16_t>(layers ? 2 * zones : zones);
     }
-    [[nodiscard]] auto width() const -> std::uint16_t
+    // One tier's nodes: the zones (per layer) and the terrace node(s).
+    [[nodiscard]] auto inner() const -> std::uint16_t
     {
         return static_cast<std::uint16_t>(base() + (layers ? 2 : 1));
     }
-    [[nodiscard]] auto terrace(const bool layer1) const -> std::uint16_t
+    [[nodiscard]] auto width() const -> std::uint16_t
     {
-        return static_cast<std::uint16_t>(base() + (layers && layer1 ? 1 : 0));
+        return static_cast<std::uint16_t>(inner() * (tiers == 0 ? 1 : tiers));
+    }
+    [[nodiscard]] auto tier(const std::uint16_t node) const -> std::uint8_t
+    {
+        return static_cast<std::uint8_t>(node / inner());
+    }
+    // The tier-0 node for `node`.
+    [[nodiscard]] auto strip(const std::uint16_t node) const -> std::uint16_t
+    {
+        return static_cast<std::uint16_t>(node % inner());
+    }
+    [[nodiscard]] auto terrace(const bool layer1, const std::uint8_t onTier = 0) const -> std::uint16_t
+    {
+        return static_cast<std::uint16_t>(base() + (layers && layer1 ? 1 : 0) + onTier * inner());
     }
     [[nodiscard]] auto isTerrace(const std::uint16_t node) const -> bool
     {
-        return node >= base() && node < width();
+        return strip(node) >= base();
     }
     [[nodiscard]] auto layer1(const std::uint16_t node) const -> bool
     {
-        return isTerrace(node) ? node == base() + 1 : layers && node >= zones && node < base();
+        const auto n = strip(node);
+        return isTerrace(n) ? n == base() + 1 : layers && n >= zones && n < base();
     }
     [[nodiscard]] auto zone(const std::uint16_t node) const -> std::uint16_t
     {
-        if (isTerrace(node))
+        const auto n = strip(node);
+        if (isTerrace(n))
         {
             return kNorthGustaberg;
         }
-        return static_cast<std::uint16_t>(layers && node >= zones ? node - zones : node);
+        return static_cast<std::uint16_t>(layers && n >= zones ? n - zones : n);
     }
-    // The node for a bot (or a landing) at height y in `zone` on that layer.
-    [[nodiscard]] auto nodeOf(const std::uint16_t zoneId, const bool layer1, const float y) const -> std::uint16_t
+    // The node for a bot (or a landing) at height y in `zone` on that layer (and tier).
+    [[nodiscard]] auto nodeOf(const std::uint16_t zoneId, const bool layer1, const float y, const std::uint8_t onTier = 0) const -> std::uint16_t
     {
         if (zoneId == kNorthGustaberg && !ngOffTerrace(y))
         {
-            return terrace(layer1);
+            return terrace(layer1, onTier);
         }
-        return static_cast<std::uint16_t>(layers && layer1 ? zoneId + zones : zoneId);
+        return static_cast<std::uint16_t>((layers && layer1 ? zoneId + zones : zoneId) + onTier * inner());
     }
-    // Where a zone line out of `from` goes: nullopt when the line does not leave from that node's level.
-    [[nodiscard]] auto lineTarget(const std::uint16_t from, const std::string_view tag, const std::uint16_t toZone, const float landY) const
+    // Where a zone line out of `from` goes: nullopt when the line does not leave from that node's level. S415 R34c:
+    // `dungeon` (the line enters a counted dungeon) lands one tier up; nullopt past the last tier (too many dungeons).
+    [[nodiscard]] auto lineTarget(const std::uint16_t from, const std::string_view tag, const std::uint16_t toZone, const float landY, const bool dungeon = false) const
         -> std::optional<std::uint16_t>
     {
         if (ngLineOffLevel(zone(from), tag, isTerrace(from)))
         {
             return std::nullopt;
         }
-        return nodeOf(toZone, layer1(from), landY);
+        const auto onTier = static_cast<std::uint8_t>(tier(from) + (dungeon ? 1 : 0));
+        if (onTier >= (tiers == 0 ? 1 : tiers))
+        {
+            return std::nullopt;
+        }
+        return nodeOf(toZone, layer1(from), landY, onTier);
     }
 };
 

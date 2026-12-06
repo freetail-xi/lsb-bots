@@ -116,14 +116,18 @@ struct Result
     std::vector<std::string> tags;
     bool                     found{};
     float                    seconds{};
+    int                      dungeons{}; // S415 R34c: counted dungeons on the road (the goal node's tier)
+    bool                     dungeonPass{};
 };
 
 // One label per node; a node's lines are those lineTarget lets out of it; a landing picks the node by its y.
 // oldtonRule: S415 R31's oldtonThrough (the planner's exitOpen / relax skip); false is the R30 planner.
 // deadRule: S415 R34's one-way dead lines (partylocal::deadLine: Konschtat z304 -> Valkurm); false is the R31 planner.
 // lines: the graph (kLines, or kLines plus R34's long road round by the desert).
-auto plan(const NgNodes& nodes, const std::uint16_t startZone, const P& at, const std::uint16_t goal, const bool split = true, const bool oldtonRule = true,
-          const bool deadRule = true, const std::vector<Line>& lines = kLines, const bool tollRule = true) -> Result
+// countPass (S415 R34c): 0 off (no dungeon count), 1 the first pass (no counted dungeon), 2 the dungeon pass (nodes.tiers
+// set: one tier per counted dungeon, lineTarget refuses past the last).
+auto planPass(const NgNodes& nodes, const std::uint16_t startZone, const P& at, const std::uint16_t goal, const bool split, const bool oldtonRule,
+              const bool deadRule, const std::vector<Line>& lines, const int countPass) -> Result
 {
     const auto          width = nodes.width();
     std::vector<float>  dist(width, std::numeric_limits<float>::infinity());
@@ -153,8 +157,9 @@ auto plan(const NgNodes& nodes, const std::uint16_t startZone, const P& at, cons
         if (nodes.zone(u) == goal)
         {
             Result r;
-            r.found   = true;
-            r.seconds = dist[u];
+            r.found    = true;
+            r.seconds  = dist[u];
+            r.dungeons = split ? nodes.tier(u) : 0;
             for (int n = u; n != start; n = prev[n])
             {
                 r.tags.insert(r.tags.begin(), lines[static_cast<std::size_t>(via[n])].tag);
@@ -176,11 +181,15 @@ auto plan(const NgNodes& nodes, const std::uint16_t startZone, const P& at, cons
             {
                 continue;
             }
-            const float toll = tollRule ? dungeonToll(dungeonZone(line.to), line.to, goal) : 0.0f;
+            const bool counted = countPass != 0 && dungeonZone(line.to) && !dungeonFree(line.to, goal);
+            if (counted && countPass == 1)
+            {
+                continue;
+            }
             std::uint16_t v = line.to;
             if (split)
             {
-                const auto target = nodes.lineTarget(u, line.tag, line.to, line.land.y);
+                const auto target = nodes.lineTarget(u, line.tag, line.to, line.land.y, counted);
                 if (!target)
                 {
                     continue;
@@ -191,7 +200,7 @@ auto plan(const NgNodes& nodes, const std::uint16_t startZone, const P& at, cons
             {
                 continue; // R28's blanket skip on a single North Gustaberg node (only the terrace lines, off the terrace)
             }
-            const float next = dist[u] + walk(entry[u], line.origin) + toll;
+            const float next = dist[u] + walk(entry[u], line.origin);
             if (done[v] == 0 && next < dist[v])
             {
                 dist[v]  = next;
@@ -201,6 +210,29 @@ auto plan(const NgNodes& nodes, const std::uint16_t startZone, const P& at, cons
             }
         }
     }
+}
+
+constexpr float kCapSeconds = 30.0f * 60.0f; // MOVE_HOP_MINUTES 30
+
+// The planner's shape. countRule (S415 R34c): first a road with no counted dungeon, kept when under the cap; else the
+// dungeon pass (at most kMaxRoadDungeons). false: no count (the planner before R34c).
+auto plan(const NgNodes& nodes, const std::uint16_t startZone, const P& at, const std::uint16_t goal, const bool split = true, const bool oldtonRule = true,
+          const bool deadRule = true, const std::vector<Line>& lines = kLines, const bool countRule = true) -> Result
+{
+    if (!countRule)
+    {
+        return planPass(nodes, startZone, at, goal, split, oldtonRule, deadRule, lines, 0);
+    }
+    const auto first = planPass(nodes, startZone, at, goal, split, oldtonRule, deadRule, lines, 1);
+    if (first.found && first.seconds <= kCapSeconds)
+    {
+        return first;
+    }
+    NgNodes tiered = nodes;
+    tiered.tiers   = static_cast<std::uint8_t>(kMaxRoadDungeons + 1);
+    auto second    = planPass(tiered, startZone, at, goal, split, oldtonRule, deadRule, lines, 2);
+    second.dungeonPass = true;
+    return second;
 }
 
 auto joined(const std::vector<std::string>& tags) -> std::string
@@ -265,6 +297,115 @@ auto towardHops(const std::uint16_t camp, const std::uint16_t at, const bool rul
         }
     }
     return hops[at];
+}
+
+// S415 R34c: reachFrom's state BFS (zone x counted dungeons passed through, at most kMaxRoadDungeons; dead lines and the
+// Oldton seal) over `lines`. Hops to `goal`, -1 unreached. count false: no dungeon count.
+auto reachCountHops(const std::vector<Line>& lines, const std::uint16_t start, const std::uint16_t goal, const bool count) -> int
+{
+    struct S
+    {
+        std::uint16_t zone;
+        int           hops;
+        int           used;
+    };
+    std::vector<int>  hops(kZones, -1);
+    std::vector<char> seen(static_cast<std::size_t>(kZones) * (kMaxRoadDungeons + 1), 0);
+    std::vector<S>    queue{ { start, 0, 0 } };
+    hops[start] = 0;
+    seen[start] = 1;
+    for (std::size_t i = 0; i < queue.size(); ++i)
+    {
+        const auto node = queue[i];
+        if (node.hops >= 16)
+        {
+            continue;
+        }
+        const bool here = count && node.zone != start && dungeonZone(node.zone);
+        for (const auto& line : lines)
+        {
+            if (line.from != node.zone || deadLine(line.from, line.tag) || oldtonSealed(start, node.zone, line.to))
+            {
+                continue;
+            }
+            const int used = node.used + (here && !dungeonFreeStep(node.zone, line.to) ? 1 : 0);
+            if (used > kMaxRoadDungeons)
+            {
+                continue;
+            }
+            const auto state = static_cast<std::size_t>(used) * kZones + line.to;
+            if (seen[state] != 0)
+            {
+                continue;
+            }
+            seen[state] = 1;
+            if (hops[line.to] < 0)
+            {
+                hops[line.to] = node.hops + 1;
+            }
+            queue.push_back({ line.to, node.hops + 1, used });
+        }
+    }
+    return hops[goal];
+}
+
+// S415 R34c: footReach toward a camp (recruitFootHops: camp reach, recruit bands): Dijkstra from the camp over the lines
+// taken backwards (this file's graph holds one direction): a line A -> B is the walker's way from A into B, so expanding
+// B pays B if it is a counted dungeon (not the camp's zone, nor one it lies behind) by moving A up a tier, at most
+// kMaxRoadDungeons. ep[B] is where the walker leaves B (the next line's origin). Seconds for a walker in `at`, or -1.
+auto towardSeconds(const std::vector<Line>& lines, const std::uint16_t camp, const std::uint16_t at) -> float
+{
+    constexpr int     kT = kMaxRoadDungeons + 1;
+    const std::size_t width = static_cast<std::size_t>(kZones) * kT;
+    std::vector<float> dist(width, std::numeric_limits<float>::infinity());
+    std::vector<P>     ep(width);
+    std::vector<char>  done(width, 0);
+    dist[camp] = 0.0f;
+    for (;;)
+    {
+        int best = -1;
+        for (std::size_t i = 0; i < width; ++i)
+        {
+            if (done[i] == 0 && dist[i] < std::numeric_limits<float>::infinity() && (best < 0 || dist[i] < dist[static_cast<std::size_t>(best)]))
+            {
+                best = static_cast<int>(i);
+            }
+        }
+        if (best < 0)
+        {
+            break;
+        }
+        const auto u       = static_cast<std::size_t>(best);
+        done[u]            = 1;
+        const auto zone    = static_cast<std::uint16_t>(u % kZones);
+        const int  tier    = static_cast<int>(u / kZones);
+        const bool counted = dungeonZone(zone) && !dungeonFree(zone, camp);
+        for (const auto& line : lines)
+        {
+            if (line.to != zone || deadLine(line.from, line.tag) || oldtonSealed(camp, zone, line.from))
+            {
+                continue;
+            }
+            const int t = tier + (counted ? 1 : 0);
+            if (t >= kT)
+            {
+                continue;
+            }
+            const auto  v    = static_cast<std::size_t>(t) * kZones + line.from;
+            const float next = dist[u] + (u == camp ? 10.0f : walk(line.land, ep[u]));
+            if (done[v] == 0 && next < dist[v])
+            {
+                dist[v] = next;
+                ep[v]   = line.origin;
+            }
+        }
+    }
+    float best = std::numeric_limits<float>::infinity();
+    for (int t = 0; t < kT; ++t)
+    {
+        best = std::min(best, dist[static_cast<std::size_t>(t) * kZones + at]);
+    }
+    return best < std::numeric_limits<float>::infinity() ? best : -1.0f;
 }
 
 } // namespace
@@ -515,9 +656,11 @@ int main()
         const auto shortSel = plan(one, kPortBastok, pbAt, kSelbina, true, true, false, world, false);
         check(shortSel.found && shortSel.tags[4] == "z304" && shortSel.seconds < longSel.seconds, "R34: ... the R31 plan (z304) was the cheaper one");
 
-        // ---- R34b: the dungeon toll (10 min a line into a dungeon that is not the goal / what it lies behind) ----
+        // ---- R34c: the dungeon count (R34b's toll is gone): at most 2 counted dungeons, a no-dungeon road first ----
         // The real lines round both ways: the desert (above) and the Jeuno ring (Konschtat z302 Pashhow z312 Rolanberry
-        // z322 Batallia z2x0 Jugner z2w0 La Theine z2u4 Valkurm, all outdoors), plus Valkurm z2v6 Gustav z5w0 Cape Teriggan.
+        // z322 Batallia z2x0 Jugner z2w0 La Theine z2u4 Valkurm, all outdoors); Valkurm z2v6 Gustav z5w0 Cape Teriggan
+        // z350 Kuftal z4u0 Western Altepa z3h4 Rabao; Lower Jeuno z6t2 Upper Jeuno z6s0 Batallia.
+        constexpr std::uint16_t kUpperJeuno = 244, kLowerJeuno = 245, kRabao = 247;
         world.insert(world.end(), {
             { kKonschtat, "z302", kPashhow, { 520.100f, 26.451f, 752.858f }, { -543.423f, 22.197f, -647.550f } },
             { kPashhow, "z312", kRolanberry, { 551.257f, 20.719f, 697.035f }, { -117.506f, -3.282f, -920.604f } },
@@ -527,53 +670,114 @@ int main()
             { kLaTheine, "z2u4", kValkurm, { 160.169f, 24.326f, -764.007f }, { 760.069f, -9.949f, 409.269f } },
             { kValkurm, "z2v6", kGustav, { -767.866f, -11.956f, 18.376f }, { 280.502f, -51.820f, 100.019f } },
             { kGustav, "z5w0", kTeriggan, { -260.017f, -23.161f, -280.011f }, { 260.398f, 5.823f, 435.661f } },
+            { kTeriggan, "z350", kKuftal, { -218.710f, -3.046f, -328.023f }, { 20.370f, -21.104f, 275.782f } },
+            { kKuftal, "z4u0", kWestAltepa, { -20.034f, -23.995f, -245.611f }, { -19.901f, 13.607f, 440.058f } },
+            { kWestAltepa, "z3h4", kRabao, { 420.284f, 4.911f, 363.912f }, { -20.052f, 6.074f, -122.408f } },
+            { kLowerJeuno, "z6t2", kUpperJeuno, { 0.177f, -6.280f, 59.589f }, { 7.042f, -0.642f, -53.100f } },
+            { kUpperJeuno, "z6s0", kBatallia, { -106.095f, -4.637f, 189.999f }, { 486.298f, 4.169f, -159.953f } },
         });
         // The Bastok Markets <-> South Gustaberg pair above has made-up positions (only the R29 plan shape needed it); a
         // price here wants real ones, so it is left out (Port Bastok z6k2 still reaches Markets for the desert road).
         std::erase_if(world, [](const Line& line) { return line.tag == "zmsg" || line.tag == "zsgm"; });
-        constexpr float kCap = 30.0f * 60.0f;  // MOVE_HOP_MINUTES 30
-        constexpr float kSlack = 1.25f;        // footReach (camp reach, recruit bands, partyRoutes' priced check)
         const auto mins = [](const Result& r) { return std::to_string(static_cast<int>(r.seconds / 60.0f + 0.5f)) + " min"; };
+        const auto desc = [&](const Result& r) { return joined(r.tags) + ", " + mins(r) + ", " + std::to_string(r.dungeons) + " dungeon(s)" + (r.dungeonPass ? ", dungeon pass" : ""); };
+        const P    lowerJeunoAt{ 0.0f, 0.0f, 0.0f };
+
+        check(!dungeonFree(kZeruhn, kSelbina) && dungeonFree(kGustav, kGustav) && dungeonFree(kOldton, 12) && dungeonFree(kOldton, 13) && dungeonFree(12, 13) &&
+                  !dungeonFree(12, kOldton) && !dungeonFree(kOldton, kSelbina) && dungeonFreeStep(kOldton, 12) && dungeonFreeStep(12, 13) && !dungeonFreeStep(kOldton, kNG) &&
+                  !dungeonFreeStep(kGustav, kTeriggan),
+              "R34c: dungeonFree / dungeonFreeStep: the goal and what it lies behind (Oldton for Newton / Mine Shaft, Newton for Mine Shaft)");
+        check(kMaxRoadDungeons == 2, "R34c: at most 2 counted dungeons on a road");
+        {
+            NgNodes t = one;
+            t.tiers   = 3;
+            const auto n0 = t.nodeOf(kKuftal, false, 0.0f);
+            const auto n1 = t.lineTarget(n0, "x", kGustav, 0.0f, true);
+            const auto n2 = n1 ? t.lineTarget(*n1, "x", kTeriggan, 0.0f, true) : std::nullopt;
+            const auto n3 = n2 ? t.lineTarget(*n2, "x", kKuftal, 0.0f, true) : std::nullopt;
+            check(t.width() == 3 * one.width() && n1 && t.tier(*n1) == 1 && t.zone(*n1) == kGustav && n2 && t.tier(*n2) == 2 && !n3 &&
+                      t.lineTarget(*n2, "x", kSG, 0.0f, false).has_value() && t.zone(t.terrace(false, 2)) == kNG && t.isTerrace(t.terrace(false, 2)),
+                  "R34c: NgNodes tiers: a counted line goes up a tier, none past the third; zone / terrace per tier");
+        }
+        const auto pbSel = plan(one, kPortBastok, pbAt, kSelbina, true, true, true, world);
+        check(pbSel.found && pbSel.dungeonPass && pbSel.seconds > kCapSeconds && pbSel.dungeons == 0 && pbSel.tags.size() > 4 && pbSel.tags[4] == "z302",
+              "R34c: Port Bastok -> Selbina: the desert (4 dungeons) is not a road; the Jeuno ring is over the cap: Over, the instant move (" + desc(pbSel) + ")");
+        const auto pbVal = plan(one, kPortBastok, pbAt, kValkurm, true, true, true, world);
+        check(pbVal.found && pbVal.seconds > kCapSeconds && pbVal.dungeons == 0, "R34c: Port Bastok -> Valkurm: over the cap (" + desc(pbVal) + ")");
+        const auto pbKon = plan(one, kPortBastok, pbAt, kKonschtat, true, true, true, world);
+        check(pbKon.found && joined(pbKon.tags) == "z6k0 z2y2 z2z6 z2y6" && !pbKon.dungeonPass, "R34c: Port Bastok -> Konschtat unchanged (" + desc(pbKon) + ")");
+        const auto konVal = plan(one, kKonschtat, { 101.5f, -75.5f, -607.5f }, kValkurm, true, true, true, world);
+        check(konVal.found && !konVal.dungeonPass && joined(konVal.tags) == "z302 z312 z322 z2x0 z2w0 z2u4" && konVal.seconds <= kCapSeconds,
+              "R34c: Konschtat (z2y6 landing) -> Valkurm: the Jeuno ring, first pass, under the cap (" + desc(konVal) + ")");
+        const auto pbAlt = plan(one, kPortBastok, pbAt, kWestAltepa, true, true, true, world);
+        check(pbAlt.found && pbAlt.dungeons == 2 && joined(pbAlt.tags) == "z6k2 z6j0 z6i4 z4s2 z4t4" && pbAlt.seconds <= kCapSeconds,
+              "R34c: Port Bastok -> Western Altepa (Zeruhn + Korroloka): walkable (" + desc(pbAlt) + ")");
+        const auto jeuRab = plan(one, kLowerJeuno, lowerJeunoAt, kRabao, true, true, true, world);
+        check(jeuRab.found && jeuRab.dungeons == 2 && joined(jeuRab.tags) == "z6t2 z6s0 z2x0 z2w0 z2u4 z2v6 z5w0 z350 z4u0 z3h4" && jeuRab.seconds <= kCapSeconds,
+              "R34c: Lower Jeuno -> Rabao (Gustav + Kuftal): walkable (" + desc(jeuRab) + ")");
+        const auto valTer = plan(one, kValkurm, { 919.0f, -2.1f, -436.8f }, kTeriggan, true, true, true, world);
+        check(valTer.found && joined(valTer.tags) == "z2v6 z5w0" && valTer.dungeons == 1 && valTer.seconds <= kCapSeconds,
+              "R34c: Valkurm (z2v0 side) -> Cape Teriggan through Gustav: walkable (" + desc(valTer) + ")");
+        const auto jeuTer = plan(one, kLowerJeuno, lowerJeunoAt, kTeriggan, true, true, true, world);
+        check(jeuTer.found && jeuTer.dungeons == 1 && jeuTer.seconds <= kCapSeconds, "R34c: Lower Jeuno -> Cape Teriggan: walkable (" + desc(jeuTer) + ")");
+        const auto valGus = plan(one, kValkurm, { 919.0f, -2.1f, -436.8f }, kGustav, true, true, true, world);
+        check(valGus.found && valGus.dungeons == 0 && !valGus.dungeonPass, "R34c: a walk TO a dungeon (Gustav) counts none: first pass");
+        const auto old = plan(one, kPortBastok, pbAt, kOldton, true, true, true, world);
+        check(old.found && joined(old.tags) == "z6k0 z2yc" && old.dungeons == 0 && !old.dungeonPass, "R34c: Port Bastok -> Oldton unchanged (" + desc(old) + ")");
+        const auto gusPb = plan(one, kPortBastok, pbAt, kGusgen, true, true, true, world);
+        check(gusPb.found && joined(gusPb.tags) == "z6k0 z2y2 z2z6 z2y6 z306", "R34c: Port Bastok -> Gusgen (the goal is the dungeon) unchanged (" + joined(gusPb.tags) + ")");
+        // The first pass wins when it fits the cap, even over a cheaper road with a dungeon: a made-up Palborough (143, a
+        // dungeon) shortcut from Port Bastok to Konschtat.
+        {
+            auto w = world;
+            w.push_back({ kPortBastok, "zfk1", 143, { 140.0f, 5.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } });
+            w.push_back({ 143, "zfk2", kKonschtat, { 10.0f, 0.0f, 0.0f }, { 101.5f, -75.5f, -607.5f } });
+            const auto cut  = plan(one, kPortBastok, pbAt, kKonschtat, true, true, true, w, false);
+            const auto kept = plan(one, kPortBastok, pbAt, kKonschtat, true, true, true, w);
+            check(joined(cut.tags) == "zfk1 zfk2" && joined(kept.tags) == "z6k0 z2y2 z2z6 z2y6" && !kept.dungeonPass,
+                  "R34c: a dungeon-free road under the cap is kept over a cheaper dungeon road (" + desc(kept) + " vs " + desc(cut) + ")");
+        }
+        const auto selKon = plan(one, kSelbina, { 17.0f, -16.8f, 99.8f }, kKonschtat, true, true, true, world);
+        check(selKon.found && !selKon.dungeonPass && selKon.tags.size() == 2 && selKon.tags[1] == "z2v0", "R34c: Selbina -> Konschtat: z2v0, first pass (" + desc(selKon) + ")");
+        // z304 stays dead with the count rule.
+        const auto konValPlain = plan(one, kKonschtat, { -160.0f, 64.0f, 880.0f }, kValkurm, true, true, true, world);
+        check(konValPlain.found && konValPlain.tags.front() != "z304", "R34c: Konschtat by z304 -> Valkurm: z304 still dead (" + desc(konValPlain) + ")");
+        // Newton behind Oldton (a made-up Oldton -> Newton line): Oldton does not count on a walk to Newton.
+        const auto newton = plan(one, kPortBastok, pbAt, 12, true, true, true,
+                                 [&]
+                                 {
+                                     auto w = world;
+                                     w.push_back({ kOldton, "z0bg", 12, { -100.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } });
+                                     return w;
+                                 }());
+        check(newton.found && joined(newton.tags) == "z6k0 z2yc z0bg" && newton.dungeons == 0, "R34c: Port Bastok -> Newton through Oldton: Oldton does not count (" + desc(newton) + ")");
+
+        // Reach searches (reachFrom: zoneReach / partyRoutes; footReach toward a camp: camp reach, recruit bands).
         std::vector<Line> desertOnly;
         for (const auto& line : world)
         {
-            if (line.from != kKonschtat || line.tag != "z302")
+            if (line.tag != "z302")
             {
                 desertOnly.push_back(line);
             }
         }
-        const auto desertTolled = plan(one, kPortBastok, pbAt, kSelbina, true, true, true, desertOnly);
-        check(desertTolled.found && desertTolled.tags[3] == "z4s2" && desertTolled.seconds > kCap,
-              "R34b: the desert road with its 4 tolls (Zeruhn, Korroloka, Kuftal, Gustav): over the cap, " + mins(desertTolled));
-        const auto pbSel = plan(one, kPortBastok, pbAt, kSelbina, true, true, true, world);
-        check(pbSel.found && pbSel.seconds > kCap, "R34b: Port Bastok -> Selbina, best road now (" + joined(pbSel.tags) + ") " + mins(pbSel) + ": over the cap");
-        check(pbSel.seconds * kSlack > kCap, "R34b: ... so footReach / partyRoutes / camp reach call it not walkable: the instant move at once");
-        const auto pbVal = plan(one, kPortBastok, pbAt, kValkurm, true, true, true, world);
-        check(pbVal.found && pbVal.seconds > kCap, "R34b: Port Bastok -> Valkurm (" + joined(pbVal.tags) + ") " + mins(pbVal) + ": over the cap");
-        const auto konVal = plan(one, kKonschtat, { 101.5f, -75.5f, -607.5f }, kValkurm, true, true, true, world);
-        check(konVal.found && konVal.tags.front() == "z302" && konVal.seconds * kSlack > kCap,
-              "R34b: Konschtat (z2y6 landing) -> Valkurm: the Jeuno ring, no dungeon, " + mins(konVal) + " (" + joined(konVal.tags) +
-                  "): planner price under/near the cap, over it with footReach's slack");
-        const auto pbKon = plan(one, kPortBastok, pbAt, kKonschtat, true, true, true, world);
-        check(pbKon.found && joined(pbKon.tags) == "z6k0 z2y2 z2z6 z2y6" && pbKon.seconds * kSlack <= kCap,
-              "R34b: Port Bastok -> Konschtat unchanged, " + mins(pbKon) + ": walkable (" + joined(pbKon.tags) + ")");
-        const auto valTer = plan(one, kValkurm, { 919.0f, -2.1f, -436.8f }, kTeriggan, true, true, true, world);
-        check(valTer.found && joined(valTer.tags) == "z2v6 z5w0" && valTer.seconds * kSlack <= kCap,
-              "R34b: Valkurm (z2v0 side) -> Cape Teriggan through Gustav: one toll, " + mins(valTer) + ": still walkable");
-        const auto selTer = plan(one, kSelbina, { 17.0f, -16.8f, 99.8f }, kTeriggan, true, true, true, world);
-        check(selTer.found && joined(selTer.tags) == "z6w0 z2v6 z5w0" && selTer.seconds * kSlack <= kCap, "R34b: Selbina -> Cape Teriggan: " + mins(selTer) + ", walkable");
-        const auto valGus = plan(one, kValkurm, { 919.0f, -2.1f, -436.8f }, kGustav, true, true, true, world);
-        const auto valGus0 = plan(one, kValkurm, { 919.0f, -2.1f, -436.8f }, kGustav, true, true, true, world, false);
-        check(valGus.found && valGus.seconds == valGus0.seconds, "R34b: a walk TO the dungeon (Gustav) pays no toll");
-        const auto old = plan(one, kPortBastok, pbAt, kOldton, true, true, true, world);
-        const auto old0 = plan(one, kPortBastok, pbAt, kOldton, true, true, true, world, false);
-        check(old.found && joined(old.tags) == "z6k0 z2yc" && old.seconds == old0.seconds, "R34b: Port Bastok -> Oldton unchanged, no toll (" + joined(old.tags) + ")");
-        check(dungeonToll(true, kOldton, kOldton) == 0.0f && dungeonToll(true, kOldton, 12) == 0.0f && dungeonToll(true, kOldton, 13) == 0.0f &&
-                  dungeonToll(true, 12, 13) == 0.0f && dungeonToll(true, kOldton, kSelbina) == kDungeonTollSeconds && dungeonToll(true, kGustav, kTeriggan) == 600.0f &&
-                  dungeonToll(false, kValkurm, kSelbina) == 0.0f && dungeonToll(true, 12, kOldton) == 600.0f,
-              "R34b: dungeonToll: free into the goal and what the goal lies behind (Oldton for Newton / Mine Shaft, Newton for Mine Shaft); 10 min otherwise");
-        const auto gusPb = plan(one, kPortBastok, pbAt, kGusgen, true, true, true, world);
-        check(gusPb.found && joined(gusPb.tags) == "z6k0 z2y2 z2z6 z2y6 z306", "R34b: Port Bastok -> Gusgen (the goal is the dungeon) unchanged (" + joined(gusPb.tags) + ")");
+        check(reachCountHops(desertOnly, kPortBastok, kSelbina, false) == 10 && reachCountHops(desertOnly, kPortBastok, kSelbina, true) < 0,
+              "R34c: reachFrom: with only the desert road, Port Bastok -> Selbina was 10 hops, now not reached (4 dungeons)");
+        check(reachCountHops(world, kPortBastok, kSelbina, true) == 9, "R34c: reachFrom: by the Jeuno ring 9 hops (partyRoutes true; the plan is Over: the Over-pair cache)");
+        check(reachCountHops(world, kPortBastok, kWestAltepa, true) == 5, "R34c: reachFrom: Port Bastok -> Western Altepa 5 hops (Zeruhn + Korroloka)");
+        check(reachCountHops(world, kLowerJeuno, kRabao, true) == 10, "R34c: reachFrom: Lower Jeuno -> Rabao 10 hops (Gustav + Kuftal)");
+        check(reachCountHops(world, kPortBastok, kOldton, true) == 2 && reachCountHops(world, kOldton, kPortBastok, true) == 2,
+              "R34c: reachFrom: Oldton as before (in by z2yc, out to Port Bastok)");
+        const float campSel = towardSeconds(world, kSelbina, kPortBastok);
+        check(campSel > kCapSeconds, "R34c: a Selbina camp from Port Bastok: " + std::to_string(static_cast<int>(campSel / 60.0f)) + " min on foot, over the cap: not walkable");
+        const float campAlt = towardSeconds(world, kWestAltepa, kPortBastok);
+        check(campAlt > 0.0f && campAlt * 1.25f <= kCapSeconds, "R34c: a Western Altepa camp from Port Bastok: " + std::to_string(static_cast<int>(campAlt / 60.0f)) + " min, walkable");
+        const float campTer = towardSeconds(world, kTeriggan, kValkurm);
+        check(campTer > 0.0f && campTer * 1.25f <= kCapSeconds, "R34c: a Cape Teriggan camp from Valkurm: " + std::to_string(static_cast<int>(campTer / 60.0f)) + " min, walkable");
+        check(towardSeconds(desertOnly, kSelbina, kPortBastok) < 0.0f, "R34c: a Selbina camp from Port Bastok by the desert only: no road (4 dungeons)");
+        const float campRab = towardSeconds(world, kRabao, kLowerJeuno);
+        check(campRab > 0.0f && campRab <= kCapSeconds, "R34c: a Rabao camp from Lower Jeuno: " + std::to_string(static_cast<int>(campRab / 60.0f)) +
+                                                           " min, inside the cap (footReach's 1.25 slack may still leave it out)");
 
         // reachFrom (zoneReach / partyRoutes) and footReach toward a camp (recruitFootHops, camp reach, recruitRoadBlocked).
         check(reachHops(kPortBastok, kSelbina, false) == 4 && reachHops(kPortBastok, kSelbina, true) < 0,

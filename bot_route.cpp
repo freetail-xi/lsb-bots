@@ -212,6 +212,9 @@ struct Search
     uint16                  goal{};
     uint16                  width{MAX_ZONEID};
     bool                    warps{};
+    // S415 R34c: the second pass (the no-dungeon road was not under the cap): up to kMaxRoadDungeons counted dungeons,
+    // one node tier per dungeon used (nodes.tiers).
+    bool                    dungeonPass{};
     // S415 R29: the node layout (zones on layer 0 and, with warps, layer 1, then North Gustaberg's terrace nodes).
     partylocal::NgNodes     nodes{ MAX_ZONEID, false };
     std::vector<float>      dist;
@@ -1203,7 +1206,7 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
     return RouteMove::Failed;
 }
 
-void beginSearch(Walk& walk, CCharEntity* PChar)
+void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
 {
     // S415 R8: a search replaced before it finished is abandoned. A wait that stopped asking the planner (a hold, a
     // fight, the closed-trip hold) is not kept: the FIFO place restarts at this search's first ask.
@@ -1226,6 +1229,9 @@ void beginSearch(Walk& walk, CCharEntity* PChar)
     // North Gustaberg starts on the node it entered the zone on (S415 R30: ngStandY, not its y mid-zone, so an in-zone
     // or stuck replan on the lowland-plateau slope stays on the lowland node).
     search->nodes  = partylocal::NgNodes{ static_cast<uint16>(MAX_ZONEID), search->warps };
+    // S415 R34c: the dungeon pass keeps a copy of the layout per counted dungeon crossed (0 .. kMaxRoadDungeons).
+    search->dungeonPass = dungeonPass;
+    search->nodes.tiers = static_cast<uint8>(dungeonPass ? partylocal::kMaxRoadDungeons + 1 : 1);
     search->width  = search->nodes.width();
     const auto here = static_cast<uint16>(PChar->getZone());
     search->start  = here < MAX_ZONEID ? search->nodes.nodeOf(here, false, ngStandY(PChar)) : here;
@@ -1412,7 +1418,7 @@ void considerRides(Search& search, CCharEntity* PChar, uint16 node, bool rental,
 void considerServices(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, std::string_view what);
 
 // One zone line, on foot or mounted. A rental chocobo is not offered into a zone without the Mount flag.
-void relaxLine(Search& search, CCharEntity* PChar, uint16 u, uint16 v, const Edge& edge, uint32 ei, bool rental, float cap, float tie, float toll = 0.0f);
+void relaxLine(Search& search, CCharEntity* PChar, uint16 u, uint16 v, const Edge& edge, uint32 ei, bool rental, float cap, float tie);
 
 // The chocobo hop that was priced into a stay-stable line. Empty when that zone does not rent in place.
 auto stayRentHop(const Search& search, uint16 zone) -> std::optional<Planned>;
@@ -1908,8 +1914,8 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             ++loads;
         }
         // Know each door's zone type before this zone is settled. A Pending here expands it again
-        // next slice; settling first would drop the unread door. S415 R34b: every walk (noDungeon skips a dungeon, the
-        // others pay its toll).
+        // next slice; settling first would drop the unread door. S415 R34c: every walk (noDungeon skips a dungeon, the
+        // others count it).
         if (zone < gExits.size())
         {
             for (const auto ei : gExits[zone])
@@ -1968,6 +1974,13 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 return false;
             }
+            // S415 R34c: any other walk counts the dungeons it crosses (not the goal, nor what the goal lies behind): none
+            // on the first pass, up to kMaxRoadDungeons on the dungeon pass (lineTarget moves up a tier, or refuses).
+            const bool counted = !noDungeon && dungeonZone(out.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal));
+            if (counted && !search.dungeonPass)
+            {
+                return false;
+            }
             // S415 R31: Oldton Movalpolos is a road only to itself (partylocal::oldtonThrough).
             if (partylocal::oldtonThrough(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal), static_cast<uint16>(out.from)))
             {
@@ -1984,7 +1997,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
                 return false;
             }
             // S415 R29: a North Gustaberg line leaves only from its own level (lowland / plateau or terrace).
-            const auto target = search.nodes.lineTarget(u, out.tag, static_cast<uint16>(dest), out.destination.y);
+            const auto target = search.nodes.lineTarget(u, out.tag, static_cast<uint16>(dest), out.destination.y, counted);
             if (!target)
             {
                 return false;
@@ -2028,6 +2041,11 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 continue;
             }
+            const bool counted = !noDungeon && dungeonZone(edge.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal));
+            if (counted && !search.dungeonPass)
+            {
+                continue;
+            }
             if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), static_cast<uint16>(edge.from)))
             {
                 continue;
@@ -2044,7 +2062,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             // S415 R29: North Gustaberg is two nodes (R28's blanket terrace-line skip is gone). A line leaves only from its
             // own level, and one into the zone lands on the node its landing y picks: lowland -> z2y2 -> South Gustaberg
             // -> z2z6 -> terrace -> z2y6 -> Konschtat is a plan, and the terrace no longer offers the lowland lines.
-            const auto target = search.nodes.lineTarget(u, edge.tag, static_cast<uint16>(dest), edge.destination.y);
+            const auto target = search.nodes.lineTarget(u, edge.tag, static_cast<uint16>(dest), edge.destination.y, counted);
             if (!target)
             {
                 continue;
@@ -2063,9 +2081,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 continue;
             }
-            // S415 R34b: a line into a dungeon that is not the goal (nor what the goal lies behind) costs 10 min.
-            const float toll = noDungeon ? 0.0f : partylocal::dungeonToll(dungeonZone(edge.to).value_or(false), static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal));
-            relaxLine(search, PChar, u, v, edge, ei, rental, cap, tie, toll);
+            relaxLine(search, PChar, u, v, edge, ei, rental, cap, tie);
         }
         lap(pathshare::SlicePhase::Lines);
         ++steps;
@@ -2094,11 +2110,25 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         }
         return {};
     };
+    // S415 R34c: the first pass (no counted dungeon) found no road under the cap: plan again with up to kMaxRoadDungeons.
+    const auto dungeonRetry = [&]() -> bool
+    {
+        if (noDungeon || !walk.search || walk.search->dungeonPass)
+        {
+            return false;
+        }
+        beginSearch(walk, PChar, true);
+        return true;
+    };
     if (over && walk.search)
     {
         if (auto ridden = takeRide(*walk.search, false); !ridden.empty())
         {
             return installHops(walk, std::move(ridden), tick);
+        }
+        if (dungeonRetry())
+        {
+            return PlanResult::Pending;
         }
         walk.serviceOver = walk.search->serviceOver;
         walk.search.reset();
@@ -2124,6 +2154,10 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         if (!hops.empty())
         {
             return installHops(walk, std::move(hops), tick);
+        }
+        if (dungeonRetry())
+        {
+            return PlanResult::Pending;
         }
         // A goal under the cap whose chain broke used to be no route, so the escape hop still runs.
         // Falling through to Over made that a hop-cap failure.
@@ -3090,7 +3124,7 @@ void offerWarp(Search& search, uint16 fromNode, WarpLink link, float seconds, fl
     {
         return;
     }
-    const auto v = search.nodes.nodeOf(static_cast<uint16>(dest), true, link.land.y);
+    const auto v = search.nodes.nodeOf(static_cast<uint16>(dest), true, link.land.y, search.nodes.tier(fromNode));
     if (v >= search.width)
     {
         return;
@@ -3597,7 +3631,7 @@ void offerSame(Search& search, const uint16 fromNode, WarpLink link, const float
     {
         return;
     }
-    const auto v = search.nodes.nodeOf(static_cast<uint16>(dest), nodeLayer1(search, fromNode), link.land.y);
+    const auto v = search.nodes.nodeOf(static_cast<uint16>(dest), nodeLayer1(search, fromNode), link.land.y, search.nodes.tier(fromNode));
     if (v >= search.width)
     {
         return;
@@ -6492,7 +6526,7 @@ void offerMount(Search& search, const uint16 fromNode, WarpLink link, const floa
     {
         return;
     }
-    const auto v      = search.nodes.nodeOf(static_cast<uint16>(dest), nodeLayer1(search, fromNode), link.land.y);
+    const auto v      = search.nodes.nodeOf(static_cast<uint16>(dest), nodeLayer1(search, fromNode), link.land.y, search.nodes.tier(fromNode));
     const auto expect = search.dist[fromNode] + seconds;
     const auto spent  = search.gil[fromNode] + link.gil;
     offerSame(search, fromNode, std::move(link), seconds, cap, tie);
@@ -6502,8 +6536,7 @@ void offerMount(Search& search, const uint16 fromNode, WarpLink link, const floa
     }
 }
 
-// S415 R34b: toll is the dungeon toll for this line (partylocal::dungeonToll), on every price it leaves with.
-void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 v, const Edge& held, const uint32 ei, const bool rental, const float cap, const float tie, const float toll)
+void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 v, const Edge& held, const uint32 ei, const bool rental, const float cap, const float tie)
 {
     // zoneReach loads zones and push_backs into gEdges. held may be an element of that vector.
     const Edge edge = held;
@@ -6517,7 +6550,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
         {
             return;
         }
-        const float foot = search.dist[u] + toll + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
         relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
@@ -6525,7 +6558,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     if (fromMount && !mountDest)
     {
         // A rental is not ridden across this line. Dismount, then walk it.
-        const float foot = search.dist[u] + toll + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
         relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
@@ -6537,17 +6570,17 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
         const float next  = search.dist[u] + secondsAt(PChar, here, edge.origin, true) + kZoneSeconds;
         if (next <= epoch + allow)
         {
-            relaxNode(search, v, next + toll, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
-            markMount(search, v, next + toll, true, epoch, allow, static_cast<int32>(ei), u, search.gil[u]);
+            relaxNode(search, v, next, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+            markMount(search, v, next, true, epoch, allow, static_cast<int32>(ei), u, search.gil[u]);
             return;
         }
-        const float foot = search.dist[u] + toll + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
         relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
     }
 
-    const float foot = search.dist[u] + toll + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+    const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
     relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
     markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
 
@@ -6577,7 +6610,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     const auto stand = placed(stable->x, stable->y, stable->z);
     const auto rent  = secondsAt(PChar, here, stand, false) + kZoneSeconds;
     const auto ride  = secondsAt(PChar, stand, edge.origin, true);
-    const auto next  = search.dist[u] + toll + rent + ride + kZoneSeconds;
+    const auto next  = search.dist[u] + rent + ride + kZoneSeconds;
     const auto price = stable->past ? 0u : chocoPrice(PChar->GetMLevel(), stable->premium);
     const auto spent = search.gil[u] + price;
     relaxNode(search, v, next, spent, static_cast<int32>(ei), u, edge.destination, cap, tie);
@@ -7621,14 +7654,22 @@ auto reachFrom(const xi::ZoneId from) -> const std::vector<ZoneReach>&
     }
     rows[start].hops = 0;
 
-    std::vector<uint8> seen(MAX_ZONEID, 0);
+    // S415 R34c: the planner's dungeon count. A state is (zone, counted dungeons passed through so far: 0 ..
+    // kMaxRoadDungeons); a dungeon passed THROUGH counts unless the next zone lies behind it (dungeonFreeStep), the zone
+    // a row is for never counts (it is that walk's goal). Rows keep the fewest hops over the states that reach the zone.
+    // The zone types are read whole here (no planner file budget): the rows are cached for the process.
+    auto* const savedLoads = gFileLoads;
+    gFileLoads             = nullptr;
+    constexpr int kTiers   = partylocal::kMaxRoadDungeons + 1;
+    std::vector<uint8> seen(static_cast<std::size_t>(MAX_ZONEID) * kTiers, 0);
     struct Node
     {
         uint16 zone{};
         int    hops{};
+        int    used{};
     };
     std::vector<Node> queue;
-    queue.push_back(Node{ start, 0 });
+    queue.push_back(Node{ start, 0, 0 });
     seen[start] = 1;
     for (std::size_t i = 0; i < queue.size(); ++i)
     {
@@ -7642,7 +7683,8 @@ auto reachFrom(const xi::ZoneId from) -> const std::vector<ZoneReach>&
         {
             continue;
         }
-        const auto exits = gExits[node.zone];
+        const bool dungeonHere = node.zone != start && dungeonZone(static_cast<xi::ZoneId>(node.zone)).value_or(false);
+        const auto exits       = gExits[node.zone];
         for (const auto ei : exits)
         {
             if (ei >= gEdges.size())
@@ -7651,7 +7693,7 @@ auto reachFrom(const xi::ZoneId from) -> const std::vector<ZoneReach>&
             }
             const auto& edge = gEdges[ei];
             const auto  next = static_cast<uint16>(edge.to);
-            if (next >= MAX_ZONEID || seen[next] != 0 || !spotSet(edge.destination))
+            if (next >= MAX_ZONEID || !spotSet(edge.destination))
             {
                 continue;
             }
@@ -7662,12 +7704,26 @@ auto reachFrom(const xi::ZoneId from) -> const std::vector<ZoneReach>&
             {
                 continue;
             }
-            seen[next]        = 1;
-            rows[next].hops   = node.hops + 1;
-            rows[next].land   = edge.destination;
-            queue.push_back(Node{ next, node.hops + 1 });
+            const int used = node.used + (dungeonHere && !partylocal::dungeonFreeStep(node.zone, next) ? 1 : 0);
+            if (used > partylocal::kMaxRoadDungeons)
+            {
+                continue;
+            }
+            const auto state = static_cast<std::size_t>(used) * MAX_ZONEID + next;
+            if (seen[state] != 0)
+            {
+                continue;
+            }
+            seen[state] = 1;
+            if (rows[next].hops < 0)
+            {
+                rows[next].hops = node.hops + 1;
+                rows[next].land = edge.destination;
+            }
+            queue.push_back(Node{ next, node.hops + 1, used });
         }
     }
+    gFileLoads = savedLoads;
     const auto placed = cache.emplace(start, std::move(rows));
     return placed.first->second;
 }
@@ -7681,6 +7737,59 @@ auto zoneReach(const xi::ZoneId from, const xi::ZoneId to) -> std::optional<Zone
         return std::nullopt;
     }
     return rows[id];
+}
+
+// S415 R34c: (start zone, goal zone) pairs whose party-type plan (party meet, pfollow, follow, camp, recruit) came back
+// over the hop cap. For 10 min partyWalkOver answers true for the pair, so the callers that then travel() (follow,
+// pfollow, the meet, a local recruit yank) take the instant move at once instead of planning again and holding on the
+// hop deny. Any bot: the pair is over the cap on foot for all of them (a warp or a ride was already in that search).
+namespace
+{
+std::map<uint32, timer::time_point> gOverPairs;
+constexpr auto                      kOverPairHold = std::chrono::minutes(10);
+
+auto overPairKey(const xi::ZoneId from, const xi::ZoneId goal) -> uint32
+{
+    return (static_cast<uint32>(static_cast<uint16>(from)) << 16) | static_cast<uint16>(goal);
+}
+} // namespace
+
+auto partyWalkOver(xi::ZoneId from, xi::ZoneId goal) -> bool;
+
+auto overPairTrip(const std::string_view what) -> bool
+{
+    return what == "party" || what == "pfollow" || what == "follow" || what == "camp" || what == "recruit";
+}
+
+void noteOverPair(const xi::ZoneId from, const xi::ZoneId goal, const std::string_view what)
+{
+    if (!overPairTrip(what) || from == goal)
+    {
+        return;
+    }
+    const bool held = partyWalkOver(from, goal);
+    gOverPairs[overPairKey(from, goal)] = timer::now() + kOverPairHold;
+    if (held)
+    {
+        return;
+    }
+    ShowInfoFmt("bots: {} -> {} over the hop cap on foot ({}): party walks take the instant move for {} min", zoneLabel(from), zoneLabel(goal), what,
+                std::chrono::duration_cast<std::chrono::minutes>(kOverPairHold).count());
+}
+
+auto partyWalkOver(const xi::ZoneId from, const xi::ZoneId goal) -> bool
+{
+    const auto it = gOverPairs.find(overPairKey(from, goal));
+    if (it == gOverPairs.end())
+    {
+        return false;
+    }
+    if (timer::now() >= it->second)
+    {
+        gOverPairs.erase(it);
+        return false;
+    }
+    return true;
 }
 
 void noteHopDeny(const uint32 id, const xi::ZoneId from, const xi::ZoneId goal)
@@ -7828,12 +7937,17 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
     }
 
     const float             cap    = static_cast<float>(minutes) * 60.0f;
-    const bool              jeuno = jeunoHome(from);
+    // S415 R34c (R34b audit): the Jeuno citizen's 1.7 slack is a walk OUT of a Jeuno home; a search toward a camp in
+    // Jeuno is a walk in, at the ordinary slack.
+    const bool              jeuno = !toward && jeunoHome(from);
     const float             slack = jeuno ? kJeunoSlack : kFootSlack;
     const float             inf   = cap + 1.0f;
     // S415 R29: one node per zone plus North Gustaberg's terrace (the planner's split). A search that starts in North
     // Gustaberg has no stand to pick a level by: both its nodes start at 0, as the one node did before.
-    const auto              nodes = footNodes();
+    // S415 R34c: toward a camp with dungeons open, one tier per counted dungeon (at most kMaxRoadDungeons, the planner's).
+    auto                    nodes = footNodes();
+    const bool              counting = dungeons && toward;
+    nodes.tiers                      = static_cast<uint8>(counting ? partylocal::kMaxRoadDungeons + 1 : 1);
     const auto              width = static_cast<std::size_t>(nodes.width());
     std::vector<float>      dist(width, inf);
     std::vector<int>        lines(width, -1);
@@ -7907,6 +8021,9 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
         {
             continue;
         }
+        // S415 R34c: toward a camp the walker crosses each line INTO this node's zone: a counted dungeon (not the camp's
+        // zone, nor one the camp lies behind) moves the line's far end up a tier.
+        const bool enterCounted = counting && dungeonZone(static_cast<xi::ZoneId>(zoneId)).value_or(false) && !partylocal::dungeonFree(zoneId, start);
         int openExits = 0;
         for (const auto ei : gExits[zoneId])
         {
@@ -7932,7 +8049,7 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
             {
                 continue;
             }
-            const auto next = nodes.lineTarget(node, edge.tag, static_cast<uint16>(edge.to), edge.destination.y);
+            const auto next = nodes.lineTarget(node, edge.tag, static_cast<uint16>(edge.to), edge.destination.y, enterCounted);
             if (!next || settled[*next] != 0)
             {
                 continue;
@@ -7965,7 +8082,7 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
                 continue;
             }
             // S415 R29: a North Gustaberg line leaves only from its own level and lands on the level its landing y picks.
-            const auto target = nodes.lineTarget(node, edge.tag, static_cast<uint16>(edge.to), edge.destination.y);
+            const auto target = nodes.lineTarget(node, edge.tag, static_cast<uint16>(edge.to), edge.destination.y, enterCounted);
             if (!target || settled[*target] != 0)
             {
                 continue;
@@ -8008,13 +8125,6 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
             {
                 step = secondsAt(nullptr, entry[node], edge.origin, false) + kZoneSeconds;
             }
-            // S415 R34b: the dungeon toll (partylocal::dungeonToll), on the searches that may cross dungeons. Toward a camp
-            // the walker crosses this line into `zoneId`, so that zone pays (the camp's own zone and what it lies behind do
-            // not). No forward caller opens dungeons (onFootWithinCap keeps them closed), so forward has no toll.
-            if (dungeons && toward)
-            {
-                step += partylocal::dungeonToll(dungeonZone(static_cast<xi::ZoneId>(zoneId)).value_or(false), zoneId, start);
-            }
             const float nextCost = dist[node] + step;
             if (nextCost < dist[next] && nextCost * slack <= cap)
             {
@@ -8025,16 +8135,29 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
             }
         }
     }
-    // Per zone: North Gustaberg is the nearer of its two nodes (a caller with no stand to judge by).
-    std::vector<float> zoneDist(dist.begin(), dist.begin() + MAX_ZONEID);
-    std::vector<int>   zoneLines(lines.begin(), lines.begin() + MAX_ZONEID);
-    const auto         terrace = nodes.terrace(false);
-    if (dist[terrace] < zoneDist[partylocal::kNorthGustaberg])
+    // S415 R34c: per node, the best of its tiers (the cheapest road with at most kMaxRoadDungeons counted dungeons).
+    const auto         inner = static_cast<std::size_t>(nodes.inner());
+    std::vector<float> nodeDist(dist.begin(), dist.begin() + static_cast<std::ptrdiff_t>(inner));
+    std::vector<int>   nodeLines(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(inner));
+    for (std::size_t i = inner; i < width; ++i)
     {
-        zoneDist[partylocal::kNorthGustaberg]  = dist[terrace];
-        zoneLines[partylocal::kNorthGustaberg] = lines[terrace];
+        const auto n = i % inner;
+        if (dist[i] < nodeDist[n])
+        {
+            nodeDist[n]  = dist[i];
+            nodeLines[n] = lines[i];
+        }
     }
-    const auto placed = cache.emplace(key, FootRows{ std::move(zoneDist), std::move(zoneLines), std::move(dist), std::move(lines) });
+    // Per zone: North Gustaberg is the nearer of its two nodes (a caller with no stand to judge by).
+    std::vector<float> zoneDist(nodeDist.begin(), nodeDist.begin() + MAX_ZONEID);
+    std::vector<int>   zoneLines(nodeLines.begin(), nodeLines.begin() + MAX_ZONEID);
+    const auto         terrace = nodes.terrace(false);
+    if (nodeDist[terrace] < zoneDist[partylocal::kNorthGustaberg])
+    {
+        zoneDist[partylocal::kNorthGustaberg]  = nodeDist[terrace];
+        zoneLines[partylocal::kNorthGustaberg] = nodeLines[terrace];
+    }
+    const auto placed = cache.emplace(key, FootRows{ std::move(zoneDist), std::move(zoneLines), std::move(nodeDist), std::move(nodeLines) });
     return placed.first->second;
 }
 } // namespace
@@ -9128,6 +9251,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             // Land route past the cap, and no ship was the crossing. Do not instant-hop a boat.
             // This start zone only. A later plan from a closer zone is not refused.
             noteHopDeny(PChar->id, PChar->getZone(), walk.goal);
+            noteOverPair(PChar->getZone(), walk.goal, walk.tripWhat);
             return failRoute(PChar->id, PChar->getName(), "over the hop cap");
         }
         if (result == PlanResult::Same)

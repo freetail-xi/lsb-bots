@@ -2243,11 +2243,15 @@ auto partyRoutes(const xi::ZoneId from, const xi::ZoneId to) -> bool
     {
         return true;
     }
-    // S415 R34b: and priced: the on-foot walk to `to` (dungeons open, each one not the goal tolled 10 min, dead lines
-    // closed: recruitFootHops / footReach toward) fits MOVE_HOP_MINUTES. reachFrom alone is hops only (16), so a pair
-    // whose only road is over the cap (Port Bastok -> Selbina by the desert, ~61 min with tolls) was planned, held on the
-    // hop deny and only then moved instantly. Now it is the instant move at once.
-    return zoneReach(from, to).has_value() && recruitFootHops(to, from) >= 0;
+    return zoneReach(from, to).has_value();
+}
+
+// S415 R34c: partyRoutes, and not a pair whose party-type plan just came back over the hop cap (partyWalkOver, 10 min).
+// Only for callers whose "no walk" branch travel()s: follow, pfollow, the party meet, a recruit yank to a local camp.
+// The never-leave walk after a leader on another map, campWalkPossible and a camp on the other process keep partyRoutes.
+auto partyWalkOk(const xi::ZoneId from, const xi::ZoneId to) -> bool
+{
+    return partyRoutes(from, to) && !partyWalkOver(from, to);
 }
 
 // The instant move replaces a party walk. A mission, hourglass, or bag trip is left in place.
@@ -2483,7 +2487,7 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
         // Past, Sky, Sea, Dynamis, and a pair with no zone line stay instant. There is no retry.
         // Only the party leader's zone counts. A named partner in an unreachable zone is not a reason to leave.
         const bool reachLeader = PChar->PParty != nullptr && PChar->PParty->GetLeader() == PLeader;
-        if (movePartyOn() && partyRoutes(PChar->getZone(), PLeader->getZone()))
+        if (movePartyOn() && partyWalkOk(PChar->getZone(), PLeader->getZone()))
         {
             if (reachLeader && gEventBot != nullptr && gEventBot->entity() == PChar && holdLeader(*gEventBot, packets, PChar, PLeader->getZone(), tick))
             {
@@ -19502,7 +19506,7 @@ void walkTowardReal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     // A zone loop's 30 minute hold must not keep a follower off a leader who changed zone.
     // The 60 second loop block inside travel() still applies.
     releaseZoneTravel(PChar->id);
-    const bool partyWalk = movePartyOn() && partyRoutes(PChar->getZone(), dest);
+    const bool partyWalk = movePartyOn() && partyWalkOk(PChar->getZone(), dest);
     const bool shipBlock = !shipDenied(PChar->getZone(), dest, PChar).empty();
     const bool fighting  = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
 
@@ -19777,7 +19781,7 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     // keep the three tries and the 60s closed hold, and travel() after the third failure or after
     // ten minutes with no hop list in hand, instead of parking the meet or leaving the bot standing.
     const bool shipBlock = PChar->loc.zone != nullptr && !shipDenied(PChar->getZone(), spot.zone, PChar).empty();
-    const bool canWalk   = PChar->loc.zone != nullptr && (partyRoutes(PChar->getZone(), spot.zone) || shipBlock);
+    const bool canWalk   = PChar->loc.zone != nullptr && (partyWalkOk(PChar->getZone(), spot.zone) || shipBlock);
     const bool fix       = meetFixOn();
     auto&      give      = meetGiveUps()[bot.charId];
     // A party route stands (Moving) when the search found no crossing for a missing pass. That stand
@@ -22960,7 +22964,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 recruitRetry.erase(hold);
             }
             const bool recruitHeld = recruitRetry.contains(PChar->id);
-            const bool recruitWalk = partyRoutes(PChar->getZone(), rec->zone) || !shipDenied(PChar->getZone(), rec->zone, PChar).empty();
+            // S415 R34c: an over-the-cap pair travels at once, but only for a local camp (the other process's camp has no
+            // travel() here: it keeps walking to the line).
+            const bool recruitLocal = !(splitMode() && !zoneLocal(rec->zone));
+            const bool recruitWalk  = (recruitLocal ? partyWalkOk(PChar->getZone(), rec->zone) : partyRoutes(PChar->getZone(), rec->zone)) ||
+                                     !shipDenied(PChar->getZone(), rec->zone, PChar).empty();
             if ((movePartyOn() || !shipDenied(PChar->getZone(), rec->zone, PChar).empty()) && recruitWalk && !recruitHeld && !yankHeld(bot, PChar, rec->zone, tick) && !errandBusy(bot) &&
                 !moveSwapHeld(PChar, rec->zone, "recruit"))
             {

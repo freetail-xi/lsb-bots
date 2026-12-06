@@ -35,6 +35,9 @@ struct ZoneReach
 };
 
 auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
+// S415 R34c: a party-type walk (party, pfollow, follow, camp, recruit) from `from` to `goal` came back over the hop cap in
+// the last 10 min. A caller that then travel()s treats the pair as not walkable (the instant move at once).
+auto partyWalkOver(xi::ZoneId from, xi::ZoneId goal) -> bool;
 
 // Nearest outbound zone line in this zone. A flee walks toward it. Empty when the zone has none.
 // The position is a copy. The caller does not keep a pointer into the route graph.
