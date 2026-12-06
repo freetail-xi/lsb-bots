@@ -4115,6 +4115,7 @@ void egMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time_poi
 auto egAct(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool; // true: think stops here
 auto egAllowsPull(const CCharEntity* PChar, const CMobEntity* PMob) -> bool; // false only for a farm party and a mob it will not take
 auto egPlace(CCharEntity* PLeader, timer::time_point tick) -> std::optional<Place>; // the next farm camp, or empty when it should wait
+auto egCampCenter(const CCharEntity* PLeader) -> std::optional<Place>; // S415 R37c: the eg run's picked cluster center (zone and mid)
 
 // bot_auction.cpp — deposit surplus when freetail_storehouse_prices is loaded; otherwise list, collect, and bid.
 // AH_ENABLED false leaves every hook dormant. AH_BUY false does not bid. A deposit has no fee; the gil is paid into inventory.

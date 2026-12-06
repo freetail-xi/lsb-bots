@@ -9,6 +9,7 @@
 #include "bot_pull_clock.h"
 #include "tests/base_exp_table.h"
 
+#include <array>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -53,6 +54,7 @@ struct Party
     bool               ordered{};
     bool               table{};
     bool               farm{};
+    bool               noHealer{}; // R37c: an exempt party's composition has no real healer (its compOver is nullopt anyway)
 };
 
 struct Mob
@@ -74,7 +76,8 @@ auto lookOf(const Party& p, const std::vector<Mob>& prey, const bool marksHere) 
     // bot_pull.cpp conTopAt / pullLevels with the switch on: the tier (a marked Full party sized as Mid), and the link rule
     // off for an unmarked Full party (PullLevels::fullOpen).
     const auto tier  = tierWith(p.present, p.compOver, marksHere);
-    const bool open  = fullOpen(p.present, p.compOver, p.exempt, marksHere);
+    // R37c: the link rule is off for 6+ here with a real healer and no mark, exempt / set_camp parties included.
+    const bool open  = linkFree(p.present, !p.compOver.has_value() && !p.noHealer, marksHere);
     const int  top   = preywin::conWindow(tier, p.avg, baseExp).hi;
     // No stall ever releases a cap with the switch on (notch / lift / released all false).
     const auto lv = pullcap::pullLevels(p.avg, p.present, p.avg, true, p.present, p.avg, false, false, partycomp::healerCapTop(p.compOver, p.avg, p.avg),
@@ -98,7 +101,7 @@ auto lookOf(const Party& p, const std::vector<Mob>& prey, const bool marksHere) 
             f.windowSkipped = f.windowSkipped || (m.level > maxPull && m.level <= lv.level + lv.beforeBound);
             continue;
         }
-        // The link rule is off only for an unmarked Full party (pickTarget: !lv.fullOpen).
+        // The link rule is off only for 6+ here with a real healer and no mark (pickTarget: !lv.linkFree).
         if (partyready::linkRule(p.present, m.linkers, m.level, maxPull, open) != partyready::LinkRule::Ok)
         {
             f.unsafeSkipped = true;
@@ -432,6 +435,122 @@ void dropped()
     check(moved.heldLooks == 0 && moved.holdLines == 0, "a new spot 45 yalms off is not held: the party camps there at once");
 }
 
+// ---- R37c (the audit of R37) ----
+void r37c()
+{
+    // 1. A live reload that turns the switch on mid-stay: the first look resets the stay once (the old stalls' lift goes).
+    bool seen = false;
+    check(!switchOnStep(seen, false) && !seen, "switch-on: off looks never reset");
+    check(switchOnStep(seen, true) && seen, "switch-on: the first look with the switch on resets the stay");
+    check(!switchOnStep(seen, true), "switch-on: later looks do not");
+    check(!switchOnStep(seen, false) && switchOnStep(seen, true), "switch-on: off then on again resets again");
+    {
+        pullcap::ShortStall s; // Saphvi's stall, lifted before the reload
+        for (std::int64_t t = 1'000; t < 5 * kMin; t += kLook)
+        {
+            pullcap::shortStallStep(s, true, 4, false, true, t);
+        }
+        const auto con  = preywin::conWindow(preywin::Tier::Low, 11, baseExp);
+        const auto old  = pullcap::maxPullLevel(pullcap::pullLevels(11, 4, 11, true, 4, 11, s.notch, pullcap::shortLifted(s), std::nullopt, true, true, con.hi));
+        s               = {}; // resetStay
+        const auto then = pullcap::maxPullLevel(pullcap::pullLevels(11, 4, 11, true, 4, 11, s.notch, pullcap::shortLifted(s), std::nullopt, false, true, con.hi));
+        check(old > then && then == 12, "switch-on: Saphvi's lifted window (lv" + std::to_string(old) + ") is gone after the reset (lv12)");
+    }
+
+    // 2. Not a camp: a Pull made on a mission trip, a leader on egSit / mission / hourglass / bag: no drop, no offer.
+    check(moveKindFor(false, false, false, false, true) == MoveKind::Stay && moveKindFor(true, true, true, true, true) == MoveKind::Stay,
+          "not a camp: no move kind whatever else is true");
+    {
+        auto r = replay(Party{ "mission stop", 30, 3, std::nullopt, false, false, false, false, false }, { { 40 } }, 10);
+        r.kind = moveKindFor(false, false, false, false, true);
+        check(r.movedAt > 0 && r.kind != MoveKind::Drop && r.kind != MoveKind::Spot && r.kind != MoveKind::Offer,
+              "not a camp: the clock falls due but nothing drops (watchPullClock: Drop only), moves (Spot only) or offers");
+    }
+
+    // 3. Exempt or set_camp parties with 6 here and a real healer: the link rule comes off; the ceiling stays the band's.
+    {
+        const std::vector<Mob> packs{ { 13, 3 }, { 14, 3 } };
+        const auto real = lookOf(Party{ "real player 6", 11, 6, std::nullopt, true, true, false, false, false }, packs, false);
+        check(real.reason == Reason::Pulled && real.top == 16, "real player, 6 with a healer: takes the pack; top stays min(con top, avg+5) = lv16");
+        const auto farm = lookOf(Party{ "farm 6", 11, 6, std::nullopt, true, false, false, false, true }, packs, false);
+        check(farm.reason == Reason::Pulled, "farm, 6 with a healer: takes the pack");
+        const auto setc = lookOf(Party{ "set_camp 6", 11, 6, std::nullopt, false, false, true, false, false }, packs, false);
+        check(setc.reason == Reason::Pulled, "set_camp, 6 with a healer: takes the pack");
+        const auto none = lookOf(Party{ "real player 6, no healer", 11, 6, std::nullopt, true, true, false, false, false, true }, packs, false);
+        check(none.reason == Reason::OnlyUnsafe, "real player, 6 without a real healer: the link rule stays");
+        const auto five = lookOf(Party{ "real player 5", 11, 5, std::nullopt, true, true, false, false, false }, packs, false);
+        check(five.reason == Reason::OnlyUnsafe, "real player, 5 here: the link rule stays");
+        check(lookOf(Party{ "real player 6 marked", 11, 6, std::nullopt, true, true, false, false, false }, packs, true).reason == Reason::OnlyUnsafe,
+              "real player, 6 with a family mark here: the link rule stays");
+    }
+
+    // 4. A bot healer that never reaches 70% before a VT+ pull: the hold is OnlyUnsafe (the clock runs), not a rest.
+    check(holdReason(Reason::Resting, true) == Reason::OnlyUnsafe && holdReason(Reason::Resting, false) == Reason::Resting &&
+              holdReason(Reason::WaitingMembers, true) == Reason::WaitingMembers,
+          "hold reason: a barred hard target turns a rest into OnlyUnsafe only");
+    {
+        Clock        c;
+        std::int64_t movedAt = -1;
+        for (std::int64_t now = 1'000; now < 10 * kMin; now += kLook)
+        {
+            // Full party, Enoch's lizards (VT) in the window, the bot healer stuck at 60%: waitingOn's HealerMP hold, and
+            // every 5 min the capped pass's capNone look.
+            const bool capNone = (now / kLook) % 60 == 0;
+            step(c, capNone ? Reason::OnlyUnsafe : holdReason(reasonOfWait("ready:mp:Thaddeus"), true), now);
+            if (dueOf(c) != Due::None && movedAt < 0)
+            {
+                movedAt = now;
+            }
+        }
+        check(near(movedAt, 1'000 + kMoveAfterMs), "healer stuck under 70%: the party moves at 6 min (was: paused forever)");
+        Clock rest;
+        for (std::int64_t now = 1'000; now < 10 * kMin; now += kLook)
+        {
+            step(rest, holdReason(reasonOfWait("ready:mp:Thaddeus"), false), now);
+        }
+        check(rest.idleMs == 0, "a healer rest before a soft pull still pauses");
+    }
+
+    // 5. The clock resets when a pull lands; a pull that fails counts its time as NoPreyInWindow.
+    {
+        Clock c;
+        step(c, Reason::NothingUp, 1'000);
+        step(c, Reason::NothingUp, 4 * kMin);
+        const auto before = c.idleMs;
+        onPullFailed(c, 4 * kMin, 4 * kMin + 40'000); // "target taken" after 40 s
+        check(c.idleMs == before + 40'000 && c.last == Reason::NoPreyInWindow, "a failed pull adds its time, no reset");
+        std::int64_t now = 4 * kMin + 40'000;
+        int          fails = 0;
+        while (dueOf(c) == Due::None)
+        {
+            onPullFailed(c, now, now + 30'000); // every pull is taken by another party
+            now += 30'000;
+            ++fails;
+        }
+        check(fails == static_cast<int>((kMoveAfterMs - before - 40'000 + 29'999) / 30'000),
+              "pulls that never land (30 s each): the move falls due after " + std::to_string(fails) + " of them");
+        onPulled(c, now); // one lands
+        check(c.idleMs == 0, "a pull that lands resets the clock");
+    }
+
+    // 6. egPlace: a dropped cluster (by center) is skipped inside the zone, the next cluster is picked.
+    {
+        DroppedSpots t;
+        noteDropped(t, 7, 200, 100.0f, 100.0f, 1'000);
+        const std::array<std::pair<float, float>, 3> centers{ { { 100.0f, 100.0f }, { 104.0f, 110.0f }, { 180.0f, 40.0f } } };
+        int picked = -1;
+        for (int i = 0; i < static_cast<int>(centers.size()); ++i) // pickCluster's skip, best first
+        {
+            if (!droppedHeld(t, 7, 200, centers[static_cast<std::size_t>(i)].first, centers[static_cast<std::size_t>(i)].second, 2'000, false).held)
+            {
+                picked = i;
+                break;
+            }
+        }
+        check(picked == 2, "egPlace: the dropped cluster and one within 30 yalms of its center are skipped; the zone's next cluster is picked");
+    }
+}
+
 } // namespace
 
 auto main() -> int
@@ -440,6 +559,7 @@ auto main() -> int
     legacyRed();
     cases();
     dropped();
+    r37c();
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

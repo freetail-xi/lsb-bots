@@ -124,6 +124,43 @@ inline void onPulled(Clock& c, const std::int64_t now)
     c.giveUpSaid = false;
 }
 
+// S415 R37c: a pull that left but never landed (gone, taken, out of reach, timed out, called back, the leader left):
+// the time out on it counts as NoPreyInWindow (no reset). leftMs: when it left camp.
+inline void onPullFailed(Clock& c, const std::int64_t leftMs, const std::int64_t now)
+{
+    if (leftMs > 0 && now > leftMs)
+    {
+        c.idleMs += now - leftMs;
+    }
+    c.lastMs = now;
+    c.last   = Reason::NoPreyInWindow;
+}
+
+// S415 R37c: a hold while the look's target is Very Tough or harder and a pool-bot healer is under the hard floor
+// (kHardHealerFloorMPP), or the capped pass found nothing easier (capNone): the target is barred, not a rest. Counted as
+// OnlyUnsafe so a healer that never reaches the floor cannot pause the party forever.
+inline auto holdReason(const Reason r, const bool hardBarred) -> Reason
+{
+    return hardBarred && r == Reason::Resting ? Reason::OnlyUnsafe : r;
+}
+
+// S415 R37c: the first look with the switch on (a live settings reload mid-stay) starts a new stay, so no escape the old
+// stalls earned is left behind. seen: Pull::clockOn. True when the caller must reset the stay.
+inline auto switchOnStep(bool& seen, const bool v2) -> bool
+{
+    if (!v2)
+    {
+        seen = false;
+        return false;
+    }
+    if (seen)
+    {
+        return false;
+    }
+    seen = true;
+    return true;
+}
+
 // One look. Pulled resets; the three prey reasons add the time since the last look (at most kMaxLookGapMs); Resting and
 // WaitingMembers pause (nothing added, nothing cleared).
 inline void step(Clock& c, const Reason r, const std::int64_t now)
@@ -174,6 +211,15 @@ inline auto fullOpen(const int present, const std::optional<int> compOver, const
     return fullFor(present, compOver, exempt) && !familyMark;
 }
 
+// S415 R37c: the link rule is off for 6+ at camp with a real healer (not a low one with a melee tank) and no family mark
+// here, exempt (real player, farm) and set_camp parties included. realHealer: healerCapOver nullopt on the composition at
+// camp (for an exempt party compCapOver is nullopt whatever its healers, so the caller reads its composition). Their
+// level ceiling is not touched (an exempt party stays at min(con top, avg + 5), R35b).
+inline auto linkFree(const int present, const bool realHealer, const bool familyMark) -> bool
+{
+    return present >= preywin::kFullParty && realHealer && !familyMark;
+}
+
 // The tier the pull window is sized by with the switch on: a marked Full party pulls as Mid.
 inline auto tierWith(const int present, const std::optional<int> compOver, const bool familyMark) -> preywin::Tier
 {
@@ -188,10 +234,15 @@ enum class MoveKind : std::uint8_t
     Spot,  // a bot-only table stay: watchCampLevel's ladder (next spot, next camp with DryRows, then the give-up drop)
     Drop,  // a non-table bot-only camp (or a farm): drop the camp, the head-out re-picks
     Offer, // a camp a player put there (set_camp) or a real player's party: said once per due, never forced
+    Stay,  // S415 R37c: not a camp (a Pull made on a mission trip, a leader on egSit / mission / hourglass / bag): no move
 };
 
-inline auto moveKindFor(const bool tableStay, const bool realPlayer, const bool ordered, const bool farm) -> MoveKind
+inline auto moveKindFor(const bool tableStay, const bool realPlayer, const bool ordered, const bool farm, const bool notCamp = false) -> MoveKind
 {
+    if (notCamp)
+    {
+        return MoveKind::Stay; // the trip owns the stop; the clock never drops or offers it
+    }
     if (ordered || realPlayer)
     {
         return MoveKind::Offer; // the player decides (watchCampLevel never runs for a party with a real player either)

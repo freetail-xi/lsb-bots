@@ -74,9 +74,9 @@ struct PullLevels
     // (releaseBoundOver). boundCapped: the bound lowered toughest; beforeBound: toughest without it (the skip window).
     bool boundCapped{};
     int  beforeBound{};
-    // S415 R37b (PULL_CLOCK_V2): Full at camp with no family mark here (pullclock::fullOpen): the link rule is off for it.
-    // Always false with the switch off.
-    bool fullOpen{};
+    // S415 R37b/c (PULL_CLOCK_V2): 6+ at camp with a real healer and no family mark here (pullclock::linkFree, exempt and
+    // set_camp parties too): the link rule is off. Always false with the switch off.
+    bool linkFree{};
 };
 
 // ---- S415 R32 (PARTY_LOCAL_FIRST): the bound on a released window ----

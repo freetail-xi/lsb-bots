@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <ranges>
@@ -123,6 +124,7 @@ struct EgRun
     uint8             slot{};     // which party this is; the first zone is slot % 3
     uint8             zoneSlot{}; // index into kZones for the run they are on
     uint16            campZone{};
+    position_t        campMid{}; // S415 R37c: the picked cluster's center (the camp clock's dropped spot)
     std::string       campName;
     std::string       formLine;
     bool              logged{};
@@ -454,7 +456,10 @@ auto clusterLabel(const std::vector<Pin>& pins) -> const char*
     return best;
 }
 
-auto pickCluster(const FarmZone& row) -> std::optional<std::pair<position_t, const char*>>
+// S415 R37c: skip (optional): a cluster whose center it returns true for is left out (the camp clock's dropped spots), so the
+// zone's next cluster is tried. midOut (optional): the picked cluster's center.
+auto pickCluster(const FarmZone& row, const std::function<bool(const position_t&)>& skip = {}, position_t* midOut = nullptr)
+    -> std::optional<std::pair<position_t, const char*>>
 {
     const auto pins = pinsIn(row);
     if (pins.empty())
@@ -501,7 +506,7 @@ auto pickCluster(const FarmZone& row) -> std::optional<std::pair<position_t, con
         mid.x = x / n;
         mid.y = y / n;
         mid.z = z / n;
-        if (fighterNear(PZone, mid) != nullptr)
+        if (fighterNear(PZone, mid) != nullptr || (skip && skip(mid)))
         {
             continue;
         }
@@ -530,6 +535,10 @@ auto pickCluster(const FarmZone& row) -> std::optional<std::pair<position_t, con
     mid.x        = x / n;
     mid.y        = y / n;
     mid.z        = z / n;
+    if (midOut != nullptr)
+    {
+        *midOut = mid;
+    }
     auto stood   = spotNear(static_cast<xi::ZoneId>(row.id), mid, 5.0f, 25.0f, true).point;
     if (stood.x == 0.0f && stood.z == 0.0f)
     {
@@ -1331,6 +1340,20 @@ auto egAllowsPull(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
     return PMob->loc.zone == nullptr || !crowded(PMob->loc.zone, PMob);
 }
 
+auto egCampCenter(const CCharEntity* PLeader) -> std::optional<Place>
+{
+    if (!egOn() || PLeader == nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto* run = findRun(PLeader);
+    if (run == nullptr || run->campZone == 0 || (run->campMid.x == 0.0f && run->campMid.z == 0.0f))
+    {
+        return std::nullopt;
+    }
+    return Place{ static_cast<xi::ZoneId>(run->campZone), run->campMid };
+}
+
 auto egPlace(CCharEntity* PLeader, const timer::time_point tick) -> std::optional<Place>
 {
     if (!egOn() || PLeader == nullptr)
@@ -1343,7 +1366,9 @@ auto egPlace(CCharEntity* PLeader, const timer::time_point tick) -> std::optiona
         return std::nullopt;
     }
 
-    std::optional<Place> held; // S415 R37b (PULL_CLOCK_V2): a cluster the camp clock dropped for this party (30 min)
+    // S415 R37b/c (PULL_CLOCK_V2): clusters the camp clock dropped for this party (30 min, by center) are skipped inside
+    // pickCluster, so the zone's other clusters are tried; the first one skipped is kept for the hold line.
+    std::optional<Place> held;
     for (std::size_t step = 0; step < std::size(kZones); ++step)
     {
         const auto& row = kZones[(run->zoneSlot + step) % std::size(kZones)];
@@ -1351,16 +1376,20 @@ auto egPlace(CCharEntity* PLeader, const timer::time_point tick) -> std::optiona
         {
             continue;
         }
-        if (const auto camp = pickCluster(row))
+        const auto zone = static_cast<xi::ZoneId>(row.id);
+        const auto skip = [&](const position_t& mid)
         {
-            if (clockDropHeld(PLeader, static_cast<xi::ZoneId>(row.id), camp->first, tick, false))
+            const bool out = clockDropHeld(PLeader, zone, mid, tick, false);
+            if (out && !held)
             {
-                if (!held)
-                {
-                    held = Place{ static_cast<xi::ZoneId>(row.id), camp->first };
-                }
-                continue;
+                held = Place{ zone, mid };
             }
+            return out;
+        };
+        position_t mid{};
+        if (const auto camp = pickCluster(row, skip, &mid))
+        {
+            run->campMid  = mid;
             run->campZone = row.id;
             run->campName = zoneText(row.id, row.name);
             run->zoneSlot = static_cast<uint8>((run->zoneSlot + step) % std::size(kZones));

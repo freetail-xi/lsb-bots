@@ -6597,6 +6597,12 @@ void watchPullClock(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     {
         return;
     }
+    // S415 R37c: a farm camp is recorded by its cluster's center (egPlace skips clusters by center).
+    const auto center = egCampCenter(PChar);
+    if (center && center->zone == place->zone && distance(center->pos, place->pos) <= 2.0f * pullclock::kDropSpotYalms)
+    {
+        noteClockDrop(PChar, center->zone, center->pos, tick);
+    }
     noteClockDrop(PChar, place->zone, place->pos, tick);
     dropPartyCamp(bot, PChar, PChar->getZone(),
                   fmt::format("camp clock: nothing pulled for {} min (last: {}), no table camp here", st->idleMs / 60'000, st->reason), tick);
