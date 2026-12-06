@@ -4042,8 +4042,10 @@ class BotModule : public CPPModule
             bots::Bot* pick = nullptr;
             // S415 R25 (PARTY_LOCAL_FIRST): a party with no healer (no member whose main job casts Cure at its level, trusts
             // included) looks for one before any other role: local first, then the far bands (the far cap and farOk
-            // still apply). Its last open seat is kept for a healer. A farm, or a party with a real player, is left as before.
-            const bool compOn     = localOn && !rec->farm && !bot->egFarm && !bots::partyHasRealPlayer(PChar->PParty);
+            // still apply). Its last open seat is kept for a healer. A farm is left as before.
+            // S415 R44: a party with a real player too (owner, Valkurm 2026-12-06: a bot leader invited a THF player into a
+            // no-healer party and its healer hunt stopped there).
+            const bool compOn     = localOn && !rec->farm && !bot->egFarm;
             const auto comp       = bots::partyComp(PChar);
             const int  seats      = PChar->PParty != nullptr ? static_cast<int>(PChar->PParty->members.size()) : 1;
             // S415 R42b: a low-healer party skips the hunt when no candidate in its band could be a healer that is not low

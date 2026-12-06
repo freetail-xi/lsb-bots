@@ -13,10 +13,17 @@
 //   the far cap); the last open seat (kFullParty - 1 members) is kept for a healer.
 // - Head-out (bot_ai.cpp startHeadOut): a party with no healer does not head out while it has recruited for less than
 //   kHealerWaitSec; after that it goes, capped (the cap above), and keeps recruiting one.
+// - S415 R44: a party with a real player follows the same cap and recruit hunt (realPlayerExempt): it is exempt only
+//   when no cap applies (a healer that is not low) or the player said "pull anyway" (bot_pull.cpp pullAnyway). Under the
+//   cap no new pull leaves while the party has a monster on it (chainPullOk). Party chat about healing is answered
+//   (healAsk / healAnswerDue / healReplyText).
 
 #include <algorithm>
 #include <cstdint>
+#include <cctype>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace bots::partycomp
@@ -262,6 +269,116 @@ inline auto seatHeldForHealer(const Comp& c, const int count) -> bool
 inline auto headOutWaitsForHealer(const Comp& c, const std::int64_t recruitingSec) -> bool
 {
     return !c.healer && recruitingSec < kHealerWaitSec;
+}
+
+// S415 R44 (owner, 2026-12-06 Valkurm: a THF player in a no-healer party pulled VT/IT lizards): a real player's party is
+// no longer exempt from the composition cap as such. It is exempt (the R35 rule: the con top only lowers its window) when
+// no cap applies to the whole party (a healer that is not low, or a low one beside a curing tank) or when the player
+// waived it ("pull anyway"). Otherwise it is capped like a bot-only party: avg + 0 with no healer, avg + 1 and no linking
+// packs with only low healers. fullOk: PULL_CLOCK_V2 (healerCapOver).
+inline auto realPlayerExempt(const Comp& whole, const bool fullOk, const bool waived) -> bool
+{
+    return waived || !healerCapOver(whole, fullOk).has_value();
+}
+
+// S415 R44: under the composition cap (compOver set: no healer, or only low ones) no new pull leaves while the party has a
+// monster on it (bot_pull.cpp waitingOn): the chain pull (the next one timed to land as the current one dies) is for a
+// party with a real healer. 41.5.26: a no-healer party had a Hill_Lizard lv15 and a Goblin_Tinkerer lv17 on it at once.
+inline auto chainPullOk(const std::optional<int> compOver) -> bool
+{
+    return !compOver.has_value();
+}
+
+// S415 R44: what a party line says about healing. Healer: asks about a (better) healer ("healer", "whm", "white mage").
+// Heal: any other healing word ("heal", "cure", "rdm", ...; "rdm, cure me" is an order for a party's own RDM). lower:
+// lower case; whole words only.
+enum class HealAsk : std::uint8_t
+{
+    None,
+    Heal,
+    Healer,
+};
+
+inline auto saysWord(const std::string& text, const std::string_view word) -> bool
+{
+    for (auto at = text.find(word); at != std::string::npos; at = text.find(word, at + 1))
+    {
+        const auto end = at + word.size();
+        if ((at == 0 || !std::isalpha(static_cast<unsigned char>(text[at - 1]))) && (end >= text.size() || !std::isalpha(static_cast<unsigned char>(text[end]))))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline auto healAsk(const std::string& lower) -> HealAsk
+{
+    for (const auto word : { "healer", "healers", "whm", "white mage", "whitemage" })
+    {
+        if (saysWord(lower, word))
+        {
+            return HealAsk::Healer;
+        }
+    }
+    for (const auto word : { "heal", "heals", "healing", "healed", "cure", "cures", "curing", "cured", "rdm", "red mage", "redmage" })
+    {
+        if (saysWord(lower, word))
+        {
+            return HealAsk::Heal;
+        }
+    }
+    return HealAsk::None;
+}
+
+// S415 R44: the party answers a healing line when it has no healer (any healing word), or only low healers and the line
+// names a healer (a plain "cure me" is an order for the low healer it has).
+inline auto healAnswerDue(const Comp& c, const HealAsk ask) -> bool
+{
+    if (ask == HealAsk::None)
+    {
+        return false;
+    }
+    return !c.healer || (c.lowHealer && ask == HealAsk::Healer);
+}
+
+enum class HealReply : std::uint8_t
+{
+    Hunt,   // a bot leader with a recruit row and a free seat: its recruit pass looks for a healer first
+    Full,   // that leader's party is full: a seat must open first
+    Invite, // no bot leader recruiting (a player leads, or no recruit row): the party asks for one
+};
+
+inline auto healReplyFor(const bool botRecruits, const int members) -> HealReply
+{
+    if (!botRecruits)
+    {
+        return HealReply::Invite;
+    }
+    return members < kFullParty ? HealReply::Hunt : HealReply::Full;
+}
+
+// One line, said in party chat.
+inline auto healReplyText(const HealReply reply, const Comp& c) -> std::string
+{
+    const std::string head = c.healer ? std::string("Only a low healer here") : std::string("No healer yet");
+    switch (reply)
+    {
+        case HealReply::Hunt: return head + (c.healer ? " - I'll look for a better one." : " - I'll look for one.");
+        case HealReply::Full: return head + " - we're full, so kick one of us and I'll find a WHM/RDM for the seat.";
+        case HealReply::Invite: return head + " - invite a WHM/RDM; I'm keeping pulls easy till then.";
+    }
+    return head + ".";
+}
+
+// S415 R44: the party chat line when the composition cap starts for a party with a real player (once per camp).
+inline auto capToldText(const Comp& c) -> std::string
+{
+    if (!c.healer)
+    {
+        return "No healer here, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM/RDM.";
+    }
+    return "Our healer can't carry tough pulls yet, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM.";
 }
 
 } // namespace bots::partycomp

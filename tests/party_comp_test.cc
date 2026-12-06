@@ -9,6 +9,7 @@
 #include "bot_party_ready.h"
 #include "bot_prey_window.h"
 #include "bot_pull_cap.h"
+#include "tests/base_exp_table.h"
 
 #include <cstdint>
 #include <iostream>
@@ -346,6 +347,69 @@ int main()
         check(!healerHuntUseful(r10, 12) && healerHuntUseful(r10, 13), "R42b RDM10: band top 12: no hunt; 13: a WHM13 may join");
         check(healerHuntUseful(compOf(ghaali), 1), "R42b no healer: the hunt always runs (as before)");
         check(!healerHuntUseful(r36f, 99), "R42b a real healer: no hunt");
+    }
+
+    // S415 R44: a real player's party follows the composition cap (owner's Valkurm party, 2026-12-06: Pokes THF15 with
+    // Amore WAR15, Beryl WAR16, Violet THF16, Zahza WAR15, Kokotori BLM12; no healer; pulled lv15-19 Hill_Lizards).
+    // The live pullLevels for 6 here (PULL_CLOCK_V2 fullOk): over from realPlayerExempt, conTop from the tier, conRaise
+    // false when exempt. levelOf is the lowest member's level for a real player's party.
+    {
+        using bots::pullcap::maxPullLevel;
+        using bots::preywin::conWindow;
+        using bots::preywin::tierOf;
+        const auto exp  = [](const int level, const int mob) { return testexp::baseExp(level, mob); };
+        const auto live = [&](const Comp& c, const bool waived, const int lowest, const int avg)
+        {
+            const bool exempt = realPlayerExempt(c, true, waived);
+            const auto over   = exempt ? std::nullopt : healerCapOver(c, true);
+            const int  conTop = conWindow(tierOf(6, over), avg, exp).hi;
+            return bots::pullcap::pullLevels(lowest, 6, avg, true, 6, avg, false, false, healerCapTop(over, avg, avg), false, !over.has_value(), conTop,
+                                             !exempt);
+        };
+        constexpr std::uint8_t kTHF = 6;
+        const auto pokes = compOf({ { kTHF, 15 }, { kWAR, 15 }, { kWAR, 16 }, { kTHF, 16 }, { kWAR, 15 }, { kBLM, 12 } });
+        check(!pokes.healer && !realPlayerExempt(pokes, true, false), "R44 owner's party (no healer): not exempt");
+        const auto capped = live(pokes, false, 12, 15);
+        check(maxPullLevel(capped) == 15 && capped.healerCapped, "R44 owner's party: avg+0 window, pulls up to lv15 (lizards 16-19 refused)");
+        const auto waived = live(pokes, true, 12, 15);
+        check(realPlayerExempt(pokes, true, true) && maxPullLevel(waived) > 15, "R44 'pull anyway': the cap is off (pre-R44 exempt window)");
+        check(maxPullLevel(waived) <= 15 + bots::pullcap::kBandOver, "R44 'pull anyway': still under the camp band (conRaise false)");
+        // An asked-for mob is pulled at any level (unpullable's level test).
+        const int lizard19 = 19 - capped.level;
+        check(!bots::pullcap::levelPullable(lizard19, -3, capped.toughest, false) && bots::pullcap::levelPullable(lizard19, -3, capped.toughest, true),
+              "R44 Hill_Lizard lv19: refused under the cap, pulled when asked for");
+        // Only a low healer (RDM14) with a melee tank: avg + 1, Mid, no linking packs.
+        const auto lowRdm = compOf({ { kTHF, 15 }, { kWAR, 15 }, { kWAR, 16 }, { kTHF, 16 }, { kWAR, 15 }, { kRDM, 14 } });
+        check(!realPlayerExempt(lowRdm, true, false) && maxPullLevel(live(lowRdm, false, 14, 15)) == 16, "R44 low healer (RDM14): avg+1, lv16");
+        check(tierOf(6, healerCapOver(lowRdm, true)) == bots::preywin::Tier::Mid && lowHealerFull(lowRdm, false), "R44 low healer: Mid, no linking packs");
+        // A WHM13+: exempt as before R44 (unchanged window).
+        const auto whm = compOf({ { kTHF, 15 }, { kWAR, 15 }, { kWAR, 16 }, { kTHF, 16 }, { kWAR, 15 }, { kWHM, 15 } });
+        check(realPlayerExempt(whm, true, false), "R44 WHM15: exempt (unchanged)");
+        // Pre-R44 for any real player's party: no over, the Full con top, conRaise false.
+        const auto pre = bots::pullcap::pullLevels(15, 6, 15, true, 6, 15, false, false, std::nullopt, false, true,
+                                                   conWindow(bots::preywin::Tier::Full, 15, exp).hi, false);
+        const auto whmNow = live(whm, false, 15, 15);
+        check(maxPullLevel(whmNow) == maxPullLevel(pre) && whmNow.level == pre.level && whmNow.toughest == pre.toughest,
+              "R44 WHM15: the pre-R44 exempt window");
+        // A curing PLD tank beside a low RDM: no cap applies (R25 rule), exempt as before.
+        check(realPlayerExempt(compOf({ { kTHF, 15 }, { kPLD, 16 }, { kRDM, 14 }, { kWAR, 15 } }), true, false), "R44 PLD tank + RDM14: exempt");
+
+        // No chain pull under the cap.
+        check(!chainPullOk(0) && !chainPullOk(1) && chainPullOk(std::nullopt), "R44 chain pull only without the composition cap");
+
+        // Party chat about healing.
+        check(healAsk("why are you not healing kokotori?") == HealAsk::Heal, "R44 words: 'healing'");
+        check(healAsk("no whm in party yet") == HealAsk::Healer && healAsk("we need a healer") == HealAsk::Healer, "R44 words: whm / healer");
+        check(healAsk("rdm cure me") == HealAsk::Heal && healAsk("cure pls") == HealAsk::Heal, "R44 words: rdm / cure");
+        check(healAsk("nice pull") == HealAsk::None && healAsk("secure the camp") == HealAsk::None && healAsk("swhmx") == HealAsk::None,
+              "R44 words: none (whole words only)");
+        check(healAnswerDue(pokes, HealAsk::Heal) && healAnswerDue(pokes, HealAsk::Healer), "R44 no healer: any healing line is answered");
+        check(!healAnswerDue(lowRdm, HealAsk::Heal) && healAnswerDue(lowRdm, HealAsk::Healer), "R44 low healer: only a healer question (not 'cure me')");
+        check(!healAnswerDue(whm, HealAsk::Healer) && !healAnswerDue(pokes, HealAsk::None), "R44 real healer / no words: no answer");
+        check(healReplyFor(true, 5) == HealReply::Hunt && healReplyFor(true, 6) == HealReply::Full && healReplyFor(false, 3) == HealReply::Invite,
+              "R44 reply kind: hunt / full / invite");
+        check(healReplyText(HealReply::Hunt, pokes) == "No healer yet - I'll look for one.", "R44 reply text: the owner's line");
+        check(capToldText(pokes) == "No healer here, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM/RDM.", "R44 cap line");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

@@ -1802,6 +1802,49 @@ auto pullerAnswer(const std::string& text, CCharEntity* PSpeaker, const std::vec
     return { OrderPlan{ .bot = *it, .note = pullReport((*it)->entity()) } };
 }
 
+// S415 R44 (PARTY_LOCAL_FIRST; owner, Valkurm 2026-12-06: "why are you not healing Kokotori?" got "no whm in party yet"
+// and nobody went looking): a real player's party line about healing, in a party with no healer (or only low ones and the
+// line names a healer: partycomp::healAnswerDue), gets one line saying what the party does about it
+// (partycomp::healReplyText): a bot leader recruiting with a free seat looks for one now (its next recruit pass runs at
+// once; formParties hunts a healer first), a full one asks for a seat, otherwise the party asks the player to invite one.
+// Once a minute per party.
+auto answerHealAsk(const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& hearing) -> bool
+{
+    if (!partyLocalFirstOn() || PSpeaker == nullptr || isPoolChar(PSpeaker->id) || PSpeaker->PParty == nullptr || hearing.empty())
+    {
+        return false;
+    }
+    const auto comp = partyComp(PSpeaker);
+    if (!partycomp::healAnswerDue(comp, partycomp::healAsk(lowerCase(text))))
+    {
+        return false;
+    }
+    const auto* PLead  = PSpeaker->PParty->GetLeader();
+    const auto  leadId = PLead != nullptr ? PLead->id : PSpeaker->id;
+    static std::map<uint32, timer::time_point> saidAt;
+    const auto  now    = timer::now();
+    if (const auto it = saidAt.find(leadId); it != saidAt.end() && now - it->second < std::chrono::minutes(1))
+    {
+        return true; // answered a moment ago: the line is not handed to the model for a second answer
+    }
+    saidAt[leadId] = now;
+    std::erase_if(saidAt, [&](const auto& one) { return now - one.second > std::chrono::minutes(10); });
+
+    auto* rec              = PLead != nullptr && isPoolChar(PLead->id) ? recruitByLeader(PLead->id) : nullptr;
+    const bool botRecruits = rec != nullptr && !rec->farm;
+    const auto reply       = partycomp::healReplyFor(botRecruits, static_cast<int>(PSpeaker->PParty->members.size()));
+    if (reply == partycomp::HealReply::Hunt && rec->nextInvite > now)
+    {
+        rec->nextInvite = now; // the leader's next recruit pass runs now (formParties: healer first)
+    }
+    const auto it  = std::ranges::find(hearing, leadId, &Bot::charId);
+    Bot*       who = it != hearing.end() ? *it : hearing.front();
+    const auto line = partycomp::healReplyText(reply, comp);
+    ShowInfoFmt("bots: {} asks about healing ({}): {} says: {}", PSpeaker->getName(), comp.healer ? "low healer" : "no healer", who->name, line);
+    partySay(*who, line);
+    return true;
+}
+
 // "Who will pull mobs to camp?" Names the current puller, or the best-suited bot volunteers and is assigned.
 auto answerWhoPulls(const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& hearing) -> bool
 {
@@ -2659,6 +2702,10 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                     continue;
                 }
                 if (answerWhoPulls(text, PSender, hearing))
+                {
+                    continue;
+                }
+                if (isParty(kind) && answerHealAsk(text, PSender, hearing)) // S415 R44
                 {
                     continue;
                 }

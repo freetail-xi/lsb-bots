@@ -245,6 +245,13 @@ inline auto maxPullLevel(const PullLevels& lv) -> int
     return lv.level + lv.toughest;
 }
 
+// The level test of bot_pull.cpp unpullable: gap (mob level - the measuring level) inside [weakest, toughest], or a mob
+// the party named (asked: pulled at any level; S415 R44: also under the composition cap of a real player's party).
+inline auto levelPullable(const int gap, const int weakest, const int toughest, const bool asked) -> bool
+{
+    return asked || (gap >= weakest && gap <= toughest);
+}
+
 // S415 R20: the short cap has refused every mob in reach since `since` (ms, 0: not dry): the notch is due.
 inline auto shortNotchDue(const std::int64_t since, const std::int64_t now) -> bool
 {

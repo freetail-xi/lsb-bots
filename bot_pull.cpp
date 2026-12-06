@@ -205,6 +205,10 @@ struct Pull
     int                                   fullSaid{ -1 }; // R37b: the Full window state last logged (0 not Full, 1 open, 2 marked)
     bool                                  clockOn{};      // R37c: a look has run with the switch on (pullclock::switchOnStep)
     std::int64_t                          clockLeftMs{};  // R37c: a pull left at (ms) and has not landed yet (0: none)
+    // S415 R44 (PARTY_LOCAL_FIRST): a real player in the party said "pull anyway" while the composition cap held it: the
+    // party is exempt again (capExempt) until this Pull ends. Party-level: resetStay keeps it.
+    bool                                  playerWaived{};
+    bool                                  capTold{}; // S415 R44: the cap's party chat line was said (once per Pull)
 };
 
 // S415 R37 (PULL_CLOCK_V2): one reset for a camp or spot move (moveCamp and setCamp on a real move, clearCapDry when
@@ -746,8 +750,10 @@ auto lowestHealerMPP(CCharEntity* PChar, const Pull& pull, const CBattleEntity**
 // camp. The fight at camp will be over, resting and Refresh go on meanwhile, the healer tops up anyone a Cure short,
 // and the main tank needs no more than one of its biggest. A fight with no end in sight has a key but no line.
 // S415 R36: healerFloor: the ready check's healer MP floor for the pull it would let go (partyready::healerFloorFor).
-auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::time_point tick, const int healerFloor = partyready::kHealerFloorMPP)
-    -> std::pair<std::string, std::string>
+// S415 R44: chainOk false (partycomp::chainPullOk: the composition cap holds this party) waits out every monster on the
+// party before the next pull leaves: no chain pull.
+auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::time_point tick, const int healerFloor = partyready::kHealerFloorMPP,
+               const bool chainOk = true) -> std::pair<std::string, std::string>
 {
     const auto members = withTrusts(PChar);
     for (const auto* PMember : members)
@@ -762,6 +768,10 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
     if (mobs.size() > 1)
     {
         return { "fight", "Waiting: the party has more than one monster on it." };
+    }
+    if (!mobs.empty() && !chainOk)
+    {
+        return { "busy", {} };
     }
     float fighting = 0.0f;
     if (mobs.size() == 1 && mobs.front()->GetHPP() > kLeaveAtHPP)
@@ -1187,7 +1197,7 @@ auto unpullable(const CCharEntity* PChar, CMobEntity* PMob, const position_t& ca
     {
         return "not asked for";
     }
-    if ((gap < weakest || gap > toughest) && !asked(PChar, PMob))
+    if (!pullcap::levelPullable(gap, weakest, toughest, false) && !asked(PChar, PMob)) // asked only when needed (hot path)
     {
         return "wrong level";
     }
@@ -1221,25 +1231,36 @@ auto partyCompAt(const CCharEntity* PChar, const xi::ZoneId zone, const position
 // none applies: switch off, no party, a party with a real player (the player decides), or an endgame farm party.
 // S415 R26: healers counted at this camp only (partyCompAt).
 // S415 R35: compCapOver's exemptions (a real player's party, an endgame farm party): the con top only lowers their window.
+// S415 R44 (PARTY_LOCAL_FIRST): a real player's party is exempt only when no composition cap applies to the whole party
+// (a healer that is not low) or the player said "pull anyway" (Pull::playerWaived): partycomp::realPlayerExempt. Otherwise
+// it is capped like a bot-only party (no healer: avg + 0; only low healers: avg + 1, no linking packs). Switch off: exempt.
 auto capExempt(const CCharEntity* PChar) -> bool
 {
-    if (PChar == nullptr || PChar->PParty == nullptr || partyHasRealPlayer(PChar->PParty))
+    if (PChar == nullptr || PChar->PParty == nullptr)
     {
         return true;
     }
     const auto* PLead = PChar->PParty->GetLeader();
-    const auto* rec   = recruitByLeader(PLead != nullptr ? PLead->id : PChar->id);
-    return rec != nullptr && rec->farm;
+    if (const auto* rec = recruitByLeader(PLead != nullptr ? PLead->id : PChar->id); rec != nullptr && rec->farm)
+    {
+        return true;
+    }
+    if (!partyHasRealPlayer(PChar->PParty))
+    {
+        return false;
+    }
+    if (!partyLocalFirstOn())
+    {
+        return true;
+    }
+    const auto* pull = pullFor(PChar);
+    return partycomp::realPlayerExempt(partyComp(PChar), pullClockV2On(), pull != nullptr && pull->playerWaived);
 }
 
 auto compCapOver(const CCharEntity* PChar, const xi::ZoneId zone, const position_t& camp) -> std::optional<int>
 {
-    if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || partyHasRealPlayer(PChar->PParty))
-    {
-        return std::nullopt;
-    }
-    const auto* PLead = PChar->PParty->GetLeader();
-    if (const auto* rec = recruitByLeader(PLead != nullptr ? PLead->id : PChar->id); rec != nullptr && rec->farm)
+    // S415 R44: capExempt's exemptions (a farm; a real player's party only with a real healer or the player's waiver).
+    if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || capExempt(PChar))
     {
         return std::nullopt;
     }
@@ -2484,11 +2505,13 @@ auto recallPuller(const std::string& text, CCharEntity* PSpeaker) -> std::option
 }
 
 // Why the puller has nothing to go for right now, for its answer; empty when there is something.
-// "pull anyway", "pull now", "don't wait" from the party leader: the puller goes now, ready or not, and takes anything the party
+// "pull anyway", "pull now", "don't wait" from the party leader (S415 R44: or a real player in the party): the puller goes now, ready or not, and takes anything the party
 // hasn't ruled out if nothing passes the usual picks. Its note, or nothing.
 auto pullAnyway(const std::string& text, CCharEntity* PSpeaker) -> std::optional<std::string>
 {
-    auto* pull = PSpeaker != nullptr && PSpeaker->PParty != nullptr && PSpeaker->PParty->GetLeader() == PSpeaker ? pullFor(PSpeaker) : nullptr;
+    // S415 R44: a real player in the party may say it too, not only the leader (a bot often leads a player's party).
+    const bool real = PSpeaker != nullptr && !isPoolChar(PSpeaker->id);
+    auto* pull = PSpeaker != nullptr && PSpeaker->PParty != nullptr && (PSpeaker->PParty->GetLeader() == PSpeaker || real) ? pullFor(PSpeaker) : nullptr;
     if (pull == nullptr || pull->pullerId == 0)
     {
         return std::nullopt;
@@ -2504,6 +2527,14 @@ auto pullAnyway(const std::string& text, CCharEntity* PSpeaker) -> std::optional
 
     pull->force     = true;
     pull->heldUntil = {};
+    // S415 R44: the player waives the composition cap for this Pull (capExempt), as before R44.
+    if (real && partyLocalFirstOn() && !pull->playerWaived && partyHasRealPlayer(PSpeaker->PParty) && !capExempt(PSpeaker))
+    {
+        pull->playerWaived = true;
+        const auto* PLead  = leaderOfParty(PSpeaker);
+        ShowInfoFmt("bots: {}'s party: {} said pull anyway: composition cap off for this camp", PLead != nullptr ? PLead->getName() : PSpeaker->getName(),
+                    PSpeaker->getName());
+    }
     if (pull->stage != Stage::Waiting)
     {
         return "The leader just told you to pull anyway; you're already on it.";
@@ -3866,6 +3897,14 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                                     partycomp::healerName(comp.healerJob), top, lv.presentAvg, lv.present);
                     }
                     pull->compCapSaid = top;
+                    // S415 R44: a party with a real player hears why, once per Pull (capToldText).
+                    if (over && !pull->capTold && PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty))
+                    {
+                        pull->capTold   = true;
+                        const auto told = partycomp::capToldText(partyComp(PChar));
+                        ShowInfoFmt("bots: {}'s party (with a player) is told: {}", lead, told);
+                        callout(bot, told, false);
+                    }
                 }
                 if (skipped.healerMob != nullptr && !pull->healerSkipSaid)
                 {
@@ -4176,7 +4215,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // R36b: judged on this look's levels (lvLook), so no second compCapOver per Waiting tick.
                 const bool hard        = PMob != nullptr && partyLocalFirstOn() && hardPull(PChar, lvLook, PMob);
                 const int  healerFloor = partyready::healerFloorFor(hard && !(PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty))); // R36 final audit: real-player parties keep the 60% floor
-                if (const auto [key, line] = waitingOn(PChar, *pull, trip, tick, healerFloor); !key.empty())
+                // S415 R44: no chain pull under the composition cap (this look's lookOver).
+                if (const auto [key, line] = waitingOn(PChar, *pull, trip, tick, healerFloor, partycomp::chainPullOk(lookOver)); !key.empty())
                 {
                     waitSay(key, line);
                     // S415 R37: a rest or a member wait pauses the clock. R37c: a rest for a barred hard target runs it.
