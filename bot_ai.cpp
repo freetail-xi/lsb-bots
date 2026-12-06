@@ -14,6 +14,7 @@
 #include "bot_harem_data.h"
 #include "bot_route.h"
 #include "bot_pull_cap.h"
+#include "bot_prey_window.h"
 #include "bot_camp_reach.h"
 #include "map/spawn_slot.h"
 
@@ -4479,6 +4480,8 @@ struct TableStay
     timer::time_point              nextCheck{};
     std::optional<TablePin>        pin;
     std::map<uint32, timer::time_point> seen; // mob id, last time it was alive in the level window
+    // S415 R35: the prey window this party camps on (partyPreyFit), set at the commit and on every watchCampLevel look.
+    preywin::Fit                   fit{};
 };
 
 std::map<uint32, TableStay> tableStays;
@@ -5280,16 +5283,54 @@ auto preferPresentCamps(const CCharEntity* PLeader, std::vector<T>& rows, ZoneOf
     return preferPresentRows(on, on && leavingMeetTown(PLeader), rows, [&](const T& row) { return pastZone(zoneOf(row)); });
 }
 
+auto rowPrey(uint16 index) -> const preywin::RowPrey*;
+
+// S415 R35 (PARTY_LOCAL_FIRST): a zone whose table row for this level has spawned prey, none of it inside the party's
+// window: findCamps' fallback must not send the party there either (its mobs near the level are what the row left out,
+// e.g. Valkurm's linking flock bats for a no-healer avg-11 party).
+auto preyRejectsZone(const xi::ZoneId zone, const int level, const preywin::Fit& fit) -> bool
+{
+    for (uint16 index = 0; index < camps::kCamps.size(); ++index)
+    {
+        const auto& row = camps::kCamps[index];
+        if (static_cast<xi::ZoneId>(row.zone) != zone || !campRowSeen(row) || level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi))
+        {
+            continue;
+        }
+        if (const auto* prey = rowPrey(index); prey != nullptr && !preywin::preyFits(*prey, fit))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 auto pickPartyCamp(CCharEntity* PLeader, const uint8 level, CampAvoid* avoid = nullptr) -> std::optional<Place>
 {
     tickprof::Span camp(tickprof::Part::Camp);
     std::vector<Place> open;
+    // S415 R35: only with the avoid list (not a farm's pick).
+    const bool                  preyTest = partyLocalFirstOn() && avoid != nullptr;
+    const auto                  fit      = partyPreyFit(PLeader, static_cast<int>(level));
+    std::map<xi::ZoneId, bool>  rejects;
     // Loaded camps. A zone on another map is not in findCamps. bestRemoteCamp ranks those by hops and level fit.
     for (const auto& camp : findCamps(level))
     {
         if (zoneLocal(camp.zone) && partyCampZone(static_cast<uint16>(camp.zone)) && !campBlocked(camp.zone, camp.pos, PLeader->id) &&
             (avoid == nullptr || !avoid->avoids(camp.zone)))
         {
+            if (preyTest)
+            {
+                const auto [it, fresh] = rejects.try_emplace(camp.zone, false);
+                if (fresh)
+                {
+                    it->second = preyRejectsZone(camp.zone, static_cast<int>(level), fit);
+                }
+                if (it->second)
+                {
+                    continue;
+                }
+            }
             open.push_back(camp);
         }
     }
@@ -5593,15 +5634,92 @@ auto matchesTargets(const CMobEntity* PMob, std::string_view targets) -> bool
     return false;
 }
 
-// A live normal mob of a camp target, at the party's average +1 to +5.
-auto campMob(const CMobEntity* PMob, const std::string_view targets, const int level) -> bool
+// A mob that spawns in a pack: a mob party of two or more (linkBeside's precondition; the flock bats of Valkurm).
+auto packedMob(const CMobEntity* PMob) -> bool
+{
+    return PMob->PParty != nullptr && PMob->PParty->members.size() >= 2;
+}
+
+// A live normal mob of a camp target inside the party's prey window. S415 R35: the window is the party's
+// (partyPreyFit: its con window cut at its own caps; packs only for a full party with a healer), not the fixed
+// average +1..+5 band that sent capped parties to camps they could not pull (PARTY_LOCAL_FIRST off: that band still).
+auto campMob(const CMobEntity* PMob, const std::string_view targets, const preywin::Fit& fit) -> bool
 {
     if (PMob == nullptr || PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || !PMob->isAlive() || PMob->PAI == nullptr || !PMob->PAI->IsSpawned())
     {
         return false;
     }
-    const int lv = static_cast<int>(PMob->GetMLevel());
-    return lv >= level + 1 && lv <= level + 5 && matchesTargets(PMob, targets);
+    return preywin::mobFits(fit, static_cast<int>(PMob->GetMLevel()), packedMob(PMob)) && matchesTargets(PMob, targets);
+}
+
+// S415 R35: each camp row's prey as spawned in its zone (normal mobs with a spawn point, every one in the zone's list,
+// up or not): one Family per listed target that spawns there, with its level span and whether it comes in packs. Built
+// once, the first time the zone has mobs on this process (a zone not loaded here, or not filled yet, answers nullptr and
+// is asked again later). A listed target that does not spawn there is left out.
+auto rowPrey(const uint16 index) -> const preywin::RowPrey*
+{
+    static std::array<std::optional<preywin::RowPrey>, camps::kCamps.size()> cache;
+    if (index >= camps::kCamps.size())
+    {
+        return nullptr;
+    }
+    auto& slot = cache[index];
+    if (slot)
+    {
+        return &*slot;
+    }
+    const auto& row   = camps::kCamps[index];
+    auto*       PZone = zoneutils::GetZone(static_cast<xi::ZoneId>(row.zone));
+    if (PZone == nullptr)
+    {
+        return nullptr;
+    }
+    std::vector<preywin::Family> fams;
+    for (auto targets = row.targets; !targets.empty();)
+    {
+        const auto cut = targets.find(',');
+        fams.push_back(preywin::Family{ targets.substr(0, cut), 0, 0, false, 0 });
+        if (cut == std::string_view::npos)
+        {
+            break;
+        }
+        targets.remove_prefix(cut + 1);
+    }
+    int seen = 0;
+    snapshotMobs(PZone,
+                 [&](CMobEntity* PMob)
+                 {
+                     if (PMob == nullptr)
+                     {
+                         return;
+                     }
+                     ++seen;
+                     if (PMob->m_Type != xi::MobType::Normal || PMob->PMaster != nullptr || (PMob->m_SpawnPoint.x == 0.0f && PMob->m_SpawnPoint.z == 0.0f))
+                     {
+                         return;
+                     }
+                     for (auto& fam : fams)
+                     {
+                         if (!matchesToken(PMob, fam.name))
+                         {
+                             continue;
+                         }
+                         const int lo = static_cast<int>(PMob->m_minLevel);
+                         const int hi = std::max(lo, static_cast<int>(PMob->m_maxLevel));
+                         fam.lo       = fam.spawns == 0 ? lo : std::min(fam.lo, lo);
+                         fam.hi       = fam.spawns == 0 ? hi : std::max(fam.hi, hi);
+                         fam.packed   = fam.packed || packedMob(PMob);
+                         ++fam.spawns;
+                         break;
+                     }
+                 });
+    if (seen == 0)
+    {
+        return nullptr; // no mob list yet (lazy loading): not cached
+    }
+    std::erase_if(fams, [](const preywin::Family& fam) { return fam.spawns == 0; });
+    slot = preywin::RowPrey{ std::move(fams) };
+    return &*slot;
 }
 
 auto partyRested(const CCharEntity* PChar) -> bool
@@ -5620,7 +5738,7 @@ auto partyRested(const CCharEntity* PChar) -> bool
     return true;
 }
 
-void noteSeen(TableStay& stay, CZone* PZone, const int level, const timer::time_point tick)
+void noteSeen(TableStay& stay, CZone* PZone, const timer::time_point tick)
 {
     if (PZone == nullptr || stay.index >= camps::kCamps.size())
     {
@@ -5644,7 +5762,7 @@ void noteSeen(TableStay& stay, CZone* PZone, const int level, const timer::time_
             {
                 return;
             }
-            if (campMob(PMob, targets, level))
+            if (campMob(PMob, targets, stay.fit))
             {
                 stay.seen[PMob->id] = tick;
                 ++live;
@@ -5893,21 +6011,43 @@ auto pickLivePartySpot(CCharEntity* PChar, const uint16 row, const uint32 except
     {
         return std::nullopt;
     }
-    const int level = averageLevel(PChar);
-    auto      built = campSpotsForRow(row);
+    const auto fit   = partyPreyFit(PChar, averageLevel(PChar)); // S415 R35
+    auto       built = campSpotsForRow(row);
     if (leftDry != nullptr)
     {
         pullcap::dropTriedSpots(built, *leftDry); // S415 R32: not back to a spot this stay left dry
     }
-    const auto pick = pickLiveSpot(PChar, PZone, built, true, [&](CMobEntity* PMob) { return campMob(PMob, campRow.targets, level); }, exceptId);
+    const auto pick = pickLiveSpot(PChar, PZone, built, true, [&](CMobEntity* PMob) { return campMob(PMob, campRow.targets, fit); }, exceptId);
     return pick.spot;
 }
 
-// lo <= L <= hi, this process's zone, at least one target alive at L+1..L+5. Fewest other parties, then a middle a
-// little above L, then a neighbour of where the party is. One of the two best, so overlapping camps both get used.
+// S415 R35: "<leader>'s party skips camp <zone>: no prey in lv<a>-<b> (floor <f>)", once per leader and row per 30 min.
+void sayPreySkip(const CCharEntity* PLeader, const uint16 index, const preywin::Fit& fit, const preywin::RowPrey& prey, const timer::time_point tick)
+{
+    static std::map<std::pair<uint32, uint16>, timer::time_point> said;
+    auto& at = said[{ PLeader->id, index }];
+    if (at != timer::time_point{} && tick - at < std::chrono::minutes(30))
+    {
+        return;
+    }
+    at = tick;
+    if (said.size() > 4096)
+    {
+        std::erase_if(said, [&](const auto& row) { return tick - row.second > std::chrono::minutes(30); });
+    }
+    ShowInfoFmt("bots: {}'s party skips camp {}: no prey in lv{}-{} (floor {}{})", PLeader->getName(),
+                campZoneText(PLeader, static_cast<xi::ZoneId>(camps::kCamps[index].zone)), fit.win.lo, fit.win.hi, preywin::preyFloor(prey, fit),
+                fit.packsOk ? "" : ", no packs");
+}
+
+// lo <= L <= hi, this process's zone, at least one target alive in the party's prey window (S415 R35: partyPreyFit; the
+// row's spawned prey must meet it first). Fewest other parties, then prey nearest the middle of the window (S415 R35;
+// before: a row middle a little above L), then a neighbour of where the party is. One of the two best, so overlapping
+// camps both get used.
 auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptIndex, CampAvoid* avoid = nullptr) -> std::optional<TablePin>
 {
     tickprof::Span       camp(tickprof::Part::Camp);
+    const auto           fit = partyPreyFit(PLeader, level); // S415 R35
     std::set<xi::ZoneId> managed;
     if (zoneutils::IsLazyLoadingEnabled())
     {
@@ -5942,6 +6082,20 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
         {
             continue;
         }
+        // S415 R35 (PARTY_LOCAL_FIRST): the row's spawned prey must meet the party's window, or it is not a camp for it.
+        int fitScore = -1;
+        if (partyLocalFirstOn())
+        {
+            if (const auto* prey = rowPrey(index))
+            {
+                fitScore = preywin::fitScore(*prey, fit);
+                if (fitScore < 0)
+                {
+                    sayPreySkip(PLeader, index, fit, *prey, timer::now());
+                    continue;
+                }
+            }
+        }
 
         std::optional<position_t> stood;
         uint32                    spotId  = 0;
@@ -5950,7 +6104,7 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
         if (!built.empty())
         {
             // A free spot with nothing alive in its radius is not a camp. The party used to skip the row.
-            const auto pick = pickLiveSpot(PLeader, PZone, built, true, [&](CMobEntity* PMob) { return campMob(PMob, row.targets, level); });
+            const auto pick = pickLiveSpot(PLeader, PZone, built, true, [&](CMobEntity* PMob) { return campMob(PMob, row.targets, fit); });
             if (pick.dry)
             {
                 continue;
@@ -5969,7 +6123,7 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
             snapshotLive(PZone,
                 [&](CMobEntity* PMob)
                 {
-                    if (campMob(PMob, row.targets, level))
+                    if (campMob(PMob, row.targets, fit))
                     {
                         live.push_back(PMob->loc.p);
                     }
@@ -5983,7 +6137,7 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
         }
 
         const int      mid  = (static_cast<int>(row.lo) + static_cast<int>(row.hi)) / 2;
-        const int      grow = mid > level ? mid - level : 100 + (level - mid);
+        const int      grow = fitScore >= 0 ? fitScore : (mid > level ? mid - level : 100 + (level - mid));
         int            travel = 2;
         const auto     zone   = static_cast<xi::ZoneId>(row.zone);
         if (PLeader->loc.zone != nullptr)
@@ -6117,7 +6271,8 @@ auto commitTable(const uint32 leaderId, const TablePin& pin, CZone* PZone, const
     stay.spotLogged = false;
     stay.spotDry    = {};
     stay.spotId     = outcome == TableCommit::Claimed ? pin.spotId : 0;
-    noteSeen(stay, PZone, level, tick);
+    stay.fit        = partyPreyFit(PChar, level); // S415 R35
+    noteSeen(stay, PZone, tick);
     tableStays[key] = std::move(stay);
     return pin.spotId;
 }
@@ -6174,7 +6329,18 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
         if (rec != nullptr && rec->atCamp && PChar->loc.zone != nullptr)
         {
             const int level = averageLevel(PChar);
-            noteSeen(*stay, PChar->loc.zone, level, tick);
+            // S415 R35 (PARTY_LOCAL_FIRST): the dry mark held 5 min and nothing moved the party (no other spot, no camp
+            // passed): it no longer widens the window (R33's "bound is off"). The party drops this camp (the row and the
+            // zone stay out of its picks for 30 min) and the head-out picks again: another camp that has prey for it, a
+            // low camp (findCamps), or none (it holds where it is and keeps recruiting).
+            if (capDryGaveUp(PChar))
+            {
+                pullcap::noteDryRow(boundDryRows, PChar->id, stay->index, tickMs(tick));
+                dropPartyCamp(bot, PChar, PChar->getZone(), "no prey inside its window and no other camp for 5 min", tick);
+                return;
+            }
+            stay->fit = partyPreyFit(PChar, level); // S415 R35: the window as the party is now (size, healers)
+            noteSeen(*stay, PChar->loc.zone, tick);
             stay->outgrown = level > static_cast<int>(stay->hi);
             // S415 R32 (PARTY_LOCAL_FIRST): after a lift the bounded window has found only prey above it (capSpotDry):
             // the spot counts as dry now, though it has prey the bound refuses (the puller already waited the stall out).
@@ -6999,10 +7165,11 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
                 if (auto* PZone = zoneutils::GetZone(zone))
                 {
                     std::vector<position_t> live;
+                    const auto              fit = partyPreyFit(PChar, average); // S415 R35
                     snapshotLive(PZone,
                                  [&](CMobEntity* PMob)
                                  {
-                                     if (campMob(PMob, row.targets, average))
+                                     if (campMob(PMob, row.targets, fit))
                                      {
                                          live.push_back(PMob->loc.p);
                                      }
@@ -15373,10 +15540,9 @@ auto campPreferredMob(const CCharEntity* PChar, const CMobEntity* PMob) -> bool
     {
         return false;
     }
-    const auto* stay  = stayOf(PChar->PParty->GetLeader()->id);
-    const int   level = averageLevel(PChar);
-    const int   lv    = static_cast<int>(PMob->GetMLevel());
-    if (stay == nullptr || lv < level + 1 || lv > level + 5)
+    // S415 R35: the row's families inside the stay's prey window (partyPreyFit; PARTY_LOCAL_FIRST off: the average +1..+5).
+    const auto* stay = stayOf(PChar->PParty->GetLeader()->id);
+    if (stay == nullptr || !preywin::mobFits(stay->fit, static_cast<int>(PMob->GetMLevel()), packedMob(PMob)))
     {
         return false;
     }

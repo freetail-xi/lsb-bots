@@ -85,6 +85,8 @@ struct PullLevels
 // party with a healer that no cap ever held.
 inline constexpr int kReleaseShortOver = 2;
 inline constexpr int kReleaseFullOver  = 3;
+// S415 R35: how far above the con top a refused mob still counts as "prey here, but above our window" (the dry clock).
+inline constexpr int kConSkipOver = 3;
 
 // healerOk: no composition cap applies (a real healer, or an exempt party: a real player's, a farm).
 inline auto releaseBoundOver(const int present, const bool healerOk) -> int
@@ -98,33 +100,42 @@ inline auto releaseBoundOver(const int present, const bool healerOk) -> int
 // kShortDryMs, so it allows one level more (still never past kShortNever). lifted (S415 R22): the step-up found
 // nothing either, so the short cap is off for this party at this spot: the window before R19 (size, levelOf), still
 // under the camp band (avg + kBandOver).
+// S415 R35: conTop (PARTY_LOCAL_FIRST): the top of the party's con window (bot_prey_window.h conWindow().hi). It replaces
+// the camp band (avg + kBandOver) and the size gap as the window's ceiling: a full party with a real healer pulls up to
+// Incredibly Tough, and no stall's release (step-up, lift, composition escape) ever goes above it. conRaise false (a
+// real player's party, a farm): the con top only lowers the old window (band and size gap stay), it never raises it.
+inline constexpr int kConGapAny = 99; // with conTop, the size gap does not limit (the ceiling does)
+
 inline auto pullLevelsBase(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
-                           const bool notch, const bool lifted) -> PullLevels
+                           const bool notch, const bool lifted, const std::optional<int> conTop = std::nullopt, const bool conRaise = true) -> PullLevels
 {
     PullLevels out;
     out.present    = present;
     out.presentAvg = presentAvg;
-    const int ceiling = avgAll + kBandOver;
+    const bool con     = localFirst && conTop.has_value();
+    const bool raise   = con && conRaise;
+    const int  ceiling = raise ? *conTop : con ? std::min(*conTop, avgAll + kBandOver) : avgAll + kBandOver;
+    const auto gapOf   = [&](const int n) { return raise ? kConGapAny : sizeGap(n); };
     // The highest member so far above the average that the ceiling sits under its own level: measure from the
     // average, or the weak side would be empty too and nothing could be pulled.
     out.level   = ceiling < level ? avgAll : level;
     out.isShort = localFirst && presentAvg > 0 && shortCapOver(present).has_value();
     if (!localFirst || (out.isShort && lifted))
     {
-        out.toughest = std::min(sizeGap(size), ceiling - out.level);
+        out.toughest = std::min(gapOf(size), ceiling - out.level);
         out.uncapped = out.toughest;
         return out;
     }
     const auto over = shortCapOver(present);
     // The lifted (pre-R19) window's top, measured before the short cap moves the base: a mob above the cap but inside
     // this window must count as skipped, or the stall clock never starts and the lift never fires (R22 audit).
-    const int liftedTop = out.level + std::min(sizeGap(size), ceiling - out.level);
+    const int liftedTop = out.level + std::min(gapOf(size), ceiling - out.level);
     // A short party measures from its present average when that is lower, so the weak side follows the cap down.
     if (over && presentAvg > 0)
     {
         out.level = std::min(out.level, presentAvg);
     }
-    out.uncapped = std::min(sizeGap(present), ceiling - out.level);
+    out.uncapped = std::min(gapOf(present), ceiling - out.level);
     out.toughest = out.uncapped;
     if (over && presentAvg > 0)
     {
@@ -148,9 +159,10 @@ inline auto pullLevelsBase(const int level, const int size, const int avgAll, co
 // releaseBoundOver, after every other rule.
 inline auto pullLevels(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
                        const bool notch = false, const bool lifted = false, const std::optional<int> healerTop = std::nullopt,
-                       const bool released = false, const bool healerOk = true) -> PullLevels
+                       const bool released = false, const bool healerOk = true, const std::optional<int> conTop = std::nullopt,
+                       const bool conRaise = true) -> PullLevels
 {
-    auto out         = pullLevelsBase(level, size, avgAll, localFirst, present, presentAvg, notch, lifted);
+    auto out         = pullLevelsBase(level, size, avgAll, localFirst, present, presentAvg, notch, lifted, conTop, conRaise);
     out.beforeHealer = out.toughest;
     if (localFirst && healerTop)
     {
@@ -169,6 +181,15 @@ inline auto pullLevels(const int level, const int size, const int avgAll, const 
         }
     }
     out.beforeBound = out.toughest;
+    if (localFirst && conTop)
+    {
+        // S415 R35: the con top is the only bound (already the ceiling above); R32's release bound (avg + 2 / + 3) is gone
+        // and `released` no longer widens or narrows anything. With no cap left in force the con top is what limits: a
+        // mob up to kConSkipOver above it counts as refused by the bound (the dry clock: the party moves, never widens).
+        out.boundCapped = !out.shortCapped && !out.healerCapped;
+        out.beforeBound = out.toughest + (out.boundCapped ? kConSkipOver : 0);
+        return out;
+    }
     if (localFirst && released)
     {
         const int boundTop = (presentAvg > 0 ? presentAvg : avgAll) + releaseBoundOver(present, healerOk);
@@ -400,7 +421,9 @@ struct BoundDry
 };
 
 // lifted: the short cap is lifted or the composition escape is at step 2. Returns true once, when the spot goes dry.
-inline auto boundDryStep(BoundDry& s, const bool lifted, const bool pullable, const bool skipped, const std::int64_t now) -> bool
+// S415 R35: needMs: how long (bot_prey_window.h dryAfterMs; kBoundDryMs after a release).
+inline auto boundDryStep(BoundDry& s, const bool lifted, const bool pullable, const bool skipped, const std::int64_t now,
+                         const std::int64_t needMs = kBoundDryMs) -> bool
 {
     if (!lifted)
     {
@@ -425,7 +448,7 @@ inline auto boundDryStep(BoundDry& s, const bool lifted, const bool pullable, co
         s.since = skipped ? now : 0;
         return false;
     }
-    if (now - s.since < kBoundDryMs)
+    if (now - s.since < needMs)
     {
         return false;
     }

@@ -66,6 +66,11 @@ namespace xi
 enum class Job : uint8_t;
 }
 
+namespace bots::preywin
+{
+struct Fit; // bot_prey_window.h (S415 R35)
+} // namespace bots::preywin
+
 namespace bots
 {
 
@@ -4250,6 +4255,13 @@ auto partyRestAsked(const CCharEntity* PChar) -> bool;
 // it has not left dry this stay, or another camp). clearCapDry starts it over (after the move).
 auto capSpotDry(const CCharEntity* PLeader) -> bool;
 void clearCapDry(const CCharEntity* PLeader);
+// S415 R35 (PARTY_LOCAL_FIRST): the dry mark held 5 min with no move (pullcap::boundGiveUpStep). It no longer widens the
+// window; watchCampLevel drops the camp instead (the row stays avoided 30 min), so the party re-picks or holds in town.
+auto capDryGaveUp(const CCharEntity* PLeader) -> bool;
+// S415 R35: the prey window this party camps on (bot_prey_window.h): its con window by composition, cut at its own caps,
+// from the whole party (size and healers, as when it picks a camp). PARTY_LOCAL_FIRST off: the old band, avg +1..+5.
+// (bot_prey_window.h is included by bot_ai.cpp and bot_pull.cpp only: it brings bot_solo_pick.h along.)
+auto partyPreyFit(const CCharEntity* PLeader, int level) -> preywin::Fit;
 // S415 R33: CAMP_TABLE on and this party (any member) has an active TableStay (bot_ai.cpp): where the bound applies.
 auto tableStayActive(const CCharEntity* PChar) -> bool;
 // S415 R21: the mark is the asking party's own only (its leader's row, and the marks its own bots carry).

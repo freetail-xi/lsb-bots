@@ -21,6 +21,7 @@
 #include "bot_party_gather.h"
 #include "bot_party_ready.h"
 #include "bot_pull_cap.h"
+#include "bot_prey_window.h"
 
 #include "common/earth_time.h"
 #include "common/logging.h"
@@ -37,6 +38,7 @@
 #include "map/spell.h"
 #include "map/status_effect.h"
 #include "map/status_effect_container.h"
+#include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
 #include "map/zone.h"
 
@@ -1122,6 +1124,18 @@ auto partyCompAt(const CCharEntity* PChar, const xi::ZoneId zone, const position
 // S415 R25 (PARTY_LOCAL_FIRST): the composition cap's levels over the present average (bot_party_comp.h), nullopt when
 // none applies: switch off, no party, a party with a real player (the player decides), or an endgame farm party.
 // S415 R26: healers counted at this camp only (partyCompAt).
+// S415 R35: compCapOver's exemptions (a real player's party, an endgame farm party): the con top only lowers their window.
+auto capExempt(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || partyHasRealPlayer(PChar->PParty))
+    {
+        return true;
+    }
+    const auto* PLead = PChar->PParty->GetLeader();
+    const auto* rec   = recruitByLeader(PLead != nullptr ? PLead->id : PChar->id);
+    return rec != nullptr && rec->farm;
+}
+
 auto compCapOver(const CCharEntity* PChar, const xi::ZoneId zone, const position_t& camp) -> std::optional<int>
 {
     if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || partyHasRealPlayer(PChar->PParty))
@@ -1134,6 +1148,25 @@ auto compCapOver(const CCharEntity* PChar, const xi::ZoneId zone, const position
         return std::nullopt;
     }
     return partycomp::healerCapOver(partyCompAt(PChar, zone, camp));
+}
+
+// S415 R35: the server's base exp for a level against a mob level (what /check grades: bot_prey_window.h conOf).
+auto baseExpOf(const int level, const int mobLevel) -> std::uint32_t
+{
+    return charutils::GetBaseExp(static_cast<uint8>(std::clamp(level, 1, 99)), static_cast<int16>(std::clamp(mobLevel, 0, 255)));
+}
+
+// S415 R35 (PARTY_LOCAL_FIRST): the top of the party's con window at this camp (bot_prey_window.h): the tier from who is
+// present and the composition cap's over (nullopt: a real healer or exempt), the con measured from the present average
+// (the whole party's when nobody is at camp). Every pull window ends there, every stall release included. nullopt: off.
+auto conTopAt(const int present, const int presentAvg, const int avgAll, const std::optional<int> compOver) -> std::optional<int>
+{
+    if (!partyLocalFirstOn())
+    {
+        return std::nullopt;
+    }
+    const int level = presentAvg > 0 ? presentAvg : avgAll;
+    return preywin::conWindow(preywin::tierOf(present, compOver), level, baseExpOf).hi;
 }
 
 // Exp parties pull above themselves: a full party up to very tough, a small one not much past an even match.
@@ -1172,8 +1205,10 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     int presentAvg = present > 0 ? (presSum + present / 2) / present : 0;
     if (pull == nullptr)
     {
+        const auto over = compCapOver(PChar, zone, camp);
         return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, false, false,
-                                   partycomp::healerCapTop(compCapOver(PChar, zone, camp), presentAvg, avgAll));
+                                   partycomp::healerCapTop(over, presentAvg, avgAll), false, !over.has_value(),
+                                   conTopAt(present, presentAvg, avgAll, over), !capExempt(PChar));
     }
     const auto seen = pullcap::smoothPresent(pull->presentSeen, partyLocalMs(timer::now()), present, presentAvg);
     present         = seen.present;
@@ -1185,8 +1220,10 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     // S415 R33: only where the bound applies (Pull::boundHere: a bot-only party on a table-camp stay) and until it gave up.
     const bool lifted   = pullcap::shortLifted(pull->shortStall);
     const bool released = pull->boundHere && !pull->boundDry.gaveUp && (pull->shortStall.notch || lifted || pull->compStall.step > 0);
+    // S415 R35: the con window's top ends every window here (the step-up, the lift, the composition escape, a given-up bound).
     return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, pull->shortStall.notch, lifted,
-                               partycomp::healerCapTop(compOver, presentAvg, avgAll), released, !rawOver.has_value());
+                               partycomp::healerCapTop(compOver, presentAvg, avgAll), released, !rawOver.has_value(),
+                               conTopAt(present, presentAvg, avgAll, rawOver), !capExempt(PChar));
 }
 
 // The camp's levels for this pull (or the puller's zone and `camp` with none).
@@ -2983,6 +3020,42 @@ auto capSpotDry(const CCharEntity* PLeader) -> bool
     return it != pulls.end() && it->second.boundHere && it->second.boundDry.dry && it->second.zone == PLeader->getZone();
 }
 
+// S415 R35: the dry mark held 5 min with no move (boundGiveUpStep): watchCampLevel drops the camp.
+auto capDryGaveUp(const CCharEntity* PLeader) -> bool
+{
+    if (PLeader == nullptr || PLeader->loc.zone == nullptr || !partyLocalFirstOn())
+    {
+        return false;
+    }
+    const auto it = pulls.find(PLeader->id);
+    return it != pulls.end() && it->second.boundHere && it->second.boundDry.gaveUp && it->second.zone == PLeader->getZone();
+}
+
+// S415 R35: see bots.h. The party as a whole (every member and trust, healers counted wherever they stand): the camp a
+// party picks is for the party it is, and the pull-time window (conTopAt) narrows it to who is actually at camp.
+auto partyPreyFit(const CCharEntity* PLeader, const int level) -> preywin::Fit
+{
+    if (!partyLocalFirstOn() || PLeader == nullptr || PLeader->PParty == nullptr)
+    {
+        return preywin::legacyFit(level);
+    }
+    std::vector<partycomp::Member> members;
+    for (const auto* PMember : withTrusts(PLeader))
+    {
+        if (PMember != nullptr)
+        {
+            members.push_back({ static_cast<std::uint8_t>(PMember->GetMJob()), static_cast<int>(PMember->GetMLevel()), true });
+        }
+    }
+    // compCapOver's exemptions: a real player's party, a farm party (no composition cap).
+    std::optional<int> over;
+    if (!capExempt(PLeader))
+    {
+        over = partycomp::healerCapOver(partycomp::compOf(members));
+    }
+    return preywin::fitFor(level, static_cast<int>(members.size()), over, baseExpOf);
+}
+
 void clearCapDry(const CCharEntity* PLeader)
 {
     if (PLeader == nullptr)
@@ -3367,7 +3440,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 }
                 // S415 R24 (PARTY_LOCAL_FIRST): the link rule has left nothing pullable for 4 min (short or full party):
                 // it lifts for this party at this camp until the camp moves. Logged once (linkStallStep fires once).
-                if (partyLocalFirstOn() && !tooFewNow && partyready::linkStallStep(pull->linkStall, PMob != nullptr, skipped.linkMob != nullptr, partyLocalMs(tick)))
+                // S415 R35: never for a short party or one without a healer at camp (preywin::linkLiftOk): its linking packs are
+                // prey above what it may take, and the dry clock below moves it instead.
+                if (partyLocalFirstOn() && !tooFewNow && preywin::linkLiftOk(lv.present, compCapOver(PChar, pull->zone, camp)) &&
+                    partyready::linkStallStep(pull->linkStall, PMob != nullptr, skipped.linkMob != nullptr, partyLocalMs(tick)))
                 {
                     ShowInfoFmt("bots: {} lifts the linking-pack rule: nothing pullable for 4 min ({} here)", PChar->getName(), lv.present);
                     skipped.boundMob = nullptr; // S415 R33
@@ -3379,6 +3455,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             // only such prey for kBoundDryMs, the spot is dry: watchCampLevel moves the party (capSpotDry).
             // S415 R33: only where the bound applies (Pull::boundHere); skipped with the switch off. The levels are read only
             // for a line (no extra pullLevels per tick); a dry mark held 5 min with no move ends the bound (log once).
+            // S415 R35: one pullLevels per Waiting look for the dry clock (lvNow); the give-up drops the camp instead.
             if (partyLocalFirstOn())
             {
                 const auto* PLead = leaderOfParty(PChar);
@@ -3391,23 +3468,33 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                                 skipped.boundMob->getName(), static_cast<int>(skipped.boundMob->GetMLevel()), lv.present, lv.presentAvg,
                                 pullcap::maxPullLevel(lv));
                 }
-                const bool liftedNow = pull->boundHere && !tooFewNow && (pullcap::shortLifted(pull->shortStall) || pull->compStall.step >= 2);
+                // S415 R35: the clock runs once the window can widen no further (no short or composition cap left in force:
+                // none applies, or a stall released it) - a full party with a healer included. Prey only above the con window,
+                // or only linking packs the party may not take (no link lift for it), for preywin::dryAfterMs: the spot is
+                // dry and the party moves (watchCampLevel). It never widens past the con window.
+                const auto lvNow     = pullLevels(PChar, pull, camp);
+                const bool released  = pullcap::shortLifted(pull->shortStall) || pull->compStall.step >= 2;
+                // A party the link rule may never lift for (short, or no healer at camp) runs it from the start: no escape
+                // will make its linking packs pullable.
+                const bool noLift    = !preywin::linkLiftOk(lvNow.present, compCapOver(PChar, pull->zone, camp));
+                const bool liftedNow = pull->boundHere && !tooFewNow && (noLift || preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped));
+                const bool linkStuck = skipped.linkMob != nullptr && noLift;
                 const auto nowMs     = partyLocalMs(tick);
-                if (pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr, skipped.boundMob != nullptr, nowMs))
+                if (pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr, skipped.boundMob != nullptr || linkStuck, nowMs,
+                                          preywin::dryAfterMs(released)))
                 {
                     const auto lv = pullLevels(PChar, pull, camp);
-                    ShowInfoFmt("bots: {}'s party: nothing pullable up to lv{} after the lift ({} here, avg {}; only prey above it), the spot is dry",
-                                lead, pullcap::maxPullLevel(lv), lv.present, lv.presentAvg);
+                    ShowInfoFmt("bots: {}'s party: nothing pullable up to lv{} {}({} here, avg {}; only prey above it{}), the spot is dry",
+                                lead, pullcap::maxPullLevel(lv), released ? "after the lift " : "", lv.present, lv.presentAvg,
+                                linkStuck && skipped.boundMob == nullptr ? " or linking packs" : "");
                 }
+                // S415 R35: the give-up no longer takes the bound off (R33 widened to the pre-R32 window and Saphvi's party
+                // pulled a lv16 Sand_Hare): the window stays at the con top, and watchCampLevel drops the camp (capDryGaveUp).
                 if (pullcap::boundGiveUpStep(pull->boundDry, nowMs))
                 {
                     const auto lv = pullLevels(PChar, pull, camp);
-                    ShowInfoFmt("bots: {}'s party: the spot stayed dry for 5 min with no move, the bound is off (pulls up to lv{}, {} here, avg {})", lead,
-                                pullcap::maxPullLevel(lv), lv.present, lv.presentAvg);
-                    if (PMob == nullptr)
-                    {
-                        PMob = pickTarget(PChar, *pull, tick);
-                    }
+                    ShowInfoFmt("bots: {}'s party: the spot stayed dry for 5 min with no move, drops the camp (window stays up to lv{}, {} here, avg {})",
+                                lead, pullcap::maxPullLevel(lv), lv.present, lv.presentAvg);
                 }
             }
             if (PMob == nullptr && pull->force)
