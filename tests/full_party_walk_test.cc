@@ -114,7 +114,7 @@ auto straight(const int startHops, const std::vector<double>& crossings) -> std:
 }
 
 auto replay(const std::vector<Ev>& path, const double hopSecs, const bool newJudge, const double headMin = 10.0, const double gapMin = 0.0,
-            const double untilMin = 240.0) -> Replay
+            const double untilMin = 240.0, const int skipSec = 0) -> Replay
 {
     Replay                 out;
     campreach::Memo        memo;
@@ -135,9 +135,11 @@ auto replay(const std::vector<Ev>& path, const double hopSecs, const bool newJud
                 out.arrivedAt = static_cast<double>(now) / kMin;
                 return out;
             }
-            if (newJudge)
+            // R38e: zoning ticks (PParty null, no leadsOut) for skipSec after each line: nothing is noted or judged
+            const bool zoning = skipSec > 0 && e.atMin > 0.0 && now - static_cast<std::int64_t>(e.atMin * kMin) < skipSec * 1000;
+            if (newJudge && !zoning)
             {
-                auto& rec = campreach::walkTick(lw, kCamp, walk, now);
+                auto& rec = *campreach::walkTick(lw, kCamp, walk, now);
                 if (campreach::walkNeedsNote(rec, e.zone, now))
                 {
                     campreach::walkNote(rec, kCamp, e.zone, e.zone, e.hops, hopSecs, now);
@@ -313,62 +315,98 @@ int main()
         check(campreach::progressMade(q, kCamp, 1, 202, 2), "R29 progressMade unchanged");
     }
 
-    // ---- R38d: the record's lifecycle (the final audit's failure scenarios) ----
+    // ---- R38e: the record's lifecycle: re-base, never reset (the audits' never-drop paths) ----
     {
-        // 1. death mid-walk: 1 hop out for 25 min, dies, homepoints 3 hops out and walks back. Before: the old record
-        // (best 1, no progress since 0) dropped the camp on the walk back. Now: fresh.
-        campreach::LeaderWalks w;
-        auto& r = campreach::walkTick(w, kCamp, 10 * kMin, 0);
-        campreach::walkNote(r, kCamp, 201, 201, 1, 15.0 * 60.0, 0);
-        for (std::int64_t t = kMin; t <= 25 * kMin; t += kMin)
+        // A/B zone-line bounce with zoning ticks (PParty null for 10 s after each line): drops at last progress + limit
+        std::vector<Ev> bounce{ { 0, 202, 2 } };
+        for (int k = 0; k < 20; ++k)
         {
-            (void)campreach::walkTick(w, kCamp, t <= 10 * kMin ? 10 * kMin : (t <= 20 * kMin ? 20 * kMin : 30 * kMin), t);
+            bounce.push_back({ 5.0 + 9.0 * k, 201, 1 });
+            bounce.push_back({ 9.0 + 9.0 * k, 202, 2 });
         }
-        check(w.camps.count(kCamp) == 1 && w.camps[kCamp].lastProgressMs == 0, "death: walking 25 min with no progress (record kept)");
-        campreach::walkRestart(w); // the leader died
-        auto& back = campreach::walkTick(w, kCamp, 40 * kMin, 32 * kMin);
-        check(campreach::walkNeedsNote(back, 203, 32 * kMin), "death: fresh record after the restart");
-        campreach::walkNote(back, kCamp, 203, 203, 3, 15.0 * 60.0, 32 * kMin);
-        auto& back2 = campreach::walkTick(w, kCamp, 40 * kMin, 33 * kMin);
-        check(back2.bestHops == 3 && back2.lastProgressMs == 32 * kMin && !campreach::walkStall(back2, 33 * kMin, w.firstTick).drop,
-              "death: best 3 from the homepoint, no drop");
-        // sent back with no death seen (a warp): hops up by more than 1 between notes -> fresh
-        campreach::WalkRecord sb;
-        campreach::walkNote(sb, kCamp, 201, 201, 1, 15.0 * 60.0, 0);
-        campreach::walkNote(sb, kCamp, 203, 203, 3, 15.0 * 60.0, 25 * kMin);
-        check(sb.bestHops == 3 && sb.startMs == 25 * kMin && sb.lastProgressMs == 25 * kMin, "sent back (1 -> 3 hops): fresh record");
-        campreach::WalkRecord one;
-        campreach::walkNote(one, kCamp, 201, 201, 1, 15.0 * 60.0, 0);
-        campreach::walkNote(one, kCamp, 202, 202, 2, 15.0 * 60.0, 25 * kMin);
-        check(one.bestHops == 1 && one.lastProgressMs == 0, "one hop back (1 -> 2): not fresh (the bounce still drops)");
+        const auto b = replay(bounce, 15.0 * 60.0, true, 10.0, 0.0, 240.0, 10);
+        check(b.dropAt > 35.0 && b.dropAt < 35.2, "R38e: A/B bounce with zoning ticks: dropped at 5 + 30 min");
+        // 10-min head-outs with 13-min idle gaps (each over R38d's 12-min clear): still drops (walking at 23-33)
+        const auto idle = replay(straight(1, {}), 15.0 * 60.0, true, 10.0, 13.0);
+        check(idle.dropAt > 30.0 && idle.dropAt < 30.05, "R38e: 10-min head-outs with 13-min gaps: dropped at 30");
+        // neighbouring zones with asymmetric hops: A (2) <-> B (4); R38d's >1-hop jump made each B a fresh record
+        std::vector<Ev> asym{ { 0, 202, 2 } };
+        for (int k = 0; k < 20; ++k)
+        {
+            asym.push_back({ 5.0 + 10.0 * k, 204, 4 });
+            asym.push_back({ 10.0 + 10.0 * k, 202, 2 });
+        }
+        const auto as = replay(asym, 15.0 * 60.0, true);
+        check(as.dropAt > 30.0 && as.dropAt < 30.05, "R38e: asymmetric neighbours (2 <-> 4 hops) do not re-base: dropped at 30");
     }
     {
-        // 2. stale: the leader stood 20 min (no head-out tick) after a 25-min stall; the next head-out starts fresh.
-        campreach::LeaderWalks w;
-        auto& r = campreach::walkTick(w, kCamp, 10 * kMin, 0);
-        campreach::walkNote(r, kCamp, 201, 201, 1, 15.0 * 60.0, 0);
-        for (std::int64_t t = kMin; t <= 25 * kMin; t += kMin)
+        // X held through a Y walk and arrival: X picked up 25 min later keeps its clock; 35 min later it is re-based.
+        constexpr std::uint16_t kOther = 141;
+        for (const std::int64_t resume : { 25 * kMin, 35 * kMin })
         {
-            (void)campreach::walkTick(w, kCamp, 30 * kMin, t);
+            campreach::LeaderWalks w;
+            auto*                  x = campreach::walkTick(w, kCamp, 10 * kMin, 0);
+            campreach::walkNote(*x, kCamp, 201, 201, 1, 15.0 * 60.0, 0);
+            auto* y = campreach::walkTick(w, kOther, 20 * kMin, 1000);
+            campreach::walkNote(*y, kOther, 301, 301, 1, 15.0 * 60.0, 1000);
+            w.camps.erase(kOther); // Y arrived
+            x = campreach::walkTick(w, kCamp, resume + 10 * kMin, resume);
+            (void)campreach::walkTick(w, kCamp, resume + 10 * kMin, resume + 1000); // past the first tick
+            const bool rebased = x->lastProgressMs == resume;
+            const bool drops   = campreach::walkStall(*x, 31 * kMin, false).drop;
+            if (resume == 25 * kMin)
+            {
+                check(!rebased && x->lastProgressMs == 0 && drops, "R38e: X picked up 25 min later (< 30): no re-base, drops at 30");
+            }
+            else
+            {
+                check(rebased && x->bestHops == 1 && !campreach::walkStall(*x, 64 * kMin, false).drop &&
+                          campreach::walkStall(*x, 65 * kMin + 1, false).drop,
+                      "R38e: X picked up 35 min later (> 30): re-based (best kept), drops at 35 + 30");
+            }
         }
-        check(w.camps.count(kCamp) == 1 && w.camps[kCamp].startMs == 0, "stale: the record is kept while the leader keeps ticking");
-        auto& again = campreach::walkTick(w, kCamp, 55 * kMin, 45 * kMin);
-        check(campreach::walkNeedsNote(again, 201, 45 * kMin), "gap over 12 min: the next head-out starts fresh");
-        // a gap under 12 min keeps it, but the head-out's first tick never drops
+    }
+    {
+        // repeated deaths on the road: one re-base per record, then it drops
+        campreach::LeaderWalks w;
+        double                 dropAt = -1;
+        for (std::int64_t now = 0; now < 120 * kMin && dropAt < 0; now += 1000)
+        {
+            if (now == 20 * kMin || now == 40 * kMin)
+            {
+                campreach::walkDeath(w, now);
+            }
+            auto* r = campreach::walkTick(w, kCamp, (now / (10 * kMin) + 1) * 10 * kMin, now);
+            if (campreach::walkNeedsNote(*r, 201, now))
+            {
+                campreach::walkNote(*r, kCamp, 201, 201, 1, 15.0 * 60.0, now);
+            }
+            if (campreach::walkStall(*r, now, w.firstTick).drop)
+            {
+                dropAt = static_cast<double>(now) / kMin;
+            }
+        }
+        check(dropAt > 50.0 && dropAt < 50.05, "R38e: deaths at 20 and 40: one re-base (20), dropped at 20 + 30");
+        // a real-player party creates no record
+        campreach::LeaderWalks rp;
+        check(campreach::walkTick(rp, kCamp, 10 * kMin, 0, true) == nullptr && rp.camps.empty(), "R38e: a real-player party keeps no record");
+    }
+    {
+        // kept from R38d: the first tick of a head-out never drops; X, Y, X, Y drops X; North Gustaberg's node change
         campreach::LeaderWalks g;
-        auto& gr = campreach::walkTick(g, kCamp, 10 * kMin, 0);
-        campreach::walkNote(gr, kCamp, 201, 201, 1, 15.0 * 60.0, 0);
-        for (std::int64_t t = kMin; t <= 25 * kMin; t += kMin)
+        for (std::int64_t t = 0; t <= 25 * kMin; t += kMin)
         {
-            (void)campreach::walkTick(g, kCamp, 10 * kMin, t);
+            auto* r = campreach::walkTick(g, kCamp, 10 * kMin, t);
+            if (campreach::walkNeedsNote(*r, 201, t))
+            {
+                campreach::walkNote(*r, kCamp, 201, 201, 1, 15.0 * 60.0, t);
+            }
         }
-        auto& first = campreach::walkTick(g, kCamp, 45 * kMin, 35 * kMin); // 10-min gap, a new head-out
-        check(g.firstTick && !campreach::walkStall(first, 35 * kMin, g.firstTick).drop, "first tick of a head-out: no drop (stalled 35 > 30)");
-        auto& next = campreach::walkTick(g, kCamp, 45 * kMin, 35 * kMin + 1000);
-        check(!g.firstTick && campreach::walkStall(next, 35 * kMin + 1000, g.firstTick).drop, "the next tick drops");
-    }
-    {
-        // 3. alternating camps X, Y, X, Y (10-min head-outs): X makes no progress; its record is kept while Y walks.
+        auto* first = campreach::walkTick(g, kCamp, 45 * kMin, 35 * kMin); // 10-min gap, a new head-out
+        check(g.firstTick && !campreach::walkStall(*first, 35 * kMin, g.firstTick).drop, "first tick of a head-out: no drop (stalled 35 > 30)");
+        auto* next = campreach::walkTick(g, kCamp, 45 * kMin, 35 * kMin + 1000);
+        check(!g.firstTick && campreach::walkStall(*next, 35 * kMin + 1000, g.firstTick).drop, "the next tick drops");
+
         constexpr std::uint16_t kOther = 141;
         campreach::LeaderWalks  w;
         double                  dropAt = -1;
@@ -377,25 +415,22 @@ int main()
             const auto          slot = now / (10 * kMin);
             const bool          toX  = slot % 2 == 0;
             const auto          camp = toX ? kCamp : kOther;
-            auto&               r    = campreach::walkTick(w, camp, (slot + 1) * 10 * kMin, now);
+            auto*               r    = campreach::walkTick(w, camp, (slot + 1) * 10 * kMin, now);
             const std::uint16_t zone = toX ? 201 : 301;
-            if (campreach::walkNeedsNote(r, zone, now))
+            if (campreach::walkNeedsNote(*r, zone, now))
             {
-                campreach::walkNote(r, camp, zone, zone, toX ? 1 : 2, 15.0 * 60.0, now);
+                campreach::walkNote(*r, camp, zone, zone, toX ? 1 : 2, 15.0 * 60.0, now);
             }
-            if (toX && campreach::walkStall(r, now, w.firstTick).drop)
+            if (toX && campreach::walkStall(*r, now, w.firstTick).drop)
             {
                 dropAt = static_cast<double>(now) / kMin;
             }
         }
         check(dropAt > 40.0 && dropAt < 40.05, "X, Y, X, Y: X dropped on its third head-out (40 min: no progress since 0, limit 30)");
         check(w.camps.size() == 2 && w.camps.count(kOther) == 1, "Y's record kept beside X's");
-        // prune: a record older than 2 h goes on the next tick
         (void)campreach::walkTick(w, kOther, 999, 2 * 60 * kMin + 1000);
         check(w.camps.count(kCamp) == 0, "a record older than 2 h is pruned");
-    }
-    {
-        // 4. North Gustaberg: lowland (3 hops) -> terrace (2 hops) in the same zone: a node change, so progress counts.
+
         constexpr std::uint16_t kNG      = 106;
         constexpr std::uint16_t kTerrace = 1024; // footNodes' terrace node (MAX_ZONEID)
         campreach::WalkRecord   r;

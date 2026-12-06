@@ -187,11 +187,12 @@ inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64
 // - Drop the camp when now - lastProgressMs > stallLimit = clamp(1.6 x the priced time of the hop from bestHops, 30 min,
 //   45 min) (the existing drop path: noteCampWalkFail, the 30-min avoid). The floor covers the live p90 crossing (up to
 //   40 min, Valkurm -> La Theine) when the planner prices the hop low.
-// - The record is reset only on arriving in the camp zone (the caller erases it), an age of 2 h, and (by the caller) when
-//   it drops the camp: the walk is over. R38d: per (leader, camp zone) (LeaderWalks); fresh after the leader's death or
-//   homepoint (walkRestart), a jump of more than 1 hop back, or a leader gap over 12 min; erased when the leader stops
-//   leading; a node change (North Gustaberg's terrace / lowland) is noted like a zone change; no drop on a head-out's
-//   first tick.
+// - R38e: per (leader, camp zone) (LeaderWalks). Erased only on arrival in the camp zone, the stall drop, or an age over
+//   2 h (pruned). Nothing else resets it (JOB_FINDINGS: freeze, don't reset - every R38d reset opened a never-drop path).
+//   Re-based instead (lastProgressMs = now, bestHops kept): on the leader's death, once per record (a road that kills
+//   every time still drops), and at a head-out tick when the record was last touched more than 30 min ago (an abandoned
+//   walk picked up again: a long gather is not a stall). A node change (North Gustaberg's terrace / lowland) is noted
+//   like a zone change; a head-out's first tick never drops; a party with a real player keeps no record.
 // - The 10-min head-out cadence (kReturnCap) only decides when to re-head-out; it never strikes.
 inline constexpr std::int64_t kStallMinMs      = 30 * 60 * 1000; // live 41.5.20-21: median zone crossing 12-20 min, p90 up to 40
 inline constexpr std::int64_t kStallMaxMs      = 45 * 60 * 1000;
@@ -207,20 +208,19 @@ struct WalkRecord
     std::int64_t               startMs{-1};
     std::int64_t               lastProgressMs{-1};
     std::uint16_t              lastNode{};        // R38d: the planner node last noted (North Gustaberg: terrace / lowland)
-    int                        lastHops{-1};      // R38d: the hops last noted (a jump up by more than 1 = sent back)
+    std::int64_t               lastNoteMs{-1};    // R38e: the last head-out tick toward this camp (walkTick)
+    bool                       deathRebaseUsed{}; // R38e: the leader's death re-based it once already
     bool                       past10Said{};
     std::vector<std::uint16_t> zones; // zones seen on this walk (progress when the hops are unknown)
 };
 
-// S415 R38d: per leader, one record per camp zone (a head-out to another camp leaves the first one's record alone, so
-// X, Y, X, Y still drops X), and the leader's last head-out tick (a gap over kLeaderGapMs: every record starts fresh) and
-// head-out (a record never drops on the first tick of a head-out).
-inline constexpr std::int64_t kLeaderGapMs = 12 * 60 * 1000;
+// S415 R38d/R38e: per leader, one record per camp zone (a head-out to another camp leaves the first one's record alone,
+// so X, Y, X, Y still drops X) and the leader's current head-out (a record never drops on the first tick of a head-out).
+inline constexpr std::int64_t kAbandonedMs = 30 * 60 * 1000; // a record untouched this long is re-based when picked up
 
 struct LeaderWalks
 {
     std::map<std::uint16_t, WalkRecord> camps;
-    std::int64_t                        lastTickMs{-1};
     std::int64_t                        walkId{-1};
     bool                                firstTick{};
 };
@@ -241,27 +241,46 @@ inline auto walkFresh(const WalkRecord& r, const std::int64_t now) -> bool
     return r.startMs < 0 || now - r.startMs > kWalkRecordMaxMs;
 }
 
-// Every head-out tick of the leader toward `camp` (walkId: the head-out, its returnUntil): the leader gap, the 2-h prune,
-// the first-tick flag. Returns that camp's record.
-inline auto walkTick(LeaderWalks& w, const std::uint16_t camp, const std::int64_t walkId, const std::int64_t now) -> WalkRecord&
+inline void walkRebase(WalkRecord& r, const std::int64_t now)
 {
-    if (w.lastTickMs >= 0 && now - w.lastTickMs > kLeaderGapMs)
-    {
-        w.camps.clear();
-    }
-    std::erase_if(w.camps, [&](const auto& row) { return row.second.startMs >= 0 && now - row.second.startMs > kWalkRecordMaxMs; });
-    w.firstTick  = walkId != w.walkId;
-    w.walkId     = walkId;
-    w.lastTickMs = now;
-    auto& r      = w.camps[camp];
-    r.camp       = camp;
-    return r;
+    r.lastProgressMs = now;
+    r.past10Said     = false;
 }
 
-// The leader died or homepointed: every record starts fresh.
-inline void walkRestart(LeaderWalks& w)
+// Every head-out tick of the leader toward `camp` (walkId: the head-out, its returnUntil): the 2-h prune, the first-tick
+// flag, and the abandoned re-base (last touched over kAbandonedMs ago). Returns that camp's record; nullptr for an exempt
+// party (a real player in it): nothing is created.
+inline auto walkTick(LeaderWalks& w, const std::uint16_t camp, const std::int64_t walkId, const std::int64_t now, const bool exempt = false)
+    -> WalkRecord*
 {
-    w.camps.clear();
+    if (exempt)
+    {
+        return nullptr;
+    }
+    std::erase_if(w.camps, [&](const auto& row) { return row.second.startMs >= 0 && now - row.second.startMs > kWalkRecordMaxMs; });
+    w.firstTick = walkId != w.walkId;
+    w.walkId    = walkId;
+    auto& r     = w.camps[camp];
+    r.camp      = camp;
+    if (r.startMs >= 0 && r.lastNoteMs >= 0 && now - r.lastNoteMs > kAbandonedMs)
+    {
+        walkRebase(r, now);
+    }
+    r.lastNoteMs = now;
+    return &r;
+}
+
+// The leader died: each record is re-based, at most once per record.
+inline void walkDeath(LeaderWalks& w, const std::int64_t now)
+{
+    for (auto& [camp, r] : w.camps)
+    {
+        if (r.startMs >= 0 && !r.deathRebaseUsed)
+        {
+            r.deathRebaseUsed = true;
+            walkRebase(r, now);
+        }
+    }
 }
 
 // The caller computes the hops and the hop price only when this is true (a new record, or another planner node: a zone
@@ -272,12 +291,11 @@ inline auto walkNeedsNote(const WalkRecord& r, const std::uint16_t node, const s
 }
 
 // The leader heading out toward `camp` stands in `zone` (planner node `node`), `hops` from it (-1 unknown), the hop
-// from there priced hopSecs. Hops up by more than 1 since the last note (sent back): a fresh record.
+// from there priced hopSecs. R38e: a jump back (more hops) is never a reset; bestHops stays.
 inline void walkNote(WalkRecord& r, const std::uint16_t camp, const std::uint16_t zone, const std::uint16_t node, const int hops, const double hopSecs,
                      const std::int64_t now)
 {
-    const bool sentBack = r.lastHops >= 0 && hops >= 0 && hops > r.lastHops + 1;
-    if (walkFresh(r, now) || sentBack)
+    if (walkFresh(r, now))
     {
         r                = WalkRecord{};
         r.camp           = camp;
@@ -286,12 +304,11 @@ inline void walkNote(WalkRecord& r, const std::uint16_t camp, const std::uint16_
         r.startMs        = now;
         r.lastProgressMs = now;
         r.lastNode       = node;
-        r.lastHops       = hops;
+        r.lastNoteMs     = now;
         r.zones.push_back(zone);
         return;
     }
     r.lastNode      = node;
-    r.lastHops      = hops;
     const bool seen = std::find(r.zones.begin(), r.zones.end(), zone) != r.zones.end();
     if (!seen)
     {
