@@ -56,13 +56,13 @@ int main()
     {
         Memo m;
         noteFail(m, kGiddeus, false, t0);
-        check(!noteFail(m, kGiddeus, false, t0 + 31 * kMin) && failsOf(m, kGiddeus) == 1, "a failure 31 min after the last starts over");
-        noteArrived(m, kGiddeus, t0 + 32 * kMin);
+        check(!noteFail(m, kGiddeus, false, t0 + 71 * kMin) && failsOf(m, kGiddeus) == 1, "a failure 71 min after the last starts over (R38 final: 70-min fail window)");
+        noteArrived(m, kGiddeus, t0 + 72 * kMin);
         check(failsOf(m, kGiddeus) == 0 && m.zones.empty(), "arriving forgets the failures");
         noteFail(m, kValkurm, true, t0);
         noteArrived(m, kValkurm, t0 + kMin);
         check(avoidLeft(m, kValkurm, t0 + kMin) > 0, "arriving does not lift an avoid already running");
-        prune(m, t0 + kAvoidMs + kAvoidMs + 1);
+        prune(m, t0 + kAvoidMs + kFailWindowMs + 1);
         check(m.zones.empty(), "prune drops rows with nothing left");
     }
     {

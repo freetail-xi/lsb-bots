@@ -21,6 +21,8 @@ namespace bots::campreach
 {
 
 inline constexpr std::int64_t kAvoidMs      = 30 * 60 * 1000;
+// R38 final: two walk fails count together when within this (a camp head-out now runs 25 min, kHeadOutCap).
+inline constexpr std::int64_t kFailWindowMs = 70 * 60 * 1000;
 inline constexpr int          kFailsToAvoid = 2;
 
 struct Fail
@@ -55,7 +57,7 @@ inline auto noteFail(Memo& memo, const std::uint16_t zone, const bool overCap, c
         row.lastMs = now;
         return false;
     }
-    if (row.fails > 0 && now - row.lastMs > kAvoidMs)
+    if (row.fails > 0 && now - row.lastMs > kFailWindowMs)
     {
         row.fails = 0; // an old failure does not count with a new one
     }
@@ -90,7 +92,7 @@ inline void noteArrived(Memo& memo, const std::uint16_t zone, const std::int64_t
 // Rows with nothing left to say (no avoid running, last failure older than kAvoidMs).
 inline void prune(Memo& memo, const std::int64_t now)
 {
-    std::erase_if(memo.zones, [&](const auto& row) { return row.second.avoidUntilMs <= now && now - row.second.lastMs > kAvoidMs; });
+    std::erase_if(memo.zones, [&](const auto& row) { return row.second.avoidUntilMs <= now && now - row.second.lastMs > kFailWindowMs; });
 }
 
 // The head-out line ("is full, heading to camp in zone Z", "camp choice: ..."): once per head-out. Another head-out to

@@ -603,7 +603,10 @@ constexpr uint8 kGatherTrades    = 8;
 constexpr uint8 kGatherFree      = 3; // stop once fewer inventory slots than this are free
 constexpr auto  kHomepointDelay  = std::chrono::seconds(60);
 constexpr auto  kRaiseWait       = std::chrono::minutes(3);
-constexpr auto  kReturnCap       = std::chrono::minutes(25); // a wiped bot party may walk back this long, then idle. 2026-12-06: 10 -> 25 min (live zone crossings median 12-20 min, p90 40; the per-head-out walk judge struck one hop short at 10)
+constexpr auto  kReturnCap       = std::chrono::minutes(10); // a wiped bot party may walk back this long, then idle
+// 2026-12-06 (R38 final): a camp head-out (startHeadOut) runs this long before the per-head-out walk judge strikes:
+// live zone crossings take a median 12-20 min (p90 40), so 10 min struck one hop short. Only startHeadOut uses it.
+constexpr auto  kHeadOutCap      = std::chrono::minutes(25);
 constexpr float kHeadOutNear     = 30.0f; // a trip out of town ends this close to the camp, not merely in its zone
 constexpr auto  kHeadOutWait     = std::chrono::minutes(5); // one look for a camp to leave town, per leader
 constexpr auto  kSettleTime      = std::chrono::seconds(2); // the leader has stopped for this long
@@ -7400,7 +7403,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     }
 
     bot.returnCamp  = *camp;
-    bot.returnUntil = tick + kReturnCap;
+    bot.returnUntil = tick + kHeadOutCap;
     bot.headingOut  = true;
     publishOuting(PChar, Outing{ *camp, bot.returnUntil, outingSpot });
     if (splitMode() && !bots::zoneLocal(camp->zone))

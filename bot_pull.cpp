@@ -1349,7 +1349,11 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
         const auto comp       = partyCompAt(PChar, zone, camp);
         const bool realHealer = (exempt || !rawOver.has_value()) && partycomp::linkRealHealer(comp, rawOver, exempt);
         out.linkFree          = pullclock::linkFree(present, realHealer, marks);
-        out.linksNone         = !exempt && partycomp::lowHealerFull(comp, exempt);
+    }
+    // R38 final audit: no linking pack for a low-healer party of 6+ here, family mark or not.
+    if (v2 && present >= preywin::kFullParty && !exempt)
+    {
+        out.linksNone = partycomp::lowHealerFull(partyCompAt(PChar, zone, camp), exempt);
     }
     return out;
 }
@@ -3884,7 +3888,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 {
                     const auto* PLead = leaderOfParty(PChar);
                     ShowInfoFmt("bots: {}'s party {} ({} here, avg {}): pulls up to lv{}", PLead != nullptr ? PLead->getName() : PChar->getName(),
-                                full == 1   ? (lowFull ? "Full window VT..IT, link rule on (low healer)" : "Full window VT..IT, link rule off")
+                                full == 1   ? (lowFull ? "Full window VT..IT, no linking packs (low healer)" : "Full window VT..IT, link rule off")
                                 : full == 2 ? "Full but a family mark is active here: Mid window"
                                             : "no longer Full here",
                                 lvLook.present, lvLook.presentAvg, pullcap::maxPullLevel(lvLook));
