@@ -77,6 +77,8 @@ struct PullLevels
     // S415 R37b/c (PULL_CLOCK_V2): 6+ at camp with a real healer and no family mark here (pullclock::linkFree, exempt and
     // set_camp parties too): the link rule is off. Always false with the switch off.
     bool linkFree{};
+    // R38 final audit: a Full party whose healer is low (lv<=12 with a melee tank): no linking pack at all (LinkRule::Short).
+    bool linksNone{};
 };
 
 // ---- S415 R32 (PARTY_LOCAL_FIRST): the bound on a released window ----

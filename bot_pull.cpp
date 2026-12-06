@@ -1346,8 +1346,10 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     {
         // S415 R38b: a low healer (lowHealerFull) keeps the link rule ON: the R25 cap is lifted for the level window only;
         // an RDM10 does not carry a linked VT+IT pair. Exempt parties: the R37c rule (healerCapOver without the R38 exception).
-        const bool realHealer = (exempt || !rawOver.has_value()) && partycomp::linkRealHealer(partyCompAt(PChar, zone, camp), rawOver, exempt);
+        const auto comp       = partyCompAt(PChar, zone, camp);
+        const bool realHealer = (exempt || !rawOver.has_value()) && partycomp::linkRealHealer(comp, rawOver, exempt);
         out.linkFree          = pullclock::linkFree(present, realHealer, marks);
+        out.linksNone         = !exempt && partycomp::lowHealerFull(comp, exempt);
     }
     return out;
 }
@@ -1640,7 +1642,8 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                         if (linkRuleOn && !asked(PChar, PMob))
                         {
                             const int  linkers = linkersBeside(PMob);
-                            const auto rule    = partyready::linkRule(lv.present, linkers, static_cast<int>(PMob->GetMLevel()), pullcap::maxPullLevel(lv));
+                            const auto rule    = lv.linksNone && linkers > 0 ? partyready::LinkRule::Short
+                                                                         : partyready::linkRule(lv.present, linkers, static_cast<int>(PMob->GetMLevel()), pullcap::maxPullLevel(lv));
                             if (rule != partyready::LinkRule::Ok)
                             {
                                 if (skipped != nullptr && (skipped->linkMob == nullptr || away2 < skipped->linkAway2))

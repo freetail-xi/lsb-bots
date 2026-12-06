@@ -65,6 +65,7 @@ auto harman(const std::vector<bool>& here) -> std::vector<Member>
     return out;
 }
 
+#ifdef R38_WALK_JUDGE
 // ---- walk replay ----
 // A leader walking to a camp along `path` (wall minutes, zone, hops; the first event at 0). Head-outs of `headMin` with
 // `gapMin` standing between them (the 10-min cadence re-heads-out; gather waits). R38c: the record is noted and judged on
@@ -174,6 +175,7 @@ auto near(const double a, const double b, const double tol) -> bool
 {
     return a >= b - tol && a <= b + tol;
 }
+#endif
 
 } // namespace
 
@@ -240,6 +242,7 @@ int main()
         pld[0] = { kPLD, 11, true };
         check(!healerCapOver(compOf(pld), false).has_value(), "PLD tank: no cap (as before)");
     }
+#ifdef R38_WALK_JUDGE
     // ---- 2. the walk judge (R38c: best hops, wall time, stall limit) ----
     {
         // crossings at 12, 27, 42 (15-min hops). Old: strike at 10, progress at 20 and 30, strike at 40 with 1 hop left
@@ -441,6 +444,7 @@ int main()
         check(r.bestHops == 2 && r.lastProgressMs == 20 * kMin, "NG terrace progress counts");
     }
 
+#endif // R38_WALK_JUDGE (walk judge reverted to the live per-head-out judge with a 25-min head-out)
     std::cout << "\n" << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

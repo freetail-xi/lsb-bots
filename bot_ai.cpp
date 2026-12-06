@@ -603,7 +603,7 @@ constexpr uint8 kGatherTrades    = 8;
 constexpr uint8 kGatherFree      = 3; // stop once fewer inventory slots than this are free
 constexpr auto  kHomepointDelay  = std::chrono::seconds(60);
 constexpr auto  kRaiseWait       = std::chrono::minutes(3);
-constexpr auto  kReturnCap       = std::chrono::minutes(10); // a wiped bot party may walk back this long, then idle
+constexpr auto  kReturnCap       = std::chrono::minutes(25); // a wiped bot party may walk back this long, then idle. 2026-12-06: 10 -> 25 min (live zone crossings median 12-20 min, p90 40; the per-head-out walk judge struck one hop short at 10)
 constexpr float kHeadOutNear     = 30.0f; // a trip out of town ends this close to the camp, not merely in its zone
 constexpr auto  kHeadOutWait     = std::chrono::minutes(5); // one look for a camp to leave town, per leader
 constexpr auto  kSettleTime      = std::chrono::seconds(2); // the leader has stopped for this long
@@ -3486,20 +3486,11 @@ auto campFailMemos() -> std::unordered_map<uint32, campreach::Memo>&
     return rows;
 }
 
-// S415 R38c: per leader, its camp walk record (campreach::WalkRecord: best hops, last progress, wall time).
-auto campWalkRecords() -> std::unordered_map<uint32, campreach::LeaderWalks>&
+// S415 R29 (4): per leader, where its current head-out started and the foot hops left from there.
+auto campProgress() -> std::unordered_map<uint32, campreach::Progress>&
 {
-    static std::unordered_map<uint32, campreach::LeaderWalks> rows;
+    static std::unordered_map<uint32, campreach::Progress> rows;
     return rows;
-}
-
-// S415 R38e: the leader died: each of its camp walk records is re-based once (campreach::walkDeath); nothing is erased.
-void rebaseCampWalksOnDeath(const uint32 leaderId, const std::int64_t now)
-{
-    if (const auto it = campWalkRecords().find(leaderId); it != campWalkRecords().end())
-    {
-        campreach::walkDeath(it->second, now);
-    }
 }
 } // namespace
 
@@ -21542,7 +21533,6 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             if (!bot.deathNoted)
             {
                 bot.deathNoted = true;
-                rebaseCampWalksOnDeath(PChar->id, partyLocalMs(tick)); // S415 R38e: re-based once per record, never erased
                 // S415 R36 (PARTY_LOCAL_FIRST): the party's death memory (bot_party_deaths.h). The killing blow's mob,
                 // else the mob this bot was fighting.
                 if (PChar->PParty != nullptr)
@@ -22851,48 +22841,20 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 arrived = atSpot || withLead;
             }
         }
-        bool capped = tick >= bot.returnUntil;
-        // S415 R38c: a leader heading out keeps one camp walk record (campreach::WalkRecord, wall time): the fewest hops
-        // to the camp seen on this walk and when they last went down. No hop progress for the stall limit (1.6 x the hop's
-        // priced time, 30-45 min) ends the head-out now and drops the camp below. The 10-min cap only re-heads-out.
+        const bool capped  = tick >= bot.returnUntil;
+        // S415 R29 (4): the first tick of a leader's head-out records where it started (zone, foot hops left), so a capped
+        // walk that made progress is not counted as a failed camp walk below.
         const bool leadsOut = partyLocalFirstOn() && bot.headingOut && bot.returnCamp && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
                               PChar->loc.zone != nullptr && PChar->getZone() != bot.returnCamp->zone;
-        bool walkStalled = false;
         if (leadsOut)
         {
-            // S415 R38e: a party with a real player keeps no record (it is not judged).
-            const bool realHere = partyHasRealPlayer(PChar->PParty);
-            auto*      walks    = realHere ? nullptr : &campWalkRecords()[PChar->id];
-            const auto campNo   = static_cast<uint16>(bot.returnCamp->zone);
-            const auto zoneNow  = static_cast<uint16>(PChar->getZone());
-            const auto nowMs    = partyLocalMs(tick);
-            auto*      rec      = walks != nullptr ? campreach::walkTick(*walks, campNo, partyLocalMs(bot.returnUntil), nowMs) : nullptr;
-            if (rec != nullptr)
+            auto&      prog   = campProgress()[PChar->id];
+            const auto camp   = static_cast<uint16>(bot.returnCamp->zone);
+            const auto walkId = partyLocalMs(bot.returnUntil);
+            if (prog.camp != camp || prog.walk != walkId)
             {
-                const auto standY  = ngStandY(PChar);
-                const auto nodeNow = recruitFootNode(PChar->getZone(), standY);
-                if (campreach::walkNeedsNote(*rec, nodeNow, nowMs))
-                {
-                    campreach::walkNote(*rec, campNo, zoneNow, nodeNow, recruitFootHops(bot.returnCamp->zone, PChar->getZone(), standY),
-                                        recruitFootHopSecs(bot.returnCamp->zone, PChar->getZone(), standY), nowMs);
-                }
-            }
-            // noteCampWalkFail's exemptions (a party with a real player, an endgame farm) are not judged.
-            const auto* recNow = recruitFor(PChar);
-            if (rec != nullptr && !bot.withPlayer && !bot.egFarm && (recNow == nullptr || !recNow->farm))
-            {
-                const auto st = campreach::walkStall(*rec, nowMs, walks->firstTick);
-                if (st.say)
-                {
-                    ShowInfoFmt("bots: {}'s party camp walk to {}: best {} hops, no progress for {} min (limit {}){}", PChar->getName(),
-                                campZoneText(PChar, bot.returnCamp->zone), st.bestHops < 0 ? std::string("?") : std::to_string(st.bestHops),
-                                st.stalledMs / 60'000, st.limitMs / 60'000, st.drop ? ": drops the camp" : "");
-                }
-                if (st.drop)
-                {
-                    walkStalled = true;
-                    capped      = true; // the head-out ends now; the camp is dropped below
-                }
+                campreach::progressStart(prog, camp, walkId, static_cast<uint16>(PChar->getZone()),
+                                         recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar)));
             }
         }
         // A wipe-return stops when a real player is in the party. A head-out they asked for, or a full party, keeps going.
@@ -22925,19 +22887,26 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 if (PChar->getZone() == bot.returnCamp->zone)
                 {
                     noteCampWalkArrived(PChar, bot.returnCamp->zone, tick);
-                    if (const auto it = campWalkRecords().find(PChar->id); it != campWalkRecords().end())
-                    {
-                        it->second.camps.erase(static_cast<uint16>(bot.returnCamp->zone));
-                        if (it->second.camps.empty())
-                        {
-                            campWalkRecords().erase(it);
-                        }
-                    }
+                    campProgress().erase(PChar->id);
                 }
-                else if (walkStalled && !arrived)
+                else if (capped && !arrived && !bot.withPlayer)
                 {
-                    // S415 R38c: only a stalled walk (no hop progress for its stall limit) fails; a 10-min cap does not.
-                    walkFailZone = bot.returnCamp->zone;
+                    // S415 R29 (4): only a capped walk that made no progress counts (fewer foot hops left than where this
+                    // head-out started, or a zone not seen before when the hops can't be judged).
+                    auto&      prog    = campProgress()[PChar->id];
+                    const auto campNo  = static_cast<uint16>(bot.returnCamp->zone);
+                    const int  hopsNow = recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar));
+                    const int  hopsWas = prog.fromHops;
+                    if (partyLocalFirstOn() &&
+                        campreach::progressMade(prog, campNo, partyLocalMs(bot.returnUntil), static_cast<uint16>(PChar->getZone()), hopsNow))
+                    {
+                        ShowInfoFmt("bots: {}'s party camp walk to {} ran out its head-out time with progress (hops {} -> {}, here {}): not counted",
+                                    PChar->getName(), campZoneText(PChar, bot.returnCamp->zone), hopsWas, hopsNow, campZoneText(PChar, PChar->getZone()));
+                    }
+                    else
+                    {
+                        walkFailZone = bot.returnCamp->zone;
+                    }
                 }
             }
             if (movePartyOn() && (routeNamed(PChar->id, "camp") || routeNamed(PChar->id, "pfollow")))
@@ -23087,16 +23056,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             if (walkFailZone)
             {
-                // S415 R38c: the stall drops the camp at once (the 30-min avoid); the walk record is over with it.
-                noteCampWalkFail(bot, PChar, *walkFailZone, true, "no hop progress for its stall limit", tick);
-                if (const auto it = campWalkRecords().find(PChar->id); it != campWalkRecords().end())
-                {
-                    it->second.camps.erase(static_cast<uint16>(*walkFailZone));
-                    if (it->second.camps.empty())
-                    {
-                        campWalkRecords().erase(it);
-                    }
-                }
+                noteCampWalkFail(bot, PChar, *walkFailZone, false, "head-out walk ran out", tick); // S415 R28 Part B
             }
         }
     }
