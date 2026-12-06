@@ -312,6 +312,103 @@ inline auto oldtonThrough(const std::uint16_t to, const std::uint16_t goal, cons
     return to == kOldtonMovalpolos && goal != kOldtonMovalpolos && goal != kNewtonMovalpolos && goal != kMineShaft2716;
 }
 
+// S415 R34b (routing fix, no switch): a dungeon toll. Every line INTO a dungeon zone that is not the walk's goal (nor a
+// zone the goal lies behind: Oldton for a Newton / Mine Shaft #2716 goal, Newton for a Mine Shaft goal) adds 10 min to
+// the planner's price on every walk that may cross dungeons (citizen and shop keep noDungeon: no dungeon at all). The
+// straight-line price makes a dungeon a shortcut the walk does not finish (R31 Oldton); R34 closed Konschtat z304 and
+// the planner then offered Port Bastok -> Selbina as a 10-line road through Zeruhn, Korroloka, Kuftal and Gustav (~21 min
+// straight, under the 30 min cap) to lv10-15 parties. Four tolls put it at ~61 min: over the cap. One-dungeon roads that
+// fit stay (Valkurm -> Gustav -> Cape Teriggan). The same toll goes into footReach toward a camp (recruitFootHops: camp
+// reach, recruit bands, partyRoutes' priced check).
+inline constexpr float kDungeonTollSeconds = 600.0f;
+
+inline auto dungeonTollFree(const std::uint16_t into, const std::uint16_t goal) -> bool
+{
+    if (into == goal)
+    {
+        return true;
+    }
+    if (into == kOldtonMovalpolos)
+    {
+        return goal == kNewtonMovalpolos || goal == kMineShaft2716;
+    }
+    return into == kNewtonMovalpolos && goal == kMineShaft2716;
+}
+
+// The toll for a line into `into` (a dungeon or not) on a walk to `goal`.
+inline auto dungeonToll(const bool dungeon, const std::uint16_t into, const std::uint16_t goal) -> float
+{
+    return dungeon && !dungeonTollFree(into, goal) ? kDungeonTollSeconds : 0.0f;
+}
+
+// S415 R34: oldtonThrough for a search with no single goal: reachFrom's hop BFS (zoneReach, partyRoutes) and footReach
+// (onFootWithinCap, recruitFootHops / camp reach). `anchor` is the zone the search starts from: the walker's own zone
+// (forward) or the goal it walks to (a search run from the camp outward). Outside Oldton / Newton / Mine Shaft #2716 the
+// walk only ever enters Oldton when its goal is Oldton or behind it, so from Oldton the search goes on only to Newton /
+// Mine Shaft: a zone reached THROUGH Oldton is not on foot. An anchor inside them is unchanged (the walk leaves).
+inline auto oldtonSealed(const std::uint16_t anchor, const std::uint16_t at, const std::uint16_t next) -> bool
+{
+    if (anchor == kOldtonMovalpolos || anchor == kNewtonMovalpolos || anchor == kMineShaft2716)
+    {
+        return false;
+    }
+    return at == kOldtonMovalpolos && next != kNewtonMovalpolos && next != kMineShaft2716;
+}
+
+// S415 R34 (routing fix, no switch): zone lines known to be unwalkable in ONE direction on the server's navmesh. Such a
+// line is not a walk edge from `from` (the way back, from `to`, is a separate line and stays). Each row names the line by
+// its zone.yaml tag in `from` and the server's line id; `onlyLine` says it is the only line from `from` to `to`, so a
+// search run from the goal outward (recruit / camp reach: footReach toward a camp) drops that zone pair backwards.
+// - Konschtat Highlands z304 -> Valkurm Dunes (875574138; origin -160.5,64.9,887.7 in Konschtat's north-west corner,
+//   Konschtat's only Valkurm line). sync41.5.16, one hour: 380 party stalls from 145 bots, every far route ending
+//   "partial final ... (ends flat 1098.7, bar 1104.6) at -6.0,-25.7,-206.0" (90 yalms under and 1100 flat from the
+//   line) from whatever start (the z2y6 landing ~100,-75.5,-607.5 or elsewhere); 7 crossings on foot in the hour,
+//   while the reverse (Valkurm z2v0 -> Konschtat) worked 63 times. Bots burned 3 failed walks (6-11 min) and then took
+//   the instant fallback to Selbina; far routes to z304 by purpose: party 835, camp 308, shop 15, pfollow 13, farm 12,
+//   mission 11, recruit 7.
+inline constexpr std::uint16_t kValkurmDunes       = 103;
+inline constexpr std::uint16_t kKonschtatHighlands = 108;
+
+struct DeadLine
+{
+    std::uint16_t    from{};
+    std::uint16_t    to{};
+    std::string_view tag;
+    std::uint32_t    lineId{};
+    bool             onlyLine{};
+};
+
+inline constexpr DeadLine kDeadLines[] = {
+    { kKonschtatHighlands, kValkurmDunes, "z304", 875574138u, true },
+};
+
+// The line leaving `from` (by tag, or by the server's line id when known) is not a walk edge.
+inline auto deadLine(const std::uint16_t from, const std::string_view tag, const std::uint32_t lineId = 0) -> bool
+{
+    for (const auto& dead : kDeadLines)
+    {
+        if (dead.from == from && (dead.tag == tag || (lineId != 0 && dead.lineId == lineId)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A search run from the goal outward (footReach toward a camp) that crosses a line from `from` to `to` stands for a
+// walker going `to` -> `from`: closed when every line that way is dead.
+inline auto deadBack(const std::uint16_t from, const std::uint16_t to) -> bool
+{
+    for (const auto& dead : kDeadLines)
+    {
+        if (dead.onlyLine && dead.from == to && dead.to == from)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The next-line pick (nearestExit) for a bot standing in the zone at `standY`: the same split as the planner.
 inline auto ngLineOffStand(const std::uint16_t from, const std::string_view tag, const float standY) -> bool
 {

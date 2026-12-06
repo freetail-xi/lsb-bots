@@ -1412,7 +1412,7 @@ void considerRides(Search& search, CCharEntity* PChar, uint16 node, bool rental,
 void considerServices(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, std::string_view what);
 
 // One zone line, on foot or mounted. A rental chocobo is not offered into a zone without the Mount flag.
-void relaxLine(Search& search, CCharEntity* PChar, uint16 u, uint16 v, const Edge& edge, uint32 ei, bool rental, float cap, float tie);
+void relaxLine(Search& search, CCharEntity* PChar, uint16 u, uint16 v, const Edge& edge, uint32 ei, bool rental, float cap, float tie, float toll = 0.0f);
 
 // The chocobo hop that was priced into a stay-stable line. Empty when that zone does not rent in place.
 auto stayRentHop(const Search& search, uint16 zone) -> std::optional<Planned>;
@@ -1908,8 +1908,9 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             ++loads;
         }
         // Know each door's zone type before this zone is settled. A Pending here expands it again
-        // next slice; settling first would drop the unread door.
-        if (noDungeon && zone < gExits.size())
+        // next slice; settling first would drop the unread door. S415 R34b: every walk (noDungeon skips a dungeon, the
+        // others pay its toll).
+        if (zone < gExits.size())
         {
             for (const auto ei : gExits[zone])
             {
@@ -1972,6 +1973,11 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 return false;
             }
+            // S415 R34: a line known unwalkable this way (Konschtat z304 -> Valkurm) is not a walk edge.
+            if (partylocal::deadLine(static_cast<uint16>(out.from), out.tag, out.lineId))
+            {
+                return false;
+            }
             const auto dest = zoneIndex(out.to);
             if (dest < 0)
             {
@@ -2026,6 +2032,10 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 continue;
             }
+            if (partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId))
+            {
+                continue;
+            }
             const auto  dest = zoneIndex(edge.to);
             if (dest < 0)
             {
@@ -2053,7 +2063,9 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 continue;
             }
-            relaxLine(search, PChar, u, v, edge, ei, rental, cap, tie);
+            // S415 R34b: a line into a dungeon that is not the goal (nor what the goal lies behind) costs 10 min.
+            const float toll = noDungeon ? 0.0f : partylocal::dungeonToll(dungeonZone(edge.to).value_or(false), static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal));
+            relaxLine(search, PChar, u, v, edge, ei, rental, cap, tie, toll);
         }
         lap(pathshare::SlicePhase::Lines);
         ++steps;
@@ -5422,6 +5434,8 @@ static_assert(partylocal::kNorthGustaberg == static_cast<uint16>(xi::ZoneId::Nor
 static_assert(partylocal::kOldtonMovalpolos == static_cast<uint16>(xi::ZoneId::OldtonMovalpolos), "S415 R31: Oldton Movalpolos's id");
 static_assert(partylocal::kNewtonMovalpolos == static_cast<uint16>(xi::ZoneId::NewtonMovalpolos), "S415 R31: Newton Movalpolos's id");
 static_assert(partylocal::kMineShaft2716 == static_cast<uint16>(xi::ZoneId::MineShaft2716), "S415 R31: Mine Shaft #2716's id");
+static_assert(partylocal::kKonschtatHighlands == static_cast<uint16>(xi::ZoneId::KonschtatHighlands), "S415 R34: Konschtat Highlands's id");
+static_assert(partylocal::kValkurmDunes == static_cast<uint16>(xi::ZoneId::ValkurmDunes), "S415 R34: Valkurm Dunes's id");
 
 // S415 R30 (2): sameLandY set (a failed line into North Gustaberg) also requires the alternative to land on that level.
 auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId from, const std::optional<xi::ZoneId> onlyTo,
@@ -5464,6 +5478,11 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
         // S415 R31: nor is a line into Oldton Movalpolos unless the goal is Oldton or behind it (Newton, Mine Shaft #2716),
         // or the line leaves Newton / Mine Shaft (their only way out).
         if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), static_cast<uint16>(edge.from)))
+        {
+            continue;
+        }
+        // S415 R34: nor a line known unwalkable this way (Konschtat z304 -> Valkurm).
+        if (partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId))
         {
             continue;
         }
@@ -6483,7 +6502,8 @@ void offerMount(Search& search, const uint16 fromNode, WarpLink link, const floa
     }
 }
 
-void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 v, const Edge& held, const uint32 ei, const bool rental, const float cap, const float tie)
+// S415 R34b: toll is the dungeon toll for this line (partylocal::dungeonToll), on every price it leaves with.
+void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 v, const Edge& held, const uint32 ei, const bool rental, const float cap, const float tie, const float toll)
 {
     // zoneReach loads zones and push_backs into gEdges. held may be an element of that vector.
     const Edge edge = held;
@@ -6497,7 +6517,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
         {
             return;
         }
-        const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        const float foot = search.dist[u] + toll + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
         relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
@@ -6505,7 +6525,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     if (fromMount && !mountDest)
     {
         // A rental is not ridden across this line. Dismount, then walk it.
-        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        const float foot = search.dist[u] + toll + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
         relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
@@ -6517,17 +6537,17 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
         const float next  = search.dist[u] + secondsAt(PChar, here, edge.origin, true) + kZoneSeconds;
         if (next <= epoch + allow)
         {
-            relaxNode(search, v, next, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
-            markMount(search, v, next, true, epoch, allow, static_cast<int32>(ei), u, search.gil[u]);
+            relaxNode(search, v, next + toll, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
+            markMount(search, v, next + toll, true, epoch, allow, static_cast<int32>(ei), u, search.gil[u]);
             return;
         }
-        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        const float foot = search.dist[u] + toll + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
         relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
     }
 
-    const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+    const float foot = search.dist[u] + toll + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
     relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
     markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
 
@@ -6557,7 +6577,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     const auto stand = placed(stable->x, stable->y, stable->z);
     const auto rent  = secondsAt(PChar, here, stand, false) + kZoneSeconds;
     const auto ride  = secondsAt(PChar, stand, edge.origin, true);
-    const auto next  = search.dist[u] + rent + ride + kZoneSeconds;
+    const auto next  = search.dist[u] + toll + rent + ride + kZoneSeconds;
     const auto price = stable->past ? 0u : chocoPrice(PChar->GetMLevel(), stable->premium);
     const auto spent = search.gil[u] + price;
     relaxNode(search, v, next, spent, static_cast<int32>(ei), u, edge.destination, cap, tie);
@@ -7635,6 +7655,13 @@ auto reachFrom(const xi::ZoneId from) -> const std::vector<ZoneReach>&
             {
                 continue;
             }
+            // S415 R34: the planner's line rules, so partyRoutes / zoneReach do not call a pair walkable that the
+            // planner will not walk: a line known unwalkable this way (Konschtat z304 -> Valkurm), and Oldton
+            // Movalpolos as a road only to itself and what lies behind it (R31 oldtonThrough; R31 audit nit).
+            if (partylocal::deadLine(node.zone, edge.tag, edge.lineId) || partylocal::oldtonSealed(start, node.zone, next))
+            {
+                continue;
+            }
             seen[next]        = 1;
             rows[next].hops   = node.hops + 1;
             rows[next].land   = edge.destination;
@@ -7755,11 +7782,22 @@ struct FootKey
     uint32 minutes{};
     bool   dungeons{};
     bool   pastOpen{};
+    bool   toward{};
     auto   operator<(const FootKey& other) const -> bool
     {
-        return std::tie(zone, minutes, dungeons, pastOpen) < std::tie(other.zone, other.minutes, other.dungeons, other.pastOpen);
+        return std::tie(zone, minutes, dungeons, pastOpen, toward) < std::tie(other.zone, other.minutes, other.dungeons, other.pastOpen, other.toward);
     }
 };
+
+// S415 R34: the planner's line rules in footReach. A dead one-way line (Konschtat z304 -> Valkurm) is judged in the
+// direction the walker crosses it (toward: the search runs from the goal, so backwards), and Oldton Movalpolos is a road
+// only to itself and what lies behind it (R31 oldtonThrough; footReach used to let a recruit / camp reach cross it).
+auto footLineClosed(const Edge& edge, const uint16 anchor, const uint16 at, const bool toward) -> bool
+{
+    const auto to   = static_cast<uint16>(edge.to);
+    const bool dead = toward ? partylocal::deadBack(static_cast<uint16>(edge.from), to) : partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId);
+    return dead || partylocal::oldtonSealed(anchor, at, to);
+}
 
 auto footCache() -> std::map<FootKey, FootRows>&
 {
@@ -7770,7 +7808,9 @@ auto footCache() -> std::map<FootKey, FootRows>&
 // dungeons: a recruit walk may cross a dungeon (Ranguemont Pass from Beaucedine). Citizen and shop
 // plans keep the default, which skips every edge into one.
 // pastOpen: [S] zones are walkable (a recruit for a camp that is itself in the past).
-auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pastOpen = false) -> const FootRows&
+// toward (S415 R34): the search runs from the GOAL outward (recruitFootHops / recruitRoadBlocked: walkers come to the camp),
+// so a line it crosses A -> B is walked B -> A. A one-way dead line (partylocal::kDeadLines) is judged that way round.
+auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pastOpen = false, const bool toward = false) -> const FootRows&
 {
     using Key = FootKey;
     auto&                 cache = footCache();
@@ -7781,7 +7821,7 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
     {
         return none;
     }
-    const Key key{ start, minutes, dungeons, pastOpen };
+    const Key key{ start, minutes, dungeons, pastOpen, toward };
     if (const auto it = cache.find(key); it != cache.end())
     {
         return it->second;
@@ -7884,6 +7924,10 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
             {
                 continue;
             }
+            if (footLineClosed(edge, start, zoneId, toward))
+            {
+                continue;
+            }
             if (static_cast<uint16>(edge.to) >= MAX_ZONEID)
             {
                 continue;
@@ -7909,6 +7953,10 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
                 continue;
             }
             if (!dungeons && dungeonZone(edge.to).value_or(false))
+            {
+                continue;
+            }
+            if (footLineClosed(edge, start, zoneId, toward))
             {
                 continue;
             }
@@ -7959,6 +8007,13 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
             else if (spotSet(entry[node]) && spotSet(edge.origin))
             {
                 step = secondsAt(nullptr, entry[node], edge.origin, false) + kZoneSeconds;
+            }
+            // S415 R34b: the dungeon toll (partylocal::dungeonToll), on the searches that may cross dungeons. Toward a camp
+            // the walker crosses this line into `zoneId`, so that zone pays (the camp's own zone and what it lies behind do
+            // not). No forward caller opens dungeons (onFootWithinCap keeps them closed), so forward has no toll.
+            if (dungeons && toward)
+            {
+                step += partylocal::dungeonToll(dungeonZone(static_cast<xi::ZoneId>(zoneId)).value_or(false), zoneId, start);
             }
             const float nextCost = dist[node] + step;
             if (nextCost < dist[next] && nextCost * slack <= cap)
@@ -8047,7 +8102,7 @@ auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at, const std::opti
     }
     const auto  id   = static_cast<uint16>(at);
     // A camp in the past is walked through [S] zones (blocksPast lets a recruit for it cross them).
-    const auto& rows = footReach(camp, true, pastZone(camp));
+    const auto& rows = footReach(camp, true, pastZone(camp), true);
     const float cap  = static_cast<float>(moveHopMinutes()) * 60.0f;
     // S415 R29: a bot standing in North Gustaberg is on the node its y picks (the planner's split), so a lowland leader's
     // reach to a Konschtat camp is the walk round by South Gustaberg's west line, as the planner prices it.
@@ -8090,7 +8145,7 @@ auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std:
     {
         return {};
     }
-    const auto& rows   = footReach(meet, true, pastZone(meet));
+    const auto& rows   = footReach(meet, true, pastZone(meet), true);
     const auto  nodes  = footNodes();
     const auto  from   = nodes.nodeOf(static_cast<uint16>(zone), false, standY);
     const float cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
@@ -8104,6 +8159,12 @@ auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std:
         }
         const auto& edge = gEdges[ei];
         if (edge.to == at || static_cast<uint16>(edge.to) >= MAX_ZONEID)
+        {
+            continue;
+        }
+        // S415 R34: the candidate walks this line forward: not a dead one, and not into Oldton unless the meet is there.
+        if (partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId) ||
+            partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(meet), static_cast<uint16>(edge.from)))
         {
             continue;
         }

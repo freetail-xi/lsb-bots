@@ -2243,7 +2243,11 @@ auto partyRoutes(const xi::ZoneId from, const xi::ZoneId to) -> bool
     {
         return true;
     }
-    return zoneReach(from, to).has_value();
+    // S415 R34b: and priced: the on-foot walk to `to` (dungeons open, each one not the goal tolled 10 min, dead lines
+    // closed: recruitFootHops / footReach toward) fits MOVE_HOP_MINUTES. reachFrom alone is hops only (16), so a pair
+    // whose only road is over the cap (Port Bastok -> Selbina by the desert, ~61 min with tolls) was planned, held on the
+    // hop deny and only then moved instantly. Now it is the instant move at once.
+    return zoneReach(from, to).has_value() && recruitFootHops(to, from) >= 0;
 }
 
 // The instant move replaces a party walk. A mission, hourglass, or bag trip is left in place.
