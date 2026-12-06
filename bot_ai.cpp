@@ -5735,7 +5735,13 @@ auto matchesTargets(const CMobEntity* PMob, std::string_view targets) -> bool
 // A mob that spawns in a pack: a mob party of two or more (linkBeside's precondition; the flock bats of Valkurm).
 auto packedMob(const CMobEntity* PMob) -> bool
 {
-    return PMob->PParty != nullptr && PMob->PParty->members.size() >= 2;
+    // R39: this LSB puts every linking mob of a family into ONE zone-wide mob party (zone_entities.cpp ~385-428), so "in
+    // a mob party of 2+" marks every Hill_Lizard / Sand_Hare in Valkurm as a pack and camp choice dropped them all
+    // (41.5.22: "skips camp Valkurm Dunes: no prey ... floor 18"). Whether a mob would actually link is a proximity
+    // question, answered at pull time (pickTarget's linkersBeside / partyready::linkRule, linksNone). Camp choice and
+    // spot liveness no longer treat a linking family as a pack.
+    (void)PMob;
+    return false;
 }
 
 // A live normal mob of a camp target inside the party's prey window. S415 R35: the window is the party's
