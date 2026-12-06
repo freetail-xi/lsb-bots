@@ -156,6 +156,7 @@ auto main() -> int
         // A forming party (avg 12, 3 of 5 here, recruiting from t=0). Early tries every 30 s, each hitting a different
         // reject (and a refused pin); the look's throttle would be t + 300 s (kHeadOutWait). With the throttle restored
         // the head-out look at 120 s is not throttled and localHeadOut sends it.
+        // S415 R43: startHeadOut's earlyStay sets bot.nextHeadOut from earlyNextHeadOut itself, so this guards the live line.
         const EarlyStay rejects[] = { EarlyStay::NoCamp, EarlyStay::LoopAvoid, EarlyStay::Rejected, EarlyStay::PinRefused, EarlyStay::NoPlayer };
         std::int64_t next = 0; // nextHeadOut, seconds
         bool         went = false;

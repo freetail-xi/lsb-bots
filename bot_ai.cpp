@@ -1030,8 +1030,8 @@ auto inviterZoneIns() -> std::unordered_map<uint32, timer::time_point>&
 // S415 R40 (bug fix, no switch): nor while its party gap is open, its route's current hop is a zone line within
 // kInviteLineNear, or it snapped a stand to a zone line within kInviteSnapMs (the invite went out just before the
 // zone-out and was accepted during the hand-off: Voth '445', 41.5.22). The line hold is bounded (bot_join_guard.h
-// inviterLineHold): moved away, or kInviteLineHoldMaxMs on the same line.
-auto invitesHeldByZoning(const Bot& bot, const CCharEntity* PChar) -> bool
+// inviterLineHold): moved away, or kInviteLineHoldMaxMs on the same line. S415 R43: holdOut (optional) gets the kind.
+auto invitesHeldByZoning(const Bot& bot, const CCharEntity* PChar, InviterHold* holdOut = nullptr) -> bool
 {
     static std::unordered_map<uint32, InviterHold> said;
     static std::unordered_map<uint32, LineHoldClock> clocks;
@@ -1051,6 +1051,10 @@ auto invitesHeldByZoning(const Bot& bot, const CCharEntity* PChar) -> bool
     }
     const auto nowMs = static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(timer::now().time_since_epoch()).count());
     const auto hold  = inviterLineHold(at, clocks[bot.charId], nowMs);
+    if (holdOut != nullptr)
+    {
+        *holdOut = hold;
+    }
     if (hold == InviterHold::Send)
     {
         clocks.erase(bot.charId);
@@ -6163,13 +6167,15 @@ auto pickLivePartySpot(CCharEntity* PChar, const uint16 row, const uint32 except
 }
 
 // S415 R35: "<leader>'s party skips camp <zone>: no prey in lv<a>-<b> (floor <f>)", once per leader and row per 30 min.
-// S415 R42b: set by startHeadOut around an early try's camp pick: the pick's lines and their said-maps stay quiet.
-bool campPickQuiet = false;
+// S415 R42b: set by startHeadOut around an early try's camp pick. S415 R43: the pick's lines are held here (their
+// said-maps untouched) and said when the try goes, dropped when it stays (HeldPick in startHeadOut).
+static std::vector<std::function<void()>>* campPickHeld = nullptr;
 
 void sayPreySkip(const CCharEntity* PLeader, const uint16 index, const preywin::Fit& fit, const preywin::RowPrey& prey, const timer::time_point tick)
 {
-    if (campPickQuiet)
+    if (campPickHeld != nullptr)
     {
+        campPickHeld->push_back([PLeader, index, fit, prey, tick]() { sayPreySkip(PLeader, index, fit, prey, tick); });
         return;
     }
     static std::map<std::pair<uint32, uint16>, timer::time_point> said;
@@ -7279,56 +7285,94 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
             camp = pickPartyCamp(PChar, level, farmParty ? nullptr : &avoid);
         }
     };
-    // S415 R42b: an early try's pick is quiet (no skip lines, no said-map entries); it may stay without a head-out.
-    struct QuietPick
+    // S415 R42b: an early try's pick may stay without a head-out. S415 R43: its lines (and their said-maps) are held
+    // until startHeadOut returns: said when the try goes (or leaves any other way), dropped when it stays (earlyStay).
+    struct HeldPick
     {
-        bool was;
-        explicit QuietPick(const bool on)
-        : was(campPickQuiet)
+        std::vector<std::function<void()>>* was;
+        std::vector<std::function<void()>>  lines;
+        bool                                drop{};
+        explicit HeldPick(const bool on)
+        : was(campPickHeld)
         {
-            campPickQuiet = was || on;
+            if (on && was == nullptr)
+            {
+                campPickHeld = &lines;
+            }
         }
-        ~QuietPick()
+        ~HeldPick()
         {
-            campPickQuiet = was;
+            campPickHeld = was;
+            if (drop)
+            {
+                return;
+            }
+            try
+            {
+                for (auto& line : lines)
+                {
+                    line();
+                }
+            }
+            catch (...)
+            {
+            }
         }
-        QuietPick(const QuietPick&)            = delete;
-        QuietPick& operator=(const QuietPick&) = delete;
+        // Says the line now, or holds it while a pick is held.
+        void say(std::function<void()> line)
+        {
+            if (campPickHeld != nullptr)
+            {
+                campPickHeld->push_back(std::move(line));
+                return;
+            }
+            line();
+        }
+        HeldPick(const HeldPick&)            = delete;
+        HeldPick& operator=(const HeldPick&) = delete;
     };
-    const QuietPick quietPick(earlyTry);
+    HeldPick heldPick(earlyTry);
     if (!farmParty)
     {
         pickCamp();
     }
-    for (const auto& [zone, left] : earlyTry ? decltype(avoid.skipped){} : avoid.skipped)
+    const auto sayAvoided = [PChar, average, tick](const std::map<uint16, std::int64_t>& skipped, const std::map<uint16, std::string>& unreach)
     {
-        ShowInfoFmt("bots: {}'s party skips camp in zone {} (unsafe after a wipe, {} min left, avg {})", PChar->getName(), zone, (left + 59999) / 60000,
-                    average);
-    }
-    // S415 R28 Part B: the rejections are said once per leader and zone per 30 min.
-    static std::map<std::pair<uint32, uint16>, timer::time_point> unreachSaid;
-    for (const auto& [zone, why] : earlyTry ? decltype(avoid.unreach){} : avoid.unreach)
-    {
-        auto& at = unreachSaid[{ PChar->id, zone }];
-        if (at == timer::time_point{} || tick - at >= std::chrono::minutes(30))
+        for (const auto& [zone, left] : skipped)
         {
-            at = tick;
-            ShowInfoFmt("bots: {}'s party skips camp in zone {}: {} (from {}, avg {})", PChar->getName(), campZoneText(PChar, static_cast<xi::ZoneId>(zone)), why,
-                        campZoneText(PChar, PChar->getZone()), average);
+            ShowInfoFmt("bots: {}'s party skips camp in zone {} (unsafe after a wipe, {} min left, avg {})", PChar->getName(), zone, (left + 59999) / 60000,
+                        average);
         }
-    }
-    if (unreachSaid.size() > 4096)
+        // S415 R28 Part B: the rejections are said once per leader and zone per 30 min.
+        static std::map<std::pair<uint32, uint16>, timer::time_point> unreachSaid;
+        for (const auto& [zone, why] : unreach)
+        {
+            auto& at = unreachSaid[{ PChar->id, zone }];
+            if (at == timer::time_point{} || tick - at >= std::chrono::minutes(30))
+            {
+                at = tick;
+                ShowInfoFmt("bots: {}'s party skips camp in zone {}: {} (from {}, avg {})", PChar->getName(), campZoneText(PChar, static_cast<xi::ZoneId>(zone)),
+                            why, campZoneText(PChar, PChar->getZone()), average);
+            }
+        }
+        if (unreachSaid.size() > 4096)
+        {
+            std::erase_if(unreachSaid, [&](const auto& row) { return tick - row.second > std::chrono::minutes(30); });
+        }
+    };
+    if (!earlyTry)
     {
-        std::erase_if(unreachSaid, [&](const auto& row) { return tick - row.second > std::chrono::minutes(30); });
+        sayAvoided(avoid.skipped, avoid.unreach);
+    }
+    else if (!avoid.skipped.empty() || !avoid.unreach.empty())
+    {
+        heldPick.say([sayAvoided, skipped = avoid.skipped, unreach = avoid.unreach]() { sayAvoided(skipped, unreach); });
     }
     if (!farmParty && !camp && avoid.reachCut)
     {
         // Nothing in walking reach: the old pick (nearest by zone lines), still without camps whose walk failed.
-        if (!earlyTry)
-        {
-            ShowInfoFmt("bots: {}'s party has no camp in walking reach (avg {}, from {}): picks without the reach test", PChar->getName(), average,
-                    campZoneText(PChar, PChar->getZone()));
-        }
+        heldPick.say([PChar, average, from = campZoneText(PChar, PChar->getZone())]()
+                     { ShowInfoFmt("bots: {}'s party has no camp in walking reach (avg {}, from {}): picks without the reach test", PChar->getName(), average, from); });
         avoid.reach = false;
         table.reset();
         storedPin = false;
@@ -7341,7 +7385,8 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     static std::unordered_map<uint32, std::pair<uint16, partylocal::EarlyStay>> earlyWaitSaid;
     const auto earlyStay = [&](const partylocal::EarlyStay why)
     {
-        bot.nextHeadOut   = priorNextHeadOut;
+        heldPick.drop     = true; // S415 R43: a stay says none of the pick's lines
+        bot.nextHeadOut   = partylocal::earlyNextHeadOut(why, priorNextHeadOut, bot.nextHeadOut);
         const auto zoneId = camp ? static_cast<uint16>(camp->zone) : static_cast<uint16>(0);
         if (const auto [it, added] = earlyWaitSaid.try_emplace(PChar->id, std::make_pair(zoneId, why)); added || it->second != std::make_pair(zoneId, why))
         {
@@ -22581,15 +22626,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 const auto* who = missionBot(joinRequest->first);
                 return who != nullptr && who->mission.has_value();
             }();
-            if (invitesHeldByZoning(bot, PChar))
+            if (InviterHold holdKind = InviterHold::Zoning; invitesHeldByZoning(bot, PChar, &holdKind))
             {
-                // S415 R26: the leader is zoning or just zoned in. Nothing is kicked or marked; the request is kept and
-                // answered once the hold ends (above). A real player's join request is never dropped here.
+                // S415 R26: the leader is zoning or just zoned in (S415 R40: or at / snapped to a zone line). Nothing is
+                // kicked or marked; the request is kept and answered once the hold ends (above). A real player's join
+                // request is never dropped here. S415 R43: the line names the hold kind.
                 if (std::ranges::none_of(bot.heldJoins, [&](const auto& row) { return row.first == joinRequest->first; }))
                 {
                     bot.heldJoins.emplace_back(joinRequest->first, tick);
-                    ShowInfoFmt("bots: {} keeps {}'s join request: just zoned", bot.name,
-                                PAsk != nullptr ? PAsk->getName() : std::to_string(joinRequest->first));
+                    ShowInfoFmt("bots: {} keeps {}'s join request: {}", bot.name,
+                                PAsk != nullptr ? PAsk->getName() : std::to_string(joinRequest->first), inviterHoldWhy(holdKind));
                 }
             }
             else if (charZoning(PChar) || askZoning || askTrip || groupedWith(PChar, joinRequest->first))

@@ -162,20 +162,18 @@ enum class CapWhy : std::uint8_t
     LowHealer,
 };
 
-// S415 R38: the low-healer cap only: a Full party (kFullParty or more counted here with a healer among them, any level)
-// is not capped by a low healer. At lv10-12 every healer is "low", so the R25 cap held every full party off Valkurm's
-// lizards (the owner: a full party pulls VT..IT, lizards first). Healer safety is the R36 MP gate (70% for VT+ pulls)
-// and the R36 family / wipe marks now. 5 or fewer here: the cap as before. The no-healer cap is unchanged.
-// S415 R38b: the exception lifts the LEVEL cap only: the link rule stays on for such a party (bot_pull.cpp pullLevels'
-// linkFree, partyPreyFit's packsOk): an RDM10 does not carry a linked VT+IT pair. exempt (a real player's party, a farm):
-// never (they have no composition cap; R37c's link rule for them is unchanged).
+// A Full party (kFullParty or more counted here) whose every healer is low by its job (S415 R42: healerLowAt) with a
+// melee tank. S415 R38 left it uncapped; since R41 it is capped (healerCapOver with fullOk: avg + kLowHealerFullOver,
+// 1 since R42), sized Mid (tierOf), and the link rule stays on (R38b: bot_pull.cpp pullLevels' linkFree,
+// partyPreyFit's packsOk): no linking packs. exempt (a real player's party, a farm): never (they have no composition
+// cap; R37c's link rule for them is unchanged).
 inline auto lowHealerFull(const Comp& c, const bool exempt) -> bool
 {
     return !exempt && c.healer && c.here >= kFullParty && c.lowHealer && c.meleeTank;
 }
 
 // Levels above the present average the party may pull (nullopt: no composition cap). fullOk (S415 R38, PULL_CLOCK_V2):
-// a Full party's low healer does not cap it (lowHealerFull). false: as before R38.
+// a Full party's low healer caps it at kLowHealerFullOver (R41; 1 since R42, the same as a short party). false: avg + 1.
 inline auto healerCapOver(const Comp& c, const bool fullOk = false) -> std::optional<int>
 {
     if (!c.healer)
@@ -197,8 +195,8 @@ inline auto healerCapOver(const Comp& c, const bool fullOk = false) -> std::opti
 }
 
 // S415 R38b: whether the healer at camp counts as a real one for the link rule (pullclock::linkFree). rawOver: the
-// party's compCapOver (with the R38 exception). Exempt: healerCapOver without the exception (R37c). Otherwise no cap AND
-// not a Full party over a low healer.
+// party's compCapOver (healerCapOver with fullOk). Exempt: healerCapOver without fullOk (R37c). Otherwise no cap AND
+// not a Full party over a low healer (S415 R42: per-job healerLowAt).
 inline auto linkRealHealer(const Comp& c, const std::optional<int> rawOver, const bool exempt) -> bool
 {
     if (exempt)

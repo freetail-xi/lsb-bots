@@ -205,8 +205,10 @@ inline auto dueNow(const Clock& c, const bool pullOut) -> Due
 
 // ---- The Full window (rule 4, R37b) ----
 // A Full party (6+ at camp with a real healer, not exempt) pulls its whole Very Tough .. Incredibly Tough window from the
-// start, and the link rule is off for it. S415 R38: 6+ at camp with only a low healer (and a melee tank) is Full too
-// (healerCapOver's fullOk), but R38b keeps the link rule ON for it (linkFree's realHealer is false). A family mark active for the party in the zone (or a death: fewer than 6 here)
+// start, and the link rule is off for it. 6+ at camp with only a low healer (S415 R42: per job, healerLowAt) and a melee
+// tank is NOT Full (R38 made it Full and uncapped; since R41 healerCapOver's fullOk caps it at avg + kLowHealerFullOver,
+// 1 since R42): it is Mid, and the link rule stays ON for it (R38b: linkFree's realHealer is false). A family mark
+// active for the party in the zone (or a death: fewer than 6 here)
 // drops it to the Mid window (Tough) until the mark ends; then the Full window is back. Every other party keeps its tier's
 // window and its caps (no stall releases anything with the switch on). There is no widening step.
 
@@ -223,9 +225,9 @@ inline auto fullOpen(const int present, const std::optional<int> compOver, const
 
 // S415 R37c: the link rule is off for 6+ at camp with a real healer (not a low one with a melee tank) and no family mark
 // here, exempt (real player, farm) and set_camp parties included. realHealer: healerCapOver nullopt on the composition at
-// camp without the R38 Full exception (for an exempt party compCapOver is nullopt whatever its healers, so the caller
-// reads its composition). S415 R38b: a Full party whose only healer is low (partycomp::lowHealerFull) is NOT a real
-// healer here: its R25 level cap is lifted (VT..IT) but the link rule stays on. Their
+// camp without fullOk (for an exempt party compCapOver is nullopt whatever its healers, so the caller reads its
+// composition). S415 R38b: a Full party whose only healer is low (partycomp::lowHealerFull; S415 R42: per job) is NOT a
+// real healer here: the link rule stays on (and since R41 its level cap is avg + kLowHealerFullOver, 1 since R42). Their
 // level ceiling is not touched (an exempt party stays at min(con top, avg + 5), R35b).
 inline auto linkFree(const int present, const bool realHealer, const bool familyMark) -> bool
 {

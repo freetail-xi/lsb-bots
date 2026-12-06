@@ -279,9 +279,11 @@ void cases()
         const auto o = replay(p, kValkurmOld, 10);
         check(movesNoWiden(o) && o.lastReason == Reason::OnlyUnsafe, "Saphvi (old row, linking bats in the window): only unsafe prey, moves at 6 min");
     }
-    // Luluno: 6 here, a low healer with a melee tank (Mid; composition cap avg+1).
+    // Luluno: 6 here, a low healer with a melee tank: the live Full low-healer cap (healerCapOver with fullOk:
+    // partycomp::kLowHealerFullOver, 1 since S415 R42; R41 3, R38 none), so Mid, avg+1. S415 R43: the replay reads the constant.
     {
-        const auto r = replay(Party{ "Luluno", 11, 6, 1, false, false, false, true, false }, kValkurm, 10);
+        static_assert(partycomp::kLowHealerFullOver == 1, "Luluno's top lv12 is avg 11 + 1");
+        const auto r = replay(Party{ "Luluno", 11, 6, partycomp::kLowHealerFullOver, false, false, false, true, false }, kValkurm, 10);
         check(movesNoWiden(r) && r.firstTop == 12, "Luluno (low healer): top lv12 throughout, moves at 6 min");
     }
     // Beryl: 4 here, no healer.

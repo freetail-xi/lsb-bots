@@ -6,9 +6,10 @@
 // Live (sync41.5.14): 33 of 41 idle parties were "heading out" to camps they could not reach within the hop cap
 // (Selbina -> Giddeus). The walk failed ("over the hop cap") or ran out its 10 min ("stopped heading out"), and the
 // next head-out picked the same camp again: every minute after a failed route (nextHeadOut = moveEvery), every 10 min
-// after a capped walk. Here, per party leader and camp zone:
+// after a capped walk (then; S415 R38: a camp head-out now runs kHeadOutCap, 25 min). Here, per party leader and camp zone:
 // - a route over the hop cap avoids that zone for kAvoidMs at once;
-// - any other failure or a capped walk counts; kFailsToAvoid of them inside kAvoidMs avoid it for kAvoidMs;
+// - any other failure or a capped walk counts; kFailsToAvoid of them inside kFailWindowMs (70 min, R38) avoid it for
+//   kAvoidMs;
 // - arriving in the zone forgets its row.
 // The camp pickers ask avoidLeft (bot_ai.cpp CampAvoid), so the next pick is another camp.
 
@@ -89,7 +90,7 @@ inline void noteArrived(Memo& memo, const std::uint16_t zone, const std::int64_t
     }
 }
 
-// Rows with nothing left to say (no avoid running, last failure older than kAvoidMs).
+// Rows with nothing left to say (no avoid running, last failure older than kFailWindowMs).
 inline void prune(Memo& memo, const std::int64_t now)
 {
     std::erase_if(memo.zones, [&](const auto& row) { return row.second.avoidUntilMs <= now && now - row.second.lastMs > kFailWindowMs; });
@@ -114,8 +115,8 @@ inline auto headLineDue(HeadSaid& said, const std::uint16_t zone, const std::int
     return true;
 }
 
-// S415 R29 (4): a head-out walk stops after 10 min (kReturnCap) while the reach test allows walks up to the hop cap (30
-// min), so a camp 25 min away used to be dropped after two capped walks that had covered most of the road. A capped
+// S415 R29 (4): a head-out walk stops after its cap (then 10 min, kReturnCap; S415 R38: kHeadOutCap, 25 min) while the
+// reach test allows walks up to the hop cap (30 min), so a camp 25 min away used to be dropped after two capped walks that had covered most of the road. A capped
 // walk that made progress is not a failure. Per leader: the head-out (its returnUntil, `walk`), the zone it started in
 // and the foot hops left from there (recruitFootHops; -1 unknown).
 // Progress = fewer hops left than at the start (both known), or, when the hops can't be judged, a zone not seen at any

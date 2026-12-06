@@ -809,7 +809,9 @@ inline auto earlyStayText(const EarlyStay why) -> const char*
 }
 
 // The head-out throttle after an early try: the look's own value when it goes, the value before the look when it stays.
-inline auto earlyNextHeadOut(const EarlyStay why, const std::int64_t before, const std::int64_t look) -> std::int64_t
+// S415 R43: a template so startHeadOut's earlyStay calls it on its own timer::time_point (the test guards the live line).
+template <typename T>
+inline auto earlyNextHeadOut(const EarlyStay why, const T before, const T look) -> T
 {
     return why == EarlyStay::None ? look : before;
 }

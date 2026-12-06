@@ -204,7 +204,6 @@ struct Pull
     pullclock::MoveKind                   clockKind{};  // how this camp moves (set each look)
     int                                   fullSaid{ -1 }; // R37b: the Full window state last logged (0 not Full, 1 open, 2 marked)
     bool                                  clockOn{};      // R37c: a look has run with the switch on (pullclock::switchOnStep)
-    bool                                  lowFullSaid{};  // R38: "Full with a low healer" logged this stay
     std::int64_t                          clockLeftMs{};  // R37c: a pull left at (ms) and has not landed yet (0: none)
 };
 
@@ -218,7 +217,6 @@ void resetStay(Pull& pull)
     pull.campClock       = {};
     pull.clockLeftMs     = 0; // R37d
     pull.fullSaid        = -1;
-    pull.lowFullSaid     = false; // R38
     pull.campAtMs        = 0;
     pull.readyCapped     = false;
     pull.readyCappedAtMs = 0;
@@ -1245,7 +1243,8 @@ auto compCapOver(const CCharEntity* PChar, const xi::ZoneId zone, const position
     {
         return std::nullopt;
     }
-    // S415 R38 (PULL_CLOCK_V2): 6+ at camp with a healer at camp: no low-healer cap (partycomp::lowHealerFull).
+    // PULL_CLOCK_V2 (fullOk): 6+ at camp whose every healer is low (S415 R42: per job) with a melee tank is capped at
+    // avg + kLowHealerFullOver (R41; 1 since R42; R38 left it uncapped), so it sizes Mid (no linking packs, linksNone).
     return partycomp::healerCapOver(partyCompAt(PChar, zone, camp), pullClockV2On());
 }
 
@@ -1344,8 +1343,9 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     // ceiling is untouched). An exempt party's compCapOver is nullopt whatever its healers: read its composition (only then).
     if (v2 && !marks && present >= preywin::kFullParty)
     {
-        // S415 R38b: a low healer (lowHealerFull) keeps the link rule ON: the R25 cap is lifted for the level window only;
-        // an RDM10 does not carry a linked VT+IT pair. Exempt parties: the R37c rule (healerCapOver without the R38 exception).
+        // S415 R38b: a low healer (lowHealerFull) keeps the link rule ON (since R41 its level cap is avg +
+        // kLowHealerFullOver too): an RDM10 does not carry a linked VT+IT pair. Exempt parties: the R37c rule (healerCapOver
+        // without fullOk).
         const auto comp       = partyCompAt(PChar, zone, camp);
         const bool realHealer = (exempt || !rawOver.has_value()) && partycomp::linkRealHealer(comp, rawOver, exempt);
         out.linkFree          = pullclock::linkFree(present, realHealer, marks);
@@ -3338,7 +3338,8 @@ auto partyPreyFit(const CCharEntity* PLeader, const int level) -> preywin::Fit
     const auto         comp    = partycomp::compOf(members);
     if (!exempt)
     {
-        // S415 R38 (PULL_CLOCK_V2): a party of 6+ with a healer (any level) picks as Full, as it pulls with 6 at camp.
+        // PULL_CLOCK_V2 (fullOk): a party of 6+ with a real healer picks as Full, as it pulls with 6 at camp; 6+ whose
+        // every healer is low (S415 R42: per job) with a melee tank gets avg + kLowHealerFullOver (1) and picks as Mid.
         over = partycomp::healerCapOver(comp, pullClockV2On());
     }
     auto fit = preywin::fitFor(level, static_cast<int>(members.size()), over, baseExpOf, exempt);
@@ -3881,28 +3882,18 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 const int  full      = pullclock::fullOpen(lvLook.present, lookOver, exemptNow, pull->clockMarks) ? 1
                                        : pullclock::fullFor(lvLook.present, lookOver, exemptNow)                 ? 2
                                                                                                                   : 0;
-                // S415 R38c: a Full window over a low healer keeps the link rule on (R38b: linkRealHealer); the line says so.
-                // Read only when the Full line is about to be said (the state changed), not every look.
-                const auto comp   = full == 1 && full != pull->fullSaid ? partyCompAt(PChar, pull->zone, camp) : partycomp::Comp{};
-                const bool lowFull = full == 1 && partycomp::lowHealerFull(comp, exemptNow);
+                // S415 R43: no Full window opens over a low healer any more (since R41 lookOver is avg + kLowHealerFullOver
+                // for it, so it is Mid): R38c's "no linking packs (low healer)" wording and R38's once-per-stay line are gone.
                 if (full != pull->fullSaid && (full != 0 || pull->fullSaid > 0))
                 {
                     const auto* PLead = leaderOfParty(PChar);
                     ShowInfoFmt("bots: {}'s party {} ({} here, avg {}): pulls up to lv{}", PLead != nullptr ? PLead->getName() : PChar->getName(),
-                                full == 1   ? (lowFull ? "Full window VT..IT, no linking packs (low healer)" : "Full window VT..IT, link rule off")
+                                full == 1   ? "Full window VT..IT, link rule off"
                                 : full == 2 ? "Full but a family mark is active here: Mid window"
                                             : "no longer Full here",
                                 lvLook.present, lvLook.presentAvg, pullcap::maxPullLevel(lvLook));
                 }
                 pull->fullSaid = full;
-                // S415 R38: the Full window opened over a low healer (no low-healer cap): once per stay, set when said.
-                if (lowFull && !pull->lowFullSaid)
-                {
-                    pull->lowFullSaid = true;
-                    const auto* PLead = leaderOfParty(PChar);
-                    ShowInfoFmt("bots: {}'s party Full with a low healer: no low-healer cap (healer lv{})",
-                                PLead != nullptr ? PLead->getName() : PChar->getName(), comp.healerTop);
-                }
             }
             // S415 R20 (PARTY_LOCAL_FIRST): the short cap has left nothing pullable but kept the puller off a mob for
             // 2 minutes: one level more (the step-up). R22: with the step-up in force and still nothing pullable for 2

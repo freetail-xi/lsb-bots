@@ -209,6 +209,20 @@ inline auto inviterHoldSends(const InviterHold hold) -> bool
     return hold == InviterHold::Send || hold == InviterHold::Bound;
 }
 
+// S415 R43: why a held join request waits, by the hold kind (bot_ai.cpp "keeps <name>'s join request: <why>").
+inline auto inviterHoldWhy(const InviterHold hold) -> const char*
+{
+    switch (hold)
+    {
+        case InviterHold::Zoning: return "just zoned";
+        case InviterHold::Line: return "at a zone line";
+        case InviterHold::Snap: return "snapped to a zone line";
+        case InviterHold::Bound:
+        case InviterHold::Send: break;
+    }
+    return "not held";
+}
+
 inline auto inviterLineHold(const InviterLine& at, LineHoldClock& clock, const std::int64_t nowMs) -> InviterHold
 {
     if (at.zoning)

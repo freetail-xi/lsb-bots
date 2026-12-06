@@ -174,6 +174,9 @@ int main()
         check(clock.on && clock.sinceMs == 1'000, "the hold clock starts at the first held check");
         check(!inviterHoldSends(InviterHold::Line) && !inviterHoldSends(InviterHold::Snap) && !inviterHoldSends(InviterHold::Zoning), "held kinds do not send");
         check(inviterHoldSends(InviterHold::Bound) && inviterHoldSends(InviterHold::Send), "send kinds send");
+        check(std::string(inviterHoldWhy(InviterHold::Zoning)) == "just zoned" && std::string(inviterHoldWhy(InviterHold::Line)) == "at a zone line" &&
+                  std::string(inviterHoldWhy(InviterHold::Snap)) == "snapped to a zone line",
+              "R43: a held join request names its hold kind (a line / snap hold is not 'just zoned')");
         // Snapped, then the walk target moved on (or no line hop left): the snap window holds alone.
         check(inviterLineHold(line(-1.0f, 0), clock, 2'000) == InviterHold::Snap, "snapped just now: held");
         check(inviterLineHold(line(-1.0f, kInviteSnapMs - 1), clock, 3'000) == InviterHold::Snap, "snapped 4.999 s ago: held");
