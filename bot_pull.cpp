@@ -204,6 +204,7 @@ struct Pull
     pullclock::MoveKind                   clockKind{};  // how this camp moves (set each look)
     int                                   fullSaid{ -1 }; // R37b: the Full window state last logged (0 not Full, 1 open, 2 marked)
     bool                                  clockOn{};      // R37c: a look has run with the switch on (pullclock::switchOnStep)
+    bool                                  lowFullSaid{};  // R38: "Full with a low healer" logged this stay
     std::int64_t                          clockLeftMs{};  // R37c: a pull left at (ms) and has not landed yet (0: none)
 };
 
@@ -217,6 +218,7 @@ void resetStay(Pull& pull)
     pull.campClock       = {};
     pull.clockLeftMs     = 0; // R37d
     pull.fullSaid        = -1;
+    pull.lowFullSaid     = false; // R38
     pull.campAtMs        = 0;
     pull.readyCapped     = false;
     pull.readyCappedAtMs = 0;
@@ -1243,7 +1245,8 @@ auto compCapOver(const CCharEntity* PChar, const xi::ZoneId zone, const position
     {
         return std::nullopt;
     }
-    return partycomp::healerCapOver(partyCompAt(PChar, zone, camp));
+    // S415 R38 (PULL_CLOCK_V2): 6+ at camp with a healer at camp: no low-healer cap (partycomp::lowHealerFull).
+    return partycomp::healerCapOver(partyCompAt(PChar, zone, camp), pullClockV2On());
 }
 
 // S415 R35: the server's base exp for a level against a mob level (what /check grades: bot_prey_window.h conOf).
@@ -1341,7 +1344,7 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     // ceiling is untouched). An exempt party's compCapOver is nullopt whatever its healers: read its composition (only then).
     if (v2 && !marks && present >= preywin::kFullParty)
     {
-        const bool realHealer = exempt ? !partycomp::healerCapOver(partyCompAt(PChar, zone, camp)).has_value() : !rawOver.has_value();
+        const bool realHealer = exempt ? !partycomp::healerCapOver(partyCompAt(PChar, zone, camp), true).has_value() : !rawOver.has_value();
         out.linkFree          = pullclock::linkFree(present, realHealer, marks);
     }
     return out;
@@ -3325,7 +3328,8 @@ auto partyPreyFit(const CCharEntity* PLeader, const int level) -> preywin::Fit
     const bool         exempt = capExempt(PLeader);
     if (!exempt)
     {
-        over = partycomp::healerCapOver(partycomp::compOf(members));
+        // S415 R38 (PULL_CLOCK_V2): a party of 6+ with a healer (any level) picks as Full, as it pulls with 6 at camp.
+        over = partycomp::healerCapOver(partycomp::compOf(members), pullClockV2On());
     }
     return preywin::fitFor(level, static_cast<int>(members.size()), over, baseExpOf, exempt);
 }
@@ -3870,6 +3874,17 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                                 lvLook.present, lvLook.presentAvg, pullcap::maxPullLevel(lvLook));
                 }
                 pull->fullSaid = full;
+                // S415 R38: the Full window opened over a low healer (no low-healer cap): once per stay.
+                if (full == 1 && !pull->lowFullSaid)
+                {
+                    if (const auto comp = partyCompAt(PChar, pull->zone, camp); partycomp::lowHealerFull(comp))
+                    {
+                        pull->lowFullSaid = true;
+                        const auto* PLead = leaderOfParty(PChar);
+                        ShowInfoFmt("bots: {}'s party Full with a low healer: no low-healer cap (healer lv{})",
+                                    PLead != nullptr ? PLead->getName() : PChar->getName(), comp.healerTop);
+                    }
+                }
             }
             // S415 R20 (PARTY_LOCAL_FIRST): the short cap has left nothing pullable but kept the puller off a mob for
             // 2 minutes: one level more (the step-up). R22: with the step-up in force and still nothing pullable for 2

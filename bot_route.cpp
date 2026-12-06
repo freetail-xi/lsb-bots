@@ -7874,6 +7874,10 @@ struct FootRows
     std::vector<int>   hops;
     std::vector<float> nodeDist;
     std::vector<int>   nodeHops;
+    // S415 R38: the priced seconds of the node's first hop toward the search's start (a toward search: the hop the walker
+    // standing there crosses next), per zone and per node. 0: the start itself.
+    std::vector<float> hopSec;
+    std::vector<float> nodeHopSec;
 };
 
 // S415 R29: footReach's node layout (one layer: no warps on foot).
@@ -7952,6 +7956,7 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
     std::vector<int>        lines(width, -1);
     std::vector<position_t> entry(width);
     std::vector<int32>      via(width, -1);
+    std::vector<float>      stepIn(width, 0.0f); // S415 R38: the step that set dist[] (the hop's price)
     std::vector<uint8>      settled(width, 0);
     dist[start]  = 0.0f;
     lines[start] = 0;
@@ -8127,10 +8132,11 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
             const float nextCost = dist[node] + step;
             if (nextCost < dist[next] && nextCost * slack <= cap)
             {
-                dist[next]  = nextCost;
-                lines[next] = lines[node] + 1;
-                entry[next] = edge.destination;
-                via[next]   = static_cast<int32>(ei);
+                dist[next]   = nextCost;
+                lines[next]  = lines[node] + 1;
+                entry[next]  = edge.destination;
+                via[next]    = static_cast<int32>(ei);
+                stepIn[next] = step;
             }
         }
     }
@@ -8138,6 +8144,7 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
     const auto         inner = static_cast<std::size_t>(nodes.inner());
     std::vector<float> nodeDist(dist.begin(), dist.begin() + static_cast<std::ptrdiff_t>(inner));
     std::vector<int>   nodeLines(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(inner));
+    std::vector<float> nodeStep(stepIn.begin(), stepIn.begin() + static_cast<std::ptrdiff_t>(inner));
     for (std::size_t i = inner; i < width; ++i)
     {
         const auto n = i % inner;
@@ -8145,18 +8152,22 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
         {
             nodeDist[n]  = dist[i];
             nodeLines[n] = lines[i];
+            nodeStep[n]  = stepIn[i];
         }
     }
     // Per zone: North Gustaberg is the nearer of its two nodes (a caller with no stand to judge by).
     std::vector<float> zoneDist(nodeDist.begin(), nodeDist.begin() + MAX_ZONEID);
     std::vector<int>   zoneLines(nodeLines.begin(), nodeLines.begin() + MAX_ZONEID);
+    std::vector<float> zoneStep(nodeStep.begin(), nodeStep.begin() + MAX_ZONEID);
     const auto         terrace = nodes.terrace(false);
     if (nodeDist[terrace] < zoneDist[partylocal::kNorthGustaberg])
     {
         zoneDist[partylocal::kNorthGustaberg]  = nodeDist[terrace];
         zoneLines[partylocal::kNorthGustaberg] = nodeLines[terrace];
+        zoneStep[partylocal::kNorthGustaberg]  = nodeStep[terrace];
     }
-    const auto placed = cache.emplace(key, FootRows{ std::move(zoneDist), std::move(zoneLines), std::move(nodeDist), std::move(nodeLines) });
+    const auto placed = cache.emplace(key, FootRows{ std::move(zoneDist), std::move(zoneLines), std::move(nodeDist), std::move(nodeLines),
+                                                     std::move(zoneStep), std::move(nodeStep) });
     return placed.first->second;
 }
 } // namespace
@@ -8242,6 +8253,43 @@ auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at, const std::opti
         return -1;
     }
     return rows.hops[id];
+}
+
+// S415 R38: the planner's priced seconds for the next hop from `at` toward `camp` on the recruitFootHops walk (the same
+// rows and node). -1: no walk inside the cap (or `at` is the camp).
+// The search prices a hop's step as the walk across the zone beyond its line (it runs from the camp out, so it never
+// knows where in the walker's own zone the walker stands): the larger of that step and the walk's average hop.
+namespace
+{
+auto hopPrice(const float step, const float total, const int hops) -> float
+{
+    return std::max(step, hops > 0 ? total / static_cast<float>(hops) : 0.0f);
+}
+} // namespace
+
+auto recruitFootHopSecs(const xi::ZoneId camp, const xi::ZoneId at, const std::optional<float> atY) -> float
+{
+    if (camp == at)
+    {
+        return -1.0f;
+    }
+    const auto  id   = static_cast<uint16>(at);
+    const auto& rows = footReach(camp, true, pastZone(camp), true);
+    const float cap  = static_cast<float>(moveHopMinutes()) * 60.0f;
+    if (atY && id < MAX_ZONEID)
+    {
+        const auto node = footNodes().nodeOf(id, false, *atY);
+        if (node >= rows.nodeDist.size() || node >= rows.nodeHopSec.size() || rows.nodeDist[node] > cap)
+        {
+            return -1.0f;
+        }
+        return hopPrice(rows.nodeHopSec[node], rows.nodeDist[node], node < rows.nodeHops.size() ? rows.nodeHops[node] : 0);
+    }
+    if (id >= rows.dist.size() || id >= rows.hopSec.size() || rows.dist[id] > cap)
+    {
+        return -1.0f;
+    }
+    return hopPrice(rows.hopSec[id], rows.dist[id], id < rows.hops.size() ? rows.hops[id] : 0);
 }
 
 // S415 R15 PARTY_LOCAL_FIRST: a far candidate whose every line toward the meet (the exits of its node one foot hop

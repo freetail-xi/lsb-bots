@@ -81,6 +81,7 @@ struct Comp
     int  healerTop{};   // the highest such member's level (0: none)
     bool meleeTank{};   // the tank mainTank would pick cannot cure
     int  members{};
+    int  here{};        // S415 R38: members counted here (Member::healerHere: at camp for a pull, everyone for camp pick)
 };
 
 inline auto compOf(const std::vector<Member>& members) -> Comp
@@ -90,6 +91,7 @@ inline auto compOf(const std::vector<Member>& members) -> Comp
     for (const auto& m : members)
     {
         ++out.members;
+        out.here += m.healerHere ? 1 : 0;
         if (m.healerHere && castsCureAt(m.job, m.level))
         {
             out.healer    = true;
@@ -112,27 +114,37 @@ enum class CapWhy : std::uint8_t
     LowHealer,
 };
 
-// Levels above the present average the party may pull (nullopt: no composition cap).
-inline auto healerCapOver(const Comp& c) -> std::optional<int>
+// S415 R38: the low-healer cap only: a Full party (kFullParty or more counted here with a healer among them, any level)
+// is not capped by a low healer. At lv10-12 every healer is "low", so the R25 cap held every full party off Valkurm's
+// lizards (the owner: a full party pulls VT..IT, lizards first). Healer safety is the R36 MP gate (70% for VT+ pulls)
+// and the R36 family / wipe marks now. 5 or fewer here: the cap as before. The no-healer cap is unchanged.
+inline auto lowHealerFull(const Comp& c) -> bool
+{
+    return c.healer && c.here >= kFullParty && c.healerTop <= kLowHealerTop && c.meleeTank;
+}
+
+// Levels above the present average the party may pull (nullopt: no composition cap). fullOk (S415 R38, PULL_CLOCK_V2):
+// a Full party's low healer does not cap it (lowHealerFull). false: as before R38.
+inline auto healerCapOver(const Comp& c, const bool fullOk = false) -> std::optional<int>
 {
     if (!c.healer)
     {
         return 0;
     }
-    if (c.healerTop <= kLowHealerTop && c.meleeTank)
+    if (c.healerTop <= kLowHealerTop && c.meleeTank && !(fullOk && c.here >= kFullParty))
     {
         return 1;
     }
     return std::nullopt;
 }
 
-inline auto capWhy(const Comp& c) -> CapWhy
+inline auto capWhy(const Comp& c, const bool fullOk = false) -> CapWhy
 {
     if (!c.healer)
     {
         return CapWhy::NoHealer;
     }
-    return healerCapOver(c).has_value() ? CapWhy::LowHealer : CapWhy::None;
+    return healerCapOver(c, fullOk).has_value() ? CapWhy::LowHealer : CapWhy::None;
 }
 
 // The highest mob level allowed by the composition cap: the present average (the whole party's when nobody is at
