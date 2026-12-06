@@ -173,6 +173,7 @@ struct Pull
     // S415 R32 (PARTY_LOCAL_FIRST): the bound on a released window (pullcap::releaseBoundOver).
     bool                                  boundSkipSaid{};  // "skips X: bounded after the lift" said since the last pull went out
     pullcap::BoundDry                     boundDry;         // only prey above the bound after a lift: the spot is dry (capSpotDry)
+    bool                                  boundHere{};      // S415 R33: the bound applies here (pullcap::boundApplies; pull() refreshes it)
     pullcap::TooFew                       tooFew;         // S415 R27: under kTooFewMin present at camp since (watchTooFew)
     // S415 R28 (A1, A6): set by the leader's watchTooFew, read by every too-few look.
     bool                                  leadWithPlayer{}; // the leader bot's withPlayer
@@ -1181,8 +1182,9 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     const auto rawOver  = compCapOver(PChar, zone, camp);
     const auto compOver = pullcap::compStallOver(rawOver, pull->compStall.step, present, pull->shortStall.notch);
     // S415 R32: a released window (the short step-up or lift, the composition escape) is bounded (pullcap::releaseBoundOver).
+    // S415 R33: only where the bound applies (Pull::boundHere: a bot-only party on a table-camp stay) and until it gave up.
     const bool lifted   = pullcap::shortLifted(pull->shortStall);
-    const bool released = pull->shortStall.notch || lifted || pull->compStall.step > 0;
+    const bool released = pull->boundHere && !pull->boundDry.gaveUp && (pull->shortStall.notch || lifted || pull->compStall.step > 0);
     return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, pull->shortStall.notch, lifted,
                                partycomp::healerCapTop(compOver, presentAvg, avgAll), released, !rawOver.has_value());
 }
@@ -1201,6 +1203,25 @@ auto pullLevels(const CCharEntity* PChar, const Pull* pull, const position_t& ca
 // The answer is computed once and reused for kTooFewReuseMs (A6): watchTooFew, waitingOn and pull() all ask it.
 constexpr std::int64_t kTooFewReuseMs = 1'000;
 constexpr std::int64_t kLoadSizeMs    = 30'000;
+
+// S415 R33 (PARTY_LOCAL_FIRST): the bound on a released window applies only to a bot-only party on an active table-camp
+// stay (CAMP_TABLE on), not a farm row, not a set_camp camp (pullcap::boundApplies). Elsewhere nothing acts on the dry mark.
+auto boundHereNow(const CCharEntity* PChar, const Pull& pull) -> bool
+{
+    pullcap::BoundFacts f;
+    f.on = partyLocalFirstOn();
+    if (!f.on || PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    const auto* PLead = PChar->PParty->GetLeader();
+    const auto* rec   = recruitByLeader(PLead != nullptr ? PLead->id : PChar->id);
+    f.farm       = rec != nullptr && rec->farm;
+    f.ordered    = pull.ordered;
+    f.realPlayer = pull.leadWithPlayer || partyHasRealPlayer(PChar->PParty);
+    f.tableStay  = !f.farm && !f.ordered && !f.realPlayer && tableStayActive(PChar);
+    return pullcap::boundApplies(f);
+}
 
 auto tooFewExempt(const CCharEntity* PChar, const Pull& pull) -> bool
 {
@@ -2959,7 +2980,7 @@ auto capSpotDry(const CCharEntity* PLeader) -> bool
         return false;
     }
     const auto it = pulls.find(PLeader->id);
-    return it != pulls.end() && it->second.boundDry.dry && it->second.zone == PLeader->getZone();
+    return it != pulls.end() && it->second.boundHere && it->second.boundDry.dry && it->second.zone == PLeader->getZone();
 }
 
 void clearCapDry(const CCharEntity* PLeader)
@@ -3139,6 +3160,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
     {
         return false;
     }
+    // S415 R33: whether the bound on a released window applies to this party here (read by every pullLevels of this pull).
+    pull->boundHere = boundHereNow(PChar, *pull);
 
     // Why it's holding off, said once each until the next pull.
     const auto waitSay = [&](const std::string& key, const std::string& line)
@@ -3280,6 +3303,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     ShowInfoFmt("bots: {}'s party composition cap: nothing pullable under it for {} min, pulls up to lv{} ({})", lead, step * 4,
                                 pullcap::maxPullLevel(stepped), step == 1 ? "one level more" : "cap off, bounded at the released window");
                     skipped.healerMob = nullptr;
+                    skipped.boundMob  = nullptr; // S415 R33: the widened window may now allow it
                     PMob              = pickTarget(PChar, *pull, tick);
                 }
                 const auto lv  = pullLevels(PChar, pull, camp);
@@ -3330,42 +3354,60 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     ShowInfoFmt("bots: {}'s party short ({} here, avg {}): nothing pullable under the cap for 2 min, pulls up to lv{} (was lv{})",
                                 PLead != nullptr ? PLead->getName() : PChar->getName(), lv.present, lv.presentAvg, pullcap::maxPullLevel(notched),
                                 pullcap::maxPullLevel(lv));
-                    PMob = pickTarget(PChar, *pull, tick);
+                    skipped.boundMob = nullptr; // S415 R33: picked again under the new window
+                    PMob             = pickTarget(PChar, *pull, tick);
                 }
                 else if (event == pullcap::StallEvent::Lift)
                 {
-                    // S415 R32: the lifted window is bounded (pullcap::releaseBoundOver), not the full camp band.
+                    // S415 R32: the lifted window is bounded (pullcap::releaseBoundOver) where the bound applies (R33).
                     ShowInfoFmt("bots: {} lifts the short-party cap: nothing pullable under it for 4 min ({} here, pulls up to lv{})", PChar->getName(),
                                 lv.present, pullcap::maxPullLevel(pullLevels(PChar, pull, camp)));
-                    PMob = pickTarget(PChar, *pull, tick);
+                    skipped.boundMob = nullptr; // S415 R33
+                    PMob             = pickTarget(PChar, *pull, tick);
                 }
                 // S415 R24 (PARTY_LOCAL_FIRST): the link rule has left nothing pullable for 4 min (short or full party):
                 // it lifts for this party at this camp until the camp moves. Logged once (linkStallStep fires once).
                 if (partyLocalFirstOn() && !tooFewNow && partyready::linkStallStep(pull->linkStall, PMob != nullptr, skipped.linkMob != nullptr, partyLocalMs(tick)))
                 {
                     ShowInfoFmt("bots: {} lifts the linking-pack rule: nothing pullable for 4 min ({} here)", PChar->getName(), lv.present);
-                    PMob = pickTarget(PChar, *pull, tick);
+                    skipped.boundMob = nullptr; // S415 R33
+                    PMob             = pickTarget(PChar, *pull, tick);
                 }
             }
             // S415 R32 (PARTY_LOCAL_FIRST): the released window is bounded (pullcap::releaseBoundOver). The nearest mob only
             // the bound refused, once per pull; after a lift (short cap lifted, or the composition escape at step 2) with
             // only such prey for kBoundDryMs, the spot is dry: watchCampLevel moves the party (capSpotDry).
+            // S415 R33: only where the bound applies (Pull::boundHere); skipped with the switch off. The levels are read only
+            // for a line (no extra pullLevels per tick); a dry mark held 5 min with no move ends the bound (log once).
+            if (partyLocalFirstOn())
             {
-                const auto lv    = pullLevels(PChar, pull, camp);
                 const auto* PLead = leaderOfParty(PChar);
                 const auto  lead  = PLead != nullptr ? PLead->getName() : PChar->getName();
                 if (skipped.boundMob != nullptr && !pull->boundSkipSaid)
                 {
                     pull->boundSkipSaid = true;
+                    const auto lv       = pullLevels(PChar, pull, camp);
                     ShowInfoFmt("bots: {} skips {} lv{}: bounded after the lift ({} here, avg {}, pulls up to lv{})", PChar->getName(),
                                 skipped.boundMob->getName(), static_cast<int>(skipped.boundMob->GetMLevel()), lv.present, lv.presentAvg,
                                 pullcap::maxPullLevel(lv));
                 }
-                const bool liftedNow = partyLocalFirstOn() && !tooFewNow && (pullcap::shortLifted(pull->shortStall) || pull->compStall.step >= 2);
-                if (pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr, skipped.boundMob != nullptr, partyLocalMs(tick)))
+                const bool liftedNow = pull->boundHere && !tooFewNow && (pullcap::shortLifted(pull->shortStall) || pull->compStall.step >= 2);
+                const auto nowMs     = partyLocalMs(tick);
+                if (pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr, skipped.boundMob != nullptr, nowMs))
                 {
+                    const auto lv = pullLevels(PChar, pull, camp);
                     ShowInfoFmt("bots: {}'s party: nothing pullable up to lv{} after the lift ({} here, avg {}; only prey above it), the spot is dry",
                                 lead, pullcap::maxPullLevel(lv), lv.present, lv.presentAvg);
+                }
+                if (pullcap::boundGiveUpStep(pull->boundDry, nowMs))
+                {
+                    const auto lv = pullLevels(PChar, pull, camp);
+                    ShowInfoFmt("bots: {}'s party: the spot stayed dry for 5 min with no move, the bound is off (pulls up to lv{}, {} here, avg {})", lead,
+                                pullcap::maxPullLevel(lv), lv.present, lv.presentAvg);
+                    if (PMob == nullptr)
+                    {
+                        PMob = pickTarget(PChar, *pull, tick);
+                    }
                 }
             }
             if (PMob == nullptr && pull->force)

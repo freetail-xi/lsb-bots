@@ -661,6 +661,56 @@ auto main() -> int
         check(all.empty(), "R32 spots: every spot tried: nothing left (the camp is outgrown)");
     }
 
+    // ---- S415 R33: where the bound applies, its give-up, and the rows left bound-dry ----
+    {
+        BoundFacts f;
+        f.on        = true;
+        f.tableStay = true;
+        check(boundApplies(f), "R33 bound: bot-only party on a table-camp stay: bounded");
+        f.farm = true;
+        check(!boundApplies(f), "R33 bound: farm row: not bounded (item 1)");
+        f.farm      = false;
+        f.tableStay = false;
+        check(!boundApplies(f), "R33 bound: no TableStay / CAMP_TABLE off: not bounded");
+        f.tableStay = true;
+        f.ordered   = true;
+        check(!boundApplies(f), "R33 bound: set_camp camp: not bounded");
+        f.ordered    = false;
+        f.realPlayer = true;
+        check(!boundApplies(f), "R33 bound: a real player in the party: not bounded (item 4)");
+        f.realPlayer = false;
+        f.on         = false;
+        check(!boundApplies(f), "R33 bound: switch off: not bounded");
+        // Item 1's farm party: 3 here avg 72, lifted. Not bounded (released=false): the pre-R32 lifted window opens past lv74.
+        const auto farmLv = maxPullLevel(pullLevels(72, 3, 72, true, 3, 72, true, true, std::nullopt, false, true));
+        check(farmLv > 74 && farmLv <= 77, "R33 bound: a farm party's lift opens the old window (past avg+2, within the band)");
+        check(maxPullLevel(pullLevels(72, 3, 72, true, 3, 72, true, true, std::nullopt, true, true)) == 74, "R33 bound: at a table camp: avg+2");
+
+        const std::int64_t t0 = 80 * kMin;
+        BoundDry d;
+        (void)boundDryStep(d, true, false, true, t0);
+        check(boundDryStep(d, true, false, false, t0 + kBoundDryMs) && d.dry && d.drySince == t0 + kBoundDryMs, "R33 give-up: dry mark stamped");
+        check(!boundGiveUpStep(d, t0 + kBoundDryMs + kBoundGiveUpMs - 1) && d.dry, "R33 give-up: under 5 min dry: held");
+        check(boundGiveUpStep(d, t0 + kBoundDryMs + kBoundGiveUpMs) && d.gaveUp && !d.dry, "R33 give-up: 5 min dry, no move: the bound goes (item 2)");
+        check(!boundGiveUpStep(d, t0 + kBoundDryMs + 2 * kBoundGiveUpMs), "R33 give-up: said once");
+        check(!boundDryStep(d, true, true, false, t0 + 20 * kMin) && d.gaveUp, "R33 give-up: a pull under the old window keeps it off (no dry/give-up loop)");
+        check(!boundDryStep(d, true, false, true, t0 + 30 * kMin) && d.gaveUp && !d.dry, "R33 give-up: no new dry mark while given up");
+        check(!boundDryStep(d, false, false, false, t0 + 31 * kMin) && !d.gaveUp, "R33 give-up: the lift ending brings the bound back");
+        BoundDry n;
+        check(!boundGiveUpStep(n, t0 + 60 * kMin), "R33 give-up: never dry: nothing");
+
+        DryRows rows;
+        const std::int64_t r0 = 90 * kMin;
+        noteDryRow(rows, 7, 3, r0); // A left dry
+        check(dryRowLeft(rows, 7, 3, r0 + kMin) == kDryRowMs - kMin, "R33 rows: A left bound-dry is avoided (no A <-> B ping-pong, item 3)");
+        check(dryRowLeft(rows, 7, 4, r0 + kMin) == 0, "R33 rows: another row is not");
+        check(dryRowLeft(rows, 8, 3, r0 + kMin) == 0, "R33 rows: another leader's party is not");
+        noteDryRow(rows, 7, 4, r0 + 5 * kMin); // B left dry too
+        check(dryRowLeft(rows, 7, 3, r0 + 6 * kMin) > 0 && dryRowLeft(rows, 7, 4, r0 + 6 * kMin) > 0, "R33 rows: A and B both out: no loop");
+        check(dryRowLeft(rows, 7, 3, r0 + kDryRowMs) == 0 && dryRowLeft(rows, 7, 4, r0 + kDryRowMs) > 0, "R33 rows: A expires after 30 min");
+        check(dryRowLeft(rows, 7, 4, r0 + 5 * kMin + kDryRowMs) == 0 && rows.empty(), "R33 rows: all expired: pruned");
+    }
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

@@ -725,22 +725,27 @@ auto freeRoom(CCharEntity* PChar) -> int
 
 } // namespace
 
+auto coreShopTrip(const Bot& bot) -> bool;
+
+// S415 R33: set while startCorePartyTrip begins its trip (the first-spell errand), so beginTrip lets it start (item 6).
+static bool coreErrandBegin = false;
+
 // S415 R32 (PARTY_LOCAL_FIRST): see bots.h. A member's trip ends on joining (onShopTrip, notePlayerFollow); this is the
 // leader's: recruiting, leading a party, its party heading out.
-auto leadHoldsShop(const Bot& bot, const CCharEntity* PChar, const xi::ZoneId vendorZone, const timer::time_point begun) -> bool
+auto leadHoldsShop(const Bot& bot, const CCharEntity* PChar, const xi::ZoneId vendorZone, const timer::time_point begun, const bool errand) -> bool
 {
     if (!partyLocalFirstOn() || PChar == nullptr || PChar->loc.zone == nullptr)
     {
         return false;
     }
     const bool leadsParty = PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && PChar->PParty->members.size() >= 2;
-    const auto* rec       = recruitByLeader(PChar->id);
-    if (rec == nullptr && leadsParty)
-    {
-        rec = recruitFor(PChar);
-    }
+    // S415 R33 (7): recruitFor checks the row is still this character's (attached): a former leader whose row formParties
+    // has not moved yet is not leading. A row reached through the party counts only for its leader.
+    const auto* found = recruitFor(PChar);
+    const auto* rec   = found != nullptr && (leadsParty || (PChar->PParty == nullptr && found->leaderId == PChar->id)) ? found : nullptr;
     idleparty::LeadShopFacts f;
     f.on         = true;
+    f.errand     = errand;
     f.leads      = leadsParty || rec != nullptr;
     f.tripBefore = rec != nullptr && begun != timer::time_point{} && begun < rec->since;
     f.campOrOut  = (rec != nullptr && (rec->campAvg > 0 || rec->atCamp)) || bot.headingOut || bot.returnUntil != timer::time_point{};
@@ -750,7 +755,8 @@ auto leadHoldsShop(const Bot& bot, const CCharEntity* PChar, const xi::ZoneId ve
 
 void dropLeadShop(Bot& bot, const CCharEntity* PChar)
 {
-    if (bot.shop && leadHoldsShop(bot, PChar, bot.shop->zone, bot.shop->begun))
+    // S415 R33 (6): the first-spell errand (partyErrand, or a core trip before it is stamped) is never dropped.
+    if (bot.shop && leadHoldsShop(bot, PChar, bot.shop->zone, bot.shop->begun, bot.shop->partyErrand || coreShopTrip(bot)))
     {
         noteShopStop(bot, "leads a party");
     }
@@ -763,7 +769,7 @@ void beginTrip(Bot& bot, CCharEntity* PChar, const uint16 vendorIndex, const boo
 {
     const auto& vendor = shops::kVendors[vendorIndex];
     // S415 R32: no new trip that a leader would drop at once (the callers see no bot.shop: no trip).
-    if (leadHoldsShop(bot, PChar, static_cast<xi::ZoneId>(vendor.zone), tick))
+    if (leadHoldsShop(bot, PChar, static_cast<xi::ZoneId>(vendor.zone), tick, coreErrandBegin))
     {
         return;
     }
@@ -4043,6 +4049,14 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     const bool fundBuy   = bot.coreFundItem == core.item && bot.coreFund != 0 && core.price <= bot.coreFund;
     const auto cap       = (poorPurse || fundBuy) ? gilAboveFloor(PChar) : earlySpend(PChar);
     const bool canPay    = cap > 0 && core.price <= cap;
+    // S415 R33 (6): a leading mage's first scroll is not refused by leadHoldsShop (beginTrip reads this while it is set).
+    struct ErrandBegin
+    {
+        ErrandBegin() { coreErrandBegin = true; }
+        ~ErrandBegin() { coreErrandBegin = false; }
+        ErrandBegin(const ErrandBegin&)            = delete;
+        ErrandBegin& operator=(const ErrandBegin&) = delete;
+    } errandBegin;
     if (canPay)
     {
         const std::vector<ShopBuy> wants{ ShopBuy{ core.item, 1 } };
@@ -5338,6 +5352,11 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     beginTrip(bot, PChar, static_cast<uint16>(best), true, tick);
     if (!bot.shop)
     {
+        // S415 R33 (5): a leader's trip refused (leadHoldsShop). Back off as a "not worth it" scan does, so the bag scan and
+        // the vendor loop do not run again every tick; a changed bag (fingerprint) or the rescan looks again.
+        bot.shopSellAfter = tick + kSellWait;
+        bot.shopSellSeen  = sellFingerprint(bot, PChar, room);
+        bot.shopSellScan  = tick;
         return false;
     }
     if (holdCrossSell && bot.shop->zone != PChar->getZone())

@@ -392,6 +392,10 @@ struct BoundDry
 {
     std::int64_t since{}; // ms the bound first left nothing pullable after the lift (0: not running)
     bool         dry{};   // the spot is dry (until something is pullable, the lift ends, or the camp moves)
+    // S415 R33: the dry mark held kBoundGiveUpMs with no move (no other spot, no camp pin, a head-out that went nowhere):
+    // the bound is off (the pre-R32 lifted window) until the lift ends or the camp moves (moveCamp / setCamp, clearCapDry).
+    std::int64_t drySince{}; // ms the spot went dry
+    bool         gaveUp{};
 };
 
 // lifted: the short cap is lifted or the composition escape is at step 2. Returns true once, when the spot goes dry.
@@ -400,6 +404,10 @@ inline auto boundDryStep(BoundDry& s, const bool lifted, const bool pullable, co
     if (!lifted)
     {
         s = BoundDry{};
+        return false;
+    }
+    if (s.gaveUp) // R33: the bound is off until the lift ends or the camp moves (a pull does not bring it back)
+    {
         return false;
     }
     if (pullable)
@@ -420,8 +428,72 @@ inline auto boundDryStep(BoundDry& s, const bool lifted, const bool pullable, co
     {
         return false;
     }
-    s.dry = true;
+    s.dry      = true;
+    s.drySince = now;
     return true;
+}
+
+// ---- S415 R33 (PARTY_LOCAL_FIRST): where the bound applies, and its give-up ----
+// R32's bound stranded parties nothing moves on a dry mark (a farm row, a non-table camp, CAMP_TABLE off, a set_camp
+// order, a party with a real player): the bound applies only to a bot-only party on an active table-camp stay
+// (CAMP_TABLE on, not a farm row, not an ordered camp). Everywhere else a release opens the pre-R32 window (camp band).
+struct BoundFacts
+{
+    bool on{};         // PARTY_LOCAL_FIRST
+    bool tableStay{};  // CAMP_TABLE on and the party has an active TableStay
+    bool farm{};       // the recruit row is a farm row (or the leader's endgame farm)
+    bool ordered{};    // a set_camp camp
+    bool realPlayer{}; // a real player in the party, or the leader bot is with a player
+};
+
+inline auto boundApplies(const BoundFacts& f) -> bool
+{
+    return f.on && f.tableStay && !f.farm && !f.ordered && !f.realPlayer;
+}
+
+// Even at a table camp: a dry mark that held kBoundGiveUpMs (5 min) means no spot or camp move happened (no pin, a
+// head-out that went nowhere). The bound goes (s.gaveUp, the dry mark ends) and the lifted window applies. True once.
+inline constexpr std::int64_t kBoundGiveUpMs = 5 * 60 * 1000;
+
+inline auto boundGiveUpStep(BoundDry& s, const std::int64_t now) -> bool
+{
+    if (!s.dry || s.gaveUp || now - s.drySince < kBoundGiveUpMs)
+    {
+        return false;
+    }
+    s.gaveUp = true;
+    s.dry    = false;
+    return true;
+}
+
+// ---- S415 R33 (PARTY_LOCAL_FIRST): camp rows a party left bound-dry ----
+// A new TableStay starts leftDry empty, so A (dry) -> B (dry) -> A looped. The rows a party left as bound-dry are kept
+// per party leader for kDryRowMs (as campUnsafeFor keeps a wipe); CampAvoid / pickTableCamp leave them out.
+inline constexpr std::int64_t kDryRowMs = 30 * 60 * 1000;
+
+using DryRows = std::map<std::uint32_t, std::map<std::uint16_t, std::int64_t>>; // leader -> camp row -> until (ms)
+
+inline void noteDryRow(DryRows& rows, const std::uint32_t leader, const std::uint16_t row, const std::int64_t now)
+{
+    rows[leader][row] = now + kDryRowMs;
+}
+
+// ms left on the row's mark for this leader (0: none). Expired marks are dropped.
+inline auto dryRowLeft(DryRows& rows, const std::uint32_t leader, const std::uint16_t row, const std::int64_t now) -> std::int64_t
+{
+    const auto it = rows.find(leader);
+    if (it == rows.end())
+    {
+        return 0;
+    }
+    std::erase_if(it->second, [&](const auto& kv) { return kv.second <= now; });
+    if (it->second.empty())
+    {
+        rows.erase(it);
+        return 0;
+    }
+    const auto at = it->second.find(row);
+    return at != it->second.end() ? at->second - now : 0;
 }
 
 // The row's spots a bound-dry move may pick: the spots this stay already left dry are out (R21 moved between two dry

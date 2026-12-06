@@ -4376,6 +4376,14 @@ constexpr int    kRemoteHopWeight = 40; // zone-line hops, added to the level-fi
 // (recruitRoadBlocked: only penalised lines; S415 R29: North Gustaberg judged on the leader's level, as the planner splits
 // it). A head-out that finds
 // nothing with reach on asks again with it off (the failure memory stays).
+// S415 R33 (PARTY_LOCAL_FIRST): camp rows each party leader left bound-dry (pullcap::DryRows, 30 min).
+pullcap::DryRows boundDryRows;
+
+auto tickMs(const timer::time_point tick) -> std::int64_t
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(tick.time_since_epoch()).count();
+}
+
 struct CampAvoid
 {
     const CCharEntity*             leader{};
@@ -4422,6 +4430,12 @@ struct CampAvoid
         }
         return false;
     }
+
+    // S415 R33: a camp row this party left bound-dry within 30 min (no A -> B -> A between two dry camps).
+    auto avoidsRow(const uint16 row) const -> bool
+    {
+        return partyLocalFirstOn() && leader != nullptr && pullcap::dryRowLeft(boundDryRows, leader->id, row, tickMs(tick)) > 0;
+    }
 };
 
 struct TablePin
@@ -4460,6 +4474,23 @@ struct TableStay
 };
 
 std::map<uint32, TableStay> tableStays;
+
+auto campTableOn() -> bool;
+
+auto stayActiveFor(const CCharEntity* PChar) -> bool
+{
+    if (!campTableOn() || PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    const auto key = campKeyForParty(PChar->PParty->GetPartyID());
+    if (key == 0)
+    {
+        return false;
+    }
+    const auto stay = tableStays.find(key);
+    return stay != tableStays.end() && stay->second.active;
+}
 
 auto deadCampStay(const CCharEntity* PChar) -> bool
 {
@@ -5894,7 +5925,7 @@ auto pickTableCamp(CCharEntity* PLeader, const int level, const uint16 exceptInd
         }
         const auto& row = camps::kCamps[index];
         if (!campRowSeen(row) || level < static_cast<int>(row.lo) || level > static_cast<int>(row.hi) || afterEra(row.zone) || !partyCampZone(row.zone) ||
-            !zoneLocal(row.zone, managed) || (avoid != nullptr && avoid->avoids(static_cast<xi::ZoneId>(row.zone))))
+            !zoneLocal(row.zone, managed) || (avoid != nullptr && (avoid->avoidsRow(index) || avoid->avoids(static_cast<xi::ZoneId>(row.zone)))))
         {
             continue;
         }
@@ -6140,6 +6171,11 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             // S415 R32 (PARTY_LOCAL_FIRST): after a lift the bounded window has found only prey above it (capSpotDry):
             // the spot counts as dry now, though it has prey the bound refuses (the puller already waited the stall out).
             const bool capDry = capSpotDry(PChar);
+            bool       dryOut = false; // S415 R33: the camp is outgrown because of the dry mark (not by level, not a thin camp)
+            if (!capDry)
+            {
+                stay->capDrySaid = false;
+            }
             // A built spot that has been empty for a few minutes tries another spot of the same row
             // before the party gives the zone up. No spots at all keeps the old "fewer than two mobs" leave.
             if (!stay->outgrown && stay->spotId != 0)
@@ -6196,6 +6232,7 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
                         else
                         {
                             stay->outgrown = true;
+                            dryOut         = capDry;
                         }
                     }
                 }
@@ -6206,17 +6243,19 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             }
             else if (!stay->outgrown)
             {
-                stay->outgrown = stay->seen.size() < 2 || capDry;
+                const bool thin = stay->seen.size() < 2;
+                stay->outgrown  = thin || capDry;
+                dryOut          = !thin && capDry;
             }
-            if (capDry && stay->outgrown && !stay->capDrySaid)
+            if (dryOut)
             {
-                stay->capDrySaid = true;
                 if (stay->spotId != 0)
                 {
                     stay->leftDry.insert(stay->spotId);
                 }
-                ShowInfoFmt("bots: {}'s party: only prey above the bounded window at this camp ({} spot(s) left dry), looks for another camp",
-                            PChar->getName(), stay->leftDry.size());
+                // S415 R33: this row is left out of this party's camp picks for 30 min (CampAvoid::avoidsRow), so the next
+                // camp's own dry mark does not send it back here.
+                pullcap::noteDryRow(boundDryRows, PChar->id, stay->index, tickMs(tick));
             }
             if (!stay->outgrown)
             {
@@ -6232,6 +6271,14 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
                 // behind a briefly penalised line; if it left every next-band camp out, pick again without it (failed-walk
                 // and wipe zones stay out), or the outgrown party never moves on.
                 stay->pin = campreach::pickWithReachFallback(avoid, [&]() { return pickTableCamp(PChar, level, stay->index, &avoid); });
+            }
+            // S415 R33: said only when the dry mark outgrew the camp and another camp was found (no pin: the bound gives up
+            // after 5 min in pull()).
+            if (dryOut && stay->pin && !stay->capDrySaid)
+            {
+                stay->capDrySaid = true;
+                ShowInfoFmt("bots: {}'s party: only prey above the bounded window at this camp ({} spot(s) left dry), moves on to {}", PChar->getName(),
+                            stay->leftDry.size(), campZoneText(PChar, stay->pin->place.zone));
             }
         }
     }
@@ -12945,6 +12992,12 @@ void forgetPreyState(const uint32 charId)
 }
 
 // The party-id map lives with the stays. This is the name other files call.
+// S415 R33: bots.h. CAMP_TABLE on and this party has an active TableStay.
+auto tableStayActive(const CCharEntity* PChar) -> bool
+{
+    return stayActiveFor(PChar);
+}
+
 auto campKeyForParty(const uint32 partyId) -> uint32
 {
     if (partyId == 0)

@@ -4041,7 +4041,8 @@ void noteShopStop(Bot& bot, const char* why);
 // before the lead, or while its party holds a camp / heads out / walks back, or to a vendor in another zone
 // (bot_idle_party.h leadDropsShop). leadHoldsShop: that rule for a trip to vendorZone begun at `begun` (beginTrip refuses
 // a new one); dropLeadShop: ends the trip it holds ("stops shopping: leads a party"). False / nothing with the switch off.
-auto leadHoldsShop(const Bot& bot, const CCharEntity* PChar, xi::ZoneId vendorZone, timer::time_point begun) -> bool;
+// S415 R33: errand: the first-spell party errand (startCorePartyTrip, partyErrand): never held. The row is recruitFor's.
+auto leadHoldsShop(const Bot& bot, const CCharEntity* PChar, xi::ZoneId vendorZone, timer::time_point begun, bool errand = false) -> bool;
 void dropLeadShop(Bot& bot, const CCharEntity* PChar);
 void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the menu and drop the walk
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
@@ -4249,6 +4250,8 @@ auto partyRestAsked(const CCharEntity* PChar) -> bool;
 // it has not left dry this stay, or another camp). clearCapDry starts it over (after the move).
 auto capSpotDry(const CCharEntity* PLeader) -> bool;
 void clearCapDry(const CCharEntity* PLeader);
+// S415 R33: CAMP_TABLE on and this party (any member) has an active TableStay (bot_ai.cpp): where the bound applies.
+auto tableStayActive(const CCharEntity* PChar) -> bool;
 // S415 R21: the mark is the asking party's own only (its leader's row, and the marks its own bots carry).
 // S415 R22: a carried mark counts only when the leader it was set under leads this party or is still a member.
 auto campUnsafeFor(const CCharEntity* PLeader, xi::ZoneId zone, int level, timer::time_point tick) -> std::int64_t;

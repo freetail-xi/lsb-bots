@@ -241,11 +241,12 @@ struct LeadShopFacts
     bool tripBefore{};  // the trip began before the recruit row
     bool campOrOut{};   // the party holds a camp (recruit campAvg / atCamp), heads out, or walks back
     bool otherZone{};   // the vendor is not in the leader's zone
+    bool errand{};      // S415 R33: the first-spell party errand (a healer's first Cure): never dropped or refused
 };
 
 inline auto leadDropsShop(const LeadShopFacts& f) -> bool
 {
-    return f.on && f.leads && (f.tripBefore || f.campOrOut || f.otherZone);
+    return f.on && f.leads && !f.errand && (f.tripBefore || f.campOrOut || f.otherZone);
 }
 
 } // namespace bots::idleparty

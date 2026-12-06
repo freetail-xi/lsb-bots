@@ -151,6 +151,14 @@ int main()
         f.leads = true;
         f.on    = false;
         check(!leadDropsShop(f), "R32 shop: switch off: kept");
+        f.on        = true;
+        f.campOrOut = true;
+        f.errand    = true;
+        check(!leadDropsShop(f), "R33 shop: the first-spell errand at camp, other zone: kept (item 6)");
+        f.tripBefore = true;
+        check(!leadDropsShop(f), "R33 shop: the first-spell errand begun before the row: kept");
+        f.errand = false;
+        check(leadDropsShop(f), "R33 shop: not an errand: dropped as before");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
