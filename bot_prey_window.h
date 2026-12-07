@@ -430,6 +430,7 @@ inline void freezeClocks(pullcap::ShortStall& sh, pullcap::CompStall& comp, part
     if (!dry.dry)
     {
         dry.since = 0;
+        dry.aggro = false;
     }
 }
 
@@ -468,6 +469,34 @@ inline auto familyDrySkips(const bool familyDry, const bool familySkipped, const
 inline auto familyDryRuns(const bool boundHere, const bool force, const bool pullable, const bool familySkipped, const bool familyMarks) -> bool
 {
     return boundHere && !force && !pullable && (familySkipped || familyMarks);
+}
+
+// ---- S415 R49c: aggressive-neighbour refusal with PULL_CLOCK_V2 off ----
+// Same standing check as familyOnly: while an aggressive mob above the pull cap is what emptied the window (or has
+// latched the aggro dry clock on a bound table camp), freeze short/comp/link stalls so no lift widens into the aggressor.
+inline auto aggroOnly(const bool pullable, const bool aggroSkipped, const bool aggroLatched) -> bool
+{
+    return !pullable && (aggroSkipped || aggroLatched);
+}
+
+// Keep the aggro dry clock (and an earned dry mark) latched across transient ticks with nothing pullable (e.g. guarded
+// target killed or roamed out of pull radius), until a pullable target appears or the camp/hold resets BoundDry.
+inline auto aggroDryRuns(bool& latched, const bool boundHere, const bool force, const bool held, const bool pullable, const bool aggroSkipped) -> bool
+{
+    if (!boundHere || force || pullable)
+    {
+        latched = false;
+        return false;
+    }
+    if (held)
+    {
+        return false;
+    }
+    if (aggroSkipped)
+    {
+        latched = true;
+    }
+    return latched;
 }
 
 // ---- S415 R36c: the capped pass's barred hard target ----

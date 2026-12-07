@@ -5578,6 +5578,21 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level, CampAvoid* avoid = n
             }
             return *best;
         }
+        // S415 R49c (PARTY_LOCAL_FIRST): filter stuck spots on outside-zone picks too (fall back to all only if all stuck).
+        if (partyLocalFirstOn())
+        {
+            std::vector<std::pair<float, float>> xz;
+            xz.reserve(spots.size());
+            for (const auto& camp : spots)
+            {
+                xz.emplace_back(camp.pos.x, camp.pos.z);
+            }
+            if (const auto openIdx = campreach::openSpotIndices(stuckSpots, PLeader->id, static_cast<uint16>(zone), xz, partyLocalMs(timer::now()));
+                !openIdx.empty())
+            {
+                return spots[openIdx[xirand::GetRandomNumber<std::size_t>(openIdx.size())]];
+            }
+        }
         return spots[xirand::GetRandomNumber<std::size_t>(spots.size())];
     };
 
@@ -5644,11 +5659,14 @@ void retargetStuckCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tic
     const auto zone  = bot.returnCamp->zone;
     const auto from  = bot.returnCamp->pos;
     const auto nowMs = partyLocalMs(tick);
-    if (stuckSpots.near(PChar->id, static_cast<uint16>(zone), from.x, from.z, nowMs))
+    if (stuckSpots.isNoneAt(PChar->id, static_cast<uint16>(zone), from.x, from.z, nowMs))
     {
-        return; // already given up on here, and no other point was left: stand as before (the head-out's end re-picks)
+        return; // already given up on this stand with no other point left: stand as before (the head-out's end re-picks)
     }
-    stuckSpots.note(PChar->id, static_cast<uint16>(zone), from.x, from.z, nowMs);
+    if (!stuckSpots.near(PChar->id, static_cast<uint16>(zone), from.x, from.z, nowMs))
+    {
+        stuckSpots.note(PChar->id, static_cast<uint16>(zone), from.x, from.z, nowMs);
+    }
     const int  ask   = static_cast<int>(levelCap());
     const auto level = static_cast<uint8>(std::clamp(averageLevel(PChar), 1, ask > 0 ? ask : 1));
     std::vector<Place>                   spots;
@@ -5664,10 +5682,12 @@ void retargetStuckCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tic
     const int at = campreach::nextOpenSpot(stuckSpots, PChar->id, static_cast<uint16>(zone), xz, PChar->loc.p.x, PChar->loc.p.z, nowMs);
     if (at < 0)
     {
+        stuckSpots.noteNone(PChar->id, static_cast<uint16>(zone), from.x, from.z, nowMs);
         ShowInfoFmt("bots: {} can't reach the camp point {:.0f},{:.0f} in {}: no other camp point there", PChar->getName(), from.x, from.z,
                     campZoneText(PChar, zone));
         return;
     }
+    stuckSpots.clearNone(PChar->id);
     const auto& next = spots[static_cast<std::size_t>(at)];
     bot.returnCamp->pos = next.pos;
     if (auto own = outings.find(PChar->id); own != outings.end() && own->second.place.zone == zone)
@@ -23503,21 +23523,30 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             else if (auto* PLead = PChar->PParty->GetLeader(); PLead != nullptr)
             {
-                // S415 R49b: Adopt the leader's recorded extension; Defer the member's own run-out (in or 1 line from the camp
-                // zone) while the leader's walk still has the shared deadline (it decides on its own think, maybe later this
-                // tick); else as before.
-                const auto lead     = outings.find(PLead->id);
-                const auto leg      = lastLegs.find(PLead->id);
-                const bool leadWalk = lead != outings.end() && lead->second.place.zone == bot.returnCamp->zone;
-                const auto ownMs    = partyLocalMs(bot.returnUntil);
-                const int  hops     = tick < bot.returnUntil                        ? -1
-                                      : PChar->getZone() == bot.returnCamp->zone ? 0
-                                                                                  : recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar));
-                const auto step     = campreach::memberLastLeg(hops, leadWalk, leadWalk ? partyLocalMs(lead->second.until) : 0,
-                                                               leg != lastLegs.end() ? leg->second.extendedTo : 0, ownMs, partyLocalMs(tick));
+                // S415 R49b/R49c: Adopt the leader's recorded extension (from outings, or campWalks when the leader already
+                // arrived before this member thought); Defer while the leader still holds the shared deadline (leader's
+                // hops decide, not the member's); else as before.
+                const auto        lead     = outings.find(PLead->id);
+                const auto        leg      = lastLegs.find(PLead->id);
+                const bool        leadWalk = lead != outings.end() && lead->second.place.zone == bot.returnCamp->zone;
+                timer::time_point walkUntil{};
+                if (leadWalk)
+                {
+                    walkUntil = lead->second.until;
+                }
+                else if (const auto key = campKeyForParty(PChar->PParty->GetPartyID()); key != 0)
+                {
+                    if (const auto cw = campWalks.find(key); cw != campWalks.end() && cw->second.place.zone == bot.returnCamp->zone)
+                    {
+                        walkUntil = cw->second.until;
+                    }
+                }
+                const auto ownMs  = partyLocalMs(bot.returnUntil);
+                const auto walkMs = walkUntil != timer::time_point{} ? partyLocalMs(walkUntil) : 0;
+                const auto step   = campreach::memberLastLeg(leadWalk, walkMs, leg != lastLegs.end() ? leg->second.extendedTo : 0, ownMs, partyLocalMs(tick));
                 if (step == campreach::MemberLeg::Adopt)
                 {
-                    bot.returnUntil = lead->second.until;
+                    bot.returnUntil = walkUntil;
                     if (auto own = outings.find(PChar->id); own != outings.end())
                     {
                         own->second.until = bot.returnUntil;

@@ -4000,6 +4000,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                                     preywin::familyOnly(PMob != nullptr, skipped.familyMob != nullptr, skipped.familyMarks);
             const bool familyDry  = partyLocalFirstOn() &&
                                    preywin::familyDryRuns(pull->boundHere, pull->force, PMob != nullptr, skipped.familyMob != nullptr, skipped.familyMarks);
+            // S415 R49c (PARTY_LOCAL_FIRST, V2 off): aggressive-neighbour refusal freezes short/comp/link stalls like
+            // familyOnly so no lift widens the window into the aggressor above the cap.
+            const bool aggroOnly = partyLocalFirstOn() && !pull->force &&
+                                   preywin::aggroOnly(PMob != nullptr, skipped.aggroMob != nullptr, pull->boundDry.aggro);
             if (v2)
             {
                 // S415 R37: nothing to reset or freeze (no stall steps with the switch on).
@@ -4014,11 +4018,11 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             {
                 preywin::freezeClocks(pull->shortStall, pull->compStall, pull->linkStall, pull->boundDry);
             }
-            else if (belowHold || familyOnly)
+            else if (belowHold || familyOnly || aggroOnly)
             {
                 preywin::freezeStalls(pull->shortStall, pull->compStall, pull->linkStall);
             }
-            const bool stallsHeld = tooFewNow || familyOnly;
+            const bool stallsHeld = tooFewNow || familyOnly || aggroOnly;
             // S415 R35b: the levels after this look's escapes: set by the composition block, updated by the short cap's
             // step-up / lift below, reused by the short stall and the dry clock (one pullLevels per look when nothing fires).
             pullcap::PullLevels lvLook;
@@ -4237,9 +4241,13 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // no step, a dry mark already set is kept).
                 // S415 R36b: or marked-family prey is all that is in the window (familyDry; runs while held too).
                 // S415 R36c: or the capped pass's hard target is barred (capBarred: not pullable, and the skip).
+                // S415 R49c: aggroDry latches across transient ticks with nothing pullable so boundDryStep does not reset
+                // its clock (or wipe an earned dry mark) when the guarded mob briefly roams out or dies.
+                const bool  aggroDry  = preywin::aggroDryRuns(pull->boundDry.aggro, pull->boundHere, pull->force, tooFewNow, PMob != nullptr && !capBarred,
+                                                             skipped.aggroMob != nullptr);
                 const bool  liftedNow = familyDry || (pull->boundHere && capBarred) ||
                                        preywin::dryClockRuns(pull->boundHere, tooFewNow, released, preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped),
-                                                             noLift || skipped.aggroMob != nullptr); // R49b: aggro-refused prey runs it like noLift
+                                                             noLift || aggroDry);
                 const bool  linkStuck = skipped.linkMob != nullptr && noLift;
                 const auto  nowMs     = partyLocalMs(tick);
                 if ((!belowHold || familyDry) &&
@@ -4271,6 +4279,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     if (familyDry)
                     {
                         add("a family unsafe for this party is all that is in the window"); // S415 R36b
+                    }
+                    if (aggroDry)
+                    {
+                        add("an aggressive mob above the cap guards the prey"); // S415 R49c
                     }
                     if (capBarred)
                     {

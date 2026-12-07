@@ -461,6 +461,7 @@ struct BoundDry
     // the bound is off (the pre-R32 lifted window) until the lift ends or the camp moves (moveCamp / setCamp, clearCapDry).
     std::int64_t drySince{}; // ms the spot went dry
     bool         gaveUp{};
+    bool         aggro{}; // S415 R49c: dry clock / dry mark kept across transient ticks after an aggro refusal
 };
 
 // lifted: the short cap is lifted or the composition escape is at step 2. Returns true once, when the spot goes dry.

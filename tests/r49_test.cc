@@ -6,6 +6,8 @@
 #include "bot_camp_reach.h"
 #include "bot_party_local.h"
 #include "bot_party_ready.h"
+#include "bot_prey_window.h"
+#include "bot_pull_cap.h"
 
 #include <cstdint>
 #include <iostream>
@@ -143,7 +145,7 @@ int main()
         check(many.rows[kLeader].size() == campreach::kStuckSpotsMax, "3c: bounded to 8 rows per leader");
     }
 
-    // ---- R49b ----
+    // ---- R49b / R49c ----
     {
         // 1: the member thinks first in the tick both run out; then the leader extends; then the member adopts.
         using campreach::MemberLeg;
@@ -151,9 +153,7 @@ int main()
         const std::int64_t until = 2000 * kMin;
         campreach::LastLeg leg;
         // Tick T (= until): member first. The leader's outing still has the shared deadline.
-        check(memberLastLeg(0, true, until, leg.extendedTo, until, until) == MemberLeg::Defer, "R49b 1: member first at the deadline -> waits for the leader");
-        check(memberLastLeg(1, true, until, leg.extendedTo, until, until) == MemberLeg::Defer, "R49b 1: member 1 line out -> waits too");
-        check(memberLastLeg(2, true, until, leg.extendedTo, until, until) == MemberLeg::AsBefore, "R49b 1: member 2 lines out -> runs out as before");
+        check(memberLastLeg(true, until, leg.extendedTo, until, until) == MemberLeg::Defer, "R49b 1: member first at the deadline -> waits for the leader");
         // The leader thinks: extends (its outing until moves).
         check(campreach::lastLegExtends(leg, until, 0), "R49b 1: then the leader extends");
         const std::int64_t leadUntil = leg.extendedTo;
@@ -162,14 +162,89 @@ int main()
         check(!campreach::expiredOutingKept(true, until, until + campreach::kLegDecideMs + 1), "R49b 1: ... for at most 30 s");
         check(!campreach::expiredOutingKept(false, until, until + 1000), "R49b 1: a leader whose own walk ended: erased as before");
         // Next tick: the member adopts.
-        check(memberLastLeg(0, true, leadUntil, leg.extendedTo, until, until + 500) == MemberLeg::Adopt, "R49b 1: next tick the member adopts the extension");
-        // The leader ended instead (no outing): as before. A leader that never decides: the defer ends after 30 s.
-        check(memberLastLeg(0, false, 0, 0, until, until) == MemberLeg::AsBefore, "R49b 1: the leader ended its walk -> as before");
+        check(memberLastLeg(true, leadUntil, leg.extendedTo, until, until + 500) == MemberLeg::Adopt, "R49b 1: next tick the member adopts the extension");
+        // R49c finding 3: leader extended AND arrived (leadOuting false), campWalks still holds leadUntil -> member still adopts.
+        check(memberLastLeg(false, leadUntil, leg.extendedTo, until, until + 4000) == MemberLeg::Adopt,
+              "R49c 3: leader extended and arrived (campWalks fallback) -> member still adopts");
+        // Leader arrived WITHOUT extending (leadOuting false, walkUntil == until) -> AsBefore (no defer after arrival).
+        check(memberLastLeg(false, until, 0, until, until + 500) == MemberLeg::AsBefore,
+              "R49c 3: leader ended without extending (campWalks unextended) -> as before");
+        // The leader ended instead (no outing, no campWalk): as before. A leader that never decides: the defer ends after 30 s.
+        check(memberLastLeg(false, 0, 0, until, until) == MemberLeg::AsBefore, "R49b 1: the leader ended its walk -> as before");
         campreach::LastLeg none;
-        check(memberLastLeg(0, true, until, none.extendedTo, until, until + campreach::kLegDecideMs + 1) == MemberLeg::AsBefore,
+        check(memberLastLeg(true, until, none.extendedTo, until, until + campreach::kLegDecideMs + 1) == MemberLeg::AsBefore,
               "R49b 1: a leader that never decides -> the member runs out after 30 s");
         // A later deadline that is not a recorded extension (a new head-out) is not adopted.
-        check(memberLastLeg(0, true, until + 5 * kMin, none.extendedTo, until, until + 500) != MemberLeg::Adopt, "R49b 1: an unrecorded later deadline is not adopted");
+        check(memberLastLeg(true, until + 5 * kMin, none.extendedTo, until, until + 500) != MemberLeg::Adopt, "R49b 1: an unrecorded later deadline is not adopted");
+        check(memberLastLeg(false, until + 5 * kMin, none.extendedTo, until, until + 500) != MemberLeg::Adopt,
+              "R49c 3: an unrecorded campWalks deadline is not adopted");
+    }
+    {
+        // R49c finding 1 (PULL_CLOCK_V2 off): aggroOnly freezes stalls; aggroDryRuns latches BoundDry across transient ticks.
+        pullcap::BoundDry dry;
+        const std::int64_t t0 = 4000 * kMin;
+        // Tick 1: Night_Bats lv15 guarded by Star_Bat lv19 -> aggroOnly true, aggroDry latches, boundDry starts.
+        check(preywin::aggroOnly(false, true, dry.aggro), "R49c 1: aggro refusal with nothing pullable freezes stalls");
+        const bool d1 = preywin::aggroDryRuns(dry.aggro, true, false, false, false, true);
+        check(d1 && dry.aggro, "R49c 1: aggroDryRuns latches on a bound table camp");
+        const bool lift1 = preywin::dryClockRuns(true, false, false, false, d1);
+        check(lift1, "R49c 1: latched aggroDry enables dryClockRuns");
+        check(!pullcap::boundDryStep(dry, lift1, false, true, t0, preywin::dryAfterMs()) && dry.since == t0,
+              "R49c 1: boundDryStep starts the dry clock");
+        // Tick 2 (10 s later): guarded mob killed by another party (aggroSkipped false, still nothing pullable).
+        check(preywin::aggroOnly(false, false, dry.aggro), "R49c 1: latched aggro keeps stalls frozen while nothing pullable");
+        const bool d2    = preywin::aggroDryRuns(dry.aggro, true, false, false, false, false);
+        const bool lift2 = preywin::dryClockRuns(true, false, false, false, d2);
+        check(d2 && lift2, "R49c 1: transient tick without aggroSkipped keeps aggroDry latched");
+        check(!pullcap::boundDryStep(dry, lift2, false, false, t0 + 10 * kSec, preywin::dryAfterMs()) && dry.since == t0,
+              "R49c 1: boundDry.since is not wiped by a transient tick");
+        // Tick 3 (6 min later): dry clock fires; Tick 4 (next tick, still no aggroSkipped): dry mark stays alive.
+        check(pullcap::boundDryStep(dry, lift2, false, false, t0 + preywin::dryAfterMs(), preywin::dryAfterMs()) && dry.dry,
+              "R49c 1: dry clock fires after 6 min");
+        const bool d4    = preywin::aggroDryRuns(dry.aggro, true, false, false, false, false);
+        const bool lift4 = preywin::dryClockRuns(true, false, false, false, d4);
+        pullcap::boundDryStep(dry, lift4, false, false, t0 + preywin::dryAfterMs() + kSec, preywin::dryAfterMs());
+        check(dry.dry, "R49c 1: earned dry mark survives transient ticks until watchCampLevel moves the party");
+        // A pullable mob clears the latch and the dry mark.
+        check(!preywin::aggroOnly(true, false, dry.aggro), "R49c 1: pullable mob unfreezes stalls");
+        check(!preywin::aggroDryRuns(dry.aggro, true, false, false, true, false) && !dry.aggro,
+              "R49c 1: pullable mob clears the aggro latch");
+        // Non-table camp (boundHere false): never latches aggroDry, freezes stalls only while actively aggroSkipped.
+        bool nonTableLatch = false;
+        check(!preywin::aggroDryRuns(nonTableLatch, false, false, false, false, true) && !nonTableLatch,
+              "R49c 1: non-table camp never latches aggroDry");
+        // freezeClocks clears aggro latch when not yet dry, keeps it when already dry.
+        pullcap::ShortStall  sh;
+        pullcap::CompStall   comp;
+        partyready::LinkStall lk;
+        pullcap::BoundDry    unDry;
+        unDry.since = t0;
+        unDry.aggro = true;
+        preywin::freezeClocks(sh, comp, lk, unDry);
+        check(unDry.since == 0 && !unDry.aggro, "R49c 1: freezeClocks clears pre-dry aggro latch");
+        pullcap::BoundDry alreadyDry;
+        alreadyDry.dry   = true;
+        alreadyDry.aggro = true;
+        preywin::freezeClocks(sh, comp, lk, alreadyDry);
+        check(alreadyDry.dry && alreadyDry.aggro, "R49c 1: freezeClocks keeps earned dry mark and its aggro latch");
+    }
+    {
+        // R49c finding 2: openSpotIndices filters stuck points on outside-zone picks; noneAt tracks exhaustion separately.
+        campreach::StuckSpots                      stuck;
+        constexpr std::uint32_t                    kLeader = 42;
+        constexpr std::uint16_t                    kZone   = 140;
+        const std::int64_t                         t0      = 5000 * kMin;
+        const std::vector<std::pair<float, float>> spots{ { 51.3f, -51.8f }, { 150.0f, 40.0f }, { -60.0f, 80.0f } };
+        stuck.note(kLeader, kZone, 51.3f, -51.8f, t0);
+        const auto open = campreach::openSpotIndices(stuck, kLeader, kZone, spots, t0 + 10 * kMin);
+        check(open.size() == 2 && open[0] == 1 && open[1] == 2, "R49c 2: openSpotIndices filters stuck spots on outside-zone picks");
+        // Even if the leader revisits a spot near a prior stuck point, isNoneAt is false (not exhausted) so retarget runs.
+        check(!stuck.isNoneAt(kLeader, kZone, 51.3f, -51.8f, t0 + 10 * kMin), "R49c 2: stuck spot with open alternatives is not exhausted");
+        stuck.noteNone(kLeader, kZone, 51.3f, -51.8f, t0 + 10 * kMin);
+        check(stuck.isNoneAt(kLeader, kZone, 51.3f, -51.8f, t0 + 10 * kMin + kSec), "R49c 2: noteNone suppresses retries at the exhausted stand");
+        check(!stuck.isNoneAt(kLeader, kZone, 150.0f, 40.0f, t0 + 10 * kMin + kSec), "R49c 2: another stand is not suppressed by noneAt");
+        stuck.clearNone(kLeader);
+        check(!stuck.isNoneAt(kLeader, kZone, 51.3f, -51.8f, t0 + 10 * kMin + kSec), "R49c 2: clearNone clears exhaustion after a retarget");
     }
     {
         // 2: the landing hold keeps the R48 chain row live past kChainMs.

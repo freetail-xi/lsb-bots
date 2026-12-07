@@ -365,10 +365,11 @@ inline auto lastLegExtends(LastLeg& row, const std::int64_t untilMs, const int h
     return true;
 }
 
-// S415 R49b: a member's run-out against its leader's last leg. The member may think before its leader in the tick both
-// run out: it waits (Defer) while the leader's own walk still has the deadline they share (the leader has not decided:
-// extend or end), at most kLegDecideMs; Adopt once the leader's outing carries that leader's recorded extension; else the
-// run-out stands (AsBefore). joinOuting keeps a leader's expired outing for kLegDecideMs while the leader still holds it.
+// S415 R49b/R49c: a member's run-out against its leader's last leg. The member may think before its leader in the tick
+// both run out: it waits (Defer) while the leader's own walk still has the deadline they share (regardless of the
+// member's own hops, since the leader's hops decide the extension), at most kLegDecideMs; Adopt once the leader's outing
+// (or campWalks after the leader arrived) carries that leader's recorded extension; else the run-out stands (AsBefore).
+// joinOuting keeps a leader's expired outing for kLegDecideMs while the leader still holds it.
 inline constexpr std::int64_t kLegDecideMs = 30 * 1000;
 
 enum class MemberLeg : std::uint8_t
@@ -378,20 +379,16 @@ enum class MemberLeg : std::uint8_t
     Adopt,
 };
 
-// hops: the member's foot lines to the camp zone. leadOuting: the leader's own outing exists (it is still heading out),
-// same camp zone; leadUntilMs: its deadline; leadExtendedTo: that leader's LastLeg::extendedTo. ownUntilMs: the member's.
-inline auto memberLastLeg(const int hops, const bool leadOuting, const std::int64_t leadUntilMs, const std::int64_t leadExtendedTo,
+// leadOuting: the leader's own outing still stands (same camp zone). walkUntilMs: its deadline, or campWalks' deadline
+// after the leader arrived (0 if none); leadExtendedTo: that leader's LastLeg::extendedTo; ownUntilMs: the member's.
+inline auto memberLastLeg(const bool leadOuting, const std::int64_t walkUntilMs, const std::int64_t leadExtendedTo,
                           const std::int64_t ownUntilMs, const std::int64_t nowMs) -> MemberLeg
 {
-    if (!leadOuting)
-    {
-        return MemberLeg::AsBefore;
-    }
-    if (leadUntilMs > ownUntilMs && leadUntilMs == leadExtendedTo && nowMs < leadUntilMs)
+    if (walkUntilMs > ownUntilMs && walkUntilMs == leadExtendedTo && nowMs < walkUntilMs)
     {
         return MemberLeg::Adopt;
     }
-    if (nowMs >= ownUntilMs && hops >= 0 && hops <= 1 && leadUntilMs == ownUntilMs && nowMs - ownUntilMs <= kLegDecideMs)
+    if (leadOuting && nowMs >= ownUntilMs && walkUntilMs == ownUntilMs && nowMs - ownUntilMs <= kLegDecideMs)
     {
         return MemberLeg::Defer;
     }
@@ -422,6 +419,7 @@ struct StuckSpot
 struct StuckSpots
 {
     std::map<std::uint32_t, std::vector<StuckSpot>> rows;
+    std::map<std::uint32_t, StuckSpot>              noneAt; // S415 R49c: last stand with no open alternative (suppresses per-tick retries/logs)
 
     void note(const std::uint32_t leader, const std::uint16_t zone, const float x, const float z, const std::int64_t nowMs)
     {
@@ -456,7 +454,51 @@ struct StuckSpots
         }
         return false;
     }
+
+    void noteNone(const std::uint32_t leader, const std::uint16_t zone, const float x, const float z, const std::int64_t nowMs)
+    {
+        noneAt[leader] = StuckSpot{ zone, x, z, nowMs };
+        if (noneAt.size() > 4096)
+        {
+            std::erase_if(noneAt, [&](const auto& r) { return nowMs - r.second.atMs > kStuckSpotMs; });
+        }
+    }
+
+    void clearNone(const std::uint32_t leader)
+    {
+        noneAt.erase(leader);
+    }
+
+    auto isNoneAt(const std::uint32_t leader, const std::uint16_t zone, const float x, const float z, const std::int64_t nowMs) const -> bool
+    {
+        const auto it = noneAt.find(leader);
+        if (it == noneAt.end())
+        {
+            return false;
+        }
+        const auto& s  = it->second;
+        const float dx = s.x - x;
+        const float dz = s.z - z;
+        return s.zone == zone && nowMs - s.atMs <= kStuckSpotMs && dx * dx + dz * dz <= 4.0f;
+    }
 };
+
+// Indices of candidate (x, z) spots not near a stuck point of this leader in this zone (R49c: outside-zone picks too).
+inline auto openSpotIndices(const StuckSpots& stuck, const std::uint32_t leader, const std::uint16_t zone,
+                            const std::vector<std::pair<float, float>>& spots, const std::int64_t nowMs) -> std::vector<std::size_t>
+{
+    std::vector<std::size_t> open;
+    open.reserve(spots.size());
+    for (std::size_t i = 0; i < spots.size(); ++i)
+    {
+        const auto [x, z] = spots[i];
+        if (!stuck.near(leader, zone, x, z, nowMs))
+        {
+            open.push_back(i);
+        }
+    }
+    return open;
+}
 
 // The nearest candidate (x, z) to (fromX, fromZ) that is not near a stuck point of this leader in this zone. -1: none.
 inline auto nextOpenSpot(const StuckSpots& stuck, const std::uint32_t leader, const std::uint16_t zone, const std::vector<std::pair<float, float>>& spots,
