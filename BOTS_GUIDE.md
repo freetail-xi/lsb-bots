@@ -4,6 +4,8 @@ For the people who run Freetail. The bots are extra characters on the same serve
 
 The list of switches, with these defaults, is `settings/bots.lua.example` in the bots module. The server reads its own `bots.lua`, kept with the other server settings, not inside the module. Copy the example once, edit the copy, and restart the map. Keep that live file private. It can hold a chat key.
 
+New features ship off. A switch that is off leaves the bots exactly as they were before that feature existed, so turn them on one at a time and watch the log after each.
+
 A blank cell under **Fresh start** means `FRESH_START` leaves your value alone. **Forced on** or **forced off** means that master switch wins, whatever you typed.
 
 ## What the bots are
@@ -117,7 +119,7 @@ Chat is optional. Bots still play with `CHAT_ENABLED` false. Personalities live 
 
 ## Parties and camps
 
-Under level 10, bots solo in a starter zone and do not form a bot-only party. That part is `SOLO_BELOW`. From level 10, a bot who wants a party walks to the gathering spot for its level band and invites from there. The first party camp is Valkurm Dunes. The Dunes rule itself has no off switch. It is described with the other always-on behaviour.
+Under level 10, bots solo in a starter zone and do not form a bot-only party. That part is `SOLO_BELOW`. From level 10, a bot who wants a party walks to the gathering spot for its level band and invites from there. The first party camp is Valkurm Dunes. The Dunes rule itself has no off switch. It is described with the other always-on behaviour. How parties form, pull and travel is in the party sections below the switch table.
 
 | Switch | Default | Fresh start | What it does | What a player notices | What it needs |
 | --- | --- | --- | --- | --- | --- |
@@ -136,6 +138,92 @@ Under level 10, bots solo in a starter zone and do not form a bot-only party. Th
 | `BST_SOLO` | false | | A Beastmaster main at 30 or higher, with the job unlocked, does not seek or join a bot party. It charms a tough mob and fights easier ones, and calls a jug when charm is unsafe. A real player's invite is still accepted. | A beastmaster alone with a pet, not standing in a bot party. | The job unlocked. For a pool card that is Beastmaster, the unlock walk is `PLAYER_JOBS` or fresh start, not this switch. |
 
 `BST_SOLO` is combat behaviour. It sits here because what a player sees is "that job does not join the party."
+
+### Party switches
+
+The default column is what the code uses when the key is missing. Freetail rule: a new feature ships off, and the test server turns it on in its own `bots.lua` first. With a switch off, the bots act as they did before that feature existed. `HUNT`, `BOT_PARTIES` and `INVITE_SEEKERS` are the exception to the table above: the example file sets them to true, but the code treats a missing key as false. Keep the lines from the example.
+
+| Switch | Default | Fresh start | What it does | What a player notices | What it needs |
+| --- | --- | --- | --- | --- | --- |
+| `PARTY_LOCAL_FIRST` | false | | The whole party-local rule set described below: local recruiting, healer-first, pull caps by party size and healer, camps picked by con window, death and wipe memory, the landing door rule, chained head-outs, the last leg, the stuck camp point, the aggressive-neighbour skip, and the real-player party chat. False keeps the older rules. | Parties that fight where their members are, with fewer wipes and fewer idle camps. | `BOT_PARTIES`. Most rows below need this one. |
+| `PULL_CLOCK_V2` | false | | One camp clock replaces every older stall escape (step-up, short-cap lift, composition escape, link lift, dry clock). No pull window ever widens. | A party that finds nothing safe moves to another spot or camp instead of pulling harder. | `PARTY_LOCAL_FIRST`. Ignored without it. |
+| `PARTY_GATHER` | false | | A fresh party waits at camp for its first members before the first pull. | The log line `waits for the party`, then `is gathered at camp`. | `PARTY_LOCAL_FIRST` for the wait to start at camp. |
+| `RECRUIT_NEAR` | false | | A leader fills seats from the camp zone first, then one zone line out, then two. A bot whose walk would be over `MOVE_HOP_MINUTES` (30) is not invited. | Parties made of nearby bots. | `BOT_PARTIES`. |
+| `PARTY_MAKE_ROOM` | false | | A full bot-led party makes one bot leave so a real player in the level range can join. The player asks in a tell, in /say or /party within 30 yalms, or stands within 40 with Seek Party on. | You can join a full bot party. | Nothing else. |
+| `CAMP_SPOTS` | false | | GM camp marks from `!botcamp` are used, and `!botcamp off` works on a built spot. | The GM's marked spots are camped. | Nothing else. |
+| `MEET_FIX` | false | | A party meet that never gets a route slot logs why, retries, and as a last step travels instantly. A meet across the sea without a ship pass is dropped after ten minutes. | `meet waiting` and `meet walk starts` log lines. | Nothing else. |
+| `ZONE_PRESENCE` | false | | Keeps solo hunters, and one party where a party can camp, in the low field zones. A check every 60 to 120 seconds sends at most 8 idle, seeking or town bots. `ZONE_PRESENCE_FLOORS` ("zone=count,...") replaces the solo floors. | Low field zones are not empty. | Nothing. |
+| `SAFE_SOLO_PICKS` | false | | An unpartied hunt takes Even Match or easier, and for 30 minutes skips a mob name that killed that bot in that zone. Parties never read this. | Fewer solo deaths. | Nothing. |
+| `SOLO_FOCUS` | false | | Under `SOLO_BELOW` (and at least 10), the bot skips supply runs, sells and side activities and stays on the starter hunt. | Starter-zone bots keep hunting. | `SOLO_BELOW`. |
+| `SOLO_LOG` | false | | One log line when a solo bot engages, casts under level 20, picks up an add, dies or disengages. | More log lines. | Nothing. |
+
+### Party-local-first: how parties form
+
+With `PARTY_LOCAL_FIRST` on, a party is built from who is near, not from who can be dragged in.
+
+- **Local first.** A forming party fills from the leader's zone, its camp zone and its band's meet zones. It takes at most two members from anywhere else. It never invites a far bot whose walk got stuck or failed in the last 10 minutes, or whose every zone line toward the party is penalised. A member dropped for being unable to reach the party is not invited back for 10 minutes.
+- **Heading out.** With three members in the leader's zone, a full party leaves at once and a short party leaves after 2 minutes of recruiting. The members who are apart follow to the camp. Recruiting goes on on the road and at camp. At average level 10 to 14 a short party with three or more here also leaves early when a real player is in the camp it would pick.
+- **Apart members.** A member stuck twice, or with no zone change for 5 minutes, is dropped (`can't reach`) and its seat refilled locally. The 15-minute `never reached` kick stays the outer limit.
+- **Healer first.** A party with no healer looks for one before anything else: its own zone, then the near bands. The last open seat (the sixth) is kept for a healer. A bot-only party with no healer holds its head-out up to 10 minutes, then leaves anyway with pulls capped at its average level, and keeps recruiting one.
+- **Low healers, by job.** A healer is low when it is a white mage at level 12 or under, a red mage or scholar under level 35, or a paladin at any level. A party whose healers are all low, with a melee tank, also looks for a better healer first. (A curing paladin as the tank is not capped by this rule.) If none is free, it fills the other seats as usual.
+- **A real player in the party.** The same recruiting, caps and healer hunt apply. A bot leader recruiting for a party with a player in it runs the healer hunt too. A seeker who is not a healer can still be invited into a party that has none.
+
+### Pull levels: party size and healer caps
+
+A party pulls by con, not by a flat level. The window is the same one used to pick a camp, so a party is not sent to a camp whose only prey it may not pull.
+
+- **Tiers.** Full: six at camp with a real healer, Very Tough to Incredibly Tough. Mid: five with a real healer, or six with only a low healer, up to Tough. Low: no healer, or four or fewer at camp, Even Match to Tough. A family mark (below) drops a Full party to Mid while it lasts.
+- **Short cap.** With fewer than six at camp, the pull is capped at the average level of those at camp plus a few: three or fewer at camp, plus 0; four, plus 1; five, plus 2; never more than plus 3. Members who step out of range for a moment do not change it (it looks back 10 seconds).
+- **Healer cap.** No healer: average plus 0. Only low healers with a melee tank: average plus 1, and a Full party in that case is sized Mid and does not pull linking packs.
+- **Low healer at 4 here (R47c).** With a low healer, a melee tank and four or fewer at camp, the cap is average plus 0. The log line says `4 or fewer here: avg+0`.
+- **Pull anyway.** A leader saying "pull anyway" (or similar) lifts the composition cap for that camp. Since R44 a real player in a bot-led party can say it too ("pull anyway", "just pull", "pull harder", "go ahead and pull"). It holds until that camp is broken or the leader changes.
+- **Asked-for mobs.** A mob a player names still gets pulled.
+- **One at a time.** Under the composition cap, no new pull leaves while a monster is on the party.
+- **Links and aggressive neighbours.** A target with a linking mob beside it is skipped. Since R49 a target is also skipped when an aggressive monster above the party's top pull level stands within its sight, sound or ambush reach and would not be too weak to aggro the puller, using the server's own aggro rules (sight must be facing). The skip line names the neighbour. This is not applied to asked-for mobs or "pull anyway".
+- **Gathering.** With `PARTY_GATHER`, the leader does not make the first pull until three members (or the whole party, if smaller) stand within 40 yalms of the camp, or 4 minutes have passed, then it pulls anyway. With `PARTY_LOCAL_FIRST` the 4 minutes run from the leader's first look at camp. Before R48 they ran from the heading-out, so every walk over 4 minutes arrived late and pulled with the party still on the road. A party with a real player, or told to pull anyway, does not wait.
+
+### Parties with a real player (R44)
+
+A party with a real player follows the healer cap, unless it has a healer that is not low or the player says "pull anyway". When the cap first applies, the puller says it once in party chat:
+
+- No healer: "No healer here, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM/RDM."
+- Low healer: "Our healer can't carry tough pulls yet, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM."
+
+**Healing questions.** A real player asking in party chat about a healer, or about healing (for example "why are you not healing", "need a whm", "no healer in party"), gets one answer a minute from the leader bot. Plain orders such as "cure me" or "rest" stay orders. The answer depends on the party:
+
+- A seat is free: "No healer yet - I'll look for one." (or "Only a low healer here - I'll look for a better one."), and the healer hunt runs at once.
+- The party is full: "...and we're full. I can step out for a WHM/RDM - say 'swap for a healer'."
+- No better healer in range: it says so.
+- A player leads the party: it tells the player to invite one.
+
+**Swap for a healer.** The player says "swap for a healer". The bot leader (a pool bot) picks the lowest-level bot who is not the leader, the puller, a healer or the only tank, and has it step out once the fight is over, within 5 minutes. It says "<name> steps out - looking for a healer now." That bot is not re-invited for 10 minutes. If nobody can go: "Nobody here can step out for a healer right now."
+
+A party with a player and no pullable prey is told, not abandoned: a bot-led one says "Nothing we can pull safely here - heading to <where>." and moves like a bot party. A player-led one is offered the move, and told it can say "pull anyway" to take harder mobs.
+
+### Camp choice and the pull clock
+
+**Which camp.** The camp is chosen from the level table by the party's tier window (the con window above), cut at the party's own caps. A camp row is picked only when a mob family it lists, spawned in that zone, has levels inside the window. A skipped camp says why: `skips camp <zone>: no prey in lv<a>-<b> (floor <f>)`.
+
+**The camp clock (`PULL_CLOCK_V2`).** Each look at camp records why nothing was pulled: resting, waiting for members, no prey in the window, only unsafe prey, or nothing up. Only the last three count against the party. Resting and waiting for members pause the clock, and a pull or a move resets it. After 6 minutes (longer than a 5-minute respawn) the party moves: the next spot in the zone, the next camp, a lower camp, or none (it waits in town). If it still has not moved 5 minutes after it was due, it drops the camp and picks again. A spot left this way is not camped again for 30 minutes. A real player's party is offered the move, never forced. With the switch off, the older escapes run instead.
+
+**Family death marks.** Two deaths of one party to one mob family in one zone within 15 minutes mark that family unsafe for that party for 30 minutes. Its pulls and field hunts skip that family there.
+
+**Wipe marks.** Three or more members dead within 3 minutes, with at most one left standing at camp, mark the camp zone unsafe for that party at that level and below for 30 minutes. A wipe spread over up to 15 minutes counts too. The mark is that party's only. The next pick skips that camp (`unsafe after a wipe`).
+
+**The link check.** A target is checked at pull time for linking mobs within 8 yalms. The server puts every linking mob of a family into one zone-wide group, so the bot judges by nearness, not by group size. A mob can still join later, which is why the `party monsters` line exists.
+
+### Travel to camp
+
+These rules run with `PARTY_LOCAL_FIRST`. The walking itself needs `MOVE_PARTY`.
+
+- **Head-out cap.** A head-out to a camp is judged on real progress and runs at most 25 minutes. The planner itself will not start any walk it thinks is over about 30 minutes.
+- **The walk estimate.** A camp is estimated at 15 minutes per foot zone line. A camp more than one line away is over the cap, so a nearer camp is preferred. When no camp is within reach, the party picks the nearest one beyond it: fewest zone lines first, the number of camp spots only breaks ties. The line says `picks <zone> beyond it (walk ~N min, H zone lines)`.
+- **Chaining.** A head-out that runs out with progress goes on to the same camp, once, within 5 minutes, instead of picking again from mid-route (`chains on to the same camp`). If that camp no longer passes the pick, the normal pick runs (`re-picks: that camp no longer passes the pick`).
+- **The last leg.** A leader whose head-out runs out in the camp zone, or one foot line away, short of the spot, gets 10 more minutes, once. Members wait up to 30 seconds for the leader's decision and take its extension. The line says `walks on 10 min to the spot`.
+- **The landing door.** After any zone-in (a line, a warp, a home point, login), the planner refuses the door the bot arrived through for 5 minutes. This stops a leader on a landing from being sent back the way it came (it used to send Valkurm parties to Konschtat on their way to Fort Ghelsba).
+- **The landing hold.** A leader who has just landed on a zone line waits out that door hold before heading out: `waits N s before heading out (just arrived on a zone line)`. It is skipped for a party with a real player, and when the party is chaining to a camp here or beyond that door.
+- **A stuck camp point.** If the leader's walk to a camp point inside the camp zone is refused, that point is remembered for 30 minutes (eight points per leader) and the leader tries the nearest other point not within 15 yalms of it. If there is none, it stands. A later pick in that zone does not go back to the stuck point.
+- **A dead line.** The Konschtat Highlands to Valkurm Dunes line cannot be walked from the Konschtat side on this server. No route uses it. Valkurm to Konschtat works.
 
 ## Combat and rest
 
@@ -371,7 +459,7 @@ The log is one line per sit: `bots: Name rests (mp n%)`. Standing is `stands (fu
 
 ### Dunes party camps
 
-A bot under `SOLO_BELOW` (10) solos in a starter zone. A party is not opened there. At 10, a bot who wants a party walks to that band's gathering spot and invites from there. The first party camp is Valkurm Dunes, about levels 10 to 18. The gathering town for that band is Selbina. After the Dunes the level table moves them on (Qufim and the forests, then the later camps). La Theine, Konschtat, and Tahrongi are solo camps when the Dunes already have a party. They are not where a party starts.
+A bot under `SOLO_BELOW` (10) solos in a starter zone. A party is not opened there. At 10, a bot who wants a party walks to that band's gathering spot and invites from there. The gathering town for that band is Selbina, and Valkurm Dunes is the first party camp, but with `PARTY_LOCAL_FIRST` on a party only camps there when the Dunes hold prey it may pull (Valkurm's weakest prey is level 12, so a party averaging 10 or 11 is sent elsewhere or waits in town). After the Dunes the level table moves them on (Qufim and the forests, then the later camps). La Theine, Konschtat, and Tahrongi are solo camps when the Dunes already have a party. They are not where a party starts.
 
 `CAMP_TABLE` false keeps an older camp pick. It does not put the level-10 party back in the starter zone.
 
@@ -469,6 +557,52 @@ Not the hourly census, so you do not wait an hour to see them:
 - With `ACTIVITIES` on: `bots: free bots: solo … farm … gather … fish … craft … seeking … bazaar … auction … idle …`
 - With a cohort switch on: `bots: key bots: <online>/<flagged> online, keystone <wearing> wearing`, and the same shape for `jp bots` / `yamato`, `famiglia bots` / `famiglia`, and `harem bots` / `harem`. A bot who was missing the pearl retries it here.
 
+### Party lines
+
+Search the log for `party` and for the leader's name. These are the lines a healthy party leaves, in the order you will meet them. The ones marked (PLF) need `PARTY_LOCAL_FIRST`.
+
+Once a minute and once an hour:
+
+- `bots: party fights: pulls <n>, kills <n>, parties fighting <n> (partied bots <n>)` every minute.
+- `bots: party fights hour: pulls <n>, kills <n>, parties fighting <n>, partied bot-hours <x>, pulls per partied bot-hour <r>, kills per partied bot-hour <r>` once an hour. Pulls per partied bot-hour is the number to watch. The best hour so far was 0.53. Hours where parties spent their time walking ran about 0.17. A rate that drops after a change is the sign the change hurt.
+- `bots: party local: invites local <n> far <n>, far refused: ..., head-outs with who's here <n>, can't-reach drops <n>` every minute (PLF). Local invites should far outnumber far ones.
+
+Forming and heading out:
+
+- `<leader>'s party has no healer: recruiting one (none free in the band yet)` or `invites <name> (...) first`. Also `has only a low healer (<job><level>): recruiting a better one`.
+- `<leader>'s party holds its head-out: no healer yet (...)`, then `heads out without a healer after <n> min: pulls capped at the average, still recruiting one`.
+- `<leader>'s party is full, heading to camp in zone <z> (avg <a>)`, or `heads out with <n> of <m> here (<k> apart follow), camp in zone <z>`, or `heads out early with <n> of <m> here: a player is in zone <z>`.
+- `<leader>'s party heads to a new camp in zone <z>`, and `skips camp <zone>: no prey in lv<a>-<b> (floor <f>)` for a camp with nothing the party may pull. `skips camp in zone <z> (unsafe after a wipe, <n> min left)` after a wipe.
+- `<leader> drops <member> from the party: can't reach <zone> (...)` or `never reached <zone> (<n> min)`.
+
+On the road (PLF):
+
+- `<leader>'s party waits <n> s before heading out (just arrived on a zone line)`: the landing hold. One line per hold, at most 5 minutes.
+- `<leader>'s party has no camp within a head-out's walk (...): picks <zone> beyond it (walk ~<n> min, <h> zone lines)`: the nearest camp beyond the 25-minute cap. A small `h` is right.
+- `<leader>'s party camp walk to <zone> chains on to the same camp (from <zone>)`: a run-out that made progress goes on. Nothing should pick a different far camp in the same second.
+- `<leader>'s party camp walk to <zone> ran out its head-out time with progress (hops <a> -> <b>, ...): not counted`, and `<leader> stopped heading out to <zone>`.
+- `<leader>'s party camp walk to <zone> walks on 10 min to the spot (...): the head-out ran out on the last leg`.
+- `<leader> can't reach the camp point <x>,<z> in <zone>: tries the next one at <x>,<z> (<n> yalms away)` or `...: no other camp point there`.
+- You should no longer see Valkurm leaders walking `z2v0 toward Konschtat Highlands` to reach Ghelsba Outpost or Fort Ghelsba.
+
+At camp:
+
+- `party <leader> camps at <zone> for level <n> (...)` and `party <leader> arrived at <zone> (<k>/<n> members, ...)`, then (with `PARTY_GATHER`) `<name> waits for the party (<k>/<n> at camp)` and `<leader>'s party is gathered at camp (<k>/<n> after <s> s)`. `<name> stops waiting for the party (<k>/<n> at camp after <s> s)` means the wait ran out. Since R48 `<s>` should be about 240 or less, not in the thousands.
+- `<leader>'s party has no healer: recruiting one / pulls capped at lv<n> (avg <a>, <k> here)`, or `healer is lv<n> <JOB> with a melee tank: pulls capped at lv<n> (avg <a>, <k> here)`. With four or fewer here and a low healer the text ends `4 or fewer here: avg+0`.
+- `<leader>'s party (with a player) is told: <line>`: the party chat line a real player's party heard.
+- `<leader>'s party: <player> said pull anyway: composition cap off for this camp`.
+- `<player> asks about healing (no healer|low healer): <bot> says: <line>`, and `<leader>'s party: <bot> (job <J> lv<n>) steps out for a healer (asked by a player)`.
+- `<name> skips <mob> lv<n>: links (<k> beside it; ...)` and, since R49, `<name> skips <mob> lv<n>: aggressive <other> lv<m> beside it (<d> yalms; pulls up to lv<n>)`.
+- `<leader>'s party monsters: <mob> lv<n> (<d> from camp, <d> from the next, on <member>); ...` is logged when a pull gets the "more than one monster" wait. It tells you whether the extra mob stood beside the target (a link) or wandered in.
+- `<leader>'s party camp clock: <n> min with nothing pulled (last: <reason>): <what it does>` and `camp clock: no move <n> min after it was due: ...` (`PULL_CLOCK_V2`). The first clock line should come at about 6 minutes. On the test server the longest idle time at a camp fell from 72 minutes to about 19.
+- `<leader>'s party: no other camp, holding (...)`: the party found nowhere better and stays in town for the 30-minute hold.
+
+Deaths and wipes:
+
+- `<leader>'s party lost <member> to <mob> (family <f>) in zone <z> within 15 min: family unsafe here for this party 30 min`.
+- `<leader>'s party wiped at camp in zone <z> (<n> of <m> dead in 3 min, ...): camp unsafe for this party at level <l> and below`, and `wiped in zone <z> over 15 min (...)` for a wipe spread out.
+- Count these per partied bot-hour to compare hours. A party that wipes and is walking back to the same camp is a bug, so report it.
+
 ### What a ride looks like
 
 `bots: Name boards the <ship> toward <zone>` when they board. `bots: Name waits for the <ship> toward <zone>` while they stand for it. `bots: Name missed the <ship> (<reason>)` if the window passed. `bots: Name drops the <ride> (<reason>)` if a counted ride is abandoned. `bots: Name lands in <zone>` when a boarded hop arrives. The hourly rides line should show boarded catching up to planned.
@@ -483,6 +617,8 @@ Read `log/map-server.log` first. The last `bots:` line is the clue. Then turn of
 | Stuck bots. `route failed`, `over the hop cap`, `stuck`, `no progress`, or a citizen `turns back`. | `MOVE_FREE` for a hunt, shop, fish, or craft that fails the same trip all hour. `CITIZEN_TRAVEL` when the stuck names are citizens. `MOVE_MISSIONS` when the label is a mission or the hourglass. | Leave `MOVE_FALLBACK_SECONDS` at 60 so a walk that merely stalls can still warp. Setting it to 0 makes a failed walk stop where it is. A hop-cap failure is not retried every minute. The bot gives that goal up for the hop window. A bot standing idle in an empty zone is the real-players-first rule, not a fault. |
 | Slow ticks. The minute average stays well above the 70–100 ms band for your online count, or the worst tick climbs toward 1.5 seconds. | `ACTIVE_EVERYWHERE`, if it is on. It makes empty zones fight, and it is the expensive test switch. | Turn `TICK_PROFILE` on for one minute. If `path` or `navq` is the large number, set `PATH_BUDGET_MS` to 4 (that cap is turning on, not off) and turn `PATH_GUARD` off. If `mob`, `party`, or `activity` is the large number, turn `HUNT` off, then `BOT_PARTIES`. Turn `QUIET_ZONES` on only when many bots share a zone with no player, and remember that turning it off again needs a restart or a zone change before bots see each other. Do not raise `MAX_ONLINE` while the average is climbing. |
 | A crash. The map process is gone. | There is no switch for the logout crash. That fix is always on. If the last `bots:` line is `logged out`, lower `LOGOUT_PER_TICK` (try 1) and keep `LOGOUT_BUDGET_MS` at 50 before you start again. | If the last lines are a crowd fight or a path, turn `ACTIVE_EVERYWHERE` off and lower `MAX_ONLINE` before the next start. Copy the last few `bots:` lines and the lines after them out of `log/map-server.log`. A death in the same second as `logged out` is the bug the crash fix was built for. If it is back, those lines are what to keep. |
+| Parties idle in town or on the road for a long time. The hourly pulls per partied bot-hour is low. | `MOVE_PARTY` only if the callers in a zone loop are camp or recruit lines. | Read the party lines in order: `no healer`, `skips camp`, `picks ... beyond it`, `stopped heading out`, `can't reach the camp point`. The first one that repeats for one leader is the cause. If `PULL_CLOCK_V2` is off, turn it on (it needs `PARTY_LOCAL_FIRST`) and watch for `camp clock` lines. |
+| Party wipes. `wiped at camp` or `lost <member> to <mob>` lines, or a leader walking back to the camp that just killed it. | Nothing yet. Read first. | Check the cap line (`pulls capped at lv<n>`) and whether the party had a healer. A party with no healer or a low healer should show a cap. A wipe mark should keep that party out of that camp for 30 minutes. A party that walks back to the same camp right after a wipe is a bug: keep the log lines. |
 
 Chat going quiet is not a tick problem. Bots still fight. Check that the chat program is running and that `CHAT_ENABLED` is true. `FISH_DEBUG` and `TICK_PROFILE` only add log lines. Turn them off when you are done reading.
 
