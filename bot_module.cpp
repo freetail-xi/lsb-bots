@@ -5146,7 +5146,7 @@ class BotModule : public CPPModule
 
         bot.home = PEntity->loc.p;
         // S415 R30 (1): the North Gustaberg level this bot landed on (a login records none).
-        bots::noteZoneEntry(bot.charId, PEntity->getZone(), PEntity->loc.p, loggingIn);
+        bots::noteZoneEntry(bot.charId, PEntity->getZone(), PEntity->loc.p, loggingIn, PEntity->m_PrevZonelineID);
 
         // A login used to prepare here, on the same tick as LoadChar. That prepare now waits
         // for the upkeep budget (bot.loginPrepare). A zone change still prepares on its own tick

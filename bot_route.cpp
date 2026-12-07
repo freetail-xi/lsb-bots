@@ -92,8 +92,31 @@ auto ngEntries() -> std::unordered_map<uint32, bool>&
     return rows;
 }
 
-void noteZoneEntry(const uint32 charId, const xi::ZoneId zone, const position_t& at, const bool login)
+// S415 R46b: each bot's last zone-line crossing (the server's m_PrevZonelineID at the zone-in, and when). The planner's
+// return-door rule refuses a landing's paired line only when the bot crossed in within partylocal::kReturnDoorMs, whatever
+// Walk it is on (split handoff, eraseWalk retry, endRoute chains and goal changes all start fresh Walks).
+struct LastCrossing
 {
+    uint32            line{};
+    timer::time_point at{};
+};
+
+auto lastCrossings() -> std::unordered_map<uint32, LastCrossing>&
+{
+    static std::unordered_map<uint32, LastCrossing> rows;
+    return rows;
+}
+
+void noteZoneEntry(const uint32 charId, const xi::ZoneId zone, const position_t& at, const bool login, const uint32 prevLine)
+{
+    if (login || prevLine == 0)
+    {
+        lastCrossings().erase(charId);
+    }
+    else
+    {
+        lastCrossings()[charId] = LastCrossing{ prevLine, timer::now() };
+    }
     if (const auto level = partylocal::ngEntryTerraceAt(static_cast<uint16>(zone), at.x, at.y, at.z, login))
     {
         ngEntries()[charId] = *level;
@@ -220,8 +243,8 @@ struct Search
     // R34d audit: whether this search counts dungeons, fixed when it begins (routeToZone may relabel walk.tripWhat
     // mid-search, e.g. a mission walk and a pfollow to the same goal; the search must not flip between rules).
     bool                    countDungeons{};
-    // S415 R46: the walk has left its start zone (Walk::zoned), fixed when the search begins.
-    bool                    arrivedThisWalk{};
+    // S415 R46b: the bot crossed the line it stands by (m_PrevZonelineID) within kReturnDoorMs, fixed when the search begins.
+    bool                    crossedRecently{};
     // S415 R29: the node layout (zones on layer 0 and, with warps, layer 1, then North Gustaberg's terrace nodes).
     partylocal::NgNodes     nodes{ MAX_ZONEID, false };
     std::vector<float>      dist;
@@ -360,10 +383,6 @@ struct Walk
     std::vector<uint16>     exitMiss; // dungeon exits that could not be walked this trip
     std::vector<uint16>     rideMiss; // ferries and airships that could not be walked this trip
     std::vector<uint32>     blocked; // line indexes that could not be walked or crossed
-    // S415 R46: the zone this walk began in, and whether it has been in another since: the bot's m_PrevZonelineID is then
-    // a line this walk crossed (partylocal::returnDoorSkipped), not one it arrived by before the trip.
-    uint16                  startZone{};
-    bool                    zoned{};
     bool                    escaped{}; // already walked out of a zone that cannot reach the goal
     bool                    shipHold{}; // search found no hop, and a pass is missing; stand instead of escaping
     bool                    meshSet{};
@@ -1242,7 +1261,13 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
     search->countDungeons = dungeonPass ? keepCount
                                         : (walk.tripWhat != "citizen" && walk.tripWhat != "shop" && partylocal::partyTypeTrip(walk.tripWhat));
     search->warps  = moveWarpsOn();
-    search->arrivedThisWalk = walk.zoned;
+    {
+        // S415 R46b: the return door counts only for the bot's own recent crossing (any Walk).
+        const auto  row   = lastCrossings().find(PChar->id);
+        const bool  known = row != lastCrossings().end();
+        const auto  ageMs = known ? std::chrono::duration_cast<std::chrono::milliseconds>(timer::now() - row->second.at).count() : 0;
+        search->crossedRecently = known && partylocal::crossedRecently(row->second.line, ageMs, PChar->m_PrevZonelineID);
+    }
     // S415 R29: North Gustaberg's terrace is a node of its own (one per layer) after the zone nodes. A bot standing in
     // North Gustaberg starts on the node it entered the zone on (S415 R30: ngStandY, not its y mid-zone, so an in-zone
     // or stuck replan on the lowland-plateau slope stays on the lowland node).
@@ -1386,6 +1411,29 @@ void markBlocked(Walk& walk, const uint32 index)
 int gRidesPlanned = 0;
 int gRidesBoarded = 0;
 
+// S415 R46b: (bot, goal zone) whose last installed plan used something other than zone lines (a home point, survival
+// guide, Warp, ferry, dungeon exit, chocobo or outpost teleporter), for kNonFootPlanMs. The camp pick's head-out fit
+// (foot hops x 12 min) does not judge such a road (partyRouteNonFoot).
+std::map<std::pair<uint32, uint16>, timer::time_point> gNonFootPlans;
+constexpr auto kNonFootPlanTime = std::chrono::minutes(30);
+
+void noteNonFootPlan(const Walk& walk)
+{
+    const std::pair<uint32, uint16> key{ walk.id, static_cast<uint16>(walk.goal) };
+    const bool nonFoot = std::any_of(walk.hops.begin(), walk.hops.end(), [](const Planned& hop) { return hop.kind != HopKind::Line; });
+    if (!nonFoot)
+    {
+        gNonFootPlans.erase(key);
+        return;
+    }
+    const auto now = timer::now();
+    gNonFootPlans[key] = now;
+    if (gNonFootPlans.size() > 4096)
+    {
+        std::erase_if(gNonFootPlans, [&](const auto& row) { return now - row.second > kNonFootPlanTime; });
+    }
+}
+
 auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point tick) -> PlanResult
 {
     // A line is the same hop when its index was already unreachable. A nearby origin can be a different line.
@@ -1402,6 +1450,7 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
     }
     walk.hadFailure = false;
     walk.hops       = std::move(hops);
+    noteNonFootPlan(walk);
     // A stuck replan and a refusal both call installHops again. Count the ride once per walk.
     bool hasRide = false;
     for (const auto& hop : walk.hops)
@@ -2101,7 +2150,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             const auto via = u < search.via.size() ? search.via[u] : -1;
             const bool reverse = via >= 0 && static_cast<std::size_t>(via) < gEdges.size() && pairedDoor(gEdges[static_cast<std::size_t>(via)], edge);
             const bool onLanding = u < search.entry.size() && distance(search.entry[u], edge.origin, true) <= kReturnLanding && pairedArrival(PChar, edge);
-            if (partylocal::returnDoorSkipped(reverse, onLanding, search.arrivedThisWalk, edge.to == walk.goal, openExits, partyLocalFirstOn()))
+            if (partylocal::returnDoorSkipped(reverse, onLanding, search.crossedRecently, edge.to == walk.goal, openExits, partyLocalFirstOn()))
             {
                 continue;
             }
@@ -7795,6 +7844,12 @@ void noteOverPair(const CCharEntity* PChar, const Walk& walk)
     }
 }
 
+auto partyRouteNonFoot(const uint32 charId, const xi::ZoneId goal) -> bool
+{
+    const auto it = gNonFootPlans.find({ charId, static_cast<uint16>(goal) });
+    return it != gNonFootPlans.end() && timer::now() - it->second <= kNonFootPlanTime;
+}
+
 auto partyWalkOver(const uint32 charId, const xi::ZoneId from, const xi::ZoneId goal) -> bool
 {
     return gOverPairs.held(charId, static_cast<uint16>(from), static_cast<uint16>(goal), tickMs(timer::now()));
@@ -9106,14 +9161,9 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         walk.id        = PChar->id; // S415 R7: Walk{} cleared it, and resetHop's far-slice leave needs it
         walk.used      = true;
         walk.goal      = goal;
-        walk.startZone = static_cast<uint16>(PChar->getZone()); // S415 R46
         walk.planSince = waitedSince;
         walk.planAsk   = waitedAsk;
         walk.planGate  = kept;
-    }
-    if (static_cast<uint16>(PChar->getZone()) != walk.startZone)
-    {
-        walk.zoned = true; // S415 R46: from here on the bot's last zone line is this walk's own
     }
     // The caller's spot is in the new zone. Keeping the old goal must not store those coordinates.
     if (spotSet(goalAt) && !keptGoal)

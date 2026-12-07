@@ -39,6 +39,8 @@ auto zoneReach(xi::ZoneId from, xi::ZoneId to) -> std::optional<ZoneReach>;
 // S415 R34c/R34d: this bot's fresh party-type plan (party, pfollow, follow, camp, recruit) from `from` to `goal` came back
 // over the hop cap in the last 10 min. A caller that then travel()s treats the pair as not walkable (the instant move at once).
 auto partyWalkOver(uint32 charId, xi::ZoneId from, xi::ZoneId goal) -> bool;
+// S415 R46b: this bot's last plan to `goal` (within 30 min) used a warp, ride or service, not only zone lines.
+auto partyRouteNonFoot(uint32 charId, xi::ZoneId goal) -> bool;
 
 // S415 R40: the inviter's line hold. lineFlat: flat distance to the current route hop's zone line in this zone
 // (negative: none). sinceSnapMs: since the last stand snap to a zone line (negative: none).
@@ -82,7 +84,9 @@ auto recruitRoadBlocked(const CCharEntity* PCand, xi::ZoneId meet) -> std::strin
 void warmFootReach();
 // S415 R30 (1): North Gustaberg's level is the one a bot ENTERED the zone on (its landing), not its y mid-zone (the
 // lowland-plateau slope is in the terrace's y band). enterZone records every zone-in (a login records nothing).
-void noteZoneEntry(uint32 charId, xi::ZoneId zone, const position_t& at, bool login);
+// S415 R46b: prevLine is the server's m_PrevZonelineID after the zone-in (0: none); a crossing is kept per bot for the
+// planner's return-door rule (partylocal::crossedRecently).
+void noteZoneEntry(uint32 charId, xi::ZoneId zone, const position_t& at, bool login, uint32 prevLine);
 // The y to judge a standing bot's North Gustaberg node by (nodeOf, recruitFootHops atY): the entry level's, or without
 // one the position's (y band and the terrace's x/z envelope). Outside North Gustaberg: its own y.
 auto ngStandY(const CCharEntity* PChar) -> float;

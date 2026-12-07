@@ -360,16 +360,25 @@ inline auto partyTypeTrip(const std::string_view what) -> bool
 
 // S415 R46: the planner's return-door rule (WK4: "entering through a door and leaving through the door you are standing on
 // does not move you"). `reverse`: the line pairs the one this plan entered the node by. `onLanding`: the walker stands on
-// the landing of the line it last crossed (m_PrevZonelineID) and this line is its pair. WK4 meant the second against a walk
-// bouncing back through the door IT just came through (Pso'Xja <-> The Shrouded Maw). Applied to any start on a landing, it
-// also refused the road home to a fresh trip: 41.5.27, leaders standing on Valkurm's La Theine landing (z2u4 lands 3.4
-// yalms from z2v2) planned Fort Ghelsba as z2v0 Konschtat -> Pashhow -> ... (26.8 min straight, under the cap) instead of
-// z2v2 La Theine (9.4), walked 12-16 min to z2v0 and ran out in Konschtat (hops 4 -> -1). With PARTY_LOCAL_FIRST
-// (`localFirst`) the landing only counts when this walk crossed into the zone itself (`arrivedThisWalk`). Off: as before.
-inline auto returnDoorSkipped(const bool reverse, const bool onLanding, const bool arrivedThisWalk, const bool toGoal, const int openExits,
+// the landing of the line it last crossed (m_PrevZonelineID) and this line is its pair. WK4 meant the second against a bot
+// bouncing straight back through the door it just came through (Pso'Xja <-> The Shrouded Maw). Applied to any start on a
+// landing, it also refused the road home to a trip begun long after: 41.5.27, leaders standing on Valkurm's La Theine
+// landing (z2u4 lands 3.4 yalms from z2v2) planned Fort Ghelsba as z2v0 Konschtat -> Pashhow -> ... (26.8 min straight,
+// under the cap) instead of z2v2 La Theine (9.3), walked 12-16 min to z2v0 and ran out in Konschtat (hops 4 -> -1).
+// With PARTY_LOCAL_FIRST (`localFirst`) the landing counts only when the bot crossed in recently (`crossedRecently`,
+// R46b: per bot, any Walk). Off: as before.
+inline constexpr std::int64_t kReturnDoorMs = 60 * 1000;
+
+// R46b: the bot's last recorded crossing (line id, ms ago) is the line it stands by now (m_PrevZonelineID), within kReturnDoorMs.
+inline auto crossedRecently(const std::uint32_t lastLine, const std::int64_t ageMs, const std::uint32_t prevLine) -> bool
+{
+    return lastLine != 0 && lastLine == prevLine && ageMs >= 0 && ageMs <= kReturnDoorMs;
+}
+
+inline auto returnDoorSkipped(const bool reverse, const bool onLanding, const bool crossedRecently, const bool toGoal, const int openExits,
                               const bool localFirst) -> bool
 {
-    const bool landing = onLanding && (arrivedThisWalk || !localFirst);
+    const bool landing = onLanding && (crossedRecently || !localFirst);
     return (reverse || landing) && !toGoal && openExits > 1;
 }
 

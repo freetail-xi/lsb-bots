@@ -606,7 +606,7 @@ constexpr auto  kRaiseWait       = std::chrono::minutes(3);
 constexpr auto  kReturnCap       = std::chrono::minutes(10); // a wiped bot party may walk back this long, then idle
 // 2026-12-06 (R38 final): a camp head-out (startHeadOut) runs this long before the per-head-out walk judge strikes:
 // live zone crossings take a median 12-20 min (p90 40), so 10 min struck one hop short. Only startHeadOut uses it.
-constexpr auto  kHeadOutCap      = std::chrono::minutes(25);
+constexpr auto  kHeadOutCap      = std::chrono::milliseconds(campreach::kHeadOutCapMs); // S415 R46b: one value with the pick's fit (25 min)
 constexpr float kHeadOutNear     = 30.0f; // a trip out of town ends this close to the camp, not merely in its zone
 constexpr auto  kHeadOutWait     = std::chrono::minutes(5); // one look for a camp to leave town, per leader
 constexpr auto  kSettleTime      = std::chrono::seconds(2); // the leader has stopped for this long
@@ -4580,7 +4580,8 @@ struct CampAvoid
             reachCut                           = true;
             return true;
         }
-        if (fit && !campreach::fitsHeadOut(hops))
+        // R46b: not for a camp whose last planned road here used a warp, ride or service (foot hops don't price it).
+        if (fit && !campreach::fitsHeadOut(hops) && !partyRouteNonFoot(leader->id, zone))
         {
             unreach[static_cast<uint16>(zone)] = fmt::format("walk ~{} min ({} zone lines), over the {}-min head-out", campreach::walkEstimateMs(hops) / 60'000,
                                                              hops, campreach::kHeadOutCapMs / 60'000);
@@ -7393,7 +7394,19 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     {
         if (campTableOn())
         {
-            if (auto* stay = stayOf(PChar->id); stay != nullptr && stay->go && stay->pin && !avoid.avoids(stay->pin->place.zone))
+            auto*      stay    = stayOf(PChar->id);
+            const bool pinHeld = stay != nullptr && stay->go && stay->pin;
+            bool       pinOk   = false;
+            if (pinHeld)
+            {
+                // S415 R46b: a stored pin is not fit-checked again (watchCampLevel's pick already was, or it came from the
+                // fit-off fallback): a fit refusal here re-picked the thin row it was leaving.
+                const bool fitWas = avoid.fit;
+                avoid.fit         = false;
+                pinOk             = !avoid.avoids(stay->pin->place.zone);
+                avoid.fit         = fitWas;
+            }
+            if (pinOk)
             {
                 table     = stay->pin;
                 storedPin = true;
@@ -7401,7 +7414,15 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
             else
             {
                 // S415 R20 (PARTY_LOCAL_FIRST): every zone this party wiped in within 30 min is left out of the pick.
-                table = pickTableCamp(PChar, average, kNoTable, &avoid);
+                // S415 R46b: a refused stored pin leaves its stay's row out too (never re-commit to the row being left).
+                const uint16 except = pinHeld ? stay->index : kNoTable;
+                table               = pickTableCamp(PChar, average, except, &avoid);
+                if (!table && avoid.fit && avoid.fitCut)
+                {
+                    // S415 R46b: fit cut every table camp: the table again without it, before the legacy pick.
+                    avoid.fit = false;
+                    table     = pickTableCamp(PChar, average, except, &avoid);
+                }
             }
             if (table)
             {
@@ -7460,6 +7481,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         HeldPick& operator=(const HeldPick&) = delete;
     };
     HeldPick heldPick(earlyTry);
+    const bool fitWasOn = avoid.fit; // S415 R46b
     if (!farmParty)
     {
         pickCamp();
@@ -7488,19 +7510,9 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
             std::erase_if(unreachSaid, [&](const auto& row) { return tick - row.second > std::chrono::minutes(30); });
         }
     };
-    if (!earlyTry)
-    {
-        sayAvoided(avoid.skipped, avoid.unreach);
-    }
-    else if (!avoid.skipped.empty() || !avoid.unreach.empty())
-    {
-        heldPick.say([sayAvoided, skipped = avoid.skipped, unreach = avoid.unreach]() { sayAvoided(skipped, unreach); });
-    }
-    if (!farmParty && !camp && avoid.fitCut)
+    if (!farmParty && !camp && avoid.fit && avoid.fitCut)
     {
         // S415 R46: no camp whose walk fits the head-out: the nearest-fitting rule gives way (the reach test stays on).
-        heldPick.say([PChar, average, from = campZoneText(PChar, PChar->getZone())]()
-                     { ShowInfoFmt("bots: {}'s party has no camp within a head-out's walk (avg {}, from {}): picks one beyond it", PChar->getName(), average, from); });
         avoid.fit = false;
         table.reset();
         storedPin = false;
@@ -7515,6 +7527,36 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         table.reset();
         storedPin = false;
         pickCamp();
+    }
+    // S415 R46b: the skip lines are said after every fallback, and not for the zone finally picked.
+    if (camp)
+    {
+        avoid.skipped.erase(static_cast<uint16>(camp->zone));
+        avoid.unreach.erase(static_cast<uint16>(camp->zone));
+    }
+    if (!earlyTry)
+    {
+        sayAvoided(avoid.skipped, avoid.unreach);
+    }
+    else if (!avoid.skipped.empty() || !avoid.unreach.empty())
+    {
+        heldPick.say([sayAvoided, skipped = avoid.skipped, unreach = avoid.unreach]() { sayAvoided(skipped, unreach); });
+    }
+    // S415 R46: the fit cut gave way (table retry or the fallback above). R46b: once per leader and zone per 30 min.
+    if (camp && fitWasOn && !avoid.fit)
+    {
+        static std::map<std::pair<uint32, uint16>, timer::time_point> beyondSaid;
+        auto&      at   = beyondSaid[{ PChar->id, static_cast<uint16>(PChar->getZone()) }];
+        if (at == timer::time_point{} || tick - at >= std::chrono::minutes(30))
+        {
+            at = tick;
+            heldPick.say([PChar, average, from = campZoneText(PChar, PChar->getZone()), to = campZoneText(PChar, camp->zone)]()
+                         { ShowInfoFmt("bots: {}'s party has no camp within a head-out's walk (avg {}, from {}): picks {} beyond it", PChar->getName(), average, from, to); });
+        }
+        if (beyondSaid.size() > 4096)
+        {
+            std::erase_if(beyondSaid, [&](const auto& row) { return tick - row.second > std::chrono::minutes(30); });
+        }
     }
     // S415 R42: an early try goes only with a real player in the picked camp's zone. R42b: and only when every check the
     // head-out makes before it commits passes (no camp, the zone-loop avoid, the level reject; the pin preview below).
@@ -23214,33 +23256,22 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 arrived = atSpot || withLead;
             }
         }
+        const bool capped  = tick >= bot.returnUntil;
         // S415 R29 (4): the first tick of a leader's head-out records where it started (zone, foot hops left), so a capped
         // walk that made progress is not counted as a failed camp walk below.
         const bool leadsOut = partyLocalFirstOn() && bot.headingOut && bot.returnCamp && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&
                               PChar->loc.zone != nullptr && PChar->getZone() != bot.returnCamp->zone;
-        // S415 R46: the head-out started on a known foot road and the leader now stands where there is none (hops -> -1):
-        // it ends now and the camp is dropped, so the next pick runs from here at once (not 25 min of walking / idling).
-        bool roadGone     = false;
-        int  roadGoneFrom = -1;
         if (leadsOut)
         {
             auto&      prog   = campProgress()[PChar->id];
             const auto camp   = static_cast<uint16>(bot.returnCamp->zone);
             const auto walkId = partyLocalMs(bot.returnUntil);
-            const int  hops   = recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar));
             if (prog.camp != camp || prog.walk != walkId)
             {
-                campreach::progressStart(prog, camp, walkId, static_cast<uint16>(PChar->getZone()), hops);
-            }
-            else if (campreach::roadLost(prog.fromHops, hops) && !PChar->isDead() && !bot.withPlayer && !bot.egFarm && !partyHasRealPlayer(PChar->PParty) &&
-                     !(recruitFor(PChar) != nullptr && recruitFor(PChar)->farm))
-            {
-                // Only where noteCampWalkFail drops the camp (no real player, no farm): elsewhere the old cap stands.
-                roadGone     = true;
-                roadGoneFrom = prog.fromHops;
+                campreach::progressStart(prog, camp, walkId, static_cast<uint16>(PChar->getZone()),
+                                         recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar)));
             }
         }
-        const bool capped = tick >= bot.returnUntil || roadGone;
         // A wipe-return stops when a real player is in the party. A head-out they asked for, or a full party, keeps going.
         // An alliance with a real player does not keep walking to a camp: that leader is followed instead.
         // A Harem party with a real player drops a hunt head-out too. That leader follows the player,
@@ -23266,20 +23297,11 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             // S415 R28 Part B: a leader's head-out that ran out its 10 min short of the camp zone counts as a failed camp
             // walk (twice: another camp); reaching the zone forgets the failures.
             std::optional<xi::ZoneId> walkFailZone;
-            bool                      walkFailOverCap = false; // S415 R46: no road from here drops the camp at once
             if (bot.returnCamp && bot.headingOut && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
             {
                 if (PChar->getZone() == bot.returnCamp->zone)
                 {
                     noteCampWalkArrived(PChar, bot.returnCamp->zone, tick);
-                    campProgress().erase(PChar->id);
-                }
-                else if (roadGone && !arrived)
-                {
-                    ShowInfoFmt("bots: {}'s party camp walk to {} has no road from {} (hops {} -> -1): drops it and re-plans from here",
-                                PChar->getName(), campZoneText(PChar, bot.returnCamp->zone), campZoneText(PChar, PChar->getZone()), roadGoneFrom);
-                    walkFailZone    = bot.returnCamp->zone;
-                    walkFailOverCap = true;
                     campProgress().erase(PChar->id);
                 }
                 else if (capped && !arrived && !bot.withPlayer)
@@ -23449,8 +23471,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             if (walkFailZone)
             {
-                noteCampWalkFail(bot, PChar, *walkFailZone, walkFailOverCap, walkFailOverCap ? "no foot road from here" : "head-out walk ran out",
-                                 tick); // S415 R28 Part B
+                noteCampWalkFail(bot, PChar, *walkFailZone, false, "head-out walk ran out", tick); // S415 R28 Part B
             }
         }
     }

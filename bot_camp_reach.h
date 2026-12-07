@@ -169,7 +169,7 @@ inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64
     }
     else if (p.fromHops >= 0)
     {
-        made = false; // S415 R46: from a known road to none ("hops 4 -> -1") is not progress (roadLost)
+        made = false; // S415 R46: from a known road to none ("hops 4 -> -1") is not progress
     }
     else
     {
@@ -180,14 +180,6 @@ inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64
         p.zones.push_back(zone);
     }
     return made;
-}
-
-// S415 R46 (PARTY_LOCAL_FIRST): a head-out left the leader in a zone with no foot walk to the camp inside the hop cap
-// (recruitFootHops -1) after it started on a known road. The walk can't get there from here: re-plan (another camp) at
-// once, not after the head-out's 25 min. A head-out that started with unknown hops (the reach-off fallback) never trips it.
-inline auto roadLost(const int fromHops, const int hopsNow) -> bool
-{
-    return fromHops >= 0 && hopsNow < 0;
 }
 
 // S415 R46: the walk a camp's head-out needs, from its foot hops (recruitFootHops). Live party crossings take a median
