@@ -41,13 +41,17 @@ inline constexpr std::int64_t kPresentWindowMs = 10 * 1000;
 
 // Levels above the present average a party with `present` members at camp may pull; nullopt: not short (as before).
 // <= 3: the average (Easy Prey to Even Match by con); 4: +1; 5: +2. Never past kShortNever.
-inline auto shortCapOver(const int present) -> std::optional<int>
+// S415 R47c (41.5.28 Fort Ghelsba: Yseult WAR13 / Wendell WAR15 / Edwin THF10 / Wilonelle RDM10, 4 here, pulled an
+// Orcish_Neckchopper lv13 at avg+1, an add joined, the RDM10 ran dry in ~3 min, 3 of 4 died): lowHealerOnly (the party's
+// only healers at camp are low with a melee tank: bot_party_comp.h healerCapOver's low branch) makes 4 here the average
+// too. 5 here stays +2 (the composition cap holds it at +1). The step-up and lift are the R22 ones, unchanged.
+inline auto shortCapOver(const int present, const bool lowHealerOnly = false) -> std::optional<int>
 {
     if (present >= kFullParty)
     {
         return std::nullopt;
     }
-    const int over = present <= 3 ? 0 : present == 4 ? 1 : 2;
+    const int over = present <= 3 || (present == 4 && lowHealerOnly) ? 0 : present == 4 ? 1 : 2;
     return std::min(over, kShortNever);
 }
 
@@ -79,6 +83,8 @@ struct PullLevels
     bool linkFree{};
     // R38 final audit: a Full party whose healer is low (lv<=12 with a melee tank): no linking pack at all (LinkRule::Short).
     bool linksNone{};
+    // S415 R47c: the short cap's lowHealerOnly made it lower (4 here: avg + 0, not + 1); the skip line says "low healer".
+    bool lowHealerShort{};
 };
 
 // ---- S415 R32 (PARTY_LOCAL_FIRST): the bound on a released window ----
@@ -112,7 +118,8 @@ inline auto releaseBoundOver(const int present, const bool healerOk) -> int
 inline constexpr int kConGapAny = 99; // with conTop, the size gap does not limit (the ceiling does)
 
 inline auto pullLevelsBase(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
-                           const bool notch, const bool lifted, const std::optional<int> conTop = std::nullopt, const bool conRaise = true) -> PullLevels
+                           const bool notch, const bool lifted, const std::optional<int> conTop = std::nullopt, const bool conRaise = true,
+                           const bool lowHealerOnly = false) -> PullLevels
 {
     PullLevels out;
     out.present    = present;
@@ -131,7 +138,7 @@ inline auto pullLevelsBase(const int level, const int size, const int avgAll, co
         out.uncapped = out.toughest;
         return out;
     }
-    const auto over = shortCapOver(present);
+    const auto over = shortCapOver(present, lowHealerOnly);
     // The lifted (pre-R19) window's top, measured before the short cap moves the base: a mob above the cap but inside
     // this window must count as skipped, or the stall clock never starts and the lift never fires (R22 audit).
     const int liftedTop = out.level + std::min(gapOf(size), ceiling - out.level);
@@ -151,6 +158,7 @@ inline auto pullLevelsBase(const int level, const int size, const int avgAll, co
         const int capOver = notch ? std::min(*over + 1, kShortNever) : *over;
         out.toughest    = std::min(out.toughest, presentAvg + capOver - out.level);
         out.shortCapped = true;
+        out.lowHealerShort = *over < shortCapOver(present).value_or(*over);
     }
     return out;
 }
@@ -165,9 +173,9 @@ inline auto pullLevelsBase(const int level, const int size, const int avgAll, co
 inline auto pullLevels(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
                        const bool notch = false, const bool lifted = false, const std::optional<int> healerTop = std::nullopt,
                        const bool released = false, const bool healerOk = true, const std::optional<int> conTop = std::nullopt,
-                       const bool conRaise = true) -> PullLevels
+                       const bool conRaise = true, const bool lowHealerOnly = false) -> PullLevels
 {
-    auto out         = pullLevelsBase(level, size, avgAll, localFirst, present, presentAvg, notch, lifted, conTop, conRaise);
+    auto out         = pullLevelsBase(level, size, avgAll, localFirst, present, presentAvg, notch, lifted, conTop, conRaise, lowHealerOnly);
     out.beforeHealer = out.toughest;
     if (localFirst && healerTop)
     {
@@ -273,21 +281,6 @@ inline auto smoothPresent(std::vector<PresentSample>& rows, const std::int64_t n
     std::erase_if(rows, [&](const PresentSample& r) { return now - r.at >= kPresentWindowMs || r.present <= present; });
     rows.push_back(PresentSample{ now, present, avg });
     return rows.front();
-}
-
-// S415 R47b: the smoothed present as of now without adding a sample (rows older than kPresentWindowMs are left out;
-// 0: none). The R47 small low-healer count reads it so a member stepping out for a moment does not flip the cap.
-inline auto smoothedPresentAt(const std::vector<PresentSample>& rows, const std::int64_t now) -> int
-{
-    int best = 0;
-    for (const auto& r : rows)
-    {
-        if (now - r.at < kPresentWindowMs)
-        {
-            best = std::max(best, r.present);
-        }
-    }
-    return best;
 }
 
 // S415 R21/R22: the short party's stall, one step per Waiting check. Step-up (notch): the cap has refused a mob and

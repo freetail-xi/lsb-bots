@@ -172,9 +172,6 @@ struct Pull
                                                           // waited on again until they stand at camp alive (watchReady)
     std::string                           readyHoldKey;   // S415 R26: the timed hold's reason and member (a change restarts the clock)
     int                                   compCapSaid{ -1 }; // the composition cap's top last logged (-1: none in force)
-    std::map<int, std::int64_t>           compCapLineAt;     // S415 R47b: cap line top -> ms last said (partycomp::capLineDue)
-    bool                                  overSmall{};       // S415 R47b: the look's cap was set by the R47 rule (compCapAt)
-    int                                   overHere{};        // S415 R47b: the count it read (capSmallCount)
     pullcap::CompStall                    compStall;      // S415 R26: the composition cap's 4-min step-up and 4 more to the short cap
     bool                                  healerSkipSaid{}; // "skips X: no healer" said since the last pull went out
     // S415 R32 (PARTY_LOCAL_FIRST): the bound on a released window (pullcap::releaseBoundOver).
@@ -1265,53 +1262,16 @@ auto capExempt(const CCharEntity* PChar) -> bool
     return partycomp::realPlayerExempt(partyComp(PChar), pullClockV2On(), pull != nullptr && pull->playerWaived);
 }
 
-// S415 R47b: the count the R47 small low-healer rule reads at camp: members (and trusts) standing at camp, plus a real
-// player alive in the camp zone (it fights where it stands; the owner is not held to the gather range), and never below
-// the pull's smoothed present (pullcap::smoothedPresentAt: the max over the last 10 s), so a member stepping out for a
-// moment does not flip the cap 1 <-> 0.
-auto capSmallCount(const CCharEntity* PChar, const xi::ZoneId zone, const position_t& camp, const Pull* pull) -> int
-{
-    int raw = 0;
-    for (const auto* PMember : withTrusts(PChar))
-    {
-        const bool realInZone = PMember != nullptr && PMember->objtype == TYPE_PC && !isPoolChar(PMember->id) && !PMember->isDead() &&
-                                PMember->loc.zone != nullptr && PMember->getZone() == zone;
-        raw += standsAtCamp(PMember, zone, camp) || realInZone ? 1 : 0;
-    }
-    const int smoothed = pull != nullptr ? pullcap::smoothedPresentAt(pull->presentSeen, partyLocalMs(timer::now())) : 0;
-    return std::max(raw, smoothed);
-}
-
-// S415 R47b: the composition cap and whether the R47 rule set it (small, with its count), for the cap line.
-struct CompCapAt
-{
-    std::optional<int> over;
-    bool               small{};
-    int                here{};
-};
-
-auto compCapAt(const CCharEntity* PChar, const xi::ZoneId zone, const position_t& camp, const Pull* pull) -> CompCapAt
+auto compCapOver(const CCharEntity* PChar, const xi::ZoneId zone, const position_t& camp) -> std::optional<int>
 {
     // S415 R44: capExempt's exemptions (a farm; a real player's party only with a real healer or the player's waiver).
     if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || capExempt(PChar))
     {
-        return {};
+        return std::nullopt;
     }
     // PULL_CLOCK_V2 (fullOk): 6+ at camp whose every healer is low (S415 R42: per job) with a melee tank is capped at
     // avg + kLowHealerFullOver (R41; 1 since R42; R38 left it uncapped), so it sizes Mid (no linking packs, linksNone).
-    // S415 R47: 4 or fewer at camp with only a low healer and a melee tank: avg + 0 (partycomp::compCapOverHere).
-    // R47b: counted by capSmallCount (smoothed, a real player in the camp zone counts).
-    const auto comp = partyCompAt(PChar, zone, camp);
-    CompCapAt  out;
-    out.here  = capSmallCount(PChar, zone, camp, pull);
-    out.over  = partycomp::compCapOverHere(comp, out.here, pullClockV2On());
-    out.small = out.over && partycomp::lowHealerSmall(comp, out.here);
-    return out;
-}
-
-auto compCapOver(const CCharEntity* PChar, const xi::ZoneId zone, const position_t& camp, const Pull* pull = nullptr) -> std::optional<int>
-{
-    return compCapAt(PChar, zone, camp, pull).over;
+    return partycomp::healerCapOver(partyCompAt(PChar, zone, camp), pullClockV2On());
 }
 
 // S415 R35: the server's base exp for a level against a mob level (what /check grades: bot_prey_window.h conOf).
@@ -1373,9 +1333,12 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     if (pull == nullptr)
     {
         const auto over = compCapOver(PChar, zone, camp);
+        // S415 R47c: a composition cap with a healer at camp is healerCapOver's low branch (low healer, melee tank): the
+        // short cap's lowHealerOnly (4 here: avg + 0).
+        const bool lowOnly = over.has_value() && partyCompAt(PChar, zone, camp).healer;
         return pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, false, false,
                                    partycomp::healerCapTop(over, presentAvg, avgAll), false, !over.has_value(),
-                                   conTopAt(present, presentAvg, avgAll, over), !capExempt(PChar));
+                                   conTopAt(present, presentAvg, avgAll, over), !capExempt(PChar), lowOnly);
     }
     const auto seen = pullcap::smoothPresent(pull->presentSeen, partyLocalMs(timer::now()), present, presentAvg);
     present         = seen.present;
@@ -1383,7 +1346,7 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     // S415 R26: the composition cap's stall (Pull::compStall) steps it up, never past the short cap's window.
     // S415 R35c: inside a Waiting look, the look's one compCapOver (Pull::overLook).
     const bool cached   = pull->overLook && pull->overZone == zone && distance(pull->overCamp, camp) < 0.01f;
-    const auto rawOver  = cached ? *pull->overLook : compCapOver(PChar, zone, camp, pull);
+    const auto rawOver  = cached ? *pull->overLook : compCapOver(PChar, zone, camp);
     // S415 R37c (PULL_CLOCK_V2): no stall's escape counts with the switch on, even one earned before a live reload.
     const bool v2       = pullClockV2On();
     const bool notch    = !v2 && pull->shortStall.notch;
@@ -1402,9 +1365,12 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     const bool exempt = capExempt(PChar);
     const bool marks  = v2 && pull->clockMarks;
     // S415 R35: the con window's top ends every window here (the step-up, the lift, the composition escape).
+    // S415 R47c: the short cap's lowHealerOnly: a composition cap (the look's raw one, before any R26 step) with a healer at
+    // camp is healerCapOver's low branch (only low healers, melee tank). It reads the smoothed present above, like the cap.
+    const bool lowOnly = rawOver.has_value() && partyCompAt(PChar, zone, camp).healer;
     auto out = pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, notch, lifted,
                                    partycomp::healerCapTop(compOver, presentAvg, avgAll), released, !rawOver.has_value(),
-                                   conTopAt(present, presentAvg, avgAll, rawOver, marks), !exempt);
+                                   conTopAt(present, presentAvg, avgAll, rawOver, marks), !exempt, lowOnly);
     // S415 R37c: the link rule is off for 6+ here with a real healer and no mark, exempt and set_camp parties too (their
     // ceiling is untouched). An exempt party's compCapOver is nullopt whatever its healers: read its composition (only then).
     if (v2 && !marks && present >= preywin::kFullParty)
@@ -3347,7 +3313,7 @@ auto giveUpOfferCapped(const CCharEntity* PLeader) -> bool
     {
         return false;
     }
-    return compCapOver(PLeader, it->second.zone, it->second.camp, &it->second).has_value();
+    return compCapOver(PLeader, it->second.zone, it->second.camp).has_value();
 }
 
 // S415 R37 (PULL_CLOCK_V2): see bots.h.
@@ -3431,16 +3397,11 @@ auto partyPreyFit(const CCharEntity* PLeader, const int level) -> preywin::Fit
         return preywin::legacyFit(level);
     }
     std::vector<partycomp::Member> members;
-    int                            canBeHere = 0; // S415 R47b: alive and in the leader's zone (the R47 rule's count)
     for (const auto* PMember : withTrusts(PLeader))
     {
         if (PMember != nullptr)
         {
             members.push_back({ static_cast<std::uint8_t>(PMember->GetMJob()), static_cast<int>(PMember->GetMLevel()), true });
-            canBeHere += !PMember->isDead() && PMember->loc.zone != nullptr && PLeader->loc.zone != nullptr &&
-                                 PMember->getZone() == PLeader->getZone()
-                             ? 1
-                             : 0;
         }
     }
     // compCapOver's exemptions: a real player's party, a farm party (no composition cap). S415 R35b: their pull is never
@@ -3452,10 +3413,7 @@ auto partyPreyFit(const CCharEntity* PLeader, const int level) -> preywin::Fit
     {
         // PULL_CLOCK_V2 (fullOk): a party of 6+ with a real healer picks as Full, as it pulls with 6 at camp; 6+ whose
         // every healer is low (S415 R42: per job) with a melee tank gets avg + kLowHealerFullOver (1) and picks as Mid.
-        // S415 R47: 4 or fewer with only a low healer and a melee tank: avg + 0, as it pulls (compCapOver). R47b: counted
-        // over the members that can be at camp (alive, in the leader's zone), not the whole party: a 6-member party with
-        // two dead or away would pick an avg+1 camp that the pull (4 at camp: avg + 0) cannot use.
-        over = partycomp::compCapOverHere(comp, canBeHere, pullClockV2On());
+        over = partycomp::healerCapOver(comp, pullClockV2On());
     }
     auto fit = preywin::fitFor(level, static_cast<int>(members.size()), over, baseExpOf, exempt);
     // S415 R38b: with a low healer the link rule stays on at camp (pullLevels' linkFree), so linking packs are not its prey.
@@ -3772,8 +3730,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                             nearest = distance(PMob->loc.p, POther->loc.p);
                         }
                     }
-                    list += fmt::format("{}{} lv{} ({:.0f} from camp, {:.0f} from the next, on {})", list.empty() ? "" : "; ", PMob->getName(),
-                                        static_cast<int>(PMob->GetMLevel()), distance(PMob->loc.p, pull->camp), nearest,
+                    list += fmt::format("{}{} lv{} ({:.0f} from camp, {}, on {})", list.empty() ? "" : "; ", PMob->getName(),
+                                        static_cast<int>(PMob->GetMLevel()), distance(PMob->loc.p, pull->camp),
+                                        nearest < 0.0f ? std::string("alone") : fmt::format("{:.0f} from the next", nearest),
                                         PMob->GetBattleTarget() != nullptr ? PMob->GetBattleTarget()->getName() : std::string("?"));
                 }
                 ShowInfoFmt("bots: {}'s party monsters: {}", PChar->getName(), list);
@@ -3863,10 +3822,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             // Ready is judged for when this one would get to camp; with nothing to pull, on the party as it is.
             ShortSkip skipped;
             // S415 R35c: one compCapOver per Waiting look: every pullLevels of this look (pickTarget's included) reuses it.
-            const auto capLook  = compCapAt(PChar, pull->zone, camp, pull);
-            const auto lookOver = capLook.over;
-            pull->overSmall     = capLook.small;
-            pull->overHere      = capLook.here;
+            const auto lookOver = compCapOver(PChar, pull->zone, camp);
             pull->overLook      = lookOver;
             pull->overZone      = pull->zone;
             pull->overCamp      = camp;
@@ -3896,8 +3852,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R19 (PARTY_LOCAL_FIRST): once per pull, the nearest mob the short-party cap kept it off.
                 pull->shortSkipSaid = true;
                 const auto lv       = pullLevels(PChar, pull, camp);
-                ShowInfoFmt("bots: {} skips {} lv{}: party short ({} here, avg {}, pulls up to lv{})", PChar->getName(), skipped.mob->getName(),
-                            static_cast<int>(skipped.mob->GetMLevel()), lv.present, lv.presentAvg, pullcap::maxPullLevel(lv));
+                // S415 R47c: "low healer" when the short cap's lowHealerOnly lowered it (4 here: avg + 0).
+                ShowInfoFmt("bots: {} skips {} lv{}: party short{} ({} here, avg {}, pulls up to lv{})", PChar->getName(), skipped.mob->getName(),
+                            static_cast<int>(skipped.mob->GetMLevel()), lv.lowHealerShort ? ", low healer" : "", lv.present, lv.presentAvg,
+                            pullcap::maxPullLevel(lv));
             }
             if (skipped.linkMob != nullptr && !pull->linkSkipSaid)
             {
@@ -3989,33 +3947,27 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 if (top != pull->compCapSaid)
                 {
                     const auto comp = partyCompAt(PChar, pull->zone, camp);
-                    // S415 R47b: the lines below at most once per top per minute (a 4/5 count flapping re-said them).
-                    const bool lineDue = partycomp::capLineDue(pull->compCapLineAt, top, partyLocalMs(tick));
-                    if (lineDue && !over)
+                    if (!over)
                     {
                         ShowInfoFmt("bots: {}'s party composition cap is off ({})", lead,
                                     comp.healer ? fmt::format("healer lv{}", comp.healerTop) : std::string("exempt"));
                     }
-                    else if (lineDue && !comp.healer)
+                    else if (!comp.healer)
                     {
                         ShowInfoFmt("bots: {}'s party has no healer: recruiting one / pulls capped at lv{} (avg {}, {} here)", lead, top, lv.presentAvg,
                                     lv.present);
                     }
-                    else if (lineDue)
+                    else
                     {
                         // S415 R42: the job too (an RDM under 35 is low): "healer is lv20 RDM with a melee tank".
-                        // S415 R47: the reason when 4 or fewer here pull at avg + 0 (compCapOverHere). R47b: from the look's own
-                        // compCapAt (pull->overSmall / overHere: the count that set lookOver, which this lv was built on) and
-                        // the R26 step pullLevels applied (none with PULL_CLOCK_V2).
-                        ShowInfoFmt("bots: {}'s party healer is lv{} {} with a melee tank: pulls capped at lv{} (avg {}, {} here{})", lead, comp.healerTop,
-                                    partycomp::healerName(comp.healerJob), top, lv.presentAvg, lv.present,
-                                    partycomp::capSmallSuffix(pull->overSmall, pull->overHere, v2 ? 0 : pull->compStall.step));
+                        ShowInfoFmt("bots: {}'s party healer is lv{} {} with a melee tank: pulls capped at lv{} (avg {}, {} here)", lead, comp.healerTop,
+                                    partycomp::healerName(comp.healerJob), top, lv.presentAvg, lv.present);
                     }
                     pull->compCapSaid = top;
                     // S415 R44: a party with a real player hears why, once per Pull (capToldText).
                     if (over && !pull->capTold && PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty))
                     {
-                        const auto told = partycomp::capToldText(partyComp(PChar), pull->overSmall); // S415 R47b: the R47 reason
+                        const auto told = partycomp::capToldText(partyComp(PChar));
                         // S415 R44b: marked told only when the line was queued (callout: not quiet, withPlayer).
                         if (callout(bot, told, false))
                         {

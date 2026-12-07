@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cctype>
-#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -200,60 +199,6 @@ inline auto healerCapOver(const Comp& c, const bool fullOk = false) -> std::opti
         return fullOk && c.here >= kFullParty ? kLowHealerFullOver : 1;
     }
     return std::nullopt;
-}
-
-// S415 R47 (41.5.28 Fort Ghelsba: Yseult WAR13 / Wendell WAR15 / Edwin THF10 / Wilonelle RDM10, 4 here, capped at avg+1 =
-// lv13, pulled an Orcish_Neckchopper lv13, an add joined, the RDM10 ran dry in ~3 min, 3 of 4 died): a party whose only
-// healer is low with a melee tank and kLowHealerSmallHere or fewer counted here pulls at the no-healer cap, avg + 0.
-// 5 here keeps avg + 1; 6+ keeps kLowHealerFullOver.
-// R47b: `here` is the caller's count, not Comp::here: at camp, bot_pull.cpp capSmallCount (standing at camp, or a real
-// player alive in the camp zone; at least the smoothed present, pullcap::smoothedPresentAt); for a camp pick,
-// partyPreyFit's members alive in the leader's zone. Comp::here still sizes healerCapOver's Full test.
-inline constexpr int kLowHealerSmallHere = 4;
-
-inline auto lowHealerSmall(const Comp& c, const int here) -> bool
-{
-    return c.healer && c.lowHealer && c.meleeTank && here <= kLowHealerSmallHere;
-}
-
-// S415 R47: the composition cap with the count here (bot_pull.cpp compCapOver, partyPreyFit; both are PARTY_LOCAL_FIRST
-// only). healerCapOver keeps its meaning (and its R25-R44 callers that only ask whether a cap applies); this only lowers
-// a small low-healer party's over to 0, so 0 no longer means "no healer" alone. The R26 stall (PULL_CLOCK_V2 off) keys on
-// whether a cap applies, not its value, so its step-up and lift run on the same clock as before (from avg + 0).
-inline auto compCapOverHere(const Comp& c, const int here, const bool fullOk) -> std::optional<int>
-{
-    const auto over = healerCapOver(c, fullOk);
-    return over && lowHealerSmall(c, here) ? std::optional<int>{ 0 } : over;
-}
-
-// S415 R47b: the cap line (bot_pull.cpp) is said at most once per top per kCapLineRepeatMs (a count flapping at 4/5
-// re-logged it every few seconds). said: top -> ms last said. true: say it now (and noted).
-inline constexpr std::int64_t kCapLineRepeatMs = 60 * 1000;
-
-inline auto capLineDue(std::map<int, std::int64_t>& said, const int top, const std::int64_t now) -> bool
-{
-    if (const auto it = said.find(top); it != said.end() && now - it->second < kCapLineRepeatMs)
-    {
-        return false;
-    }
-    said[top] = now;
-    return true;
-}
-
-// S415 R47b: the cap line's reason when the R47 rule set the cap (small): its count and, with PULL_CLOCK_V2 off, the
-// R26 step that the line's top already includes.
-inline auto capSmallSuffix(const bool small, const int here, const int step) -> std::string
-{
-    if (!small)
-    {
-        return {};
-    }
-    std::string out = ", " + std::to_string(here) + " here for the cap, " + std::to_string(kLowHealerSmallHere) + " or fewer: avg+0";
-    if (step > 0)
-    {
-        out += " (stepped " + std::to_string(step) + ")";
-    }
-    return out;
 }
 
 // S415 R38b: whether the healer at camp counts as a real one for the link rule (pullclock::linkFree). rawOver: the
@@ -558,16 +503,11 @@ inline auto playerPullAnyway(const std::string& lower) -> bool
 }
 
 // S415 R44: the party chat line when the composition cap starts for a party with a real player (once per camp).
-// S415 R47b: small: the R47 rule set the cap (4 or fewer here with only a low healer): the line says so.
-inline auto capToldText(const Comp& c, const bool small = false) -> std::string
+inline auto capToldText(const Comp& c) -> std::string
 {
     if (!c.healer)
     {
         return "No healer here, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM/RDM.";
-    }
-    if (small)
-    {
-        return "Only a few of us here and our healer can't carry tough pulls yet, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM.";
     }
     return "Our healer can't carry tough pulls yet, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM.";
 }

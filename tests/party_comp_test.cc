@@ -11,10 +11,8 @@
 #include "bot_pull_cap.h"
 #include "tests/base_exp_table.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <iostream>
-#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -471,81 +469,43 @@ int main()
         check(capToldText(pokes) == "No healer here, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM/RDM.", "R44 cap line");
     }
 
-    // ---- S415 R47: a low healer with a melee tank and 4 or fewer here pulls at avg + 0 (the no-healer cap) ----
-    // R47b: the count is the caller's (bot_pull.cpp capSmallCount at camp, partyPreyFit's alive-in-zone for a pick).
+    // ---- S415 R47c: the short cap's lowHealerOnly: 4 here with only a low healer and a melee tank pulls at avg + 0 ----
+    // bot_pull.cpp pullLevels passes lowHealerOnly = a composition cap with a healer at camp (healerCapOver's low branch).
     {
-        using bots::preywin::Tier;
-        using bots::preywin::tierOf;
+        using namespace bots::pullcap;
+        const auto lowOnly = [](const Comp& c) { return healerCapOver(c).has_value() && c.healer; };
         // Yseult's party at Fort Ghelsba (41.5.28): WAR13 WAR15 THF10 RDM10, 4 here, avg 12: was lv13, now lv12.
         const std::vector<Member> yseult{ { kWAR, 13 }, { kWAR, 15 }, { kTHF, 10 }, { kRDM, 10 } };
         const auto                y4 = compOf(yseult);
-        check(lowHealerSmall(y4, 4), "R47 Yseult (4 here): small low-healer party");
-        check(healerCapOver(y4, true) == 1, "R47 Yseult (4 here): healerCapOver keeps its meaning (avg + 1)");
-        check(compCapOverHere(y4, 4, true) == 0 && compCapOverHere(y4, 4, false) == 0, "R47 Yseult (4 here): avg + 0 (v2 on and off)");
-        check(healerCapTop(compCapOverHere(y4, 4, true), 12, 12) == 12, "R47 Yseult (4 here): top lv12 (the lv13 Neckchopper refused)");
-        check(tierOf(4, compCapOverHere(y4, 4, true)) == Tier::Low, "R47 Yseult (4 here): tier Low, as before");
-        check(compCapOverHere(y4, 3, true) == 0 && compCapOverHere(y4, 2, true) == 0, "R47 3 / 2 here: avg + 0");
-        // 5 here: avg + 1, as before.
+        check(lowOnly(y4) && shortCapOver(4, true) == 0 && shortCapOver(4, false) == 1, "R47c RDM10 + WAR, 4 here: short cap 0 (1 without a low healer)");
+        check(shortCapOver(3, true) == 0 && shortCapOver(5, true) == 2 && !shortCapOver(6, true).has_value(), "R47c 3 here 0, 5 here 2, 6 here none (unchanged)");
+        const auto at = [&](const Comp& c, const int present, const bool notch) {
+            return pullLevels(15, static_cast<int>(yseult.size()) + 2, 12, true, present, 12, notch, false, healerCapTop(healerCapOver(c), 12, 12), false,
+                              !healerCapOver(c).has_value(), std::nullopt, true, lowOnly(c));
+        };
+        const auto lv4 = at(y4, 4, false);
+        check(maxPullLevel(lv4) == 12 && lv4.shortCapped && lv4.lowHealerShort && !lv4.healerCapped,
+              "R47c Yseult (4 here): pulls up to lv12 (the lv13 Neckchopper refused), the short cap's, low healer");
         auto five = yseult;
         five.push_back({ kMNK, 12 });
-        const auto y5 = compOf(five);
-        check(!lowHealerSmall(y5, 5) && compCapOverHere(y5, 5, true) == 1 && compCapOverHere(y5, 5, false) == 1, "R47 5 here: avg + 1 (unchanged)");
-        // 6 here: kLowHealerFullOver (1), Mid, linksNone.
-        auto six = five;
-        six.push_back({ kWAR, 12 });
-        const auto y6 = compOf(six);
-        check(compCapOverHere(y6, 6, true) == kLowHealerFullOver && tierOf(6, compCapOverHere(y6, 6, true)) == Tier::Mid && lowHealerFull(y6, false),
-              "R47 6 here: avg + kLowHealerFullOver (1), Mid, linksNone (unchanged)");
-        // R47b item 1: a 6-member party with 2 dead or away picks with avg + 0 (partyPreyFit passes the members that can be
-        // at camp, 4), the same over its pull has with 4 at camp; the whole-party comp is what the pick builds.
-        check(compCapOverHere(y6, 4, true) == 0 && compCapOverHere(y6, 4, false) == 0, "R47b pick: 6 in party, 2 dead/away (4 can be at camp): avg + 0");
-        // A real healer: unchanged (no cap).
-        const auto real = compOf({ { kWAR, 13 }, { kWAR, 15 }, { kTHF, 10 }, { kWHM, 13 } });
-        check(!compCapOverHere(real, 4, true).has_value() && !lowHealerSmall(real, 4), "R47 WHM13 (4 here): no composition cap (unchanged)");
-        const auto rdm35 = compOf({ { kWAR, 36 }, { kWAR, 36 }, { kTHF, 35 }, { kRDM, 35 } });
-        check(!compCapOverHere(rdm35, 4, true).has_value(), "R47 RDM35 (4 here): no composition cap (unchanged)");
-        // A curing PLD tank beside the RDM10: no melee tank, so no cap (unchanged).
-        const auto pld = compOf({ { kPLD, 13 }, { kWAR, 15 }, { kTHF, 10 }, { kRDM, 10 } });
-        check(!compCapOverHere(pld, 4, true).has_value() && !lowHealerSmall(pld, 4), "R47 PLD tank + RDM10 (4 here): no cap (unchanged)");
-        // No healer: avg + 0, as before (not this rule's reason).
+        const auto y5  = compOf(five);
+        const auto lv5 = at(y5, 5, false);
+        check(shortCapOver(5, lowOnly(y5)) == 2 && maxPullLevel(lv5) == 13 && !lv5.lowHealerShort, "R47c RDM10 + WAR, 5 here: short cap 2, composition avg + 1 (lv13)");
+        // A real healer: the short cap as before (4 here: +1).
+        const auto whm = compOf({ { kWAR, 13 }, { kWAR, 15 }, { kTHF, 10 }, { kWHM, 13 } });
+        const auto lvW = at(whm, 4, false);
+        check(!lowOnly(whm) && shortCapOver(4, lowOnly(whm)) == 1 && maxPullLevel(lvW) == 13 && !lvW.lowHealerShort, "R47c WHM13 + WAR, 4 here: short cap 1 (unchanged)");
+        // No healer: avg + 0 from the composition cap, as before; the flag stays off.
         const auto none = compOf({ { kWAR, 13 }, { kWAR, 15 }, { kTHF, 10 }, { kMNK, 10 } });
-        check(compCapOverHere(none, 4, true) == 0 && healerCapOver(none, true) == 0 && !lowHealerSmall(none, 4), "R47 no healer (4 here): avg + 0 (unchanged)");
-        // The R26 stall (PULL_CLOCK_V2 off) keys on whether a cap applies, so 1 -> 0 (5 -> 4 here) does not restart it, and
-        // its step 1 is one level more from the new base (avg + 1), step 2 the cap off: the same clock as before.
-        {
-            using namespace bots::pullcap;
-            CompStall s;
-            check(compStallStep(s, compCapOverHere(y5, 5, false), false, true, 1000) == 0, "R47 stall: starts at 5 here");
-            check(compStallStep(s, compCapOverHere(y5, 4, false), false, true, 1000 + kCompDryMs / 2) == 0 && s.since == 1000,
-                  "R47 stall: 5 -> 4 here keeps the clock");
-            check(compStallStep(s, compCapOverHere(y5, 4, false), false, true, 1000 + kCompDryMs) == 1, "R47 stall: step 1 on the same clock");
-            check(compStallOver(compCapOverHere(y4, 4, false), 1, 4, false) == 1 && !compStallOver(compCapOverHere(y4, 4, false), 2, 4, false).has_value(),
-                  "R47 stall: step 1 avg + 1, step 2 cap off");
-            // R47b item 2: the count is the smoothed present (max over 10 s): 5 seen 4 s ago keeps avg + 1 while the raw
-            // count dips to 4; after the window it is 4 (avg + 0). Stale rows are left out without a new sample.
-            std::vector<PresentSample> rows;
-            smoothPresent(rows, 10'000, 5, 12);
-            smoothPresent(rows, 14'000, 4, 12);
-            check(smoothedPresentAt(rows, 14'000) == 5 && compCapOverHere(y5, std::max(4, smoothedPresentAt(rows, 14'000)), true) == 1,
-                  "R47b smoothed: a 5 -> 4 dip inside 10 s keeps avg + 1");
-            check(smoothedPresentAt(rows, 20'000) == 4 && compCapOverHere(y5, std::max(4, smoothedPresentAt(rows, 20'000)), true) == 0,
-                  "R47b smoothed: 4 after the window: avg + 0");
-            check(smoothedPresentAt(rows, 30'000) == 0 && smoothedPresentAt({}, 1) == 0, "R47b smoothed: stale or empty rows read 0 (the raw count decides)");
-        }
-        // R47b item 3: the cap line once per top per minute; the suffix only when the R47 rule set the cap.
-        {
-            std::map<int, std::int64_t> said;
-            check(capLineDue(said, 12, 0) && capLineDue(said, 13, 5'000) && !capLineDue(said, 12, 10'000) && !capLineDue(said, 13, 60'000) &&
-                      capLineDue(said, 12, 60'000) && capLineDue(said, -1, 61'000),
-                  "R47b cap line: once per top per 60 s");
-            check(capSmallSuffix(true, 4, 0) == ", 4 here for the cap, 4 or fewer: avg+0" && capSmallSuffix(true, 3, 1) == ", 3 here for the cap, 4 or fewer: avg+0 (stepped 1)" &&
-                      capSmallSuffix(false, 4, 0).empty(),
-                  "R47b cap line suffix: count and step from the look");
-        }
-        // R47b item 4: a party with a player is told the R47 reason.
-        check(capToldText(y4, true).find("Only a few of us here") == 0 && capToldText(y5) == capToldText(y5, false) &&
-                  capToldText(none, true) == capToldText(none),
-              "R47b told line: small names the count; no healer keeps its line");
+        const auto lvN  = at(none, 4, false);
+        check(!lowOnly(none) && maxPullLevel(lvN) == 12 && lvN.healerCapped && !lvN.lowHealerShort, "R47c no healer, 4 here: avg + 0 by the composition cap (unchanged)");
+        // The R22 step-up still works from 0: nothing pullable for kShortDryMs -> notch -> one level more (lv13).
+        ShortStall st;
+        check(shortStallStep(st, lv4.isShort, 4, false, true, 1000) == StallEvent::None &&
+                  shortStallStep(st, lv4.isShort, 4, false, true, 1000 + kShortDryMs) == StallEvent::Notch,
+              "R47c step-up: the short stall notches as before");
+        const auto lv4n = at(y4, 4, st.notch);
+        check(maxPullLevel(lv4n) == 13, "R47c step-up from 0: one level more (lv13)");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
