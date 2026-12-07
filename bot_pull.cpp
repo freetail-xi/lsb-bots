@@ -1605,18 +1605,31 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
     // Asked of a would-be best only, over the live list sorted by x (isCrowded's), within kAggroScan of the target.
     const bool aggroRuleOn = partyLocalFirstOn() && PChar->PParty != nullptr && !pull.force;
     const int  aggroTop    = pullcap::maxPullLevel(lv);
+    // R49b: answered once per target in this call (aggroSeen); the cheap tests (level, flat |dx| |dz|, distance) before
+    // the mob-mod and CheckMob reads.
+    std::unordered_map<CMobEntity*, CMobEntity*> aggroSeen;
     const auto aggroBeside = [&](CMobEntity* PMob) -> CMobEntity*
     {
+        if (const auto seen = aggroSeen.find(PMob); seen != aggroSeen.end())
+        {
+            return seen->second;
+        }
         buildByX();
         constexpr float kAggroScan = 50.0f; // wider than any detection range in the data (sight 15, sound 8 by default)
         const float     x          = PMob->loc.p.x;
+        const float     z          = PMob->loc.p.z;
         CMobEntity*     PNear      = nullptr;
         float           near       = 0.0f;
         auto it = std::lower_bound(byX.begin(), byX.end(), x - kAggroScan, [](const auto& e, const float v) { return e.first < v; });
         for (; it != byX.end() && it->first <= x + kAggroScan; ++it)
         {
             auto* POther = it->second;
-            if (POther == PMob || static_cast<int>(POther->GetMLevel()) <= aggroTop || POther->PAI == nullptr || POther->PMaster != nullptr ||
+            if (POther == PMob || static_cast<int>(POther->GetMLevel()) <= aggroTop || std::fabs(POther->loc.p.z - z) > kAggroScan)
+            {
+                continue;
+            }
+            const float away = distance(POther->loc.p, PMob->loc.p);
+            if (away > kAggroScan || (PNear != nullptr && away >= near) || POther->PAI == nullptr || POther->PMaster != nullptr ||
                 POther->PAI->IsEngaged() || POther->isDead())
             {
                 continue;
@@ -1627,19 +1640,29 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
             facts.aggressive  = (always || POther->m_Aggro) && !POther->m_neutral && POther->getMobMod(xi::MobMod::NoAggro) == 0 &&
                                (POther->m_roamFlags & xi::RoamFlag::Follow) == xi::RoamFlag::None &&
                                !(((POther->m_roamFlags & xi::RoamFlag::Worm) != xi::RoamFlag::None) && POther->IsNameHidden());
+            if (!facts.aggressive)
+            {
+                continue;
+            }
             facts.alwaysAggro = always;
-            facts.tooWeak     = charutils::CheckMob(PChar->GetMLevel(), POther) == EMobDifficulty::TooWeak;
             facts.level       = static_cast<int>(POther->GetMLevel());
-            facts.away        = distance(POther->loc.p, PMob->loc.p);
+            facts.away        = away;
             facts.sight       = (detects & xi::Detects::Sight) != xi::Detects::None ? static_cast<float>(POther->getMobMod(xi::MobMod::SightRange)) : 0.0f;
             facts.sound       = (detects & xi::Detects::Hearing) != xi::Detects::None ? static_cast<float>(POther->getMobMod(xi::MobMod::SoundRange)) : 0.0f;
             facts.ambush      = (POther->m_Behavior & xi::Behavior::AggroAmbush) != xi::Behavior::None;
-            if (partyready::aggroBesideRefuses(facts, aggroTop) && (PNear == nullptr || facts.away < near))
+            facts.facing      = facts.sight > away && facing(POther->loc.p, PMob->loc.p, 64); // CanDetectTarget's sight cone
+            if (away >= partyready::aggroReach(facts))
+            {
+                continue;
+            }
+            facts.tooWeak = charutils::CheckMob(PChar->GetMLevel(), POther) == EMobDifficulty::TooWeak;
+            if (partyready::aggroBesideRefuses(facts, aggroTop))
             {
                 PNear = POther;
-                near  = facts.away;
+                near  = away;
             }
         }
+        aggroSeen.emplace(PMob, PNear);
         return PNear;
     };
 
@@ -4216,7 +4239,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R36c: or the capped pass's hard target is barred (capBarred: not pullable, and the skip).
                 const bool  liftedNow = familyDry || (pull->boundHere && capBarred) ||
                                        preywin::dryClockRuns(pull->boundHere, tooFewNow, released, preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped),
-                                                             noLift);
+                                                             noLift || skipped.aggroMob != nullptr); // R49b: aggro-refused prey runs it like noLift
                 const bool  linkStuck = skipped.linkMob != nullptr && noLift;
                 const auto  nowMs     = partyLocalMs(tick);
                 if ((!belowHold || familyDry) &&

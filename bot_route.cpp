@@ -7664,37 +7664,41 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
 
 // S415 R49 item 1: the ms a camp head-out waits so the planner's landing door is open (partylocal::headOutHoldMs). On a
 // landing = the planner's onLanding test at the start node: within kReturnLanding (flat) of a line out of this zone that
-// pairs with the line the bot came in by (m_PrevZonelineID). 0: not on a landing, no stamp, or the hold is over.
-auto landingHoldMs(const CCharEntity* PChar) -> std::int64_t
+// pairs with the line the bot came in by (m_PrevZonelineID). ms 0: not on a landing, no stamp, or the hold is over.
+// R49b: doorTo is the refused door's destination zone (the planner keeps that door for a goal in that zone).
+auto landingHold(const CCharEntity* PChar) -> LandingHold
 {
     if (PChar == nullptr || PChar->loc.zone == nullptr)
     {
-        return 0;
+        return {};
     }
     const auto stamp = zoneEntries().at.find(PChar->id);
     if (stamp == zoneEntries().at.end())
     {
-        return 0;
+        return {};
     }
     const auto ago = steadyMs(timer::now()) - stamp->second;
     if (partylocal::headOutHoldMs(true, true, ago) == 0)
     {
-        return 0; // past the hold: the edge walk below is not needed
+        return {}; // past the hold: the edge walk below is not needed
     }
-    const auto zone      = zoneIndex(PChar->getZone());
-    bool       onLanding = false;
+    const auto  zone = zoneIndex(PChar->getZone());
+    LandingHold hold;
+    bool        onLanding = false;
     if (zone >= 0 && static_cast<std::size_t>(zone) < gExits.size())
     {
         for (const auto ei : gExits[static_cast<std::size_t>(zone)])
         {
             if (ei < gEdges.size() && distance(PChar->loc.p, gEdges[ei].origin, true) <= kReturnLanding && pairedArrival(PChar, gEdges[ei]))
             {
-                onLanding = true;
+                onLanding   = true;
+                hold.doorTo = gEdges[ei].to;
                 break;
             }
         }
     }
-    return partylocal::headOutHoldMs(onLanding, true, ago);
+    hold.ms = partylocal::headOutHoldMs(onLanding, true, ago);
+    return hold;
 }
 
 auto shipDenied(const xi::ZoneId from, const xi::ZoneId to, const CCharEntity* PChar) -> std::string_view

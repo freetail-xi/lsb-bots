@@ -403,8 +403,8 @@ inline auto linkRule(const int present, const int linkers, const int mobLevel, c
 //   not engaged.
 // - CanDetectTarget: Sight (Detects::Sight) under MobMod::SightRange (default 15) and facing; Hearing under
 //   MobMod::SoundRange (default 8); AggroAmbush under 3; (Magic / LowHP / Ability: casts, < 75% HP, a WS: not counted here).
-// The puller walks up to the target, so a mob whose reach covers the target adds to the pull. Facing is not judged (a
-// roaming mob turns). 41.5.31: Amore (no healer, pulls up to lv15) pulled Night_Bats lv15 with Star_Bat lv19 (hearing)
+// The puller walks up to the target, so a mob whose reach covers the target adds to the pull. R49b: sight counts only when
+// the mob faces the target (the server's facing(mob, target, 64)); LOS is not judged. 41.5.31: Amore (no healer, pulls up to lv15) pulled Night_Bats lv15 with Star_Bat lv19 (hearing)
 // 0 yalms from it; 5 of 5 died.
 struct AggroFacts
 {
@@ -414,6 +414,7 @@ struct AggroFacts
     int   level{};       // the mob's level
     float away{};        // from the target
     float sight{};       // SightRange when it detects by sight, else 0
+    bool  facing{ true }; // R49b: the mob faces the target (facing(mob, target, 64)): sight needs it
     float sound{};       // SoundRange when it detects by hearing, else 0
     bool  ambush{};      // Behavior::AggroAmbush (3 yalms)
 };
@@ -422,7 +423,7 @@ inline constexpr float kAmbushRange = 3.0f;
 
 inline auto aggroReach(const AggroFacts& f) -> float
 {
-    return std::max({ f.sight, f.sound, f.ambush ? kAmbushRange : 0.0f });
+    return std::max({ f.facing ? f.sight : 0.0f, f.sound, f.ambush ? kAmbushRange : 0.0f });
 }
 
 // maxPull: the party's top pull level. Refused: an aggressive mob above it that would aggro the puller at the target.

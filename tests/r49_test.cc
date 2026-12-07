@@ -143,6 +143,66 @@ int main()
         check(many.rows[kLeader].size() == campreach::kStuckSpotsMax, "3c: bounded to 8 rows per leader");
     }
 
+    // ---- R49b ----
+    {
+        // 1: the member thinks first in the tick both run out; then the leader extends; then the member adopts.
+        using campreach::MemberLeg;
+        using campreach::memberLastLeg;
+        const std::int64_t until = 2000 * kMin;
+        campreach::LastLeg leg;
+        // Tick T (= until): member first. The leader's outing still has the shared deadline.
+        check(memberLastLeg(0, true, until, leg.extendedTo, until, until) == MemberLeg::Defer, "R49b 1: member first at the deadline -> waits for the leader");
+        check(memberLastLeg(1, true, until, leg.extendedTo, until, until) == MemberLeg::Defer, "R49b 1: member 1 line out -> waits too");
+        check(memberLastLeg(2, true, until, leg.extendedTo, until, until) == MemberLeg::AsBefore, "R49b 1: member 2 lines out -> runs out as before");
+        // The leader thinks: extends (its outing until moves).
+        check(campreach::lastLegExtends(leg, until, 0), "R49b 1: then the leader extends");
+        const std::int64_t leadUntil = leg.extendedTo;
+        // The expired-walk erase in joinOuting is not reached any more (the leader's until moved), and before it was kept.
+        check(campreach::expiredOutingKept(true, until, until + 1000), "R49b 1: joinOuting keeps the leader's walk at its deadline");
+        check(!campreach::expiredOutingKept(true, until, until + campreach::kLegDecideMs + 1), "R49b 1: ... for at most 30 s");
+        check(!campreach::expiredOutingKept(false, until, until + 1000), "R49b 1: a leader whose own walk ended: erased as before");
+        // Next tick: the member adopts.
+        check(memberLastLeg(0, true, leadUntil, leg.extendedTo, until, until + 500) == MemberLeg::Adopt, "R49b 1: next tick the member adopts the extension");
+        // The leader ended instead (no outing): as before. A leader that never decides: the defer ends after 30 s.
+        check(memberLastLeg(0, false, 0, 0, until, until) == MemberLeg::AsBefore, "R49b 1: the leader ended its walk -> as before");
+        campreach::LastLeg none;
+        check(memberLastLeg(0, true, until, none.extendedTo, until, until + campreach::kLegDecideMs + 1) == MemberLeg::AsBefore,
+              "R49b 1: a leader that never decides -> the member runs out after 30 s");
+        // A later deadline that is not a recorded extension (a new head-out) is not adopted.
+        check(memberLastLeg(0, true, until + 5 * kMin, none.extendedTo, until, until + 500) != MemberLeg::Adopt, "R49b 1: an unrecorded later deadline is not adopted");
+    }
+    {
+        // 2: the landing hold keeps the R48 chain row live past kChainMs.
+        campreach::ChainBook book;
+        const std::int64_t   t0 = 3000 * kMin;
+        book.note(9, 140, campreach::kNoRow, t0);
+        // The run-out at t0, the leader zones in 4 min later and holds 5 min on the landing.
+        const std::int64_t holdEnd = t0 + 9 * kMin;
+        book.keepUntil(9, holdEnd + campreach::kChainAfterHoldMs, t0 + 4 * kMin);
+        check(book.peek(9, holdEnd).has_value(), "R49b 2: the row is still live when the hold ends (9 min after the run-out)");
+        check(book.take(9, holdEnd + 1000).has_value(), "R49b 2: and is taken by the pick after the hold");
+        campreach::ChainBook plain;
+        plain.note(9, 140, campreach::kNoRow, t0);
+        check(!plain.take(9, holdEnd).has_value(), "R49b 2 repro: without the keep it was gone (5 min)");
+        campreach::ChainBook stale;
+        stale.note(9, 140, campreach::kNoRow, t0);
+        stale.keepUntil(9, t0 + 20 * kMin, t0 + 6 * kMin);
+        check(!stale.peek(9, t0 + 7 * kMin).has_value(), "R49b 2: a row already stale is not revived");
+    }
+    {
+        // 3: sight needs facing (CanDetectTarget's facing(mob, target, 64)).
+        partyready::AggroFacts f;
+        f.aggressive = true;
+        f.level      = 19;
+        f.away       = 12.0f;
+        f.sight      = 15.0f;
+        f.facing     = false;
+        check(!partyready::aggroBesideRefuses(f, 15), "R49b 3: sight 15 at 12 yalms, not facing the target -> not");
+        f.sound = 8.0f;
+        f.away  = 5.0f;
+        check(partyready::aggroBesideRefuses(f, 15), "R49b 3: hearing needs no facing -> refused at 5");
+    }
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

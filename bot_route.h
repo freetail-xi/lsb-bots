@@ -62,8 +62,13 @@ auto nearestZoneLine(const CCharEntity* PChar) -> std::optional<position_t>;
 auto shipDenied(xi::ZoneId from, xi::ZoneId to, const CCharEntity* PChar) -> std::string_view;
 
 // S415 R49 item 1: ms a camp head-out waits while the bot stands on the landing of the line it just came through and the
-// planner still refuses that door (partylocal::headOutHoldMs). 0: head out now.
-auto landingHoldMs(const CCharEntity* PChar) -> std::int64_t;
+// planner still refuses that door (partylocal::headOutHoldMs). ms 0: head out now. R49b: doorTo, that door's destination.
+struct LandingHold
+{
+    std::int64_t ms{};
+    xi::ZoneId   doorTo{ xi::ZoneId::Unknown };
+};
+auto landingHold(const CCharEntity* PChar) -> LandingHold;
 
 // A shop plan this character should not be given. Same zone is open. A missing Kazham pass,
 // boarding permit, or ferry ticket is closed, and so is a pair already over the hop cap.

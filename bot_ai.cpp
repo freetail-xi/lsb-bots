@@ -5042,6 +5042,13 @@ void joinOuting(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds*/
     const Outing copied = *src;
     if (copied.until != timer::time_point{} && tick >= copied.until)
     {
+        // S415 R49b (PARTY_LOCAL_FIRST): the leader still holds its own walk at its deadline: it decides (the last leg's
+        // extension, or the end) on its own think. Not erased here for campreach::kLegDecideMs; nothing is copied meanwhile.
+        if (partyLocalFirstOn() &&
+            campreach::expiredOutingKept(leadWalk != outings.end(), partyLocalMs(copied.until), partyLocalMs(tick)))
+        {
+            return;
+        }
         if (copied.campKey != 0)
         {
             campWalks.erase(copied.campKey);
@@ -7460,10 +7467,19 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     // S415 R49 item 1 (PARTY_LOCAL_FIRST): a leader standing on the landing of the line it just came through waits out the
     // rest of the planner's door hold (at most 5 min) before picking and heading out: with the door refused the planner
     // took the 30+ min road (41.5.31: Valkurm -> Konschtat for Ghelsba Outpost). Not a farm, not a party with a real player.
+    // R49b: not when the chained camp (R48, the pick this head-out will ask first) is in this zone or in the door's own
+    // destination (the planner keeps the door for that goal). The hold keeps the chain row live past it (keepUntil).
     if (partyLocalFirstOn() && !bot.egFarm && (rec == nullptr || !rec->farm) && !partyHasRealPlayer(PChar->PParty))
     {
-        if (const auto holdMs = landingHoldMs(PChar); holdMs > 0)
+        const auto hold    = landingHold(PChar);
+        const auto chained = hold.ms > 0 ? campChains.peek(PChar->id, partyLocalMs(tick)) : std::nullopt;
+        const bool doorOk  = chained && (static_cast<xi::ZoneId>(chained->zone) == PChar->getZone() || static_cast<xi::ZoneId>(chained->zone) == hold.doorTo);
+        if (const auto holdMs = doorOk ? 0 : hold.ms; holdMs > 0)
         {
+            if (chained)
+            {
+                campChains.keepUntil(PChar->id, partyLocalMs(tick) + holdMs + campreach::kChainAfterHoldMs, partyLocalMs(tick));
+            }
             static std::unordered_map<uint32, timer::time_point> landingHoldSaid; // leader -> the hold's end it was said for
             const auto end = tick + std::chrono::milliseconds(holdMs);
             auto&      said = landingHoldSaid[PChar->id];
@@ -23441,6 +23457,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         // S415 R49 item 3b (PARTY_LOCAL_FIRST): the last leg. A leader's head-out that runs out in the camp zone, or one foot
         // line from it, short of the spot, walks on for campreach::kLastLegMs more, once per head-out (41.5.31: chained
         // parties ran out ~1 min after the Ghelsba Outpost zone-in and re-picked). A member takes its leader's extension.
+        bool deferCap = false; // S415 R49b: a member waits for its leader's last-leg decision this tick
         if (partyLocalFirstOn() && bot.headingOut && bot.returnCamp && !arrived && !bot.withPlayer && PChar->loc.zone != nullptr &&
             PChar->PParty != nullptr)
         {
@@ -23486,10 +23503,19 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             }
             else if (auto* PLead = PChar->PParty->GetLeader(); PLead != nullptr)
             {
-                const auto lead = outings.find(PLead->id);
-                const auto leg  = lastLegs.find(PLead->id);
-                if (lead != outings.end() && leg != lastLegs.end() && lead->second.place.zone == bot.returnCamp->zone && lead->second.until > bot.returnUntil &&
-                    partyLocalMs(lead->second.until) == leg->second.extendedTo && tick < lead->second.until)
+                // S415 R49b: Adopt the leader's recorded extension; Defer the member's own run-out (in or 1 line from the camp
+                // zone) while the leader's walk still has the shared deadline (it decides on its own think, maybe later this
+                // tick); else as before.
+                const auto lead     = outings.find(PLead->id);
+                const auto leg      = lastLegs.find(PLead->id);
+                const bool leadWalk = lead != outings.end() && lead->second.place.zone == bot.returnCamp->zone;
+                const auto ownMs    = partyLocalMs(bot.returnUntil);
+                const int  hops     = tick < bot.returnUntil                        ? -1
+                                      : PChar->getZone() == bot.returnCamp->zone ? 0
+                                                                                  : recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar));
+                const auto step     = campreach::memberLastLeg(hops, leadWalk, leadWalk ? partyLocalMs(lead->second.until) : 0,
+                                                               leg != lastLegs.end() ? leg->second.extendedTo : 0, ownMs, partyLocalMs(tick));
+                if (step == campreach::MemberLeg::Adopt)
                 {
                     bot.returnUntil = lead->second.until;
                     if (auto own = outings.find(PChar->id); own != outings.end())
@@ -23497,9 +23523,13 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                         own->second.until = bot.returnUntil;
                     }
                 }
+                else if (step == campreach::MemberLeg::Defer)
+                {
+                    deferCap = true;
+                }
             }
         }
-        const bool capped  = tick >= bot.returnUntil;
+        const bool capped  = tick >= bot.returnUntil && !deferCap;
         // S415 R29 (4): the first tick of a leader's head-out records where it started (zone, foot hops left), so a capped
         // walk that made progress is not counted as a failed camp walk below.
         const bool leadsOut = partyLocalFirstOn() && bot.headingOut && bot.returnCamp && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar &&

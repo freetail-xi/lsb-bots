@@ -259,7 +259,17 @@ struct ChainCamp
     std::uint16_t zone{};
     std::uint16_t row{ kNoRow };
     std::int64_t  atMs{};
+    std::int64_t  keepToMs{}; // S415 R49b: kept live past kChainMs while the landing hold delays the pick (keepUntil)
 };
+
+// S415 R49b: a chain row is live until the later of atMs + kChainMs and its keepToMs.
+inline auto chainLive(const ChainCamp& row, const std::int64_t nowMs) -> bool
+{
+    return nowMs - row.atMs <= kChainMs || nowMs <= row.keepToMs;
+}
+
+// S415 R49b: the landing hold (bot_party_local.h headOutHoldMs) keeps the chain row live until the hold ends + this.
+inline constexpr std::int64_t kChainAfterHoldMs = 2 * 60 * 1000;
 
 struct ChainBook
 {
@@ -267,10 +277,31 @@ struct ChainBook
 
     void note(const std::uint32_t leader, const std::uint16_t zone, const std::uint16_t row, const std::int64_t nowMs)
     {
-        rows[leader] = ChainCamp{ zone, row, nowMs };
+        rows[leader] = ChainCamp{ zone, row, nowMs, 0 };
         if (rows.size() > 4096)
         {
-            std::erase_if(rows, [&](const auto& r) { return nowMs - r.second.atMs > kChainMs; });
+            std::erase_if(rows, [&](const auto& r) { return !chainLive(r.second, nowMs); });
+        }
+    }
+
+    // S415 R49b: the live row, not taken (the landing hold reads it before the pick).
+    auto peek(const std::uint32_t leader, const std::int64_t nowMs) const -> std::optional<ChainCamp>
+    {
+        const auto it = rows.find(leader);
+        if (it == rows.end() || !chainLive(it->second, nowMs))
+        {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
+    // S415 R49b: a live row stays live at least until untilMs (the landing hold's end + kChainAfterHoldMs).
+    void keepUntil(const std::uint32_t leader, const std::int64_t untilMs, const std::int64_t nowMs)
+    {
+        const auto it = rows.find(leader);
+        if (it != rows.end() && chainLive(it->second, nowMs))
+        {
+            it->second.keepToMs = std::max(it->second.keepToMs, untilMs);
         }
     }
 
@@ -284,7 +315,7 @@ struct ChainBook
         }
         const auto row = it->second;
         rows.erase(it);
-        if (nowMs - row.atMs > kChainMs)
+        if (!chainLive(row, nowMs))
         {
             return std::nullopt;
         }
@@ -332,6 +363,45 @@ inline auto lastLegExtends(LastLeg& row, const std::int64_t untilMs, const int h
     }
     row.extendedTo = untilMs + kLastLegMs;
     return true;
+}
+
+// S415 R49b: a member's run-out against its leader's last leg. The member may think before its leader in the tick both
+// run out: it waits (Defer) while the leader's own walk still has the deadline they share (the leader has not decided:
+// extend or end), at most kLegDecideMs; Adopt once the leader's outing carries that leader's recorded extension; else the
+// run-out stands (AsBefore). joinOuting keeps a leader's expired outing for kLegDecideMs while the leader still holds it.
+inline constexpr std::int64_t kLegDecideMs = 30 * 1000;
+
+enum class MemberLeg : std::uint8_t
+{
+    AsBefore,
+    Defer,
+    Adopt,
+};
+
+// hops: the member's foot lines to the camp zone. leadOuting: the leader's own outing exists (it is still heading out),
+// same camp zone; leadUntilMs: its deadline; leadExtendedTo: that leader's LastLeg::extendedTo. ownUntilMs: the member's.
+inline auto memberLastLeg(const int hops, const bool leadOuting, const std::int64_t leadUntilMs, const std::int64_t leadExtendedTo,
+                          const std::int64_t ownUntilMs, const std::int64_t nowMs) -> MemberLeg
+{
+    if (!leadOuting)
+    {
+        return MemberLeg::AsBefore;
+    }
+    if (leadUntilMs > ownUntilMs && leadUntilMs == leadExtendedTo && nowMs < leadUntilMs)
+    {
+        return MemberLeg::Adopt;
+    }
+    if (nowMs >= ownUntilMs && hops >= 0 && hops <= 1 && leadUntilMs == ownUntilMs && nowMs - ownUntilMs <= kLegDecideMs)
+    {
+        return MemberLeg::Defer;
+    }
+    return MemberLeg::AsBefore;
+}
+
+// joinOuting's expired-walk erase: kept while the leader's own outing still stands, for at most kLegDecideMs past it.
+inline auto expiredOutingKept(const bool leadOuting, const std::int64_t untilMs, const std::int64_t nowMs) -> bool
+{
+    return leadOuting && nowMs - untilMs <= kLegDecideMs;
 }
 
 // S415 R49 item 3c (PARTY_LOCAL_FIRST): camp points a leader's in-zone walk gave up on ("stuck going to camp"). The next
