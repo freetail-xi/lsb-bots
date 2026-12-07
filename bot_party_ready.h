@@ -17,6 +17,7 @@
 //   party with fewer than six present. S415 R24: a full party skips only a pack of more than half of those present, or
 //   a mob above its top pull level - 2; and after 4 min with nothing pullable the rule lifts at that camp (LinkStall).
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -391,6 +392,47 @@ inline auto linkRule(const int present, const int linkers, const int mobLevel, c
         return LinkRule::Pack;
     }
     return mobLevel > maxPull - kPackTopUnder ? LinkRule::High : LinkRule::Ok;
+}
+
+// ---- S415 R49 item 2: an aggressive mob beside the target ----
+// LSB's aggro (server src/map/zone_entities.cpp CZoneEntities::tapMobAggro -> CMobController::CanAggroTarget ->
+// CanDetectTarget, src/map/ai/controllers/mob_controller.cpp):
+// - tapMobAggro: a Follow-roam mob never aggroes; validAggro = CheckMob(char level, mob) > TooWeak, or the char sits, or
+//   the mob has MobMod::AlwaysAggro.
+// - CanAggroTarget: aggressive = (m_Aggro or AlwaysAggro) and not m_neutral, not dead, no MobMod::NoAggro; not a pet, spawned,
+//   not engaged.
+// - CanDetectTarget: Sight (Detects::Sight) under MobMod::SightRange (default 15) and facing; Hearing under
+//   MobMod::SoundRange (default 8); AggroAmbush under 3; (Magic / LowHP / Ability: casts, < 75% HP, a WS: not counted here).
+// The puller walks up to the target, so a mob whose reach covers the target adds to the pull. Facing is not judged (a
+// roaming mob turns). 41.5.31: Amore (no healer, pulls up to lv15) pulled Night_Bats lv15 with Star_Bat lv19 (hearing)
+// 0 yalms from it; 5 of 5 died.
+struct AggroFacts
+{
+    bool  aggressive{};  // m_Aggro or AlwaysAggro, not neutral, no NoAggro, not Follow-roam, roaming (not engaged, no master)
+    bool  alwaysAggro{}; // MobMod::AlwaysAggro: aggroes even a char it cons Too Weak to
+    bool  tooWeak{};     // CheckMob(puller level, mob) == TooWeak
+    int   level{};       // the mob's level
+    float away{};        // from the target
+    float sight{};       // SightRange when it detects by sight, else 0
+    float sound{};       // SoundRange when it detects by hearing, else 0
+    bool  ambush{};      // Behavior::AggroAmbush (3 yalms)
+};
+
+inline constexpr float kAmbushRange = 3.0f;
+
+inline auto aggroReach(const AggroFacts& f) -> float
+{
+    return std::max({ f.sight, f.sound, f.ambush ? kAmbushRange : 0.0f });
+}
+
+// maxPull: the party's top pull level. Refused: an aggressive mob above it that would aggro the puller at the target.
+inline auto aggroBesideRefuses(const AggroFacts& f, const int maxPull) -> bool
+{
+    if (!f.aggressive || f.level <= maxPull || (f.tooWeak && !f.alwaysAggro))
+    {
+        return false;
+    }
+    return f.away < aggroReach(f); // the server's range tests are strict (<)
 }
 
 // S415 R24: the link rule's stall, one step per Waiting check (the short cap's two 2-min clocks, pullcap::kShortDryMs x 2).

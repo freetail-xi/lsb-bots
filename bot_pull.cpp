@@ -28,6 +28,7 @@
 #include "common/earth_time.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "data/enums/detects.h"
 
 #include "map/ability.h"
 #include "map/ai/ai_container.h"
@@ -164,6 +165,7 @@ struct Pull
     bool                                  readyCapped{};  // the cap ran out: no ready check until the next pull leaves
     std::int64_t                          readyCappedAtMs{}; // R24 audit: a capped pass lasts at most kReadyCapPassMs
     bool                                  linkSkipSaid{}; // "skips X: links" said since the last pull went out
+    bool                                  aggroSkipSaid{}; // S415 R49: "skips X: aggressive Y" said since the last pull went out
     // S415 R24 (PARTY_LOCAL_FIRST).
     partyready::LinkStall                 linkStall;      // the link rule's 4-min stall and lift (reset when the camp moves)
     bool                                  afterCap{};     // this pull left on a capped ready hold: no healer-dry abort
@@ -236,6 +238,7 @@ void resetStay(Pull& pull)
     pull.belowHold  = {};
     pull.shortSkipSaid  = false;
     pull.linkSkipSaid   = false;
+    pull.aggroSkipSaid  = false;
     pull.healerSkipSaid = false;
     pull.boundSkipSaid  = false;
     pull.waitSaid.clear();
@@ -1533,6 +1536,10 @@ struct ShortSkip
     float       familyAway2{};
     bool        familyMarks{}; // the party has a family mark in this zone now (unsafeFamiliesFor not empty)
     bool        outside{};     // S415 R37: some mob in reach was refused for its level (PULL_CLOCK_V2's NoPreyInWindow)
+    // S415 R49 item 2: the nearest mob refused for an aggressive mob above the top pull level beside it (aggroAdd).
+    CMobEntity* aggroMob{};
+    CMobEntity* aggroAdd{};
+    float       aggroAway2{};
 };
 
 // S415 R36b: softOnly: no mob that checks Very Tough or harder against the party (hardPull's con): the capped ready
@@ -1563,7 +1570,7 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
     // or dies while it runs, so it answers exactly as walking the whole list per candidate did.
     std::vector<std::pair<float, CMobEntity*>> byX;
     bool                                       byXBuilt = false;
-    const auto                                 isCrowded = [&](CMobEntity* PMob) -> bool
+    const auto                                 buildByX = [&]()
     {
         if (!byXBuilt)
         {
@@ -1577,6 +1584,10 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
             }
             std::sort(byX.begin(), byX.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         }
+    };
+    const auto isCrowded = [&](CMobEntity* PMob) -> bool
+    {
+        buildByX();
         const float x  = PMob->loc.p.x;
         auto        it = std::lower_bound(byX.begin(), byX.end(), x - kLinkRadius - 1.0f, [](const auto& e, const float v) { return e.first < v; });
         for (; it != byX.end() && it->first <= x + kLinkRadius + 1.0f; ++it)
@@ -1587,6 +1598,49 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
             }
         }
         return false;
+    };
+
+    // S415 R49 item 2 (PARTY_LOCAL_FIRST): the nearest aggressive mob above the top pull level whose aggro reaches the
+    // target (partyready::aggroBesideRefuses: the server's own flags, detection ranges and the Too Weak con to the puller).
+    // Asked of a would-be best only, over the live list sorted by x (isCrowded's), within kAggroScan of the target.
+    const bool aggroRuleOn = partyLocalFirstOn() && PChar->PParty != nullptr && !pull.force;
+    const int  aggroTop    = pullcap::maxPullLevel(lv);
+    const auto aggroBeside = [&](CMobEntity* PMob) -> CMobEntity*
+    {
+        buildByX();
+        constexpr float kAggroScan = 50.0f; // wider than any detection range in the data (sight 15, sound 8 by default)
+        const float     x          = PMob->loc.p.x;
+        CMobEntity*     PNear      = nullptr;
+        float           near       = 0.0f;
+        auto it = std::lower_bound(byX.begin(), byX.end(), x - kAggroScan, [](const auto& e, const float v) { return e.first < v; });
+        for (; it != byX.end() && it->first <= x + kAggroScan; ++it)
+        {
+            auto* POther = it->second;
+            if (POther == PMob || static_cast<int>(POther->GetMLevel()) <= aggroTop || POther->PAI == nullptr || POther->PMaster != nullptr ||
+                POther->PAI->IsEngaged() || POther->isDead())
+            {
+                continue;
+            }
+            const bool always = POther->getMobMod(xi::MobMod::AlwaysAggro) != 0;
+            const auto detects = static_cast<xi::Detects>(POther->getMobMod(xi::MobMod::Detection));
+            partyready::AggroFacts facts;
+            facts.aggressive  = (always || POther->m_Aggro) && !POther->m_neutral && POther->getMobMod(xi::MobMod::NoAggro) == 0 &&
+                               (POther->m_roamFlags & xi::RoamFlag::Follow) == xi::RoamFlag::None &&
+                               !(((POther->m_roamFlags & xi::RoamFlag::Worm) != xi::RoamFlag::None) && POther->IsNameHidden());
+            facts.alwaysAggro = always;
+            facts.tooWeak     = charutils::CheckMob(PChar->GetMLevel(), POther) == EMobDifficulty::TooWeak;
+            facts.level       = static_cast<int>(POther->GetMLevel());
+            facts.away        = distance(POther->loc.p, PMob->loc.p);
+            facts.sight       = (detects & xi::Detects::Sight) != xi::Detects::None ? static_cast<float>(POther->getMobMod(xi::MobMod::SightRange)) : 0.0f;
+            facts.sound       = (detects & xi::Detects::Hearing) != xi::Detects::None ? static_cast<float>(POther->getMobMod(xi::MobMod::SoundRange)) : 0.0f;
+            facts.ambush      = (POther->m_Behavior & xi::Behavior::AggroAmbush) != xi::Behavior::None;
+            if (partyready::aggroBesideRefuses(facts, aggroTop) && (PNear == nullptr || facts.away < near))
+            {
+                PNear = POther;
+                near  = facts.away;
+            }
+        }
+        return PNear;
     };
 
     const auto search = [&](const bool preferred) -> CMobEntity*
@@ -1692,6 +1746,19 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                                     skipped->linkAway2 = away2;
                                     skipped->linkers   = linkers;
                                     skipped->linkWhy   = rule;
+                                }
+                                return;
+                            }
+                        }
+                        if (aggroRuleOn && !asked(PChar, PMob))
+                        {
+                            if (auto* PAdd = aggroBeside(PMob); PAdd != nullptr)
+                            {
+                                if (skipped != nullptr && (skipped->aggroMob == nullptr || away2 < skipped->aggroAway2))
+                                {
+                                    skipped->aggroMob   = PMob;
+                                    skipped->aggroAdd   = PAdd;
+                                    skipped->aggroAway2 = away2;
                                 }
                                 return;
                             }
@@ -3875,6 +3942,16 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                             : skipped.linkWhy == partyready::LinkRule::Pack ? fmt::format(", pack of {} over half of {}", 1 + skipped.linkers, lv.present)
                                                                             : fmt::format(", pack above lv{}", pullcap::maxPullLevel(lv) - partyready::kPackTopUnder));
             }
+            if (skipped.aggroMob != nullptr && skipped.aggroAdd != nullptr && !pull->aggroSkipSaid)
+            {
+                // S415 R49 item 2 (PARTY_LOCAL_FIRST): once per pull, the nearest mob an aggressive mob above the top kept it off.
+                pull->aggroSkipSaid = true;
+                const auto lv       = pullLevels(PChar, pull, camp);
+                ShowInfoFmt("bots: {} skips {} lv{}: aggressive {} lv{} beside it ({:.0f} yalms; pulls up to lv{})", PChar->getName(),
+                            skipped.aggroMob->getName(), static_cast<int>(skipped.aggroMob->GetMLevel()), skipped.aggroAdd->getName(),
+                            static_cast<int>(skipped.aggroAdd->GetMLevel()), distance(skipped.aggroAdd->loc.p, skipped.aggroMob->loc.p),
+                            pullcap::maxPullLevel(lv));
+            }
             // S415 R27 (PARTY_LOCAL_FIRST): too few at camp holds every pull (waitingOn). Meanwhile no cap's stall runs:
             // the short cap's step-up and lift, the composition escape and the link lift start over once enough are here.
             const bool tooFewAtCampNow = !pull->force && tooFewAtCamp(PChar, *pull, tick) >= 0;
@@ -4144,7 +4221,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 const auto  nowMs     = partyLocalMs(tick);
                 if ((!belowHold || familyDry) &&
                     pullcap::boundDryStep(pull->boundDry, liftedNow, PMob != nullptr && !capBarred,
-                                          skipped.boundMob != nullptr || linkStuck || skipped.familyMob != nullptr || capBarred ||
+                                          skipped.boundMob != nullptr || linkStuck || skipped.familyMob != nullptr || skipped.aggroMob != nullptr || capBarred ||
                                               preywin::familyDrySkips(familyDry, skipped.familyMob != nullptr,
                                                                       skipped.mob != nullptr || skipped.healerMob != nullptr || skipped.linkMob != nullptr),
                                           nowMs, preywin::dryAfterMs()))
@@ -4314,7 +4391,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R37: why nothing was pulled (pickTarget's refusals): below the stay's tier pauses; marked-family prey
                 // or linking packs refused in the window are unsafe; prey only outside the window; else nothing up.
                 clockLook(pullclock::reasonOfLook(pullclock::LookFacts{
-                    false, belowHold, skipped.familyMob != nullptr || skipped.linkMob != nullptr,
+                    false, belowHold, skipped.familyMob != nullptr || skipped.linkMob != nullptr || skipped.aggroMob != nullptr,
                     skipped.mob != nullptr || skipped.healerMob != nullptr || skipped.boundMob != nullptr, skipped.outside }));
                 if (pull->force)
                 {
@@ -4339,6 +4416,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             startSample(PChar, *pull);
             pull->shortSkipSaid = false;
             pull->linkSkipSaid  = false; // S415 R23
+            pull->aggroSkipSaid = false; // S415 R49
             pull->healerSkipSaid = false; // S415 R25
             pull->boundSkipSaid  = false; // S415 R32
             pull->lastWaitKey.clear();    // S415 R27 item 4

@@ -4527,6 +4527,9 @@ constexpr int    kRemoteHopWeight = 40; // zone-line hops, added to the level-fi
 pullcap::DryRows boundDryRows;
 // S415 R48 item 4 (a): leaders whose head-out ran out with progress; the next pick asks that camp again (one-shot).
 campreach::ChainBook campChains;
+// S415 R49 item 3b: each leader's last-leg extension (one per head-out). 3c: camp points its in-zone walk gave up on.
+std::unordered_map<uint32, campreach::LastLeg> lastLegs;
+campreach::StuckSpots                          stuckSpots;
 
 auto tickMs(const timer::time_point tick) -> std::int64_t
 {
@@ -5539,6 +5542,23 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level, CampAvoid* avoid = n
         }
         if (PLeader->loc.zone != nullptr && PLeader->getZone() == zone)
         {
+            // S415 R49 item 3c (PARTY_LOCAL_FIRST): the nearest spot this leader's walk has not given up on lately; the
+            // nearest of all when every one is a stuck point (as before).
+            if (partyLocalFirstOn())
+            {
+                std::vector<std::pair<float, float>> xz;
+                xz.reserve(spots.size());
+                for (const auto& camp : spots)
+                {
+                    xz.emplace_back(camp.pos.x, camp.pos.z);
+                }
+                if (const int freeAt = campreach::nextOpenSpot(stuckSpots, PLeader->id, static_cast<uint16>(zone), xz, PLeader->loc.p.x, PLeader->loc.p.z,
+                                                               partyLocalMs(timer::now()));
+                    freeAt >= 0)
+                {
+                    return spots[static_cast<std::size_t>(freeAt)];
+                }
+            }
             const Place* best = &spots.front();
             auto          dist = distance(PLeader->loc.p, best->pos);
             for (const auto& camp : spots)
@@ -5601,6 +5621,65 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level, CampAvoid* avoid = n
         }
     }
     return inZone(bestZone);
+}
+
+// S415 R49 item 3c (PARTY_LOCAL_FIRST): the leader's in-zone walk to a camp point gave up ("stuck going to camp"; guardWalk
+// keeps refusing that stand). The point is remembered (campreach::StuckSpots, 30 min) and the walk takes the nearest other
+// camp point in the zone (pickPartyCamp's: findCamps at the party's level, not another party's camp). Only for a camp with
+// no built spot (refreshCampStand owns a built spot's stand). 41.5.31: Zuzuro stood at the West Ronfaure landing of
+// Ghelsba Outpost "camp none" 20-70 min after "stuck going to camp ... at 51.3,-0.3,-51.8".
+void retargetStuckCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!bot.returnCamp || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return;
+    }
+    const auto zone  = bot.returnCamp->zone;
+    const auto from  = bot.returnCamp->pos;
+    const auto nowMs = partyLocalMs(tick);
+    if (stuckSpots.near(PChar->id, static_cast<uint16>(zone), from.x, from.z, nowMs))
+    {
+        return; // already given up on here, and no other point was left: stand as before (the head-out's end re-picks)
+    }
+    stuckSpots.note(PChar->id, static_cast<uint16>(zone), from.x, from.z, nowMs);
+    const int  ask   = static_cast<int>(levelCap());
+    const auto level = static_cast<uint8>(std::clamp(averageLevel(PChar), 1, ask > 0 ? ask : 1));
+    std::vector<Place>                   spots;
+    std::vector<std::pair<float, float>> xz;
+    for (const auto& camp : findCamps(level))
+    {
+        if (camp.zone == zone && !campBlocked(camp.zone, camp.pos, PChar->id))
+        {
+            spots.push_back(camp);
+            xz.emplace_back(camp.pos.x, camp.pos.z);
+        }
+    }
+    const int at = campreach::nextOpenSpot(stuckSpots, PChar->id, static_cast<uint16>(zone), xz, PChar->loc.p.x, PChar->loc.p.z, nowMs);
+    if (at < 0)
+    {
+        ShowInfoFmt("bots: {} can't reach the camp point {:.0f},{:.0f} in {}: no other camp point there", PChar->getName(), from.x, from.z,
+                    campZoneText(PChar, zone));
+        return;
+    }
+    const auto& next = spots[static_cast<std::size_t>(at)];
+    bot.returnCamp->pos = next.pos;
+    if (auto own = outings.find(PChar->id); own != outings.end() && own->second.place.zone == zone)
+    {
+        own->second.place.pos = next.pos;
+        if (own->second.campKey != 0)
+        {
+            if (auto walk = campWalks.find(own->second.campKey); walk != campWalks.end() && walk->second.place.zone == zone)
+            {
+                walk->second.place.pos = next.pos;
+            }
+        }
+    }
+    if (auto* rec = recruitFor(PChar); rec != nullptr && rec->zone == zone)
+    {
+        rec->spot = next.pos;
+    }
+    ShowInfoFmt("bots: {} can't reach the camp point {:.0f},{:.0f} in {}: tries the next one at {:.0f},{:.0f} ({:.0f} yalms away)", PChar->getName(), from.x,
+                from.z, campZoneText(PChar, zone), next.pos.x, next.pos.z, distance(PChar->loc.p, next.pos));
 }
 
 auto campTableOn() -> bool
@@ -7376,6 +7455,30 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         if (comp.healer)
         {
             healerHoldSaid.erase(PChar->id);
+        }
+    }
+    // S415 R49 item 1 (PARTY_LOCAL_FIRST): a leader standing on the landing of the line it just came through waits out the
+    // rest of the planner's door hold (at most 5 min) before picking and heading out: with the door refused the planner
+    // took the 30+ min road (41.5.31: Valkurm -> Konschtat for Ghelsba Outpost). Not a farm, not a party with a real player.
+    if (partyLocalFirstOn() && !bot.egFarm && (rec == nullptr || !rec->farm) && !partyHasRealPlayer(PChar->PParty))
+    {
+        if (const auto holdMs = landingHoldMs(PChar); holdMs > 0)
+        {
+            static std::unordered_map<uint32, timer::time_point> landingHoldSaid; // leader -> the hold's end it was said for
+            const auto end = tick + std::chrono::milliseconds(holdMs);
+            auto&      said = landingHoldSaid[PChar->id];
+            // One line per hold: a later zone-in (a new end past the old one) is a new hold.
+            if (said == timer::time_point{} || end > said + std::chrono::seconds(10))
+            {
+                said = end;
+                ShowInfoFmt("bots: {}'s party waits {} s before heading out (just arrived on a zone line)", PChar->getName(), (holdMs + 999) / 1000);
+            }
+            if (landingHoldSaid.size() > 4096)
+            {
+                std::erase_if(landingHoldSaid, [&](const auto& row) { return row.second < tick; });
+            }
+            noteIdleBlocker(PChar->id, "just arrived on a zone line", tick);
+            return;
         }
     }
     const auto applyDepart = [&](const bool clear)
@@ -23335,6 +23438,67 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 arrived = atSpot || withLead;
             }
         }
+        // S415 R49 item 3b (PARTY_LOCAL_FIRST): the last leg. A leader's head-out that runs out in the camp zone, or one foot
+        // line from it, short of the spot, walks on for campreach::kLastLegMs more, once per head-out (41.5.31: chained
+        // parties ran out ~1 min after the Ghelsba Outpost zone-in and re-picked). A member takes its leader's extension.
+        if (partyLocalFirstOn() && bot.headingOut && bot.returnCamp && !arrived && !bot.withPlayer && PChar->loc.zone != nullptr &&
+            PChar->PParty != nullptr)
+        {
+            if (PChar->PParty->GetLeader() == PChar)
+            {
+                if (tick >= bot.returnUntil)
+                {
+                    const auto campZone = bot.returnCamp->zone;
+                    const int  hops     = PChar->getZone() == campZone ? 0 : recruitFootHops(campZone, PChar->getZone(), ngStandY(PChar));
+                    const auto wasMs    = partyLocalMs(bot.returnUntil);
+                    if (campreach::lastLegExtends(lastLegs[PChar->id], wasMs, hops))
+                    {
+                        bot.returnUntil += std::chrono::milliseconds(campreach::kLastLegMs);
+                        const auto nowUntil = partyLocalMs(bot.returnUntil);
+                        lastLegs[PChar->id].extendedTo = nowUntil; // the same instant, on the clock the next run-out reads
+                        if (auto own = outings.find(PChar->id); own != outings.end())
+                        {
+                            own->second.until = bot.returnUntil;
+                            if (own->second.campKey != 0)
+                            {
+                                if (auto walk = campWalks.find(own->second.campKey); walk != campWalks.end())
+                                {
+                                    walk->second.until = bot.returnUntil;
+                                }
+                            }
+                        }
+                        // R29/R48: the walk's progress record keeps its start (hops at the first tick), so a run-out of the
+                        // extension still judges progress from where the head-out began.
+                        if (auto prog = campProgress().find(PChar->id); prog != campProgress().end() && prog->second.walk == wasMs)
+                        {
+                            prog->second.walk = nowUntil;
+                        }
+                        ShowInfoFmt("bots: {}'s party camp walk to {} walks on {} min to the spot ({}): the head-out ran out on the last leg",
+                                    PChar->getName(), campZoneText(PChar, campZone), campreach::kLastLegMs / 60000,
+                                    hops == 0 ? std::string("in the zone") : fmt::format("from {}, 1 zone line", campZoneText(PChar, PChar->getZone())));
+                    }
+                }
+                if (lastLegs.size() > 4096)
+                {
+                    const auto nowMs = partyLocalMs(tick);
+                    std::erase_if(lastLegs, [&](const auto& row) { return nowMs - row.second.extendedTo > campreach::kAvoidMs; });
+                }
+            }
+            else if (auto* PLead = PChar->PParty->GetLeader(); PLead != nullptr)
+            {
+                const auto lead = outings.find(PLead->id);
+                const auto leg  = lastLegs.find(PLead->id);
+                if (lead != outings.end() && leg != lastLegs.end() && lead->second.place.zone == bot.returnCamp->zone && lead->second.until > bot.returnUntil &&
+                    partyLocalMs(lead->second.until) == leg->second.extendedTo && tick < lead->second.until)
+                {
+                    bot.returnUntil = lead->second.until;
+                    if (auto own = outings.find(PChar->id); own != outings.end())
+                    {
+                        own->second.until = bot.returnUntil;
+                    }
+                }
+            }
+        }
         const bool capped  = tick >= bot.returnUntil;
         // S415 R29 (4): the first tick of a leader's head-out records where it started (zone, foot hops left), so a capped
         // walk that made progress is not counted as a failed camp walk below.
@@ -24357,6 +24521,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         if (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar)
         {
+            // S415 R49 item 3c (PARTY_LOCAL_FIRST): a camp point the walk gave up on is swapped for the next one in this zone.
+            if (partyLocalFirstOn() && walkBlocked(PChar->id, bot.returnCamp->pos))
+            {
+                const auto* stay = stayOf(PChar->id);
+                if (stay == nullptr || (stay->spotId == 0 && stay->spotNext == 0))
+                {
+                    retargetStuckCamp(bot, PChar, tick);
+                }
+            }
             walkTo(PChar, bot.returnCamp->pos, campNear, tick, "camp");
         }
         else if (auto* PLead = leaderOf(PChar);

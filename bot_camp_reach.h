@@ -18,6 +18,7 @@
 #include <map>
 #include <optional>
 #include <vector>
+#include <utility>
 
 namespace bots::campreach
 {
@@ -308,6 +309,108 @@ auto pickChained(ChainBook& book, const std::uint32_t leader, const std::int64_t
     }
     fresh();
     return chain;
+}
+
+// S415 R49 item 3b (PARTY_LOCAL_FIRST): the last leg. 41.5.31: 18 of 39 chained parties reached Ghelsba Outpost and never
+// camped. Their 25-min head-out ran out ~1 min after the zone-in, short of the spot: the run-out dropped the walk and a full
+// re-pick followed. A leader in the camp zone, or one foot line from it, gets kLastLegMs more, once per head-out (the
+// extended deadline is remembered, so the extended walk running out again is the end).
+inline constexpr std::int64_t kLastLegMs = 10 * 60 * 1000;
+
+struct LastLeg
+{
+    std::int64_t extendedTo{}; // the deadline this leader's last extension set (ms)
+};
+
+// untilMs: the head-out deadline that just ran out. hopsLeft: foot lines to the camp zone (0: in it; -1: unknown).
+// True: extend to untilMs + kLastLegMs (recorded); false: the run-out stands.
+inline auto lastLegExtends(LastLeg& row, const std::int64_t untilMs, const int hopsLeft) -> bool
+{
+    if (hopsLeft < 0 || hopsLeft > 1 || row.extendedTo == untilMs)
+    {
+        return false;
+    }
+    row.extendedTo = untilMs + kLastLegMs;
+    return true;
+}
+
+// S415 R49 item 3c (PARTY_LOCAL_FIRST): camp points a leader's in-zone walk gave up on ("stuck going to camp"). The next
+// spot (and an in-zone re-pick) leaves out every point within kStuckSpotNear of one, for kStuckSpotMs. Per leader, at most
+// kStuckSpotsMax rows (the oldest goes).
+inline constexpr std::int64_t kStuckSpotMs   = 30 * 60 * 1000;
+inline constexpr float        kStuckSpotNear = 15.0f;
+inline constexpr std::size_t  kStuckSpotsMax = 8;
+
+struct StuckSpot
+{
+    std::uint16_t zone{};
+    float         x{};
+    float         z{};
+    std::int64_t  atMs{};
+};
+
+struct StuckSpots
+{
+    std::map<std::uint32_t, std::vector<StuckSpot>> rows;
+
+    void note(const std::uint32_t leader, const std::uint16_t zone, const float x, const float z, const std::int64_t nowMs)
+    {
+        auto& list = rows[leader];
+        std::erase_if(list, [&](const StuckSpot& s) { return nowMs - s.atMs > kStuckSpotMs; });
+        if (list.size() >= kStuckSpotsMax)
+        {
+            list.erase(list.begin());
+        }
+        list.push_back(StuckSpot{ zone, x, z, nowMs });
+        if (rows.size() > 4096)
+        {
+            std::erase_if(rows, [&](const auto& r) { return r.second.empty() || nowMs - r.second.back().atMs > kStuckSpotMs; });
+        }
+    }
+
+    auto near(const std::uint32_t leader, const std::uint16_t zone, const float x, const float z, const std::int64_t nowMs) const -> bool
+    {
+        const auto it = rows.find(leader);
+        if (it == rows.end())
+        {
+            return false;
+        }
+        for (const auto& s : it->second)
+        {
+            const float dx = s.x - x;
+            const float dz = s.z - z;
+            if (s.zone == zone && nowMs - s.atMs <= kStuckSpotMs && dx * dx + dz * dz <= kStuckSpotNear * kStuckSpotNear)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+// The nearest candidate (x, z) to (fromX, fromZ) that is not near a stuck point of this leader in this zone. -1: none.
+inline auto nextOpenSpot(const StuckSpots& stuck, const std::uint32_t leader, const std::uint16_t zone, const std::vector<std::pair<float, float>>& spots,
+                         const float fromX, const float fromZ, const std::int64_t nowMs) -> int
+{
+    int   best  = -1;
+    float best2 = 0.0f;
+    for (std::size_t i = 0; i < spots.size(); ++i)
+    {
+        const auto [x, z] = spots[i];
+        if (stuck.near(leader, zone, x, z, nowMs))
+        {
+            continue;
+        }
+        const float dx = x - fromX;
+        const float dz = z - fromZ;
+        const float d2 = dx * dx + dz * dz;
+        if (best < 0 || d2 < best2)
+        {
+            best  = static_cast<int>(i);
+            best2 = d2;
+        }
+    }
+    return best;
 }
 
 } // namespace bots::campreach

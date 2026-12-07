@@ -377,6 +377,19 @@ inline auto landingDoorRefused(const bool known, const std::int64_t enteredAgoMs
     return !known || enteredAgoMs <= kReturnDoorMs;
 }
 
+// S415 R49 item 1 (PARTY_LOCAL_FIRST): a camp head-out whose leader stands on the landing of the line it just came through
+// (the planner's onLanding test) within kReturnDoorMs of its zone-in waits out the rest of that hold: the door is refused
+// until then, and the planner's other road cost 30+ min (41.5.31: 12 Konschtat walks for Ghelsba Outpost, leaders 41 s /
+// 2.4 min after a Valkurm zone-in). Returns the ms left to wait (0: head out now). No stamp: no wait (the door rule alone).
+inline auto headOutHoldMs(const bool onLanding, const bool known, const std::int64_t enteredAgoMs) -> std::int64_t
+{
+    if (!onLanding || !known || enteredAgoMs < 0 || !landingDoorRefused(true, enteredAgoMs))
+    {
+        return 0;
+    }
+    return kReturnDoorMs - enteredAgoMs + 1; // refused while <= kReturnDoorMs: the first allowed ms
+}
+
 // R48: each bot's last zone-in time (ms on any steady clock). enterZone stamps it for every cause alike.
 struct ZoneEntryClock
 {
