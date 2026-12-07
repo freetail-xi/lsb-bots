@@ -275,6 +275,21 @@ inline auto smoothPresent(std::vector<PresentSample>& rows, const std::int64_t n
     return rows.front();
 }
 
+// S415 R47b: the smoothed present as of now without adding a sample (rows older than kPresentWindowMs are left out;
+// 0: none). The R47 small low-healer count reads it so a member stepping out for a moment does not flip the cap.
+inline auto smoothedPresentAt(const std::vector<PresentSample>& rows, const std::int64_t now) -> int
+{
+    int best = 0;
+    for (const auto& r : rows)
+    {
+        if (now - r.at < kPresentWindowMs)
+        {
+            best = std::max(best, r.present);
+        }
+    }
+    return best;
+}
+
 // S415 R21/R22: the short party's stall, one step per Waiting check. Step-up (notch): the cap has refused a mob and
 // nothing was pullable for kShortDryMs, so one level more. Lift: with the step-up in force, still nothing pullable for
 // kShortDryMs more, so the short cap is lifted for this party at this spot (pullLevels' `lifted`). The lift holds until

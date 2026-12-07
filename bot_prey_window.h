@@ -89,9 +89,10 @@ enum class Tier : std::uint8_t
 };
 
 // present: members (and trusts) at camp, or the party size when it picks a camp. compOver: bot_party_comp.h
-// healerCapOver (nullopt: a real healer, or an exempt party - a real player's, a farm; 0: no healer; 1: a low healer
-// with a melee tank; S415 R42: with 6+ here and fullOk, kLowHealerFullOver, also 1), so a low-healer party is never
-// Full (R38's nullopt for 6+ is gone since R41).
+// compCapOverHere (nullopt: a real healer, or an exempt party - a real player's, a farm; 0: no healer, or (S415 R47) only
+// a low healer with a melee tank and 4 or fewer here; 1: a low healer with a melee tank and 5 here; S415 R42: with 6+
+// here and fullOk, kLowHealerFullOver, also 1), so a low-healer party is never Full (R38's nullopt for 6+ is gone since
+// R41). Low for 0 is right either way: a small low-healer party is Low by its count too.
 inline auto tierOf(const int present, const std::optional<int> compOver) -> Tier
 {
     if (compOver && *compOver == 0)
@@ -146,7 +147,8 @@ inline auto baseOver(const int present, const std::optional<int> compOver) -> st
 }
 
 // The link rule's stall lift (bot_party_ready.h LinkStall) may fire only for a full party with a healer at camp: never
-// for a short party (its rule refuses every pack: the bats Saphvi / Beryl met) or one without a healer.
+// for a short party (its rule refuses every pack: the bats Saphvi / Beryl met) or one without a healer. compOver 0 is no
+// healer, or (S415 R47) a small low-healer party, which has 4 or fewer here and so already fails the 6+ test.
 inline auto linkLiftOk(const int present, const std::optional<int> compOver) -> bool
 {
     return present >= kFullParty && !(compOver && *compOver == 0);
