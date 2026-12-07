@@ -1271,7 +1271,8 @@ auto compCapOver(const CCharEntity* PChar, const xi::ZoneId zone, const position
     }
     // PULL_CLOCK_V2 (fullOk): 6+ at camp whose every healer is low (S415 R42: per job) with a melee tank is capped at
     // avg + kLowHealerFullOver (R41; 1 since R42; R38 left it uncapped), so it sizes Mid (no linking packs, linksNone).
-    return partycomp::healerCapOver(partyCompAt(PChar, zone, camp), pullClockV2On());
+    // S415 R47: 4 or fewer at camp with only a low healer and a melee tank: avg + 0 (partycomp::compCapOverHere).
+    return partycomp::compCapOverHere(partyCompAt(PChar, zone, camp), true, pullClockV2On());
 }
 
 // S415 R35: the server's base exp for a level against a mob level (what /check grades: bot_prey_window.h conOf).
@@ -3407,7 +3408,8 @@ auto partyPreyFit(const CCharEntity* PLeader, const int level) -> preywin::Fit
     {
         // PULL_CLOCK_V2 (fullOk): a party of 6+ with a real healer picks as Full, as it pulls with 6 at camp; 6+ whose
         // every healer is low (S415 R42: per job) with a melee tank gets avg + kLowHealerFullOver (1) and picks as Mid.
-        over = partycomp::healerCapOver(comp, pullClockV2On());
+        // S415 R47: 4 or fewer in the party with only a low healer and a melee tank: avg + 0, as it pulls (compCapOver).
+        over = partycomp::compCapOverHere(comp, true, pullClockV2On());
     }
     auto fit = preywin::fitFor(level, static_cast<int>(members.size()), over, baseExpOf, exempt);
     // S415 R38b: with a low healer the link rule stays on at camp (pullLevels' linkFree), so linking packs are not its prey.
@@ -3708,6 +3710,28 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         if (!line.empty() && pull->waitSaid.insert(key).second)
         {
             ShowInfoFmt("bots: {} waits: {}", PChar->getName(), line);
+            // S415 R47 (log only): which monsters, how far from camp and from each other, so a link (a camp-mate within
+            // link range of the fight) can be told from a wanderer next time (41.5.28 Fort Ghelsba add, not decidable).
+            if (key == "fight")
+            {
+                const auto  mobs = partyMobs(PChar);
+                std::string list;
+                for (const auto* PMob : mobs)
+                {
+                    float nearest = -1.0f;
+                    for (const auto* POther : mobs)
+                    {
+                        if (POther != PMob && (nearest < 0.0f || distance(PMob->loc.p, POther->loc.p) < nearest))
+                        {
+                            nearest = distance(PMob->loc.p, POther->loc.p);
+                        }
+                    }
+                    list += fmt::format("{}{} lv{} ({:.0f} from camp, {:.0f} from the next, on {})", list.empty() ? "" : "; ", PMob->getName(),
+                                        static_cast<int>(PMob->GetMLevel()), distance(PMob->loc.p, pull->camp), nearest,
+                                        PMob->GetBattleTarget() != nullptr ? PMob->GetBattleTarget()->getName() : std::string("?"));
+                }
+                ShowInfoFmt("bots: {}'s party monsters: {}", PChar->getName(), list);
+            }
             callout(bot, line, false);
         }
     };
@@ -3929,8 +3953,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     else
                     {
                         // S415 R42: the job too (an RDM under 35 is low): "healer is lv20 RDM with a melee tank".
-                        ShowInfoFmt("bots: {}'s party healer is lv{} {} with a melee tank: pulls capped at lv{} (avg {}, {} here)", lead, comp.healerTop,
-                                    partycomp::healerName(comp.healerJob), top, lv.presentAvg, lv.present);
+                        // S415 R47: the reason when 4 or fewer here pull at avg + 0 (compCapOverHere).
+                        ShowInfoFmt("bots: {}'s party healer is lv{} {} with a melee tank: pulls capped at lv{} (avg {}, {} here{})", lead, comp.healerTop,
+                                    partycomp::healerName(comp.healerJob), top, lv.presentAvg, lv.present,
+                                    *over == 0 ? fmt::format(", {} or fewer here: avg+0", partycomp::kLowHealerSmallHere) : std::string());
                     }
                     pull->compCapSaid = top;
                     // S415 R44: a party with a real player hears why, once per Pull (capToldText).

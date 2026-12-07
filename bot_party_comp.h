@@ -201,6 +201,31 @@ inline auto healerCapOver(const Comp& c, const bool fullOk = false) -> std::opti
     return std::nullopt;
 }
 
+// S415 R47 (41.5.28 Fort Ghelsba: Yseult WAR13 / Wendell WAR15 / Edwin THF10 / Wilonelle RDM10, 4 here, capped at avg+1 =
+// lv13, pulled an Orcish_Neckchopper lv13, an add joined, the RDM10 ran dry in ~3 min, 3 of 4 died): a party whose only
+// healer is low with a melee tank and kLowHealerSmallHere or fewer counted here (Comp::here: at camp for a pull, the
+// whole party for a camp pick) pulls at the no-healer cap, avg + 0. 5 here keeps avg + 1; 6+ keeps kLowHealerFullOver.
+inline constexpr int kLowHealerSmallHere = 4;
+
+inline auto lowHealerSmall(const Comp& c) -> bool
+{
+    return c.healer && c.lowHealer && c.meleeTank && c.here <= kLowHealerSmallHere;
+}
+
+// S415 R47: the composition cap with the count here (bot_pull.cpp compCapOver, partyPreyFit). healerCapOver keeps its
+// meaning (and its R25-R44 callers that only ask whether a cap applies); this only lowers a small low-healer party's
+// over to 0. localFirst: PARTY_LOCAL_FIRST (off: no composition cap). The R26 stall (switch PULL_CLOCK_V2 off) keys on
+// whether a cap applies, not its value, so its step-up and lift run on the same clock as before (from avg + 0).
+inline auto compCapOverHere(const Comp& c, const bool localFirst, const bool fullOk) -> std::optional<int>
+{
+    if (!localFirst)
+    {
+        return std::nullopt;
+    }
+    const auto over = healerCapOver(c, fullOk);
+    return over && lowHealerSmall(c) ? std::optional<int>{ 0 } : over;
+}
+
 // S415 R38b: whether the healer at camp counts as a real one for the link rule (pullclock::linkFree). rawOver: the
 // party's compCapOver (healerCapOver with fullOk). Exempt: healerCapOver without fullOk (R37c). Otherwise no cap AND
 // not a Full party over a low healer (S415 R42: per-job healerLowAt).
