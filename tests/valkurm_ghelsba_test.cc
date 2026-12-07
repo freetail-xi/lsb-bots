@@ -2,7 +2,8 @@
 // 1. The planner's return-door rule (partylocal::returnDoorSkipped) on the real zone.yaml lines: a leader standing on the
 //    La Theine landing in Valkurm (z2u4 lands 3.4 yalms from z2v2) planned z2v0 Konschtat -> Pashhow -> ... instead of z2v2.
 // 2. The camp pick's head-out fit (campreach::fitsHeadOut + pickWithReachFallback's fit tier).
-// 3. A capped walk at hops N -> -1 is not progress (campreach::progressMade). R46b: the roadLost drop is gone.
+// 3. A capped walk at hops N -> -1 is not progress (campreach::progressMade), unless the road is not foot only (R46c).
+//    R46b: the roadLost drop is gone.
 // The search below is the planner's shape (bot_route.cpp resumeSearch: one label per zone and dungeon tier, lines priced
 // by the straight walk from the node's entry to the line plus kZoneSeconds, pass 1 dungeon-free, pass 2 up to
 // kMaxRoadDungeons counted dungeons, the R34 dead line, the R31 Oldton seal, the WK4 return-door rule), not the planner
@@ -116,7 +117,7 @@ struct Start
     std::uint16_t zone{};
     P             at;
     int           prevLine{ -1 };     // index into kLines of the line the bot last crossed (m_PrevZonelineID)
-    bool          crossedRecently{};  // R46b: partylocal::crossedRecently (the bot's own crossing, any Walk)
+    bool          landingRefused{};   // R46c: partylocal::landingDoorRefused (false: known to have landed > 5 min ago)
     bool          localFirst{ true }; // PARTY_LOCAL_FIRST
 };
 
@@ -216,7 +217,7 @@ auto search(const Start& s, const std::uint16_t goal, const float speed, const b
 #ifdef R46_LEGACY
             const bool skip = (reverse || onLanding) && l.to != goal && openExits > 1;
 #else
-            const bool skip = bots::partylocal::returnDoorSkipped(reverse, onLanding, s.crossedRecently, l.to == goal, openExits, s.localFirst);
+            const bool skip = bots::partylocal::returnDoorSkipped(reverse, onLanding, s.landingRefused, l.to == goal, openExits, s.localFirst);
 #endif
             if (skip)
             {
@@ -333,18 +334,23 @@ int main()
         check(first(old) == "z2v0" && old.tags.size() > 1 && old.tags[1] == "z302" && old.found && old.seconds <= kCap,
               "R46 repro: the old rule plans z2v0 Konschtat, z302 Pashhow (Baudry / Sevoux) and it fits the 30-min cap");
 
-        // WK4's case kept (R46b): the bot itself crossed in seconds ago. Any Walk (a fresh one after a split handoff, an
-        // eraseWalk retry, an endRoute chain or a goal change) sees the same per-bot crossing, so it still skips the door.
+        // WK4's case kept (R46b/R46c): the bot itself landed by that line minutes ago. Any Walk (a fresh one after a split
+        // handoff, an eraseWalk retry, an endRoute chain or a goal change) reads the same per-bot record, so it still refuses.
         const auto lineId = 875574000u; // the server line id m_PrevZonelineID holds (any non-zero id)
+        constexpr std::int64_t kMinMs = 60 * 1000;
         Start fresh = s;
-        fresh.crossedRecently = partylocal::crossedRecently(lineId, 5'000, lineId);
-        check(fresh.crossedRecently && first(plan(fresh, ghelsba)) != "z2v2",
-              "R46b: a fresh Walk 5 s after the bot crossed in still does not plan back through that door (WK4 bounce)");
+        fresh.landingRefused = partylocal::landingDoorRefused(true, lineId, 2 * kMinMs, lineId);
+        check(fresh.landingRefused && first(plan(fresh, ghelsba)) != "z2v2",
+              "R46c: a fresh Walk 2 min after the bot landed still does not plan back through that door (WK4 bounce)");
         Start later = s;
-        later.crossedRecently = partylocal::crossedRecently(lineId, 61'000, lineId);
-        check(!later.crossedRecently && first(plan(later, ghelsba)) == "z2v2", "R46b: 61 s after the crossing the door is the road again");
-        check(!partylocal::crossedRecently(lineId, 5'000, lineId + 1) && !partylocal::crossedRecently(0, 5'000, 0),
-              "crossedRecently: another line, or no line, is not the crossing"); 
+        later.landingRefused = partylocal::landingDoorRefused(true, lineId, 6 * kMinMs, lineId);
+        check(!later.landingRefused && first(plan(later, ghelsba)) == "z2v2", "R46c: 6 min after the landing the door is the road again");
+        Start unknown = s;
+        unknown.landingRefused = partylocal::landingDoorRefused(false, 0, 0, lineId);
+        check(unknown.landingRefused && first(plan(unknown, ghelsba)) != "z2v2",
+              "R46c: no crossing record (warp / home point / travel() zone-in, login, another map process): refused, the live rule");
+        check(partylocal::landingDoorRefused(true, lineId, 6 * kMinMs, lineId + 1) && partylocal::landingDoorRefused(true, 0, 6 * kMinMs, 0),
+              "landingDoorRefused: a record of another line, or of no line, refuses");
 
         // Not on the landing: z2v2 either way (the other four leaders of the evidence).
         for (const P at : { P{ 900.0f, -4.0f, -440.0f }, P{ 600.0f, -5.0f, 300.0f }, P{ 137.0f, -7.0f, 97.0f } })
@@ -445,6 +451,9 @@ int main()
         Progress q;
         progressStart(q, 149, 2, 103, -1);
         check(progressMade(q, 149, 2, 108, -1), "R29 kept: unknown -> unknown in a new zone is progress");
+        Progress r;
+        progressStart(r, 149, 3, 103, 4);
+        check(progressMade(r, 149, 3, 108, -1, true), "R46c: hops 4 -> -1 on a ferry / warp / dungeon road (nonFoot): the R29 new-zone test (progress)");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

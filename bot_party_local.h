@@ -365,20 +365,21 @@ inline auto partyTypeTrip(const std::string_view what) -> bool
 // landing, it also refused the road home to a trip begun long after: 41.5.27, leaders standing on Valkurm's La Theine
 // landing (z2u4 lands 3.4 yalms from z2v2) planned Fort Ghelsba as z2v0 Konschtat -> Pashhow -> ... (26.8 min straight,
 // under the cap) instead of z2v2 La Theine (9.3), walked 12-16 min to z2v0 and ran out in Konschtat (hops 4 -> -1).
-// With PARTY_LOCAL_FIRST (`localFirst`) the landing counts only when the bot crossed in recently (`crossedRecently`,
-// R46b: per bot, any Walk). Off: as before.
-inline constexpr std::int64_t kReturnDoorMs = 60 * 1000;
+// With PARTY_LOCAL_FIRST (`localFirst`) the landing door is refused unless the bot is known to have landed by that line
+// more than kReturnDoorMs ago (`landingRefused`, R46c; the Valkurm leaders stood there far longer). Off: always refused.
+inline constexpr std::int64_t kReturnDoorMs = 5 * 60 * 1000;
 
-// R46b: the bot's last recorded crossing (line id, ms ago) is the line it stands by now (m_PrevZonelineID), within kReturnDoorMs.
-inline auto crossedRecently(const std::uint32_t lastLine, const std::int64_t ageMs, const std::uint32_t prevLine) -> bool
+// R46c: known: the walker's own crossing record has a landing stamp; recordLine: its line; landedAgoMs: since the landing;
+// prevLine: the bot's m_PrevZonelineID now. Unknown, another line, or within kReturnDoorMs: refused (the live rule).
+inline auto landingDoorRefused(const bool known, const std::uint32_t recordLine, const std::int64_t landedAgoMs, const std::uint32_t prevLine) -> bool
 {
-    return lastLine != 0 && lastLine == prevLine && ageMs >= 0 && ageMs <= kReturnDoorMs;
+    return !(known && recordLine != 0 && recordLine == prevLine && landedAgoMs > kReturnDoorMs);
 }
 
-inline auto returnDoorSkipped(const bool reverse, const bool onLanding, const bool crossedRecently, const bool toGoal, const int openExits,
+inline auto returnDoorSkipped(const bool reverse, const bool onLanding, const bool landingRefused, const bool toGoal, const int openExits,
                               const bool localFirst) -> bool
 {
-    const bool landing = onLanding && (crossedRecently || !localFirst);
+    const bool landing = onLanding && (landingRefused || !localFirst);
     return (reverse || landing) && !toGoal && openExits > 1;
 }
 

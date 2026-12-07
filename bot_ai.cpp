@@ -7542,16 +7542,22 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     {
         heldPick.say([sayAvoided, skipped = avoid.skipped, unreach = avoid.unreach]() { sayAvoided(skipped, unreach); });
     }
-    // S415 R46: the fit cut gave way (table retry or the fallback above). R46b: once per leader and zone per 30 min.
-    if (camp && fitWasOn && !avoid.fit)
+    // S415 R46: the fit cut gave way (table retry or the fallback above). R46b: once per leader and zone per 30 min. R46c: only
+    // when the camp picked really is beyond the head-out's walk, and stamped when the line is said (a held pick that stays
+    // says nothing and stamps nothing).
+    static std::map<std::pair<uint32, uint16>, timer::time_point> beyondSaid;
+    if (camp && fitWasOn && !avoid.fit && !campreach::fitsHeadOut(recruitFootHops(camp->zone, PChar->getZone(), ngStandY(PChar))))
     {
-        static std::map<std::pair<uint32, uint16>, timer::time_point> beyondSaid;
-        auto&      at   = beyondSaid[{ PChar->id, static_cast<uint16>(PChar->getZone()) }];
-        if (at == timer::time_point{} || tick - at >= std::chrono::minutes(30))
+        const std::pair<uint32, uint16> key{ PChar->id, static_cast<uint16>(PChar->getZone()) };
+        const auto                      at = beyondSaid.find(key);
+        if (at == beyondSaid.end() || tick - at->second >= std::chrono::minutes(30))
         {
-            at = tick;
-            heldPick.say([PChar, average, from = campZoneText(PChar, PChar->getZone()), to = campZoneText(PChar, camp->zone)]()
-                         { ShowInfoFmt("bots: {}'s party has no camp within a head-out's walk (avg {}, from {}): picks {} beyond it", PChar->getName(), average, from, to); });
+            heldPick.say([PChar, average, key, tick, from = campZoneText(PChar, PChar->getZone()), to = campZoneText(PChar, camp->zone)]()
+                         {
+                             beyondSaid[key] = tick;
+                             ShowInfoFmt("bots: {}'s party has no camp within a head-out's walk (avg {}, from {}): picks {} beyond it", PChar->getName(), average,
+                                         from, to);
+                         });
         }
         if (beyondSaid.size() > 4096)
         {
@@ -23313,7 +23319,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     const int  hopsNow = recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar));
                     const int  hopsWas = prog.fromHops;
                     if (partyLocalFirstOn() &&
-                        campreach::progressMade(prog, campNo, partyLocalMs(bot.returnUntil), static_cast<uint16>(PChar->getZone()), hopsNow))
+                        campreach::progressMade(prog, campNo, partyLocalMs(bot.returnUntil), static_cast<uint16>(PChar->getZone()), hopsNow,
+                                                partyRouteNonFoot(PChar->id, bot.returnCamp->zone)))
                     {
                         ShowInfoFmt("bots: {}'s party camp walk to {} ran out its head-out time with progress (hops {} -> {}, here {}): not counted",
                                     PChar->getName(), campZoneText(PChar, bot.returnCamp->zone), hopsWas, hopsNow, campZoneText(PChar, PChar->getZone()));

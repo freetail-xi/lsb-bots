@@ -156,7 +156,10 @@ inline void progressStart(Progress& p, const std::uint16_t camp, const std::int6
 
 // The head-out ran out its time in `zone` with `hops` left: true when it made progress (not counted as a failure).
 // A head-out whose start was not seen counts as before (a failure).
-inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64_t walk, const std::uint16_t zone, const int hops) -> bool
+// S415 R46: hops known -> -1 is not progress, unless the camp's road is not foot only (`nonFoot`: a ferry, warp or dungeon
+// road the foot hops can't follow; R46c), which keeps the R29 zone-not-seen test.
+inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64_t walk, const std::uint16_t zone, const int hops,
+                         const bool nonFoot = false) -> bool
 {
     if (p.camp != camp || p.walk != walk)
     {
@@ -167,7 +170,7 @@ inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64
     {
         made = hops < p.fromHops;
     }
-    else if (p.fromHops >= 0)
+    else if (p.fromHops >= 0 && !nonFoot)
     {
         made = false; // S415 R46: from a known road to none ("hops 4 -> -1") is not progress
     }
