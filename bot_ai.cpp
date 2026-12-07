@@ -4525,6 +4525,8 @@ constexpr int    kRemoteHopWeight = 40; // zone-line hops, added to the level-fi
 // nothing with reach on asks again with it off (the failure memory stays).
 // S415 R33 (PARTY_LOCAL_FIRST): camp rows each party leader left bound-dry (pullcap::DryRows, 30 min).
 pullcap::DryRows boundDryRows;
+// S415 R48 item 4 (a): leaders whose head-out ran out with progress; the next pick asks that camp again (one-shot).
+campreach::ChainBook campChains;
 
 auto tickMs(const timer::time_point tick) -> std::int64_t
 {
@@ -4544,9 +4546,16 @@ struct CampAvoid
     // fitCut: one was. The pickers then pick again without it (pickWithReachFallback, startHeadOut) when nothing fits.
     bool                           fit{};
     bool                           fitCut{};
+    // S415 R48 item 4 (a): a chained head-out asks only its own camp again (this zone, this table row when it had one).
+    std::optional<xi::ZoneId>      only{};
+    uint16                         onlyRow{ kNoTable };
 
     auto avoids(const xi::ZoneId zone) -> bool
     {
+        if (only && zone != *only)
+        {
+            return true; // not asked: no skip line
+        }
         const auto left = campUnsafeFor(leader, zone, level, tick);
         if (left > 0)
         {
@@ -4594,6 +4603,10 @@ struct CampAvoid
     // S415 R33: a camp row this party left bound-dry within 30 min (no A -> B -> A between two dry camps).
     auto avoidsRow(const uint16 row) const -> bool
     {
+        if (onlyRow != kNoTable && row != onlyRow)
+        {
+            return true; // R48: a chained head-out keeps its row
+        }
         return partyLocalFirstOn() && leader != nullptr && pullcap::dryRowLeft(boundDryRows, leader->id, row, tickMs(tick)) > 0;
     }
 };
@@ -5563,8 +5576,24 @@ auto pickPartyCamp(CCharEntity* PLeader, const uint8 level, CampAvoid* avoid = n
     }
     xi::ZoneId bestZone = open.front().zone;
     int        bestN    = 0;
+    // S415 R48b: the fit-off retry (nothing fit the head-out): nearest first by foot hops, spot count only breaks ties.
+    const bool beyond   = partyLocalFirstOn() && avoid != nullptr && avoid->fitCut && !avoid->fit && PLeader->loc.zone != nullptr;
+    int        bestHops = -1;
+    bool       first    = true;
     for (const auto& [zone, n] : count)
     {
+        if (beyond)
+        {
+            const int hops = recruitFootHops(zone, PLeader->getZone(), ngStandY(PLeader));
+            if (first || campreach::beyondBefore(hops, n, bestHops, bestN))
+            {
+                bestHops = hops;
+                bestN    = n;
+                bestZone = zone;
+            }
+            first = false;
+            continue;
+        }
         if (n > bestN)
         {
             bestN    = n;
@@ -7429,7 +7458,8 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
                 camp = table->place;
             }
         }
-        if (!camp)
+        // R48: a chained head-out on a table row whose row no longer passes re-picks (no findCamps spot in its zone).
+        if (!camp && avoid.onlyRow == kNoTable)
         {
             camp = pickPartyCamp(PChar, level, farmParty ? nullptr : &avoid);
         }
@@ -7482,7 +7512,47 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     };
     HeldPick heldPick(earlyTry);
     const bool fitWasOn = avoid.fit; // S415 R46b
-    if (!farmParty)
+    std::optional<campreach::ChainCamp> chain; // S415 R48 item 4 (a)
+    if (!farmParty && partyLocalFirstOn())
+    {
+        // A head-out that ran out with progress chains to the same camp: only that camp is asked (no fit cut: it was judged
+        // at the first head-out), with every other test of the normal pick. It re-picks only when that camp fails them.
+        const bool reachCutWas = avoid.reachCut;
+        const bool fitCutWas   = avoid.fitCut;
+        chain = campreach::pickChained(
+            campChains, PChar->id, partyLocalMs(tick),
+            [&](const campreach::ChainCamp& c) -> bool
+            {
+                avoid.fit     = false;
+                avoid.only    = static_cast<xi::ZoneId>(c.zone);
+                avoid.onlyRow = c.row == campreach::kNoRow ? kNoTable : c.row;
+                pickCamp();
+                avoid.only.reset();
+                avoid.onlyRow  = kNoTable;
+                avoid.fit      = fitWasOn;
+                avoid.reachCut = reachCutWas;
+                avoid.fitCut   = fitCutWas;
+                if (camp && camp->zone == static_cast<xi::ZoneId>(c.zone))
+                {
+                    return true;
+                }
+                camp.reset();
+                table.reset();
+                storedPin = false;
+                return false;
+            },
+            [&]() { pickCamp(); });
+        if (chain)
+        {
+            const bool kept = camp && camp->zone == static_cast<xi::ZoneId>(chain->zone);
+            heldPick.say([PChar, kept, to = campZoneText(PChar, static_cast<xi::ZoneId>(chain->zone)), from = campZoneText(PChar, PChar->getZone())]()
+                         {
+                             ShowInfoFmt("bots: {}'s party camp walk to {} {} (from {})", PChar->getName(), to,
+                                         kept ? "chains on to the same camp" : "re-picks: that camp no longer passes the pick", from);
+                         });
+        }
+    }
+    else if (!farmParty)
     {
         pickCamp();
     }
@@ -7546,17 +7616,20 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     // when the camp picked really is beyond the head-out's walk, and stamped when the line is said (a held pick that stays
     // says nothing and stamps nothing).
     static std::map<std::pair<uint32, uint16>, timer::time_point> beyondSaid;
-    if (camp && fitWasOn && !avoid.fit && !campreach::fitsHeadOut(recruitFootHops(camp->zone, PChar->getZone(), ngStandY(PChar))))
+    const int pickedHops = camp && fitWasOn && !avoid.fit ? recruitFootHops(camp->zone, PChar->getZone(), ngStandY(PChar)) : -1;
+    if (camp && fitWasOn && !avoid.fit && !campreach::fitsHeadOut(pickedHops))
     {
+        // S415 R48 item 2: the picked camp's own skip line is not said (R46b), so this line carries its estimate: every camp
+        // was over the head-out and the fit-off retry picked this one (41.5.29: Ghelsba Outpost from Valkurm, 3 lines).
         const std::pair<uint32, uint16> key{ PChar->id, static_cast<uint16>(PChar->getZone()) };
         const auto                      at = beyondSaid.find(key);
         if (at == beyondSaid.end() || tick - at->second >= std::chrono::minutes(30))
         {
-            heldPick.say([PChar, average, key, tick, from = campZoneText(PChar, PChar->getZone()), to = campZoneText(PChar, camp->zone)]()
+            heldPick.say([PChar, average, key, tick, pickedHops, from = campZoneText(PChar, PChar->getZone()), to = campZoneText(PChar, camp->zone)]()
                          {
                              beyondSaid[key] = tick;
-                             ShowInfoFmt("bots: {}'s party has no camp within a head-out's walk (avg {}, from {}): picks {} beyond it", PChar->getName(), average,
-                                         from, to);
+                             ShowInfoFmt("bots: {}'s party has no camp within a head-out's walk (avg {}, from {}): picks {} beyond it (walk ~{} min, {} zone lines)",
+                                         PChar->getName(), average, from, to, campreach::walkEstimateMs(pickedHops) / 60'000, pickedHops);
                          });
         }
         if (beyondSaid.size() > 4096)
@@ -23324,6 +23397,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     {
                         ShowInfoFmt("bots: {}'s party camp walk to {} ran out its head-out time with progress (hops {} -> {}, here {}): not counted",
                                     PChar->getName(), campZoneText(PChar, bot.returnCamp->zone), hopsWas, hopsNow, campZoneText(PChar, PChar->getZone()));
+                        // S415 R48 item 4 (a): the next head-out chains to this camp (its table row, when the stay holds one here).
+                        const auto* stayNow = stayOf(PChar->id);
+                        const bool  rowHere = stayNow != nullptr && stayNow->index < camps::kCamps.size() && camps::kCamps[stayNow->index].zone == campNo;
+                        campChains.note(PChar->id, campNo, rowHere ? stayNow->index : campreach::kNoRow, partyLocalMs(tick));
                     }
                     else
                     {

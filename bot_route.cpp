@@ -92,40 +92,22 @@ auto ngEntries() -> std::unordered_map<uint32, bool>&
     return rows;
 }
 
-// S415 R46b/R46c: each bot's last zone line crossed by the walker (tryCross, right after SavePrevZoneLineID), and when it
-// landed (the zone-in that follows). The planner's return-door rule allows a landing's paired line only when this record
-// shows the bot landed by that line more than partylocal::kReturnDoorMs ago; no record (a warp, home point or travel()
-// zone-in, a login, another map process) is the live rule: refused.
-struct LastCrossing
+// S415 R48: each bot's last zone-in (any cause: crossing, warp, home point, travel(), login, split-mode arrival). The
+// planner's return-door rule refuses a landing's paired line only within partylocal::kReturnDoorMs of it.
+auto zoneEntries() -> partylocal::ZoneEntryClock&
 {
-    uint32            line{};
-    xi::ZoneId        to{};
-    timer::time_point landed{}; // empty until the zone-in
-};
-
-auto lastCrossings() -> std::unordered_map<uint32, LastCrossing>&
-{
-    static std::unordered_map<uint32, LastCrossing> rows;
-    return rows;
+    static partylocal::ZoneEntryClock clock;
+    return clock;
 }
 
-void noteLineCrossing(const uint32 charId, const uint32 line, const xi::ZoneId to)
+auto steadyMs(const timer::time_point at) -> std::int64_t
 {
-    lastCrossings()[charId] = LastCrossing{ line, to, {} };
+    return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
 }
 
-void noteZoneEntry(const uint32 charId, const xi::ZoneId zone, const position_t& at, const bool login, const uint32 prevLine)
+void noteZoneEntry(const uint32 charId, const xi::ZoneId zone, const position_t& at, const bool login)
 {
-    // R46c: only the zone-in that completes the walker's own crossing stamps it; any other zone-in forgets it.
-    const auto row = lastCrossings().find(charId);
-    if (row != lastCrossings().end() && !login && row->second.landed == timer::time_point{} && row->second.line == prevLine && row->second.to == zone)
-    {
-        row->second.landed = timer::now();
-    }
-    else if (row != lastCrossings().end())
-    {
-        lastCrossings().erase(row);
-    }
+    zoneEntries().note(charId, steadyMs(timer::now())); // R48: every zone-in alike
     if (const auto level = partylocal::ngEntryTerraceAt(static_cast<uint16>(zone), at.x, at.y, at.z, login))
     {
         ngEntries()[charId] = *level;
@@ -252,8 +234,8 @@ struct Search
     // R34d audit: whether this search counts dungeons, fixed when it begins (routeToZone may relabel walk.tripWhat
     // mid-search, e.g. a mission walk and a pfollow to the same goal; the search must not flip between rules).
     bool                    countDungeons{};
-    // S415 R46c: the landing door is refused (partylocal::landingDoorRefused), fixed when the search begins; the dungeon
-    // pass keeps the first pass's decision.
+    // S415 R46c/R48: the landing door is refused (partylocal::ZoneEntryClock: within 5 min of the last zone-in), fixed when
+    // the search begins; the dungeon pass keeps the first pass's decision.
     bool                    landingRefused{ true };
     // S415 R29: the node layout (zones on layer 0 and, with warps, layer 1, then North Gustaberg's terrace nodes).
     partylocal::NgNodes     nodes{ MAX_ZONEID, false };
@@ -1278,11 +1260,8 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
     }
     else
     {
-        // S415 R46c: the landing door is open only when the bot is known to have landed by it more than 5 min ago.
-        const auto row   = lastCrossings().find(PChar->id);
-        const bool known = row != lastCrossings().end() && row->second.landed != timer::time_point{};
-        const auto ago   = known ? std::chrono::duration_cast<std::chrono::milliseconds>(timer::now() - row->second.landed).count() : 0;
-        search->landingRefused = partylocal::landingDoorRefused(known, known ? row->second.line : 0, ago, PChar->m_PrevZonelineID);
+        // S415 R48: the landing door is refused within 5 min of the bot's last zone-in (any cause), then a normal road.
+        search->landingRefused = zoneEntries().refused(PChar->id, steadyMs(timer::now()));
     }
     // S415 R29: North Gustaberg's terrace is a node of its own (one per layer) after the zone nodes. A bot standing in
     // North Gustaberg starts on the node it entered the zone on (S415 R30: ngStandY, not its y mid-zone, so an in-zone
@@ -2570,7 +2549,6 @@ auto tryCross(CCharEntity* PChar, const Edge& hop) -> Cross
     PChar->loc.p               = landed;
     PChar->requestedZoneChange = true;
     charutils::SavePrevZoneLineID(PChar, line->zoneLineId);
-    noteLineCrossing(PChar->id, line->zoneLineId, dest); // S415 R46c: the return door's record (stamped at the zone-in)
     if (PChar->shouldPetPersistThroughZoning())
     {
         PChar->setPetZoningInfo();

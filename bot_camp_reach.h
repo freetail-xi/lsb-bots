@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <vector>
 
 namespace bots::campreach
@@ -189,7 +190,10 @@ inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64
 // 12-20 min a zone line (41.5.21/41.5.27: Valkurm -> La Theine 8-12, La Theine -> West Ronfaure 20), while the planner's
 // straight-line price says 2-4: the estimate is the hop count at the low median. A camp whose estimate is over the
 // head-out (kHeadOutCapMs, bot_ai.cpp kHeadOutCap) is left out of the pick when another camp fits (CampAvoid::fit).
-inline constexpr std::int64_t kHopWalkMs    = 12 * 60 * 1000;
+// S415 R48: 15 min a foot line (was 12). Party legs run ~15-20 min a line live (members gather, rest, wait; 41.5.29
+// Valkurm -> La Theine 1-15, La Theine -> West Ronfaure 17-20). With the 25-min head-out only 0-1 line camps fit; a camp
+// 2+ lines away is "beyond it" (the fallback, a chained walk), unless nothing nearer is left.
+inline constexpr std::int64_t kHopWalkMs    = 15 * 60 * 1000;
 inline constexpr std::int64_t kHeadOutCapMs = 25 * 60 * 1000;
 
 inline auto walkEstimateMs(const int hops) -> std::int64_t
@@ -201,6 +205,19 @@ inline auto walkEstimateMs(const int hops) -> std::int64_t
 inline auto fitsHeadOut(const int hops) -> bool
 {
     return hops < 0 || walkEstimateMs(hops) <= kHeadOutCapMs;
+}
+
+// S415 R48b: when nothing fits the head-out (the fit-off retry), pickPartyCamp ranks the beyond camps nearest first: foot
+// hops ascending, a zone with no foot road (-1) last, the camp spot count only breaking ties (more first). It ranked by
+// spot count alone, so a 7-line camp with more spots could win over a 3-line one.
+inline auto beyondBefore(const int hopsA, const int spotsA, const int hopsB, const int spotsB) -> bool
+{
+    const auto key = [](const int hops) { return hops < 0 ? 1'000'000 : hops; };
+    if (key(hopsA) != key(hopsB))
+    {
+        return key(hopsA) < key(hopsB);
+    }
+    return spotsA > spotsB;
 }
 
 // S415 R29 (5): the head-out pickers' fallback, shared by startHeadOut's shape and watchCampLevel. `avoid` has `reach`
@@ -226,6 +243,71 @@ auto pickWithReachFallback(Avoid& avoid, Pick&& pick) -> decltype(pick())
         got         = pick();
     }
     return got;
+}
+
+// S415 R48 item 4 (a): a head-out that ran out with progress chains to the SAME camp. The run-out notes the camp (zone,
+// table row or kNoRow); the leader's next pick takes it once (one-shot, within kChainMs) and asks only that camp again
+// (unsafe after a wipe, its walk failed, dry, or out of band / prey window: the normal pick's own tests). It re-picks
+// only when that camp no longer passes them. 41.5.29: Kokoliru / Yayakiri (-> Fort Ghelsba) and Elotte / Jinri (-> KRT)
+// re-picked a different far camp mid-route and started a new long walk.
+inline constexpr std::int64_t  kChainMs = 5 * 60 * 1000;
+inline constexpr std::uint16_t kNoRow   = 0xFFFF;
+
+struct ChainCamp
+{
+    std::uint16_t zone{};
+    std::uint16_t row{ kNoRow };
+    std::int64_t  atMs{};
+};
+
+struct ChainBook
+{
+    std::map<std::uint32_t, ChainCamp> rows;
+
+    void note(const std::uint32_t leader, const std::uint16_t zone, const std::uint16_t row, const std::int64_t nowMs)
+    {
+        rows[leader] = ChainCamp{ zone, row, nowMs };
+        if (rows.size() > 4096)
+        {
+            std::erase_if(rows, [&](const auto& r) { return nowMs - r.second.atMs > kChainMs; });
+        }
+    }
+
+    // One-shot: the record is gone after this, fresh or not.
+    auto take(const std::uint32_t leader, const std::int64_t nowMs) -> std::optional<ChainCamp>
+    {
+        const auto it = rows.find(leader);
+        if (it == rows.end())
+        {
+            return std::nullopt;
+        }
+        const auto row = it->second;
+        rows.erase(it);
+        if (nowMs - row.atMs > kChainMs)
+        {
+            return std::nullopt;
+        }
+        return row;
+    }
+
+    void drop(const std::uint32_t leader)
+    {
+        rows.erase(leader);
+    }
+};
+
+// The pick with a chain: `same(chain)` asks only that camp (true: it still passes and was picked); otherwise, or with no
+// fresh chain, `fresh()` is the normal pick. Returns the chain asked (for the log), or nullopt.
+template <typename Same, typename Fresh>
+auto pickChained(ChainBook& book, const std::uint32_t leader, const std::int64_t nowMs, Same&& same, Fresh&& fresh) -> std::optional<ChainCamp>
+{
+    const auto chain = book.take(leader, nowMs);
+    if (chain && same(*chain))
+    {
+        return chain;
+    }
+    fresh();
+    return chain;
 }
 
 } // namespace bots::campreach

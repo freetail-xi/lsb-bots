@@ -84,9 +84,9 @@ auto recruitRoadBlocked(const CCharEntity* PCand, xi::ZoneId meet) -> std::strin
 void warmFootReach();
 // S415 R30 (1): North Gustaberg's level is the one a bot ENTERED the zone on (its landing), not its y mid-zone (the
 // lowland-plateau slope is in the terrace's y band). enterZone records every zone-in (a login records nothing).
-// S415 R46b: prevLine is the server's m_PrevZonelineID after the zone-in (0: none); a crossing is kept per bot for the
-// planner's return-door rule (partylocal::landingDoorRefused). R46c: the zone-in only stamps the walker's own crossing.
-void noteZoneEntry(uint32 charId, xi::ZoneId zone, const position_t& at, bool login, uint32 prevLine);
+// S415 R48: every zone-in (any cause) also stamps the bot's "entered this zone at" time for the planner's return-door rule
+// (partylocal::ZoneEntryClock: the landing door is refused for 5 min after it).
+void noteZoneEntry(uint32 charId, xi::ZoneId zone, const position_t& at, bool login);
 // The y to judge a standing bot's North Gustaberg node by (nodeOf, recruitFootHops atY): the entry level's, or without
 // one the position's (y band and the terrace's x/z envelope). Outside North Gustaberg: its own y.
 auto ngStandY(const CCharEntity* PChar) -> float;

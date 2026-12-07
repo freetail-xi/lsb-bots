@@ -53,6 +53,16 @@ inline auto gatherStep(const bool on, const bool exempt, const int partySize, co
     return GatherStep::Wait;
 }
 
+// S415 R48 item 4 (b): where the kGatherWait clock runs from. It ran from the heading (noteCampHeading), so a walk longer
+// than 4 min (every far camp: 41.5.29 Valkurm -> Ghelsba Outpost 50-60 min) reached camp already Late: the first look
+// pulled at once with the stragglers still on the road and said "stops waiting", never "is gathered at camp". With
+// PARTY_LOCAL_FIRST (`fromCamp`) the clock runs from the leader's first pull look at camp (`firstLook`). Off: the heading.
+template <typename TimePoint>
+inline auto gatherWaitFrom(const bool fromCamp, const TimePoint heading, const TimePoint firstLook) -> TimePoint
+{
+    return fromCamp ? firstLook : heading;
+}
+
 // The gate holds only the first pull after a heading ("heading to camp", "heads to a new camp", or
 // a wipe's "heading back"; each clears done). Once it lets a pull through (enough at camp, Late, or
 // exempt), done is set and later pulls at that camp do not wait: a member dying mid-camp does not

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -334,23 +335,38 @@ int main()
         check(first(old) == "z2v0" && old.tags.size() > 1 && old.tags[1] == "z302" && old.found && old.seconds <= kCap,
               "R46 repro: the old rule plans z2v0 Konschtat, z302 Pashhow (Baudry / Sevoux) and it fits the 30-min cap");
 
-        // WK4's case kept (R46b/R46c): the bot itself landed by that line minutes ago. Any Walk (a fresh one after a split
-        // handoff, an eraseWalk retry, an endRoute chain or a goal change) reads the same per-bot record, so it still refuses.
-        const auto lineId = 875574000u; // the server line id m_PrevZonelineID holds (any non-zero id)
+        // R48: one "entered this zone at" stamp per bot, taken on every zone-in (crossing, warp, home point, login,
+        // split-mode arrival): the landing door is refused for 5 min after it, then it is a normal road.
         constexpr std::int64_t kMinMs = 60 * 1000;
-        Start fresh = s;
-        fresh.landingRefused = partylocal::landingDoorRefused(true, lineId, 2 * kMinMs, lineId);
-        check(fresh.landingRefused && first(plan(fresh, ghelsba)) != "z2v2",
-              "R46c: a fresh Walk 2 min after the bot landed still does not plan back through that door (WK4 bounce)");
-        Start later = s;
-        later.landingRefused = partylocal::landingDoorRefused(true, lineId, 6 * kMinMs, lineId);
-        check(!later.landingRefused && first(plan(later, ghelsba)) == "z2v2", "R46c: 6 min after the landing the door is the road again");
-        Start unknown = s;
-        unknown.landingRefused = partylocal::landingDoorRefused(false, 0, 0, lineId);
-        check(unknown.landingRefused && first(plan(unknown, ghelsba)) != "z2v2",
-              "R46c: no crossing record (warp / home point / travel() zone-in, login, another map process): refused, the live rule");
-        check(partylocal::landingDoorRefused(true, lineId, 6 * kMinMs, lineId + 1) && partylocal::landingDoorRefused(true, 0, 6 * kMinMs, 0),
-              "landingDoorRefused: a record of another line, or of no line, refuses");
+        const auto viaClock = [&](const std::int64_t enteredMs, const std::int64_t nowMs)
+        {
+            partylocal::ZoneEntryClock clock;
+            clock.note(7, enteredMs);
+            Start at = s;
+            at.landingRefused = clock.refused(7, nowMs);
+            return at;
+        };
+        // Every cause is the same call in enterZone (a line crossing, a warp, a home point, a login, a split handoff's
+        // arrival on this map process): the stamp, then 2 min and 6 min later.
+        for (const char* cause : { "line crossing", "warp", "home point", "login", "split-mode arrival" })
+        {
+            const auto fresh = viaClock(100 * kMinMs, 102 * kMinMs);
+            const auto later = viaClock(100 * kMinMs, 106 * kMinMs);
+            check(fresh.landingRefused && first(plan(fresh, ghelsba)) != "z2v2" && !later.landingRefused && first(plan(later, ghelsba)) == "z2v2",
+                  std::string("R48: arrived on the landing by ") + cause + ": refused 2 min in, the road 6 min in");
+        }
+        // WK4's bounce (Pso'Xja <-> Maw): a fresh crossing, any Walk (split handoff, eraseWalk retry, endRoute chain, goal
+        // change) begun seconds after it, reads the same per-bot stamp and still refuses.
+        const auto bounce = viaClock(100 * kMinMs, 100 * kMinMs + 5000);
+        check(bounce.landingRefused && first(plan(bounce, ghelsba)) != "z2v2", "R48: WK4 bounce, 5 s after a crossing: the door is refused");
+        check(partylocal::landingDoorRefused(true, kMinMs * 5) && !partylocal::landingDoorRefused(true, kMinMs * 5 + 1),
+              "landingDoorRefused: 5 min to the ms");
+        partylocal::ZoneEntryClock none;
+        check(none.refused(7, 1000 * kMinMs), "R48: no stamp at all (never zoned in on this process): refused");
+        partylocal::ZoneEntryClock twice;
+        twice.note(7, 100 * kMinMs);
+        twice.note(7, 110 * kMinMs);
+        check(twice.refused(7, 112 * kMinMs) && !twice.refused(7, 116 * kMinMs), "R48: a later zone-in restarts the 5 min");
 
         // Not on the landing: z2v2 either way (the other four leaders of the evidence).
         for (const P at : { P{ 900.0f, -4.0f, -440.0f }, P{ 600.0f, -5.0f, 300.0f }, P{ 137.0f, -7.0f, 97.0f } })
@@ -380,9 +396,10 @@ int main()
     // ---- 2. the pick: a camp beyond the head-out is not chosen when a nearer one fits ----
     {
         using namespace campreach;
-        check(fitsHeadOut(0) && fitsHeadOut(1) && fitsHeadOut(2) && !fitsHeadOut(3) && !fitsHeadOut(4) && fitsHeadOut(-1),
-              "fitsHeadOut: 2 zone lines fit 25 min at 12 min a line, 3 and 4 do not; unknown is the reach test's");
-        check(walkEstimateMs(4) == 48LL * 60 * 1000, "walkEstimateMs: Valkurm -> Fort Ghelsba (4 lines) ~48 min");
+        check(fitsHeadOut(0) && fitsHeadOut(1) && !fitsHeadOut(2) && !fitsHeadOut(3) && !fitsHeadOut(4) && fitsHeadOut(-1),
+              "R48 fitsHeadOut: 1 zone line fits 25 min at 15 min a line, 2+ do not; unknown is the reach test's");
+        check(kHopWalkMs == 15LL * 60 * 1000 && walkEstimateMs(4) == 60LL * 60 * 1000 && walkEstimateMs(3) == 45LL * 60 * 1000,
+              "R48 walkEstimateMs: 15 min a line (Valkurm -> Fort Ghelsba 4 lines ~60, -> Ghelsba Outpost / KRT 3 lines ~45)");
 
         struct Camp
         {
@@ -432,7 +449,7 @@ int main()
         const Camp fortGhelsba{ 1, 4 }, laTheine{ 2, 1 }, unreachable{ 3, -1 };
         FakeAvoid a;
         check(pickFrom(a, { fortGhelsba, laTheine }) == std::optional<int>(2) && a.fit,
-              "R46 pick: Fort Ghelsba (~48 min) is skipped when La Theine (~12) fits");
+              "R46 pick: Fort Ghelsba (~60 min) is skipped when La Theine (~15) fits");
         FakeAvoid b;
         check(pickFrom(b, { fortGhelsba }) == std::optional<int>(1) && !b.fit && b.reach, "R46 pick: the only camp is still picked (fit off, reach on)");
         FakeAvoid c;
@@ -440,6 +457,95 @@ int main()
               "R46 pick: nothing fits -> the beyond-the-head-out camp, not one out of walking reach");
         FakeAvoid d;
         check(pickFrom(d, { unreachable }) == std::optional<int>(3) && !d.reach, "R46 pick: nothing in reach at all -> the R29 fallback as before");
+    }
+
+    // ---- R48 item 2: Ghelsba Outpost does not pass the fit cut; it is the fit-off retry's pick ----
+    {
+        using namespace campreach;
+        const auto outpost = zoneNo("ghelsba_outpost");
+        const auto krt     = zoneNo("king_ranperres_tomb");
+        Start      lead{ valkurm, P{ 600.0f, -5.0f, 300.0f }, -1, false, true };
+        const int  hOutpost = footHops(lead, outpost);
+        const int  hKrt     = footHops(lead, krt);
+        std::cout << "      foot hops from Valkurm: Ghelsba Outpost " << hOutpost << ", KRT " << hKrt << ", Fort Ghelsba " << footHops(lead, ghelsba) << "\n";
+        check(hOutpost == 3 && hKrt == 3, "R48: Ghelsba Outpost and KRT are both 3 foot lines from Valkurm (the walk line's 'hops 3 -> 2')");
+        check(!fitsHeadOut(hOutpost) && !fitsHeadOut(hKrt), "R48: the fit cut leaves out both (no exemption from the hop count)");
+        // startHeadOut's order (avg 11 from Valkurm: no table row; pickPartyCamp's findCamps zones, all 3+ lines or out of
+        // reach): pass 1 with fit cuts every zone (fitCut), the fit-off retry picks by pickPartyCamp's rule (the zone with
+        // the most camp spots), and R46b erases the picked zone's skip line. The model: zone -> (hops, spots).
+        struct Z
+        {
+            const char* name;
+            int         hops;
+            int         spots;
+        };
+        const std::vector<Z> zones = { { "Fort Ghelsba", 4, 2 }, { "KRT", 3, 2 }, { "Ghelsba Outpost", 3, 4 }, { "Qufim Island", 7, 1 }, { "Giddeus", -1, 2 } };
+        std::map<std::string, std::string> unreach;
+        bool                               fitCut = false;
+        const auto pass = [&](const bool fit) -> std::optional<std::string>
+        {
+            const Z* best = nullptr;
+            for (const auto& z : zones)
+            {
+                if (z.hops < 0)
+                {
+                    unreach[z.name] = "no walk inside the hop cap";
+                    continue;
+                }
+                if (fit && !fitsHeadOut(z.hops))
+                {
+                    unreach[z.name] = "over the head-out";
+                    fitCut          = true;
+                    continue;
+                }
+                // R48b: pickPartyCamp's fit-off fallback ranks nearest first (spots only break ties).
+                if (best == nullptr || beyondBefore(z.hops, z.spots, best->hops, best->spots))
+                {
+                    best = &z;
+                }
+            }
+            return best != nullptr ? std::optional<std::string>(best->name) : std::nullopt;
+        };
+        auto picked = pass(true);
+        check(!picked && fitCut, "R48: with the fit cut on nothing is left from Valkurm at avg 11 (every camp 3+ lines)");
+        picked = pass(false);
+        unreach.erase(*picked);
+        check(picked == std::optional<std::string>("Ghelsba Outpost") && unreach.count("KRT") == 1 && unreach.count("Ghelsba Outpost") == 0,
+              "R48: the fit-off retry picks Ghelsba Outpost; KRT's skip line stays, the picked zone's is erased (the evidence's pattern)");
+    }
+
+    // ---- R48b: the fit-off fallback ranks nearest first ----
+    {
+        using namespace campreach;
+        const auto outpost = zoneNo("ghelsba_outpost");
+        const auto qufim   = zoneNo("qufim_island");
+        Start      lead{ valkurm, P{ 600.0f, -5.0f, 300.0f }, -1, false, true };
+        const int  hOutpost = footHops(lead, outpost);
+        const int  hFort    = footHops(lead, ghelsba);
+        const int  hQufim   = footHops(lead, qufim);
+        std::cout << "      R48b hops from Valkurm: Ghelsba Outpost " << hOutpost << ", Fort Ghelsba " << hFort << ", Qufim " << hQufim << "\n";
+        // Valkurm, avg 11: nothing fits; Fort Ghelsba (4 lines) and Qufim (farther or no foot road) have more spots.
+        struct C
+        {
+            const char* name;
+            int         hops;
+            int         spots;
+        };
+        const std::vector<C> beyond = { { "Qufim Island", hQufim, 9 }, { "Fort Ghelsba", hFort, 6 }, { "Ghelsba Outpost", hOutpost, 2 } };
+        const C*             best   = nullptr;
+        for (const auto& c : beyond)
+        {
+            check(!fitsHeadOut(c.hops) || c.hops < 0, std::string("R48b: ") + c.name + " does not fit the head-out from Valkurm");
+            if (best == nullptr || beyondBefore(c.hops, c.spots, best->hops, best->spots))
+            {
+                best = &c;
+            }
+        }
+        check(hOutpost == 3 && hFort > hOutpost && best != nullptr && std::string(best->name) == "Ghelsba Outpost",
+              "R48b: from Valkurm at avg 11 the fallback picks the 3-line camp over farther ones with more spots");
+        check(beyondBefore(3, 1, 3, 0) && !beyondBefore(3, 0, 3, 1), "R48b: equal hops: more spots first");
+        check(beyondBefore(7, 1, -1, 50) && !beyondBefore(-1, 50, 7, 1), "R48b: no foot road (-1) ranks last");
+        check(beyondBefore(3, 1, 7, 9), "R48b: 3 lines before 7 lines, whatever the spots");
     }
 
     // ---- 3. hops N -> -1 is not progress ----

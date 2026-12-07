@@ -365,16 +365,35 @@ inline auto partyTypeTrip(const std::string_view what) -> bool
 // landing, it also refused the road home to a trip begun long after: 41.5.27, leaders standing on Valkurm's La Theine
 // landing (z2u4 lands 3.4 yalms from z2v2) planned Fort Ghelsba as z2v0 Konschtat -> Pashhow -> ... (26.8 min straight,
 // under the cap) instead of z2v2 La Theine (9.3), walked 12-16 min to z2v0 and ran out in Konschtat (hops 4 -> -1).
-// With PARTY_LOCAL_FIRST (`localFirst`) the landing door is refused unless the bot is known to have landed by that line
-// more than kReturnDoorMs ago (`landingRefused`, R46c; the Valkurm leaders stood there far longer). Off: always refused.
+// With PARTY_LOCAL_FIRST (`localFirst`) the landing door is refused only within kReturnDoorMs of the bot's last zone-in
+// (`landingRefused`). S415 R48: one stamp per bot, taken on EVERY zone-in (a line crossing, warp, home point, travel(),
+// login, split-mode arrival): no crossing record, no line match. After 5 min in the zone the door is a normal road.
+// Off: always refused.
 inline constexpr std::int64_t kReturnDoorMs = 5 * 60 * 1000;
 
-// R46c: known: the walker's own crossing record has a landing stamp; recordLine: its line; landedAgoMs: since the landing;
-// prevLine: the bot's m_PrevZonelineID now. Unknown, another line, or within kReturnDoorMs: refused (the live rule).
-inline auto landingDoorRefused(const bool known, const std::uint32_t recordLine, const std::int64_t landedAgoMs, const std::uint32_t prevLine) -> bool
+// R48: known: the bot has a zone-in stamp; enteredAgoMs: since that zone-in. Unknown or within kReturnDoorMs: refused.
+inline auto landingDoorRefused(const bool known, const std::int64_t enteredAgoMs) -> bool
 {
-    return !(known && recordLine != 0 && recordLine == prevLine && landedAgoMs > kReturnDoorMs);
+    return !known || enteredAgoMs <= kReturnDoorMs;
 }
+
+// R48: each bot's last zone-in time (ms on any steady clock). enterZone stamps it for every cause alike.
+struct ZoneEntryClock
+{
+    std::unordered_map<std::uint32_t, std::int64_t> at;
+
+    void note(const std::uint32_t charId, const std::int64_t nowMs)
+    {
+        at[charId] = nowMs;
+    }
+
+    // The door rule for a search begun now.
+    auto refused(const std::uint32_t charId, const std::int64_t nowMs) const -> bool
+    {
+        const auto it = at.find(charId);
+        return it == at.end() ? landingDoorRefused(false, 0) : landingDoorRefused(true, nowMs - it->second);
+    }
+};
 
 inline auto returnDoorSkipped(const bool reverse, const bool onLanding, const bool landingRefused, const bool toGoal, const int openExits,
                               const bool localFirst) -> bool

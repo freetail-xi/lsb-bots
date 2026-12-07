@@ -262,6 +262,7 @@ struct GatherClock
     bool              lateSaid{};
     bool              done{};
     int               size{}; // party size across map processes at the heading (split, switch on); 0 unknown
+    timer::time_point look{}; // S415 R48: the leader's first pull look at camp since the heading (the wait runs from it)
 };
 // A clock this old whose leader holds no pull is dropped at the next heading.
 constexpr auto kGatherClockStale = std::chrono::minutes(30);
@@ -3788,11 +3789,15 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 {
                     clock.since = tick;
                 }
+                if (clock.look == timer::time_point{})
+                {
+                    clock.look = tick; // S415 R48 item 4 (b)
+                }
                 // Split: a member still on another map process is not in members. The heading's count is.
                 const int  size   = gatherSize(static_cast<int>(PChar->PParty->members.size()), splitMode() ? clock.size : 0);
                 const int  need   = gatherNeed(size);
                 const int  here   = membersAtCamp(PChar, pull->zone, camp);
-                const auto waited = std::chrono::duration_cast<std::chrono::seconds>(tick - clock.since);
+                const auto waited = std::chrono::duration_cast<std::chrono::seconds>(tick - gatherWaitFrom(partyLocalFirstOn(), clock.since, clock.look));
                 // Only the first pull after the heading waits: done is set once this lets one through.
                 const bool wasDone = clock.done;
                 const auto step    = gatherGate(true, clock.done, exempt, size, here, waited);
