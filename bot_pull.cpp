@@ -4002,8 +4002,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                                    preywin::familyDryRuns(pull->boundHere, pull->force, PMob != nullptr, skipped.familyMob != nullptr, skipped.familyMarks);
             // S415 R49c (PARTY_LOCAL_FIRST, V2 off): aggressive-neighbour refusal freezes short/comp/link stalls like
             // familyOnly so no lift widens the window into the aggressor above the cap.
+            // S415 R49d: only on a bound table camp; elsewhere the stalls run as in R49b (no dry clock moves that party).
             const bool aggroOnly = partyLocalFirstOn() && !pull->force &&
-                                   preywin::aggroOnly(PMob != nullptr, skipped.aggroMob != nullptr, pull->boundDry.aggro);
+                                   preywin::aggroOnly(pull->boundHere, PMob != nullptr, skipped.aggroMob != nullptr, pull->boundDry.aggro);
             if (v2)
             {
                 // S415 R37: nothing to reset or freeze (no stall steps with the switch on).

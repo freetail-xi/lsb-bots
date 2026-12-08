@@ -351,6 +351,7 @@ inline constexpr std::int64_t kLastLegMs = 10 * 60 * 1000;
 struct LastLeg
 {
     std::int64_t extendedTo{}; // the deadline this leader's last extension set (ms)
+    std::int64_t arrivedTo{};  // S415 R49d: the deadline the leader's walk had when it reached the camp zone (noteCampWalkArrived)
 };
 
 // untilMs: the head-out deadline that just ran out. hopsLeft: foot lines to the camp zone (0: in it; -1: unknown).
@@ -381,10 +382,12 @@ enum class MemberLeg : std::uint8_t
 
 // leadOuting: the leader's own outing still stands (same camp zone). walkUntilMs: its deadline, or campWalks' deadline
 // after the leader arrived (0 if none); leadExtendedTo: that leader's LastLeg::extendedTo; ownUntilMs: the member's.
-inline auto memberLastLeg(const bool leadOuting, const std::int64_t walkUntilMs, const std::int64_t leadExtendedTo,
+// S415 R49d: leadArrived: the leader actually arrived (in the camp zone within the stand distance, or noteCampWalkArrived
+// ran for this walk). Without its outing, only an arrived leader's campWalks deadline is adopted (a dropped walk is not).
+inline auto memberLastLeg(const bool leadOuting, const bool leadArrived, const std::int64_t walkUntilMs, const std::int64_t leadExtendedTo,
                           const std::int64_t ownUntilMs, const std::int64_t nowMs) -> MemberLeg
 {
-    if (walkUntilMs > ownUntilMs && walkUntilMs == leadExtendedTo && nowMs < walkUntilMs)
+    if ((leadOuting || leadArrived) && walkUntilMs > ownUntilMs && walkUntilMs == leadExtendedTo && nowMs < walkUntilMs)
     {
         return MemberLeg::Adopt;
     }

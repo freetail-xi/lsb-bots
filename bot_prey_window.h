@@ -474,16 +474,20 @@ inline auto familyDryRuns(const bool boundHere, const bool force, const bool pul
 // ---- S415 R49c: aggressive-neighbour refusal with PULL_CLOCK_V2 off ----
 // Same standing check as familyOnly: while an aggressive mob above the pull cap is what emptied the window (or has
 // latched the aggro dry clock on a bound table camp), freeze short/comp/link stalls so no lift widens into the aggressor.
-inline auto aggroOnly(const bool pullable, const bool aggroSkipped, const bool aggroLatched) -> bool
+// S415 R49d: only on a bound table camp (boundHere), where the dry clock moves the party. Elsewhere (a real player's
+// party, a farm or ordered camp) nothing moves it, so the stalls run as in R49b.
+inline auto aggroOnly(const bool boundHere, const bool pullable, const bool aggroSkipped, const bool aggroLatched) -> bool
 {
-    return !pullable && (aggroSkipped || aggroLatched);
+    return boundHere && !pullable && (aggroSkipped || aggroLatched);
 }
 
 // Keep the aggro dry clock (and an earned dry mark) latched across transient ticks with nothing pullable (e.g. guarded
 // target killed or roamed out of pull radius), until a pullable target appears or the camp/hold resets BoundDry.
+// S415 R49d: and cleared on any tick with no aggro refusal (a passing aggressive mob must not mark a healthy spot dry
+// while its kills respawn: R35b).
 inline auto aggroDryRuns(bool& latched, const bool boundHere, const bool force, const bool held, const bool pullable, const bool aggroSkipped) -> bool
 {
-    if (!boundHere || force || pullable)
+    if (!boundHere || force || pullable || !aggroSkipped)
     {
         latched = false;
         return false;

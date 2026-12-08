@@ -23543,7 +23543,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 }
                 const auto ownMs  = partyLocalMs(bot.returnUntil);
                 const auto walkMs = walkUntil != timer::time_point{} ? partyLocalMs(walkUntil) : 0;
-                const auto step   = campreach::memberLastLeg(leadWalk, walkMs, leg != lastLegs.end() ? leg->second.extendedTo : 0, ownMs, partyLocalMs(tick));
+                // S415 R49d: the campWalks fallback counts only for a leader that arrived (stands at the spot, or its walk
+                // with this deadline reached the camp zone), not one that dropped the walk.
+                const bool leadArrived = !leadWalk && walkMs != 0 &&
+                                         ((PLead->loc.zone != nullptr && PLead->getZone() == bot.returnCamp->zone && distance(PLead->loc.p, bot.returnCamp->pos) <= near) ||
+                                          (leg != lastLegs.end() && leg->second.arrivedTo == walkMs));
+                const auto step = campreach::memberLastLeg(leadWalk, leadArrived, walkMs, leg != lastLegs.end() ? leg->second.extendedTo : 0, ownMs, partyLocalMs(tick));
                 if (step == campreach::MemberLeg::Adopt)
                 {
                     bot.returnUntil = walkUntil;
@@ -23604,6 +23609,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 if (PChar->getZone() == bot.returnCamp->zone)
                 {
                     noteCampWalkArrived(PChar, bot.returnCamp->zone, tick);
+                    if (auto leg = lastLegs.find(PChar->id); leg != lastLegs.end())
+                    {
+                        leg->second.arrivedTo = partyLocalMs(bot.returnUntil); // S415 R49d: memberLastLeg's arrival fallback
+                    }
                     campProgress().erase(PChar->id);
                 }
                 else if (capped && !arrived && !bot.withPlayer)
