@@ -23616,9 +23616,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 const auto walkMs = walkUntil != timer::time_point{} ? partyLocalMs(walkUntil) : 0;
                 // S415 R49d: the campWalks fallback counts only for a leader that arrived (stands at the spot, or its walk
                 // with this deadline reached the camp zone), not one that dropped the walk.
-                const bool leadArrived = !leadWalk && walkMs != 0 &&
-                                         ((PLead->loc.zone != nullptr && PLead->getZone() == bot.returnCamp->zone && distance(PLead->loc.p, bot.returnCamp->pos) <= near) ||
-                                          (leg != lastLegs.end() && leg->second.arrivedTo == walkMs));
+                // S415 R49e: the leader must still be in the camp zone either way.
+                const bool leadInZone  = PLead->loc.zone != nullptr && PLead->getZone() == bot.returnCamp->zone;
+                const bool leadArrived = campreach::leadArrivedFor(leadWalk, walkMs, leadInZone, leadInZone && distance(PLead->loc.p, bot.returnCamp->pos) <= near,
+                                                                   leg != lastLegs.end() ? leg->second.arrivedTo : 0);
                 const auto step = campreach::memberLastLeg(leadWalk, leadArrived, walkMs, leg != lastLegs.end() ? leg->second.extendedTo : 0, ownMs, partyLocalMs(tick));
                 if (step == campreach::MemberLeg::Adopt)
                 {
@@ -23682,7 +23683,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     noteCampWalkArrived(PChar, bot.returnCamp->zone, tick);
                     if (auto leg = lastLegs.find(PChar->id); leg != lastLegs.end())
                     {
-                        leg->second.arrivedTo = partyLocalMs(bot.returnUntil); // S415 R49d: memberLastLeg's arrival fallback
+                        campreach::noteLegArrived(leg->second, arrived, partyLocalMs(bot.returnUntil)); // S415 R49d/R49e: memberLastLeg's fallback
                     }
                     campProgress().erase(PChar->id);
                 }

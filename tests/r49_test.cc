@@ -170,6 +170,18 @@ int main()
         // R49d 3: the leader extended, then dropped the walk (not at the spot, no arrival noted): the member does not adopt.
         check(memberLastLeg(false, false, leadUntil, leg.extendedTo, until, until + 4000) == MemberLeg::AsBefore,
               "R49d 3: leader dropped the walk (campWalks still extended) -> as before");
+        // R49e 2: arrivedTo is stamped only on a real arrival; leadArrived needs the leader still in the camp zone.
+        campreach::LastLeg dropped = leg;
+        campreach::noteLegArrived(dropped, false, leadUntil);
+        check(dropped.arrivedTo == 0, "R49e 2: a walk ended in the camp zone without arriving is not stamped");
+        campreach::noteLegArrived(leg, true, leadUntil);
+        check(leg.arrivedTo == leadUntil, "R49e 2: an arrival stamps the walk's deadline");
+        check(campreach::leadArrivedFor(false, leadUntil, true, false, leg.arrivedTo), "R49e 2: stamped and still in the camp zone -> arrived");
+        check(campreach::leadArrivedFor(false, leadUntil, true, true, 0), "R49e 2: at the spot -> arrived");
+        check(!campreach::leadArrivedFor(false, leadUntil, false, false, leg.arrivedTo),
+              "R49e 2: stamped but the leader left the camp zone (homepoint) -> not arrived");
+        check(!campreach::leadArrivedFor(false, leadUntil, true, false, dropped.arrivedTo), "R49e 2: dropped in the zone, away from the spot -> not arrived");
+        check(!campreach::leadArrivedFor(true, leadUntil, true, true, leg.arrivedTo), "R49e 2: the leader's outing stands -> not the fallback");
         // Leader arrived WITHOUT extending (leadOuting false, walkUntil == until) -> AsBefore (no defer after arrival).
         check(memberLastLeg(false, true, until, 0, until, until + 500) == MemberLeg::AsBefore,
               "R49c 3: leader ended without extending (campWalks unextended) -> as before");
@@ -184,68 +196,101 @@ int main()
               "R49c 3: an unrecorded campWalks deadline is not adopted");
     }
     {
-        // R49c finding 1 (PULL_CLOCK_V2 off): aggroOnly freezes stalls; aggroDryRuns latches BoundDry across transient ticks.
-        pullcap::BoundDry dry;
-        const std::int64_t t0 = 4000 * kMin;
-        // Tick 1: Night_Bats lv15 guarded by Star_Bat lv19 -> aggroOnly true, aggroDry latches, boundDry starts.
-        check(preywin::aggroOnly(true, false, true, dry.aggro), "R49c 1: aggro refusal with nothing pullable freezes stalls");
-        const bool d1 = preywin::aggroDryRuns(dry.aggro, true, false, false, false, true);
-        check(d1 && dry.aggro, "R49c 1: aggroDryRuns latches on a bound table camp");
-        const bool lift1 = preywin::dryClockRuns(true, false, false, false, d1);
-        check(lift1, "R49c 1: latched aggroDry enables dryClockRuns");
-        check(!pullcap::boundDryStep(dry, lift1, false, true, t0, preywin::dryAfterMs()) && dry.since == t0,
-              "R49c 1: boundDryStep starts the dry clock");
-        // R49d 2: next tick no target is refused for aggro (the aggressive mob passed on), the window is empty: the latch
-        // clears and the dry clock does not keep running (R35b: a healthy spot is not dry while its kills respawn).
-        const bool d2    = preywin::aggroDryRuns(dry.aggro, true, false, false, false, false);
-        const bool lift2 = preywin::dryClockRuns(true, false, false, false, d2);
-        check(!d2 && !dry.aggro, "R49d 2: a tick with no aggro refusal clears the latch");
-        check(!pullcap::boundDryStep(dry, lift2, false, false, t0 + 10 * kSec, preywin::dryAfterMs()) && dry.since == 0 && !dry.dry,
-              "R49d 2: ... and the dry clock does not keep running");
-        check(!preywin::aggroOnly(true, false, false, dry.aggro), "R49d 2: ... and the stalls are no longer frozen for aggro");
-        // Refusals on every tick for 6 min: the dry clock fires.
-        for (std::int64_t t = t0; t <= t0 + preywin::dryAfterMs(); t += kMin)
+        // R49c finding 1 / R49e (PULL_CLOCK_V2 off): aggroOnly freezes stalls; aggroDryRuns keeps BoundDry running for
+        // kAggroLatchMs after the last aggro refusal (and while an earned dry mark stands).
+        using preywin::aggroDryRuns;
+        using preywin::aggroOnly;
+        using preywin::dryClockRuns;
+        const std::int64_t t0     = 4000 * kMin;
+        const std::int64_t latchMs = preywin::kAggroLatchMs;
+        // One look: aggroDryRuns -> dryClockRuns -> boundDryStep (pullable false; skipped when an aggro refusal is up).
+        auto look = [&](pullcap::BoundDry& d, const bool refused, const std::int64_t t, const bool held = false) {
+            const bool run = aggroDryRuns(d.aggroAtMs, d.dry, true, false, held, false, refused, t);
+            return pullcap::boundDryStep(d, dryClockRuns(true, held, false, false, run), false, refused, t, preywin::dryAfterMs());
+        };
         {
-            const bool d = preywin::aggroDryRuns(dry.aggro, true, false, false, false, true);
-            pullcap::boundDryStep(dry, preywin::dryClockRuns(true, false, false, false, d), false, true, t, preywin::dryAfterMs());
+            pullcap::BoundDry dry;
+            // Tick 1: Night_Bats lv15 guarded by Star_Bat lv19 -> stalls frozen, the dry clock starts.
+            check(aggroOnly(true, false, true, dry.aggroAtMs, t0), "R49c 1: aggro refusal with nothing pullable freezes stalls");
+            check(!look(dry, true, t0) && dry.since == t0 && dry.aggroAtMs == t0, "R49c 1: the dry clock starts on an aggro refusal");
+            // R49e 1: the guarded mob roams out / dies for a tick: the clock is not wiped, the stalls stay frozen (no lag).
+            check(!look(dry, false, t0 + 10 * kSec) && dry.since == t0, "R49e 1: a 1-tick gap does not wipe BoundDry.since");
+            check(aggroOnly(true, false, false, dry.aggroAtMs, t0 + 10 * kSec), "R49e 1: ... and the stalls stay frozen in the window");
+            // Guard back every 50 s (gaps under the window): the clock fires at 6 min.
+            bool fired = false;
+            for (std::int64_t t = t0 + 50 * kSec; t <= t0 + preywin::dryAfterMs() + kMin; t += 10 * kSec)
+            {
+                const bool refused = (t - t0) % (50 * kSec) == 0;
+                fired              = look(dry, refused, t) || fired;
+            }
+            check(fired && dry.dry, "R49e 1: refusals with short gaps -> the spot goes dry after 6 min");
+            // The earned dry mark survives a refusal-free stretch longer than the window (watchCampLevel polls every 60 s).
+            look(dry, false, t0 + preywin::dryAfterMs() + 5 * kMin);
+            check(dry.dry, "R49e 1: an earned dry mark is kept past the window");
+            // A pullable mob clears the stamp (and boundDryStep the mark).
+            check(!aggroOnly(true, true, false, dry.aggroAtMs, t0), "R49c 1: pullable mob unfreezes stalls");
+            check(!aggroDryRuns(dry.aggroAtMs, dry.dry, true, false, false, true, false, t0) && dry.aggroAtMs == 0,
+                  "R49c 1: pullable mob clears the aggro stamp");
         }
-        check(dry.dry && dry.aggro, "R49c 1: aggro refusals on every tick for 6 min -> the spot is dry");
-        // A pullable mob clears the latch.
-        check(!preywin::aggroOnly(true, true, false, dry.aggro), "R49c 1: pullable mob unfreezes stalls");
-        check(!preywin::aggroDryRuns(dry.aggro, true, false, false, true, false) && !dry.aggro,
-              "R49c 1: pullable mob clears the aggro latch");
-        // Non-table camp (boundHere false): never latches aggroDry.
-        bool nonTableLatch = false;
-        check(!preywin::aggroDryRuns(nonTableLatch, false, false, false, false, true) && !nonTableLatch,
-              "R49c 1: non-table camp never latches aggroDry");
+        {
+            // R49d 2 / R49e: a passing aggressor (one refusal), then an empty window while kills respawn: the clock stops
+            // within kAggroLatchMs, the spot is not marked dry.
+            pullcap::BoundDry dry;
+            look(dry, true, t0);
+            check(!look(dry, false, t0 + latchMs) && dry.since == t0, "R49e 1: still running at the window's end");
+            check(!look(dry, false, t0 + latchMs + kSec) && dry.since == 0 && dry.aggroAtMs == 0 && !dry.dry,
+                  "R49d 2: past the window with no refusal -> the dry clock stops, nothing dry");
+            check(!aggroOnly(true, false, false, dry.aggroAtMs, t0 + latchMs + kSec), "R49d 2: ... and the stalls are not frozen for aggro");
+            // No refusal for 6 min after one: never dry.
+            pullcap::BoundDry once;
+            look(once, true, t0);
+            for (std::int64_t t = t0 + kMin / 2; t <= t0 + 7 * kMin; t += 10 * kSec)
+            {
+                look(once, false, t);
+            }
+            check(!once.dry, "R49d 2: one passing aggressor never marks the spot dry through a respawn");
+        }
+        {
+            // R49e 1: held (too few / below tier) is checked before the stamp expires.
+            pullcap::BoundDry dry;
+            dry.aggroAtMs = t0;
+            check(!aggroDryRuns(dry.aggroAtMs, false, true, false, true, false, false, t0 + 5 * kMin) && dry.aggroAtMs == t0,
+                  "R49e 1: held -> no run, the stamp is not expired");
+            dry.dry = true;
+            check(aggroDryRuns(dry.aggroAtMs, dry.dry, true, false, false, false, false, t0 + 5 * kMin),
+                  "R49e 1: after the hold, an earned dry mark keeps the feed running");
+        }
+        // Non-table camp (boundHere false): never stamps.
+        std::int64_t nonTable = 0;
+        check(!aggroDryRuns(nonTable, false, false, false, false, false, true, t0) && nonTable == 0, "R49c 1: non-table camp never stamps aggroDry");
         // R49d 1 (V2 off, boundHere false: a real player's party, a farm or ordered camp): aggro-only refusals do not freeze
         // the stalls, so the composition stall still steps after 4 min (as in R49b).
-        check(!preywin::aggroOnly(false, false, true, false), "R49d 1: off a table camp an aggro refusal does not freeze the stalls");
+        check(!aggroOnly(false, false, true, t0, t0), "R49d 1: off a table camp an aggro refusal does not freeze the stalls");
         {
             pullcap::CompStall cs;
             int                stepped = 0;
             for (std::int64_t t = t0; t <= t0 + 5 * kMin; t += 10 * kSec)
             {
-                const bool held = preywin::aggroOnly(false, false, true, false);
+                const bool held = aggroOnly(false, false, true, t, t);
                 const int  step = held ? 0 : pullcap::compStallStep(cs, 1, false, true, t);
                 stepped         = std::max(stepped, step);
             }
             check(stepped == 1, "R49d 1: ... the composition stall steps after 4 min of aggro-only refusals");
         }
-        // freezeClocks clears aggro latch when not yet dry, keeps it when already dry.
+        // freezeClocks clears the aggro stamp when not yet dry, keeps it when already dry.
         pullcap::ShortStall  sh;
         pullcap::CompStall   comp;
         partyready::LinkStall lk;
         pullcap::BoundDry    unDry;
-        unDry.since = t0;
-        unDry.aggro = true;
+        unDry.since     = t0;
+        unDry.aggroAtMs = t0;
         preywin::freezeClocks(sh, comp, lk, unDry);
-        check(unDry.since == 0 && !unDry.aggro, "R49c 1: freezeClocks clears pre-dry aggro latch");
+        check(unDry.since == 0 && unDry.aggroAtMs == 0, "R49c 1: freezeClocks clears a pre-dry aggro stamp");
         pullcap::BoundDry alreadyDry;
         alreadyDry.dry   = true;
-        alreadyDry.aggro = true;
+        alreadyDry.aggroAtMs = t0;
         preywin::freezeClocks(sh, comp, lk, alreadyDry);
-        check(alreadyDry.dry && alreadyDry.aggro, "R49c 1: freezeClocks keeps earned dry mark and its aggro latch");
+        check(alreadyDry.dry && alreadyDry.aggroAtMs == t0, "R49c 1: freezeClocks keeps earned dry mark and its aggro stamp");
     }
     {
         // R49c finding 2: openSpotIndices filters stuck points on outside-zone picks; noneAt tracks exhaustion separately.

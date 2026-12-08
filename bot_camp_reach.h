@@ -398,6 +398,23 @@ inline auto memberLastLeg(const bool leadOuting, const bool leadArrived, const s
     return MemberLeg::AsBefore;
 }
 
+// S415 R49e: the stamp beside noteCampWalkArrived, only when the leader actually arrived (not a walk dropped in the zone).
+inline void noteLegArrived(LastLeg& row, const bool arrived, const std::int64_t untilMs)
+{
+    if (arrived)
+    {
+        row.arrivedTo = untilMs;
+    }
+}
+
+// S415 R49d/R49e: memberLastLeg's leadArrived for the campWalks fallback (no outing, a deadline): the leader is still in
+// the camp zone, and stands at the spot or its walk with this deadline arrived (arrivedTo).
+inline auto leadArrivedFor(const bool leadOuting, const std::int64_t walkMs, const bool leadInCampZone, const bool leadAtSpot,
+                           const std::int64_t arrivedTo) -> bool
+{
+    return !leadOuting && walkMs != 0 && leadInCampZone && (leadAtSpot || arrivedTo == walkMs);
+}
+
 // joinOuting's expired-walk erase: kept while the leader's own outing still stands, for at most kLegDecideMs past it.
 inline auto expiredOutingKept(const bool leadOuting, const std::int64_t untilMs, const std::int64_t nowMs) -> bool
 {

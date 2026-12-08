@@ -4004,7 +4004,8 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             // familyOnly so no lift widens the window into the aggressor above the cap.
             // S415 R49d: only on a bound table camp; elsewhere the stalls run as in R49b (no dry clock moves that party).
             const bool aggroOnly = partyLocalFirstOn() && !pull->force &&
-                                   preywin::aggroOnly(pull->boundHere, PMob != nullptr, skipped.aggroMob != nullptr, pull->boundDry.aggro);
+                                   preywin::aggroOnly(pull->boundHere, PMob != nullptr, skipped.aggroMob != nullptr, pull->boundDry.aggroAtMs,
+                                                      partyLocalMs(tick));
             if (v2)
             {
                 // S415 R37: nothing to reset or freeze (no stall steps with the switch on).
@@ -4244,8 +4245,9 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R36c: or the capped pass's hard target is barred (capBarred: not pullable, and the skip).
                 // S415 R49c: aggroDry latches across transient ticks with nothing pullable so boundDryStep does not reset
                 // its clock (or wipe an earned dry mark) when the guarded mob briefly roams out or dies.
-                const bool  aggroDry  = preywin::aggroDryRuns(pull->boundDry.aggro, pull->boundHere, pull->force, tooFewNow, PMob != nullptr && !capBarred,
-                                                             skipped.aggroMob != nullptr);
+                // S415 R49e: for preywin::kAggroLatchMs after the last refusal (or while the earned dry mark stands).
+                const bool  aggroDry  = preywin::aggroDryRuns(pull->boundDry.aggroAtMs, pull->boundDry.dry, pull->boundHere, pull->force, tooFewNow,
+                                                             PMob != nullptr && !capBarred, skipped.aggroMob != nullptr, partyLocalMs(tick));
                 const bool  liftedNow = familyDry || (pull->boundHere && capBarred) ||
                                        preywin::dryClockRuns(pull->boundHere, tooFewNow, released, preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped),
                                                              noLift || aggroDry);
