@@ -48,6 +48,16 @@ int main()
     check(tt::toolSpend(500, 499) == 0, "hatchet 500, 499 above floor: no buy");
     check(tt::toolSpend(0, 1000) == 0, "no price: no buy");
 
+    // 2b (R51b). A free tool at most once per 6 hours.
+    {
+        const Clock::time_point never{};
+        check(tt::freeToolDue(never, t0), "first free tool is due");
+        check(!tt::freeToolDue(t0, t0), "same tick: not again");
+        check(!tt::freeToolDue(t0, t0 + 5h + 59min), "5 h 59 min later: not yet");
+        check(tt::freeToolDue(t0, t0 + 6h), "6 h later: due");
+        check(tt::freeToolDue(t0, t0 + 30h), "a day later: due");
+    }
+
     // 3. Craft and fish trips: 15 min of work after a walk of up to 30.
     check(tt::tradeTripUntil(t0) - t0 == 45min, "trade trip is 15 + 30 min");
     check(tt::tradeTripUntil(t0) - (t0 + 30min) >= 15min, "a 30-min walk still leaves 15 min at the spot");

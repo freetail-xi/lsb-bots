@@ -2824,6 +2824,16 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         }
     }
 
+    // S415 R51b: the gathering tool buyGatherTool could not buy (gil short or no vendor), once per 6 hours.
+    if (bot.freeTool != 0)
+    {
+        if (charutils::getItemCount(PChar, bot.freeTool) == 0)
+        {
+            script += fmt::format("p:addItem({{ id = {}, quantity = 1, silent = true }})\n", bot.freeTool);
+        }
+        bot.freeTool = 0;
+    }
+
     // PLAYER_ITEMS: the want list buys these. Off, restock grants them as before.
     if (!playerItemsOn())
     {

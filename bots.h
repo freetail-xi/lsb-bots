@@ -2858,6 +2858,8 @@ struct Bot
     uint16                      wantItem{};      // PLAYER_ITEMS: the item the current trip is after
     uint32                      wantRecipe{};    // PLAYER_ITEMS: the synth to run once its materials are held
     uint16                      wantTool{};      // PLAYER_ITEMS: a gathering tool to buy instead of granting
+    uint16                      freeTool{};      // S415 R51b: a gathering tool restock adds once (gil short or no vendor), then 0
+    timer::time_point           freeToolAt{};    // S415 R51b: last free tool; at most one per 6 hours
     uint16                      wantNoted[kWantNoted]{}; // items already logged as having no source
     timer::time_point           wantNotedAt[kWantNoted]{};
     uint8                       prevFightJob{};  // main job before the last change, so a bot with no weapon can go back

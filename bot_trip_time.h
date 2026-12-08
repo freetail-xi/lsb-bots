@@ -58,6 +58,16 @@ constexpr auto toolSpend(const std::uint32_t price, const std::uint32_t gilAbove
     return price != 0 && price <= gilAboveFloor ? price : 0;
 }
 
+// S415 R51b (owner rule: free items are fine when that beats going without): a bot that cannot buy the tool its
+// gather pick needs (gil short, or no open vendor in reach) gets it free, at most once per 6 hours.
+inline constexpr std::chrono::hours kFreeToolEvery{ 6 };
+
+template <class TimePoint>
+constexpr auto freeToolDue(const TimePoint lastFree, const TimePoint now) -> bool
+{
+    return lastFree == TimePoint{} || now - lastFree >= kFreeToolEvery;
+}
+
 // A bot without a rod: the rod must fit the gil above the floor, or the trip buys nothing (it used to buy
 // bait alone, and the bot still had no rod). When it fits, the trip may spend the rod plus the bait, up to
 // that gil. atLeast is the spend floor shopForFishing already had (the small-purse bait money).

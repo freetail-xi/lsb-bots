@@ -12643,11 +12643,13 @@ auto supplyHelmSpot(CCharEntity* PChar, const Bot& bot) -> std::optional<HelmSpo
 void buyGatherTool(Bot& bot, CCharEntity* PChar, const uint16 tool, const char* toolName, const timer::time_point tick)
 {
     const char* why   = nullptr;
+    const char* freeWhy = nullptr; // S415 R51b: the reason this miss may take the tool free
     uint32      price = 0;
     uint16      zone  = 0;
     if (!supplyShelf(PChar, tool, price, zone))
     {
-        why = "no open vendor in reach";
+        why  = "no open vendor in reach";
+        freeWhy = "no vendor";
     }
     else
     {
@@ -12658,7 +12660,8 @@ void buyGatherTool(Bot& bot, CCharEntity* PChar, const uint16 tool, const char* 
         uint16               unsold = 0;
         if (spend == 0)
         {
-            why = "gil short";
+            why  = "gil short";
+            freeWhy = "gil short";
         }
         else if (shopForSupplies(bot, PChar, wants, unsold, true, false, false, false, spend))
         {
@@ -12670,6 +12673,15 @@ void buyGatherTool(Bot& bot, CCharEntity* PChar, const uint16 tool, const char* 
         {
             why = "shop refused";
         }
+    }
+    // S415 R51b: gil short, or no vendor in reach: the tool comes free, once per 6 hours (owner rule). restock adds
+    // it on its next pass, before the next gather roll (kActivityGap 3 min). A refused shop trip stays a miss.
+    if (freeWhy != nullptr && bot.freeTool == 0 && triptime::freeToolDue(bot.freeToolAt, tick))
+    {
+        bot.freeTool   = tool;
+        bot.freeToolAt = tick;
+        ShowInfoFmt("bots: {} gets a {} (free: {})", bot.name, toolName, freeWhy);
+        return;
     }
     if (throttle(bot, 0xE1003u, tool, std::chrono::minutes(30), tick))
     {
