@@ -9,6 +9,7 @@
 #include "bots.h"
 #include "bot_craft_guide_data.h"
 #include "bot_route.h"
+#include "bot_trip_time.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -55,7 +56,9 @@ namespace
 
 constexpr float kStandNear = 4.0f;
 constexpr auto  kTradeRest = std::chrono::minutes(10); // same rest gathering takes
-constexpr auto  kTradeTrip = std::chrono::minutes(15);
+// S415 R51: kTradeTrip moved to bot_trip_time.h. The trip clock (triptime::tradeTripUntil) covers the walk to the
+// guild or the water too: 15 minutes for the work plus a 30-minute walk allowance. 14 of 33 craft trips and 9 of 34
+// fish trips died on the walk.
 constexpr uint8  kFishFree  = 3;
 constexpr uint32 kBaitStock = 12; // one stack, bought before the trip the way a player does
 constexpr uint32 kBaitLow   = 4;  // leave and restock while a few are left, instead of stopping empty
@@ -1128,7 +1131,7 @@ auto beginCast(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     }
     if (PChar->animation != xi::Animation::None)
     {
-        return true; // still sitting or mid-action; the 15 minutes still applies
+        return true; // still sitting or mid-action; the trip clock still applies
     }
     if (baitHeld(PChar) < kBaitLow || !rodHeld(PChar))
     {
@@ -1796,6 +1799,15 @@ struct SupplyTally
 
 SupplyTally gSupply{};
 
+// S415 R51: the hourly craft line. Picks reach pickSynth; started made a trip. Needs come from gSupply.
+struct CraftHour
+{
+    int         picks{};
+    int         started{};
+    SupplyTally needs{}; // gSupply at the last line
+};
+CraftHour gCraftHour{};
+
 constexpr auto kSupplyFor = std::chrono::minutes(30);
 
 void clearSupply(Bot& bot)
@@ -2168,9 +2180,38 @@ void settleSupply(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     settleSupplyAt(bot, PChar, tick);
 }
 
+// S415 R51: one line per hour so a log pass can judge the craft weight: rolls that reached a pick, trips that
+// started, and the "needs X" plans by source in that hour. ACTIVITIES or CRAFT_SUPPLY on; off, nothing prints.
+static void craftHourCensus(const timer::time_point tick)
+{
+    static timer::time_point next{};
+    if (next == timer::time_point{})
+    {
+        next = tick + std::chrono::hours(1);
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next            = tick + std::chrono::hours(1);
+    const auto& was = gCraftHour.needs;
+    ShowInfoFmt("bots: craft: {} picks, {} started, needs by source: shop {}, craft {}, gather {}, farm {}, ah {}, none {} (last hour)",
+                gCraftHour.picks, gCraftHour.started, gSupply.npc - was.npc, gSupply.craft - was.craft, gSupply.gather - was.gather,
+                gSupply.farm - was.farm, gSupply.ah - was.ah, gSupply.none - was.none);
+    gCraftHour.picks   = 0;
+    gCraftHour.started = 0;
+    gCraftHour.needs   = gSupply;
+}
+
 void supplyCensus(const timer::time_point tick)
 {
-    if (!settingOr<bool>("bots.CRAFT_SUPPLY", false))
+    const bool craftSupply = settingOr<bool>("bots.CRAFT_SUPPLY", false);
+    if (craftSupply || settingOr<bool>("bots.ACTIVITIES", false))
+    {
+        craftHourCensus(tick);
+    }
+    if (!craftSupply)
     {
         return;
     }
@@ -2931,7 +2972,7 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     trip.castLimit = xirand::GetRandomNumber<uint8>(10, 21);
     trip.phase     = kFishWalk;
-    trip.until     = tick + kTradeTrip;
+    trip.until     = triptime::tradeTripUntil(tick);
     if (PChar->getZone() == trip.zone && distance(PChar->loc.p, trip.spot) <= kStandNear)
     {
         trip.phase = kFishPause;
@@ -3021,7 +3062,7 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick, co
     trip.lookAt    = water->lookAt;
     trip.castLimit = xirand::GetRandomNumber<uint8>(10, 21);
     trip.phase     = kFishWalk;
-    trip.until     = tick + kTradeTrip;
+    trip.until     = triptime::tradeTripUntil(tick);
     if (!water->travel && distance(PChar->loc.p, trip.spot) <= kStandNear)
     {
         trip.phase = kFishPause;
@@ -3139,7 +3180,7 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
     }
     if (tick >= bot.fishing->until)
     {
-        stopFishing(bot, packets, tick, "15 minutes");
+        stopFishing(bot, packets, tick, triptime::kTradeTripText);
         return false;
     }
     if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
@@ -3542,6 +3583,7 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
 
     const auto [main, second] = craftsFor(bot);
     const auto picked         = pickSynth(PChar, main, second, bot);
+    ++gCraftHour.picks;
     if (!picked.ok)
     {
         if (settingOr<bool>("bots.CRAFT_SUPPLY", false))
@@ -3613,7 +3655,7 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
     CraftTrip   trip;
     trip.craft = picked.craft;
     trip.limit = xirand::GetRandomNumber<uint8>(5, 13);
-    trip.until = tick + kTradeTrip;
+    trip.until = triptime::tradeTripUntil(tick);
     trip.phase = kCraftWalk;
     if (PGuild != nullptr)
     {
@@ -3677,6 +3719,7 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
     {
         ShowInfoFmt("bots: {} goes crafting ({}) in {}", bot.name, craftName(picked.craft), where != nullptr ? where : "a town");
     }
+    ++gCraftHour.started;
     return true;
 }
 
@@ -3693,7 +3736,7 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     }
     if (tick >= bot.crafting->until)
     {
-        stopCrafting(bot, tick, "15 minutes");
+        stopCrafting(bot, tick, triptime::kTradeTripText);
         return false;
     }
     if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)

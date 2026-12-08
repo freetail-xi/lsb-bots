@@ -12,6 +12,7 @@
 #include "bot_meet.h"
 #include "bot_route.h"
 #include "bot_wage.h"
+#include "bot_trip_time.h"
 #include "bot_idle_party.h"
 #include "bot_shops_data.h"
 
@@ -691,6 +692,11 @@ auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
         return true;
     }
     if (tradeKept(id) || wageKeepsCraft(bot, PChar, PItem) || id == bot.wantedItem || id == bot.farmItem)
+    {
+        return true;
+    }
+    // S415 R51: a gathering tool bought before the walk is not junk.
+    if (triptime::keepGatherTool(playerItemsOn(), id))
     {
         return true;
     }
@@ -4205,14 +4211,41 @@ auto replacementRod(CCharEntity* PChar, const uint16 broken) -> uint16
     return bestId;
 }
 
+// S415 R51: why shopForFishing bought nothing, once per bot per reason per 30 minutes. 240 "has no usable rod or
+// bait" lines in 16 h could not be told apart.
+static void noteFishShop(Bot& bot, const uint32 reason, const std::string_view why, const uint32 price = 0)
+{
+    if (!throttle(bot, 0xB2200u, reason, std::chrono::minutes(30), timer::now()))
+    {
+        return;
+    }
+    if (auto* PChar = bot.entity(); price != 0 && PChar != nullptr)
+    {
+        ShowInfoFmt("bots: {} skips the fishing shop: {} (price {}, gil {})", bot.name, why, price, gilOf(PChar));
+        return;
+    }
+    ShowInfoFmt("bots: {} skips the fishing shop: {}", bot.name, why);
+}
+
 auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const uint16 preferBait) -> bool
 {
-    if (shutOut(bot))
+    if (PChar == nullptr)
     {
         return false;
     }
-    if (!shoppingOn() || PChar == nullptr || bot.shop)
+    if (shutOut(bot))
     {
+        noteFishShop(bot, 1, "shut out");
+        return false;
+    }
+    if (!shoppingOn())
+    {
+        noteFishShop(bot, 2, "SHOPPING off");
+        return false;
+    }
+    if (bot.shop)
+    {
+        noteFishShop(bot, 3, "already on a shop trip");
         return false;
     }
     const auto level = PChar->GetMLevel();
@@ -4269,15 +4302,18 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
 
     std::vector<ShopBuy> wants;
     // A spare usable rod is enough. The broken id is gone, and that used to buy another anyway.
-    if (!holdingFishing(PChar, true))
+    const bool holdsRod = holdingFishing(PChar, true);
+    uint16     rod      = 0;
+    if (!holdsRod)
     {
-        uint16 rod = 0;
         if (preferRod != 0)
         {
             // Same rod when a vendor sells it. Otherwise the cheapest this purse can cover.
             rod = replacementRod(PChar, preferRod);
         }
-        else
+        // S415 R51: replacementRod is capped by the 30% share. A purse the share cannot cover still tries the
+        // cheapest rod; the gil above the floor decides below.
+        if (rod == 0)
         {
             rod = cheapestFishing(PChar, true);
             if (rod == 0 && fishingPiece(kWillowRod, level, true))
@@ -4314,6 +4350,7 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
     }
     if (wants.empty())
     {
+        noteFishShop(bot, 4, "rod and bait stocked");
         return false;
     }
     // The share of the gil left after the early buy can be less than one lugworm. This trip may spend the floor.
@@ -4326,8 +4363,50 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
             atLeast = floor;
         }
     }
+    // S415 R51: a bot with no rod bought bait alone when the share could not cover the rod (Willow 71-360 gil
+    // needs 240+ gil at 30%), and still had no rod. The rod must fit the gil above SHOP_GIL_FLOOR; then the
+    // trip may spend the rod plus the bait, up to that gil. It does not fit: nothing is bought.
+    if (!holdsRod)
+    {
+        if (rod == 0)
+        {
+            noteFishShop(bot, 5, "no rod for this level in reach");
+            return false;
+        }
+        uint32 rodPrice = 0;
+        uint16 rodZone  = 0;
+        if (!supplyShelf(PChar, rod, rodPrice, rodZone))
+        {
+            noteFishShop(bot, 6, "no open rod vendor in reach");
+            return false;
+        }
+        uint32 baitCost = 0;
+        for (const auto& want : wants)
+        {
+            uint32 price = 0;
+            uint16 zone  = 0;
+            if (want.item != rod && supplyShelf(PChar, want.item, price, zone))
+            {
+                baitCost += price * want.qty;
+            }
+        }
+        const auto gil   = gilOf(PChar);
+        const auto floor = shopGilFloor();
+        const auto spend = triptime::firstRodSpend(false, rodPrice, baitCost, gil > floor ? gil - floor : 0, atLeast);
+        if (!spend.fits)
+        {
+            noteFishShop(bot, 7, "rod too dear", rodPrice);
+            return false;
+        }
+        atLeast = spend.atLeast;
+    }
     uint16 unsold = 0;
-    return shopForSupplies(bot, PChar, wants, unsold, false, false, false, false, atLeast);
+    if (!shopForSupplies(bot, PChar, wants, unsold, false, false, false, false, atLeast))
+    {
+        noteFishShop(bot, 8, "vendor trip refused (see 'skips shopping')");
+        return false;
+    }
+    return true;
 }
 
 // Inside the mart. kShopNear (5.5) is still at the doorway: the door is about 8 yalms from her counter.

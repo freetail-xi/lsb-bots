@@ -17,6 +17,7 @@
 #include "bot_pull_clock.h"
 #include "bot_prey_window.h"
 #include "bot_camp_reach.h"
+#include "bot_trip_time.h"
 #include "map/spawn_slot.h"
 
 #include "common/database.h"
@@ -597,6 +598,7 @@ constexpr auto  kGatherTrip      = std::chrono::minutes(5);
 constexpr auto  kGatherRest      = std::chrono::minutes(10); // after a trip, before another
 constexpr auto  kActivityGap     = std::chrono::minutes(3);  // a free bot picks an activity at most this often
 constexpr auto  kActivityFor     = std::chrono::minutes(30); // solo and seeking last this long, then the bot picks again
+static_assert(triptime::kGatherWalk == kActivityFor, "the gather walk gets the activity budget (S415 R51)");
 constexpr auto  kCensusEvery     = std::chrono::minutes(10);
 constexpr int   kBagNearlyFull   = 5; // restock deletes loot once fewer slots than this are free, unless a shop sell can take them
 constexpr uint8 kGatherTrades    = 8;
@@ -12635,6 +12637,46 @@ auto supplyHelmSpot(CCharEntity* PChar, const Bot& bot) -> std::optional<HelmSpo
     return *best;
 }
 
+// S415 R51: one vendor trip for a gathering tool before the walk. Same buy as takeItem's shop branch
+// (playerWant), with the counter price as the spend floor when the gil above SHOP_GIL_FLOOR covers it.
+// A miss leaves bot.wantTool for considerWants. One throttled line says why.
+void buyGatherTool(Bot& bot, CCharEntity* PChar, const uint16 tool, const char* toolName, const timer::time_point tick)
+{
+    const char* why   = nullptr;
+    uint32      price = 0;
+    uint16      zone  = 0;
+    if (!supplyShelf(PChar, tool, price, zone))
+    {
+        why = "no open vendor in reach";
+    }
+    else
+    {
+        const auto gil   = errand::gilOf(PChar);
+        const auto floor = shopGilFloor();
+        const auto spend = triptime::toolSpend(price, gil > floor ? gil - floor : 0);
+        std::vector<ShopBuy> wants{ ShopBuy{ tool, 1 } };
+        uint16               unsold = 0;
+        if (spend == 0)
+        {
+            why = "gil short";
+        }
+        else if (shopForSupplies(bot, PChar, wants, unsold, true, false, false, false, spend))
+        {
+            // wantItem stays: a planned gather (CRAFT_SUPPLY off, PLAYER_ITEMS) still matches it after the buy.
+            ShowInfoFmt("bots: {} buys a {} before gathering ({} gil)", bot.name, toolName, price);
+            return;
+        }
+        else
+        {
+            why = "shop refused";
+        }
+    }
+    if (throttle(bot, 0xE1003u, tool, std::chrono::minutes(30), tick))
+    {
+        ShowInfoFmt("bots: {} needs a {} before gathering: {} (price {}, gil {})", bot.name, toolName, why, price, errand::gilOf(PChar));
+    }
+}
+
 auto startGathering(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (freeSlots(PChar) < kGatherFree)
@@ -12656,8 +12698,20 @@ auto startGathering(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     {
         return false;
     }
+    // S415 R51: PLAYER_ITEMS grants no tool, so a toolless bot walked, arrived, and stopped on "no tool left"
+    // (0 yields in 16 h). The tool comes first: wantTool keeps it on the PLAYER_ITEMS want list, and the same
+    // vendor buy takeItem uses starts now when the gil above the floor covers the counter price (the 30% share
+    // alone would need 667-1667 gil). The roll sees bot.shop and stops. The next gather roll has the tool.
+    if (triptime::gatherNeedsTool(playerItemsOn(), toolCount(PChar, helm->tool)))
+    {
+        bot.wantTool = helm->tool;
+        buyGatherTool(bot, PChar, helm->tool, helm->toolName, tick);
+        return false;
+    }
     bot.activitySpot = Place{ helm->zone, spotNear(helm->zone, helm->pos, 2.0f, 6.0f, true).point };
-    beginActivity(bot, PChar, Activity::Gather, helm->toolName, tick + kGatherTrip + std::chrono::minutes(2));
+    // S415 R51: this clock bounds only the walk (runGather checks it while bot.gather is unset). It was 7 min,
+    // and one zone crossing takes 12-20: 288 of 505 gathers died on the road. The 5-min trip starts on arrival.
+    beginActivity(bot, PChar, Activity::Gather, helm->toolName, triptime::gatherWalkUntil(tick));
     return true;
 }
 
@@ -18619,6 +18673,11 @@ auto takeItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint16 
             bot.supply.until  = tick + std::chrono::minutes(30);
             bot.wantItem      = item;
             if (startGathering(bot, PChar, tick))
+            {
+                return Take::Started;
+            }
+            // S415 R51: no tool, and the tool buy started instead.
+            if (bot.shop)
             {
                 return Take::Started;
             }
@@ -25852,7 +25911,7 @@ auto pilotGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> 
     {
         if (!startGathering(bot, PChar, tick))
         {
-            return "no gathering point";
+            return bot.shop ? "buying a gathering tool first" : "no gathering point";
         }
         return nullptr;
     }

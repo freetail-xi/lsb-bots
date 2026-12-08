@@ -7,6 +7,7 @@
 //
 
 #include "bots.h"
+#include "bot_trip_time.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -2761,10 +2762,13 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         PBag != nullptr && !bot.gather && !bot.fishing && !bot.crafting && !auctionBusy(bot) && !shopHoldsLoot(bot, PChar) && PBag->GetFreeSlotsCount() < kBagSpare)
     {
         static const std::set<uint16> kKept = { kEchoDrops, kSilentOil, kPrismPowder, kAutomatonOil, static_cast<uint16>(ITEMID::SHIHEI) };
+        // S415 R51: PLAYER_ITEMS buys a gathering tool before the walk; the purge must not delete it.
+        const bool keepTools = playerItemsOn();
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
             if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isBusy() && PItem->getCharPrice() == 0 &&
                                                          !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) &&
+                                                         !triptime::keepGatherTool(keepTools, PItem->getID()) &&
                                                          !tradeKept(PItem->getID()) && !(bstCook(bot) && ownsCraftMaterial(bot, PItem->getID())) && !keptScroll(PChar, PItem) &&
                                                          !bazaarProtects(bot, PChar, PItem) &&
                                                          !auctionProtects(bot, PChar, PItem))
