@@ -829,6 +829,13 @@ auto joinGuardStep(Bot& bot, PacketSystem& packets) -> JoinGuard
         joinHolds().erase(bot.charId);
         return JoinGuard::Accept;
     }
+    // A crafter stays in Jeuno and does not join a party.
+    if (crafterBot(bot))
+    {
+        joinHolds().erase(bot.charId);
+        declineInvite(bot, packets);
+        return JoinGuard::Skip;
+    }
     const auto fromId = PChar->InvitePending.entity.UniqueNo;
     CCharEntity* PFrom = nullptr;
     if (auto* inviter = missionBot(fromId); inviter != nullptr)
@@ -17051,7 +17058,7 @@ void setPartyMeet(Bot& bot, const Place& spot)
     // A level-75 Sage stays where it helps from; it does not walk to a party meet.
     // A city-group bot parties in its own city: a meet outside it (Whitegate for 65-75) and the cohort walk home
     // ping-ponged Cyrha between Whitegate and Lower Jeuno all day.
-    if (static_cast<uint16>(spot.zone) == 0 || sageFull(bot) || (botCohort(bot) != 0 && !cohortGathered(botCohort(bot), spot.zone)))
+    if (static_cast<uint16>(spot.zone) == 0 || sageFull(bot) || crafterBot(bot) || (botCohort(bot) != 0 && !cohortGathered(botCohort(bot), spot.zone)))
     {
         return;
     }
@@ -20936,7 +20943,7 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
         bot.partyMeet.reset();
         return false;
     }
-    if (bot.citizen || bot.egFarm || bot.withPlayer || sageFull(bot))
+    if (bot.citizen || bot.egFarm || bot.withPlayer || sageFull(bot) || crafterBot(bot))
     {
         clearPartyMeet(bot);
         return false;
@@ -22354,7 +22361,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // A trade request is answered before a zone-out, so the player's window does not sit on a character that just left.
-    if (PChar->loc.zone != nullptr)
+    if (PChar->loc.zone != nullptr && !crafterKeepsTrade(bot))
     {
         declineTrade(bot, packets, PChar);
     }
@@ -23121,14 +23128,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A pilot hold blocks only the accept and the decline. Outgoing invites and join requests still run.
     const bool pilotHolds = pilotTakeInvite(bot, packets, tick);
     // A citizen never reaches the invite branches below, held by the pilot or not. Only the decline waits for it.
-    if (bot.citizen)
+    if (bot.citizen || crafterBot(bot))
     {
         if (!bot.invites.empty())
         {
             bot.invites.clear();
             noteInvitesChanged();
         }
-        if (!pilotHolds && PChar->InvitePending.entity.UniqueNo != 0 && PChar->PParty == nullptr)
+        // A crafter does not join, and does not leave a party it is already in: only a pending invite is turned down.
+        if (!pilotHolds && PChar->InvitePending.entity.UniqueNo != 0 && (crafterBot(bot) || PChar->PParty == nullptr))
         {
             declineInvite(bot, packets);
         }
@@ -23584,6 +23592,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     passLoot(bot, packets, PChar);
     if (ownMove && egAct(bot, packets, PChar, tick))
     {
+        return;
+    }
+    if (ownMove && crafterBot(bot) && PChar->PParty == nullptr && !bot.withPlayer && !underAttack(PChar) && PChar->PAI != nullptr &&
+        !PChar->PAI->IsEngaged() && !PChar->isDead() && !PChar->isInEvent() && PChar->status == xi::Status::Normal && !charZoning(PChar))
+    {
+        crafterHold(bot, packets, PChar, tick);
         return;
     }
     if (ownMove && sageFull(bot) && PChar->PParty == nullptr && !bot.withPlayer && !underAttack(PChar) && PChar->PAI != nullptr &&
@@ -26552,7 +26566,7 @@ auto presenceFact(const Bot& bot, CCharEntity* PChar, const std::set<xi::ZoneId>
     const bool trip    = fact.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.gather || fact.mission || fact.errand ||
                       bot.headingOut || bot.returnUntil != timer::time_point{} || bot.order.has_value() || bot.playerFollowParty != 0 ||
                       dead || PChar->status != xi::Status::Normal || PChar->requestedZoneChange || PChar->isInEvent() ||
-                      bstSoloer(PChar) || sageFull(bot) || recruitByLeader(bot.charId) != nullptr;
+                      bstSoloer(PChar) || sageFull(bot) || crafterBot(bot) || recruitByLeader(bot.charId) != nullptr;
     bots::presence::PostIn post;
     post.busy = trip || engaged || bot.activity == Activity::Farm || bot.activity == Activity::Gather || bot.activity == Activity::Fish ||
                 bot.activity == Activity::Craft || bot.activity == Activity::Bazaar || bot.activity == Activity::Auction || bot.activity == Activity::Solo;

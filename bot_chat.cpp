@@ -2229,6 +2229,7 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
     // Before the chat switch. A help shout is a request even when bots are not chatting.
     // The Sages read the players' linkshell and their tells first, so HH does not answer a tell to a Sage.
     noteSageChat(online);
+    noteCrafterChat(online);
     noteHuntChat(online);
     if (!settingOr<bool>("bots.CHAT_ENABLED", false))
     {
@@ -4017,7 +4018,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                                : fmt::format("Start a conversation in party chat about {}.", topics[which]));
         }
         // A level-75 Sage is not looking for a party; it answers the Waypoint shell instead.
-        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot) && PChar->GetMLevel() >= 10 && bot.helpMob == 0 && !huntHelpActive(bot.charId))
+        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot) && !crafterBot(bot) && PChar->GetMLevel() >= 10 && bot.helpMob == 0 && !huntHelpActive(bot.charId))
         {
             bot.nextChatter = tick + jitter(shoutMinutes);
 

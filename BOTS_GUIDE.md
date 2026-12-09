@@ -99,6 +99,19 @@ The players' pearl comes from the server module `player_linkshell.lua`. It has i
 | `SAGE_BOTS_ONLINE` | 5 | | How many Sages stay online, 4 to 6. They do not count toward `MAX_ONLINE`, `MAP_CAP`, or the cohort caps. | That many Sages in the shell. | `SAGE_BOTS`, and that many level-75 helper cards in the pool. |
 | `PLAYER_LS_NAME` | Waypoint | | The players' linkshell. Letters only. The bot module makes it if the SQL has not, and the Sages wear it. | The Waypoint pearl. | `SAGE_BOTS` for the bots. The server module reads the same name. |
 
+### The Crafters
+
+The Crafters are eight ordinary pool rows (`key_bot` 0), one per craft: Woodworking, Smithing, Goldsmithing, Clothcraft, Leathercraft, Bonecraft, Alchemy, and Cooking. `bot_pool.crafter` is 1 through 8. They are filled once at start, the same way the Sages are, and they are not counted in `MAX_ONLINE`. They stand in Lower Jeuno by the auction house, a few yalms apart. They do not join parties, recruit, change jobs, run missions, or take a free-time activity. A shout only reaches the zone they are standing in.
+
+A real player who shouts there for an item ("can anyone craft a Bronze Sword", "need a smith to make a Xiphos", "cook me a sushi") gets one /tell from the crafter whose recipe makes it. "I can make a Bronze Sword for you. Meet me at Lower Jeuno, by the auction house." If the player is already in Lower Jeuno, the tell says the crafter is coming to them. The crafter synthesizes with the same packet a craft trip uses, then offers the result in a trade. The player has to accept the trade window and confirm. If the player is not in reach within 5 minutes, one tell says so and the request is dropped. No recipe, or a recipe above the crafter's skill, gets one short tell and nothing else. Shouts from bots are ignored. One request is worked at a time. Up to three more wait, and each is told their place ("You're number 2"). A fourth is told the queue is full.
+
+The kit is granted once per character: that craft at the server's craft cap (`CRAFT_COMMON_CAP` plus `CRAFT_SPECIALIZATION_POINTS`, held to the rank cap), the apron and whatever gloves, ring, and belt that craft has in `item_basic`, the guild key item, guild membership, and a stack of that craft's crystal. Each grant is logged. While `CRAFTER_FREE` is true, the materials for a request are granted the same way. Fresh start does not turn `CRAFTER_BOTS` on.
+
+| Switch | Default | Fresh start | What it does | What a player notices | What it needs |
+| --- | --- | --- | --- | --- | --- |
+| `CRAFTER_BOTS` | false | Not forced on | Flags one ordinary pool row per craft, keeps those eight online beside the pool cap, and has them answer a craft shout in Lower Jeuno. False: none is flagged, none answers. | Eight crafters by the auction house. A shout for an item gets one tell, then a synth and a trade. | Eight ordinary pool rows. Lower Jeuno on this map. |
+| `CRAFTER_FREE` | true | | While the crafters are on, a request's materials are granted. False: one tell asks the player to trade the materials, and the crafter does not synth. Trading materials in is not built yet. | With the default, the item is made without the player supplying crystals or ingredients. | `CRAFTER_BOTS`. |
+
 ### Talking
 
 Chat is optional. Bots still play with `CHAT_ENABLED` false. Personalities live on the pool row. A hosted chat service needs its own address and a key. Keep the key in the private settings file.

@@ -939,6 +939,10 @@ auto bstSoloer(const CCharEntity* PChar) -> bool
     {
         return false;
     }
+    if (crafterBotsOn() && isCrafterChar(PChar->id))
+    {
+        return false;
+    }
     const auto job = static_cast<uint8>(xi::Job::BST);
     return (PChar->jobs.unlocked & (1u << job)) != 0 && PChar->jobs.job[job] > 0;
 }

@@ -1067,6 +1067,7 @@ class BotModule : public CPPModule
         bots::notePilotPool(pool_);
         // SG: before Harem and Keystone, which skip a Sage row. Off, nothing is read or flagged.
         bots::flagSages(pool_);
+        bots::flagCrafters(pool_);
         if (bots::haremOn())
         {
             bots::flagHarem(pool_);
@@ -1370,7 +1371,7 @@ class BotModule : public CPPModule
         {
             return true;
         }
-        if (bots::sageBot(bot) || bots::pilotDecisionPending(bot))
+        if (bots::sageBot(bot) || bots::crafterBot(bot) || bots::pilotDecisionPending(bot))
         {
             return true;
         }
@@ -1591,11 +1592,18 @@ class BotModule : public CPPModule
         // SG: Sages log in beside the pool cap, like a cohort, but stay side 0 for everything else.
         const bool  sagesOn  = bots::sageBotsOn();
         std::size_t sageRows = 0;
+        const bool  craftersOn  = bots::crafterBotsOn();
+        std::size_t crafterRows = 0;
         for (const auto& entry : pool_)
         {
             if (sagesOn && entry.sage)
             {
                 ++sageRows;
+                continue;
+            }
+            if (craftersOn && entry.crafter != 0)
+            {
+                ++crafterRows;
                 continue;
             }
             if (entry.cohort >= 2 && entry.cohort < rows.size() && !(entry.cohort == 4 && !bots::haremOn()))
@@ -1662,6 +1670,15 @@ class BotModule : public CPPModule
                 sideTarget_[0] += sagesHere;
             }
         }
+        std::size_t craftersHere = 0;
+        if (craftersOn)
+        {
+            craftersHere = static_cast<std::size_t>(std::ranges::count_if(online_, [](const bots::Bot& bot) { return bots::crafterBot(bot); }));
+            if (wanted)
+            {
+                sideTarget_[0] += craftersHere;
+            }
+        }
         for (uint8 id = 1; id < rows.size(); ++id)
         {
             sideTarget_[id] = cohortGoal(id, rows[id]);
@@ -1715,7 +1732,7 @@ class BotModule : public CPPModule
             {
                 // A handoff just landed. Over the share, a free bot can wait.
                 const bool justArrived = bot.arrivedAt != timer::time_point{} && now - bot.arrivedAt < std::chrono::seconds(60);
-                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId) && !bots::sageBot(bot) && !bots::pilotNamed(bot.name) && !bots::shellLeader(bot.charId);
+                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId) && !bots::sageBot(bot) && !bots::crafterBot(bot) && !bots::pilotNamed(bot.name) && !bots::shellLeader(bot.charId);
             };
             auto it = online_.rend();
             for (uint8 id = 0; id < on.size() && it == online_.rend(); ++id)
@@ -1747,6 +1764,14 @@ class BotModule : public CPPModule
         {
             nextSageLogin_ = now + std::chrono::seconds(bots::settingOr<uint32>("bots.LOGIN_INTERVAL", 8));
             loginSage();
+        }
+
+        // One crafter per craft, always on while a real player is, beside the pool cap. Split: only the map that has Lower Jeuno.
+        if (craftersOn && wanted && craftersHere < crafterRows && now >= nextCrafterLogin_ &&
+            (!bots::splitMode() || bots::zoneLocal(static_cast<xi::ZoneId>(245))))
+        {
+            nextCrafterLogin_ = now + std::chrono::seconds(bots::settingOr<uint32>("bots.LOGIN_INTERVAL", 8));
+            loginCrafter();
         }
 
         // OP: a piloted bot stays on while a real player is, like a Sage, so the pilot is not left with nobody to
@@ -2619,6 +2644,10 @@ class BotModule : public CPPModule
                     bot.levelSeen    = PChar->jobs.job[bot.levelJob];
                 }
                 const bool nearZone = PChar->loc.zone != nullptr && occupied.contains(PChar->getZone());
+                if (bots::crafterBot(bot))
+                {
+                    timed("crafter", [&] { bots::crafterSupply(bot, lua, now); });
+                }
                 if (thinkThisTick(bot, PChar, nearZone))
                 {
                     const auto thinkStart = bots::tickprof::clock();
@@ -2764,6 +2793,20 @@ class BotModule : public CPPModule
                 login(chosen);
                 return true;
             }
+        }
+
+        // A crafter stands at their spot in Lower Jeuno. Another map owns that zone: leave the claim for it.
+        if (chosen.crafter != 0 && bots::crafterBotsOn())
+        {
+            if (const auto place = bots::crafterLoginPlace(chosen.crafter))
+            {
+                bots::placeAt(chosen.charId, *place);
+                ShowInfoFmt("bots: crafter {} logs in at {}", chosen.name, zoneText(place->zone));
+                login(chosen);
+                return true;
+            }
+            bots::releaseBot(chosen.charId);
+            return false;
         }
 
         const auto soloBelow  = bots::settingOr<uint32>("bots.SOLO_BELOW", 10);
@@ -2993,6 +3036,26 @@ class BotModule : public CPPModule
     }
 
     // SG: the next Sage who is not on yet, by name. placeAndLogin puts a level-75 one in a city no other Sage is in.
+    void loginCrafter()
+    {
+        std::vector<const bots::PoolEntry*> order;
+        for (const auto& entry : pool_)
+        {
+            if (entry.crafter != 0 && available(entry))
+            {
+                order.push_back(&entry);
+            }
+        }
+        std::ranges::sort(order, [](const bots::PoolEntry* a, const bots::PoolEntry* b) { return a->crafter < b->crafter; });
+        for (const auto* entry : order)
+        {
+            if (placeAndLogin(*entry))
+            {
+                return;
+            }
+        }
+    }
+
     void loginSage()
     {
         std::vector<const bots::PoolEntry*> order;
@@ -3159,6 +3222,7 @@ class BotModule : public CPPModule
         for (const auto& entry : pool_)
         {
             if (!available(entry) || citizens.contains(entry.charId) || (entry.sage && bots::sageBotsOn()) ||
+                (entry.crafter != 0 && bots::crafterBotsOn()) ||
                 (entry.cohort >= 2 && !(entry.cohort == 4 && !bots::haremOn())) || (bots::keyBotsOn() && entry.keyBot))
             {
                 continue;
@@ -3681,7 +3745,7 @@ class BotModule : public CPPModule
                 const bool poolErrand = (bots::botCohort(candidate) == 0 || bots::haremErrandFree(candidate)) && (candidate.mission || candidate.hourglass || candidate.bag);
                 if (PCand == nullptr || candidate.leaving || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || poolErrand ||
                     bots::bstSoloer(PCand) ||
-                    bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) || bots::eventSitsOut(candidate) || bots::sageFull(candidate) ||
+                    bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) || bots::eventSitsOut(candidate) || bots::sageFull(candidate) || bots::crafterBot(candidate) ||
                     bots::partySwapSkips(candidate.charId, PChar->id, now) || bots::inviteCooling(candidate.name, now) ||
                     PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
                     bots::recruitByLeader(candidate.charId) != nullptr || pending.contains(candidate.name) ||
@@ -4260,7 +4324,7 @@ class BotModule : public CPPModule
             const uint8 side = bots::botCohort(bot);
             // Same as eligible: a Famiglia (or Keystone, or Yamato) bot on an errand can still start the party.
             const bool poolErrand = (side == 0 || bots::haremErrandFree(bot)) && (bot.mission || bot.hourglass || bot.bag); // S415 R52c HAREM_ERRANDS
-            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || poolErrand || bots::bstSoloer(PChar) || bots::eventSitsOut(bot) || bots::sageFull(bot) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
+            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || poolErrand || bots::bstSoloer(PChar) || bots::eventSitsOut(bot) || bots::sageFull(bot) || bots::crafterBot(bot) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
                 PChar->requestedZoneChange || PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {
                 continue;
@@ -4794,7 +4858,7 @@ class BotModule : public CPPModule
                                                     [&](const auto& bot)
                                                     {
                                                         auto* PChar = bot.entity();
-                                                        return PChar != nullptr && !bot.citizen && !bot.withPlayer && bots::botCohort(bot) == 0 &&
+                                                        return PChar != nullptr && !bot.citizen && !bots::crafterBot(bot) && !bot.withPlayer && bots::botCohort(bot) == 0 &&
                                                                PChar->getZone() == zone && !leveling(PChar->GetMLevel());
                                                     });
             if (static_cast<uint32>(here) >= wantedPerZone)
@@ -4835,7 +4899,7 @@ class BotModule : public CPPModule
                 const bots::PoolEntry* best = nullptr;
                 for (const auto& entry : pool_)
                 {
-                    if (available(entry) && !citizens.contains(entry.charId) &&
+                    if (available(entry) && !citizens.contains(entry.charId) && !(entry.crafter != 0 && bots::crafterBotsOn()) &&
                         (entry.cohort < 2 || (entry.cohort == 4 && !bots::haremOn())) && !(bots::keyBotsOn() && entry.keyBot) && !leveling(entry.level) &&
                         (best == nullptr || gap(entry.level) < gap(best->level)))
                     {
@@ -4856,7 +4920,7 @@ class BotModule : public CPPModule
             for (auto& bot : online_)
             {
                 auto* PChar = bot.entity();
-                if (isFree(bot) && !bot.mission && !bot.citizen && bots::botCohort(bot) == 0 && !inCutscene(bot) && !leveling(PChar->GetMLevel()) && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal && !zones.contains(PChar->getZone()) &&
+                if (isFree(bot) && !bot.mission && !bot.citizen && !bots::crafterBot(bot) && bots::botCohort(bot) == 0 && !inCutscene(bot) && !leveling(PChar->GetMLevel()) && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal && !zones.contains(PChar->getZone()) &&
                     (best == nullptr || gap(PChar->GetMLevel()) < gap(best->entity()->GetMLevel())))
                 {
                     best = &bot;
@@ -4950,7 +5014,7 @@ class BotModule : public CPPModule
 
         // Citizens, Yamato, and Famiglia stay up. Those two cohorts have no spare roster, so a session logout would leave the group short.
         const auto roster  = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-        const auto minutes = bot.citizen || bots::cohortStaysUp(roster) || bots::sageBot(bot) || bots::pilotNamed(bot.name) || bots::shellLeader(bot.charId) ? std::optional<uint32>{} : sessionMinutes();
+        const auto minutes = bot.citizen || bots::cohortStaysUp(roster) || bots::sageBot(bot) || bots::crafterBot(bot) || bots::pilotNamed(bot.name) || bots::shellLeader(bot.charId) ? std::optional<uint32>{} : sessionMinutes();
         if (minutes)
         {
             bot.sessionEnds = timer::now() + std::chrono::minutes(*minutes);
@@ -5814,6 +5878,7 @@ class BotModule : public CPPModule
             }
             else
             {
+                bots::crafterForget(bot);
                 bots::declineTrade(bot, *packets_, PChar);
             }
             if (bots::interactionsOn())
@@ -5986,7 +6051,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             const auto roster = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !bots::sageBot(bot) && !bots::pilotNamed(bot.name) && !bots::shellLeader(bot.charId) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
+            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !bots::sageBot(bot) && !bots::crafterBot(bot) && !bots::pilotNamed(bot.name) && !bots::shellLeader(bot.charId) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
             {
                 free.push_back(&bot);
             }
@@ -6084,6 +6149,7 @@ class BotModule : public CPPModule
     timer::time_point             lastRealPlayer_{};
     timer::time_point             nextLogin_{};
     timer::time_point             nextSageLogin_{}; // SG
+    timer::time_point             nextCrafterLogin_{};
     timer::time_point             nextPilotLogin_{}; // OP
     timer::time_point             nextLeaderLogin_{}; // SG shell leaders
     timer::time_point             nextLogout_{};

@@ -1,0 +1,444 @@
+//
+// Pure crafter-request logic. The runtime (bot_crafter.cpp) loads synth_recipes and calls these.
+// Tests compile this header alone: no server, no settings.
+//
+
+#pragma once
+
+#include <array>
+#include <cctype>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace bots::crafter
+{
+
+inline constexpr int kCrafts = 8;
+inline constexpr int kQueueMax = 3;
+
+inline constexpr std::array<const char*, kCrafts> kCraftName = {
+    "woodworking", "smithing", "goldsmithing", "clothcraft", "leathercraft", "bonecraft", "alchemy", "cooking",
+};
+
+inline auto foldCraft(std::string_view raw) -> std::string
+{
+    std::string out;
+    out.reserve(raw.size());
+    bool space = false;
+    for (unsigned char c : raw)
+    {
+        if (c == '\'' || c == '`')
+        {
+            continue;
+        }
+        if (c == '_' || std::isspace(c) != 0)
+        {
+            space = !out.empty();
+            continue;
+        }
+        if (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' || c == '+')
+        {
+            if (space)
+            {
+                out.push_back(' ');
+                space = false;
+            }
+            out.push_back(static_cast<char>(std::tolower(c)));
+            continue;
+        }
+        // Anything else (punctuation) breaks the word, same as a space.
+        space = !out.empty();
+    }
+    return out;
+}
+
+inline auto isWordAt(std::string_view line, std::size_t at, std::string_view word) -> bool
+{
+    if (at + word.size() > line.size() || line.compare(at, word.size(), word) != 0)
+    {
+        return false;
+    }
+    const auto end = at + word.size();
+    const bool left  = at == 0 || line[at - 1] == ' ';
+    const bool right = end == line.size() || line[end] == ' ';
+    return left && right;
+}
+
+inline auto hasWord(std::string_view line, std::string_view word) -> bool
+{
+    std::size_t at = 0;
+    while ((at = line.find(word, at)) != std::string_view::npos)
+    {
+        if (isWordAt(line, at, word))
+        {
+            return true;
+        }
+        at += word.size();
+    }
+    return false;
+}
+
+inline auto lastWordAt(std::string_view line, std::string_view word) -> std::size_t
+{
+    std::size_t found = std::string_view::npos;
+    std::size_t at    = 0;
+    while ((at = line.find(word, at)) != std::string_view::npos)
+    {
+        if (isWordAt(line, at, word))
+        {
+            found = at;
+        }
+        at += word.size();
+    }
+    return found;
+}
+
+inline auto startsWord(std::string_view line, std::string_view word) -> bool
+{
+    return isWordAt(line, 0, word);
+}
+
+// The craft the shout names, or -1. Goldsmith is checked before smith, and so on.
+inline auto namedCraft(std::string_view line) -> int
+{
+    if (line.find("goldsmith") != std::string_view::npos)
+    {
+        return 2;
+    }
+    if (line.find("blacksmith") != std::string_view::npos || line.find("smithing") != std::string_view::npos || hasWord(line, "smith"))
+    {
+        return 1;
+    }
+    if (line.find("woodwork") != std::string_view::npos || line.find("carpenter") != std::string_view::npos || hasWord(line, "wood"))
+    {
+        return 0;
+    }
+    if (line.find("cloth") != std::string_view::npos || line.find("weaver") != std::string_view::npos || hasWord(line, "weave") || hasWord(line, "sew"))
+    {
+        return 3;
+    }
+    if (line.find("leather") != std::string_view::npos || line.find("tanner") != std::string_view::npos)
+    {
+        return 4;
+    }
+    if (line.find("bonecraft") != std::string_view::npos || line.find("boneworker") != std::string_view::npos || hasWord(line, "bone"))
+    {
+        return 5;
+    }
+    if (line.find("alchemy") != std::string_view::npos || line.find("alchemist") != std::string_view::npos || hasWord(line, "alch"))
+    {
+        return 6;
+    }
+    if (line.find("cooking") != std::string_view::npos || line.find("culinarian") != std::string_view::npos || hasWord(line, "cook") || hasWord(line, "chef"))
+    {
+        return 7;
+    }
+    return -1;
+}
+
+inline auto isCraftWord(std::string_view word) -> bool
+{
+    return word == "wood" || word == "woodworking" || word == "carpenter" || word == "carpentry" || word == "smith" || word == "smithing" ||
+           word == "blacksmith" || word == "gold" || word == "goldsmith" || word == "goldsmithing" || word == "cloth" || word == "clothcraft" ||
+           word == "weaver" || word == "weaving" || word == "leather" || word == "leathercraft" || word == "tanner" || word == "tanning" ||
+           word == "bone" || word == "bonecraft" || word == "boneworker" || word == "alchemy" || word == "alchemist" || word == "alch" ||
+           word == "cook" || word == "cooking" || word == "chef" || word == "culinarian" || word == "synth" || word == "crafter";
+}
+
+// Item phrase from a folded shout. Empty when the line is not asking for something to be made.
+inline auto craftAskPhrase(std::string_view line) -> std::string
+{
+    if (line.empty())
+    {
+        return {};
+    }
+    const bool request = hasWord(line, "can") || hasWord(line, "could") || hasWord(line, "anyone") || hasWord(line, "please") ||
+                         hasWord(line, "need") || hasWord(line, "want") || hasWord(line, "lf") || hasWord(line, "lfg") ||
+                         line.find("looking for") != std::string_view::npos || startsWord(line, "make") || startsWord(line, "craft") ||
+                         startsWord(line, "cook") || startsWord(line, "synth") || startsWord(line, "smith") || startsWord(line, "weave") ||
+                         line.find("make me") != std::string_view::npos || line.find("craft me") != std::string_view::npos ||
+                         line.find("cook me") != std::string_view::npos;
+    if (!request)
+    {
+        return {};
+    }
+
+    static constexpr std::array<const char*, 10> kVerbs = {
+        "crafting", "cooking", "weaving", "making", "craft", "make", "synth", "cook", "smith", "weave",
+    };
+    std::size_t bestAt = std::string_view::npos;
+    std::size_t bestN  = 0;
+    for (const char* verb : kVerbs)
+    {
+        const auto at = lastWordAt(line, verb);
+        if (at == std::string_view::npos)
+        {
+            continue;
+        }
+        if (bestAt == std::string_view::npos || at > bestAt)
+        {
+            bestAt = at;
+            bestN  = std::string_view(verb).size();
+        }
+    }
+
+    std::string phrase;
+    if (bestAt != std::string_view::npos)
+    {
+        auto rest = bestAt + bestN;
+        if (rest < line.size() && line[rest] == ' ')
+        {
+            ++rest;
+        }
+        phrase.assign(line.substr(rest));
+    }
+    else
+    {
+        // "need a bronze sword crafted": the participle is the verb, and the item sits in front of it.
+        for (const char* part : { "crafted", "made", "cooked" })
+        {
+            const auto at = lastWordAt(line, part);
+            if (at == std::string_view::npos || at == 0)
+            {
+                continue;
+            }
+            std::size_t from = 0;
+            for (const char* cue : { "need", "want", "lf", "lfg" })
+            {
+                const auto cueAt = lastWordAt(line, cue);
+                if (cueAt != std::string_view::npos && cueAt < at)
+                {
+                    from = std::max(from, cueAt + std::string_view(cue).size());
+                }
+            }
+            if (from < line.size() && line[from] == ' ')
+            {
+                ++from;
+            }
+            if (from < at)
+            {
+                phrase.assign(line.substr(from, at - from));
+                while (!phrase.empty() && phrase.back() == ' ')
+                {
+                    phrase.pop_back();
+                }
+            }
+            break;
+        }
+    }
+
+    auto trimToken = [](std::string& text, const bool front, const std::string_view token) -> bool
+    {
+        if (front)
+        {
+            if (text == token)
+            {
+                text.clear();
+                return true;
+            }
+            if (text.size() > token.size() && text.compare(0, token.size(), token) == 0 && text[token.size()] == ' ')
+            {
+                text.erase(0, token.size() + 1);
+                return true;
+            }
+            return false;
+        }
+        if (text == token)
+        {
+            text.clear();
+            return true;
+        }
+        if (text.size() > token.size() + 1 && text.compare(text.size() - token.size(), token.size(), token) == 0 &&
+            text[text.size() - token.size() - 1] == ' ')
+        {
+            text.erase(text.size() - token.size() - 1);
+            return true;
+        }
+        return false;
+    };
+
+    bool moved = true;
+    while (moved && !phrase.empty())
+    {
+        moved = false;
+        for (const char* token : { "me", "us", "a", "an", "the", "some", "please" })
+        {
+            moved = trimToken(phrase, true, token) || moved;
+        }
+    }
+    moved = true;
+    while (moved && !phrase.empty())
+    {
+        moved = false;
+        for (const char* token : { "please", "thanks", "thank", "crafted", "made", "cooked", "synthd" })
+        {
+            moved = trimToken(phrase, false, token) || moved;
+        }
+    }
+    if (phrase.empty() || isCraftWord(phrase))
+    {
+        return {};
+    }
+    return phrase;
+}
+
+// Lookup keys: the phrase, a trailing " +N" removed, then a simple plural stem.
+inline auto nameKeys(std::string_view phrase) -> std::vector<std::string>
+{
+    std::vector<std::string> keys;
+    const auto add = [&](std::string_view text)
+    {
+        if (text.empty())
+        {
+            return;
+        }
+        const std::string key(text);
+        for (const auto& have : keys)
+        {
+            if (have == key)
+            {
+                return;
+            }
+        }
+        keys.push_back(key);
+    };
+    const auto stem = [&](std::string_view text)
+    {
+        if (text.size() > 3 && text.ends_with("es") && !text.ends_with("ss"))
+        {
+            add(text.substr(0, text.size() - 2));
+        }
+        if (text.size() > 2 && text.ends_with('s') && !text.ends_with("ss"))
+        {
+            add(text.substr(0, text.size() - 1));
+        }
+    };
+    add(phrase);
+    const auto plus = phrase.rfind(" +");
+    if (plus != std::string_view::npos && plus + 3 <= phrase.size())
+    {
+        const auto rank = phrase.substr(plus + 2);
+        if (rank == "1" || rank == "2" || rank == "3")
+        {
+            add(phrase.substr(0, plus));
+            stem(phrase.substr(0, plus));
+        }
+    }
+    stem(phrase);
+    return keys;
+}
+
+// Index into foldedNames, or -1. Exact key first, then the stems from nameKeys.
+inline auto matchCraftName(std::string_view phrase, const std::vector<std::string>& foldedNames) -> int
+{
+    for (const auto& key : nameKeys(phrase))
+    {
+        for (std::size_t i = 0; i < foldedNames.size(); ++i)
+        {
+            if (foldedNames[i] == key)
+            {
+                return static_cast<int>(i);
+            }
+        }
+    }
+    return -1;
+}
+
+// Highest skill requirement. Ties take the earlier craft. -1 when the recipe uses none.
+inline auto craftOwner(const uint8_t need[8]) -> int
+{
+    int best = -1;
+    int cap  = 0;
+    for (int i = 0; i < kCrafts; ++i)
+    {
+        if (need[i] > cap)
+        {
+            cap  = need[i];
+            best = i;
+        }
+    }
+    return best;
+}
+
+// Which recipe row answers. Prefer the craft the shout names when one of the rows is that craft.
+// Otherwise the row with the lowest main-skill requirement. Ties keep the earlier row.
+inline auto pickRecipe(std::string_view shout, const std::vector<std::array<uint8_t, 8>>& needs) -> int
+{
+    const int named = namedCraft(shout);
+    int       best  = -1;
+    bool      namedHit = false;
+    int       bestNeed = 0;
+    for (int i = 0; i < static_cast<int>(needs.size()); ++i)
+    {
+        const int main = craftOwner(needs[static_cast<std::size_t>(i)].data());
+        if (main < 0)
+        {
+            continue;
+        }
+        const bool hit  = named >= 0 && main == named;
+        const int  need = needs[static_cast<std::size_t>(i)][static_cast<std::size_t>(main)];
+        const bool take = best < 0 || (hit && !namedHit) || (hit == namedHit && (need < bestNeed || (need == bestNeed && i < best)));
+        // A named-craft row beats an unnamed one. Once any named row exists, unnamed rows stay out.
+        if (named >= 0 && namedHit && !hit)
+        {
+            continue;
+        }
+        if (!take)
+        {
+            continue;
+        }
+        best     = i;
+        bestNeed = need;
+        namedHit = namedHit || hit;
+    }
+    return best;
+}
+
+enum class QueueAct : uint8_t
+{
+    Take,  // no job in progress
+    Queue, // waiting behind the one in progress
+    Full,  // three already waiting
+};
+
+struct QueueOffer
+{
+    QueueAct act{ QueueAct::Full };
+    int      place{}; // 1 when taken, 2-4 when queued
+};
+
+inline auto offerQueue(const bool active, const int queued) -> QueueOffer
+{
+    if (!active)
+    {
+        return QueueOffer{ QueueAct::Take, 1 };
+    }
+    if (queued < kQueueMax)
+    {
+        return QueueOffer{ QueueAct::Queue, queued + 2 };
+    }
+    return QueueOffer{ QueueAct::Full, 0 };
+}
+
+inline auto craftArticle(std::string_view name) -> const char*
+{
+    if (name.empty())
+    {
+        return "a";
+    }
+    switch (std::tolower(static_cast<unsigned char>(name.front())))
+    {
+        case 'a':
+        case 'e':
+        case 'i':
+        case 'o':
+        case 'u':
+            return "an";
+        default:
+            return "a";
+    }
+}
+
+} // namespace bots::crafter

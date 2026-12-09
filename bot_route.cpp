@@ -2347,14 +2347,6 @@ auto replan(const uint32 id, const std::string_view name, const position_t& at, 
     return RouteMove::Moving;
 }
 
-void stand(CCharEntity* PChar)
-{
-    if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
-    {
-        PChar->PAI->PathFind->Clear();
-    }
-}
-
 void stepBack(CCharEntity* PChar, const position_t& origin, const timer::time_point tick, const std::string_view what)
 {
     float dx  = PChar->loc.p.x - origin.x;
@@ -7671,6 +7663,14 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
 }
 
 } // namespace
+
+void stand(CCharEntity* PChar)
+{
+    if (PChar != nullptr && PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+}
 
 // S415 R49 item 1: the ms a camp head-out waits so the planner's landing door is open (partylocal::headOutHoldMs). On a
 // landing = the planner's onLanding test at the start node: within kReturnLanding (flat) of a line out of this zone that

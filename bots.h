@@ -1467,6 +1467,21 @@ inline auto sageBotsOnline() -> uint32
     return std::clamp<uint32>(settingOr<uint32>("bots.SAGE_BOTS_ONLINE", 5), 4, 6);
 }
 
+// CRAFTER_BOTS: one master crafter per craft in Lower Jeuno. false: no row is flagged and nobody answers a shout.
+// FRESH_START does not force this on.
+inline auto crafterBotsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CRAFTER_BOTS", false); });
+}
+
+// While the crafters are on, materials for a shouted request are granted. false asks the player to trade them.
+inline auto crafterFree() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return crafterBotsOn() && settingOr<bool>("bots.CRAFTER_FREE", true); });
+}
+
 // The placeholder linkshell every real player is given (server module player_linkshell.lua). Letters only.
 inline auto playerLsName() -> std::string
 {
@@ -2199,6 +2214,7 @@ struct PoolEntry
     uint8       cohort{}; // key_bot column: 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia
     uint8       nation{ 255 }; // chars.nation. 0 San d'Oria, 1 Bastok, 2 Windurst. 255 unknown
     bool        sage{};        // bot_pool.sage, read by flagSages only while SAGE_BOTS is on
+    uint8       crafter{};     // bot_pool.crafter, 1..8 woodworking..cooking. 0 is not a crafter. Read only while CRAFTER_BOTS is on
 };
 
 // One true thing that happened to a bot. Newest last in the diary, at most 8.
@@ -3149,11 +3165,13 @@ inline auto haremErrandFree(const Bot& bot) -> bool
     return haremErrandCohort(bot) && !haremHuntBusy(bot);
 }
 
-// A pool bot who may walk missions, job unlocks, and Gobbiebag. Citizens stay in town.
+auto crafterBot(const Bot& bot) -> bool; // CRAFTER_BOTS on and this bot is a crafter. Declared here so errands can see it.
+
+// A pool bot who may walk missions, job unlocks, and Gobbiebag. Citizens and crafters stay in town.
 // S415 R52c HAREM_ERRANDS: a Harem bot too, while it is not on a Harem hunt.
 inline auto poolErrandBot(const Bot& bot) -> bool
 {
-    return poolErrandsOn() && !bot.citizen && (poolBot(bot) || haremErrandFree(bot));
+    return poolErrandsOn() && !bot.citizen && !crafterBot(bot) && (poolBot(bot) || haremErrandFree(bot));
 }
 
 // The first errand this login waits, once. Later checks use the normal gap. False when there is nothing to wait.
@@ -3381,6 +3399,35 @@ auto shellLeaderName(uint8 group) -> std::string; // 1 Keystone, 2 Yamato, 3 Fam
 auto sageFull(const Bot& bot) -> bool;           // a Sage at 75: a helper, kept out of pool parties and the party meet
 auto sageLoginPlace(const std::vector<Bot>& online, uint8 level) -> std::optional<Place>; // a city no other Sage stands in; empty below 75
 void noteSageChat(std::vector<Bot>& online);     // the players' linkshell and tells to a Sage. Taken lines leave bot.heard
+
+// One synth a crafter can run. Filled from synth_recipes (ResultName) when trade data loads.
+struct CraftMake
+{
+    uint32      id{};
+    uint16      result{};
+    uint16      crystal{};
+    uint16      ingredient[8]{};
+    uint8       need[8]{}; // Wood..Cook, the recipe's skill columns
+    uint8       main{};    // 0..7, the craft that owns the recipe
+    uint8       mainNeed{};
+    uint32      keyItem{};
+    std::string name; // ResultName, as the table stores it
+};
+
+// bot_crafter.cpp (CRAFTER_BOTS). Pool rows (key_bot 0) with bot_pool.crafter = 1..8.
+void flagCrafters(std::vector<PoolEntry>& pool);
+auto isCrafterChar(uint32 charId) -> bool;
+auto crafterLoginPlace(uint8 craft) -> std::optional<Place>; // craft is 1..8. Empty when Lower Jeuno is not on this map
+auto crafterKeepsTrade(const Bot& bot) -> bool;              // a hand-over is in the trade window; do not cancel it
+void crafterForget(Bot& bot);                                // logout: tell the waiting players and drop the queue
+void crafterSupply(Bot& bot, sol::state& lua, timer::time_point tick); // kit once, then materials for the active request
+void noteCrafterChat(std::vector<Bot>& online);              // shouts. A handled line leaves bot.heard
+void crafterHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
+
+// Recipes whose result name matches this folded phrase (articles already removed, plural stems allowed).
+auto craftMakesNamed(std::string_view phrase) -> std::vector<CraftMake>;
+// The same synth packet a craft trip sends, for this recipe id, when the materials are in the bag.
+auto crafterBeginSynth(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint32 recipeId) -> bool;
 
 // 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia. A switch that is off makes that group look like the pool.
 inline auto poolCohort(const uint32 charId) -> uint8
@@ -3961,6 +4008,7 @@ void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
 void followStep(CCharEntity* PChar, timer::time_point tick); // walk the path already on the bot. No navmesh query
 // route and packets are set for a guild, shop, bazaar, or auction walk. DOORS false ignores them.
 void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {}, Bot* route = nullptr, PacketSystem* packets = nullptr);
+void stand(CCharEntity* PChar); // drop the current path. Defined in bot_route.cpp. Do not name a local stand.
 // queried: a path query actually ran. deferred: the query waited. A follow memo is stamped only when queried.
 struct MoveTry
 {

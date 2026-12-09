@@ -7,6 +7,7 @@
 //
 
 #include "bots.h"
+#include "bot_crafter.h"
 #include "bot_craft_guide_data.h"
 #include "bot_route.h"
 #include "bot_trip_time.h"
@@ -199,6 +200,7 @@ std::unordered_map<uint16, uint32> gPrice;
 std::vector<Recipe>                     gRecipes;
 std::unordered_map<uint32, const Recipe*> gRecipeById;
 std::unordered_map<uint16, std::vector<const Recipe*>> gByResult;
+std::unordered_map<std::string, std::vector<CraftMake>> gCraftByName;
 
 constexpr int   kGuideRoom  = 3; // bots on one guild NPC, one recipe, or one fishing sub-area
 constexpr uint8 kClaimGuild = 1;
@@ -2216,6 +2218,41 @@ auto grantSupplyGap(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Rec
     return true;
 }
 
+auto craftMakesNamedHere(const std::string_view phrase) -> std::vector<CraftMake>
+{
+    if (phrase.size() < 3)
+    {
+        return {};
+    }
+    for (const auto& key : crafter::nameKeys(phrase))
+    {
+        const auto it = gCraftByName.find(key);
+        if (it != gCraftByName.end())
+        {
+            return it->second;
+        }
+    }
+    return {};
+}
+
+auto beginSynthById(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 recipeId) -> bool
+{
+    const auto it = gRecipeById.find(recipeId);
+    if (it == gRecipeById.end() || PChar == nullptr)
+    {
+        return false;
+    }
+    uint8 crystalSlot = 0;
+    uint8 itemSlots[8]{};
+    uint8 itemCount = 0;
+    if (!assignSlots(PChar, *it->second, crystalSlot, itemSlots, itemCount))
+    {
+        return false;
+    }
+    sendSynth(bot, packets, PChar, *it->second, crystalSlot, itemSlots, itemCount);
+    return true;
+}
+
 } // namespace
 
 // BST_SOLO: Cooking is this bot's craft. Main job BST, the job it logged in on, or a card
@@ -2310,6 +2347,7 @@ void loadTradeData()
     gRecipes.clear();
     gRecipeById.clear();
     gByResult.clear();
+    gCraftByName.clear();
     gClaims.clear();
     gClaimTotal.clear();
     gClaimByChar.clear();
@@ -2424,7 +2462,7 @@ void loadTradeData()
         bots::BotDbTimer t;
         return db::preparedStmt("SELECT ID, Wood, Smith, Gold, Cloth, Leather, Bone, Alchemy, Cook, Crystal, "
                                 "Ingredient1, Ingredient2, Ingredient3, Ingredient4, Ingredient5, Ingredient6, "
-                                "Ingredient7, Ingredient8, Result, KeyItem "
+                                "Ingredient7, Ingredient8, Result, KeyItem, ResultName "
                                 "FROM synth_recipes "
                                 "WHERE Desynth = 0 AND (content_tag IS NULL OR content_tag = '')");
     }());
@@ -2455,6 +2493,7 @@ void loadTradeData()
         recipe.ingredient[7] = recipes->get<uint16>("Ingredient8");
         recipe.result  = recipes->get<uint16>("Result");
         recipe.keyItem = recipes->get<uint32>("KeyItem");
+        const auto resultName = recipes->get<std::string>("ResultName");
         if (recipe.crystal == 0)
         {
             continue;
@@ -2493,6 +2532,28 @@ void loadTradeData()
             }
         }
         gRecipes.push_back(recipe);
+        const auto folded = crafter::foldCraft(resultName);
+        if (!folded.empty() && resultName.find("desynth") == std::string::npos)
+        {
+            CraftMake make;
+            make.id      = recipe.id;
+            make.result  = recipe.result;
+            make.crystal = recipe.crystal;
+            make.keyItem = recipe.keyItem;
+            make.name    = resultName;
+            for (int i = 0; i < 8; ++i)
+            {
+                make.ingredient[i] = recipe.ingredient[i];
+                make.need[i]       = recipe.skill[i];
+            }
+            const int main = crafter::craftOwner(make.need);
+            if (main >= 0)
+            {
+                make.main     = static_cast<uint8>(main);
+                make.mainNeed = make.need[main];
+                gCraftByName[folded].push_back(std::move(make));
+            }
+        }
     }
     for (const auto& recipe : gRecipes)
     {
@@ -4011,6 +4072,16 @@ auto pilotCraftName(const Bot& bot) -> const char*
     const auto [main, second] = craftsFor(bot);
     (void)second;
     return craftName(static_cast<uint8>(main));
+}
+
+auto craftMakesNamed(const std::string_view phrase) -> std::vector<CraftMake>
+{
+    return craftMakesNamedHere(phrase);
+}
+
+auto crafterBeginSynth(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 recipeId) -> bool
+{
+    return beginSynthById(bot, packets, PChar, recipeId);
 }
 
 } // namespace bots

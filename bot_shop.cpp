@@ -3920,7 +3920,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
 
 auto playerHelpRole(const Bot& bot) -> bool
 {
-    if (sageBot(bot) || isSageChar(bot.charId) || huntHelpActive(bot.charId) || bot.helpMob != 0)
+    if (sageBot(bot) || isSageChar(bot.charId) || crafterBot(bot) || huntHelpActive(bot.charId) || bot.helpMob != 0)
     {
         return true;
     }
