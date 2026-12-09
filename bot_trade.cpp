@@ -1274,7 +1274,16 @@ struct SynthPick
     uint8  guideTo{};
     Recipe recipe{};
     uint16 missing{};
+    // S415 R51e: the recipe `missing` belongs to. The generic branch sets only `missing` (recipe stays empty), and a cook
+    // pick's recipe can sit beside a second craft's gap; the UNBLOCK_GRANTS grant sizes and un-skips by this one.
+    Recipe missRecipe{};
 };
+
+// S415 R51e: the recipe behind a pick's gap, for the grant (missRecipe, else the pick's own recipe), or null.
+auto gapRecipe(const SynthPick& pick) -> const Recipe*
+{
+    return unblock::gapRecipeOf(pick.missRecipe, pick.recipe);
+}
 
 auto sellsToVendor(const uint16 id) -> bool
 {
@@ -1446,8 +1455,9 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
         pick.ok = false;
         if (made != gRecipeById.end())
         {
-            pick.recipe  = *made->second;
-            pick.missing = gapOf(PChar, *made->second);
+            pick.recipe     = *made->second;
+            pick.missing    = gapOf(PChar, *made->second);
+            pick.missRecipe = *made->second; // S415 R51e
         }
         return pick;
     }
@@ -1586,8 +1596,9 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
                 pick.guide     = true;
                 pick.guideBuy  = true;
                 pick.craft     = craftId;
-                pick.recipe    = *buy;
-                pick.missing   = buyGap;
+                pick.recipe     = *buy;
+                pick.missing    = buyGap;
+                pick.missRecipe = *buy; // S415 R51e
                 pick.guideFrom = buyStep->fromLevel;
                 pick.guideTo   = buyStep->toLevel;
                 return;
@@ -1650,8 +1661,9 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
                                         : pick.missing == 0 || cost < missCost || (cost == missCost && gap < pick.missing);
                 if (better)
                 {
-                    pick.missing = gap;
-                    missCost     = cost;
+                    pick.missing    = gap;
+                    pick.missRecipe = recipe; // S415 R51e: the gap's own recipe, cook or not
+                    missCost        = cost;
                     if (cook)
                     {
                         pick.recipe = recipe;
@@ -2121,9 +2133,12 @@ void planSupply(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe*
         return;
     }
 
-    if (canFarmItem(PChar, itemId))
+    // S415 R51e (UNBLOCK_GRANTS): a farm source only when the farm can stand somewhere (farmSupplyZone: every dropper
+    // zone held, past the on-foot cap, or unsafe is no source), so the plan can end "none" and the grant can fire.
+    // Off: as before (any dropper the bot can camp is a farm source).
+    const bool farmable = canFarmItem(PChar, itemId);
+    if (const auto where = farmable ? farmSupplyZone(PChar, itemId) : std::nullopt; farmable && (where.has_value() || !unblockGrantsOn()))
     {
-        const auto where = farmSupplyZone(PChar, itemId);
         takeSupply(bot, PChar, itemId, recipe, kSupplyFarm, now);
         logSupply(bot, itemId, recipe, "farm", where ? zoneLabel(*where) : std::string("a mob"));
         return;
@@ -3657,10 +3672,12 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
     auto picked               = pickSynth(PChar, main, second, bot);
     ++gCraftHour.picks;
     // S415 R51d (C, UNBLOCK_GRANTS): a material planSupply finds no source for is granted, and the pick runs once more.
+    // S415 R51e: planned, sized and un-skipped by the gap's own recipe (gapRecipe), not the pick's (empty in the generic
+    // branch, so a 2-unit gap was granted 1 at a time, 30 min apart).
     if (!picked.ok && picked.missing != 0 && settingOr<bool>("bots.CRAFT_SUPPLY", false) && unblockGrantsOn())
     {
-        rememberGap(bot, PChar, picked.missing, picked.recipe.id != 0 ? &picked.recipe : nullptr);
-        if (grantSupplyGap(bot, PChar, picked.missing, picked.recipe.id != 0 ? &picked.recipe : nullptr, tick))
+        rememberGap(bot, PChar, picked.missing, gapRecipe(picked));
+        if (grantSupplyGap(bot, PChar, picked.missing, gapRecipe(picked), tick))
         {
             picked = pickSynth(PChar, main, second, bot);
         }

@@ -79,12 +79,12 @@ constexpr uint8       kSortFailStop = 4;   // failed commits in a row, then the 
 constexpr std::size_t kSortSlots    = 121; // inventory slots, plus the unused 0. A bag never grows past this
 
 // Blue magic worth setting, most wanted first, with the level it comes at.
-constexpr std::array<std::pair<SpellID, uint8>, 19> kBlueSpells = { {
-    { SpellID::Pollen, 1 },         { SpellID::Power_Attack, 4 },   { SpellID::Cocoon, 8 },          { SpellID::Metallic_Body, 8 },
-    { SpellID::Head_Butt, 12 },     { SpellID::Healing_Breeze, 16 }, { SpellID::Bludgeon, 18 },      { SpellID::Claw_Cyclone, 20 },
-    { SpellID::Screwdriver, 26 },   { SpellID::Wild_Carrot, 30 },   { SpellID::Sound_Blast, 32 },    { SpellID::Death_Ray, 34 },
-    { SpellID::Jet_Stream, 38 },    { SpellID::Sickle_Slash, 48 },  { SpellID::Refueling, 48 },      { SpellID::Magic_Fruit, 58 },
-    { SpellID::Hysteric_Barrage, 69 }, { SpellID::Disseverment, 72 }, { SpellID::Sheep_Song, 16 },
+constexpr std::array<std::pair<xi::Spell, uint8>, 19> kBlueSpells = { {
+    { xi::Spell::Pollen, 1 },         { xi::Spell::PowerAttack, 4 },   { xi::Spell::Cocoon, 8 },          { xi::Spell::MetallicBody, 8 },
+    { xi::Spell::HeadButt, 12 },     { xi::Spell::HealingBreeze, 16 }, { xi::Spell::Bludgeon, 18 },      { xi::Spell::ClawCyclone, 20 },
+    { xi::Spell::Screwdriver, 26 },   { xi::Spell::WildCarrot, 30 },   { xi::Spell::SoundBlast, 32 },    { xi::Spell::DeathRay, 34 },
+    { xi::Spell::JetStream, 38 },    { xi::Spell::SickleSlash, 48 },  { xi::Spell::Refueling, 48 },      { xi::Spell::MagicFruit, 58 },
+    { xi::Spell::HystericBarrage, 69 }, { xi::Spell::Disseverment, 72 }, { xi::Spell::SheepSong, 16 },
 } };
 
 // Rolls a Corsair would have bought the dice for.
@@ -477,8 +477,8 @@ void learnSpells(CCharEntity* PChar)
 
     for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
     {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
-        if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST || PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(id));
+        if (PSpell == nullptr || PSpell->getSpellGroup() == xi::SpellGroup::Trust || PSpell->getSpellGroup() == xi::SpellGroup::Blue)
         {
             continue;
         }
@@ -512,7 +512,7 @@ void settleBlueSet(CCharEntity* PChar)
         {
             continue;
         }
-        const auto id = static_cast<SpellID>(PChar->m_SetBlueSpells[slot] + 0x200);
+        const auto id = static_cast<xi::Spell>(PChar->m_SetBlueSpells[slot] + 0x200);
         if (auto* PBlue = dynamic_cast<CBlueSpell*>(spell::GetSpell(id)))
         {
             PChar->PRecastContainer->Add(xi::RecastType::Magic, static_cast<xi::Recast>(PBlue->getID()), std::chrono::seconds(60));
@@ -1807,14 +1807,14 @@ void equipLearnedBlue(Bot& bot, CCharEntity* PChar)
     };
     for (const auto& row : kBluePlan)
     {
-        consider(spell::GetSpell(static_cast<SpellID>(row.spell)));
+        consider(spell::GetSpell(static_cast<xi::Spell>(row.spell)));
     }
 
     std::vector<CBlueSpell*> rest;
     for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
     {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
-        if (PSpell == nullptr || PSpell->getSpellGroup() != SPELLGROUP_BLUE || !charutils::hasSpell(PChar, id))
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(id));
+        if (PSpell == nullptr || PSpell->getSpellGroup() != xi::SpellGroup::Blue || !charutils::hasSpell(PChar, id))
         {
             continue;
         }
@@ -2847,7 +2847,7 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     if (!playerItemsOn())
     {
         const bool ninja = PChar->GetMJob() == xi::Job::NIN || PChar->GetSJob() == xi::Job::NIN;
-        if (ninja && charutils::hasSpell(PChar, static_cast<uint16>(SpellID::Utsusemi_Ichi)) && charutils::getItemCount(PChar, ITEMID::SHIHEI) < kToolStock)
+        if (ninja && charutils::hasSpell(PChar, static_cast<uint16>(xi::Spell::UtsusemiIchi)) && charutils::getItemCount(PChar, ITEMID::SHIHEI) < kToolStock)
         {
             script += fmt::format("p:addItem({{ id = {}, quantity = {}, silent = true }})\n", static_cast<uint16>(ITEMID::SHIHEI), stackOf(ITEMID::SHIHEI));
         }

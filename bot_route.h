@@ -82,6 +82,9 @@ auto pastZone(xi::ZoneId zone) -> bool;
 // On-foot zone lines only, priced the way the planner prices them, inside the hop cap
 // with a margin. Ships and passes are not in this answer. warmFootReach fills the citizen homes at startup.
 auto onFootWithinCap(xi::ZoneId from, xi::ZoneId to) -> bool;
+// S415 R51e: the same with dungeon zone lines open (a free trip such as farm plans with dungeons open, bot_route.cpp
+// resume): a dungeon farm zone, or a zone reached through one, is inside the cap when the walk can make it.
+auto onFootWithinCap(xi::ZoneId from, xi::ZoneId to, bool dungeons) -> bool;
 // RECRUIT_NEAR: zone lines on the on-foot walk between the camp and `at`, priced as onFootWithinCap
 // but with dungeons open and no landing spot needed. 0 is the camp, -1 is no walk inside
 // MOVE_HOP_MINUTES. Cached per camp zone, searched from the camp (zone lines are two-way). S415 R29: atY is where in
@@ -101,6 +104,8 @@ void noteZoneEntry(uint32 charId, xi::ZoneId zone, const position_t& at, bool lo
 auto ngStandY(const CCharEntity* PChar) -> float;
 // ZONE_PRESENCE: footReach from this zone is already cached (no search on the next onFootWithinCap), and a warm of one zone.
 auto footReachCached(xi::ZoneId from) -> bool;
+// S415 R51e: the dungeons-open table (onFootWithinCap(from, to, true)) is cached.
+auto footReachCached(xi::ZoneId from, bool dungeons) -> bool;
 void warmFootReachFrom(xi::ZoneId from);
 
 // An up-front plan from `from` to `zone` was already over the hop cap. True until that window ends.

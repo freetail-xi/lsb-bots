@@ -1568,8 +1568,8 @@ auto keptScroll(CCharEntity* PChar, const CItem* PItem) -> bool
     {
         return false;
     }
-    const auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
-    if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST || PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+    const auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId));
+    if (PSpell == nullptr || PSpell->getSpellGroup() == xi::SpellGroup::Trust || PSpell->getSpellGroup() == xi::SpellGroup::Blue)
     {
         return false;
     }
@@ -2932,9 +2932,9 @@ auto learnsScrolls(const xi::Job job) -> bool
 
 auto castReady(CCharEntity* PChar, const uint16 spellId) -> bool
 {
-    auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
-    if (PChar == nullptr || PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST ||
-        PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+    auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId));
+    if (PChar == nullptr || PSpell == nullptr || PSpell->getSpellGroup() == xi::SpellGroup::Trust ||
+        PSpell->getSpellGroup() == xi::SpellGroup::Blue)
     {
         return false;
     }
@@ -2963,7 +2963,7 @@ auto scrollInBag(Bot& bot, CCharEntity* PChar, const uint16 spellId, const timer
     {
         return false;
     }
-    auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
+    auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId));
     return PSpell != nullptr && jobCanCast(PChar, PSpell);
 }
 
@@ -2981,7 +2981,7 @@ auto willReadScroll(Bot& bot, CCharEntity* PChar, const uint16 spellId, const ti
     {
         return false;
     }
-    auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
+    auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId));
     if (PSpell == nullptr || !jobCanCast(PChar, PSpell))
     {
         return false;
@@ -3020,7 +3020,7 @@ auto coreReadOwed(Bot& bot, CCharEntity* PChar, const uint16 spellId, const time
     {
         return false;
     }
-    auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
+    auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId));
     return PSpell != nullptr && jobCanCast(PChar, PSpell);
 }
 
@@ -3115,8 +3115,8 @@ auto firstShopSpell(CCharEntity* PChar) -> uint16
     uint8      firstReq = 255;
     for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
     {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
-        if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST || PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(id));
+        if (PSpell == nullptr || PSpell->getSpellGroup() == xi::SpellGroup::Trust || PSpell->getSpellGroup() == xi::SpellGroup::Blue)
         {
             continue;
         }
@@ -3740,7 +3740,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     else if (core.spell != 0)
     {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(core.spell));
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(core.spell));
         // Under 1000 gil the share does not apply: spend gil above the floor.
         // A fund sell stops on that same figure, so the buy after it may too. At or above 1000, a direct buy keeps the share.
         const bool poorPurse = gilOf(PChar) < kOldReserve;
@@ -4056,7 +4056,7 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
         bot.coreShelfUntil = tick + std::chrono::minutes(1);
         return false;
     }
-    auto*      PSpell    = spell::GetSpell(static_cast<SpellID>(core.spell));
+    auto*      PSpell    = spell::GetSpell(static_cast<xi::Spell>(core.spell));
     const bool poorPurse = gilOf(PChar) < kOldReserve;
     // Same rule as shopSmallPurse: only a fund raised for this scroll lifts the share.
     const bool fundBuy   = bot.coreFundItem == core.item && bot.coreFund != 0 && core.price <= bot.coreFund;
@@ -4125,7 +4125,7 @@ void sayCorePartyErrand(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     }
     if (spellId != 0)
     {
-        if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId)); PSpell != nullptr)
+        if (auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId)); PSpell != nullptr)
         {
             spell = prettyName(PSpell->getName());
         }
@@ -4431,7 +4431,9 @@ auto grantFishingKit(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const
         return false;
     }
     const auto level = PChar->GetMLevel();
-    const auto need  = unblock::fishingKitNeed(holdingFishing(PChar, true), holdingFishing(PChar, false) ? 1u : 0u);
+    // S415 R51e: a named bait (the guide passes it only when the bot holds none of it) is the bait need, whatever other
+    // bait the bot holds, and only that bait is granted (unblock::kitBait).
+    const auto need  = unblock::fishingKitNeed(holdingFishing(PChar, true), preferBait != 0 || !holdingFishing(PChar, false) ? 0u : 1u);
     uint16     rod   = 0;
     uint16     bait  = 0;
     if (need.rod)
@@ -4441,8 +4443,13 @@ auto grantFishingKit(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const
     }
     if (need.bait)
     {
-        bait = fishingPiece(preferBait, level, false) ? preferBait : cheapestFishing(PChar, false);
-        bait = bait != 0 ? bait : (fishingPiece(kLugworm, level, false) ? kLugworm : 0);
+        uint16 fallback = 0;
+        if (preferBait == 0)
+        {
+            fallback = cheapestFishing(PChar, false);
+            fallback = fallback != 0 ? fallback : (fishingPiece(kLugworm, level, false) ? kLugworm : 0);
+        }
+        bait = unblock::kitBait(preferBait, fishingPiece(preferBait, level, false), fallback);
     }
     if ((need.rod && rod == 0) || (need.bait && bait == 0) || (rod == 0 && bait == 0))
     {
@@ -4455,10 +4462,13 @@ auto grantFishingKit(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const
     }
     // A rod the evidence counted in another container (35 of 51 bots): the check reads the bag and the ranged slot only.
     const bool elsewhere = rod != 0 && charutils::getItemCount(PChar, rod) > 0;
+    // S415 R51e: one stack of it (a lure: 1).
+    const auto* PBaitRow = bait != 0 ? xi::items::lookup(bait) : nullptr;
+    const auto  baitQty  = unblock::kitBaitQty(PBaitRow != nullptr ? PBaitRow->getStackSize() : 1u);
     auto       claim     = ItemClaimTransaction::start(PChar);
     bool       ok        = claim != nullptr;
     ok = ok && (rod == 0 || claim->give(xi::Container::Inventory, rod, 1, Silence::Yes).has_value());
-    ok = ok && (bait == 0 || claim->give(xi::Container::Inventory, bait, unblock::kKitBait, Silence::Yes).has_value());
+    ok = ok && (bait == 0 || claim->give(xi::Container::Inventory, bait, baitQty, Silence::Yes).has_value());
     if (!ok || !claim->commit())
     {
         return false;
@@ -4471,7 +4481,7 @@ auto grantFishingKit(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const
     }
     if (bait != 0)
     {
-        what += fmt::format("{}{} x{}", what.empty() ? "" : " and ", itemLabel(bait), unblock::kKitBait);
+        what += fmt::format("{}{} x{}", what.empty() ? "" : " and ", itemLabel(bait), baitQty);
     }
     ShowInfoFmt("bots: {} granted {} (unblock: {}{}, gil {})", bot.name, what, why != nullptr ? why : "no rod or bait",
                 elsewhere ? "; holds that rod outside the bag" : "", gilOf(PChar));

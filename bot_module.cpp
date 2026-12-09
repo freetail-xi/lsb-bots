@@ -1463,6 +1463,7 @@ class BotModule : public CPPModule
                         }
                         // S415 R16: PARTY_LOCAL_FIRST's tables, every leader, once a minute (rows kept either way, so pruned either way).
                         bots::prunePartyLocal(timer::now());
+                        bots::pruneFarmRouteHolds(timer::now()); // S415 R51e
                         if (const auto local = bots::partylocal::takeLocalStats(); bots::partyLocalFirstOn() || local.any())
                         {
                             ShowInfoFmt("bots: party local: invites local {} far {}, far refused: at cap {}, bots with a stalled walk {}, bots on a blocked road {}; "

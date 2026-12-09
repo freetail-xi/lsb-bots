@@ -37,6 +37,15 @@ enum class IntentStep : std::uint8_t
     Gather,  // try the gather start first; on a miss the weighted roll runs
 };
 
+// S415 R51e: whether a tool pick may (re)arm the intent. A newly queued free tool always may (gFreeTools allows one per
+// 6 h, so it cannot loop). A vendor trip, or a tool already queued, may once per kGatherIntentFor from the last arm: a
+// failing tool trip re-armed it on every Gather step, so the bot looped on tool trips.
+template <class TimePoint>
+constexpr auto intentMayArm(const bool newFreeTool, const TimePoint lastArmed, const TimePoint now) -> bool
+{
+    return newFreeTool || lastArmed == TimePoint{} || now - lastArmed >= kGatherIntentFor;
+}
+
 constexpr auto intentStep(const bool switchOn, const bool hasIntent, const bool expired, const bool freeToolQueued) -> IntentStep
 {
     if (!switchOn || !hasIntent)
@@ -61,19 +70,21 @@ constexpr auto farmWalkStopText(const bool zoneLoaded) -> const char*
     return zoneLoaded ? "no path" : "zone unloaded";
 }
 
-// Per charId: the zones whose farm walk failed, and until when. A handful per bot at most; pruned on read.
+// Per charId: the zones whose farm walk failed, and until when. A handful per bot at most; pruned on read and once a
+// minute (pruneFarmRouteHolds). S415 R51e: keyed by the zone the walk started from too, so a bot that has since moved
+// (a teleport, a party warp) may try that zone again from where it now stands.
 template <class TimePoint>
 class FarmRouteHolds
 {
 public:
-    void hold(const std::uint32_t charId, const std::uint16_t zone, const TimePoint until)
+    void hold(const std::uint32_t charId, const std::uint16_t from, const std::uint16_t zone, const TimePoint until)
     {
-        rows_[key(charId, zone)] = until;
+        rows_[key(charId, from, zone)] = until;
     }
 
-    auto held(const std::uint32_t charId, const std::uint16_t zone, const TimePoint now) -> bool
+    auto held(const std::uint32_t charId, const std::uint16_t from, const std::uint16_t zone, const TimePoint now) -> bool
     {
-        const auto it = rows_.find(key(charId, zone));
+        const auto it = rows_.find(key(charId, from, zone));
         if (it == rows_.end())
         {
             return false;
@@ -100,9 +111,9 @@ public:
     }
 
 private:
-    static constexpr auto key(const std::uint32_t charId, const std::uint16_t zone) -> std::uint64_t
+    static constexpr auto key(const std::uint32_t charId, const std::uint16_t from, const std::uint16_t zone) -> std::uint64_t
     {
-        return (static_cast<std::uint64_t>(charId) << 16) | zone;
+        return (static_cast<std::uint64_t>(charId) << 32) | (static_cast<std::uint64_t>(from) << 16) | zone;
     }
 
     std::map<std::uint64_t, TimePoint> rows_;
@@ -146,6 +157,19 @@ private:
     std::unordered_map<std::uint64_t, TimePoint> last_;
 };
 
+// S415 R51e: the recipe a craft gap belongs to, for the grant's quantity and skip-clear: the one recorded with the gap
+// (missRecipe), else the pick's own recipe, else none. pickSynth's generic branch set only the gap, and a cook pick's
+// recipe could sit beside a second craft's gap. R is any type with an `id` (Recipe).
+template <class R>
+constexpr auto gapRecipeOf(const R& missRecipe, const R& recipe) -> const R*
+{
+    if (missRecipe.id != 0)
+    {
+        return &missRecipe;
+    }
+    return recipe.id != 0 ? &recipe : nullptr;
+}
+
 // How many of a missing material to grant: what the recipe uses, less what the bot holds, at least 1.
 constexpr auto craftGrantQty(const std::uint32_t recipeNeeds, const std::uint32_t held) -> std::uint32_t
 {
@@ -167,5 +191,24 @@ constexpr auto fishingKitNeed(const bool rodHeld, const std::uint32_t baitHeld) 
 
 // The bait stack a kit grant gives (one stack, what kBaitStock asks for before a trip).
 inline constexpr std::uint32_t kKitBait = 12;
+
+// S415 R51e: what the bait give asks for. A lure stacks to 1 (the server clamps the give to the stack anyway); the
+// log line says this number, not kKitBait.
+constexpr auto kitBaitQty(const std::uint32_t stackSize) -> std::uint32_t
+{
+    return stackSize == 0 ? 1u : (stackSize < kKitBait ? stackSize : kKitBait);
+}
+
+// S415 R51e: the bait a kit grants. A caller that names its bait (the guide: its trip needs exactly that one, and the
+// bot lacks it) gets that bait or none, so the 6-h grant is not spent on a substitute the guide trip then rejects.
+// Otherwise the fallback (the cheapest sold, else Lugworm).
+constexpr auto kitBait(const std::uint16_t named, const bool namedUsable, const std::uint16_t fallback) -> std::uint16_t
+{
+    if (named != 0)
+    {
+        return namedUsable ? named : 0;
+    }
+    return fallback;
+}
 
 } // namespace bots::unblock

@@ -1,4 +1,5 @@
 // S415 R51d: gather intent, farm route hold, unblock grant ledger and quantities (bot_unblock.h). Not part of the xi_map build.
+// S415 R51e: intent arm limit, holds per origin zone, gap recipe, kit bait choice and quantity.
 // g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/r51d_test.cc -o /tmp/r51d_test && /tmp/r51d_test
 
 #include "bot_unblock.h"
@@ -43,19 +44,32 @@ int main()
     check(std::string(ub::farmWalkStopText(true)) == "no path", "loaded zone, failed road: no path");
     check(std::string(ub::farmWalkStopText(false)) == "zone unloaded", "unloaded zone keeps its text");
     ub::FarmRouteHolds<Clock::time_point> holds;
-    holds.hold(7, 100, t0 + ub::kFarmRouteHold);
-    check(holds.held(7, 100, t0), "held zone");
-    check(!holds.held(7, 101, t0), "other zone not held");
-    check(!holds.held(8, 100, t0), "other bot not held");
-    check(holds.held(7, 100, t0 + 29min), "still held at 29 min");
-    check(!holds.held(7, 100, t0 + 30min), "released at 30 min");
+    holds.hold(7, 230, 100, t0 + ub::kFarmRouteHold);
+    check(holds.held(7, 230, 100, t0), "held zone");
+    check(!holds.held(7, 230, 101, t0), "other zone not held");
+    check(!holds.held(8, 230, 100, t0), "other bot not held");
+    check(!holds.held(7, 231, 100, t0), "R51e: from another zone the hold does not apply");
+    check(holds.held(7, 230, 100, t0 + 29min), "still held at 29 min");
+    check(!holds.held(7, 230, 100, t0 + 30min), "released at 30 min");
     check(holds.size() == 0, "release erases the row");
-    holds.hold(1, 1, t0 + 1min);
-    holds.hold(2, 2, t0 + 10min);
+    holds.hold(1, 1, 1, t0 + 1min);
+    holds.hold(2, 2, 2, t0 + 10min);
     holds.prune(t0 + 5min);
     check(holds.size() == 1, "prune drops the expired row only");
-    holds.hold(0xFFFFFFFFu, 0xFFFF, t0 + 1min);
-    check(holds.held(0xFFFFFFFFu, 0xFFFF, t0) && !holds.held(0xFFFFFFFFu, 0xFFFE, t0), "key keeps charId and zone apart at the edges");
+    holds.hold(0xFFFFFFFFu, 0xFFFF, 0xFFFF, t0 + 1min);
+    check(holds.held(0xFFFFFFFFu, 0xFFFF, 0xFFFF, t0) && !holds.held(0xFFFFFFFFu, 0xFFFF, 0xFFFE, t0) &&
+              !holds.held(0xFFFFFFFFu, 0xFFFE, 0xFFFF, t0) && !holds.held(0xFFFFFFFEu, 0xFFFF, 0xFFFF, t0),
+          "key keeps charId, origin and zone apart at the edges");
+    holds.hold(3, 0, 5, t0 + 1min);
+    check(!holds.held(3, 5, 0, t0), "R51e: origin and zone are not swapped");
+
+    // 2b. R51e: intent arming. A vendor trip arms once per 30 min; a new free tool always.
+    const Clock::time_point never{};
+    check(ub::intentMayArm(false, never, t0), "first vendor trip arms");
+    check(!ub::intentMayArm(false, t0, t0 + 5min), "a failed trip's re-pick does not re-arm (no tool-trip loop)");
+    check(!ub::intentMayArm(false, t0, t0 + 29min), "not before 30 min");
+    check(ub::intentMayArm(false, t0, t0 + 30min), "re-arms after 30 min");
+    check(ub::intentMayArm(true, t0, t0 + 1min), "a newly queued free tool always arms (gFreeTools caps it at 6 h)");
 
     // 3. Grant ledger.
     ub::GrantLedger<Clock::time_point> ledger;
@@ -83,6 +97,23 @@ int main()
     const auto none = ub::fishingKitNeed(true, 1);
     check(!none.rod && !none.bait, "both held: nothing");
     check(ub::kKitBait == 12, "one bait stack, kBaitStock");
+
+    // 5. R51e: kit bait quantity and choice, gap recipe.
+    check(ub::kitBaitQty(1) == 1, "a lure (stack 1): 1, logged as x1");
+    check(ub::kitBaitQty(12) == 12 && ub::kitBaitQty(99) == 12, "stackable bait: 12");
+    check(ub::kitBaitQty(0) == 1, "unknown stack: 1");
+    check(ub::kitBait(17000, true, 17002) == 17000, "guide bait usable: that bait");
+    check(ub::kitBait(17000, false, 17002) == 0, "guide bait unusable: no substitute (the guide would reject it)");
+    check(ub::kitBait(0, false, 17002) == 17002, "no named bait: the fallback");
+    struct R
+    {
+        unsigned id{};
+    };
+    const R none0{}, cook{ 11 }, gen{ 22 };
+    check(ub::gapRecipeOf(gen, none0) == &gen, "generic branch: the gap's recipe, not the empty pick recipe");
+    check(ub::gapRecipeOf(gen, cook) == &gen, "cook pick + second-craft gap: the gap's recipe");
+    check(ub::gapRecipeOf(none0, cook) == &cook, "no gap recipe: the pick's recipe");
+    check(ub::gapRecipeOf(none0, none0) == nullptr, "neither: null");
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;

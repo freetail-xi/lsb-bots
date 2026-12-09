@@ -478,7 +478,7 @@ auto outlook(const CBattleEntity* PMember, const bool puller, const float fighti
 // heal() in bot_combat.cpp reckons them.
 auto cureFor(CBattleEntity* PHealer, const int32 missing, const int32 mp) -> std::pair<int32, int32>
 {
-    static constexpr std::array<std::pair<SpellID, int32>, 4> cures = { { { SpellID::Cure, 40 }, { SpellID::Cure_II, 100 }, { SpellID::Cure_III, 220 }, { SpellID::Cure_IV, 450 } } };
+    static constexpr std::array<std::pair<xi::Spell, int32>, 4> cures = { { { xi::Spell::Cure, 40 }, { xi::Spell::CureIi, 100 }, { xi::Spell::CureIii, 220 }, { xi::Spell::CureIv, 450 } } };
 
     for (const auto& [id, amount] : cures)
     {
@@ -677,7 +677,7 @@ auto castsCure(const CBattleEntity* PMember, const CBattleEntity* PHealer) -> bo
 auto cheapestCureCost(CBattleEntity* PHealer) -> int32
 {
     int32 best = 0;
-    for (const auto id : { SpellID::Cure, SpellID::Cure_II, SpellID::Cure_III, SpellID::Cure_IV })
+    for (const auto id : { xi::Spell::Cure, xi::Spell::CureIi, xi::Spell::CureIii, xi::Spell::CureIv })
     {
         const auto* PSpell = spell::GetSpell(id);
         if (PSpell != nullptr && spell::CanUseSpell(PHealer, id))
