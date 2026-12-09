@@ -22102,6 +22102,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     noteGapCensus(tick);
     noteLoopCensus(tick);
     auto* PChar = bot.entity();
+    // Above every early return. One time compare per tick; the quest logs are read at most once a minute.
+    noteQuestProgress(bot, PChar, tick);
     // A path step last tick can leave a NaN or a huge y. Fix it before a homepoint or a zone-out saves chars.
     repairPosition(PChar, "stood");
     // Shop, hunt, and combat return before the town hooks. Drop a mood here so /away and a bazaar do not stay up.

@@ -2786,6 +2786,7 @@ struct Bot
     uint8                       goalJob{};       // level or unlock job the current goal names
     uint8                       goalAt{ 0xFF };  // index in goals. 0xFF when there is no current goal
     uint8                       goalLoggedAt{ 0xFF };
+    uint8                       goalSeenAt{ 0xFE }; // last index the goal-change line named. 0xFE has not been named
     uint8                       goalStyle{ 1 };  // play_style 0 casual, 1 regular, 2 hardcore. NULL reads as regular
     uint8                       goalAppetite{ 2 }; // 0 none, 1 some (1-1 through 1-3), 2 all
     position_t                  home{};          // where it logged in, for idle wandering
@@ -3851,6 +3852,8 @@ auto onOutpostSupply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool w
 // think already calls it while SUBJOB_QUEST is on, so the quest runs without the planner.
 auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+// Once a minute per bot: log a quest or mission step, a finish, or a rank change. The hourly census is in here too.
+void noteQuestProgress(Bot& bot, CCharEntity* PChar, timer::time_point tick);
 
 // bot_bst.cpp. BST_SOLO false: bstSoloer is false and the fight hooks do nothing.
 auto bstSoloer(const CCharEntity* PChar) -> bool; // BST main, level 30+, job unlocked, switch on

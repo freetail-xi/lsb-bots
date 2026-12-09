@@ -11,6 +11,7 @@
 
 #include "bots.h"
 
+#include "bot_qlog.h"
 #include "bot_camps_data.h"
 #include "bot_quest_group.h" // S415 R52c: kGateMs
 
@@ -26,6 +27,7 @@
 
 #include <array>
 #include <chrono>
+#include <map>
 #include <string>
 #include <string_view>
 
@@ -914,6 +916,33 @@ auto readLevelCap() -> uint8
     return static_cast<uint8>(result);
 }
 
+auto goalSeenLabel() -> std::map<uint32, std::string>&
+{
+    static std::map<uint32, std::string> labels;
+    return labels;
+}
+
+// Same index as last time: no string work. A settings rebuild clears goalSeenAt so a renamed step is logged.
+void logGoalChange(Bot& bot)
+{
+    if (bot.goalSeenAt == bot.goalAt && bot.goalSeenAt != 0xFE)
+    {
+        return;
+    }
+    const auto label = (bot.goalAt == 0xFF || bot.goalAt >= bot.goals.size()) ? std::string("none") : goalLabel(bot.goals[bot.goalAt]);
+    auto&      prev  = goalSeenLabel()[bot.charId];
+    if (!prev.empty() && prev != label)
+    {
+        ShowInfoFmt("{}", qlog::goalLine(bot.name, prev, label));
+    }
+    else if (prev.empty() && label != "none")
+    {
+        ShowInfoFmt("{}", qlog::goalLine(bot.name, "none", label));
+    }
+    prev           = label;
+    bot.goalSeenAt = bot.goalAt;
+}
+
 } // namespace
 
 // Read once a tick, like missionsOn. A settings reload is seen on the next tick (tickMemo's generation).
@@ -954,6 +983,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         {
             bot.goalListed   = false;
             bot.goalLoggedAt = 0xFF;
+            bot.goalSeenAt   = 0xFE;
         }
     }
 
@@ -1033,6 +1063,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     }
 
     logGoals(bot);
+    logGoalChange(bot);
 }
 
 void pursueGoalJob(Bot& bot)

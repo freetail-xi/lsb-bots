@@ -414,7 +414,7 @@ Rows live in the module's own `bot_hnm_requests` table (created with `CREATE TAB
 | Switch | Default | Fresh start | What it does | What a player notices | What it needs |
 | --- | --- | --- | --- | --- | --- |
 | `FRESH_START` | false | This is the switch | Forces the player way, whatever the other keys say. No creation at the card's level. Catch-up off. No skill cap, no granted spells, no granted Corsair rolls. Camp placement from the card's level is off. The new-player flag stays until the server clears it. | Every bot looks like a new adventurer: starter gear, level 1, a small bag, walking and buying. | The character wipe, run by hand with the map stopped, before you start the map with this on. The settings comments name that script `fresh-start-reset.sql`. Citizens (the lowest character ids) are not in the wipe. Take a backup first. A second run wipes progress made after the first one. The card columns are kept. |
-| `GOALS` | false | | The card's ladder: starting job, subjob quest, unlocks, limit breaks, Maat, and the card's jobs. On together with fresh start, think follows that ladder. The planner never teleports and never grants items or experience. On without fresh start, the only effect is the login line for `GOALS_LOG_BOT`. False: the planner does not run. | A bot working toward the job on its card, in order, instead of skipping ahead. | `FRESH_START` if the ladder should steer play. The walks it names still need their own switches, and fresh start forces those on. |
+| `GOALS` | false | | The card's ladder: starting job, subjob quest, unlocks, limit breaks, Maat, and the card's jobs. On together with fresh start, think follows that ladder. The planner never teleports and never grants items or experience. On without fresh start, play is not steered. The log still names a goal change (`bots: Name goal old -> new`), and `GOALS_LOG_BOT` still prints that one bot's list. False: the planner does not run. | A bot working toward the job on its card, in order, instead of skipping ahead. | `FRESH_START` if the ladder should steer play. The walks it names still need their own switches, and fresh start forces those on. |
 
 Forced on: `CROWD`, `POOL_ERRANDS`, `HAREM_ERRANDS` (with `HAREM`), `ENDGAME_WAKE`, `SMALL_PURSE`, `NATURAL_MAGIC`, `LIMIT_BREAKS`, `MOVE_MISSIONS`, `MOVE_TOUCH`, `MOVE_WARPS`, `MOVE_SHIPS`, `MOVE_SERVICES`, `MOVE_FREE`, `MOVE_PARTY`, `PLAYER_ITEMS`, `PLAYER_JOBS`, `JOB_UNLOCKS_EX`, `PLAYER_BAGS`, `SUBJOB_QUEST`.
 
@@ -480,6 +480,17 @@ Leave these off in ordinary play. Turn `TICK_PROFILE` on for a few minutes when 
 ## Always on
 
 These run with no switch. You will see them even on a file that only changed `ENABLED`.
+
+### Quest and mission progress
+
+Once a minute each bot's quest log, nation mission log, rank, genkai, and job bits are compared with the previous look. The first look is only a baseline. Nothing here changes where they walk or what they say.
+
+- `bots: Name quest The Old Lady step 0 -> 1 (progress)` when a quest's progress variable moves. A new accept is `step -1 -> 0 (accepted)`. The parenthetical is the trip they were on (`sandy 1-1 trade`, `The Old Lady`) when that trip is the one that moved, and otherwise `accepted`, `progress`, or `status`.
+- `bots: Name mission sandoria 0 step 1 -> 2 (status)` for a nation mission. The number is the mission id the server stores (0 is 1-1). A rank change is `bots: Name mission sandoria rank step 2 -> 3 (rank)`.
+- `bots: Name completes The Old Lady (2 h since start)` when a quest, a nation mission, a job unlock (`unlock PLD`, `support job`), or a limit break finishes. The hours are whole hours since this process first saw that quest or mission accepted. Under an hour is `0 h`. A quest that was already accepted at the first look counts from that look. A job unlock counts from that job's unlock quest. The chocobo licence does not start the beastmaster clock.
+- `bots: Name goal WAR to 10 -> subjob quest` when the goal ladder's current step changes. With `GOALS` on. The first one is `goal none -> ...`.
+
+The walks these lines describe are still the mission, job, subjob, limit break, Gobbiebag, and chocobo-licence walks. The step is the quest's progress variable, except The Holy Crest (`TheHolyCrest_Event`) and Children of the Rune (`RUN_COTR`). A step that lives only in some other char var, such as a scholar's berry count or a dark knight's `ChaosbringerKills`, is not its own line. A step taken while the quest is not yet accepted, such as the early monument and crest talks, is not its own line either. The accept and the finish still are.
 
 ### Rest
 
@@ -566,11 +577,12 @@ With `TOWN_LIFE` on, and at least one bot in a mood, the same minute prints `bot
 
 ### The hourly census
 
-The first hour after the map starts arms the clock and prints nothing for these three. From the second hour on, once an hour:
+The first hour after the map starts arms the clock and prints nothing for these. From the second hour on, once an hour:
 
 - `bots: zone loops: none` or `bots: zone loops: (shop, starter) 14, ...` (up to five pairs)
 - `bots: walk data gaps: none` or `bots: walk data gaps: West Ronfaure -> East Ronfaure 3, ...` (up to ten pairs)
 - `bots: rides: <planned> planned, <boarded> boarded`
+- `bots: quests: <steps> steps, <completed> completed (last hour); subjob <n>, LB <n>, rank3+ <n>, bag <n>` from counts kept in memory. Steps are quest, mission, and rank moves. Completed is finishes. subjob, LB, and bag are finishes of those kinds. rank3+ is a nation rank that reached 3 or higher.
 
 Healthy is `zone loops: none`, `walk data gaps: none` or a short list that is not growing every hour, and boarded moving toward planned when anyone is taking a ship. `0 planned, 0 boarded` is healthy when nobody is crossing by boat. A single pair can also log once, `bots: walk data gap A -> B (reason)`, and that pair is not repeated for an hour.
 

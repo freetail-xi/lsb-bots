@@ -22,6 +22,7 @@
 
 #include "bots.h"
 
+#include "bot_qlog.h"
 #include "bot_job_data.h"
 #include "bot_mission_data.h"
 #include "bot_party_ready.h"
@@ -10444,6 +10445,354 @@ auto npcQueuePlace(CCharEntity* self, const position_t& at) -> int
         }
     });
     return overflow ? count + 1 : count;
+}
+
+// The fact the bot was walking. Nation rows, job rows (1000), limit breaks (2000), subjob (3000),
+// doors (4000) and expansion quests (5000) each keep their own name.
+auto activeFactName(const Bot& bot) -> const char*
+{
+    if (!bot.mission || bot.mission->fact == 0xFFFF)
+    {
+        return nullptr;
+    }
+    const auto index = bot.mission->fact;
+    const auto pick  = [](const ms::Fact& fact) -> const char* {
+        return fact.name != nullptr && fact.name[0] != '\0' ? fact.name : nullptr;
+    };
+    if (bot.mission->subjob)
+    {
+        const auto& rows = subjobFacts();
+        if (index >= 3000)
+        {
+            const auto at = static_cast<std::size_t>(index - 3000);
+            if (at < rows.size())
+            {
+                return pick(rows[at]);
+            }
+        }
+        return nullptr;
+    }
+    if (bot.mission->lb && index >= 2000 && index < 2000 + kLbFactCount)
+    {
+        if (const auto* fact = lbFactAt(static_cast<std::size_t>(index - 2000)); fact != nullptr)
+        {
+            return pick(*fact);
+        }
+        return nullptr;
+    }
+    if (bot.mission->job)
+    {
+        if (index >= kExFactBase)
+        {
+            const auto& rows = exFactRows();
+            const auto  at   = static_cast<std::size_t>(index - kExFactBase);
+            if (at < rows.size())
+            {
+                return pick(rows[at]);
+            }
+        }
+        else if (index >= kDoorFactBase)
+        {
+            const auto& rows = doorFactRows();
+            const auto  at   = static_cast<std::size_t>(index - kDoorFactBase);
+            if (at < rows.size())
+            {
+                return pick(rows[at]);
+            }
+        }
+        else if (index >= 1000)
+        {
+            const auto& rows = jobFactRows();
+            const auto  at   = static_cast<std::size_t>(index - 1000);
+            if (at < rows.size())
+            {
+                return pick(rows[at]);
+            }
+        }
+        else if (index == 900)
+        {
+            if (const auto* fact = jobRainbow(); fact != nullptr)
+            {
+                return pick(*fact);
+            }
+        }
+        return nullptr;
+    }
+    if (index < std::size(ms::kFacts))
+    {
+        return pick(ms::kFacts[index]);
+    }
+    return nullptr;
+}
+
+struct QuestWatch
+{
+    bool              have{};
+    qlog::View        view{};
+    timer::time_point next{};
+    qlog::ActHint     hint{};
+    std::string       fact;
+    int64_t           questStart[qlog::kQuestCount]{};
+    int64_t           missionStart[3]{};
+    int64_t           jobStart[23]{};
+};
+
+auto questWatches() -> std::map<uint32, QuestWatch>&
+{
+    static std::map<uint32, QuestWatch> rows;
+    return rows;
+}
+
+auto questHour() -> qlog::Hour&
+{
+    static qlog::Hour hour;
+    return hour;
+}
+
+auto unixNow() -> int64_t
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+void rollQuestCensus(const timer::time_point tick)
+{
+    static timer::time_point next{};
+    if (next == timer::time_point{})
+    {
+        next = tick + std::chrono::hours(1);
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next = tick + std::chrono::hours(1);
+    ShowInfoFmt("{}", qlog::censusLine(questHour()));
+    questHour().clear();
+}
+
+// Stamps are whole seconds. A quest that is already accepted at the first look is stamped then,
+// so a later finish still has an hour count. A new mission id replaces the previous stamp.
+void rememberStarts(QuestWatch& watch, const qlog::View& view, const int64_t now)
+{
+    for (std::size_t i = 0; i < qlog::kQuestCount; ++i)
+    {
+        if (view.quests[i].status == 1)
+        {
+            if (watch.questStart[i] == 0)
+            {
+                watch.questStart[i] = now;
+            }
+            // The licence is not an unlock. Its accept must not start the beastmaster clock.
+            if (qlog::kQuests[i].track == qlog::Track::Unlock)
+            {
+                const auto job = qlog::kQuests[i].job;
+                if (job >= 1 && job <= 22 && watch.jobStart[job] == 0)
+                {
+                    watch.jobStart[job] = watch.questStart[i];
+                }
+            }
+            if (qlog::kQuests[i].track == qlog::Track::Subjob && watch.jobStart[0] == 0)
+            {
+                watch.jobStart[0] = watch.questStart[i];
+            }
+        }
+        else
+        {
+            watch.questStart[i] = 0;
+        }
+    }
+    for (uint8_t nation = 0; nation < 3; ++nation)
+    {
+        if (view.mission[nation].current < 64)
+        {
+            const bool changed = watch.view.mission[nation].current != view.mission[nation].current;
+            if (changed || watch.missionStart[nation] == 0)
+            {
+                watch.missionStart[nation] = now;
+            }
+        }
+        else
+        {
+            watch.missionStart[nation] = 0;
+        }
+    }
+}
+
+void captureAct(QuestWatch& watch, const Bot& bot)
+{
+    watch.hint = {};
+    watch.fact.clear();
+    if (!bot.mission)
+    {
+        return;
+    }
+    watch.hint.job     = bot.mission->job;
+    watch.hint.subjob  = bot.mission->subjob;
+    watch.hint.lb      = bot.mission->lb;
+    watch.hint.mission = !bot.mission->job && !bot.mission->subjob && !bot.mission->lb;
+    watch.hint.nation  = bot.mission->nation;
+    if (const auto* name = activeFactName(bot); name != nullptr)
+    {
+        watch.fact = name;
+    }
+}
+
+auto readQuestView(CCharEntity* PChar, const Bot& bot) -> qlog::View
+{
+    qlog::View view;
+    if (PChar == nullptr)
+    {
+        return view;
+    }
+    const auto nations = std::min<std::size_t>(3, std::size(PChar->m_missionLog));
+    for (std::size_t nation = 0; nation < nations; ++nation)
+    {
+        const auto& log  = PChar->m_missionLog[nation];
+        auto&       slot = view.mission[nation];
+        slot.current     = log.current;
+        slot.status      = (static_cast<uint32_t>(log.statusUpper) << 16) | log.statusLower;
+        uint64_t bits    = 0;
+        for (int bit = 0; bit < 64; ++bit)
+        {
+            if (log.complete[bit])
+            {
+                bits |= static_cast<uint64_t>(1) << bit;
+            }
+        }
+        slot.complete = bits;
+        if (nation < std::size(PChar->profile.rank))
+        {
+            slot.rank = PChar->profile.rank[nation];
+        }
+    }
+    if (bot.mission && !bot.mission->job && !bot.mission->subjob && !bot.mission->lb && bot.mission->nation < nations &&
+        bot.mission->fact < std::size(ms::kFacts))
+    {
+        const auto& fact = ms::kFacts[bot.mission->fact];
+        if (fact.var != nullptr)
+        {
+            auto& slot  = view.mission[bot.mission->nation];
+            slot.varKey = bot.mission->fact;
+            slot.var    = charVar(PChar, fact);
+        }
+    }
+    for (std::size_t i = 0; i < qlog::kQuestCount; ++i)
+    {
+        const auto& quest = qlog::kQuests[i];
+        if (quest.log >= std::size(PChar->m_questLog) || quest.stepVar == nullptr)
+        {
+            continue;
+        }
+        const auto status     = charutils::getQuestStatus(PChar, quest.log, quest.id);
+        view.quests[i].status = status;
+        // Accepted only. getCharVar hits the database on a cache miss, then stays in memory.
+        if (status == 1)
+        {
+            view.quests[i].step = PChar->getCharVar(quest.stepVar);
+        }
+    }
+    view.unlocked = PChar->jobs.unlocked;
+    view.genkai   = PChar->jobs.genkai == 0 ? static_cast<uint8_t>(50) : PChar->jobs.genkai;
+    return view;
+}
+
+void logQuestChange(const Bot& bot, const QuestWatch& watch, const qlog::Change& change, const int64_t now)
+{
+    const auto* happened = qlog::happenedWord(change, watch.hint, watch.fact.c_str());
+    switch (change.ev)
+    {
+        case qlog::Ev::QuestStep:
+            if (change.index < qlog::kQuestCount)
+            {
+                ShowInfoFmt("{}", qlog::questStepLine(bot.name, qlog::kQuests[change.index].name, change.from, change.to, happened));
+            }
+            break;
+        case qlog::Ev::QuestDone:
+            if (change.index < qlog::kQuestCount)
+            {
+                const auto hours = qlog::hoursSince(watch.questStart[change.index], now);
+                ShowInfoFmt("{}", qlog::doneLine(bot.name, qlog::kQuests[change.index].name, hours));
+            }
+            break;
+        case qlog::Ev::MissionStep:
+            ShowInfoFmt("{}", qlog::missionStepLine(bot.name, qlog::nationName(change.nation), change.index, change.from, change.to, happened));
+            break;
+        case qlog::Ev::MissionDone:
+        {
+            // The stamp belongs to the mission that was current. A bit that finished
+            // without that look uses 0 hours.
+            int64_t start = 0;
+            if (change.nation < 3 && watch.view.mission[change.nation].current == change.index)
+            {
+                start = watch.missionStart[change.nation];
+            }
+            ShowInfoFmt("{}", qlog::doneLine(bot.name, qlog::missionTitle(change.nation, change.index), qlog::hoursSince(start, now)));
+            break;
+        }
+        case qlog::Ev::Rank:
+            ShowInfoFmt("{}", qlog::rankStepLine(bot.name, qlog::nationName(change.nation), change.from, change.to));
+            break;
+        case qlog::Ev::Unlock:
+        {
+            const auto job   = static_cast<uint8_t>(change.index);
+            const auto hours = job <= 22 ? qlog::hoursSince(watch.jobStart[job], now) : 0;
+            ShowInfoFmt("{}", qlog::doneLine(bot.name, qlog::unlockTitle(job), hours));
+            break;
+        }
+        case qlog::Ev::Genkai:
+        {
+            const auto number = qlog::breakNumber(static_cast<uint8_t>(change.to));
+            int64_t    start  = 0;
+            for (std::size_t i = 0; i < qlog::kQuestCount; ++i)
+            {
+                if (qlog::kQuests[i].lb == number && watch.questStart[i] != 0)
+                {
+                    start = watch.questStart[i];
+                }
+            }
+            ShowInfoFmt("{}", qlog::doneLine(bot.name, qlog::limitTitle(number), qlog::hoursSince(start, now)));
+            break;
+        }
+    }
+}
+
+void noteQuestProgress(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    rollQuestCensus(tick);
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    auto& watch = questWatches()[bot.charId];
+    if (watch.have && tick < watch.next)
+    {
+        return;
+    }
+    watch.next = tick + std::chrono::seconds(60);
+    const auto nowView = readQuestView(PChar, bot);
+    const auto now     = unixNow();
+    if (!watch.have)
+    {
+        rememberStarts(watch, nowView, now);
+        watch.view = nowView;
+        watch.have = true;
+        captureAct(watch, bot);
+        return;
+    }
+    const auto changes = qlog::diff(watch.view, nowView);
+    for (const auto& change : changes)
+    {
+        if (qlog::genkaiEcho(changes, change))
+        {
+            continue;
+        }
+        logQuestChange(bot, watch, change, now);
+        questHour().add(change);
+    }
+    rememberStarts(watch, nowView, now);
+    watch.view = nowView;
+    captureAct(watch, bot);
 }
 
 namespace errand
