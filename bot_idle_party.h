@@ -5,7 +5,7 @@
 //
 // Once a minute per party idle kIdleMs or more (no "is going for" since the party was first seen or since its last
 // pull), bot_pull.cpp watchIdleParty prints
-//   bots: idle party: <leader> (<n> members, <k> at camp|here, camp <zone or none>, idle <m> min): <state> - <reason>
+//   bots: idle party: <leader> (<n> members, <k> at camp|here, camp <zone|none|heading to ...>, idle <m> min): <state> - <reason>
 // and once an hour a summary by state and by reason category. The facts are the pull/hold state the code already
 // keeps (Pull's last wait key, the "nothing to pull" stamp, the skip flags, the head-out notes); nothing is recomputed
 // except the cap level for a "nothing pullable" line.
@@ -204,6 +204,32 @@ inline auto classify(const Facts& f) -> Verdict
         return out({ {}, "recruiting (" + std::to_string(f.members) + " members)", "recruiting" });
     }
     return out({ {}, "unknown", "unknown" });
+}
+
+// The idle line's camp field. A Pull prints its zone. No Pull and no head-out prints "none": that is the only text
+// that makes the idle line say "camp none", so a heading party is not counted as a party with no target. A head-out
+// that has not made a Pull yet (the walk to camp, longer than kIdleMs) prints "heading to <zone>, in it" when the
+// leader's current zone is that zone, and "heading to <zone>, from <stand zone>" while still on the road.
+// standZone is the leader's zone. No stored target prints "heading".
+inline auto campField(const bool hasPull, const int pullZone, const bool heading, const int headZone, const int standZone) -> std::string
+{
+    if (hasPull)
+    {
+        return std::to_string(pullZone);
+    }
+    if (!heading)
+    {
+        return "none";
+    }
+    if (headZone <= 0)
+    {
+        return "heading";
+    }
+    if (standZone == headZone)
+    {
+        return "heading to " + std::to_string(headZone) + ", in it";
+    }
+    return "heading to " + std::to_string(headZone) + ", from " + std::to_string(standZone);
 }
 
 // Idle since: the later of first seen and the last pull. A line is due when idle kIdleMs+ and the last line is a minute old.

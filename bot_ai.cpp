@@ -7820,11 +7820,15 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         const auto                      at = beyondSaid.find(key);
         if (at == beyondSaid.end() || tick - at->second >= std::chrono::minutes(30))
         {
-            heldPick.say([PChar, average, key, tick, pickedHops, from = campZoneText(PChar, PChar->getZone()), to = campZoneText(PChar, camp->zone)]()
+            // The crowd counts run only if this lambda prints. A held pick that stays never calls it.
+            heldPick.say([PChar, average, key, tick, pickedHops, zone = camp->zone, from = campZoneText(PChar, PChar->getZone()), to = campZoneText(PChar, camp->zone)]()
                          {
                              beyondSaid[key] = tick;
-                             ShowInfoFmt("bots: {}'s party has no camp within a head-out's walk (avg {}, from {}): picks {} beyond it (walk ~{} min, {} zone lines)",
-                                         PChar->getName(), average, from, to, campreach::walkEstimateMs(pickedHops) / 60'000, pickedHops);
+                             const int camping = partiesCamping(zone, PChar->id);
+                             const int walking = remoteGoing(zone, PChar->id);
+                             ShowInfoFmt("bots: {}'s party has no camp within a head-out's walk (avg {}, from {}): picks {} beyond it (walk ~{} min, {} zone lines, {})",
+                                         PChar->getName(), average, from, to, campreach::walkEstimateMs(pickedHops) / 60'000, pickedHops,
+                                         campreach::beyondCrowdClause(camping, walking));
                          });
         }
         if (beyondSaid.size() > 4096)

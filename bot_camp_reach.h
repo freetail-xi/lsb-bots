@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 #include <utility>
 
@@ -206,6 +207,14 @@ inline auto walkEstimateMs(const int hops) -> std::int64_t
 inline auto fitsHeadOut(const int hops) -> bool
 {
     return hops < 0 || walkEstimateMs(hops) <= kHeadOutCapMs;
+}
+
+// The beyond-pick line's crowd clause. The fit-off retry ranks by foot hops, then spot count. It does not ask how many
+// parties are already camping the zone (partiesCamping) or walking to it (remoteGoing). The clause is so the next run
+// can see a pile (41.5.29: every Valkurm avg-11 pick was Ghelsba Outpost).
+inline auto beyondCrowdClause(const int camping, const int walking) -> std::string
+{
+    return std::to_string(camping) + " camping, " + std::to_string(walking) + " already walking there";
 }
 
 // S415 R48b: when nothing fits the head-out (the fit-off retry), pickPartyCamp ranks the beyond camps nearest first: foot

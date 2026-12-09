@@ -33,6 +33,7 @@
 #include <set>
 #include <unordered_map>
 #include <utility>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -390,6 +391,50 @@ inline auto headOutHoldMs(const bool onLanding, const bool known, const std::int
     return kReturnDoorMs - enteredAgoMs + 1; // refused while <= kReturnDoorMs: the first allowed ms
 }
 
+inline constexpr std::uint16_t kValkurmDunes       = 103;
+inline constexpr std::uint16_t kKonschtatHighlands = 108;
+
+// A party-type plan whose first hop is Valkurm -> Konschtat, or Konschtat -> Valkurm, and that hop is not the door
+// the landing rule just refused. The open-door path is not searched again: those two hops are the detour under test.
+// An ordinary onward walk through either zone (Selbina -> Valkurm -> La Theine, or into Valkurm from La Theine) is
+// not logged. The head-out wait covers only startHeadOut; a member's own route (pfollow, follow, camp) still plans
+// during the 5 min and takes the other exit (41.5.31 Lynara: z2v0 to Konschtat, 1 s after a Valkurm zone-in, leader
+// in Selbina). True: that detour, so the walk can say why. The door rule itself is unchanged. fromZone / hopTo: the
+// first hop's ends.
+inline auto landingDetour(const bool localFirst, const bool partyTrip, const bool doorRefused, const std::uint16_t refusedTo,
+                          const std::uint16_t hopTo, const std::uint16_t fromZone) -> bool
+{
+    const bool pair = (fromZone == kValkurmDunes && hopTo == kKonschtatHighlands) || (fromZone == kKonschtatHighlands && hopTo == kValkurmDunes);
+    return localFirst && partyTrip && doorRefused && pair && refusedTo != 0 && hopTo != refusedTo;
+}
+
+// Konschtat z304 -> Valkurm, the pair deadLine drops. A search that starts in Konschtat never takes that hop, so the
+// landing-door clause cannot name Valkurm. The walk line carries this clause instead. from / to are the skipped line's ends.
+inline auto valkurmDeadSkip(const std::uint16_t from, const std::uint16_t to) -> bool
+{
+    return from == kKonschtatHighlands && to == kValkurmDunes;
+}
+
+// Appended to the first hop's "walks to zone line" line. fromZone is where the walk starts; goalZone is walk.goal.
+inline auto valkurmDeadClause(const std::string_view fromZone, const std::string_view goalZone) -> std::string
+{
+    return std::string(", Valkurm line dead (from ") + std::string(fromZone) + " to " + std::string(goalZone) + ")";
+}
+
+// The detour line's role. trip camp is not enough: a member's own plan says the line too. A member names the leader.
+inline auto detourRole(const bool leader, const std::string_view leaderName) -> std::string
+{
+    if (leader)
+    {
+        return "leader";
+    }
+    if (leaderName.empty())
+    {
+        return "member";
+    }
+    return std::string("member ") + std::string(leaderName);
+}
+
 // R48: each bot's last zone-in time (ms on any steady clock). enterZone stamps it for every cause alike.
 struct ZoneEntryClock
 {
@@ -484,9 +529,6 @@ inline auto oldtonSealed(const std::uint16_t anchor, const std::uint16_t at, con
 //   while the reverse (Valkurm z2v0 -> Konschtat) worked 63 times. Bots burned 3 failed walks (6-11 min) and then took
 //   the instant fallback to Selbina; far routes to z304 by purpose: party 835, camp 308, shop 15, pfollow 13, farm 12,
 //   mission 11, recruit 7.
-inline constexpr std::uint16_t kValkurmDunes       = 103;
-inline constexpr std::uint16_t kKonschtatHighlands = 108;
-
 struct DeadLine
 {
     std::uint16_t    from{};

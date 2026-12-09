@@ -3479,9 +3479,11 @@ void watchIdleParty(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     }
     const auto v     = idleparty::classify(f);
     const auto state = idleparty::stateName(v.state, f.town);
+    const int  headZone  = bot.returnCamp ? static_cast<int>(bot.returnCamp->zone) : 0;
+    const int  standZone = static_cast<int>(PChar->getZone());
+    const auto campText  = idleparty::campField(pull != nullptr, pull != nullptr ? static_cast<int>(pull->zone) : 0, f.heading, headZone, standZone);
     ShowInfoFmt("bots: idle party: {} ({} members, {} {}, camp {}, idle {} min): {} - {}", PChar->getName(), f.members, here,
-                pull != nullptr ? "at camp" : "here", pull != nullptr ? std::to_string(static_cast<int>(pull->zone)) : std::string("none"),
-                (now - std::max(row.firstSeenMs, row.lastPullMs)) / 60'000, state, v.reason);
+                pull != nullptr ? "at camp" : "here", campText, (now - std::max(row.firstSeenMs, row.lastPullMs)) / 60'000, state, v.reason);
     idleHour.seen[PChar->id] = { state, v.category };
 }
 

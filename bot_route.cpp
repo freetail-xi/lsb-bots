@@ -238,6 +238,14 @@ struct Search
     // S415 R46c/R48: the landing door is refused (partylocal::ZoneEntryClock: within 5 min of the last zone-in), fixed when
     // the search begins; the dungeon pass keeps the first pass's decision.
     bool                    landingRefused{ true };
+    // Seconds since zone-in at beginSearch. -1: no stamp. The detour line prints this, not the clock at the hop.
+    // The dungeon pass keeps the first pass's value, with landingRefused.
+    int32                   landingAgoSec{ -1 };
+    // Zone the start node's landing door enters, when this search skipped that door. 0: it did not. Recorded at the
+    // skip; installHops copies it onto the walk only when the first hop is the Valkurm <-> Konschtat pair.
+    uint16                  refusedDoorTo{};
+    // Log only. This search started in Konschtat and deadLine dropped z304 -> Valkurm before the door check.
+    bool                    valkurmLineDead{};
     // S415 R29: the node layout (zones on layer 0 and, with warps, layer 1, then North Gustaberg's terrace nodes).
     partylocal::NgNodes     nodes{ MAX_ZONEID, false };
     std::vector<float>      dist;
@@ -362,6 +370,12 @@ struct Walk
     timer::time_point       dockApproach{}; // clock for the walk toward a ride that is still ahead
     bool                    rideCounted{}; // this walk's Ride hop is already in gRidesPlanned
     bool                    announced{};
+    // First hop of this plan is a landing-door detour (partylocal::landingDetour). 0: it is not. Cleared with the plan.
+    uint16                  detourDoor{};
+    // landingAgoSec from the search that set detourDoor. -1: no stamp. Cleared with the plan.
+    int32                   detourAgoSec{ -1 };
+    // Log only. The search that built this plan dropped Konschtat z304. Cleared with the plan.
+    bool                    valkurmLineDead{};
     bool                    replanned{};
     bool                    hadFailure{};
     HopKind                 failedKind{HopKind::Line};
@@ -1252,6 +1266,7 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
     walk.serviceOver = false;
     const bool keepCount = dungeonPass && walk.search ? walk.search->countDungeons : false;
     const auto keepRefused = dungeonPass && walk.search ? std::optional<bool>(walk.search->landingRefused) : std::nullopt; // R46c
+    const auto keepAgo     = dungeonPass && walk.search ? std::optional<int32>(walk.search->landingAgoSec) : std::nullopt;
     auto search    = std::make_unique<Search>();
     search->goal   = static_cast<uint16>(walk.goal);
     search->countDungeons = dungeonPass ? keepCount
@@ -1260,11 +1275,20 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
     if (keepRefused)
     {
         search->landingRefused = *keepRefused;
+        search->landingAgoSec  = keepAgo.value_or(-1); // the first pass fixed the door; keep its seconds with it
     }
     else
     {
         // S415 R48: the landing door is refused within 5 min of the bot's last zone-in (any cause), then a normal road.
-        search->landingRefused = zoneEntries().refused(PChar->id, steadyMs(timer::now()));
+        // The seconds are taken on this same clock read, so the line cannot cross 300 s between the decision and the hop.
+        const auto nowMs       = steadyMs(timer::now());
+        search->landingRefused = zoneEntries().refused(PChar->id, nowMs);
+        search->landingAgoSec  = -1;
+        if (const auto stamp = zoneEntries().at.find(PChar->id); stamp != zoneEntries().at.end())
+        {
+            const auto sec        = (nowMs - stamp->second) / 1000;
+            search->landingAgoSec = static_cast<int32>(sec < 0 ? 0 : sec);
+        }
     }
     // S415 R29: North Gustaberg's terrace is a node of its own (one per layer) after the zone nodes. A bot standing in
     // North Gustaberg starts on the node it entered the zone on (S415 R30: ngStandY, not its y mid-zone, so an in-zone
@@ -1333,7 +1357,10 @@ void resetHop(Walk& walk, const HopClear clear)
     {
         walk.at = 0;
     }
-    walk.announced = false;
+    walk.announced       = false;
+    walk.detourDoor      = 0; // a new hop is not the plan's landing-door detour until installHops (or adoptLine) says so
+    walk.detourAgoSec    = -1;
+    walk.valkurmLineDead = false;
     walk.refusals  = 0;
     walk.backing   = false;
     if (clear.mesh)
@@ -1452,6 +1479,27 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
     }
     walk.hadFailure = false;
     walk.hops       = std::move(hops);
+    // Read before resetHop: it drops the search, and it clears the log fields. They are set again just after.
+    // refusedDoorTo is only kept when the first hop is the Valkurm <-> Konschtat pair (landingDetour).
+    uint16 detourTo = 0;
+    int32  detourAgo = -1;
+    bool   deadNoted = false;
+    if (walk.search)
+    {
+        // Party trips only. A presence, mission or shop walk that also drops z304 is not the H2 pace.
+        deadNoted = walk.search->valkurmLineDead && partylocal::partyTypeTrip(walk.tripWhat);
+        if (!walk.hops.empty() && walk.hops.front().kind == HopKind::Line && walk.hops.front().line < gEdges.size())
+        {
+            const auto hopTo   = static_cast<uint16>(gEdges[walk.hops.front().line].to);
+            const auto hopFrom = static_cast<uint16>(gEdges[walk.hops.front().line].from);
+            if (partylocal::landingDetour(partyLocalFirstOn(), partylocal::partyTypeTrip(walk.tripWhat), walk.search->landingRefused, walk.search->refusedDoorTo,
+                                          hopTo, hopFrom))
+            {
+                detourTo  = walk.search->refusedDoorTo;
+                detourAgo = walk.search->landingAgoSec;
+            }
+        }
+    }
     noteNonFootPlan(walk);
     // A stuck replan and a refusal both call installHops again. Count the ride once per walk.
     bool hasRide = false;
@@ -1469,6 +1517,9 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
         walk.rideCounted = true;
     }
     resetHop(walk, HopClear{ .zeroAt = true, .mesh = true, .search = true, .touch = true, .warp = true });
+    walk.detourDoor      = detourTo; // resetHop clears it; an escape or a fallback that skips installHops stays clear
+    walk.detourAgoSec    = detourAgo;
+    walk.valkurmLineDead = deadNoted;
     // A stuck replan keeps the clock. A homepoint clears it before the new search.
     if (walk.started == timer::time_point{})
     {
@@ -2129,6 +2180,13 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             }
             if (partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId))
             {
+                // Log only. z304 is dropped here, before the landing-door check, so refusedDoorTo cannot name Valkurm.
+                // The walk line says so when this search started on that line (u == start: standing in Konschtat).
+                if (partyLocalFirstOn() && u == search.start &&
+                    partylocal::valkurmDeadSkip(static_cast<uint16>(edge.from), static_cast<uint16>(edge.to)))
+                {
+                    search.valkurmLineDead = true;
+                }
                 continue;
             }
             const auto  dest = zoneIndex(edge.to);
@@ -2156,6 +2214,12 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             const bool onLanding = u < search.entry.size() && distance(search.entry[u], edge.origin, true) <= kReturnLanding && pairedArrival(PChar, edge);
             if (partylocal::returnDoorSkipped(reverse, onLanding, search.landingRefused, edge.to == walk.goal, openExits, partyLocalFirstOn()))
             {
+                // The door the bot is standing on, at the start node only (a later node's entry is not this landing).
+                const bool landingSkip = onLanding && (search.landingRefused || !partyLocalFirstOn());
+                if (landingSkip && u == search.start && search.refusedDoorTo == 0 && edge.to != walk.goal)
+                {
+                    search.refusedDoorTo = static_cast<uint16>(edge.to);
+                }
                 continue;
             }
             relaxLine(search, PChar, u, v, edge, ei, rental, cap, tie);
@@ -5633,8 +5697,28 @@ void adoptLine(Walk& walk, CCharEntity* PChar, const uint32 index)
     {
         return;
     }
+    // resetHop clears the log fields. A next-best line at hop 0 is still the plan made in this zone: keep the detour
+    // when the new line is still the Valkurm <-> Konschtat pair, and keep the dead-line mark either way.
+    uint16 keepDoor = 0;
+    int32  keepAgo  = -1;
+    bool   keepDead = false;
+    if (walk.at == 0)
+    {
+        const auto hopTo   = static_cast<uint16>(gEdges[index].to);
+        const auto hopFrom = static_cast<uint16>(gEdges[index].from);
+        if (walk.detourDoor != 0 &&
+            partylocal::landingDetour(partyLocalFirstOn(), partylocal::partyTypeTrip(walk.tripWhat), true, walk.detourDoor, hopTo, hopFrom))
+        {
+            keepDoor = walk.detourDoor;
+            keepAgo  = walk.detourAgoSec;
+        }
+        keepDead = walk.valkurmLineDead;
+    }
     walk.hops[walk.at].line = index;
     resetHop(walk, HopClear{ .mesh = true });
+    walk.detourDoor      = keepDoor;
+    walk.detourAgoSec    = keepAgo;
+    walk.valkurmLineDead = keepDead;
     clearStuck(PChar->id);
     const auto& edge = gEdges[index];
     if (routeNoted(PChar->id, 'n', index))
@@ -9589,7 +9673,35 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
 
         if (!walk.announced)
         {
-            ShowInfoFmt("bots: {} walks to zone line {} toward {}", PChar->getName(), hop.tag, zoneLabel(hop.to));
+            const std::string deadClause = walk.at == 0 && walk.valkurmLineDead ? partylocal::valkurmDeadClause(zoneLabel(hop.from), zoneLabel(walk.goal)) : std::string{};
+            ShowInfoFmt("bots: {} walks to zone line {} toward {}{}", PChar->getName(), hop.tag, zoneLabel(hop.to), deadClause);
+            // Once per first hop, and not again for the same line and goal inside 5 min (a stuck replan). A different
+            // line (the walk turning around) is said at once. The seconds are the ones beginSearch stored.
+            if (walk.at == 0 && walk.detourDoor != 0)
+            {
+                using DetourKey = std::tuple<uint32, uint32, uint16>;
+                static std::map<DetourKey, timer::time_point> said;
+                const DetourKey key{ PChar->id, lineIndex, static_cast<uint16>(walk.goal) };
+                const auto      prior = said.find(key);
+                if (prior == said.end() || tick - prior->second >= std::chrono::minutes(5))
+                {
+                    said[key] = tick;
+                    const std::string ago  = walk.detourAgoSec < 0 ? std::string("no zone-in stamp") : std::to_string(walk.detourAgoSec) + " s after zone-in";
+                    const auto*       lead = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
+                    std::string       role = partylocal::detourRole(true, {});
+                    if (lead != nullptr && lead != PChar)
+                    {
+                        role = partylocal::detourRole(false, lead->getName());
+                    }
+                    ShowInfoFmt("bots: {} takes zone line {} toward {} with the landing door refused ({}, trip {}, {}, goal {}, refused door to {})",
+                                PChar->getName(), hop.tag, zoneLabel(hop.to), ago, walk.tripWhat, role, zoneLabel(walk.goal),
+                                zoneLabel(static_cast<xi::ZoneId>(walk.detourDoor)));
+                }
+                if (said.size() > 4096)
+                {
+                    std::erase_if(said, [&](const auto& row) { return tick - row.second >= std::chrono::minutes(5); });
+                }
+            }
             walk.announced = true;
             if (walk.started == timer::time_point{})
             {
