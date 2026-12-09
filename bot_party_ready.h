@@ -151,9 +151,15 @@ inline auto kneels(const Hold h) -> bool
 // wiped. hard: the next pull checks Very Tough or harder against the party. Tough and easier keep kHealerFloorMPP.
 inline constexpr int kHardHealerFloorMPP = 70;
 
-inline constexpr auto healerFloorFor(const bool hard) -> int
+// S415 R53 (WIPE_GUARD): a party held by the composition cap over a low healer (an RDM10-14 or WHM10-12 with a melee
+// tank, the Ghelsba orc wipes: 21 of 60 wipes on 41.5.32 were "healer out of MP") waits for kLowHealerFloorMPP. Its
+// pool is small (60% of an RDM10 is ~4 Cures), so the next fight starts with what one Tough fight plus an add needs;
+// the same small pool refills those extra points in a tick or two of rest. lowHealer false: the R36 floors.
+inline constexpr int kLowHealerFloorMPP = 90;
+
+inline constexpr auto healerFloorFor(const bool hard, const bool lowHealer = false) -> int
 {
-    return hard ? kHardHealerFloorMPP : kHealerFloorMPP;
+    return lowHealer ? kLowHealerFloorMPP : hard ? kHardHealerFloorMPP : kHealerFloorMPP;
 }
 
 // S415 R36b: whether the R36 range hold (a healer off the camp anchor: NotAtCamp) applies to this member. Never the
@@ -392,6 +398,34 @@ inline auto linkRule(const int present, const int linkers, const int mobLevel, c
         return LinkRule::Pack;
     }
     return mobLevel > maxPull - kPackTopUnder ? LinkRule::High : LinkRule::Ok;
+}
+
+// ---- S415 R53 (WIPE_GUARD): links along the pull ----
+// The server links for the whole fight, not at the pick: CMobController::DoCombatTick calls TryLink every combat tick
+// (the party scan every other tick), from the pulled mob's position at that moment, and CMobEntity::CanLink's facing
+// test (sight-only linkers) is re-run each time a roaming mate turns. The pick's linkersBeside asks once, at the
+// target's spawn spot, with the linker's facing at that instant. pickTarget (WIPE_GUARD) counts instead a roaming mate
+// within its link radius of the pull's path (the target to the camp, flat x/z), whatever way it faces.
+// Squared flat distance from (px, pz) to the segment (ax, az)-(bx, bz).
+inline auto pathDist2(const float px, const float pz, const float ax, const float az, const float bx, const float bz) -> float
+{
+    const float dx  = bx - ax;
+    const float dz  = bz - az;
+    const float len = dx * dx + dz * dz;
+    float       t   = len > 0.0f ? ((px - ax) * dx + (pz - az) * dz) / len : 0.0f;
+    t               = std::clamp(t, 0.0f, 1.0f);
+    const float cx  = ax + t * dx - px;
+    const float cz  = az + t * dz - pz;
+    return cx * cx + cz * cz;
+}
+
+// The pull's path link test: within linkRadius of the path (pathDist2), and within kLinkPathRise up or down of the
+// nearer end (a mate on a ledge above the path does not reach it).
+inline constexpr float kLinkPathRise = 8.0f;
+
+inline auto linksOnPath(const float dist2, const float linkRadius, const float rise) -> bool
+{
+    return linkRadius > 0.0f && dist2 <= linkRadius * linkRadius && rise <= kLinkPathRise && -rise <= kLinkPathRise;
 }
 
 // ---- S415 R49 item 2: an aggressive mob beside the target ----

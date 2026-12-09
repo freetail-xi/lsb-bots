@@ -679,10 +679,65 @@ inline auto unsafeCamps() -> std::vector<UnsafeCamp>&
     return rows;
 }
 
-inline void markUnsafe(std::vector<UnsafeCamp>& rows, const std::uint32_t party, const std::uint16_t zone, const int level, const std::int64_t now)
+// S415 R53: forMs (default kUnsafeMs) is the repeat-wipe guard's longer mark (kRepeatGuardMs). A row of this party and
+// zone at this level or below that outlives the new one is kept (a 30-min mark never shortens the guard's).
+inline void markUnsafe(std::vector<UnsafeCamp>& rows, const std::uint32_t party, const std::uint16_t zone, const int level, const std::int64_t now,
+                       const std::int64_t forMs = kUnsafeMs)
 {
-    std::erase_if(rows, [&](const UnsafeCamp& r) { return r.until <= now || (r.party == party && r.zone == zone && r.level <= level); });
-    rows.push_back(UnsafeCamp{ party, zone, level, now + kUnsafeMs });
+    const auto until = now + forMs;
+    std::erase_if(rows, [&](const UnsafeCamp& r)
+                  { return r.until <= now || (r.party == party && r.zone == zone && r.level <= level && r.until <= until); });
+    rows.push_back(UnsafeCamp{ party, zone, level, until });
+}
+
+// ---- S415 R53 (WIPE_GUARD): a repeat wipe at one camp ----
+// 41.5.32: Kaffokiffa's party wiped 6 times in ~2.5 h in West Sarutabaruta [S] (Crawler lv18-19 aggro, avg 14-15). The
+// 30-min mark expired between wipes (12:17 -> 12:47 -> 12:57). kRepeatWipes wipes of one party in one zone within
+// kRepeatWindowMs mark that zone for kRepeatGuardMs at the party's level + kRepeatGuardLevelOver and below (it keeps
+// levelling there). Two marks of one wipe (the 3-min watch and the 15-min spread rule, R36b) are one: a wipe within
+// kRepeatSameMs of the last one noted is not counted again.
+inline constexpr int          kRepeatWipes          = 2;
+inline constexpr std::int64_t kRepeatWindowMs       = 60 * 60 * 1000;
+inline constexpr std::int64_t kRepeatGuardMs        = 3 * 60 * 60 * 1000;
+inline constexpr std::int64_t kRepeatSameMs         = 5 * 60 * 1000;
+inline constexpr int          kRepeatGuardLevelOver = 5;
+
+struct WipeRow
+{
+    std::uint32_t party{};
+    std::uint16_t zone{};
+    std::int64_t  at{};
+};
+
+// One wipe mark of this party in this zone. Returns this party's wipes in this zone within kRepeatWindowMs, this one
+// included (a mark within kRepeatSameMs of the last noted one is the same wipe: not added, the count returned as is).
+inline auto noteRepeatWipe(std::vector<WipeRow>& rows, const std::uint32_t party, const std::uint16_t zone, const std::int64_t now) -> int
+{
+    std::erase_if(rows, [&](const WipeRow& r) { return now - r.at > kRepeatWindowMs; });
+    const auto same = [&](const WipeRow& r) { return r.party == party && r.zone == zone; };
+    const bool again = std::ranges::any_of(rows, [&](const WipeRow& r) { return same(r) && now - r.at < kRepeatSameMs; });
+    if (!again)
+    {
+        rows.push_back(WipeRow{ party, zone, now });
+    }
+    return static_cast<int>(std::ranges::count_if(rows, same));
+}
+
+// The guard fires on exactly the kRepeatWipes-th wipe in the window (later ones renew it through the caller's mark).
+inline auto repeatWipe(const int count) -> bool
+{
+    return count >= kRepeatWipes;
+}
+
+inline auto repeatGuardLevel(const int level) -> int
+{
+    return level + kRepeatGuardLevelOver;
+}
+
+inline auto wipeRows() -> std::vector<WipeRow>&
+{
+    static std::vector<WipeRow> rows;
+    return rows;
 }
 
 // Ms left on this party's mark that covers this zone for its `level`, 0 when none. Other parties' marks do not count.

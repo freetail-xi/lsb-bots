@@ -4415,6 +4415,14 @@ void startReturn(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds, c
     {
         return;
     }
+    // S415 R53 (PARTY_LOCAL_FIRST): no walk back to a camp marked unsafe after a wipe; the head-out re-picks without it.
+    if (const auto left = wipeMarkLeft(PChar, bot.returnCamp->zone, tick); left > 0)
+    {
+        ShowInfoFmt("bots: {} does not head back to {}: unsafe after a wipe ({} min left)", PChar->getName(), campZoneText(PChar, bot.returnCamp->zone),
+                    (left + 59'999) / 60'000);
+        bot.returnCamp.reset();
+        return;
+    }
     bot.returnUntil = tick + kReturnCap;
     clearPartyArrivalGrace(PChar);
     const auto where = campZoneText(PChar, bot.returnCamp->zone);
@@ -6848,6 +6856,39 @@ void watchPullClock(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     noteClockDrop(PChar, place->zone, place->pos, tick);
     dropPartyCamp(bot, PChar, PChar->getZone(),
                   fmt::format("camp clock: nothing pulled for {} min (last: {}), no table camp here", st->idleMs / 60'000, st->reason), tick);
+}
+
+// S415 R53 (PARTY_LOCAL_FIRST). A bot leader still at a bot-only camp its party's wipe mark covers (it survived the
+// wipe, or the repeat-wipe guard fired) drops that camp once nobody is fighting or dead, as the camp clock does, so the
+// head-out re-picks without it (CampAvoid) instead of the homepointed members walking back to it.
+void watchWipeCamp(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || PChar->loc.zone == nullptr ||
+        PChar->isDead() || bot.withPlayer || !hasPull(PChar) || partyBusy(PChar))
+    {
+        return;
+    }
+    // Once per leader, zone and mark: a camp autoCamp rebuilds on the spot (a band zone) is not dropped again every tick;
+    // the head-out the drop asked for moves the party.
+    static std::map<uint32, std::pair<uint16, std::int64_t>> dropped; // leader -> zone, mark end (ms)
+    const auto now = partyLocalMs(tick);
+    if (const auto it = dropped.find(PChar->id); it != dropped.end() && (it->second.second <= now || it->second.first != static_cast<uint16>(PChar->getZone())))
+    {
+        dropped.erase(it);
+    }
+    if (dropped.contains(PChar->id))
+    {
+        return;
+    }
+    if (const auto left = wipeMarkCampLeft(PChar, tick); left > 0)
+    {
+        if (dropped.size() > 4096)
+        {
+            std::erase_if(dropped, [now](const auto& kv) { return kv.second.second <= now; });
+        }
+        dropped[PChar->id] = { static_cast<uint16>(PChar->getZone()), now + left };
+        dropPartyCamp(bot, PChar, PChar->getZone(), fmt::format("unsafe after a wipe, {} min left", (left + 59'999) / 60'000), tick);
+    }
 }
 
 void kickFromParty(Bot& bot, PacketSystem& packets, const CCharEntity* PVictim);
@@ -14723,6 +14764,10 @@ auto missionFarmSpot(CCharEntity* PChar, const uint16 itemId, MissionFarmLook* l
                 {
                     look->tooHard = prettyName(spawn.name) + farmSpotRiskNote(risk);
                 }
+                if (const int lv = static_cast<int>(mob->GetMLevel()); look->hardLevel == 0 || lv < look->hardLevel)
+                {
+                    look->hardLevel = lv; // S415 R52 (3): QUEST_GROUPS' level gate
+                }
                 continue;
             }
         }
@@ -22225,6 +22270,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     watchPull(PChar);
     watchTooFew(bot, packets, PChar, tick); // S415 R27: a party under 3 at camp for 10 min breaks up
     watchPullClock(bot, PChar, tick);       // S415 R37 (PULL_CLOCK_V2): a non-table camp the clock says to leave
+    watchWipeCamp(bot, PChar, tick);        // S415 R53: a camp this party's wipe mark covers
     watchHealerSwap(bot, packets, PChar, tick); // S415 R44b: "swap for a healer"
     watchIdleParty(bot, PChar, tick);       // S415 R27 item 4: logging only
 
@@ -22365,6 +22411,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             {
                 startReturn(bot, PChar, botIds, tick);
             }
+            noteErrandDeath(bot, PChar, tick); // S415 R52 (5): no instant return to the killer; the death guard
             // The raise wait above is unchanged. Once it homepoints, follow must not zone back into Sky, Sea, or Dynamis alone.
             if (eventZoneOn(PChar->getZone()))
             {

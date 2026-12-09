@@ -992,6 +992,16 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         }
     }
 
+    // S415 R52 (3) QUEST_GROUPS: a nation step gated "too hard solo" (bot_mission.cpp armQuestGate) levels the job it
+    // is on until the step's level, and from SOLO_BELOW on seeks a party, instead of retrying the step every 5-40 min.
+    if (steer && questGroupsOn() && bot.gateNeed != 0 && !bot.goalLeveling && PChar->PParty == nullptr &&
+        static_cast<int>(PChar->GetMLevel()) < static_cast<int>(bot.gateNeed))
+    {
+        bot.goalLeveling     = true;
+        bot.goalJob          = static_cast<uint8>(PChar->GetMJob());
+        const auto soloBelow = settingOr<uint32>("bots.SOLO_BELOW", 10);
+        bot.goalSeek         = soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) >= soloBelow;
+    }
     if (bot.goalSteer && PChar->GetMLevel() >= 10 && bot.goalAppetite != 0)
     {
         const bool want = bot.goalAppetite >= 2 || earlyMissions(PChar);

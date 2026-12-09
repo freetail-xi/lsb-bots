@@ -1,0 +1,162 @@
+// S415 R52: errand trip caps, quest gates and groups, the Area stand, the errand death guard. Not part of the xi_map build.
+// g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/quest_group_test.cc -o /tmp/quest_group_test && /tmp/quest_group_test
+
+#include "bot_quest_group.h"
+
+#include <cmath>
+#include <iostream>
+#include <string>
+
+int gFailed = 0;
+int gPassed = 0;
+
+void check(const bool ok, const char* name, const std::string& detail = {})
+{
+    if (ok)
+    {
+        ++gPassed;
+        std::cout << "PASS  " << name << "  " << detail << "\n";
+        return;
+    }
+    ++gFailed;
+    std::cout << "FAIL  " << name << "  " << detail << "\n";
+}
+
+namespace qg = bots::questgroup;
+
+int main()
+{
+    // ---- (1) errand caps ----
+    // The live refusals: Bastok -> La Theine (Crystal Line) and the Jeuno ring price 36-39 min (JOB_FINDINGS R34c),
+    // over the 30-min hop cap. The planner compares the price with tripCapMinutes.
+    check(qg::tripCapMinutes(false, "mission", 30, 90) == 30, "off: a mission keeps MOVE_HOP_MINUTES (the 41.5.32 refusal)");
+    check(39.0 > qg::tripCapMinutes(false, "bag", 30, 90), "off: a 39-min Gobbiebag road is over the cap (red before R52)");
+    check(qg::tripCapMinutes(true, "mission", 30, 90) == 90, "on: a mission plans against QUEST_TRIP_MINUTES");
+    check(39.0 <= qg::tripCapMinutes(true, "bag", 30, 90), "on: the 39-min Gobbiebag road fits");
+    check(qg::tripCapMinutes(true, "hourglass", 30, 90) == 90, "on: the hourglass is an errand");
+    check(qg::tripCapMinutes(true, "camp", 30, 90) == 30, "on: a camp head-out keeps the hop cap");
+    check(qg::tripCapMinutes(true, "party", 30, 90) == 30, "on: a party walk keeps the hop cap");
+    check(qg::tripCapMinutes(true, "pfollow", 30, 90) == 30, "on: pfollow keeps the hop cap");
+    check(qg::tripCapMinutes(true, "citizen", 30, 90) == 30, "on: a citizen trip keeps the hop cap");
+    check(qg::tripCapMinutes(true, "mission", 30, 20) == 30, "on: a quest cap under the hop cap never lowers it");
+    check(qg::legClock(true, "mission") && qg::legClock(true, "bag") && !qg::legClock(true, "camp"), "leg clock: errands only");
+    check(!qg::legClock(false, "mission"), "leg clock: off keeps the whole-trip clock");
+
+    // ---- (3) gates ----
+    check(qg::needLevel(qg::GateKind::Battlefield, 10, 15) == 15, "save the children: lv 10 needs 15");
+    check(qg::needLevel(qg::GateKind::Farm, 10, 14) == 14, "farm: Onyx Quadav lv 14 needs 14");
+    check(qg::needLevel(qg::GateKind::Farm, 12, 10) == 13, "farm refused for a link at Even Match: one level up");
+    check(qg::needLevel(qg::GateKind::Farm, 10, 0) == 11, "farm: unknown level: one level up");
+    check(qg::needLevel(qg::GateKind::Fight, 12, 16) == 16, "fight: Warchief Vatgit lv 16");
+    check(qg::needLevel(qg::GateKind::Fight, 98, 120) == 99, "need is capped at 99");
+    check(qg::gateHolds(false, 10, 15), "solo lv 10 under 15: held");
+    check(!qg::gateHolds(true, 10, 15), "partied: not held (the party path takes it)");
+    check(!qg::gateHolds(false, 15, 15), "at the level: open");
+
+    // ---- (3) groups ----
+    using Row = qg::GateRow;
+    const Row a{ 100, 0, 2, 10, true };
+    const Row b{ 200, 0, 2, 11, true };
+    const Row c{ 300, 0, 2, 10, true };
+    const Row other{ 150, 0, 3, 10, true };   // another step
+    const Row otherNat{ 160, 1, 2, 10, true }; // another nation
+    const Row busy{ 120, 0, 2, 10, false };    // partied / invited / real player
+    {
+        const auto ids = qg::pickGroup(a, { a, b, other, otherNat, busy }, qg::GateKind::Battlefield, 15, qg::kGroupCap);
+        check(ids.size() == 1 && ids[0] == 200, "battlefield: the lowest id invites the one other free bot on its step");
+    }
+    {
+        const auto ids = qg::pickGroup(b, { a, b }, qg::GateKind::Battlefield, 15, qg::kGroupCap);
+        check(ids.empty(), "only the lowest id invites (no two bots inviting each other)");
+    }
+    {
+        const auto ids = qg::pickGroup(a, { a, b, c, Row{ 400, 0, 2, 10, true } }, qg::GateKind::Battlefield, 15, qg::kGroupCap);
+        check(ids.size() == 2 && ids[0] == 200 && ids[1] == 300, "group capped at 3 (leader included), lowest ids");
+    }
+    {
+        const auto ids = qg::pickGroup(a, { a }, qg::GateKind::Battlefield, 15, qg::kGroupCap);
+        check(ids.empty(), "alone: no group");
+    }
+    {
+        const auto ids = qg::pickGroup(a, { a, b }, qg::GateKind::Battlefield, 40, qg::kGroupCap);
+        check(ids.empty(), "rank-2 battlefield (floor 40) at lv 10: level first, no group");
+    }
+    {
+        const auto ids = qg::pickGroup(a, { a, b }, qg::GateKind::Farm, 12, qg::kGroupCap);
+        check(ids.empty(), "farm: two bots are not a group (3 needed)");
+    }
+    {
+        const auto ids = qg::pickGroup(a, { a, b, c }, qg::GateKind::Farm, 13, qg::kGroupCap);
+        check(ids.size() == 2, "farm: three lv 10-11 bots take a lv 13 dropper (Tough for each)");
+    }
+    {
+        const auto ids = qg::pickGroup(a, { a, b, c }, qg::GateKind::Farm, 22, qg::kGroupCap);
+        check(ids.empty(), "farm: Greater Quadav lv 22 for lv 10 bots: level first");
+    }
+    {
+        const auto ids = qg::pickGroup(a, { a, b, busy }, qg::GateKind::Battlefield, 15, qg::kGroupCap);
+        check(ids.size() == 1 && ids[0] == 200, "a busy bot with a lower id neither leads nor is invited");
+    }
+
+    // ---- (3b) NMs by level, not con ----
+    check(qg::bossFightRefused(true, false, false, 1, false, 12, 16), "Warchief Vatgit lv 16, solo lv 12: refused");
+    check(!qg::bossFightRefused(true, false, false, 1, false, 18, 16), "solo lv 18 vs lv 16 NM: taken (whatever its con says)");
+    check(qg::bossFightRefused(true, false, false, 1, false, 17, 16), "solo lv 17 vs lv 16: refused (solo needs +2)");
+    check(!qg::bossFightRefused(true, false, false, 2, false, 13, 16), "party of 2, lowest lv 13 vs 16: taken");
+    check(qg::bossFightRefused(true, false, false, 2, false, 12, 16), "party of 2, lowest lv 12 vs 16: refused");
+    check(!qg::bossFightRefused(true, false, false, 3, true, 11, 16), "party of 3 with a healer, lowest lv 11 vs 16: taken");
+    check(qg::bossFightRefused(true, false, false, 3, false, 11, 16), "party of 3, no healer, lowest lv 11 vs 16: refused");
+    check(!qg::bossFightRefused(true, true, false, 1, false, 10, 30), "a runner's fight is the runner's call");
+    check(!qg::bossFightRefused(false, false, false, 1, false, 10, 30), "SAFE_SOLO_PICKS off: as before");
+    check(qg::needLevel(qg::GateKind::Fight, 12, 16 - qg::bossSlack(1, false)) == 18, "an NM gate needs the NM's level + 2 solo");
+
+    // ---- (4) the geyser box ----
+    {
+        const float cx = -133.1f;
+        const float cz = 133.2f;
+        const float x0 = -133.5f, z0 = 132.6f, x1 = -132.7f, z1 = 133.8f;
+        check(!qg::insideBox(cx + 3.9f, cz, x0, z0, x1, z1), "kStand 4: arrived 3.9 yalms off the geyser, outside the box (red before R52)");
+        bool all = true;
+        for (int i = 0; i < 16; ++i)
+        {
+            const float t = static_cast<float>(i) * 3.14159265f / 8.0f;
+            all       = all && qg::insideBox(cx + qg::kAreaStand * std::cos(t), cz + qg::kAreaStand * std::sin(t), x0, z0, x1, z1);
+        }
+        check(all, "kAreaStand: any stand within it is inside the 0.8 x 1.2 box");
+        check(qg::kAreaStep < qg::kAreaStand, "the walk stops inside the stand");
+    }
+
+    // ---- (5) death loop ----
+    check(qg::runnerFarmRefused(true, false, 7), "THF18 vs a lv 26 Ghoul (IT), alone: refused");
+    check(qg::runnerFarmRefused(true, false, qg::kVeryTough), "Very Tough, alone: refused");
+    check(!qg::runnerFarmRefused(true, false, 5), "Tough, alone: kept (the runner's farm)");
+    check(!qg::runnerFarmRefused(true, true, 7), "partied: kept");
+    check(!qg::runnerFarmRefused(false, false, 7), "SAFE_SOLO_PICKS off: kept");
+    {
+        qg::DeathBook book;
+        const std::int64_t min = 60 * 1000;
+        check(qg::noteDeath(book, 1, 3001, 0) == 1, "first death");
+        check(qg::noteDeath(book, 1, 3001, 90 * 1000) == 2, "second death 1.5 min later (the Vushili loop)");
+        check(qg::noteDeath(book, 1, 3001, 180 * 1000) == qg::kDeathLimit, "third death in the hour: the guard fires");
+        qg::DeathBook slow;
+        qg::noteDeath(slow, 0, 7, 0);
+        qg::noteDeath(slow, 0, 7, 40 * min);
+        check(qg::noteDeath(slow, 0, 7, 100 * min) == 2, "deaths older than the hour drop out");
+        check(qg::noteDeath(slow, 0, 8, 101 * min) == 1, "another step starts over");
+        check(qg::noteDeath(slow, 1, 8, 102 * min) == 1, "another trip kind starts over");
+    }
+
+    // ---- UNBLOCK_GRANTS ----
+    {
+        const std::int64_t h = 60LL * 60 * 1000;
+        check(!qg::farmGrantDue(false, qg::GateKind::Farm, 3 * h), "grants off: no item");
+        check(!qg::farmGrantDue(true, qg::GateKind::Farm, h), "farm gate 1 h: not yet");
+        check(qg::farmGrantDue(true, qg::GateKind::Farm, 2 * h), "farm gate 2 h with no group: the item");
+        check(!qg::farmGrantDue(true, qg::GateKind::Battlefield, 10 * h), "a battlefield is never granted");
+        check(!qg::farmGrantDue(true, qg::GateKind::Fight, 10 * h), "a fight is not granted");
+        check(qg::kDeathZoneLimit == 2, "no warp into a zone after 2 errand deaths there in the hour");
+    }
+
+    std::cout << gPassed << " passed, " << gFailed << " failed\n";
+    return gFailed == 0 ? 0 : 1;
+}

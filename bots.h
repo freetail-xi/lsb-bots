@@ -1560,7 +1560,7 @@ inline constexpr uint8 kBstJob = 9;
 // Bots begin as new players. false leaves every path below as the individual keys set it.
 // On, it forces the player way: no creation at the pool level, no catch-up, no skill cap,
 // no granted spells or Corsair rolls, and the player-items, player-jobs, player-bags, subjob-quest,
-// pool-errands, limit-break, job-unlocks-ex, small-purse, and move switches below. It also forces NATURAL_MAGIC,
+// pool-errands, limit-break, job-unlocks-ex, small-purse, quest-trips, quest-groups and move switches below. It also forces NATURAL_MAGIC,
 // ENDGAME_WAKE and CROWD on. The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
 inline auto freshStartOn() -> bool
 {
@@ -1866,6 +1866,15 @@ inline auto pullClockV2On() -> bool
     return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.PULL_CLOCK_V2", false); });
 }
 
+// S415 R53 (default false; read only with PARTY_LOCAL_FIRST on). On: a second wipe of one party in one zone within 60 min
+// marks that zone for the party for 3 h (pullcap::noteRepeatWipe); a party held over a low healer waits for 90% MP before
+// a pull; the link rule counts linkers along the pull's path, whatever way they face. Off: as before.
+inline auto wipeGuardOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.WIPE_GUARD", false); });
+}
+
 // S415 R16 PARTY_LOCAL_FIRST: prune startHeadOut's apart tables and the drop holds / invite origins (once a minute).
 void prunePartyLocal(timer::time_point tick);
 
@@ -1898,6 +1907,30 @@ inline auto moveHopMinutes() -> uint32
 {
     const auto minutes = settingOr<uint32>("bots.MOVE_HOP_MINUTES", 30);
     return minutes == 0 ? 1 : minutes;
+}
+
+// S415 R52 (1) QUEST_TRIPS (default false; FRESH_START forces it on): mission, bag and hourglass walks plan with
+// QUEST_TRIP_MINUTES (default 90) instead of MOVE_HOP_MINUTES, and their wall clock runs per zone leg (bot_quest_group.h).
+inline auto questTripsOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.QUEST_TRIPS", false);
+}
+inline auto questTripMinutes() -> uint32
+{
+    return settingOr<uint32>("bots.QUEST_TRIP_MINUTES", 90);
+}
+// S415 R52 (3) QUEST_GROUPS (default false; FRESH_START forces it on): a nation step too hard solo holds until the bot
+// levels or groups with bots gated on the same step (bot_quest_group.h, bot_mission.cpp questGroupTick).
+inline auto questGroupsOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.QUEST_GROUPS", false);
+}
+// Owner rule (Dec 8) UNBLOCK_GRANTS (default false; FRESH_START forces it on): a stuck errand may be warped or granted
+// what unblocks it, logged "bots: <name> warped to <zone> (unblock: <why>)" / "bots: <name> granted <thing> (unblock: <why>)".
+// S415 R52: an errand road over the cap travels; a farm step gated too hard solo for 2 h gets its item.
+inline auto unblockGrantsOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.UNBLOCK_GRANTS", false);
 }
 
 // How many route searches may start on one think. Sized for about 550 bots, and cut off by the time wall.
@@ -2723,6 +2756,13 @@ struct Bot
     bool                        goalMission{};   // appetite and level say the nation runner may take this tick
     bool                        goalMissionNoted{};
     bool                        goalBagNoted{};
+    // S415 R52 (3) QUEST_GROUPS: a nation step too hard solo (bot_quest_group.h). gateNeed 0: no gate.
+    uint8                       gateNeed{};      // level the step needs alone
+    uint8                       gateKind{};      // questgroup::GateKind
+    uint8                       gateNation{};
+    uint16                      gateFact{ 0xFFFF }; // factIndex of the gated step
+    timer::time_point           gateSince{};
+    timer::time_point           gateLookAt{};    // last group search
     GoalKind                    goalKind{ GoalKind::None };
     uint8                       goalJob{};       // level or unlock job the current goal names
     uint8                       goalAt{ 0xFF };  // index in goals. 0xFF when there is no current goal
@@ -3754,6 +3794,8 @@ auto itemHasPlayerSource(CCharEntity* PChar, uint16 itemId) -> bool;
 // bot_mission.cpp. True while the trip owns this tick. missionFinish claims a mission cutscene before finishEvent.
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 void dropMissionTrip(Bot& bot);   // a real player's party: end the nation or job trip and its walk
+void noteErrandDeath(Bot& bot, CCharEntity* PChar, timer::time_point tick); // S415 R52 (5): homepointing on an errand trip
+auto errandDeathZone(uint32 charId, xi::ZoneId zone, timer::time_point tick) -> bool; // S415 R52: 2+ errand deaths there in the last hour: no warp into it
 void dropHourglassErrand(Bot& bot); // same, for the vial or the hourglass purchase
 void dropBagErrand(Bot& bot);     // same, for the Gobbiebag walk
 auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
@@ -3788,6 +3830,7 @@ struct MissionFarmLook
 {
     bool        capped{};
     std::string tooHard;
+    int         hardLevel{}; // S415 R52: the lowest level among the refused droppers (0: none)
 };
 auto missionFarmSpot(CCharEntity* PChar, uint16 itemId, MissionFarmLook* look = nullptr) -> std::optional<MissionFarmSpot>;
 // The capped leg's check on the mob it is about to focus (the same checks as the pick). Not capped: true.
@@ -4309,6 +4352,11 @@ auto tableStayTier(const CCharEntity* PChar) -> std::optional<StayTier>;
 // S415 R21: the mark is the asking party's own only (its leader's row, and the marks its own bots carry).
 // S415 R22: a carried mark counts only when the leader it was set under leads this party or is still a member.
 auto campUnsafeFor(const CCharEntity* PLeader, xi::ZoneId zone, int level, timer::time_point tick) -> std::int64_t;
+// S415 R53 (PARTY_LOCAL_FIRST): ms left on this bot's party's wipe mark for `zone` (its leader, the party average; 0: none),
+// for the wipe return. wipeMarkCampLeft: the same for the leader's own Pull zone, only on a bot-only camp (not a set_camp
+// order, a farm, a mission-trip stop, or a real player's party; 0 otherwise), for the camp drop.
+auto wipeMarkLeft(const CCharEntity* PChar, xi::ZoneId zone, timer::time_point tick) -> std::int64_t;
+auto wipeMarkCampLeft(const CCharEntity* PLeader, timer::time_point tick) -> std::int64_t;
 // S415 R36 (PARTY_LOCAL_FIRST): a partied bot died (killer: the mob that killed it, or null). bot_party_deaths.h.
 void notePartyDeath(const CCharEntity* PChar, const CBattleEntity* PKiller, timer::time_point tick);
 // S415 R36: the mob families this party may not pull or hunt in its zone now (2 deaths to it here in 15 min).

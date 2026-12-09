@@ -38,7 +38,7 @@ xi.settings.bots =
     -- true forces the player way, whatever those keys say: no creation at the pool level,
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
     -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, LIMIT_BREAKS, JOB_UNLOCKS_EX, SMALL_PURSE, MOVE_MISSIONS,
-    -- MOVE_TOUCH, MOVE_WARPS, MOVE_SHIPS, MOVE_SERVICES, MOVE_FREE, MOVE_PARTY, ENDGAME_WAKE and CROWD treated as on.
+    -- MOVE_TOUCH, MOVE_WARPS, MOVE_SHIPS, MOVE_SERVICES, MOVE_FREE, MOVE_PARTY, QUEST_TRIPS, QUEST_GROUPS, UNBLOCK_GRANTS, ENDGAME_WAKE and CROWD treated as on.
     -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
     -- NATURAL_MAGIC is forced on. The character wipe is fresh-start-reset.sql, run by hand
     -- with the map stopped. Citizens (the CITIZENS lowest char ids) are not in that wipe.
@@ -124,6 +124,13 @@ xi.settings.bots =
     -- killed it is marked there. A spot left this way is not camped again for 30 minutes. A real player's party is
     -- told, never moved. false keeps the escapes as before.
     PULL_CLOCK_V2         = false,
+    -- S415 R53. Needs PARTY_LOCAL_FIRST. A second wipe of one party in one zone within 60 minutes keeps that party out
+    -- of that zone for 3 hours (the usual wipe mark is 30 minutes). A party held by the composition cap over a low
+    -- healer (an RDM under 35 or a WHM 12 or under, with a melee tank) waits for its healer at 90% MP before a pull
+    -- (60% before). The link check counts linking monsters along the whole pull (the target to the camp), whichever
+    -- way they face, not only beside the target at that moment. false keeps the 30-minute mark, the 60% floor and the
+    -- old link check.
+    WIPE_GUARD            = false,
     -- A full bot-led party (the leader is a bot) makes one bot leave so a real player in the XP band can join.
     -- The player asks in a tell, or in /say or /party within 30 yalms, or stands within 40 with Seek Party on.
     -- false leaves a full party as it is. The test server turns this on.
@@ -389,6 +396,10 @@ xi.settings.bots =
     MOVE_TIE_SECONDS       = 60, -- Two routes this close, in seconds, are the same trip: take the one that spends less gil
     MOVE_DETOUR_MINUTES    = 2,  -- Extra minutes a registration may add to the current hop
     MOVE_HOP_MINUTES       = 30, -- A mission walk longer than this is not started. 0 is treated as 1
+    QUEST_TRIPS            = false, -- Mission, bag and hourglass walks plan against QUEST_TRIP_MINUTES and their walk clock restarts at each zone line. FRESH_START forces this on. false: MOVE_HOP_MINUTES refuses a longer errand
+    QUEST_TRIP_MINUTES     = 90, -- The errand cap for QUEST_TRIPS. At or under MOVE_HOP_MINUTES changes nothing
+    QUEST_GROUPS           = false, -- A pool bot's nation step too hard solo waits for the level (the goal ladder levels it) or a small group of bots gated on the same step. FRESH_START forces this on
+    UNBLOCK_GRANTS         = false, -- Owner rule: a stuck errand is warped or granted what unblocks it, one greppable line each ('granted <thing> (unblock: ...)' / 'warped to <zone> (unblock: ...)'). R52: an errand over the cap travels; a farm step gated 2 h gets its item. FRESH_START forces this on
     MOVE_PLANS_PER_TICK    = 8,  -- How many route searches may start on one think. 0 is treated as 1
     MOVE_PLAN_MS           = 2,  -- Milliseconds of route search per think. 0 is treated as 1, and it also counts toward PATH_BUDGET_MS when that is set. This is the planner's own ceiling and always applies, reserved slices included
     MOVE_PLAN_MIN_SLICES   = 2,  -- Route search slices per tick (new or continuing, up to 48 zones each) that run even when PATH_BUDGET_MS is spent. MOVE_PLAN_MS and MOVE_PLANS_PER_TICK limit them, and they stop once the tick's path time reaches PATH_BUDGET_MS + MOVE_PLAN_MS, so the worst tick is that total. 0 is the R7 rule in full (also one slice per think). Without them the planner gets only what the bots in a player's zone leave of PATH_BUDGET_MS (about 1 slice per tick at 784 bots and 4 ms). 0: no reserved slices

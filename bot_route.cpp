@@ -28,6 +28,7 @@
 
 #include "bot_route.h"
 #include "bot_path_share.h"
+#include "bot_quest_group.h"
 #include "bot_stall.h"
 
 #include "common/earth_time.h"
@@ -369,6 +370,7 @@ struct Walk
     bool                    backing{};
     std::unique_ptr<Search> search;
     bool                    serviceOver{}; // resume copied this before resetting an over-cap search
+    float                   overSec{};     // S415 R52: the goal's price when the search went over the cap
     Touch                   touch{};
     WarpRun                 warp{};
     RideRun                 ride{};
@@ -1832,7 +1834,8 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     [[maybe_unused]] pathbudget::RouteCharge routeSpent;
     tickprof::Span          routeSpan(tickprof::Part::Route);
     const bool rental = rentalChocobo(PChar);
-    const auto cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
+    // S415 R52 (1) QUEST_TRIPS: a mission, bag or hourglass walk prices its road against QUEST_TRIP_MINUTES.
+    const auto cap    = static_cast<float>(questgroup::tripCapMinutes(questTripsOn(), walk.tripWhat, moveHopMinutes(), questTripMinutes())) * 60.0f;
     const auto tie    = walk.search->warps ? static_cast<float>(moveTieSeconds()) : 0.0f;
     // A citizen trip never prices a dungeon as a road, on either leg and on every replan.
     // A shop trip is the same: King Ranperre's Tomb and Inner Horutoto look short and then stall.
@@ -1940,6 +1943,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             if (search.dist[u] > allow && (search.bestGoal < 0 || search.bestGoalTime > allow))
             {
                 search.overAt = u;
+                walk.overSec  = search.dist[u]; // S415 R52: the price the "over the hop cap" line names
                 const bool service = moveShipsOn() && chainHasService(search, u);
                 if (service)
                 {
@@ -4896,6 +4900,11 @@ auto restOfTrip(Walk& walk, CCharEntity* PChar, Fallback& fb, const std::string_
     if (closedTrip(walk.tripWhat) && !realFollow(walk))
     {
         return failRoute(PChar->id, PChar->getName(), "no path");
+    }
+    // S415 R52 (5): no instant move into a zone that has killed this bot on an errand twice in the last hour.
+    if (questgroup::errandTrip(walk.tripWhat) && errandDeathZone(PChar->id, walk.goal, timer::now()))
+    {
+        return failRoute(PChar->id, PChar->getName(), "no path (died there)");
     }
     fb.rest = true;
     const auto from    = PChar->getZone();
@@ -9381,9 +9390,23 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         {
             // Land route past the cap, and no ship was the crossing. Do not instant-hop a boat.
             // This start zone only. A later plan from a closer zone is not refused.
+            // UNBLOCK_GRANTS (owner rule, Dec 8): an errand road over the cap travels instead of failing, never into a zone
+            // that has killed this bot twice in the last hour.
+            if (unblockGrantsOn() && questgroup::errandTrip(walk.tripWhat) && spotSet(walk.goalAt) && !errandDeathZone(PChar->id, walk.goal, tick))
+            {
+                ShowInfoFmt("bots: {} warped to {} (unblock: {} over the hop cap, {:.0f} min)", PChar->getName(), zoneLabel(walk.goal), walk.tripWhat,
+                            walk.overSec / 60.0f);
+                const auto goalZone = walk.goal;
+                const auto goalSpot = walk.goalAt;
+                dropPaidPlan(walk);
+                return travelHop(walk, PChar, goalZone, goalSpot);
+            }
             noteHopDeny(PChar->id, PChar->getZone(), walk.goal);
             noteOverPair(PChar, walk);
-            return failRoute(PChar->id, PChar->getName(), "over the hop cap");
+            // S415 R52: the pair and the price (the evidence had no goal for the refusals). The prefix is unchanged.
+            const auto capMin = questgroup::tripCapMinutes(questTripsOn(), walk.tripWhat, moveHopMinutes(), questTripMinutes());
+            return failRoute(PChar->id, PChar->getName(),
+                             fmt::format("over the hop cap ({} -> {}, {:.0f} min > {} min)", zoneLabel(PChar->getZone()), zoneLabel(walk.goal), walk.overSec / 60.0f, capMin));
         }
         if (result == PlanResult::Same)
         {
@@ -9517,6 +9540,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         if (PChar->getZone() == hop.to)
         {
             advanceHop(walk, {});
+            // S415 R52 (1) QUEST_TRIPS: an errand's wall clock is per zone leg. The next hop's announce starts it again.
+            if (questgroup::legClock(questTripsOn(), walk.tripWhat))
+            {
+                walk.started = {};
+            }
             continue;
         }
         if (PChar->getZone() != hop.from)
