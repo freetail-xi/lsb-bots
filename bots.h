@@ -60,10 +60,10 @@ class NavMesh;
 class PacketSystem;
 class XiMesh;
 struct Vector3;
-enum class SpellID : uint16;
 namespace xi
 {
 enum class Job : uint8_t;
+enum class Spell : uint16_t; // S415 LSBUP: was the global enum class SpellID : uint16
 }
 
 namespace bots::preywin
@@ -2232,7 +2232,7 @@ enum class OrderKind : uint8
 struct Order
 {
     OrderKind            kind{};
-    std::vector<SpellID> spells;
+    std::vector<xi::Spell> spells;
     std::vector<uint32>  targets; // players to cast on; empty for the speaker's monster
     uint32               speakerId{};
     uint32               subject{}; // Follow and Assist: whom; 0 for the speaker
@@ -2260,7 +2260,7 @@ enum class KeepFor : uint8
 // "Keep Haste on me", "keep Slow on it", "Madrigal for the melee", "use Chaos Roll", "keep Garuda out", until told otherwise.
 struct KeepUp
 {
-    std::vector<SpellID> ladder;    // the spell asked for, then its lower tiers; empty for an ability
+    std::vector<xi::Spell> ladder;    // the spell asked for, then its lower tiers; empty for an ability
     uint16               ability{}; // a job ability instead: a Corsair roll
     KeepFor              who{};
     uint32               memberId{};
@@ -2296,7 +2296,7 @@ struct Directives
 struct NukeWatch
 {
     EntityId          target;
-    SpellID           spell{};
+    xi::Spell           spell{};
     int64             before{};   // the bot's enmity on the target when it cast
     int64             beforeVE{}; // the volatile part, which decays while the spell is cast
     int64             estimate{}; // what the spell's base and multiplier said it would add, unscaled
@@ -2910,7 +2910,7 @@ struct Bot
     std::map<uint64, timer::time_point> attempts; // per action and target, the earliest retry
     std::optional<NukeWatch>    nukeWatch;       // the last nuke, until the enmity it added is known
     std::deque<float>           nukeRatios;      // enmity added over estimated, for the last few nukes
-    SpellID                     songWalk{};      // the song a bard is walking over to sing, and since when
+    xi::Spell                     songWalk{};      // the song a bard is walking over to sing, and since when
     timer::time_point           songWalkSince{};
     timer::time_point           songWalkUntil{}; // while walking to sing, it isn't held at casting distance
     Directives                  directives;      // what the party told it to keep doing or stop doing
@@ -3850,7 +3850,7 @@ auto routeDebug(uint32 charId) -> std::string; // !bot: the walk, a crystal deto
 auto preyDebug(uint32 charId) -> std::string;  // !bot: the prey being closed on, or the last one given up
 void notePathResult(uint32 charId, std::string_view what);
 void clearPathResult(uint32 charId); // dropRoute: the query text only. A give-up keeps its reason.
-void castSpell(Bot& bot, PacketSystem& packets, SpellID spellId, const CBaseEntity* PTarget);
+void castSpell(Bot& bot, PacketSystem& packets, xi::Spell spellId, const CBaseEntity* PTarget);
 void useAbility(Bot& bot, PacketSystem& packets, uint16 abilityId, const CBaseEntity* PTarget);
 void weaponSkill(Bot& bot, PacketSystem& packets, uint16 skillId, const CBaseEntity* PTarget);
 void rangedAttack(Bot& bot, PacketSystem& packets, const CBaseEntity* PTarget);
@@ -4216,14 +4216,14 @@ auto asleep(const CBattleEntity* PEntity) -> bool;
 auto addNeedsSleep(CCharEntity* PChar, CBattleEntity* PTarget) -> bool;
 auto conceal(Bot& bot, PacketSystem& packets, const CCharEntity* PGuide, timer::time_point tick) -> bool;
 auto familyName(const std::string& name) -> std::string; // "Cure III" or "cure_iii" -> "cure"
-auto canKeepUp(SpellID id) -> bool;                       // its effect can be seen, so it can be kept on someone
-auto songDoes(SpellID id) -> const char*;                 // "accuracy" for a Madrigal; null for anything but a party song
+auto canKeepUp(xi::Spell id) -> bool;                       // its effect can be seen, so it can be kept on someone
+auto songDoes(xi::Spell id) -> const char*;                 // "accuracy" for a Madrigal; null for anything but a party song
 auto rollDoes(uint16 abilityId) -> const char*;           // "attack" for Chaos Roll; null for anything but a roll
 auto songsHeldBy(CCharEntity* PChar) -> int;
 auto directivesOf(Bot& bot) -> Directives&;               // its instructions, cleared when its party has changed
 auto describeDirectives(const Bot& bot) -> std::string;   // for the brain's roster and the bot's own chat
 auto restraintFor(const std::string& word) -> uint16;   // the flag for "nukes", "weapon skills" and so on; 0 for anything else
-auto songLadder(const std::string& words) -> std::vector<SpellID>; // "madrigal" or "accuracy song": that song's tiers, best first
+auto songLadder(const std::string& words) -> std::vector<xi::Spell>; // "madrigal" or "accuracy song": that song's tiers, best first
 void setMainTank(uint32 partyId, uint32 memberId);
 auto chosenTank(uint32 partyId) -> uint32;
 

@@ -2994,7 +2994,7 @@ auto partyCanRaise(CCharEntity* PChar) -> bool
                                                            [&](CBattleEntity* PMember)
                                                            {
                                                                return PMember != PChar && !PMember->isDead() &&
-                                                                      (spell::CanUseSpell(PMember, SpellID::Raise) || spell::CanUseSpell(PMember, SpellID::Raise_II));
+                                                                      (spell::CanUseSpell(PMember, xi::Spell::Raise) || spell::CanUseSpell(PMember, xi::Spell::RaiseIi));
                                                            });
 }
 
@@ -3879,16 +3879,16 @@ void keepRange(CCharEntity* PChar, CBattleEntity* PTarget, const float range, co
 // MP for a cure this job will actually cast. BLU heals with blue magic, not Cure.
 auto canPayHeal(CCharEntity* PChar) -> bool
 {
-    const auto pays = [&](const SpellID id)
+    const auto pays = [&](const xi::Spell id)
     {
         const auto* PSpell = spell::GetSpell(id);
         return PSpell != nullptr && spell::CanUseSpell(PChar, id) && PChar->health.mp >= PSpell->getMPCost();
     };
     if (PChar->GetMJob() == xi::Job::BLU)
     {
-        return pays(SpellID::Magic_Fruit) || pays(SpellID::Wild_Carrot);
+        return pays(xi::Spell::MagicFruit) || pays(xi::Spell::WildCarrot);
     }
-    return pays(SpellID::Cure);
+    return pays(xi::Spell::Cure);
 }
 
 // No WHM, RDM, SCH, or GEO/WHM: the highest BLU is the healer the spec names. A player or bot ahead of a trust, then level.
@@ -3953,7 +3953,7 @@ auto healWake(CCharEntity* PChar) -> CBattleEntity*
 
     const auto canRaise = [&]()
     {
-        for (const auto id : { SpellID::Raise, SpellID::Raise_II })
+        for (const auto id : { xi::Spell::Raise, xi::Spell::RaiseIi })
         {
             const auto* PSpell = spell::GetSpell(id);
             if (PSpell != nullptr && spell::CanUseSpell(PChar, id) && PChar->health.mp >= PSpell->getMPCost())
@@ -11034,7 +11034,8 @@ auto mobTeaches(const CMobEntity* PMob, const uint16 skill, const uint16 family)
         return false;
     }
     const auto& skills = battleutils::GetMobSkillList(list);
-    return std::ranges::find(skills, skill) != skills.end();
+    // S415 LSBUP: list entries are xi::MobSkill now (LSB 1e45517d15); the cast also compiles on the old uint16 list.
+    return std::ranges::any_of(skills, [skill](const auto id) { return static_cast<uint16>(id) == skill; });
 }
 
 // The plan spells, and the mob skill each one is learned from. Empty until the spell table is loaded.
@@ -11046,13 +11047,13 @@ auto bluePlanSkills() -> const std::unordered_map<uint16, uint16>&
     {
         return skillToSpell;
     }
-    if (spell::GetSpell(SpellID::Pollen) == nullptr)
+    if (spell::GetSpell(xi::Spell::Pollen) == nullptr)
     {
         return skillToSpell;
     }
     for (const auto& row : kBluePlan)
     {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(row.spell));
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(row.spell));
         auto* PBlue  = dynamic_cast<CBlueSpell*>(PSpell);
         if (PBlue == nullptr || PBlue->getMonsterSkillId() == 0)
         {
@@ -11110,7 +11111,7 @@ auto blueIndex() -> const BlueIndex&
                          const auto& skills = battleutils::GetMobSkillList(list);
                          for (const auto skill : skills)
                          {
-                             const auto spell = wanted.find(skill);
+                             const auto spell = wanted.find(static_cast<uint16>(skill)); // S415 LSBUP: xi::MobSkill
                              if (spell == wanted.end())
                              {
                                  continue;
@@ -11136,7 +11137,7 @@ auto blueIndex() -> const BlueIndex&
                              }
                              BlueDen den;
                              den.spell      = spell->second;
-                             den.skill      = skill;
+                             den.skill      = static_cast<uint16>(skill); // S415 LSBUP: xi::MobSkill
                              den.family     = PMob->m_Family;
                              den.zone       = zoneId;
                              den.minLevel   = PMob->m_minLevel;
@@ -11157,14 +11158,14 @@ auto blueSpellIds() -> const std::vector<uint16>&
 {
     static std::vector<uint16> ids;
     static bool                ready = false;
-    if (ready || spell::GetSpell(SpellID::Pollen) == nullptr)
+    if (ready || spell::GetSpell(xi::Spell::Pollen) == nullptr)
     {
         return ids;
     }
     for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
     {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
-        if (PSpell != nullptr && PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(id));
+        if (PSpell != nullptr && PSpell->getSpellGroup() == xi::SpellGroup::Blue)
         {
             ids.push_back(id);
         }
@@ -11356,7 +11357,7 @@ auto blueChoose(CCharEntity* PChar, const camps::Camp* partyCamp) -> std::option
             {
                 continue;
             }
-            auto* PBlue = dynamic_cast<CBlueSpell*>(spell::GetSpell(static_cast<SpellID>(row.spell)));
+            auto* PBlue = dynamic_cast<CBlueSpell*>(spell::GetSpell(static_cast<xi::Spell>(row.spell)));
             if (!blueCanLearn(PChar, PBlue))
             {
                 continue;
@@ -11396,7 +11397,7 @@ void blueLogWant(Bot& bot, CCharEntity* PChar, const BlueDen& den)
     {
         return;
     }
-    auto* PSpell = spell::GetSpell(static_cast<SpellID>(den.spell));
+    auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(den.spell));
     if (PSpell == nullptr)
     {
         return;
@@ -11420,7 +11421,7 @@ void noteBlue(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         const auto& ids = blueSpellIds();
         if (!bot.blueSeeded)
         {
-            if (!ids.empty() || spell::GetSpell(SpellID::Pollen) != nullptr)
+            if (!ids.empty() || spell::GetSpell(xi::Spell::Pollen) != nullptr)
             {
                 for (const auto id : ids)
                 {
@@ -11446,7 +11447,7 @@ void noteBlue(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
                 }
                 blueBitSet(bot, id);
                 bot.blueDirty = true;
-                if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(id)); PSpell != nullptr)
+                if (auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(id)); PSpell != nullptr)
                 {
                     ShowInfoFmt("bots: {} learns blue {}", bot.name, prettyName(PSpell->getName()));
                 }
@@ -11623,7 +11624,7 @@ auto startBlue(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bo
     {
         return false;
     }
-    auto* PSpell = spell::GetSpell(static_cast<SpellID>(den->spell));
+    auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(den->spell));
     if (PSpell == nullptr)
     {
         return false;
@@ -17225,7 +17226,7 @@ void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet)
     }
 }
 
-void castSpell(Bot& bot, PacketSystem& packets, const SpellID spellId, const CBaseEntity* PTarget)
+void castSpell(Bot& bot, PacketSystem& packets, const xi::Spell spellId, const CBaseEntity* PTarget)
 {
     sendAction(bot, packets, GP_CLI_COMMAND_ACTION_ACTIONID::CastMagic, PTarget, static_cast<uint32>(spellId));
 }
@@ -18770,13 +18771,13 @@ auto scrollBook() -> const ScrollBook&
     ScrollBook built;
     for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
     {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(id));
         if (PSpell == nullptr)
         {
             continue;
         }
         const auto group = PSpell->getSpellGroup();
-        if (group == SPELLGROUP_NONE || group == SPELLGROUP_TRUST || group == SPELLGROUP_BLUE)
+        if (group == xi::SpellGroup::None || group == xi::SpellGroup::Trust || group == xi::SpellGroup::Blue)
         {
             continue;
         }
@@ -18817,7 +18818,7 @@ auto jobCanCast(CCharEntity* PChar, CSpell* PSpell) -> bool
         return false;
     }
     const auto req = PSpell->getRequirements();
-    if ((req & (SPELLREQ_MERIT | SPELLREQ_ADDENDUM_BLACK | SPELLREQ_ADDENDUM_WHITE | SPELLREQ_TABULA_RASA | SPELLREQ_UNBRIDLED_LEARNING)) != 0)
+    if ((req & (xi::SpellRequirement::Merit | xi::SpellRequirement::AddendumBlack | xi::SpellRequirement::AddendumWhite | xi::SpellRequirement::TabulaRasa | xi::SpellRequirement::UnbridledLearning)) != xi::SpellRequirement::None) // S415 LSBUP: enum class
     {
         return false;
     }
@@ -18834,7 +18835,7 @@ auto jobCanCast(CCharEntity* PChar, CSpell* PSpell) -> bool
     {
         return true;
     }
-    if ((req & SPELLREQ_MAIN_JOB_ONLY) != 0)
+    if ((req & xi::SpellRequirement::MainJobOnly) != xi::SpellRequirement::None) // S415 LSBUP: enum class
     {
         return false;
     }
@@ -18863,16 +18864,16 @@ auto scrollTier(CSpell* PSpell, const xi::Job job) -> uint8
             own = nuke && skill == xi::SkillType::ElementalMagic;
             break;
         case xi::Job::BRD:
-            own = group == SPELLGROUP_SONG;
+            own = group == xi::SpellGroup::Song;
             break;
         case xi::Job::SMN:
-            own = group == SPELLGROUP_SUMMONING;
+            own = group == xi::SpellGroup::Summoning;
             break;
         case xi::Job::GEO:
-            own = group == SPELLGROUP_GEOMANCY;
+            own = group == xi::SpellGroup::Geomancy;
             break;
         case xi::Job::NIN:
-            own = group == SPELLGROUP_NINJUTSU;
+            own = group == xi::SpellGroup::Ninjutsu;
             break;
         case xi::Job::PLD:
         case xi::Job::RUN:
@@ -19122,7 +19123,7 @@ auto considerScrolls(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
     std::vector<Pick> picks;
     for (const auto& row : book.rows)
     {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(row.spell));
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(row.spell));
         if (PSpell == nullptr || charutils::hasSpell(PChar, row.spell) || !jobCanCast(PChar, PSpell))
         {
             continue;
@@ -19209,7 +19210,7 @@ auto considerScrolls(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
             }
             continue;
         }
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(cand.spell));
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(cand.spell));
         if (PSpell == nullptr)
         {
             continue;
@@ -19237,7 +19238,7 @@ auto considerScrolls(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
     }
     if (haveSave)
     {
-        if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(save.spell)); PSpell != nullptr)
+        if (auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(save.spell)); PSpell != nullptr)
         {
             noteScroll(bot, PSpell, save.zone, tick);
         }
@@ -19265,7 +19266,7 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         if (charutils::hasSpell(PChar, bot.learnSpell))
         {
-            if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(bot.learnSpell)); PSpell != nullptr)
+            if (auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(bot.learnSpell)); PSpell != nullptr)
             {
                 ShowInfoFmt("bots: {} learns {}", bot.name, prettyName(PSpell->getName()));
             }
@@ -19360,7 +19361,7 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         {
             continue;
         }
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(found->second));
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(found->second));
         if (PSpell == nullptr || charutils::hasSpell(PChar, found->second) || !jobCanCast(PChar, PSpell))
         {
             continue;
@@ -19566,7 +19567,7 @@ auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
 
     constexpr uint16 kShihei = 1179;
     const bool       ninja   = PChar->GetMJob() == xi::Job::NIN || PChar->GetSJob() == xi::Job::NIN;
-    if (ninja && charutils::hasSpell(PChar, static_cast<uint16>(SpellID::Utsusemi_Ichi)) && charutils::getItemCount(PChar, kShihei) < 10)
+    if (ninja && charutils::hasSpell(PChar, static_cast<uint16>(xi::Spell::UtsusemiIchi)) && charutils::getItemCount(PChar, kShihei) < 10)
     {
         const auto took = takeItem(bot, packets, PChar, kShihei, stackQty(kShihei), false, tick, 0);
         if (took == Take::Started)

@@ -224,7 +224,7 @@ auto attackLine(const std::string& raw, const std::vector<std::string>* names) -
 struct Request
 {
     OrderKind            kind{};
-    std::vector<SpellID> spells;
+    std::vector<xi::Spell> spells;
     bool                 onMonster{};
     const char*          what{};
     bool                 needsName{}; // Attack: the kill parser's vocative. Pull: a name has to be in the line.
@@ -269,65 +269,65 @@ auto parse(const std::string& text, const std::vector<std::string>* names = null
     }
     if (saysAny(t, { "raise", "raise me", "rr" }))
     {
-        return Request{ OrderKind::Cast, { SpellID::Raise_II, SpellID::Raise }, false, "cast Raise" };
+        return Request{ OrderKind::Cast, { xi::Spell::RaiseIi, xi::Spell::Raise }, false, "cast Raise" };
     }
     if (saysAny(t, { "cure", "cures", "heal me", "heals", "need heals", "curing" }))
     {
-        return Request{ OrderKind::Cast, { SpellID::Cure_IV, SpellID::Cure_III, SpellID::Cure_II, SpellID::Cure }, false, "cast Cure" };
+        return Request{ OrderKind::Cast, { xi::Spell::CureIv, xi::Spell::CureIii, xi::Spell::CureIi, xi::Spell::Cure }, false, "cast Cure" };
     }
     if (saysAny(t, { "protect", "pro", "protectra" }))
     {
-        return Request{ OrderKind::Cast, { SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect }, false, "cast Protect" };
+        return Request{ OrderKind::Cast, { xi::Spell::ProtectIii, xi::Spell::ProtectIi, xi::Spell::Protect }, false, "cast Protect" };
     }
     if (saysAny(t, { "shell", "shellra" }))
     {
-        return Request{ OrderKind::Cast, { SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell }, false, "cast Shell" };
+        return Request{ OrderKind::Cast, { xi::Spell::ShellIii, xi::Spell::ShellIi, xi::Spell::Shell }, false, "cast Shell" };
     }
     if (says(t, "haste"))
     {
-        return Request{ OrderKind::Cast, { SpellID::Haste }, false, "cast Haste" };
+        return Request{ OrderKind::Cast, { xi::Spell::Haste }, false, "cast Haste" };
     }
     if (says(t, "refresh"))
     {
-        return Request{ OrderKind::Cast, { SpellID::Refresh }, false, "cast Refresh" };
+        return Request{ OrderKind::Cast, { xi::Spell::Refresh }, false, "cast Refresh" };
     }
     if (says(t, "regen"))
     {
-        return Request{ OrderKind::Cast, { SpellID::Regen }, false, "cast Regen" };
+        return Request{ OrderKind::Cast, { xi::Spell::Regen }, false, "cast Regen" };
     }
     if (says(t, "dia"))
     {
-        return Request{ OrderKind::Cast, { SpellID::Dia_II, SpellID::Dia }, true, "cast Dia on the monster" };
+        return Request{ OrderKind::Cast, { xi::Spell::DiaIi, xi::Spell::Dia }, true, "cast Dia on the monster" };
     }
     if (says(t, "slow"))
     {
-        return Request{ OrderKind::Cast, { SpellID::Slow }, true, "cast Slow on the monster" };
+        return Request{ OrderKind::Cast, { xi::Spell::Slow }, true, "cast Slow on the monster" };
     }
     if (saysAny(t, { "paralyze", "para" }))
     {
-        return Request{ OrderKind::Cast, { SpellID::Paralyze }, true, "cast Paralyze on the monster" };
+        return Request{ OrderKind::Cast, { xi::Spell::Paralyze }, true, "cast Paralyze on the monster" };
     }
     if (says(t, "silence"))
     {
-        return Request{ OrderKind::Cast, { SpellID::Silence }, true, "cast Silence on the monster" };
+        return Request{ OrderKind::Cast, { xi::Spell::Silence }, true, "cast Silence on the monster" };
     }
     if (says(t, "bind"))
     {
-        return Request{ OrderKind::Cast, { SpellID::Bind }, true, "cast Bind on the monster" };
+        return Request{ OrderKind::Cast, { xi::Spell::Bind }, true, "cast Bind on the monster" };
     }
     if (says(t, "sleep"))
     {
-        return Request{ OrderKind::Cast, { SpellID::Sleep }, true, "cast Sleep on the monster" };
+        return Request{ OrderKind::Cast, { xi::Spell::Sleep }, true, "cast Sleep on the monster" };
     }
     if (saysAny(t, { "blind", "blindness" }))
     {
-        return Request{ OrderKind::Cast, { SpellID::Blind }, true, "cast Blind on the monster" };
+        return Request{ OrderKind::Cast, { xi::Spell::Blind }, true, "cast Blind on the monster" };
     }
     if (saysAny(t, { "nuke", "nuke it", "burn it" }))
     {
         return Request{ OrderKind::Cast,
-                        { SpellID::Thunder_II, SpellID::Blizzard_II, SpellID::Fire_II, SpellID::Aero_II, SpellID::Stone_II, SpellID::Water_II,
-                          SpellID::Thunder, SpellID::Blizzard, SpellID::Fire, SpellID::Aero, SpellID::Stone, SpellID::Water },
+                        { xi::Spell::ThunderIi, xi::Spell::BlizzardIi, xi::Spell::FireIi, xi::Spell::AeroIi, xi::Spell::StoneIi, xi::Spell::WaterIi,
+                          xi::Spell::Thunder, xi::Spell::Blizzard, xi::Spell::Fire, xi::Spell::Aero, xi::Spell::Stone, xi::Spell::Water },
                         true, "nuke the monster" };
     }
     if (says(t, "assist"))
@@ -389,10 +389,10 @@ auto parse(const std::string& text, const std::vector<std::string>* names = null
     return std::nullopt;
 }
 
-auto canCastAny(CCharEntity* PChar, const std::vector<SpellID>& spells) -> bool
+auto canCastAny(CCharEntity* PChar, const std::vector<xi::Spell>& spells) -> bool
 {
     return std::ranges::any_of(spells,
-                               [&](const SpellID id)
+                               [&](const xi::Spell id)
                                {
                                    return spell::CanUseSpell(PChar, id);
                                });
@@ -400,7 +400,7 @@ auto canCastAny(CCharEntity* PChar, const std::vector<SpellID>& spells) -> bool
 
 auto canProvoke(CCharEntity* PChar) -> bool
 {
-    return charutils::hasAbility(PChar, ABILITY_PROVOKE) || spell::CanUseSpell(PChar, SpellID::Flash);
+    return charutils::hasAbility(PChar, ABILITY_PROVOKE) || spell::CanUseSpell(PChar, xi::Spell::Flash);
 }
 
 constexpr uint8 kNever      = 255;
@@ -422,7 +422,7 @@ auto learnLevel(const Job job, const Request& request) -> uint8
     {
         auto* PProvoke = ability::GetAbility(ABILITY_PROVOKE);
         uint8 level    = PProvoke && PProvoke->getJob() == job ? PProvoke->getLevel() : kNever;
-        if (auto* PFlash = spell::GetSpell(SpellID::Flash); PFlash && PFlash->getJob(job) != 255)
+        if (auto* PFlash = spell::GetSpell(xi::Spell::Flash); PFlash && PFlash->getJob(job) != 255)
         {
             level = std::min(level, PFlash->getJob(job));
         }

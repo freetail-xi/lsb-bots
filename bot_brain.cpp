@@ -532,44 +532,44 @@ auto jobName(const Job job) -> const char*
 
 // Spells a party might ask a bot for, listed for each bot that knows them. Nukes go in as the top tier per element.
 constexpr std::array kAskable = {
-    SpellID::Cure,         SpellID::Cure_II,      SpellID::Cure_III,      SpellID::Cure_IV,     SpellID::Curaga,       SpellID::Curaga_II,
-    SpellID::Raise,        SpellID::Raise_II,     SpellID::Reraise,       SpellID::Poisona,     SpellID::Paralyna,     SpellID::Blindna,
-    SpellID::Silena,       SpellID::Stona,        SpellID::Viruna,        SpellID::Cursna,      SpellID::Erase,        SpellID::Protect,
-    SpellID::Protect_II,   SpellID::Protect_III,  SpellID::Shell,         SpellID::Shell_II,    SpellID::Shell_III,    SpellID::Protectra,
-    SpellID::Shellra,      SpellID::Haste,        SpellID::Refresh,       SpellID::Regen,       SpellID::Regen_II,     SpellID::Blink,
-    SpellID::Stoneskin,    SpellID::Aquaveil,     SpellID::Phalanx,       SpellID::Sneak,       SpellID::Invisible,    SpellID::Deodorize,
-    SpellID::Dia,          SpellID::Dia_II,       SpellID::Dia_III,       SpellID::Bio,         SpellID::Bio_II,       SpellID::Slow,
-    SpellID::Slow_II,      SpellID::Paralyze,     SpellID::Paralyze_II,   SpellID::Silence,     SpellID::Blind,        SpellID::Blind_II,
-    SpellID::Bind,         SpellID::Gravity,      SpellID::Sleep,         SpellID::Sleep_II,    SpellID::Sleepga,      SpellID::Dispel,
-    SpellID::Foe_Lullaby,  SpellID::Horde_Lullaby, SpellID::Battlefield_Elegy, SpellID::Carnage_Elegy, SpellID::Utsusemi_Ichi, SpellID::Utsusemi_Ni,
+    xi::Spell::Cure,         xi::Spell::CureIi,      xi::Spell::CureIii,      xi::Spell::CureIv,     xi::Spell::Curaga,       xi::Spell::CuragaIi,
+    xi::Spell::Raise,        xi::Spell::RaiseIi,     xi::Spell::Reraise,       xi::Spell::Poisona,     xi::Spell::Paralyna,     xi::Spell::Blindna,
+    xi::Spell::Silena,       xi::Spell::Stona,        xi::Spell::Viruna,        xi::Spell::Cursna,      xi::Spell::Erase,        xi::Spell::Protect,
+    xi::Spell::ProtectIi,   xi::Spell::ProtectIii,  xi::Spell::Shell,         xi::Spell::ShellIi,    xi::Spell::ShellIii,    xi::Spell::Protectra,
+    xi::Spell::Shellra,      xi::Spell::Haste,        xi::Spell::Refresh,       xi::Spell::Regen,       xi::Spell::RegenIi,     xi::Spell::Blink,
+    xi::Spell::Stoneskin,    xi::Spell::Aquaveil,     xi::Spell::Phalanx,       xi::Spell::Sneak,       xi::Spell::Invisible,    xi::Spell::Deodorize,
+    xi::Spell::Dia,          xi::Spell::DiaIi,       xi::Spell::DiaIii,       xi::Spell::Bio,         xi::Spell::BioIi,       xi::Spell::Slow,
+    xi::Spell::SlowIi,      xi::Spell::Paralyze,     xi::Spell::ParalyzeIi,   xi::Spell::Silence,     xi::Spell::Blind,        xi::Spell::BlindIi,
+    xi::Spell::Bind,         xi::Spell::Gravity,      xi::Spell::Sleep,         xi::Spell::SleepIi,    xi::Spell::Sleepga,      xi::Spell::Dispel,
+    xi::Spell::FoeLullaby,  xi::Spell::HordeLullaby, xi::Spell::BattlefieldElegy, xi::Spell::CarnageElegy, xi::Spell::UtsusemiIchi, xi::Spell::UtsusemiNi,
 };
 
-constexpr std::array<std::array<SpellID, 3>, 6> kNukeFamilies = { {
-    { SpellID::Stone_III, SpellID::Stone_II, SpellID::Stone },
-    { SpellID::Water_III, SpellID::Water_II, SpellID::Water },
-    { SpellID::Aero_III, SpellID::Aero_II, SpellID::Aero },
-    { SpellID::Fire_III, SpellID::Fire_II, SpellID::Fire },
-    { SpellID::Blizzard_III, SpellID::Blizzard_II, SpellID::Blizzard },
-    { SpellID::Thunder_III, SpellID::Thunder_II, SpellID::Thunder },
+constexpr std::array<std::array<xi::Spell, 3>, 6> kNukeFamilies = { {
+    { xi::Spell::StoneIii, xi::Spell::StoneIi, xi::Spell::Stone },
+    { xi::Spell::WaterIii, xi::Spell::WaterIi, xi::Spell::Water },
+    { xi::Spell::AeroIii, xi::Spell::AeroIi, xi::Spell::Aero },
+    { xi::Spell::FireIii, xi::Spell::FireIi, xi::Spell::Fire },
+    { xi::Spell::BlizzardIii, xi::Spell::BlizzardIi, xi::Spell::Blizzard },
+    { xi::Spell::ThunderIii, xi::Spell::ThunderIi, xi::Spell::Thunder },
 } };
 
-auto spellName(const SpellID id) -> std::string
+auto spellName(const xi::Spell id) -> std::string
 {
     auto* PSpell = spell::GetSpell(id);
     return PSpell != nullptr ? prettyName(PSpell->getName()) : std::string{};
 }
 
 // "Cure II", "cure_ii", "cure 2" and the like, to a spell id.
-auto findSpell(const std::string& name) -> std::optional<SpellID>
+auto findSpell(const std::string& name) -> std::optional<xi::Spell>
 {
     static const auto byName = []
     {
-        std::map<std::string, SpellID> names;
+        std::map<std::string, xi::Spell> names;
         for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
         {
-            if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(id)); PSpell != nullptr && PSpell->getSpellGroup() != SPELLGROUP_TRUST)
+            if (auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(id)); PSpell != nullptr && PSpell->getSpellGroup() != xi::SpellGroup::Trust)
             {
-                names.try_emplace(lowered(PSpell->getName()), static_cast<SpellID>(id));
+                names.try_emplace(lowered(PSpell->getName()), static_cast<xi::Spell>(id));
             }
         }
         return names;
@@ -599,7 +599,7 @@ auto findSpell(const std::string& name) -> std::optional<SpellID>
 }
 
 // The asked-for spell and the lower tiers of it, best first: "Cure III" -> Cure III, Cure II, Cure.
-auto ladderOf(const SpellID id) -> std::vector<SpellID>
+auto ladderOf(const xi::Spell id) -> std::vector<xi::Spell>
 {
     auto* PSpell = spell::GetSpell(id);
     if (PSpell == nullptr)
@@ -619,7 +619,7 @@ auto ladderOf(const SpellID id) -> std::vector<SpellID>
         }
     }
 
-    std::vector<SpellID> ladder;
+    std::vector<xi::Spell> ladder;
     bool                 reached = false;
     for (const auto tier : tiers)
     {
@@ -630,17 +630,17 @@ auto ladderOf(const SpellID id) -> std::vector<SpellID>
             ladder.push_back(*next);
         }
     }
-    return ladder.empty() ? std::vector<SpellID>{ id } : ladder;
+    return ladder.empty() ? std::vector<xi::Spell>{ id } : ladder;
 }
 
-auto canCast(CCharEntity* PChar, const std::vector<SpellID>& ladder) -> bool
+auto canCast(CCharEntity* PChar, const std::vector<xi::Spell>& ladder) -> bool
 {
-    return std::ranges::any_of(ladder, [&](const SpellID id) { return spell::CanUseSpell(PChar, id); });
+    return std::ranges::any_of(ladder, [&](const xi::Spell id) { return spell::CanUseSpell(PChar, id); });
 }
 
 auto canProvoke(CCharEntity* PChar) -> bool
 {
-    return charutils::hasAbility(PChar, ABILITY_PROVOKE) || spell::CanUseSpell(PChar, SpellID::Flash);
+    return charutils::hasAbility(PChar, ABILITY_PROVOKE) || spell::CanUseSpell(PChar, xi::Spell::Flash);
 }
 
 // Healers first for help, red mages first for enfeebles, tanks first for hate.
@@ -724,7 +724,7 @@ auto roster(CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::string
             }
             for (const auto& family : kNukeFamilies)
             {
-                if (const auto best = std::ranges::find_if(family, [&](const SpellID id) { return spell::CanUseSpell(PChar, id); }); best != family.end())
+                if (const auto best = std::ranges::find_if(family, [&](const xi::Spell id) { return spell::CanUseSpell(PChar, id); }); best != family.end())
                 {
                     spells.push_back(spellName(*best));
                 }
@@ -739,7 +739,7 @@ auto roster(CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::string
             for (const auto* kind : { "march", "minuet", "madrigal", "ballad", "paeon", "minne", "mambo", "prelude" })
             {
                 const auto ladder = songLadder(kind);
-                if (const auto best = std::ranges::find_if(ladder, [&](const SpellID id) { return spell::CanUseSpell(PChar, id); }); best != ladder.end())
+                if (const auto best = std::ranges::find_if(ladder, [&](const xi::Spell id) { return spell::CanUseSpell(PChar, id); }); best != ladder.end())
                 {
                     songs.push_back(fmt::format("{} ({})", spellName(*best), songDoes(*best)));
                 }
@@ -763,8 +763,8 @@ auto roster(CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::string
             }
 
             std::vector<std::string> avatars;
-            for (const auto id : { SpellID::Carbuncle, SpellID::Fenrir, SpellID::Ifrit, SpellID::Titan, SpellID::Leviathan, SpellID::Garuda, SpellID::Shiva,
-                                   SpellID::Ramuh, SpellID::Diabolos })
+            for (const auto id : { xi::Spell::Carbuncle, xi::Spell::Fenrir, xi::Spell::Ifrit, xi::Spell::Titan, xi::Spell::Leviathan, xi::Spell::Garuda, xi::Spell::Shiva,
+                                   xi::Spell::Ramuh, xi::Spell::Diabolos })
             {
                 if (spell::CanUseSpell(PChar, id))
                 {
@@ -897,7 +897,7 @@ auto doing(const std::string& what) -> std::string
 }
 
 // Why nobody, or this bot, can cast it, in facts the model can repeat.
-auto cantCast(CCharEntity* PChar, const SpellID id) -> std::string
+auto cantCast(CCharEntity* PChar, const xi::Spell id) -> std::string
 {
     auto*       PSpell = spell::GetSpell(id);
     const auto  name   = spellName(id);
@@ -936,7 +936,7 @@ auto findAbility(const std::string& name) -> std::optional<uint16>
 // What the model named: spells best first (a song's lower tiers included), or an ability.
 struct Wanted
 {
-    std::vector<SpellID> ladder;
+    std::vector<xi::Spell> ladder;
     uint16               ability{};
 };
 
@@ -987,7 +987,7 @@ auto nameFor(CCharEntity* PChar, const Wanted& wanted) -> std::string
     {
         return prettyName(ability::GetAbility(wanted.ability)->getName());
     }
-    const auto known = std::ranges::find_if(wanted.ladder, [&](const SpellID id) { return spell::CanUseSpell(PChar, id); });
+    const auto known = std::ranges::find_if(wanted.ladder, [&](const xi::Spell id) { return spell::CanUseSpell(PChar, id); });
     return spellName(known != wanted.ladder.end() ? *known : wanted.ladder.front());
 }
 
@@ -1001,7 +1001,7 @@ auto keepFor(const Wanted& wanted, const std::string& target, CCharEntity* PSpea
     {
         return { KeepFor::Everyone, 0 };
     }
-    if (PSpell->getSpellGroup() == SPELLGROUP_SUMMONING)
+    if (PSpell->getSpellGroup() == xi::SpellGroup::Summoning)
     {
         return { KeepFor::Self, 0 };
     }
@@ -1077,7 +1077,7 @@ auto sameKind(const KeepUp& keep, const Wanted& wanted) -> bool
     {
         return keep.ability == wanted.ability;
     }
-    const auto kind = [](const SpellID id) { return songDoes(id) != nullptr ? spellName(songLadder(spellName(id)).front()) : familyName(spellName(id)); };
+    const auto kind = [](const xi::Spell id) { return songDoes(id) != nullptr ? spellName(songLadder(spellName(id)).front()) : familyName(spellName(id)); };
     return !keep.ladder.empty() && !wanted.ladder.empty() && kind(keep.ladder.front()) == kind(wanted.ladder.front());
 }
 
@@ -1122,7 +1122,7 @@ auto keepUp(Bot& bot, const Wanted& wanted, const KeepFor who, const uint32 memb
         note += fmt::format("You were just asked to sing {} ({}) for {} and from now on you keep it going.", name, songDoes(wanted.ladder.front()),
                             whomText(who, memberId, bot));
     }
-    else if (who == KeepFor::Self && spell::GetSpell(wanted.ladder.front())->getSpellGroup() == SPELLGROUP_SUMMONING)
+    else if (who == KeepFor::Self && spell::GetSpell(wanted.ladder.front())->getSpellGroup() == xi::SpellGroup::Summoning)
     {
         note += fmt::format("You were just asked to keep {} out and from now on you do, between fights too.", name);
     }
@@ -1341,7 +1341,7 @@ auto plansFor(const std::vector<ToolCall>& calls, const std::string& text, CChar
             }
 
             // Songs, rolls and avatars are always kept up; anything else is when asked to and its effect can be watched.
-            const bool always = wanted->ability != 0 || (PFirst != nullptr && (songDoes(wanted->ladder.front()) != nullptr || PFirst->getSpellGroup() == SPELLGROUP_SUMMONING));
+            const bool always = wanted->ability != 0 || (PFirst != nullptr && (songDoes(wanted->ladder.front()) != nullptr || PFirst->getSpellGroup() == xi::SpellGroup::Summoning));
             if (always || (call.name == "keep_up" && canKeepUp(wanted->ladder.front())))
             {
                 const auto [who, memberId] = keepFor(*wanted, arg("target"), PSpeaker);
@@ -1406,7 +1406,7 @@ auto plansFor(const std::vector<ToolCall>& calls, const std::string& text, CChar
             {
                 const auto* PSpell = keep.ladder.empty() ? nullptr : spell::GetSpell(keep.ladder.front());
                 const bool  song   = PSpell != nullptr && songDoes(keep.ladder.front()) != nullptr;
-                const bool  avatar = PSpell != nullptr && PSpell->getSpellGroup() == SPELLGROUP_SUMMONING;
+                const bool  avatar = PSpell != nullptr && PSpell->getSpellGroup() == xi::SpellGroup::Summoning;
                 return ((flag & kNoSongs) && song) || ((flag & (kNoEnfeebles | kNoSleeps)) && keep.who == KeepFor::Monster) || ((flag & kNoPets) && avatar) ||
                        ((flag & kNoBuffs) && !song && !avatar && keep.who != KeepFor::Monster);
             };

@@ -1555,8 +1555,8 @@ auto keptScroll(CCharEntity* PChar, const CItem* PItem) -> bool
     {
         return false;
     }
-    const auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
-    if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST || PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+    const auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId));
+    if (PSpell == nullptr || PSpell->getSpellGroup() == xi::SpellGroup::Trust || PSpell->getSpellGroup() == xi::SpellGroup::Blue)
     {
         return false;
     }
@@ -2919,9 +2919,9 @@ auto learnsScrolls(const xi::Job job) -> bool
 
 auto castReady(CCharEntity* PChar, const uint16 spellId) -> bool
 {
-    auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
-    if (PChar == nullptr || PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST ||
-        PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+    auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId));
+    if (PChar == nullptr || PSpell == nullptr || PSpell->getSpellGroup() == xi::SpellGroup::Trust ||
+        PSpell->getSpellGroup() == xi::SpellGroup::Blue)
     {
         return false;
     }
@@ -2950,7 +2950,7 @@ auto scrollInBag(Bot& bot, CCharEntity* PChar, const uint16 spellId, const timer
     {
         return false;
     }
-    auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
+    auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId));
     return PSpell != nullptr && jobCanCast(PChar, PSpell);
 }
 
@@ -2968,7 +2968,7 @@ auto willReadScroll(Bot& bot, CCharEntity* PChar, const uint16 spellId, const ti
     {
         return false;
     }
-    auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
+    auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId));
     if (PSpell == nullptr || !jobCanCast(PChar, PSpell))
     {
         return false;
@@ -3007,7 +3007,7 @@ auto coreReadOwed(Bot& bot, CCharEntity* PChar, const uint16 spellId, const time
     {
         return false;
     }
-    auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId));
+    auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId));
     return PSpell != nullptr && jobCanCast(PChar, PSpell);
 }
 
@@ -3102,8 +3102,8 @@ auto firstShopSpell(CCharEntity* PChar) -> uint16
     uint8      firstReq = 255;
     for (uint16 id = 1; id < MAX_SPELL_ID; ++id)
     {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
-        if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST || PSpell->getSpellGroup() == SPELLGROUP_BLUE)
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(id));
+        if (PSpell == nullptr || PSpell->getSpellGroup() == xi::SpellGroup::Trust || PSpell->getSpellGroup() == xi::SpellGroup::Blue)
         {
             continue;
         }
@@ -3727,7 +3727,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     else if (core.spell != 0)
     {
-        auto* PSpell = spell::GetSpell(static_cast<SpellID>(core.spell));
+        auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(core.spell));
         // Under 1000 gil the share does not apply: spend gil above the floor.
         // A fund sell stops on that same figure, so the buy after it may too. At or above 1000, a direct buy keeps the share.
         const bool poorPurse = gilOf(PChar) < kOldReserve;
@@ -4043,7 +4043,7 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
         bot.coreShelfUntil = tick + std::chrono::minutes(1);
         return false;
     }
-    auto*      PSpell    = spell::GetSpell(static_cast<SpellID>(core.spell));
+    auto*      PSpell    = spell::GetSpell(static_cast<xi::Spell>(core.spell));
     const bool poorPurse = gilOf(PChar) < kOldReserve;
     // Same rule as shopSmallPurse: only a fund raised for this scroll lifts the share.
     const bool fundBuy   = bot.coreFundItem == core.item && bot.coreFund != 0 && core.price <= bot.coreFund;
@@ -4112,7 +4112,7 @@ void sayCorePartyErrand(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     }
     if (spellId != 0)
     {
-        if (auto* PSpell = spell::GetSpell(static_cast<SpellID>(spellId)); PSpell != nullptr)
+        if (auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(spellId)); PSpell != nullptr)
         {
             spell = prettyName(PSpell->getName());
         }
