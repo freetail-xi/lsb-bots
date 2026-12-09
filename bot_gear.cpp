@@ -2763,12 +2763,12 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         static const std::set<uint16> kKept = { kEchoDrops, kSilentOil, kPrismPowder, kAutomatonOil, static_cast<uint16>(ITEMID::SHIHEI) };
         // S415 R51: PLAYER_ITEMS buys a gathering tool before the walk; the purge must not delete it.
-        const bool keepTools = playerItemsOn();
+        // R51c: up to triptime::kGatherToolKeep of each (keepsGatherTool); extras may go.
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
             if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isBusy() && PItem->getCharPrice() == 0 &&
                                                          !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) &&
-                                                         !triptime::keepGatherTool(keepTools, PItem->getID()) &&
+                                                         !keepsGatherTool(PChar, PItem) &&
                                                          !tradeKept(PItem->getID()) && !(bstCook(bot) && ownsCraftMaterial(bot, PItem->getID())) && !keptScroll(PChar, PItem) &&
                                                          !bazaarProtects(bot, PChar, PItem) &&
                                                          !auctionProtects(bot, PChar, PItem))
@@ -2825,13 +2825,22 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     }
 
     // S415 R51b: the gathering tool buyGatherTool could not buy (gil short or no vendor), once per 6 hours.
+    // R51c: not while zoning or with a full bag (it waits for a later pass), and freeTool clears and the 6-hour
+    // stamp (by charId) is set only once the tool is in the main inventory, after the script below.
+    uint16 grantTool = 0;
     if (bot.freeTool != 0)
     {
-        if (charutils::getItemCount(PChar, bot.freeTool) == 0)
+        auto*      PInv   = PChar->getStorage(xi::Container::Inventory);
+        const bool zoning = PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+        if (gatherToolsHeld(PChar, bot.freeTool) > 0)
         {
-            script += fmt::format("p:addItem({{ id = {}, quantity = 1, silent = true }})\n", bot.freeTool);
+            bot.freeTool = 0; // one came some other way; no grant, no stamp
         }
-        bot.freeTool = 0;
+        else if (!zoning && PInv != nullptr && PInv->GetFreeSlotsCount() > 0)
+        {
+            grantTool = bot.freeTool;
+            script += fmt::format("p:addItem({{ id = {}, quantity = 1, silent = true }})\n", grantTool);
+        }
     }
 
     // PLAYER_ITEMS: the want list buys these. Off, restock grants them as before.
@@ -2863,6 +2872,11 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         const sol::error err = result;
         ShowErrorFmt("bots: restocking {} failed: {}", bot.name, err.what());
+    }
+    if (grantTool != 0 && gatherToolsHeld(PChar, grantTool) > 0)
+    {
+        bot.freeTool = 0;
+        noteFreeToolGiven(bot.charId, tick);
     }
 }
 

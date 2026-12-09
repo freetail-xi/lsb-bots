@@ -56,9 +56,9 @@ namespace
 
 constexpr float kStandNear = 4.0f;
 constexpr auto  kTradeRest = std::chrono::minutes(10); // same rest gathering takes
-// S415 R51: kTradeTrip moved to bot_trip_time.h. The trip clock (triptime::tradeTripUntil) covers the walk to the
-// guild or the water too: 15 minutes for the work plus a 30-minute walk allowance. 14 of 33 craft trips and 9 of 34
-// fish trips died on the walk.
+// S415 R51: kTradeTrip moved to bot_trip_time.h. 14 of 33 craft trips and 9 of 34 fish trips died on the walk.
+// R51c: the walk gets triptime::tradeWalkUntil (30 min); the first arrival resets the clock to tradeWorkUntil
+// (15 min from there). R51 gave a flat 45 from the start, even with no walk.
 constexpr uint8  kFishFree  = 3;
 constexpr uint32 kBaitStock = 12; // one stack, bought before the trip the way a player does
 constexpr uint32 kBaitLow   = 4;  // leave and restock while a few are left, instead of stopping empty
@@ -2182,7 +2182,7 @@ void settleSupply(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 
 // S415 R51: one line per hour so a log pass can judge the craft weight: rolls that reached a pick, trips that
 // started, and the "needs X" plans by source in that hour. ACTIVITIES or CRAFT_SUPPLY on; off, nothing prints.
-static void craftHourCensus(const timer::time_point tick)
+static void craftHourCensus(const timer::time_point tick, const bool craftSupply)
 {
     static timer::time_point next{};
     if (next == timer::time_point{})
@@ -2196,9 +2196,17 @@ static void craftHourCensus(const timer::time_point tick)
     }
     next            = tick + std::chrono::hours(1);
     const auto& was = gCraftHour.needs;
-    ShowInfoFmt("bots: craft: {} picks, {} started, needs by source: shop {}, craft {}, gather {}, farm {}, ah {}, none {} (last hour)",
-                gCraftHour.picks, gCraftHour.started, gSupply.npc - was.npc, gSupply.craft - was.craft, gSupply.gather - was.gather,
-                gSupply.farm - was.farm, gSupply.ah - was.ah, gSupply.none - was.none);
+    // S415 R51c: the needs come from planSupply, which only CRAFT_SUPPLY runs. Off, they are always 0: left out.
+    if (craftSupply)
+    {
+        ShowInfoFmt("bots: craft: {} picks, {} started, needs by source: shop {}, craft {}, gather {}, farm {}, ah {}, none {} (last hour)",
+                    gCraftHour.picks, gCraftHour.started, gSupply.npc - was.npc, gSupply.craft - was.craft, gSupply.gather - was.gather,
+                    gSupply.farm - was.farm, gSupply.ah - was.ah, gSupply.none - was.none);
+    }
+    else
+    {
+        ShowInfoFmt("bots: craft: {} picks, {} started (last hour; needs need CRAFT_SUPPLY)", gCraftHour.picks, gCraftHour.started);
+    }
     gCraftHour.picks   = 0;
     gCraftHour.started = 0;
     gCraftHour.needs   = gSupply;
@@ -2209,7 +2217,7 @@ void supplyCensus(const timer::time_point tick)
     const bool craftSupply = settingOr<bool>("bots.CRAFT_SUPPLY", false);
     if (craftSupply || settingOr<bool>("bots.ACTIVITIES", false))
     {
-        craftHourCensus(tick);
+        craftHourCensus(tick, craftSupply);
     }
     if (!craftSupply)
     {
@@ -2972,7 +2980,7 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     trip.castLimit = xirand::GetRandomNumber<uint8>(10, 21);
     trip.phase     = kFishWalk;
-    trip.until     = triptime::tradeTripUntil(tick);
+    trip.until     = triptime::tradeWalkUntil(tick); // R51c: tradeWorkUntil on arrival
     if (PChar->getZone() == trip.zone && distance(PChar->loc.p, trip.spot) <= kStandNear)
     {
         trip.phase = kFishPause;
@@ -3062,7 +3070,7 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick, co
     trip.lookAt    = water->lookAt;
     trip.castLimit = xirand::GetRandomNumber<uint8>(10, 21);
     trip.phase     = kFishWalk;
-    trip.until     = triptime::tradeTripUntil(tick);
+    trip.until     = triptime::tradeWalkUntil(tick); // R51c: tradeWorkUntil on arrival
     if (!water->travel && distance(PChar->loc.p, trip.spot) <= kStandNear)
     {
         trip.phase = kFishPause;
@@ -3180,7 +3188,7 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
     }
     if (tick >= bot.fishing->until)
     {
-        stopFishing(bot, packets, tick, triptime::kTradeTripText);
+        stopFishing(bot, packets, tick, triptime::tradeStopText(bot.fishing->arrived));
         return false;
     }
     if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
@@ -3252,6 +3260,12 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
             walkTo(PChar, trip.spot, kStandNear, tick, "fishing");
             trip.phase = kFishWalk;
             return true;
+        }
+        // S415 R51c: the first arrival (or a start at the water) ends the walk allowance: 15 minutes from here.
+        if (!trip.arrived)
+        {
+            trip.arrived = true;
+            trip.until   = triptime::tradeWorkUntil(tick);
         }
         if (trip.guide && playerFishingNear(trip.zone, trip.spot, 5.0f))
         {
@@ -3655,7 +3669,7 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
     CraftTrip   trip;
     trip.craft = picked.craft;
     trip.limit = xirand::GetRandomNumber<uint8>(5, 13);
-    trip.until = triptime::tradeTripUntil(tick);
+    trip.until = triptime::tradeWalkUntil(tick); // R51c: tradeWorkUntil on arrival
     trip.phase = kCraftWalk;
     if (PGuild != nullptr)
     {
@@ -3736,7 +3750,7 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     }
     if (tick >= bot.crafting->until)
     {
-        stopCrafting(bot, tick, triptime::kTradeTripText);
+        stopCrafting(bot, tick, triptime::tradeStopText(bot.crafting->arrived));
         return false;
     }
     if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
@@ -3798,6 +3812,12 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     {
         walkTo(PChar, trip.spot, kStandNear, tick, "a guild", &bot, &packets);
         return true;
+    }
+    // S415 R51c: the first arrival at the stand point ends the walk allowance: 15 minutes from here.
+    if (!trip.arrived)
+    {
+        trip.arrived = true;
+        trip.until   = triptime::tradeWorkUntil(tick);
     }
     PChar->PAI->PathFind->Clear();
     PChar->PAI->PathFind->LookAt(trip.anchor);

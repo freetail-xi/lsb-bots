@@ -1,4 +1,5 @@
 // S415 R51: gather, craft and fish trip clocks, tool before walk, first-rod spend. Not part of the xi_map build.
+// S415 R51c: walk and work clocks, the tool keep cap, the free-tool ledger by charId, the tool-miss kinds.
 // g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/trip_time_test.cc -o /tmp/trip_time_test && /tmp/trip_time_test
 
 #include "bot_trip_time.h"
@@ -40,9 +41,22 @@ int main()
     check(tt::gatherNeedsTool(true, -1), "player items, bag missing (-1): buy first");
     check(!tt::gatherNeedsTool(true, 1), "player items, one tool: walk");
     check(!tt::gatherNeedsTool(false, 0), "player items off: giveTool grants on arrival");
-    check(tt::keepGatherTool(true, 605) && tt::keepGatherTool(true, 1020) && tt::keepGatherTool(true, 1021), "bought tools are kept");
-    check(!tt::keepGatherTool(false, 605), "player items off: purge unchanged");
-    check(!tt::keepGatherTool(true, 17391), "other items not kept by this rule");
+    check(tt::keepGatherTool(true, 605, 1, 1, true) && tt::keepGatherTool(true, 1020, 1, 1, true) && tt::keepGatherTool(true, 1021, 1, 1, true),
+          "bought tools are kept");
+    check(!tt::keepGatherTool(false, 605, 1, 1, true), "player items off: purge unchanged");
+    check(!tt::keepGatherTool(true, 17391, 1, 1, true), "other items not kept by this rule");
+    // R51c: the keep is capped at kGatherToolKeep (2) of each.
+    check(tt::kGatherToolKeep == 2, "keep cap is 2");
+    check(tt::keepGatherTool(true, 605, 2, 2, true), "a stack of 2: kept");
+    check(tt::keepGatherTool(true, 605, 1, 2, false), "1 + 1 in two slots: both kept");
+    check(!tt::keepGatherTool(true, 605, 3, 3, true), "a stack of 3: may go (one slot, over the cap)");
+    check(tt::keepGatherTool(true, 605, 1, 3, true), "1 + 2 in two slots: the first (1) stays");
+    check(!tt::keepGatherTool(true, 605, 2, 3, false), "1 + 2 in two slots: the second may go");
+    check(!tt::keepGatherTool(true, 605, 12, 12, true), "a stack of 12: may go");
+    check(std::string(tt::gatherToolName(605)) == "pickaxe" && std::string(tt::gatherToolName(1020)) == "sickle" &&
+              std::string(tt::gatherToolName(1021)) == "hatchet",
+          "tool names");
+    check(tt::isGatherTool(605) && !tt::isGatherTool(17391), "isGatherTool");
     check(tt::toolSpend(200, 500) == 200, "pickaxe 200, 500 above floor: spend 200");
     check(tt::toolSpend(200, 200) == 200, "exactly covered");
     check(tt::toolSpend(500, 499) == 0, "hatchet 500, 499 above floor: no buy");
@@ -58,10 +72,38 @@ int main()
         check(tt::freeToolDue(t0, t0 + 30h), "a day later: due");
     }
 
+    // 2c (R51c). The ledger is keyed by charId and outlives a Bot (a login rebuilds the Bot, not this).
+    {
+        tt::FreeToolLedger<Clock::time_point> ledger;
+        check(ledger.due(101, t0), "ledger: first tool due");
+        ledger.stamp(101, t0);
+        check(!ledger.due(101, t0 + 1min), "ledger: same char, a minute later (a relog): not due");
+        check(!ledger.due(101, t0 + 5h + 59min), "ledger: same char, 5 h 59 min: not due");
+        check(ledger.due(101, t0 + 6h), "ledger: same char, 6 h: due");
+        check(ledger.due(202, t0 + 1min), "ledger: another char is not limited");
+        ledger.stamp(101, t0 + 7h);
+        check(!ledger.due(101, t0 + 8h), "ledger: a new stamp restarts the 6 h");
+    }
+
+    // 2d (R51c). Tool miss kinds: closed waits, no vendor and gil short go free, refused does not.
+    {
+        using M = tt::ToolMiss;
+        check(tt::toolMissOf(false, false, false) == M::NoVendor, "no shelf at all: no vendor");
+        check(tt::toolMissOf(false, true, false) == M::VendorClosed, "a shelf, closed now: vendor closed");
+        check(tt::toolMissOf(true, true, false) == M::GilShort, "open, gil short");
+        check(tt::toolMissOf(true, true, true) == M::ShopRefused, "open, gil covers, refused");
+        check(tt::toolMissFree(M::NoVendor) && tt::toolMissFree(M::GilShort), "no vendor / gil short: free path");
+        check(!tt::toolMissFree(M::VendorClosed), "vendor closed: wait, no free tool");
+        check(!tt::toolMissFree(M::ShopRefused), "shop refused: no free tool");
+    }
+
     // 3. Craft and fish trips: 15 min of work after a walk of up to 30.
-    check(tt::tradeTripUntil(t0) - t0 == 45min, "trade trip is 15 + 30 min");
-    check(tt::tradeTripUntil(t0) - (t0 + 30min) >= 15min, "a 30-min walk still leaves 15 min at the spot");
-    check(std::string(tt::kTradeTripText) == "45 minutes", "stop reason names the clock");
+    // R51c: the walk gets 30 min; the 15 starts on arrival, so no walk means 15, not 45.
+    check(tt::tradeWalkUntil(t0) - t0 == 30min, "trade walk allowance is 30 min");
+    check(tt::tradeWorkUntil(t0) - t0 == 15min, "start at the spot: 15 min, not 45");
+    check(tt::tradeWorkUntil(t0 + 25min) - t0 == 40min, "a 25-min walk: 15 min from arrival");
+    check(std::string(tt::tradeStopText(true)) == "15 minutes", "stop reason at the spot");
+    check(std::string(tt::tradeStopText(false)) == "30-minute walk", "stop reason on the way");
 
     // 4. First rod: the rod must fit the gil above the floor; bait alone is never the buy.
     {
@@ -90,7 +132,11 @@ int main()
     }
     {
         const auto r = tt::firstRodSpend(false, 71, 48, 1000, 500);
-        check(r.fits && r.atLeast == 500, "a higher existing floor stays");
+        check(r.fits && r.atLeast == 119, "R51c: a rodless trip spends the rod + bait cap, not a higher small-purse floor");
+    }
+    {
+        const auto r = tt::firstRodSpend(false, 71, 48, 90, 300);
+        check(r.fits && r.atLeast == 90, "R51c: small purse, floor 300 > 90 above SHOP_GIL_FLOOR: spend 90 only");
     }
     {
         const auto r = tt::firstRodSpend(false, 4000000000u, 4000000000u, 4100000000u, 0);

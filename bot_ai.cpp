@@ -8457,8 +8457,16 @@ constexpr Helm kHelm[] = {
     { "Excavation Point", 605, "pickaxe" },
 };
 
+auto inventoryQty(CCharEntity* PChar, uint16 itemId) -> int;
+
+// S415 R51c: with PLAYER_ITEMS, the main inventory only. getItemCount also sums the satchel and the safe, and a
+// tool held only there passed "has a tool", walked, and could not be traded. Off, unchanged.
 auto toolCount(CCharEntity* PChar, const uint16 itemId) -> int32
 {
+    if (playerItemsOn())
+    {
+        return static_cast<int32>(inventoryQty(PChar, itemId));
+    }
     return static_cast<int32>(charutils::getItemCount(PChar, itemId));
 }
 
@@ -12637,60 +12645,86 @@ auto supplyHelmSpot(CCharEntity* PChar, const Bot& bot) -> std::optional<HelmSpo
     return *best;
 }
 
+// S415 R51c: the last free tool per charId (see triptime::FreeToolLedger). restock stamps it through
+// noteFreeToolGiven (bots.h), once the tool is in the bag.
+triptime::FreeToolLedger<timer::time_point> gFreeTools;
+
+// S415 R51c: why the last startGathering stopped short over its tool, for pilotGather's reply. Empty: not the tool.
+std::string gGatherToolWhy;
+
 // S415 R51: one vendor trip for a gathering tool before the walk. Same buy as takeItem's shop branch
 // (playerWant), with the counter price as the spend floor when the gil above SHOP_GIL_FLOOR covers it.
 // A miss leaves bot.wantTool for considerWants. One throttled line says why.
+// S415 R51c: a vendor that is only closed this hour is a wait ("vendor closed"), not "no vendor". A free tool
+// already queued for this tool waits for restock and clears wantTool, so considerWants does not buy a second.
+// playerWant buys with SHOPPING off too (shopForSupplies' gate), so SHOPPING needs no case here.
 void buyGatherTool(Bot& bot, CCharEntity* PChar, const uint16 tool, const char* toolName, const timer::time_point tick)
 {
-    const char* why   = nullptr;
-    const char* freeWhy = nullptr; // S415 R51b: the reason this miss may take the tool free
-    uint32      price = 0;
-    uint16      zone  = 0;
-    if (!supplyShelf(PChar, tool, price, zone))
+    if (bot.freeTool == tool)
     {
-        why  = "no open vendor in reach";
-        freeWhy = "no vendor";
-    }
-    else
-    {
-        const auto gil   = errand::gilOf(PChar);
-        const auto floor = shopGilFloor();
-        const auto spend = triptime::toolSpend(price, gil > floor ? gil - floor : 0);
-        std::vector<ShopBuy> wants{ ShopBuy{ tool, 1 } };
-        uint16               unsold = 0;
-        if (spend == 0)
-        {
-            why  = "gil short";
-            freeWhy = "gil short";
-        }
-        else if (shopForSupplies(bot, PChar, wants, unsold, true, false, false, false, spend))
-        {
-            // wantItem stays: a planned gather (CRAFT_SUPPLY off, PLAYER_ITEMS) still matches it after the buy.
-            ShowInfoFmt("bots: {} buys a {} before gathering ({} gil)", bot.name, toolName, price);
-            return;
-        }
-        else
-        {
-            why = "shop refused";
-        }
-    }
-    // S415 R51b: gil short, or no vendor in reach: the tool comes free, once per 6 hours (owner rule). restock adds
-    // it on its next pass, before the next gather roll (kActivityGap 3 min). A refused shop trip stays a miss.
-    if (freeWhy != nullptr && bot.freeTool == 0 && triptime::freeToolDue(bot.freeToolAt, tick))
-    {
-        bot.freeTool   = tool;
-        bot.freeToolAt = tick;
-        ShowInfoFmt("bots: {} gets a {} (free: {})", bot.name, toolName, freeWhy);
+        bot.wantTool   = 0;
+        gGatherToolWhy = fmt::format("waiting on a free {}", toolName);
         return;
     }
+    bot.wantTool        = tool;
+    uint32     price    = 0;
+    uint16     zone     = 0;
+    const bool open     = supplyShelf(PChar, tool, price, zone);
+    bool       anyShelf = open;
+    if (!open)
+    {
+        uint32 shutPrice = 0;
+        uint16 shutZone  = 0;
+        bool   shutOpen  = false;
+        anyShelf         = cheapestShelf(PChar, tool, shutPrice, shutZone, shutOpen);
+        price            = shutPrice;
+    }
+    const auto gil   = errand::gilOf(PChar);
+    const auto floor = shopGilFloor();
+    const auto spend = open ? triptime::toolSpend(price, gil > floor ? gil - floor : 0) : 0;
+    if (spend != 0)
+    {
+        std::vector<ShopBuy> wants{ ShopBuy{ tool, 1 } };
+        uint16               unsold = 0;
+        if (shopForSupplies(bot, PChar, wants, unsold, true, false, false, false, spend))
+        {
+            // wantItem stays: a planned gather (CRAFT_SUPPLY off, PLAYER_ITEMS) still matches it after the buy.
+            // R51c: intent only. The shop trip logs "buys a <tool> before gathering" on the real purchase.
+            ShowInfoFmt("bots: {} heads to buy a {} before gathering ({} gil)", bot.name, toolName, price);
+            gGatherToolWhy = fmt::format("buying a {} first", toolName);
+            return;
+        }
+    }
+    const auto  miss = triptime::toolMissOf(open, anyShelf, spend != 0);
+    const char* why  = "shop refused";
+    switch (miss)
+    {
+        case triptime::ToolMiss::NoVendor: why = "no vendor in reach"; break;
+        case triptime::ToolMiss::VendorClosed: why = "vendor closed"; break;
+        case triptime::ToolMiss::GilShort: why = "gil short"; break;
+        case triptime::ToolMiss::ShopRefused: break;
+    }
+    // S415 R51b: no vendor at all in reach, or gil short: the tool comes free, once per 6 hours (owner rule).
+    // restock adds it on its next pass, before the next gather roll (kActivityGap 3 min). A closed vendor or a
+    // refused shop trip stays a miss. R51c: the 6 hours are per charId and survive a login.
+    if (triptime::toolMissFree(miss) && bot.freeTool == 0 && gFreeTools.due(bot.charId, tick))
+    {
+        bot.freeTool   = tool;
+        bot.wantTool   = 0;
+        gGatherToolWhy = fmt::format("waiting on a free {}", toolName);
+        ShowInfoFmt("bots: {} gets a {} (free: {})", bot.name, toolName, miss == triptime::ToolMiss::NoVendor ? "no vendor" : "gil short");
+        return;
+    }
+    gGatherToolWhy = fmt::format("needs a {} first: {}", toolName, why);
     if (throttle(bot, 0xE1003u, tool, std::chrono::minutes(30), tick))
     {
-        ShowInfoFmt("bots: {} needs a {} before gathering: {} (price {}, gil {})", bot.name, toolName, why, price, errand::gilOf(PChar));
+        ShowInfoFmt("bots: {} needs a {} before gathering: {} (price {}, gil {})", bot.name, toolName, why, price, gil);
     }
 }
 
 auto startGathering(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
+    gGatherToolWhy.clear();
     if (freeSlots(PChar) < kGatherFree)
     {
         return false;
@@ -12716,8 +12750,7 @@ auto startGathering(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     // alone would need 667-1667 gil). The roll sees bot.shop and stops. The next gather roll has the tool.
     if (triptime::gatherNeedsTool(playerItemsOn(), toolCount(PChar, helm->tool)))
     {
-        bot.wantTool = helm->tool;
-        buyGatherTool(bot, PChar, helm->tool, helm->toolName, tick);
+        buyGatherTool(bot, PChar, helm->tool, helm->toolName, tick); // sets wantTool, unless a free one is queued
         return false;
     }
     bot.activitySpot = Place{ helm->zone, spotNear(helm->zone, helm->pos, 2.0f, 6.0f, true).point };
@@ -19637,7 +19670,8 @@ auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
 
     if (bot.wantTool != 0)
     {
-        if (charutils::getItemCount(PChar, bot.wantTool) > 0)
+        // S415 R51c: main inventory (toolCount). A queued free tool is not bought on top.
+        if (toolCount(PChar, bot.wantTool) > 0 || bot.wantTool == bot.freeTool)
         {
             bot.wantTool = 0;
         }
@@ -21322,6 +21356,40 @@ void noteSoloKill(Bot& bot)
 }
 
 } // namespace
+
+// S415 R51c: restock's stamp in the free-tool ledger (bots.h). Lives here, not on the Bot that login() rebuilds.
+void noteFreeToolGiven(const uint32 charId, const timer::time_point tick)
+{
+    gFreeTools.stamp(charId, tick);
+}
+
+auto gatherToolsHeld(CCharEntity* PChar, const uint16 tool) -> int32
+{
+    return toolCount(PChar, tool);
+}
+
+// S415 R51c: the tool keep, per bag slot, capped at triptime::kGatherToolKeep of each tool (main inventory).
+auto keepsGatherTool(CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (PChar == nullptr || PItem == nullptr || !playerItemsOn() || !triptime::isGatherTool(PItem->getID()))
+    {
+        return false;
+    }
+    const auto id    = PItem->getID();
+    uint8      first = 0;
+    if (auto* bag = PChar->getStorage(xi::Container::Inventory); bag != nullptr)
+    {
+        for (const auto slot : bag->SearchItems(id))
+        {
+            if (slot != 0 && (first == 0 || slot < first))
+            {
+                first = slot;
+            }
+        }
+    }
+    const auto held = static_cast<uint32>(std::max(0, inventoryQty(PChar, id)));
+    return triptime::keepGatherTool(true, id, PItem->getQuantity(), held, PItem->getSlotID() == first);
+}
 
 // The mob that killed an unpartied bot, by name and zone, for half an hour.
 // A party death is not recorded. When the last attacker resolves, only that mob
@@ -25924,7 +25992,8 @@ auto pilotGather(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> 
     {
         if (!startGathering(bot, PChar, tick))
         {
-            return bot.shop ? "buying a gathering tool first" : "no gathering point";
+            // S415 R51c: the tool, when that is what stopped it (buying, a free one queued, or why it can't).
+            return !gGatherToolWhy.empty() ? gGatherToolWhy.c_str() : "no gathering point";
         }
         return nullptr;
     }

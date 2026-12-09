@@ -695,8 +695,8 @@ auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
     {
         return true;
     }
-    // S415 R51: a gathering tool bought before the walk is not junk.
-    if (triptime::keepGatherTool(playerItemsOn(), id))
+    // S415 R51: a gathering tool bought before the walk is not junk. R51c: up to kGatherToolKeep of each.
+    if (keepsGatherTool(PChar, PItem))
     {
         return true;
     }
@@ -1262,6 +1262,11 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         }
         ShowInfoFmt("bots: {} buys {} {} from {} at {} for {}g", bot.name, qty, itemLabel(line.item), prettyName(trip.npcName),
                     zoneLabel(PChar->getZone()), cost);
+        // S415 R51c: the tool buyGatherTool set out for ("heads to buy a <tool>"), now actually bought.
+        if (line.item == bot.wantTool && triptime::isGatherTool(line.item))
+        {
+            ShowInfoFmt("bots: {} buys a {} before gathering ({}g)", bot.name, triptime::gatherToolName(line.item), cost);
+        }
         // Cure, Dia, Banish, and the six elementals. Read within a minute; a five-minute skip used to outlast the bag.
         switch (line.item)
         {
@@ -4348,6 +4353,13 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
             wants.push_back(ShopBuy{ bait, qty });
         }
     }
+    // S415 R51c: ahead of the stocked check. A rodless bot with a stack of bait and no rod for its level had an
+    // empty list and logged "rod and bait stocked".
+    if (!holdsRod && rod == 0)
+    {
+        noteFishShop(bot, 5, "no rod for this level in reach");
+        return false;
+    }
     if (wants.empty())
     {
         noteFishShop(bot, 4, "rod and bait stocked");
@@ -4368,11 +4380,6 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
     // trip may spend the rod plus the bait, up to that gil. It does not fit: nothing is bought.
     if (!holdsRod)
     {
-        if (rod == 0)
-        {
-            noteFishShop(bot, 5, "no rod for this level in reach");
-            return false;
-        }
         uint32 rodPrice = 0;
         uint16 rodZone  = 0;
         if (!supplyShelf(PChar, rod, rodPrice, rodZone))

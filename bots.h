@@ -2360,6 +2360,7 @@ struct FishTrip
     uint16            rodId{};      // the rod this trip last cast with; a break buys this one, or the next the level can use
     uint8             guideArea{};  // fishing_area.areaid, for the crowd cap
     uint8             guideNudges{}; // times the stand point moved off a real fisher
+    bool              arrived{};     // S415 R51c: reached the water once; until is then 15 min from there
 };
 
 // A crafting trip. phase: 0 walking to the guild, 1 a synth in flight, 2 between synths.
@@ -2376,6 +2377,7 @@ struct CraftTrip
     uint16            skillBefore{}; // tenths, so a skill-up is visible when the synth ends
     timer::time_point until{};
     timer::time_point next{};
+    bool              arrived{}; // S415 R51c: reached the stand point once; until is then 15 min from there
 };
 
 // One purchase on a shop trip. qty is how many to ask for, already capped to a stack.
@@ -2858,8 +2860,7 @@ struct Bot
     uint16                      wantItem{};      // PLAYER_ITEMS: the item the current trip is after
     uint32                      wantRecipe{};    // PLAYER_ITEMS: the synth to run once its materials are held
     uint16                      wantTool{};      // PLAYER_ITEMS: a gathering tool to buy instead of granting
-    uint16                      freeTool{};      // S415 R51b: a gathering tool restock adds once (gil short or no vendor), then 0
-    timer::time_point           freeToolAt{};    // S415 R51b: last free tool; at most one per 6 hours
+    uint16                      freeTool{};      // S415 R51b: a gathering tool restock adds once (gil short or no vendor), then 0. R51c: the 6-h stamp is per charId (gFreeTools, bot_ai.cpp)
     uint16                      wantNoted[kWantNoted]{}; // items already logged as having no source
     timer::time_point           wantNotedAt[kWantNoted]{};
     uint8                       prevFightJob{};  // main job before the last change, so a bot with no weapon can go back
@@ -4915,6 +4916,10 @@ auto holdForWeapon(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool
 // A party idle in town buys a weapon from a vendor in that town. True when the caller should run the trip.
 auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 void grantGatherTool(Bot& bot, sol::state& lua); // the trip's tool, on the tick it is waiting, ahead of the routine clock
+// S415 R51c (PLAYER_ITEMS): the free gathering tool's 6-hour limit is kept by charId in bot_ai.cpp, so a login does not reset it.
+void noteFreeToolGiven(uint32 charId, timer::time_point tick); // restock, once the tool is in the bag
+auto gatherToolsHeld(CCharEntity* PChar, uint16 tool) -> int32; // PLAYER_ITEMS: main inventory only; off: getItemCount
+auto keepsGatherTool(CCharEntity* PChar, const CItem* PItem) -> bool; // PLAYER_ITEMS: this slot is within the tool keep cap
 void restock(Bot& bot, sol::state& lua, timer::time_point tick);
 void sortBags(Bot& bot, PacketSystem& packets, timer::time_point tick);
 auto freshStartJob(uint8 cardJob, uint8 race) -> uint8; // jobs 1-6, or the race default for an advanced card

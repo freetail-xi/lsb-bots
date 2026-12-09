@@ -306,6 +306,15 @@ Default `ACTIVITY_WEIGHTS`: solo 22, farm 14, gather 12, fish 8, craft 8, seekin
 
 `FISH_DEBUG` is in the debug group.
 
+**Gather, craft and fish log lines (R51, R51c).** With `PLAYER_ITEMS`, a bot with no gathering tool in its main inventory gets one before it walks:
+- `bots: <bot> heads to buy a <tool> before gathering (<price> gil)` when the shop trip starts, then `bots: <bot> buys a <tool> before gathering (<cost>g)` on the actual purchase.
+- `bots: <bot> gets a <tool> (free: no vendor | gil short)`: no vendor in reach sells it at all, or the gil above `SHOP_GIL_FLOOR` does not cover it. At most once per bot per 6 hours; the 6 hours survive a logout. Restock adds it, not while zoning or with a full bag.
+- `bots: <bot> needs a <tool> before gathering: no vendor in reach | vendor closed | gil short | shop refused (price <n>, gil <n>)`, once per 30 minutes per tool. `vendor closed` waits for the shop to open, no free tool.
+- A bought or free tool is kept by the purge and the vendor sell, up to 2 of each. The auction house and bazaar never list gathering tools.
+- A pilot `gather` call that stops on the tool is refused with `buying a <tool> first`, `waiting on a free <tool>`, or `needs a <tool> first: <reason>`.
+- Craft and fish trips have 30 minutes to reach the guild or the water, then 15 minutes there: `stops crafting: 30-minute walk` / `stops fishing: 30-minute walk` on the way, `... : 15 minutes` at the spot.
+- `bots: <bot> skips the fishing shop: <reason>` says why a fishing buy did not start (once per reason per 30 minutes).
+
 ## Missions and quests
 
 Nation missions, job unlocks, the subjob quest, limit breaks, and Gobbiebag. Cohort bots walk these when `MISSIONS` is on and that cohort's switch is on. Pool bots walk them when `POOL_ERRANDS` is also on. Fresh start forces the pool walk on. How far a mission goes is still the rank switches below.
@@ -547,6 +556,7 @@ Healthy is `zone loops: none`, `walk data gaps: none` or a short list that is no
 Other hourly lines, only while their switch is on:
 
 - `CROWD`: `bots: crowd San d'Oria: <n> in starter zones (<zone> <n>, <zone> <n>)`, and the same for Bastok and Windurst. The first line is an hour after the switch is first seen.
+- `ACTIVITIES` or `CRAFT_SUPPLY`: `bots: craft: <n> picks, <n> started, needs by source: shop <n>, craft <n>, gather <n>, farm <n>, ah <n>, none <n> (last hour)`. With `CRAFT_SUPPLY` off the needs are never planned, so the line is `bots: craft: <n> picks, <n> started (last hour; needs need CRAFT_SUPPLY)`.
 - `BST_SOLO`: `bots: bst soloers: <n> online, <n> with a pet, <n> fishing, <n> cooking, fished <n>, cooked <n> in the last hour`
 - Split, or `MAP_CAP` above 0: `bots: map <port> cap <cap>: <online> online (<pool> pool, <cohort> cohort, <citizens> citizens)`. This one prints on the first tick, then hourly. One map with `MAP_CAP` at 0 never prints it. Pool plus citizens on that line should stay at or under the cap. Cohorts are outside the cap and still appear in the count.
 
