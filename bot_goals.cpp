@@ -945,6 +945,11 @@ void logGoalChange(Bot& bot)
 
 } // namespace
 
+void forgetGoalSeen(const uint32 charId)
+{
+    goalSeenLabel().erase(charId);
+}
+
 // Read once a tick, like missionsOn. A settings reload is seen on the next tick (tickMemo's generation).
 // The round and clip logs still fire on the first read after the value changes.
 auto levelCap() -> uint8

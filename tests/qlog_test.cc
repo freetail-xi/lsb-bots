@@ -272,6 +272,27 @@ int main()
     before          = after;
     check(diff(before, after).empty(), "same unlock bits: quiet");
 
+    // Grok merge fix round (agy #13): Prelude to Puissance finishes on the limit track but is not a break.
+    {
+        const int prelude = findQuest(3, 170);
+        const int beyond  = findQuest(3, 137);
+        check(prelude >= 0 && beyond >= 0, "prelude and beyond infinity rows");
+        Hour  lbs;
+        Change done;
+        done.ev    = Ev::QuestDone;
+        done.track = Track::Limit;
+        done.index = static_cast<uint16_t>(prelude);
+        lbs.add(done);
+        check(lbs.lb == 0 && lbs.completed == 1, "prelude: completed, no LB");
+        done.index = static_cast<uint16_t>(beyond);
+        lbs.add(done);
+        check(lbs.lb == 1 && lbs.completed == 2, "beyond infinity: one LB");
+    }
+
+    // Grok merge fix round (Claude #9): a gap of more than five minutes re-baselines.
+    check(!rebaseline(60) && !rebaseline(300), "a minute or five: diff");
+    check(rebaseline(301) && rebaseline(3600), "past five minutes: baseline");
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

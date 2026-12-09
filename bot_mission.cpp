@@ -10604,6 +10604,7 @@ struct QuestWatch
     bool              have{};
     qlog::View        view{};
     timer::time_point next{};
+    timer::time_point last{}; // Grok merge fix round (Claude #9): the last look, for the gap re-baseline
     qlog::ActHint     hint{};
     std::string       fact;
     int64_t           questStart[qlog::kQuestCount]{};
@@ -10831,6 +10832,12 @@ void logQuestChange(const Bot& bot, const QuestWatch& watch, const qlog::Change&
     }
 }
 
+void forgetQuestLog(const uint32 charId)
+{
+    questWatches().erase(charId);
+    forgetGoalSeen(charId);
+}
+
 void noteQuestProgress(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 {
     rollQuestCensus(tick);
@@ -10843,6 +10850,13 @@ void noteQuestProgress(Bot& bot, CCharEntity* PChar, const timer::time_point tic
     {
         return;
     }
+    // Grok merge fix round (Claude #9): a bot not looked at for several minutes (no think: zoning, held) starts a fresh
+    // baseline, so a step taken long ago is not printed as this minute's.
+    if (watch.have && qlog::rebaseline(std::chrono::duration_cast<std::chrono::seconds>(tick - watch.last).count()))
+    {
+        watch.have = false;
+    }
+    watch.last = tick;
     watch.next = tick + std::chrono::seconds(60);
     const auto nowView = readQuestView(PChar, bot);
     const auto now     = unixNow();

@@ -1697,7 +1697,8 @@ void flagKeyBots(std::vector<PoolEntry>& pool)
     {
         // Cohort 2 is Yamato, 3 is Famiglia, 4 is the Harem. Never flag those rows as Keystone, and the
         // UPDATE below also requires key_bot = 0 so a re-run cannot change a 2, a 3, or a 4 into a 1.
-        if (entry.cohort != 0 || entry.keyBot || entry.sage || entry.charId == 0 || citizens.contains(entry.charId))
+        // Grok merge fix round (Claude #2, agy #5): a crafter row (flagCrafters runs first) is not taken either.
+        if (entry.cohort != 0 || entry.keyBot || entry.sage || entry.crafter != 0 || entry.charId == 0 || citizens.contains(entry.charId))
         {
             continue;
         }
@@ -1864,7 +1865,7 @@ void flagHarem(std::vector<PoolEntry>& pool)
     {
         const auto race = raceOf.find(entry.charId);
         const bool female = race != raceOf.end() && (race->second == 2 || race->second == 4 || race->second == 6 || race->second == 7);
-        if (entry.cohort != 0 || entry.sage || entry.charId == 0 || entry.level < 20 || !female || !reached.contains(entry.charId) || citizens.contains(entry.charId))
+        if (entry.cohort != 0 || entry.sage || entry.crafter != 0 || entry.charId == 0 || entry.level < 20 || !female || !reached.contains(entry.charId) || citizens.contains(entry.charId))
         {
             continue;
         }

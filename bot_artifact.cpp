@@ -12,6 +12,7 @@
 
 #include "bot_artifact.h"
 #include "bot_mission_data.h"
+#include "bot_quest_group.h"
 
 #include "common/logging.h"
 #include "common/utils.h"
@@ -36,6 +37,19 @@ namespace
 auto gap() -> std::chrono::seconds
 {
     return std::chrono::seconds(missionCheckSeconds());
+}
+
+// Grok merge fix round (Claude #10): read once a tick, not once per bot.
+auto afQuestsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.AF_QUESTS", false); });
+}
+
+// Grok merge fix round (agy #12): the live clock moves to job; another job's running wait is parked, not lost.
+void holdFor(Bot& bot, const timer::time_point tick, const uint8 job)
+{
+    afq::retarget(bot.afHoldJob, bot.afNext, bot.afParkJob, bot.afParkUntil, job, tick);
 }
 
 auto jobTag(const uint8 job) -> const char*
@@ -271,8 +285,33 @@ void waitFor(Bot& bot, const timer::time_point tick, const uint8 job, const std:
     {
         dropMissionTrip(bot);
     }
-    bot.afNext    = tick + delay;
-    bot.afHoldJob = job;
+    holdFor(bot, tick, job);
+    bot.afNext = tick + delay;
+}
+
+// Grok merge fix round (Claude #1): why this bot may not walk an artifact quest now, or null. Artifact quests are a
+// pool errand (R52): pool errand bots only (POOL_ERRANDS; a Harem bot with HAREM_ERRANDS while no hunt is on or due;
+// never a crafter or a citizen), not a Sage at 75, not a leader still recruiting, and not in a party of two or more
+// (a party leader walked its camp party off, and a Harem bot's trip was dropped and re-claimed every tick).
+auto errandBlock(const Bot& bot, const CCharEntity* PChar) -> const char*
+{
+    if (!poolErrandBot(bot) || crafterBot(bot) || sageFull(bot))
+    {
+        return "not an errand bot";
+    }
+    if (haremHuntBusy(bot))
+    {
+        return "harem hunt";
+    }
+    if (recruitByLeader(bot.charId) != nullptr)
+    {
+        return "recruiting";
+    }
+    if (PChar->PParty != nullptr && PChar->PParty->members.size() >= 2)
+    {
+        return "party";
+    }
+    return nullptr;
 }
 
 void noteFull(Bot& bot, const timer::time_point tick, const uint8 job)
@@ -310,7 +349,7 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     {
         return false;
     }
-    if (!settingOr<bool>("bots.AF_QUESTS", false))
+    if (!afQuestsOn())
     {
         if (bot.mission && bot.mission->af)
         {
@@ -334,6 +373,25 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
             {
                 ShowInfoFmt("bots: {} artifact paused: real player", bot.name);
                 bot.afNote = 1;
+            }
+            dropMissionTrip(bot);
+        }
+        return false;
+    }
+    if (const char* why = errandBlock(bot, PChar); why != nullptr)
+    {
+        if (bot.mission && bot.mission->af)
+        {
+            // A cutscene or a zone change already under way finishes first, as haremErrandRecall does.
+            if (PChar->isInEvent() || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
+            {
+                return true;
+            }
+            const uint8 note = std::string_view(why) == "party" ? 2 : 4;
+            if (bot.afNote != note)
+            {
+                ShowInfoFmt("bots: {} artifact paused: {}", bot.name, why);
+                bot.afNote = note;
             }
             dropMissionTrip(bot);
         }
@@ -371,7 +429,7 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     }
 
     const auto job = static_cast<uint8>(PChar->GetMJob());
-    if (!(bot.mission && bot.mission->af) && tick < bot.afNext && (bot.afHoldJob == 0 || bot.afHoldJob == job))
+    if (!(bot.mission && bot.mission->af) && afq::waiting(bot.afHoldJob, bot.afNext, bot.afParkJob, bot.afParkUntil, job, tick))
     {
         return false;
     }
@@ -477,14 +535,37 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         noteFull(bot, tick, job);
         return false;
     }
+    // Grok merge fix round (agy #6): a pop step is judged on its NM before the ??? is clicked or the pickaxe traded, by
+    // the same rule walkHunt applies to the fight (real level and party, never con; solo needs the NM's level + 2).
+    // The bot is solo here (errandBlock). Refused: the 5/10/20/40-minute ladder on afNext, and no pop.
+    if (const int nmLevel = afq::popNmLevel(step);
+        nmLevel > 0 && questgroup::bossFightRefused(safeSoloPicksOn(), false, false, 1, false, static_cast<int>(PChar->GetMLevel()), nmLevel))
+    {
+        const auto fact = static_cast<uint16>(afq::kFactBase + index);
+        bot.afFails     = bot.afFails > 0 && bot.afFailFact == fact ? static_cast<uint8>(std::min<int>(bot.afFails + 1, 4)) : uint8{ 1 };
+        bot.afFailFact  = fact;
+        const auto minutes = afq::ladderMinutes(bot.afFails);
+        ShowInfoFmt("bots: {} artifact stopped: pop too hard solo ({} lv {}, needs lv {})", bot.name, step.name, nmLevel,
+                    nmLevel - questgroup::bossSlack(1, false));
+        ShowInfoFmt("bots: {} backoff {} minutes before this mission step", bot.name, minutes);
+        waitFor(bot, tick, job, std::chrono::minutes(minutes));
+        return false;
+    }
+    const bool needTrade = step.kind == afq::Kind::Npc && step.tradeItem != 0 && inventoryCount(PChar, step.tradeItem) < step.tradeQty;
+    // Grok merge fix round (agy #7): a shop, gather, synth or fish already running is checked before the trip is claimed,
+    // so a claimed trip is not left set while nothing walks it.
+    if (needTrade && !(bot.mission && bot.mission->af) && (bot.shop || bot.gather || bot.crafting || bot.fishing))
+    {
+        return false;
+    }
     if (!claimTrip(bot, PChar))
     {
         return false;
     }
-    bot.afHoldJob = job;
-    bot.afNote    = 0;
+    holdFor(bot, tick, job);
+    bot.afNote = 0;
 
-    if (step.kind == afq::Kind::Npc && step.tradeItem != 0 && inventoryCount(PChar, step.tradeItem) < step.tradeQty)
+    if (needTrade)
     {
         if (bot.shop || bot.gather || bot.crafting || bot.fishing)
         {
@@ -513,9 +594,11 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
             bot.afFails    = 0;
             bot.afFailFact = 0;
         }
+        // Grok merge fix round (Claude #5, agy #7): no source this tick (short on gil, a shop cooldown). The trip is
+        // dropped for the gap, so missions, unlocks, limit breaks, recruiting and job change are not held behind it.
         if (took == 0)
         {
-            bot.afNext = tick + gap();
+            waitFor(bot, tick, job, gap());
         }
         return false;
     }

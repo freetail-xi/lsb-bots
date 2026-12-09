@@ -121,6 +121,62 @@ int main()
     rng.prog = 4;
     check(std::strcmp(nameAt(rng), "rng finish") == 0, "prog 4 is the finish");
 
+    // Grok merge fix round (agy #6): the pop steps carry their NM level; nothing else does.
+    {
+        int pops = 0;
+        for (const auto& step : bots::afq::kSteps)
+        {
+            const int lv = bots::afq::popNmLevel(step);
+            if (std::strcmp(step.name, "valkurm pop") == 0)
+            {
+                check(lv == 41, "valkurm pop is Marchelute lv 41");
+                ++pops;
+            }
+            else if (std::strcmp(step.name, "gusgen pickaxe") == 0)
+            {
+                check(lv == 45, "gusgen pickaxe is Wandering Ghost lv 45");
+                ++pops;
+            }
+            else
+            {
+                check(lv == 0, "no NM level on other steps");
+            }
+        }
+        check(pops == 2, "two pop steps");
+        check(bots::afq::ladderMinutes(1) == 5 && bots::afq::ladderMinutes(2) == 10 && bots::afq::ladderMinutes(3) == 20 &&
+                  bots::afq::ladderMinutes(4) == 40 && bots::afq::ladderMinutes(9) == 40 && bots::afq::ladderMinutes(0) == 5,
+              "5/10/20/40 ladder");
+    }
+
+    // Grok merge fix round (agy #12): a WHM 2-hour wait survives a switch to WAR (no quest) and back.
+    {
+        uint8_t hold = 3;
+        long    until = 7200;
+        uint8_t park  = 0;
+        long    parkUntil = 0;
+        check(bots::afq::waiting(hold, until, park, parkUntil, uint8_t{ 3 }, 100L), "WHM waits");
+        check(!bots::afq::waiting(hold, until, park, parkUntil, uint8_t{ 1 }, 100L), "WAR does not wait on WHM's clock");
+        bots::afq::retarget(hold, until, park, parkUntil, uint8_t{ 1 }, 100L);
+        until = 100 + 3600; // WAR: no quest, an hour
+        check(hold == 1 && park == 3 && parkUntil == 7200, "WHM wait parked");
+        check(bots::afq::waiting(hold, until, park, parkUntil, uint8_t{ 3 }, 200L), "back on WHM: still waiting");
+        check(!bots::afq::waiting(hold, until, park, parkUntil, uint8_t{ 2 }, 200L), "MNK free");
+        check(!bots::afq::waiting(hold, until, park, parkUntil, uint8_t{ 3 }, 7300L), "WHM free after its two hours");
+        // Retarget to the parked job restores its clock.
+        bots::afq::retarget(hold, until, park, parkUntil, uint8_t{ 3 }, 300L);
+        check(hold == 3 && until == 7200 && park == 1 && parkUntil == 3700, "WHM clock live again, WAR parked");
+        // Same job: nothing moves.
+        bots::afq::retarget(hold, until, park, parkUntil, uint8_t{ 3 }, 400L);
+        check(hold == 3 && until == 7200, "same job keeps its clock");
+        // An expired wait is not parked.
+        uint8_t h2 = 2;
+        long    u2 = 50;
+        uint8_t p2 = 0;
+        long    pu2 = 0;
+        bots::afq::retarget(h2, u2, p2, pu2, uint8_t{ 11 }, 100L);
+        check(h2 == 11 && u2 == 0 && p2 == 0, "expired wait dropped, not parked");
+    }
+
     if (bad != 0)
     {
         std::cerr << bad << " failed\n";

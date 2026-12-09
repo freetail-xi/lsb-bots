@@ -177,4 +177,64 @@ inline auto findStep(const Snap& snap) -> int
     return firstStep(kSteps, stepCount(), snap);
 }
 
+// Grok merge fix round (agy #6): the NM a pop step spawns, by its level in the zone's mobs.yaml (Marchelute 41,
+// Wandering Ghost 45). 0 for any other step. The pop is judged on this before the ??? is clicked or traded.
+inline auto popNmLevel(const Step& step) -> int
+{
+    if (step.kind != Kind::Npc || step.mob != Mob::Down)
+    {
+        return 0;
+    }
+    switch (step.job)
+    {
+        case 3:
+            return 41;
+        case 2:
+            return 45;
+        default:
+            return 0;
+    }
+}
+
+// The 5/10/20/40-minute ladder for a refused step: fails is the count after this one (1..4).
+inline auto ladderMinutes(const uint8_t fails) -> int
+{
+    constexpr int kWait[] = { 5, 10, 20, 40 };
+    return kWait[fails == 0 ? 0 : (fails > 4 ? 3 : fails - 1)];
+}
+
+// Grok merge fix round (agy #12). One live clock (until, holdJob) and one parked one. waiting: this job may not start
+// a step yet. retarget: point the live clock at job; another job's running wait is parked rather than overwritten, so a
+// switch to a job with no quest (or a finished one) and back does not skip a 40-minute or death-guard wait.
+template <typename T>
+inline auto waiting(const uint8_t holdJob, const T until, const uint8_t parkJob, const T parkUntil, const uint8_t job, const T now) -> bool
+{
+    return (now < until && (holdJob == 0 || holdJob == job)) || (parkJob != 0 && parkJob == job && now < parkUntil);
+}
+
+template <typename T>
+inline void retarget(uint8_t& holdJob, T& until, uint8_t& parkJob, T& parkUntil, const uint8_t job, const T now)
+{
+    if (holdJob == job)
+    {
+        return;
+    }
+    // The target's own parked wait comes back to the live clock; that frees the park slot.
+    T next{};
+    if (parkJob == job)
+    {
+        next      = now < parkUntil ? parkUntil : T{};
+        parkJob   = 0;
+        parkUntil = T{};
+    }
+    // The running wait being left is parked, unless a longer one for a third job already holds the slot.
+    if (holdJob != 0 && now < until && !(parkJob != 0 && now < parkUntil && parkUntil > until))
+    {
+        parkJob   = holdJob;
+        parkUntil = until;
+    }
+    until   = next;
+    holdJob = job;
+}
+
 } // namespace bots::afq

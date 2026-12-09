@@ -124,6 +124,13 @@ inline constexpr std::size_t kQuestCount = sizeof(kQuests) / sizeof(kQuests[0]);
 inline constexpr uint16_t    kNoMission  = 65535;
 inline constexpr uint16_t    kNoVar      = 0xFFFF;
 
+// Grok merge fix round (Claude #9): a look more than this long after the last one is a fresh baseline, not a diff.
+inline constexpr int64_t kRebaseSeconds = 300;
+inline auto rebaseline(const int64_t sinceLast) -> bool
+{
+    return sinceLast > kRebaseSeconds;
+}
+
 constexpr auto uniqueQuests() -> bool
 {
     for (std::size_t i = 0; i < kQuestCount; ++i)
@@ -224,7 +231,8 @@ struct Hour
                 {
                     ++subjob;
                 }
-                if (c.track == Track::Limit)
+                // Grok merge fix round (agy #13): Prelude to Puissance is on the limit track but raises no break.
+                if (c.track == Track::Limit && c.index < kQuestCount && kQuests[c.index].lb != 0)
                 {
                     ++lb;
                 }

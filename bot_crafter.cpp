@@ -35,6 +35,7 @@ namespace
 {
 
 constexpr auto kGiveUp = std::chrono::minutes(5);
+constexpr auto kTradeConfirm = std::chrono::seconds(60); // Grok merge fix round (agy #2)
 constexpr float kTradeRange = 6.0f;
 constexpr float kArrive = 4.0f;
 constexpr uint8 kPhaseMats = 0;
@@ -89,6 +90,7 @@ std::unordered_set<uint32>            gChars;
 std::unordered_map<uint32, uint8>     gCraftOf; // 0..7
 std::unordered_set<uint32>            gReady;
 std::unordered_map<uint32, timer::time_point> gKitNext;
+std::unordered_set<uint32>            gBagSaid; // Grok merge fix round (agy #9): full bag logged once until there is room again
 
 struct Request
 {
@@ -114,6 +116,10 @@ struct Request
     timer::time_point askedAt{};
     timer::time_point matsNext{};
     timer::time_point synthNext{};
+    timer::time_point tradeAt{};  // Grok merge fix round (agy #2): when the item went into the open window
+    bool              tradeCancel{}; // the unconfirmed window was cancelled and the player told
+    bool              bagFull{};  // Grok merge fix round (agy #9): no room for the materials; the request ends at once
+    bool              matsSaid{}; // the "materials did not land" stall is logged once per request
 };
 
 struct Board
@@ -295,7 +301,12 @@ void giveKit(Bot& bot, sol::state& lua, CCharEntity* PChar, const uint8 craft, c
         script += fmt::format("p:setSkillRank({}, {})\np:setSkillLevel({}, {})\n", static_cast<unsigned>(skill), static_cast<unsigned>(rank),
                               static_cast<unsigned>(skill), static_cast<unsigned>(tenths));
     }
-    script += fmt::format("if not p:hasKeyItem({}) then p:addKeyItem({}) end\n", kKeyItem[craft], kKeyItem[craft]);
+    // Grok merge fix round (Claude #8): the key item line is logged only when it was really missing.
+    const bool needWay = !charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(kKeyItem[craft]));
+    if (needWay)
+    {
+        script += fmt::format("p:addKeyItem({})\n", kKeyItem[craft]);
+    }
     const auto member = static_cast<uint32>(charutils::GetCharVar(PChar, "Guild_Member"));
     if ((member & bit) == 0)
     {
@@ -332,7 +343,10 @@ void giveKit(Bot& bot, sol::state& lua, CCharEntity* PChar, const uint8 craft, c
     {
         logGrant(bot, fmt::format("{} {:.1f}", crafter::kCraftName[craft], tenths / 10.0));
     }
-    logGrant(bot, kWay[craft]);
+    if (needWay)
+    {
+        logGrant(bot, kWay[craft]);
+    }
     if ((member & bit) == 0)
     {
         logGrant(bot, fmt::format("{} guild", crafter::kCraftName[craft]));
@@ -411,13 +425,40 @@ void grantMats(Bot& bot, sol::state& lua, CCharEntity* PChar, Request& job, cons
         granted.push_back(fmt::format("{} x{} for {}", itemLabel(id), qty, job.item));
         any = true;
     }
-    if (job.keyItem != 0)
+    // Grok merge fix round (Claude #8, agy #9b): the key item is granted and logged only when it was really missing.
+    const bool needKey = job.keyItem != 0 && !charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(job.keyItem));
+    if (needKey)
     {
-        script += fmt::format("if not p:hasKeyItem({}) then p:addKeyItem({}) end\n", job.keyItem, job.keyItem);
+        script += fmt::format("p:addKeyItem({})\n", job.keyItem);
         granted.push_back(fmt::format("key item {} for {}", job.keyItem, job.item));
     }
-    if ((any || job.keyItem != 0) && !scriptOk(lua, script, bot.name))
+    // Grok merge fix round (Claude #4, agy #9a): p:addItem on a full bag adds nothing and throws nothing. Each new
+    // stack needs a slot, and the result one more: short of that, nothing is granted and the stall is logged once.
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    const int  slotsNeed = static_cast<int>(granted.size()) - (needKey ? 1 : 0) + 1;
+    const int  slotsFree = bag != nullptr ? static_cast<int>(bag->GetFreeSlotsCount()) : 0;
+    if (any && slotsFree < slotsNeed)
     {
+        if (gBagSaid.insert(bot.charId).second)
+        {
+            ShowInfoFmt("bots: crafter {} bag full ({} free, {} needed for {})", bot.name, slotsFree, slotsNeed, job.item);
+        }
+        job.bagFull = true;
+        return;
+    }
+    gBagSaid.erase(bot.charId);
+    if ((any || needKey) && !scriptOk(lua, script, bot.name))
+    {
+        job.matsNext = tick + std::chrono::seconds(30);
+        return;
+    }
+    if (!matsCovered(PChar, job))
+    {
+        if (!job.matsSaid)
+        {
+            ShowInfoFmt("bots: crafter {} stalls on {} for {} (materials did not land)", bot.name, job.item, job.player);
+            job.matsSaid = true;
+        }
         job.matsNext = tick + std::chrono::seconds(30);
         return;
     }
@@ -502,8 +543,59 @@ void tellGiveUp(const Bot& bot, const Request& job, const bool made)
     ShowInfoFmt("bots: crafter {} gave up on {} for {}", bot.name, job.item, job.player);
 }
 
+// Grok merge fix round (Claude #4, agy #9): a request that ends leaves nothing behind. Copies of the result (a trade
+// that did not go through, extra HQ copies) and unused materials are dropped, so the bag does not fill for good.
+// The kit crystal stays. An equipped or traded piece is busy and stays.
+void dropLeftovers(Bot& bot, CCharEntity* PChar, const Request& job)
+{
+    auto* bag = PChar != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
+    if (bag == nullptr || PChar->loc.zone == nullptr || PChar->isInEvent())
+    {
+        return;
+    }
+    uint16 kitCrystal = 0;
+    if (const auto craft = gCraftOf.find(bot.charId); craft != gCraftOf.end())
+    {
+        kitCrystal = idOf(kCrystal[craft->second]);
+    }
+    std::vector<uint16> ids;
+    const auto          add = [&](const uint16 id)
+    {
+        if (id != 0 && id != kitCrystal && std::ranges::find(ids, id) == ids.end())
+        {
+            ids.push_back(id);
+        }
+    };
+    add(job.madeId);
+    add(job.result);
+    add(job.crystal);
+    for (const auto id : job.ingredient)
+    {
+        add(id);
+    }
+    uint32 dropped = 0;
+    for (uint8 slot = 1; slot <= bag->GetSize(); ++slot)
+    {
+        const auto* row = bag->GetItem(slot);
+        if (row == nullptr || row->isBusy() || row->getQuantity() == 0 || std::ranges::find(ids, row->getID()) == ids.end())
+        {
+            continue;
+        }
+        charutils::DropItem(PChar, xi::Container::Inventory, slot, static_cast<int32>(row->getQuantity()), row->getID());
+        ++dropped;
+    }
+    if (dropped > 0)
+    {
+        ShowInfoFmt("bots: crafter {} dropped {} leftover stacks from {}", bot.name, dropped, job.item);
+    }
+}
+
 void promote(Bot& bot, Board& board)
 {
+    if (board.active)
+    {
+        dropLeftovers(bot, bot.entity(), *board.active);
+    }
     board.active.reset();
     if (board.waiting.empty())
     {
@@ -534,15 +626,42 @@ void sendTradeAsk(Bot& bot, PacketSystem& packets, CCharEntity* player)
     send(bot, packets, *packet);
 }
 
-void sendTradeItem(Bot& bot, PacketSystem& packets, const uint16 itemId, const uint8 slot, const uint32 qty)
+// Grok merge fix round (agy #4): one trade row per bag stack (up to eight), each no more than that stack holds.
+// A multi-stack HQ result, or a partial stack already in the bag, was one row asking for more than its slot had.
+void sendTradeItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint16 itemId, const uint32 qty)
 {
-    auto  list = makePacket<GP_CLI_COMMAND_TRADE_LIST>();
-    auto* row  = list->as<GP_CLI_COMMAND_TRADE_LIST>();
-    row->ItemNum    = qty == 0 ? 1 : qty;
-    row->ItemNo     = itemId;
-    row->ItemIndex  = slot;
-    row->TradeIndex = 0;
-    send(bot, packets, *list);
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    if (bag == nullptr)
+    {
+        return;
+    }
+    std::vector<uint8>  slots;
+    std::vector<uint32> stacks;
+    for (uint8 slot = 1; slot <= bag->GetSize(); ++slot)
+    {
+        const auto* item = bag->GetItem(slot);
+        if (item != nullptr && item->getID() == itemId && !item->isBusy() && item->getQuantity() > 0)
+        {
+            slots.push_back(slot);
+            stacks.push_back(item->getQuantity());
+        }
+    }
+    const auto  split = crafter::splitTrade(qty, stacks);
+    uint8       index = 0;
+    for (std::size_t i = 0; i < split.size(); ++i)
+    {
+        if (split[i] == 0)
+        {
+            continue;
+        }
+        auto  list = makePacket<GP_CLI_COMMAND_TRADE_LIST>();
+        auto* row  = list->as<GP_CLI_COMMAND_TRADE_LIST>();
+        row->ItemNum    = split[i];
+        row->ItemNo     = itemId;
+        row->ItemIndex  = slots[i];
+        row->TradeIndex = index++;
+        send(bot, packets, *list);
+    }
 
     auto  res  = makePacket<GP_CLI_COMMAND_TRADE_RES>();
     auto* kind = res->as<GP_CLI_COMMAND_TRADE_RES>();
@@ -634,6 +753,14 @@ void workJob(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     if (job.phase == kPhaseMats)
     {
         standAtSpot(bot, packets, PChar, tick);
+        // Grok merge fix round (agy #9): no room for the materials ends the request now, not at the five minutes.
+        if (job.bagFull)
+        {
+            tell(bot, job.player, fmt::format("My bag is full, so I can't make {} {}.", crafter::craftArticle(job.item), job.item));
+            ShowInfoFmt("bots: crafter {} gave up on {} for {} (inventory full)", bot.name, job.item, job.player);
+            promote(bot, board);
+            return;
+        }
         if (job.matsDone && matsCovered(PChar, job))
         {
             job.phase = kPhaseSynth;
@@ -714,10 +841,64 @@ void workJob(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         return;
     }
 
+    // Grok merge fix round (Claude #6, agy #10): the window must be with the player this is for. Anyone else's is cancelled.
+    const bool tradeOpen = PChar->activePlayerTradeTransaction() != nullptr;
+    if (tradeOpen)
+    {
+        const auto* partner = PChar->tradePartner();
+        if (partner != nullptr && partner->id != job.playerId)
+        {
+            declineTrade(bot, packets, PChar);
+            return;
+        }
+    }
+
+    // Grok merge fix round (agy #3): a finished trade is read before the range check. A player who confirms and walks
+    // off at once was told "couldn't reach you" five minutes later, and the queue waited that long.
+    if (job.tradeMade)
+    {
+        if (tradeOpen)
+        {
+            // Grok merge fix round (agy #2): a window the player never confirms or cancels is cancelled after a minute.
+            // The request ends once the window has closed (the item is back in the bag and dropped with the leftovers),
+            // or 30 seconds after the cancel if it never closes.
+            if (!job.tradeCancel && tick >= job.tradeAt + kTradeConfirm)
+            {
+                declineTrade(bot, packets, PChar);
+                tell(bot, job.player, fmt::format("You didn't confirm the trade for {} {}, so I'll move on.", crafter::craftArticle(job.item), job.item));
+                ShowInfoFmt("bots: crafter {} gave up on {} for {} (trade not confirmed)", bot.name, job.item, job.player);
+                job.tradeCancel = true;
+            }
+            else if (job.tradeCancel && tick >= job.tradeAt + kTradeConfirm + std::chrono::seconds(30))
+            {
+                promote(bot, board);
+            }
+            return;
+        }
+        // A stack that still holds older copies is a hand-off when the count dropped.
+        if (heldCount(PChar, job.madeId) < job.madeHave)
+        {
+            ShowInfoFmt("bots: crafter {} handed {} to {}", bot.name, job.item, job.player);
+            promote(bot, board);
+            return;
+        }
+        if (!job.tradeCancel)
+        {
+            tell(bot, job.player, fmt::format("The trade for {} {} didn't go through. Ask again if you still want it.", crafter::craftArticle(job.item), job.item));
+            ShowInfoFmt("bots: crafter {} gave up on {} for {}", bot.name, job.item, job.player);
+        }
+        promote(bot, board);
+        return;
+    }
+
     if (!inRange || player == nullptr)
     {
-        if (late && PChar->activePlayerTradeTransaction() == nullptr)
+        if (late)
         {
+            if (tradeOpen)
+            {
+                declineTrade(bot, packets, PChar);
+            }
             tellGiveUp(bot, job, job.madeId != 0);
             promote(bot, board);
             return;
@@ -734,40 +915,21 @@ void workJob(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
 
     bots::stand(PChar);
-    if (job.tradeMade)
-    {
-        if (PChar->activePlayerTradeTransaction() != nullptr)
-        {
-            return;
-        }
-        // A stack that still holds older copies is a hand-off when the count dropped.
-        if (heldCount(PChar, job.madeId) < job.madeHave)
-        {
-            ShowInfoFmt("bots: crafter {} handed {} to {}", bot.name, job.item, job.player);
-            promote(bot, board);
-            return;
-        }
-        tell(bot, job.player, fmt::format("The trade for {} {} didn't go through. Ask again if you still want it.", crafter::craftArticle(job.item), job.item));
-        ShowInfoFmt("bots: crafter {} gave up on {} for {}", bot.name, job.item, job.player);
-        promote(bot, board);
-        return;
-    }
-
-    if (PChar->activePlayerTradeTransaction() != nullptr)
+    if (tradeOpen)
     {
         const auto have = heldCount(PChar, job.madeId);
-        const auto slot = findSlot(PChar, job.madeId);
-        if (slot < 0 || have == 0)
+        if (findSlot(PChar, job.madeId) < 0 || have == 0)
         {
+            declineTrade(bot, packets, PChar);
             ShowInfoFmt("bots: crafter {} gave up on {} for {}", bot.name, job.item, job.player);
             tell(bot, job.player, fmt::format("I don't have {} {} in my bag any more.", crafter::craftArticle(job.item), job.item));
             promote(bot, board);
             return;
         }
-        job.madeSlot = static_cast<uint8>(slot);
         job.madeHave = have;
-        sendTradeItem(bot, packets, job.madeId, job.madeSlot, std::min(job.madeQty, have));
+        sendTradeItem(bot, packets, PChar, job.madeId, std::min(job.madeQty, have));
         job.tradeMade = true;
+        job.tradeAt   = tick;
         return;
     }
 
@@ -813,6 +975,12 @@ auto takeShout(std::vector<Bot>& online, const std::string& from, const std::str
     const auto makes = craftMakesNamed(phrase);
     if (makes.empty())
     {
+        // Grok merge fix round (Claude #3, agy #1): "anyone want to make a static?" is not a craft request. With no
+        // recipe, only a shout that names a craft or uses a craft word gets the tell (and is taken out of heard).
+        if (!crafter::craftIntent(folded))
+        {
+            return false;
+        }
         const int named = crafter::namedCraft(folded);
         Bot* who       = nullptr;
         int  bestCraft = 99;
@@ -848,8 +1016,36 @@ auto takeShout(std::vector<Bot>& online, const std::string& from, const std::str
         return true;
     }
 
+    // The online crafter of a recipe's main craft, or null.
+    const auto crafterFor = [&](const int craft) -> Bot*
+    {
+        for (auto& bot : online)
+        {
+            const auto have = gCraftOf.find(bot.charId);
+            if (crafterBot(bot) && have != gCraftOf.end() && have->second == static_cast<uint8>(craft) && bot.entity() != nullptr)
+            {
+                return &bot;
+            }
+        }
+        return nullptr;
+    };
+    // Every skill column covered by that crafter.
+    const auto skillShort = [](CCharEntity* PCraft, const CraftMake& make) -> bool
+    {
+        for (int i = 0; i < 8; ++i)
+        {
+            if (make.need[i] != 0 && make.need[i] > static_cast<int>(PCraft->RealSkills.skill[static_cast<uint8>(49 + i)] / 10))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
     std::vector<std::array<uint8_t, 8>> needs;
+    std::vector<bool>                   makeable;
     needs.reserve(makes.size());
+    makeable.reserve(makes.size());
     for (const auto& make : makes)
     {
         std::array<uint8_t, 8> row{};
@@ -858,24 +1054,17 @@ auto takeShout(std::vector<Bot>& online, const std::string& from, const std::str
             row[static_cast<std::size_t>(i)] = make.need[i];
         }
         needs.push_back(row);
+        const auto* by = crafterFor(make.main);
+        makeable.push_back(by != nullptr && !skillShort(by->entity(), make));
     }
-    const int picked = crafter::pickRecipe(folded, needs);
+    // Grok merge fix round (agy #11): a recipe the crafter can make beats a lower one with a subcraft it does not have.
+    const int picked = crafter::pickRecipe(folded, needs, makeable);
     if (picked < 0)
     {
         return false;
     }
-    const auto& make  = makes[static_cast<std::size_t>(picked)];
-    const int   craft = make.main;
-    Bot*        who   = nullptr;
-    for (auto& bot : online)
-    {
-        const auto have = gCraftOf.find(bot.charId);
-        if (crafterBot(bot) && have != gCraftOf.end() && have->second == static_cast<uint8>(craft) && bot.entity() != nullptr)
-        {
-            who = &bot;
-            break;
-        }
-    }
+    const auto& make = makes[static_cast<std::size_t>(picked)];
+    Bot*        who  = crafterFor(make.main);
     if (who == nullptr)
     {
         return false;
@@ -883,20 +1072,7 @@ auto takeShout(std::vector<Bot>& online, const std::string& from, const std::str
     auto* PChar = who->entity();
     ShowInfoFmt("bots: crafter {} heard {} ask for {}", who->name, player->getName(), make.name);
 
-    bool shortSkill = false;
-    for (int i = 0; i < 8; ++i)
-    {
-        if (make.need[i] == 0)
-        {
-            continue;
-        }
-        const auto have = static_cast<int>(PChar->RealSkills.skill[static_cast<uint8>(49 + i)] / 10);
-        if (make.need[i] > have)
-        {
-            shortSkill = true;
-        }
-    }
-    if (shortSkill)
+    if (skillShort(PChar, make))
     {
         ShowInfoFmt("bots: crafter {} declined {} for {} (above skill)", who->name, make.name, player->getName());
         tell(*who, player->getName(), fmt::format("I can't make {} {}. That's above my skill.", crafter::craftArticle(make.name), make.name));
@@ -1111,7 +1287,15 @@ auto crafterKeepsTrade(const Bot& bot) -> bool
         return false;
     }
     const auto it = gBoard.find(bot.charId);
-    return it != gBoard.end() && it->second.active && it->second.active->phase == kPhaseHand;
+    if (it == gBoard.end() || !it->second.active || it->second.active->phase != kPhaseHand)
+    {
+        return false;
+    }
+    // Grok merge fix round (agy #10): only the window with the player this hand-off is for. A bystander's request is
+    // declined as usual, so it cannot sit on the crafter and block the offer.
+    const auto* PChar = bot.entity();
+    const auto  other = PChar != nullptr ? PChar->TradePending.entity.UniqueNo : 0;
+    return other == 0 || other == it->second.active->playerId;
 }
 
 void crafterForget(Bot& bot)
@@ -1124,6 +1308,7 @@ void crafterForget(Bot& bot)
     if (it->second.active)
     {
         tellGiveUp(bot, *it->second.active, it->second.active->madeId != 0);
+        dropLeftovers(bot, bot.entity(), *it->second.active);
     }
     for (const auto& job : it->second.waiting)
     {

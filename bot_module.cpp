@@ -1558,9 +1558,16 @@ class BotModule : public CPPModule
 
         // Commands can log bots out between ticks.
         std::erase_if(online_,
-                      [](const auto& bot)
+                      [](auto& bot)
                       {
-                          return bot.entity() == nullptr;
+                          // Grok merge fix round (Claude #7, #9): a character gone without logout() still drops its queue.
+                          if (bot.entity() != nullptr)
+                          {
+                              return false;
+                          }
+                          bots::crafterForget(bot);
+                          bots::forgetQuestLog(bot.charId);
+                          return true;
                       });
         onlineAtStale_ = true;
 
@@ -2726,9 +2733,16 @@ class BotModule : public CPPModule
         drainLogouts();
 
         std::erase_if(online_,
-                      [](const auto& bot)
+                      [](auto& bot)
                       {
-                          return bot.entity() == nullptr;
+                          // Grok merge fix round (Claude #7, #9): a character gone without logout() still drops its queue.
+                          if (bot.entity() != nullptr)
+                          {
+                              return false;
+                          }
+                          bots::crafterForget(bot);
+                          bots::forgetQuestLog(bot.charId);
+                          return true;
                       });
         onlineAtStale_ = true;
 
@@ -2755,9 +2769,16 @@ class BotModule : public CPPModule
         forQuietBots(quietRelease);
 
         std::erase_if(online_,
-                      [](const auto& bot)
+                      [](auto& bot)
                       {
-                          return bot.entity() == nullptr;
+                          // Grok merge fix round (Claude #7, #9): a character gone without logout() still drops its queue.
+                          if (bot.entity() != nullptr)
+                          {
+                              return false;
+                          }
+                          bots::crafterForget(bot);
+                          bots::forgetQuestLog(bot.charId);
+                          return true;
                       });
         onlineAtStale_ = true;
     }
@@ -5730,6 +5751,8 @@ class BotModule : public CPPModule
         bots::dropOuting(bot.charId);
         bots::clearHopDeny(bot.charId);
         bots::pilotOnLogout(bot.charId);
+        bots::crafterForget(bot); // Grok merge fix round (Claude #7): a no-op when logout() already did it
+        bots::forgetQuestLog(bot.charId); // Grok merge fix round (Claude #9): the next login is a fresh baseline
         if (bot.citizen)
         {
             bots::noteCitizenLogout(bot.charId);
@@ -5857,6 +5880,8 @@ class BotModule : public CPPModule
         bots::townRelease(bot, packets_.get(), PChar);
         // Held or not, the entry goes with the character. A stale /away is cleared at the next login.
         bots::townForget(bot.charId);
+        // Grok merge fix round (Claude #7): every logout path, not only the one outside a cutscene.
+        bots::crafterForget(bot);
 
         // Before Shutdown. removeCharFromZone's shutdown branch clears PParty, so a later read cannot see the party.
         const auto recruit = recruitKeep(PChar, bot.charId);
@@ -5878,7 +5903,6 @@ class BotModule : public CPPModule
             }
             else
             {
-                bots::crafterForget(bot);
                 bots::declineTrade(bot, *packets_, PChar);
             }
             if (bots::interactionsOn())

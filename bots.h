@@ -2877,8 +2877,10 @@ struct Bot
     timer::time_point           afNext{};        // no new artifact check before this, or the 5/10/20/40 backoff
     uint8                       afJob{};         // the job whose start line was printed. 0 after the complete line
     uint8                       afHoldJob{};     // the job afNext is waiting on. A different main job does not wait
+    uint8                       afParkJob{};     // Grok merge fix round (agy #12): another job's wait, kept while afNext serves this one
+    timer::time_point           afParkUntil{};   // that parked wait's end
     uint8                       afFails{};       // failed attempts on this artifact step, capped at 4
-    uint8                       afNote{};        // 1 real player, 2 party, 3 inventory full. 0 once the walk resumes
+    uint8                       afNote{};        // 1 real player, 2 party, 3 inventory full, 4 not free for errands. 0 once the walk resumes
     uint16                      afStep{ 0xFFFF }; // step already logged
     uint16                      afFailFact{};    // fact index the fail count belongs to
     uint8                       lbActive{};      // 1-10 while that limit break is the one being walked. 0 when none is
@@ -3917,6 +3919,9 @@ auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool w
 auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 // Once a minute per bot: log a quest or mission step, a finish, or a rank change. The hourly census is in here too.
 void noteQuestProgress(Bot& bot, CCharEntity* PChar, timer::time_point tick);
+// Grok merge fix round (Claude #9): logout drops the bot's quest snapshot and last goal label; the next login re-baselines.
+void forgetQuestLog(uint32 charId);
+void forgetGoalSeen(uint32 charId); // bot_goals.cpp
 
 // bot_bst.cpp. BST_SOLO false: bstSoloer is false and the fight hooks do nothing.
 auto bstSoloer(const CCharEntity* PChar) -> bool; // BST main, level 30+, job unlocked, switch on

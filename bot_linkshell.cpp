@@ -371,7 +371,7 @@ void noteShellLeaders(const std::vector<PoolEntry>& pool)
     for (const auto& entry : pool)
     {
         const uint8 group = entry.keyBot ? 1 : entry.cohort;
-        if (entry.charId == 0 || group == 0 || group >= best.size() || entry.sage)
+        if (entry.charId == 0 || group == 0 || group >= best.size() || entry.sage || entry.crafter != 0) // Grok merge fix round (Claude #2)
         {
             continue;
         }

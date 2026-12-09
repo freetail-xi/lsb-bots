@@ -147,10 +147,35 @@ inline auto isCraftWord(std::string_view word) -> bool
            word == "cook" || word == "cooking" || word == "chef" || word == "culinarian" || word == "synth" || word == "crafter";
 }
 
+// Grok merge fix round (Claude #3): a player advertising ("can make bronze swords", "selling ...") is not asking.
+inline auto adShout(std::string_view line) -> bool
+{
+    return line.starts_with("can make ") || line == "can make" || line.starts_with("i can make ") || startsWord(line, "selling");
+}
+
+// Grok merge fix round (Claude #3, agy #1): a shout that is about crafting on its own terms. A bare make / making / made
+// ("anyone want to make a static?") is not. Only these get the "no recipe" tell when no recipe matches.
+inline auto craftIntent(std::string_view line) -> bool
+{
+    if (namedCraft(line) >= 0)
+    {
+        return true;
+    }
+    for (const char* word : { "craft", "crafting", "crafted", "crafter", "synth", "synthd", "synthesize", "cook", "cooked", "cooking", "smith",
+                              "weave", "weaving" })
+    {
+        if (hasWord(line, word))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Item phrase from a folded shout. Empty when the line is not asking for something to be made.
 inline auto craftAskPhrase(std::string_view line) -> std::string
 {
-    if (line.empty())
+    if (line.empty() || adShout(line))
     {
         return {};
     }
@@ -272,7 +297,7 @@ inline auto craftAskPhrase(std::string_view line) -> std::string
     while (moved && !phrase.empty())
     {
         moved = false;
-        for (const char* token : { "please", "thanks", "thank", "crafted", "made", "cooked", "synthd" })
+        for (const char* token : { "please", "thanks", "thank", "crafted", "made", "cooked", "synthd", "for me", "for us" })
         {
             moved = trimToken(phrase, false, token) || moved;
         }
@@ -394,6 +419,56 @@ inline auto pickRecipe(std::string_view shout, const std::vector<std::array<uint
         namedHit = namedHit || hit;
     }
     return best;
+}
+
+// Grok merge fix round (agy #11): rows the online crafter can actually make (every skill column covered) come first.
+// With none, every row is in play, so the player still hears "above my skill" for the best one.
+inline auto pickRecipe(std::string_view shout, const std::vector<std::array<uint8_t, 8>>& needs, const std::vector<bool>& makeable) -> int
+{
+    std::vector<std::array<uint8_t, 8>> some;
+    std::vector<int>                    at;
+    for (std::size_t i = 0; i < needs.size() && i < makeable.size(); ++i)
+    {
+        if (makeable[i])
+        {
+            some.push_back(needs[i]);
+            at.push_back(static_cast<int>(i));
+        }
+    }
+    if (some.empty())
+    {
+        return pickRecipe(shout, needs);
+    }
+    const int picked = pickRecipe(shout, some);
+    return picked < 0 ? -1 : at[static_cast<std::size_t>(picked)];
+}
+
+// Grok merge fix round (agy #4): how many to put from each bag stack, in slot order, up to the eight trade rows.
+// The sum can be under want when the stacks (or eight rows) hold less.
+inline auto splitTrade(const uint32_t want, const std::vector<uint32_t>& stacks) -> std::vector<uint32_t>
+{
+    std::vector<uint32_t> out;
+    uint32_t              left = want == 0 ? 1 : want;
+    for (const auto have : stacks)
+    {
+        if (left == 0 || out.size() >= 8)
+        {
+            break;
+        }
+        if (have == 0)
+        {
+            out.push_back(0);
+            continue;
+        }
+        const auto take = have < left ? have : left;
+        out.push_back(take);
+        left -= take;
+    }
+    while (!out.empty() && out.back() == 0)
+    {
+        out.pop_back();
+    }
+    return out;
 }
 
 enum class QueueAct : uint8_t
