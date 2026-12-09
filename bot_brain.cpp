@@ -28,6 +28,7 @@
 #include <cctype>
 #include <charconv>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <map>
@@ -35,53 +36,10 @@
 #include <optional>
 #include <system_error>
 #include <thread>
-#include <variant>
 #include <vector>
 
 namespace bots
 {
-
-namespace
-{
-
-using xi::Job;
-
-struct JsonMember;
-
-// Just enough JSON for a chat completion reply and its tool arguments.
-struct Json
-{
-    using Array  = std::vector<Json>;
-    using Object = std::vector<JsonMember>;
-
-    std::variant<std::nullptr_t, bool, double, std::string, Array, Object> value;
-
-    auto get(const std::string& key) const -> const Json*;
-
-    auto at(const std::size_t index) const -> const Json*
-    {
-        const auto* array = std::get_if<Array>(&value);
-        return array != nullptr && index < array->size() ? &(*array)[index] : nullptr;
-    }
-
-    auto size() const -> std::size_t
-    {
-        const auto* array = std::get_if<Array>(&value);
-        return array != nullptr ? array->size() : 0;
-    }
-
-    auto str() const -> std::string
-    {
-        const auto* text = std::get_if<std::string>(&value);
-        return text != nullptr ? *text : std::string{};
-    }
-};
-
-struct JsonMember
-{
-    std::string name;
-    Json        value;
-};
 
 auto Json::get(const std::string& key) const -> const Json*
 {
@@ -98,214 +56,37 @@ auto Json::get(const std::string& key) const -> const Json*
     return nullptr;
 }
 
-class JsonReader
+auto Json::at(const std::size_t index) const -> const Json*
 {
-public:
-    explicit JsonReader(const std::string& text)
-    : text_(text)
+    const auto* array = std::get_if<Array>(&value);
+    return array != nullptr && index < array->size() ? &(*array)[index] : nullptr;
+}
+
+auto Json::size() const -> std::size_t
+{
+    const auto* array = std::get_if<Array>(&value);
+    return array != nullptr ? array->size() : 0;
+}
+
+auto Json::str() const -> std::string
+{
+    const auto* text = std::get_if<std::string>(&value);
+    return text != nullptr ? *text : std::string{};
+}
+
+auto Json::num() const -> double
+{
+    if (const auto* number = std::get_if<double>(&value))
     {
+        return *number;
     }
+    return 0.0;
+}
 
-    auto read() -> std::optional<Json>
-    {
-        auto value = parse(0);
-        skipSpace();
-        return value && at_ == text_.size() ? value : std::nullopt;
-    }
-
-private:
-    static constexpr int kMaxDepth = 32;
-
-    void skipSpace()
-    {
-        while (at_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[at_])))
-        {
-            ++at_;
-        }
-    }
-
-    auto take(const std::string_view word) -> bool
-    {
-        if (text_.compare(at_, word.size(), word) == 0)
-        {
-            at_ += word.size();
-            return true;
-        }
-        return false;
-    }
-
-    auto parseString() -> std::optional<std::string>
-    {
-        if (at_ >= text_.size() || text_[at_] != '"')
-        {
-            return std::nullopt;
-        }
-        std::string out;
-        for (++at_; at_ < text_.size(); ++at_)
-        {
-            const char c = text_[at_];
-            if (c == '"')
-            {
-                ++at_;
-                return out;
-            }
-            if (c != '\\')
-            {
-                out += c;
-                continue;
-            }
-            if (++at_ >= text_.size())
-            {
-                return std::nullopt;
-            }
-            switch (text_[at_])
-            {
-                case 'n': out += '\n'; break;
-                case 't': out += '\t'; break;
-                case 'r': out += '\r'; break;
-                case 'b':
-                case 'f': break;
-                case 'u':
-                {
-                    // Only ASCII matters here: names, spells and keywords.
-                    if (at_ + 4 >= text_.size())
-                    {
-                        return std::nullopt;
-                    }
-                    int code = 0;
-                    const auto* const first = text_.data() + at_ + 1;
-                    const auto [ptr, ec]    = std::from_chars(first, first + 4, code, 16);
-                    if (ec != std::errc{} || ptr != first + 4)
-                    {
-                        return std::nullopt;
-                    }
-                    out += code < 0x80 ? static_cast<char>(code) : '?';
-                    at_ += 4;
-                    break;
-                }
-                default: out += text_[at_]; break;
-            }
-        }
-        return std::nullopt;
-    }
-
-    auto parse(const int depth) -> std::optional<Json>
-    {
-        skipSpace();
-        if (at_ >= text_.size() || depth > kMaxDepth)
-        {
-            return std::nullopt;
-        }
-
-        const char c = text_[at_];
-        if (c == '"')
-        {
-            auto text = parseString();
-            return text ? std::optional<Json>(Json{ std::move(*text) }) : std::nullopt;
-        }
-        if (c == '{')
-        {
-            ++at_;
-            Json::Object object;
-            skipSpace();
-            if (at_ < text_.size() && text_[at_] == '}')
-            {
-                ++at_;
-                return Json{ std::move(object) };
-            }
-            while (true)
-            {
-                skipSpace();
-                auto key = parseString();
-                skipSpace();
-                if (!key || at_ >= text_.size() || text_[at_++] != ':')
-                {
-                    return std::nullopt;
-                }
-                auto member = parse(depth + 1);
-                if (!member)
-                {
-                    return std::nullopt;
-                }
-                object.push_back(JsonMember{ std::move(*key), std::move(*member) });
-                skipSpace();
-                if (at_ < text_.size() && text_[at_] == ',')
-                {
-                    ++at_;
-                    continue;
-                }
-                if (at_ < text_.size() && text_[at_] == '}')
-                {
-                    ++at_;
-                    return Json{ std::move(object) };
-                }
-                return std::nullopt;
-            }
-        }
-        if (c == '[')
-        {
-            ++at_;
-            Json::Array array;
-            skipSpace();
-            if (at_ < text_.size() && text_[at_] == ']')
-            {
-                ++at_;
-                return Json{ std::move(array) };
-            }
-            while (true)
-            {
-                auto element = parse(depth + 1);
-                if (!element)
-                {
-                    return std::nullopt;
-                }
-                array.push_back(std::move(*element));
-                skipSpace();
-                if (at_ < text_.size() && text_[at_] == ',')
-                {
-                    ++at_;
-                    continue;
-                }
-                if (at_ < text_.size() && text_[at_] == ']')
-                {
-                    ++at_;
-                    return Json{ std::move(array) };
-                }
-                return std::nullopt;
-            }
-        }
-        if (take("true"))
-        {
-            return Json{ true };
-        }
-        if (take("false"))
-        {
-            return Json{ false };
-        }
-        if (take("null"))
-        {
-            return Json{ nullptr };
-        }
-
-        const auto start = at_;
-        while (at_ < text_.size() && (std::isdigit(static_cast<unsigned char>(text_[at_])) || std::string_view("+-.eE").find(text_[at_]) != std::string_view::npos))
-        {
-            ++at_;
-        }
-        if (start == at_)
-        {
-            return std::nullopt;
-        }
-        return Json{ std::strtod(text_.substr(start, at_ - start).c_str(), nullptr) };
-    }
-
-    const std::string& text_;
-    std::size_t        at_{};
-};
-
-auto escape(const std::string& text) -> std::string
+auto llmEscape(const std::string& text) -> std::string
 {
     std::string out;
+    out.reserve(text.size());
     for (const unsigned char c : text)
     {
         switch (c)
@@ -313,11 +94,276 @@ auto escape(const std::string& text) -> std::string
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;
             case '\n': out += "\\n"; break;
-            default: out += c < 0x20 ? std::string(" ") : std::string(1, static_cast<char>(c)); break;
+            default:
+                out += c < 0x20 ? ' ' : static_cast<char>(c);
+                break;
         }
     }
     return out;
 }
+
+JsonReader::JsonReader(const std::string& text, const JsonDialect dialect)
+: text_(text)
+, dialect_(dialect)
+{
+}
+
+auto JsonReader::read() -> std::optional<Json>
+{
+    auto value = parse(0);
+    skipSpace();
+    return value && at_ == text_.size() ? value : std::nullopt;
+}
+
+void JsonReader::skipSpace()
+{
+    while (at_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[at_])))
+    {
+        ++at_;
+    }
+}
+
+auto JsonReader::parseString() -> std::optional<std::string>
+{
+    if (at_ >= text_.size() || text_[at_] != '"')
+    {
+        return std::nullopt;
+    }
+    std::string out;
+    for (++at_; at_ < text_.size(); ++at_)
+    {
+        const char c = text_[at_];
+        if (c == '"')
+        {
+            ++at_;
+            return out;
+        }
+        if (c != '\\')
+        {
+            out += c;
+            continue;
+        }
+        if (++at_ >= text_.size())
+        {
+            return std::nullopt;
+        }
+        switch (text_[at_])
+        {
+            case 'n': out += '\n'; break;
+            case 't': out += '\t'; break;
+            case 'r': out += '\r'; break;
+            case 'b':
+            case 'f':
+                // Brain drops these. Pilot keeps the letter, the way its default arm did.
+                if (dialect_ == JsonDialect::Brain)
+                {
+                    break;
+                }
+                out += text_[at_];
+                break;
+            case 'u':
+            {
+                if (at_ + 4 >= text_.size())
+                {
+                    return std::nullopt;
+                }
+                if (dialect_ == JsonDialect::Brain)
+                {
+                    // Only ASCII matters here: names, spells and keywords.
+                    int               code  = 0;
+                    const auto* const first = text_.data() + at_ + 1;
+                    const auto [ptr, ec]    = std::from_chars(first, first + 4, code, 16);
+                    if (ec != std::errc{} || ptr != first + 4)
+                    {
+                        return std::nullopt;
+                    }
+                    out += code < 0x80 ? static_cast<char>(code) : '?';
+                }
+                else
+                {
+                    out += '?';
+                }
+                at_ += 4;
+                break;
+            }
+            default: out += text_[at_]; break;
+        }
+    }
+    return std::nullopt;
+}
+
+auto JsonReader::parse(const int depth) -> std::optional<Json>
+{
+    skipSpace();
+    if (at_ >= text_.size() || depth > kMaxDepth)
+    {
+        return std::nullopt;
+    }
+
+    const char c = text_[at_];
+    if (c == '"')
+    {
+        auto text = parseString();
+        return text ? std::optional<Json>(Json{ std::move(*text) }) : std::nullopt;
+    }
+    if (c == '{')
+    {
+        ++at_;
+        Json::Object object;
+        skipSpace();
+        if (at_ < text_.size() && text_[at_] == '}')
+        {
+            ++at_;
+            return Json{ std::move(object) };
+        }
+        while (at_ < text_.size())
+        {
+            // Both dialects skip space before the next key. The pilot copy did not, so a tool call written
+            // as {"where": "X", "reason": "y"} failed and the decision was dropped.
+            skipSpace();
+            auto name = parseString();
+            skipSpace();
+            if (!name || at_ >= text_.size() || text_[at_] != ':')
+            {
+                return std::nullopt;
+            }
+            ++at_;
+            auto value = parse(depth + 1);
+            if (!value)
+            {
+                return std::nullopt;
+            }
+            object.push_back(JsonMember{ std::move(*name), std::move(*value) });
+            skipSpace();
+            if (at_ < text_.size() && text_[at_] == ',')
+            {
+                ++at_;
+                continue;
+            }
+            if (at_ < text_.size() && text_[at_] == '}')
+            {
+                ++at_;
+                return Json{ std::move(object) };
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+    if (c == '[')
+    {
+        ++at_;
+        Json::Array array;
+        skipSpace();
+        if (at_ < text_.size() && text_[at_] == ']')
+        {
+            ++at_;
+            return Json{ std::move(array) };
+        }
+        while (at_ < text_.size())
+        {
+            auto value = parse(depth + 1);
+            if (!value)
+            {
+                return std::nullopt;
+            }
+            array.push_back(std::move(*value));
+            skipSpace();
+            if (at_ < text_.size() && text_[at_] == ',')
+            {
+                ++at_;
+                continue;
+            }
+            if (at_ < text_.size() && text_[at_] == ']')
+            {
+                ++at_;
+                return Json{ std::move(array) };
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+    if (text_.compare(at_, 4, "true") == 0)
+    {
+        at_ += 4;
+        return Json{ true };
+    }
+    if (text_.compare(at_, 5, "false") == 0)
+    {
+        at_ += 5;
+        return Json{ false };
+    }
+    if (text_.compare(at_, 4, "null") == 0)
+    {
+        at_ += 4;
+        return Json{ nullptr };
+    }
+
+    if (dialect_ == JsonDialect::Pilot)
+    {
+        const auto start = at_;
+        if (c == '-')
+        {
+            ++at_;
+        }
+        auto sawDigit = false;
+        while (at_ < text_.size() && (std::isdigit(static_cast<unsigned char>(text_[at_])) || text_[at_] == '.'))
+        {
+            if (std::isdigit(static_cast<unsigned char>(text_[at_])))
+            {
+                sawDigit = true;
+            }
+            ++at_;
+        }
+        // 1.2e-3 and 1e+2. A bare 'e' is not an exponent, so the next token stays put.
+        if (sawDigit && at_ < text_.size() && (text_[at_] == 'e' || text_[at_] == 'E'))
+        {
+            const auto exp = at_;
+            ++at_;
+            if (at_ < text_.size() && (text_[at_] == '+' || text_[at_] == '-'))
+            {
+                ++at_;
+            }
+            const auto expDigits = at_;
+            while (at_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[at_])))
+            {
+                ++at_;
+            }
+            if (at_ == expDigits)
+            {
+                at_ = exp;
+            }
+        }
+        if (at_ == start || (at_ == start + 1 && text_[start] == '-'))
+        {
+            return std::nullopt;
+        }
+        const auto slice  = text_.substr(start, at_ - start);
+        char*      end    = nullptr;
+        const auto number = std::strtod(slice.c_str(), &end);
+        if (end == slice.c_str())
+        {
+            return std::nullopt;
+        }
+        return Json{ number };
+    }
+
+    const auto start = at_;
+    while (at_ < text_.size() && (std::isdigit(static_cast<unsigned char>(text_[at_])) || std::string_view("+-.eE").find(text_[at_]) != std::string_view::npos))
+    {
+        ++at_;
+    }
+    if (start == at_)
+    {
+        return std::nullopt;
+    }
+    return Json{ std::strtod(text_.substr(start, at_ - start).c_str(), nullptr) };
+}
+
+
+namespace
+{
+
+using xi::Job;
 
 auto lowered(std::string text) -> std::string
 {
@@ -375,7 +421,7 @@ void worker()
         Result result{ .id = job.id };
         try
         {
-            const auto                                       timeout  = std::max(5, settings::get<int32>("bots.LLM_TIMEOUT"));
+            const auto                                       timeout  = std::max(5, settingOr<int32>("bots.LLM_TIMEOUT", 30));
             const auto                                       deadline = timer::now() + std::chrono::seconds(timeout);
             std::string                                      more; // later rounds: the calls so far and their results
             std::vector<std::pair<std::string, std::string>> seen; // name and arguments of each call
@@ -386,9 +432,9 @@ void worker()
                 {
                     break;
                 }
-                const auto reply = httpPost(settings::get<std::string>("bots.LLM_URL"), settings::get<std::string>("bots.LLM_API_KEY"), job.head + more + job.tail,
+                const auto reply = httpPost(llmUrl(), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), job.head + more + job.tail,
                                             round == 0 ? timeout : static_cast<int32>(left));
-                const auto json  = reply.status == 200 ? JsonReader(reply.body).read() : std::nullopt;
+                const auto json  = reply.status == 200 ? JsonReader(reply.body, JsonDialect::Brain).read() : std::nullopt;
                 const auto* message = json && json->get("choices") && json->get("choices")->at(0) ? json->get("choices")->at(0)->get("message") : nullptr;
                 if (message == nullptr)
                 {
@@ -418,7 +464,7 @@ void worker()
                         repeated = repeated || name != "no_action";
                         continue;
                     }
-                    auto args = JsonReader(text.empty() ? std::string("{}") : text).read();
+                    auto args = JsonReader(text.empty() ? std::string("{}") : text, JsonDialect::Brain).read();
                     result.calls.push_back(ToolCall{ name, args ? std::move(*args) : Json{ Json::Object{} } });
                     seen.emplace_back(name, text);
                     real += name != "no_action";
@@ -432,8 +478,8 @@ void worker()
                 const auto  id        = call->get("id") ? call->get("id")->str() : std::string("call_0");
                 const auto  reasoning = message->get("reasoning_content") ? message->get("reasoning_content")->str() : std::string{};
                 more += fmt::format(R"(,{{"role":"assistant","content":"","reasoning_content":"{}","tool_calls":[{{"id":"{}","type":"function","function":{{"name":"{}","arguments":"{}"}}}}]}})",
-                                    escape(reasoning), escape(id), escape(seen.back().first), escape(seen.back().second));
-                more += fmt::format(R"(,{{"role":"tool","tool_call_id":"{}","content":"{}"}})", escape(id), kDone);
+                                    llmEscape(reasoning), llmEscape(id), llmEscape(seen.back().first), llmEscape(seen.back().second));
+                more += fmt::format(R"(,{{"role":"tool","tool_call_id":"{}","content":"{}"}})", llmEscape(id), kDone);
             }
         }
         catch (const std::exception& err)
@@ -453,11 +499,20 @@ void worker()
     }
 }
 
+// One worker for both askBrain and askHuntReply: they share shared.jobs.
+std::once_flag workerStarted;
+
+void ensureWorker()
+{
+    std::call_once(workerStarted, [] { std::thread(worker).detach(); });
+}
+
 struct Context
 {
     std::string         text;
     std::string         speaker;
     std::vector<uint32> botIds;
+    bool                hunt{}; // a Harem "want in?" tell, not a party order
 };
 
 // Main thread only: what each request was about.
@@ -626,9 +681,29 @@ auto roster(CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::string
     {
         const bool isBot = std::ranges::any_of(bots, [&](const Bot* bot) { return bot->charId == PMember->id; });
         const auto* kind = isBot ? "bot" : PMember->objtype == TYPE_TRUST ? "trust (fights on its own, takes no orders)" : "real player";
-        out += fmt::format("- {}: {}, {} {}{}.", memberName(PMember), kind, jobName(PMember->GetMJob()), PMember->GetMLevel(),
-                           PMember == PSpeaker->PParty->GetLeader() ? ", the leader" : "");
+        std::string also;
+        if (isBot)
+        {
+            if (const auto* PJobs = dynamic_cast<CCharEntity*>(PMember))
+            {
+                also = otherLevelledJobs(PJobs);
+            }
+        }
+        out += fmt::format("- {}: {}, {} {}{}{}.", memberName(PMember), kind, jobName(PMember->GetMJob()), PMember->GetMLevel(),
+                           also.empty() ? std::string{} : ", " + also, PMember == PSpeaker->PParty->GetLeader() ? ", the leader" : "");
         out += PMember->isDead() ? " Dead." : fmt::format(" HP {}%{}.", PMember->GetHPP(), PMember->GetMaxMP() > 0 ? fmt::format(", MP {}%", PMember->GetMPP()) : "");
+
+        if (isBot)
+        {
+            if (const auto found = std::ranges::find_if(bots, [&](const Bot* one) { return one != nullptr && one->charId == PMember->id; });
+                found != bots.end() && (*found)->citizen)
+            {
+                if (const auto note = citizenVisitNote(**found); !note.empty())
+                {
+                    out += " " + note;
+                }
+            }
+        }
 
         if (auto* PChar = dynamic_cast<CCharEntity*>(PMember); isBot && PChar != nullptr)
         {
@@ -725,6 +800,9 @@ constexpr std::string_view kRules =
     "Call exactly the tools that carry out what they asked for, or no_action.\n"
     "- Only a request or instruction gets actions. Small talk, thanks, jokes, complaints, praise (\"nice pull\") and questions\n"
     "  (\"who can raise?\") get no_action; the bots will answer those in chat.\n"
+    "  \"come here\", \"come to me\", \"coming here\", and \"follow me\" are a follow even as a question\n"
+    "  (\"are you coming here?\"): party_order follow for the bot named in the line, or everyone.\n"
+    "  \"where are you\" asks where a bot is: no_action, the bot answers with its location. It is not a follow.\n"
     "- One bot per job, unless the line is meant for everyone (\"everyone rest\", \"let's go\").\n"
     "- A bot named in the line gets the job if it can do it; otherwise the best bot in the roster.\n"
     "- Use only spells and abilities the roster lists for that bot.\n"
@@ -741,6 +819,13 @@ constexpr std::string_view kRules =
     "- stop_using and resume for \"don't nuke\", \"no more sleep\", \"you can ws again\"; reset_instructions for \"back to normal\";\n"
     "  set_tank when they say who tanks.\n"
     "- A line that asks for several things (\"pro and shell\", \"stop pulling, Aldric you pull\") gets a call for each.\n"
+    "- \"only\", \"pull\", \"pull only\", \"just\", \"hunt ... for camp\" and \"we hunt\" plus a monster name what to pull.\n"
+    "  They are not assign_puller. \"X, you pull\" and \"you're pulling\" are assign_puller.\n"
+    "- \"kill\" or \"attack\" plus a monster, while the party is fighting or that monster is already on the party,\n"
+    "  is party_order attack. It is not a pull list and not assign_puller.\n"
+    "- \"who will pull\" and \"who's pulling\" are questions: no_action.\n"
+    "- A line that is only auto-translate phrases and includes Raise (\"{ Raise } { Can I have it? }\") is a raise\n"
+    "  request: no_action. Do not cast it.\n"
     "- A whole kind (\"no more songs\", \"don't nuke\") is one stop_using call naming the kind, not one per spell.\n"
     "- A summoner keeps an avatar out with keep_up (\"keep Garuda out\"); \"release\" or \"dismiss\" the avatar is stop_using pets.\n"
     "- Earlier chat is context; act on the latest line. A correction (\"no, I want X\") replaces what was asked before it.\n\n";
@@ -752,7 +837,7 @@ auto tools(const std::vector<std::string>& botNames, const std::vector<std::stri
         std::vector<std::string> out;
         for (const auto& name : names)
         {
-            out.push_back(fmt::format("\"{}\"", escape(name)));
+            out.push_back(fmt::format("\"{}\"", llmEscape(name)));
         }
         return fmt::format("{}", fmt::join(out, ","));
     };
@@ -777,7 +862,7 @@ auto tools(const std::vector<std::string>& botNames, const std::vector<std::stri
         tool("no_action", "Nothing to do: the line isn't a request or instruction.", "", ""),
         tool("set_camp", "Make the leader's current spot the camp: the party stays there and fights monsters brought to it.", "", ""),
         tool("break_camp", "The party leaves camp and follows the leader again.", "", ""),
-        tool("assign_puller", "This bot starts pulling monsters back to camp.", fmt::format(R"("bot":{})", bot), R"("bot")"),
+        tool("assign_puller", "This bot starts pulling monsters back to camp. Not a line that names a monster to hunt, pull or kill.", fmt::format(R"("bot":{})", bot), R"("bot")"),
         tool("stop_pulling", "Nobody pulls any more, or pulls pause.", "", ""),
         tool("cast", "A bot casts a spell.",
              fmt::format(R"("bot":{},"spell":{{"type":"string"}},"target":{{"type":"string","enum":[{}]}})", bot, quoted(targets)), R"("bot","spell","target")"),
@@ -1051,6 +1136,13 @@ auto keepUp(Bot& bot, const Wanted& wanted, const KeepFor who, const uint32 memb
 // Turns the model's calls into checked orders for bots in the party.
 auto plansFor(const std::vector<ToolCall>& calls, const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::vector<OrderPlan>
 {
+    // "{ Raise } { Can I have it? }" is a raise request. A cast here lands on the wrong target.
+    if (autoTranslateRaise(text))
+    {
+        ShowInfoFmt("bots: the party brain saw a raise request on \"{}\"; not a cast", text);
+        return {};
+    }
+
     std::vector<OrderPlan> plans;
     const auto order = [&](const OrderKind kind) { return Order{ .kind = kind, .speakerId = PSpeaker->id, .expires = timer::now() + std::chrono::seconds(20) }; };
     const auto everyone = [&](const OrderKind kind, const std::string& what, const std::vector<Bot*>& who)
@@ -1101,6 +1193,14 @@ auto plansFor(const std::vector<ToolCall>& calls, const std::string& text, CChar
         }
         else if (call.name == "assign_puller")
         {
+            // "hunt lizards" names what to pull. "Kost, you pull" names who.
+            const auto said = lowered(text);
+            if (saysPhrase(said, { "hunt", "hunting", "kill", "killing" }) &&
+                !saysPhrase(said, { "you pull", "you're pulling", "youre pulling", "you're the puller", "youre the puller" }))
+            {
+                ShowInfoFmt("bots: the party brain wanted a puller on \"{}\", which names what to pull", text);
+                continue;
+            }
             // The model takes "you keep pulling hate" for pulls; a line whose only pulling is hate gets no puller.
             auto pulls = lowered(text);
             for (const std::string_view hate : { "pulling hate", "pulls hate", "pull hate", "pulled hate", "pulling aggro", "pull aggro", "pulling the hate" })
@@ -1391,11 +1491,41 @@ auto plansFor(const std::vector<ToolCall>& calls, const std::string& text, CChar
     return plans;
 }
 
+
+// The model field both ask paths put in front of "messages". Empty when LLM_MODEL is empty.
+auto modelPrefix() -> std::string
+{
+    if (const auto name = settingOr<std::string>("bots.LLM_MODEL", std::string{}); !name.empty())
+    {
+        return fmt::format(R"("model":"{}",)", llmEscape(name));
+    }
+    return {};
+}
+
+// head is the request through the user message. tail is the tools and the token cap after it.
+auto brainParts(const std::string& model, const std::string& system, const std::string& user, const std::string& toolJson) -> std::pair<std::string, std::string>
+{
+    const auto head = fmt::format(R"({{{}"messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}})", model, llmEscape(system), llmEscape(user));
+    const auto tail = fmt::format(R"(],"tools":{},"tool_choice":"required","max_tokens":{},"temperature":0}})", toolJson,
+                                  300 + std::max(0, settingOr<int32>("bots.LLM_THINK_TOKENS", 0)));
+    return { head, tail };
+}
+
+auto enqueue(std::string head, std::string tail, Context context) -> uint64
+{
+    const auto id = nextId++;
+    contexts[id]  = std::move(context);
+    std::lock_guard lock(shared.mutex);
+    shared.jobs.push_back(Job_{ id, std::move(head), std::move(tail) });
+    shared.wake.notify_one();
+    return id;
+}
+
 } // namespace
 
 auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> uint64
 {
-    if (!settings::get<bool>("bots.LLM_ORDERS") || PSpeaker == nullptr || PSpeaker->PParty == nullptr || bots.empty())
+    if (!settingOr<bool>("bots.LLM_ORDERS", false) || PSpeaker == nullptr || PSpeaker->PParty == nullptr || bots.empty())
     {
         return 0;
     }
@@ -1405,8 +1535,7 @@ auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<
         return 0;
     }
 
-    static std::once_flag started;
-    std::call_once(started, [] { std::thread(worker).detach(); });
+    ensureWorker();
 
     std::vector<std::string> botNames;
     std::vector<uint32>      botIds;
@@ -1421,11 +1550,7 @@ auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<
         memberNames.push_back(memberName(PMember));
     }
 
-    std::string model;
-    if (const auto name = settings::get<std::string>("bots.LLM_MODEL"); !name.empty())
-    {
-        model = fmt::format(R"("model":"{}",)", escape(name));
-    }
+    const auto model = modelPrefix();
 
     // The party's last few lines before this one, so a follow-up or a correction reads in context.
     auto       earlier = partyChat(PSpeaker->PParty->GetPartyID());
@@ -1441,17 +1566,31 @@ auto askBrain(const std::string& text, CCharEntity* PSpeaker, const std::vector<
     const auto said = earlier.empty() ? line : fmt::format("Earlier party chat, for context:\n{}\n\nThe line to act on:\n{}", fmt::join(earlier, "\n"), line);
 
     const auto system = fmt::format("{}{}", kRules, roster(PSpeaker, bots));
-    const auto head   = fmt::format(R"({{{}"messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}})", model, escape(system), escape(said));
-    const auto tail   = fmt::format(R"(],"tools":{},"tool_choice":"required","max_tokens":{},"temperature":0}})", tools(botNames, memberNames),
-                                    300 + std::max(0, settings::get<int32>("bots.LLM_THINK_TOKENS")));
+    auto [head, tail] = brainParts(model, system, said, tools(botNames, memberNames));
+    return enqueue(std::move(head), std::move(tail), Context{ text, PSpeaker->getName(), botIds });
+}
 
-    const auto id = nextId++;
-    contexts[id]  = Context{ text, PSpeaker->getName(), botIds };
+void askHuntReply(const std::string& from, const std::string& text)
+{
+    if (!settingOr<bool>("bots.LLM_ORDERS", false) || from.empty())
+    {
+        return;
+    }
+    if (std::ranges::all_of(text, [](const unsigned char c) { return std::isspace(c) != 0; }))
+    {
+        return;
+    }
 
-    std::lock_guard lock(shared.mutex);
-    shared.jobs.push_back(Job_{ id, head, tail });
-    shared.wake.notify_one();
-    return id;
+    ensureWorker();
+
+    const auto model = modelPrefix();
+
+    const auto system =
+        "A hunt leader asked this player whether they want in on one notorious monster. "
+        "Call hunt_yes if they want to come. Call hunt_no if they do not. Call no_action if it is unclear. Do not give party orders.";
+    const auto tools = R"([{"type":"function","function":{"name":"hunt_yes","description":"The player wants in on the hunt.","parameters":{"type":"object","properties":{},"required":[]}}},{"type":"function","function":{"name":"hunt_no","description":"The player does not want in.","parameters":{"type":"object","properties":{},"required":[]}}},{"type":"function","function":{"name":"no_action","description":"The reply is not a yes or a no.","parameters":{"type":"object","properties":{},"required":[]}}}])";
+    auto [head, tail] = brainParts(model, system, text, tools);
+    enqueue(std::move(head), std::move(tail), Context{ text, from, {}, true });
 }
 
 auto brainOutcomes(std::vector<Bot>& online) -> std::vector<BrainOutcome>
@@ -1468,6 +1607,28 @@ auto brainOutcomes(std::vector<Bot>& online) -> std::vector<BrainOutcome>
         const auto context = contexts.find(result.id);
         if (context == contexts.end())
         {
+            continue;
+        }
+
+        if (context->second.hunt)
+        {
+            bool yes = false;
+            bool no  = false;
+            if (result.answered)
+            {
+                for (const auto& call : result.calls)
+                {
+                    yes = yes || call.name == "hunt_yes";
+                    no  = no || call.name == "hunt_no";
+                }
+            }
+            const char* which = yes && !no ? "hunt_yes" : no ? "hunt_no" : "no_action";
+            ShowInfoFmt("bots: party brain on \"{}\": {}", context->second.text, which);
+            if (yes || no)
+            {
+                haremJudge(context->second.speaker, yes && !no);
+            }
+            contexts.erase(context);
             continue;
         }
 

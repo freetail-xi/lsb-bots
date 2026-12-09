@@ -65,3 +65,21 @@ rotate.onTrigger = function(player, count)
 end
 
 xi.module.registerCommand('rotatebots', rotate)
+
+---@type TCommand
+local camp = {}
+
+camp.cmdprops =
+{
+    permission = 1,
+    parameters = 's',
+}
+
+-- !botcamp: GM marks and built-spot switches. --json adds a BOTCAMP line for the caller.
+camp.onTrigger = function(player, line)
+    for _, text in ipairs(BotsCamp(player, line or '')) do
+        reply(player, text)
+    end
+end
+
+xi.module.registerCommand('botcamp', camp)

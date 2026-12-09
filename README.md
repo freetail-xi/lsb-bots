@@ -22,7 +22,7 @@ rest of the server treats it as a player. This fork builds on that to fill a 75-
 | Area | Highlights |
 |---|---|
 | Population | A pool of bots who log in and out in sessions, citizens who live in the cities, and city groups (linkshells) with their own homes and endgame |
-| Parties and camps | Era camp bands, with parties gathering at Selbina and the Dunes from level 10 and in Jeuno from 18; pulls, rest, spell coordination, Call for Help |
+| Parties and camps | Era camp bands, with parties gathering at Selbina and the Dunes from level 10 and in Jeuno from 18; pulls, rest, spell coordination, Call for Help. See "Parties" below |
 | Combat | Job-aware fighting, healing and support; weapon skills; Beastmaster solo play with jug pets |
 | Travel | Walking routes across zone lines, ships, chocobos and outpost warps, with party travel |
 | Items and crafts | Vendors, bazaars, gathering (HELM), fishing and crafting following guides; small purses and real bags |
@@ -32,6 +32,10 @@ rest of the server treats it as a player. This fork builds on that to fill a 75-
 
 The full list of features and switches is in **[BOTS_GUIDE.md](BOTS_GUIDE.md)**, the operator guide. For each switch it
 gives the default, what it does, what a player notices, what it needs, and how to check that it's working.
+
+## Parties
+
+With `PARTY_LOCAL_FIRST` on (it ships off), bot parties form from the bots nearby and look for a healer first. They pull by con, capped by party size and healer: a short party, or one with no healer or only a low one, pulls close to its own level. They pick camps whose prey they may actually pull, move on when a camp runs dry (`PULL_CLOCK_V2`), remember deaths and wipes, skip targets that sit beside a linking or aggressive monster, and walk to far camps in stages. A party with a real player tells the player when it is keeping pulls easy, and answers questions about healers; "pull anyway" lifts the cap. `BOTS_GUIDE.md` has the rules, the party switches with their defaults, and the log lines that show a party is healthy.
 
 ## Install
 

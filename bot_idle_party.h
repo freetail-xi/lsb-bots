@@ -1,0 +1,252 @@
+#pragma once
+
+// S415 R27 item 4 (logging only, no switch): why a bot-led party has not pulled. No server types:
+// tests/idle_party_test.cc compiles this header alone.
+//
+// Once a minute per party idle kIdleMs or more (no "is going for" since the party was first seen or since its last
+// pull), bot_pull.cpp watchIdleParty prints
+//   bots: idle party: <leader> (<n> members, <k> at camp|here, camp <zone or none>, idle <m> min): <state> - <reason>
+// and once an hour a summary by state and by reason category. The facts are the pull/hold state the code already
+// keeps (Pull's last wait key, the "nothing to pull" stamp, the skip flags, the head-out notes); nothing is recomputed
+// except the cap level for a "nothing pullable" line.
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+
+namespace bots::idleparty
+{
+
+inline constexpr std::int64_t kIdleMs    = 10 * 60 * 1000; // idle this long before a line
+inline constexpr std::int64_t kLineMs    = 60 * 1000;      // at most one line per party per minute
+inline constexpr std::int64_t kFreshMs   = 90 * 1000;      // a wait key / "nothing" stamp older than this is stale
+inline constexpr std::int64_t kNoteMs    = 5 * 60 * 1000;  // a head-out note (no camp, no healer) this long
+inline constexpr std::int64_t kSummaryMs = 60 * 60 * 1000;
+
+enum class State
+{
+    Forming,   // recruiting, no camp picked yet
+    Heading,   // walking out to the camp (or back to it)
+    Gathering, // camp held, the party has not gathered there yet
+    AtCamp,
+    NoCamp, // in town (or a field) with no camp
+};
+
+inline auto stateName(const State s, const bool town) -> std::string
+{
+    switch (s)
+    {
+        case State::Forming:
+            return "forming (recruiting)";
+        case State::Heading:
+            return "heading out / walking";
+        case State::Gathering:
+            return "gathering at camp";
+        case State::AtCamp:
+            return "at camp";
+        case State::NoCamp:
+            return town ? "in town with no camp" : "in the field with no camp";
+    }
+    return "unknown";
+}
+
+struct Facts
+{
+    bool        recruiting{}; // a recruit row with no camp picked (campAvg 0, not at camp)
+    bool        heading{};    // headingOut or a walk back (returnUntil)
+    bool        hasCamp{};    // a Pull is held for this leader
+    bool        gathering{};  // camp held, not gathered there yet (gather gate open / ready's campAtMs unset)
+    bool        town{};
+    int         members{};
+    std::string busy;      // the leader's own errand: "mission", "shop", "afk", "dead", ... (empty: none)
+    std::string away;      // a member alive in another zone (or zoning), empty: none
+    int         awayZone{}; // its zone (0: zoning)
+    std::string waitKey;   // Pull's last wait key, when fresh (waitingOn / waitSay / the gather wait "gather:k/N")
+    bool        nothing{}; // fresh: the puller found nothing to pull
+    int         capTop{ -1 }; // the highest pull level now (only read with nothing)
+    bool        shortCap{}; // the short cap refused a mob since the last pull
+    bool        compCap{};  // the composition cap is in force / refused a mob
+    bool        linkCap{};  // the link rule refused a mob
+    std::string note;       // a fresh head-out note: "no camp to head to", "no healer / recruiting"
+};
+
+struct Verdict
+{
+    State       state{};
+    std::string reason;   // the line's text
+    std::string category; // the summary's bucket (no names or numbers)
+};
+
+inline auto startsWith(const std::string& s, const char* prefix) -> bool
+{
+    return s.rfind(prefix, 0) == 0;
+}
+
+inline auto stateOf(const Facts& f) -> State
+{
+    if (f.hasCamp)
+    {
+        return f.gathering ? State::Gathering : State::AtCamp;
+    }
+    if (f.heading)
+    {
+        return State::Heading;
+    }
+    if (f.recruiting)
+    {
+        return State::Forming;
+    }
+    return State::NoCamp;
+}
+
+inline auto awayReason(const Facts& f) -> Verdict
+{
+    return { {}, "waiting for " + f.away + " to arrive (" + (f.awayZone != 0 ? "zone " + std::to_string(f.awayZone) : std::string("zoning")) + ")",
+             "waiting for a member" };
+}
+
+inline auto nothingReason(const Facts& f) -> Verdict
+{
+    std::string kinds;
+    const auto  add = [&](const bool on, const char* what)
+    {
+        if (on)
+        {
+            kinds += kinds.empty() ? what : std::string("/") + what;
+        }
+    };
+    add(f.shortCap, "short");
+    add(f.compCap, "comp");
+    add(f.linkCap, "link");
+    std::string text = "nothing pullable (";
+    text += f.capTop >= 0 ? "cap lv" + std::to_string(f.capTop) : std::string("no cap level");
+    text += kinds.empty() ? std::string(")") : ", " + kinds + ")";
+    return { {}, text, "nothing pullable" };
+}
+
+// The concrete blocker, from the facts the code keeps. "unknown" when none applies.
+inline auto classify(const Facts& f) -> Verdict
+{
+    const auto state = stateOf(f);
+    const auto out   = [&](Verdict r)
+    {
+        r.state = state;
+        return r;
+    };
+    if (!f.busy.empty())
+    {
+        return out({ {}, "leader busy (" + f.busy + ")", "leader busy" });
+    }
+    if (state == State::AtCamp || state == State::Gathering)
+    {
+        const auto& k = f.waitKey;
+        if (startsWith(k, "toofew:"))
+        {
+            return out({ {}, "too few here (" + k.substr(7) + ")", "too few here" });
+        }
+        if (k == "rest full")
+        {
+            return out({ {}, "rest to full", "rest to full" });
+        }
+        if (startsWith(k, "away:"))
+        {
+            if (!f.away.empty())
+            {
+                return out(awayReason(f));
+            }
+            return out({ {}, "waiting for " + k.substr(5) + " to arrive", "waiting for a member" });
+        }
+        if (k == "away")
+        {
+            return out({ {}, "leader away from camp", "leader away from camp" });
+        }
+        if (startsWith(k, "gather:"))
+        {
+            return out({ {}, "waiting for the party (" + k.substr(7) + " at camp)", "gathering" });
+        }
+        if (k == "fight" || k == "busy" || k == "trouble")
+        {
+            return out({ {}, "fighting", "fighting" });
+        }
+        if (k == "nothing" || k == "none at all" || (k.empty() && f.nothing))
+        {
+            return out(nothingReason(f));
+        }
+        if (!k.empty())
+        {
+            return out({ {}, "ready hold " + k, "ready hold" });
+        }
+        if (f.nothing)
+        {
+            return out(nothingReason(f));
+        }
+        if (!f.away.empty())
+        {
+            return out(awayReason(f));
+        }
+        return out({ {}, "unknown", "unknown" });
+    }
+    if (!f.note.empty())
+    {
+        return out({ {}, f.note, f.note });
+    }
+    if (!f.away.empty())
+    {
+        return out(awayReason(f));
+    }
+    if (state == State::Heading)
+    {
+        return out({ {}, "on the way to camp", "on the way to camp" });
+    }
+    if (state == State::Forming)
+    {
+        return out({ {}, "recruiting (" + std::to_string(f.members) + " members)", "recruiting" });
+    }
+    return out({ {}, "unknown", "unknown" });
+}
+
+// Idle since: the later of first seen and the last pull. A line is due when idle kIdleMs+ and the last line is a minute old.
+inline auto lineDue(const std::int64_t idleSince, const std::int64_t lastLine, const std::int64_t now) -> bool
+{
+    return now - idleSince >= kIdleMs && (lastLine == 0 || now - lastLine >= kLineMs);
+}
+
+// "a 2, b 1" from a count map, largest first (ties by name).
+inline auto countsText(const std::map<std::string, int>& counts) -> std::string
+{
+    std::multimap<int, std::string, std::greater<>> byCount;
+    for (const auto& [k, n] : counts)
+    {
+        byCount.emplace(n, k);
+    }
+    std::string text;
+    for (const auto& [n, k] : byCount)
+    {
+        text += (text.empty() ? "" : ", ") + k + " " + std::to_string(n);
+    }
+    return text.empty() ? std::string("none") : text;
+}
+
+// ---- S415 R32 (PARTY_LOCAL_FIRST): a leader's shop trip ----
+// A member's trip ends when it joins a party ("stops shopping: joined a party"); a leader kept its own, and its party sat
+// "at camp - leader busy (shop)". A bot that leads (a recruit row, or a party of two or more it leads) drops its shop trip
+// ("stops shopping: leads a party") when the trip began before the lead (its recruit row), or the party holds a camp, is
+// heading out or walking back, or the trip's vendor is in another zone. A trip begun while recruiting in the same town
+// (a weapon buy beside the party) may finish. The same rule refuses a new trip while leading.
+struct LeadShopFacts
+{
+    bool on{};          // PARTY_LOCAL_FIRST
+    bool leads{};       // a recruit row, or leader of a party of 2+
+    bool tripBefore{};  // the trip began before the recruit row
+    bool campOrOut{};   // the party holds a camp (recruit campAvg / atCamp), heads out, or walks back
+    bool otherZone{};   // the vendor is not in the leader's zone
+    bool errand{};      // S415 R33: the first-spell party errand (a healer's first Cure): never dropped or refused
+};
+
+inline auto leadDropsShop(const LeadShopFacts& f) -> bool
+{
+    return f.on && f.leads && !f.errand && (f.tripBefore || f.campOrOut || f.otherZone);
+}
+
+} // namespace bots::idleparty

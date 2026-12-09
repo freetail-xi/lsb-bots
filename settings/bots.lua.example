@@ -8,49 +8,429 @@ xi.settings = xi.settings or {}
 
 xi.settings.bots =
 {
-    ENABLED        = true,
+    ENABLED        = false, -- false: the module stays off and no bot logs in (off by default; set true to turn it on)
     MAX_ONLINE     = 36,  -- Bots online at once while real players are connected; those in a zone with no real player stand idle
+    -- This process's pool ceiling, citizens included. 0 keeps today's rule: MAX_ONLINE on one
+    -- map, or that number shared by how many zones this process serves. Cohort bots stay outside
+    -- it (KEY_BOTS_ONLINE and the other ONLINE counts). While split, each process reads
+    -- MAP_CAP_<zoneport> when that key is present, and MAP_CAP when it is not. One map
+    -- ignores the port keys. The port is the one in "bots: map <port> serves". A shared
+    -- settings file can hold both, for example MAP_CAP_54230 = 400 and MAP_CAP_54231 = 400.
+    -- Those keys are not set here, so an env var for one of them does nothing until the
+    -- key is added. 0 on one map changes nothing.
+    MAP_CAP        = 0,
     LOGIN_INTERVAL = 8,   -- Seconds between bot logins
-    LOGOUT_GRACE   = 180, -- Seconds after the last real player leaves before the bots go
+    KEEP_ONLINE      = false, -- Test servers: keep the pool logged in with no real player on (overnight watches)
+    -- While KEEP_ONLINE is holding the pool and no real player has been on for LOGOUT_GRACE,
+    -- the pool cap is this instead of MAX_ONLINE. 0 is off: the cap stays MAX_ONLINE.
+    -- A real player coming back uses MAX_ONLINE again. Logins still wait LOGIN_INTERVAL,
+    -- and the drop back down is the same one-bot-a-second over-cap logout. Both numbers go
+    -- through the split share. A non-zero MAP_CAP still replaces either one.
+    EMPTY_MAX_ONLINE = 0,
+    LOGOUT_GRACE     = 180, -- Seconds after the last real player leaves before the bots go
+    LOGOUT_PER_TICK  = 2,   -- How many bot logouts run in one tick. Each one saves the character
+    LOGOUT_BUDGET_MS = 50,  -- Stop after this many milliseconds of logouts in a tick; the rest wait. The map watchdog is 2 seconds
     ROTATE_MINUTES = 20,  -- Every this many minutes one bot outside a party swaps for another. 0 turns it off
     SESSION_MIN    = 20,  -- Minutes. Each login rolls a session at least this long
     SESSION_MAX    = 120, -- Minutes. And at most this long. At the end the bot logs out once it is free. 0 turns sessions off
-    CATCH_UP       = true, -- Exp for time offline, granted once on the next login after at least an hour away. false turns it off
+    CATCH_UP       = false, -- Exp for time offline, granted once on the next login after at least an hour away. false turns it off (off by default; set true to turn it on)
+    -- Bots begin as new players. false: nothing in this switch runs, and the keys below win.
+    -- true forces the player way, whatever those keys say: no creation at the pool level,
+    -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
+    -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, LIMIT_BREAKS, JOB_UNLOCKS_EX, SMALL_PURSE, MOVE_MISSIONS,
+    -- MOVE_TOUCH, MOVE_WARPS, MOVE_SHIPS, MOVE_SERVICES, MOVE_FREE, MOVE_PARTY, ENDGAME_WAKE and CROWD treated as on.
+    -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
+    -- NATURAL_MAGIC is forced on. The character wipe is fresh-start-reset.sql, run by hand
+    -- with the map stopped. Citizens (the CITIZENS lowest char ids) are not in that wipe.
+    -- The card is bot_pool.card_job, card_level, card_subjob, and card_sublevel, copied once
+    -- from the pool row and capped at 75. CARD_BEYOND is a separate switch and is not forced on.
+    FRESH_START    = false,
+    -- The card's ladder (starting job, subjob quest, unlocks, limit breaks, Maat, the card's jobs).
+    -- false: nothing in the planner runs, and reviewJob is unchanged.
+    -- On with FRESH_START, the card's two jobs are the job plan and think follows the ladder.
+    -- On without FRESH_START, only GOALS_LOG_BOT prints. The planner never teleports and never grants items or exp.
+    GOALS          = false,
+    GOALS_LOG_BOT  = "", -- That bot's name. Login prints "bots: <name> goal <n>/<total>: <goal>".
+    -- Skills and spells the way a player earns them. false: prepare still caps skills, grants
+    -- every spell, sets blue magic, and grants Corsair rolls. true: those stop. A spell the
+    -- job can cast and does not know is a scroll from the vendor that sells it, or a drop
+    -- when no vendor does. FRESH_START forces this on. Blue magic is not a scroll.
+    NATURAL_MAGIC  = false,
+    -- While NATURAL_MAGIC is on, a Blue Mage learns a spell by killing a mob that used it
+    -- and sets the spells it has learned. true is the default even when this line is absent.
+    -- false leaves the "waits on a mob" line and does not hunt or set blue spells.
+    BLUE_LEARN     = true,
+    -- Maat's limit breaks, LB1 through LB5 (In Defiant Challenge through Shattering Stars), and
+    -- LB6 through LB10 when LEVEL_CAP is above the cap that break lifts. false: nothing in that
+    -- walk runs. The planner still lists the breaks and logs them not built yet.
+    -- FRESH_START forces this on. It does not change MAX_LEVEL.
+    LIMIT_BREAKS   = false,
+    -- Highest level a bot works toward. Retail steps are 75, 80, 85, 90, 95, and 99.
+    -- Anything else rounds down to a step (a value under 75 stays 75) and is logged once.
+    -- It never goes above main.MAX_LEVEL. That clip is logged once. 75 is today's behaviour.
+    LEVEL_CAP      = 75,
+    -- Once the card is done (for example 75 DRK / 37 SAM), keep levelling the home job toward
+    -- LEVEL_CAP, through the genkai gates at 75, 80, 85, 90, and 95. false: stop at the card.
+    -- The stored card_level stays LEAST(level, 75). FRESH_START does not force this on.
+    CARD_BEYOND    = false,
     ACTIVE_EVERYWHERE = false, -- Test: bots in zones with no real player hunt and fight too, instead of standing idle. Costs tick time
+    TICK_PROFILE      = false, -- Once a minute, next to the tick line: ms in idle think, mob walks, pathing, route search, settle, party walks, bot SQL, navq, and near/away think time
+    -- A zone with no real player does not build or keep position packets from one bot to another.
+    -- Chat, party invites, and call for help still arrive. A player who walks in still sees every bot.
+    -- false leaves packets alone only if this has not been on since the process started. Turning it
+    -- on clears each bot's SpawnPCList, and bots never send 0x015 to refill it. Turning it off, or a
+    -- player entering, does not restore bot-to-bot updates until a restart or each bot zones again.
+    QUIET_ZONES       = false,
+    PATH_BUDGET_MS    = 0, -- Milliseconds per tick shared by bot navmesh queries (PathTo, FindPath, findClosestValidPoint, raycast) in follow, combat, wander, and route walks. 0 is off, and pathing is unchanged. While this is on, bots in a zone with a real player take their queries first; the rest use what is left, and a deferred query waits. The route search cap (8 plans, 2 ms) still applies and, while this is on, counts toward the same budget. The route planner shares this budget: its first MOVE_PLAN_MIN_SLICES slices each tick do not ask it, every later slice needs budget room (the bots in a player's zone think first and can spend it all). Read the minute's "path budget spent" line to see where it goes
+    -- Bots in a zone with no real player call think() every this many logic ticks (400 ms), staggered by character id.
+    -- 1 is off: every bot thinks every tick. A bot in a player's zone, in a real player's party, helping one,
+    -- a Sage, or a pilot with a decision waiting still thinks every tick. An engaged bot away from players
+    -- thinks every min(this, 2) ticks. The core AI keeps auto-attacking between thinks.
+    AWAY_THINK_EVERY  = 1,
 
     BOTS_PER_PLAYER_ZONE = 10, -- Bots outside a party kept in every zone a real player is in. 0 turns it off
     CAMP_CHANCE          = 70, -- Percent of logins that start at a camp for the bot's level instead of the pool home
-    HUNT                 = true, -- Bots without a party hunt monsters near their level, in zones with real players
-    BOT_PARTIES          = true, -- Unpartied bots in a zone with real players sometimes team up and hunt together
+    HUNT                 = false, -- Bots without a party hunt monsters near their level, in zones with real players (off by default; set true to turn it on)
+    BOT_PARTIES          = false, -- Unpartied bots in a zone with real players start a party and recruit up to six, then head to a camp (off by default; set true to turn it on)
+    CAMP_TABLE           = true, -- Parties camp from the level table and move on as they level. false keeps the old camp pick
+    CAMP_MOVE_CHECK_SECONDS = 60, -- Seconds between move-on checks, besides the one right after a kill
+    -- GM marks from !botcamp, and !botcamp off on a built spot. false: bots keep the built camp spots
+    -- and ignore both. The commands still save. The test server turns this on in its own bots.lua.
+    CAMP_SPOTS           = false,
+    PARTY_LEVEL_SPREAD   = 3,  -- Levels. Every member stays within this of the leader's level when the party started (highest minus lowest at most twice this). Invites use it
+    PARTY_RECRUIT_MINUTES = 20, -- A party still short of 6 after this long disbands, and that leader waits this long before starting another. 0 never disbands
+    -- When a leader fills seats: the camp zone, then one zone line, then two, then farther.
+    -- No route, or an on-foot walk over MOVE_HOP_MINUTES (dungeons count as on foot), is never invited.
+    -- A bot outside the camp zone must be idle and not busy (shop, craft, fishing, auction, bazaar,
+    -- an activity or an errand). Inside one band the
+    -- job mix decides as before; a tie goes to a bot already walking to this band's meet
+    -- (with MEET_FIX also one already waiting in a meet zone), then the higher level.
+    -- false keeps today's invite: same zone, then a bot at the meet or already walking there from anywhere.
+    -- The test server turns this on in its own bots.lua.
+    RECRUIT_NEAR          = false,
+    -- S415 R15. A forming party fills from the leader's zone, its camp zone and its band's meet zones first, takes at
+    -- most 2 members from anywhere else, and never invites a far bot whose walk got stuck or failed in the last
+    -- 10 minutes, or whose every zone line toward the party is penalised (North Gustaberg lowland toward Konschtat too).
+    -- Three members in the leader's zone head out (a full party at once, a short one after 2 minutes of recruiting);
+    -- the apart members follow to the camp. An apart member stuck twice, or with no zone change for 5 minutes, is
+    -- dropped ("can't reach") and its seat refilled locally; the 15-minute "never reached" kick stays the limit.
+    -- false keeps the 1bb8d68 rules. The test server turns this on in its own bots.lua.
+    PARTY_LOCAL_FIRST     = false,
+    -- S415 R37. Needs PARTY_LOCAL_FIRST. One camp clock instead of the stall escapes (step-up, short-cap lift,
+    -- composition escape, link lift, dry clock). Each look at camp says why nothing was pulled; only "no prey it may
+    -- pull" time counts (resting and waiting for members pause it), and after 6 minutes of it the party moves: the
+    -- next spot, the next camp, a lower camp, or none (it waits in town). No window ever widens: a full party (6 at
+    -- camp with a real healer) pulls Very Tough to Incredibly Tough from the start, Tough only while a mob family that
+    -- killed it is marked there. A spot left this way is not camped again for 30 minutes. A real player's party is
+    -- told, never moved. false keeps the escapes as before.
+    PULL_CLOCK_V2         = false,
+    -- A full bot-led party (the leader is a bot) makes one bot leave so a real player in the XP band can join.
+    -- The player asks in a tell, or in /say or /party within 30 yalms, or stands within 40 with Seek Party on.
+    -- false leaves a full party as it is. The test server turns this on.
+    PARTY_MAKE_ROOM      = false,
+    HEALER_MP_RESERVE_PCT = 20, -- Percent. WHM, RDM, SCH, and GEO with a WHM or RDM sub keep this much MP for an emergency cure. Other spells wait
     SOLO_BELOW           = 10, -- Bots below this level solo in a starting area and are not put in bot-only parties. 0 turns this off
-    SOLO_ACTIVE          = true, -- Those soloing bots hunt even when no real player is in their zone. false keeps them idle until one is, as before
+    SOLO_ACTIVE          = false, -- Those soloing bots hunt even when no real player is in their zone. false keeps them idle until one is, as before (off by default; set true to turn it on)
+    -- On: under the solo band (SOLO_BELOW, at least 10), skip supply runs, sells, and
+    -- farm, gather, fish, craft, bazaar, and auction so the bot stays on the starter hunt.
+    -- A missing weapon is still bought. false leaves those trips as they are. The Gobbiebag
+    -- defer for that same band is not this switch.
+    SOLO_FOCUS           = false,
+    -- Off does no work on the tick. On: one line when a solo bot engages, casts under level 20,
+    -- picks up an add, dies, or disengages. The test server turns this on.
+    SOLO_LOG             = false,
+    -- On: an unpartied hunt picks Even Match or easier, and for 30 minutes skips a mob name
+    -- that killed that bot in that zone. A blue den, a solo camp, and seeking use that same
+    -- cap, so the bot is not walked to a spot the hunt will not take. A farm keeps the old
+    -- level window. The death book is read only by the solo hunt: its live pick and its camp,
+    -- spot and cluster choice. Farms, blue dens, seeking, supply, auction, crafting, selling and
+    -- missions never read it.
+    -- An order for that mob, a party, and an NM's con are not gated.
+    -- false is the old windows and no death book. The test server turns this on.
+    SAFE_SOLO_PICKS      = false,
+    -- A fresh bot party waits for its members before it pulls. On: the leader does not pull until
+    -- min(3, party size) members stand within 40 yalms of the camp in the camp zone, or 4 minutes
+    -- have passed since "heading to camp" (or a wipe's "heading back"); then it pulls anyway.
+    -- Logs "waits for the party (k/N at camp)" once per change. A party with a real player, or
+    -- told to "pull anyway", does not wait. A party leaving its band's meet town also prefers a
+    -- present-day camp over a past [S] one when one fits, and logs why it chose the camp.
+    -- false is the pull and the camp choice from before this switch. The test server turns this on.
+    PARTY_GATHER         = false,
+    -- Spread fresh level-1 logins across the three nations, and use both starter zones of each.
+    -- false: logins, solo hunting, and the census are unchanged. FRESH_START forces this on.
+    -- A nation already holding about a third of the online level-1 bots leaves the extras in the
+    -- login queue for a few minutes, then they log in anyway. Below SOLO_BELOW they hunt with no
+    -- real player in the zone, spread across the camps, and do not all claim one mob.
+    CROWD                = false,
+    -- Keep solo hunters, and one bot party where a party can camp, in the low field zones.
+    -- false: no check, and login, seeking, and party meets are unchanged. The test server turns this on.
+    -- A check runs every 60-120 seconds and sends at most 8 bots who are idle, seeking, or standing in a city.
+    -- ZONE_PRESENCE_FLOORS replaces solo floors, "zone=count,..." (100=4). Empty uses the built-in table.
+    -- Party floors stay the built-in ones. A mission, an errand, a shop trip, a real player's party, and a camp claim are left alone.
+    ZONE_PRESENCE        = false,
+    ZONE_PRESENCE_FLOORS = "",
+
+    -- /heal. Casters sit at or below REST_MP_PCT (and for low HP, as before) and stay down until both are full.
+    -- There is no switch back to resting after every cast. The party's healer stands early below REST_HEALER_WAKE_PCT.
+    -- In a fight, a magic user sits below REST_FIGHT_MP_PCT and stands once MP reaches REST_FIGHT_STAND_PCT
+    -- (sooner if that healer rule fires, or if a mob targets it). Out of a fight the 30 / full rule is unchanged.
+    REST_MP_PCT          = 30, -- MP percent. At or below this, the bot sits
+    REST_HEALER_WAKE_PCT = 50, -- HP percent. The party's healer stands to heal a member below this
+    REST_FIGHT_MP_PCT    = 20, -- MP percent. In a fight, a magic user sits below this
+    REST_FIGHT_STAND_PCT = 50, -- MP percent. In a fight, it stands once MP reaches this
+
+    -- Job changes. false leaves every bot on its pool job, with today's subjob (the level copied from the main).
+    JOB_CHANGE             = false, -- Bots change jobs and level other jobs. false is today's behaviour (off by default; set true to turn it on)
+    JOB_CHANGE_MINUTES     = 120,  -- Minutes of play between changes. 0 does not wait
+    JOB_LEVEL_SUB_CHANCE   = 30,   -- Percent. On a login or a town stop, chance to level the support job when it is under half the home job
+    JOB_LEVEL_EXTRA_CHANCE = 15,   -- Percent. On a login or a town stop, chance to play an extra job
+    JOB_NEVER_CHANGE_SHARE = 25,   -- Percent of bots who never leave their home job. They still take their support job as a sub once they are 18
 
     -- Gathering at a HELM point (harvesting, logging, mining, excavation). false leaves every bot behaving as before.
     GATHERING            = false, -- Solo bots may gather at a visible point in the zone. false changes nothing
     GATHER_CHANCE        = 15,    -- Percent. Each time a solo bot has nothing to hunt, the chance it gathers instead if a point is within 80 yalms
+    FISH_CHANCE          = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a rod and bait the bot can use
+    CRAFT_CHANCE         = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a recipe it can make, then it walks to that guild
+    CRAFT_GUIDE          = false, -- Follow the bg-wiki craft guide for this bot's skill. false keeps today's recipe pick
+    FISH_GUIDE           = false, -- Follow the bg-wiki fishing guide for this bot's fishing skill. false keeps today's spot and bait
+    FISH_DEBUG           = false, -- Test: one log line per cast, hook check, and reel ("fishdbg")
+    CRAFT_SUPPLY         = false, -- On a failed craft, plan one way to get the missing ingredient. false only remembers it
 
-    INVITE_SEEKERS       = true, -- A bot party at a camp, or in a fight, tells one seeking player it has room for, then invites. A tell of "no invites" stops that until restart
+    -- Buying supplies and selling loot at NPC shops. false leaves fishing, crafting, and the bag purge as they are.
+    SHOPPING         = false, -- A bot short a rod, bait, crystal, or a sold ingredient walks to that NPC and buys it
+    SHOP_GIL_SHARE   = 30,   -- Percent. A buy spends at most this much of the gil the bot is holding
+    SHOP_GIL_RESERVE = 1000, -- Gil left untouched. Below this, the bot does not buy
+    -- false: the share and the reserve above are unchanged.
+    -- true, and FRESH_START forces this on: SHOP_GIL_RESERVE is 0. A purse under 1000 may be spent
+    -- down to SHOP_GIL_FLOOR on one early buy (a weapon if the main hand is empty, then Cure or the
+    -- job's first spell scroll, then one cheap armour piece). The share no longer blocks a 67 gil scroll.
+    SMALL_PURSE      = false,
+    SHOP_GIL_FLOOR   = 10, -- Gil that early buy leaves. One lugworm is 9. A few gil for a home point warp when MOVE_WARPS is on. Ignored while SMALL_PURSE is off
+    -- false on Freetail. The test server turns this on in its own bots.lua, with SHOPPING = true.
+    -- On: keep one stack of each crystal a recipe within 10 skill uses, and other ingredients only
+    -- when that skill will use them soon. Sell the rest and the junk to an NPC when the purse cannot
+    -- pay the next core scroll or bronze piece (cap, harness, solea). A bot party may send one member
+    -- between pulls. The bag purge does not delete a stack a vendor would buy. NPC prices only.
+    -- Bazaars and the auction house are not this wage. AH_ENABLED stays false. FRESH_START does not force this on.
+    GIL_WAGE         = false,
+
+    -- What a bot does with no party. false keeps today's hunt, seek, and in-view gather.
+    ACTIVITIES           = false, -- off by default (the code default); set true to turn it on.
+    FARM_MINUTES         = 30, -- A material farm ends after this many minutes
+    -- Optional. A missing key keeps the built-in weight. Seeking is about a third so parties can still fill.
+    ACTIVITY_WEIGHTS     =
+    {
+        solo    = 22,
+        farm    = 14,
+        gather  = 12,
+        fish    = 8,
+        craft   = 8,
+        seeking = 36,
+        bazaar  = 10, -- Only while a finished fish, craft, or gather trip left something to list
+        auction = 10, -- Only while AH_ENABLED is on. A bot deposits surplus (lists it, on a player book) and, with AH_BUY, bids, then rests
+    },
+
+    -- Jeuno bazaars for fishers (Port Jeuno), crafters, and gatherers (Upper Jeuno). false changes nothing.
+    BAZAAR             = false,
+    BAZAAR_MARKUP      = 4,   -- Times BaseSell when the item has no completed auction_house sales
+    BAZAAR_SIT_MINUTES = 120, -- How long the bot sits after pricing, or until the bazaar is empty
+    BAZAAR_MESSAGE     = "Selling.", -- Comment shown on the bazaar
+
+    -- Idle bots in a city. false keeps today's stand and the short stroll between NPCs.
+    -- On: a free bot walks between landmarks, sits AFK, or bazaars something it already owns.
+    TOWN_LIFE       = false,
+    TOWN_WALK_PCT   = 55, -- share of the mood roll
+    TOWN_AFK_PCT    = 25, -- share of the mood roll that sits
+    TOWN_BAZAAR_PCT = 20, -- only a bot with something the pricer would list; otherwise walk or AFK
+    TOWN_BAZAAR_MAX = 1,  -- bots on one bazaar tile
+
+    -- Gear, ammo, tools, and medicine. Off, prepare and restock grant them. On, nothing is granted.
+    PLAYER_ITEMS          = false, -- On: buy, craft, gather, or hunt. Off: prepare and restock grant gear and supplies
+    PLAYER_BAGS           = false, -- On: key bots earn inventory from Gobbiebag. Off: prepare grows every bag to 80
+    PLAYER_JOBS           = false, -- On: a key bot unlocks a job by its quest. Off: a job change unlocks it at level 1
+    -- Support jobs. Off: prepare still grants unlockJob(0) when JOB_CHANGE is off. On: one of the two
+    -- quests, never both. Windurst walks The Old Lady (Vera, Mhaura). San d'Oria and Bastok walk
+    -- Elder Memories (Isacio, Selbina). A party that has already started one stays on that one.
+    -- FRESH_START forces this on.
+    SUBJOB_QUEST          = false,
+    -- Beastmaster solo. false leaves parties, camps, and jug pets as they are.
+    -- On: a BST main at 30 or higher, with the job unlocked, does not seek or join a bot party.
+    -- It charms a tough mob and fights easier ones with it, and calls a jug when charm is unsafe.
+    -- A real player's invite is still accepted. The BST unlock for a pool card is PLAYER_JOBS, not this switch.
+    BST_SOLO              = false,
+    -- BLU, COR, PUP, DNC, SCH, GEO, and RUN. Off: those seven still have no unlock quest.
+    -- On: the boarding permit, the cavernous maw, and Adoulin entry, then that job's quest.
+    -- FRESH_START forces this on. ENABLE_TOAU, ENABLE_WOTG, and ENABLE_SOA are not changed.
+    -- A job whose expansion flag is off is blocked, and the walk does not start.
+    JOB_UNLOCKS_EX        = false,
+
+    -- Auction house. AH_ENABLED false means no trip and no packets.
+    -- When freetail_storehouse_prices has rows, a deposit is paid immediately and a bid is that table's stock price.
+    -- A missing table keeps the player-book quote: sale median, listing fee, and the listing caps.
+    -- AH_BUY false means no bids. With PLAYER_ITEMS off, prepare and restock still grant gear and ammo.
+    -- With PLAYER_ITEMS on, a missed bid is not granted.
+    -- Turn on AH_BUY, then one buy switch at a time: materials, ammo, then gear.
+    AH_ENABLED            = false,
+    AH_SELL               = true, -- Deposits and listings. false: no sale trip even when AH_ENABLED is on
+    AH_BUY                = false, -- Master switch for bids. Off, or AH_ENABLED off, sends no Bid
+    AH_BUY_MATS           = false, -- One stack of wantedItem, and only when this bot cannot farm it
+    AH_BUY_AMMO           = false, -- One stack of the planned ammo. PLAYER_ITEMS off: restock grants one if the bid does not. On: it does not
+    AH_BUY_GEAR           = false, -- The next missing piece of the gear plan. PLAYER_ITEMS off: a miss still grants it. On: a miss does not
+    AH_LISTINGS_PER_BOT   = 2,  -- Player book: open listings for one character. A storehouse deposit is not a listing
+    AH_LISTINGS_PER_ITEM  = 3,  -- Player book: open bot listings of one item. Singles and stacks are counted apart
+    AH_LISTINGS_TOTAL     = 400, -- Player book: open bot listings of every item. Past this, a trip collects and does not post
+    AH_PLAYER_RESERVE     = 1,  -- Left unbought. Player book: real-player listings. Storehouse: stock of that item and form
+    AH_TRIPS_PER_MINUTE   = 4, -- How many auction trips may start in one minute
+    AH_TRIP_MINUTES       = 30, -- Rest after a trip, per bot
+    AH_KEEP               = 3,  -- Held back from listing for the bot's craft, wanted item, and crystals
+    AH_NPC_FACTOR         = 10, -- Player book: no-history list price, times BaseSell, times the quantity. The storehouse uses its own table
+    AH_PRICE_FLOOR_MULT   = 1,  -- Player book: list floor, times BaseSell, times the quantity posted
+    AH_PRICE_CEILING_MULT = 40, -- Player book: ceiling, times BaseSell, on the listing. A storehouse bid is the stock price, still inside the budget
+    AH_UNDERCUT           = 0,  -- Phase 1 posts the computed price. This is not applied
+    AH_MIN_GIL            = 1000,  -- Player book: skip the trip under this much gil (the fee is paid up front). A storehouse deposit has no fee
+    AH_GIL_RESERVE        = 10000, -- A bid will not leave the bot under this much gil
+    AH_BUY_BUDGET         = 50000, -- Gil one trip may spend on bids
+    AH_FEE_RESERVE        = 1000, -- Player book: do not list if gil after the fee would sit under this. Not used for a storehouse deposit
+    AH_CENSUS_MINUTES     = 10, -- Minutes between auction-house census reads
+
+    INVITE_SEEKERS       = false, -- A bot party at a camp, or in a fight, tells one seeking player it has room for, then invites. A tell of "no invites" stops that until restart (off by default; set true to turn it on)
 
     -- Townsfolk. The CITIZENS pool rows with the lowest char ids stay in one city: they walk, sit, and talk,
-    -- and they never party, hunt, or leave. 0 turns the feature off, and then nothing else changes.
-    CITIZENS            = 0,   -- How many pool bots are citizens. They log in first and count toward MAX_ONLINE
-    CITIZEN_ZONE        = 230, -- The city they live in (Southern San d'Oria)
-    CITIZEN_SAY_MINUTES = 4,   -- About how often each citizen speaks in /say, and only with a real player within 30 yalms. 0 turns it off
+    -- and they never party or hunt. 0 turns the feature off, and then nothing else changes.
+    -- CITIZEN_TRAVEL lets a few of them visit another city or town, then come home. false leaves them at home.
+    CITIZENS             = 0,   -- How many pool bots are citizens. They log in first and count toward MAX_ONLINE
+    CITIZEN_ZONE         = 230, -- The city they live in (Southern San d'Oria)
+    CITIZEN_JEUNO        = 0,   -- How many of those citizens live in Lower Jeuno instead. 0 leaves every citizen in CITIZEN_ZONE
+    CITIZEN_SAY_MINUTES  = 4,   -- About how often each citizen speaks in /say, and only with a real player within 30 yalms. 0 turns it off
+    CITIZEN_TRAVEL       = false, -- A citizen sometimes visits another city or town, then comes home. false leaves every citizen at home
+    CITIZEN_TRAVEL_HOURS = 4,     -- Real hours between one citizen's trips
+    CITIZEN_TRAVEL_MAX   = 3,     -- How many citizens of one home city may be away at once
+
+    -- Walking. false leaves every path, stand, and floor snap as it is today.
+    PATH_GUARD           = false, -- Stuck walks, off-mesh points, crowding, city courtesy, and multi-floor height
+    DOORS                = false, -- A guild, shop, bazaar, or auction walk clicks a closed door it comes within 3 yalms of
 
     PLAYER_LEEWAY        = 40, -- Yalms. Bots leave a real player's mobs alone inside this, and aren't placed this close. They still fight back
-    LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player; invites use it, and logins prefer it
+
+    -- A real player dealing with a bot: a /trade, an invite during fish/craft/bazaar, a wave, a claimed mob, a spot.
+    -- false leaves every one of those as it was.
+    INTERACTIONS         = false,
+    LOOT_PASS            = false, -- A bot passes one treasure slot a tick while a real player shares its pool. false leaves passes as they are
+    LOOT_AFTER_PASS      = false, -- Once every real player in the pool has passed, one bot may lot a drop it wants. false keeps that as a pass
+    ALLIANCE             = false, -- A bot party may join a real player's alliance and stay when that player leaves. false rewrites the invite into a party invite
+    -- Cohort endgame stays asleep until six members of that cohort are at the duty's level.
+    -- The count is char_stats and char_jobs, not the card. false: nothing here runs.
+    -- FRESH_START forces this on. SKY, SEA, DYNAMIS, DYNA_HOURGLASS, KEY_ALLIANCE, and HAREM_NM
+    -- stay the master off switches: a duty that is false does not run. A member below the
+    -- duty's level is not pulled into that zone. KEY_BOTS_POOL does not fill while this is on.
+    ENDGAME_WAKE         = false,
+    SKY                  = false, -- Follow that alliance's leader into Hall of the Gods, Ru'Aun Gardens, and the Shrine of Ru'Avitau. false waits outside
+    SEA                  = false, -- Follow that alliance's leader into Al'Taieu, the Grand Palace of Hu'Xzoi, and the Garden of Ru'Hmet. false waits outside
+    DYNAMIS              = false, -- Enter classic Dynamis with that alliance through the Trail Markings, after a real player is already inside. false waits outside
+    -- Several maps: each group logs in only on the map that serves its home city's meeting zone
+    -- (Bastok Markets, Southern San d'Oria, Windurst Woods, Lower Jeuno, unless HOME names another city).
+    -- The ONLINE count is that one map's share of the roster. It is not copied onto every map.
+    KEY_BOTS             = false, -- Keystone group: 50 key bots, 25 online, the only bots that alliance, follow into Sky/Sea/Dynamis, and party together. false leaves every bot as it is
+    KEY_BOTS_POOL        = 50, -- How many bot_pool rows stay flagged key_bot. Missing ones are filled once, highest level first
+    KEY_BOTS_ONLINE      = 25, -- Key bots kept online. They do not count toward MAX_ONLINE or MAP_CAP, and a logout is replaced by another key bot
+    KEY_LINKSHELL        = 'Keystone', -- Pearl every key bot wears. Letters only; '' turns that shell off
+    KEY_HOME             = 'bastok', -- Keystone's home city. Idle members gather there. bastok, sandoria, or windurst
+    JP_BOTS              = false, -- Japanese endgame group: 18 bots, all online, Japanese only. false leaves Keystone and the pool as they are
+    JP_BOTS_ONLINE       = 18, -- JP bots kept online. They do not count toward MAX_ONLINE, MAP_CAP, or KEY_BOTS_ONLINE
+    JP_LINKSHELL         = 'Yamato', -- Pearl every JP bot wears. Letters only; '' turns that shell off
+    JP_HOME              = 'sandoria', -- Yamato's home city. Idle members gather there. bastok, sandoria, or windurst
+    JP_ONLY_MINUTES      = 10, -- How often one player hears "jp only". Other lines from them are ignored until this passes
+    JP_LLM_MODEL         = '', -- JP bots' chat model on the router. '' uses LLM_MODEL
+    WINDY_BOTS           = false, -- Windurst group, Famiglia: 18 Tarutaru. Parties and endgame only with each other. false leaves the others as they are
+    WINDY_BOTS_ONLINE    = 18, -- Famiglia bots kept online. They do not count toward MAX_ONLINE, MAP_CAP, KEY_BOTS_ONLINE, or JP_BOTS_ONLINE
+    WINDY_LINKSHELL      = 'Famiglia', -- Pearl every Famiglia bot wears. Letters only; '' turns that shell off
+    WINDY_HOME           = 'windurst', -- Famiglia's home city. Idle members gather there. bastok, sandoria, windurst, or jeuno
+    HAREM                = false, -- Vanadiel's Harem: women who can hunt, roster 25, Jeuno. false leaves them in the pool
+    HAREM_ONLINE         = 18, -- Harem bots kept online. They do not count toward MAX_ONLINE, MAP_CAP, or the other cohort caps
+    HAREM_SIZE           = 25, -- How many pool rows may be flagged into the Harem, and how many pearls that shell holds
+    HAREM_LINKSHELL      = 'VanadielsHarem', -- Pearl every Harem bot wears. Letters only; '' turns that shell off
+    HAREM_HOME           = 'jeuno', -- Harem's home city. Idle members gather in Lower Jeuno. jeuno, bastok, sandoria, or windurst
+    HAREM_NM             = false, -- Hunt the NM table, and ask a real player of that level in first. false keeps ordinary camps
+    HUNT_HELP            = false, -- A hunt member answers a real player's say, shout, yell, or tell asking for help killing an NM. They party up, walk to the placeholders, and pass the NM drops. false leaves those lines as chat
+    SAGE_BOTS            = false, -- Sages: a few level-75 helper cards (WHM, RDM, THF, PLD, BRD, NIN) who wear the PLAYER_LS_NAME pearl and stay online. In that shell or by tell, one answers a game question in a line, and up to two take a help request (an NM camp, a quest, a mission, an escort) through HUNT_HELP's flow. false: none flagged, none answers
+    SAGE_BOTS_ONLINE     = 5, -- Sages kept online, 4 to 6. They do not count toward MAX_ONLINE, MAP_CAP, or the cohort caps
+    PLAYER_LS_NAME       = 'Waypoint', -- The players' linkshell. Letters only. Also the name the server module player_linkshell.lua hands out
+    PLAYER_LS            = false, -- Read by the server module player_linkshell.lua, not the bot module: every real player gets the PLAYER_LS_NAME pearl at login. Test server only for now
+    KEY_ALLIANCE         = false, -- Keystone, Yamato, or Famiglia parties ally on their own, led by the bot holding the entry item. false leaves alliances as they are
+    KEY_ALLIANCE_MINUTES = 5, -- How often that leader looks for other full parties of the same cohort
+    KEY_ALLIANCE_IDLE_MINUTES = 30, -- Break that alliance if no event zone was entered. 0 does not break on the clock
+    EVENT_SCHEDULE       = false, -- false: events start whenever their own switches allow. true: only in the slots below, on this machine's clock
+    EVENT_SKIP_CHANCE    = 10, -- Percent. A scheduled night is skipped or moved one day ("not enough people")
+    EVENT_GATHER_MINUTES = 30, -- Minutes before the start that the group meets in its home city
+    HNM_CAMP             = false, -- Harem may camp Fafnir, Adamantoise, or Behemoth when that window is open, any hour, one small party. A real player camping or claiming it is left alone. Also turns on pop tells and drop reservations for those kings ("tell me when Fafnir's up", "reserve Ridill")
+    KEY_SCHEDULE         = 'sat 14:00 dynamis; tue 20:00 sky; thu 20:00 sky', -- day, 24h time, sky|sea|dynamis. A bad string logs once and this week is used
+    JP_SCHEDULE          = 'sun 08:00 dynamis; wed 08:00 sea; fri 08:00 sky', -- 08:00 server local is a JP evening on an Eastern host
+    WINDY_SCHEDULE       = 'mon 20:00 sky; wed 20:00 dynamis; sat 19:00 sea', -- day, 24h time, sky|sea|dynamis. Same form as KEY_SCHEDULE
+    HAREM_SCHEDULE       = 'wed 14:00 nm; fri 20:00 nm; sun 19:00 nm', -- nm or hunt. While EVENT_SCHEDULE is on, a new EG_FARM party forms only Tue/Thu/Sat 20:00 (no separate string)
+    DYNA_HOURGLASS         = false, -- Key bots earn a Prismatic Hourglass in game: the vial cutscene, then the goblin trade. Needs KEY_BOTS and DYNAMIS
+    DYNA_HOURGLASS_AT_ONCE = 2, -- How many of those errands may run at once, so a Keystone party is not emptied
+    DYNA_HOURGLASS_COST    = 50000, -- Gil for the hourglass when main.PRISMATIC_HOURGLASS_COST is not loaded. The bot spends its own gil
+    POOL_ERRANDS           = false, -- Pool bots (key_bot 0) do nation missions, the card's job unlocks, and Gobbiebag. Beastmaster runs only for a BST card. FRESH_START forces this on. false leaves those to cohort bots
+    MISSIONS               = false, -- Cohort bots do their nation's missions 1-1 through 1-3 in game. Needs that cohort's switch. Pool bots need this and POOL_ERRANDS
+    MOVE_MISSIONS          = false, -- Key bots walk zone lines on a mission trip, and on the hourglass errand. Needs MISSIONS
+    MOVE_TOUCH             = false, -- On that walk, register one Home Point or Survival Guide per hop. Needs MOVE_MISSIONS
+    MOVE_WARPS             = false, -- On that walk, take one Home Point, Survival Guide, or Warp the bot can pay for. Needs MOVE_MISSIONS
+    MOVE_SHIPS             = false, -- On that walk, buy a ferry ticket and ride the schedule, board an airship the bot already has a pass for, and take a spire or Delkfutt exit. Needs MOVE_MISSIONS
+    MOVE_SERVICES          = false, -- On that walk, rent a chocobo or pay an outpost teleporter the bot has unlocked. FRESH_START forces this on. The licence quest runs once when a route wanted a chocobo
+    MOVE_FREE              = false, -- Hunting, roaming, fishing, crafting, shop, bazaar, auction, and the Dynamis entry zone walk zone lines. FRESH_START forces this on. balance and placeAt stay where they are
+    MOVE_PARTY             = false, -- Party follow, the recruit yank, a camp head-out and the wipe return, and the starter yank walk zone lines. FRESH_START forces this on
+    -- false: a party meet whose route search never gets a plan slot stands until logout with no log line.
+    -- true: the meet logs "meet waiting: <reason>" and "meet walk starts", keeps the three tries and the 60s closed hold,
+    -- and travel()s (the instant move) after the third failed walk, a hop-cap deny, or ten minutes with no hop.
+    -- A meet across the sea without a ship pass never teleports: it is dropped after ten minutes ("meet refused: no ship pass").
+    -- false: a hop-cap deny holds the meet until that deny ends, and a missing ship pass holds it for MOVE_HOP_MINUTES.
+    -- true also backs off a "no vendor" want for 6 hours. The test server turns this on.
+    MEET_FIX               = false,
+    MOVE_TIE_SECONDS       = 60, -- Two routes this close, in seconds, are the same trip: take the one that spends less gil
+    MOVE_DETOUR_MINUTES    = 2,  -- Extra minutes a registration may add to the current hop
+    MOVE_HOP_MINUTES       = 30, -- A mission walk longer than this is not started. 0 is treated as 1
+    MOVE_PLANS_PER_TICK    = 8,  -- How many route searches may start on one think. 0 is treated as 1
+    MOVE_PLAN_MS           = 2,  -- Milliseconds of route search per think. 0 is treated as 1, and it also counts toward PATH_BUDGET_MS when that is set. This is the planner's own ceiling and always applies, reserved slices included
+    MOVE_PLAN_MIN_SLICES   = 2,  -- Route search slices per tick (new or continuing, up to 48 zones each) that run even when PATH_BUDGET_MS is spent. MOVE_PLAN_MS and MOVE_PLANS_PER_TICK limit them, and they stop once the tick's path time reaches PATH_BUDGET_MS + MOVE_PLAN_MS, so the worst tick is that total. 0 is the R7 rule in full (also one slice per think). Without them the planner gets only what the bots in a player's zone leave of PATH_BUDGET_MS (about 1 slice per tick at 784 bots and 4 ms). 0: no reserved slices
+    MOVE_FALLBACK_SECONDS  = 60, -- Seconds without progress before that walk warps or takes one instant hop. 0 leaves a failed walk as a stop
+    MISSION_RANK           = false, -- After rank 2, key bots trade crystals to the home gate guard until the next mission's rank bar. Needs MISSIONS
+    MISSION_RANK_FARM_MINUTES = 60, -- Minutes to hunt for a crystal before a key bot goes back to normal play for an hour
+    MISSION_ABROAD         = false, -- 2-1 and Journey Abroad talks and trades, stopping at the foreign BCNM. Needs MISSIONS and MISSION_RANK
+    MISSION_CHECK_SECONDS = 30, -- How often a key bot looks for its next mission step. A trip already walking still moves every tick
+    MISSION_BCNM           = false, -- Burning-circle registration, the fight, and the win. Needs MISSIONS. With MISSION_ABROAD, 2-3 can finish
+    MISSION_TO_RANK6       = false, -- 3-1 through 5-2, through rank 6. Needs MISSIONS, MISSION_RANK, MISSION_ABROAD, and MISSION_BCNM
+    MISSION_BEADEAUX       = false, -- Mysteries of Beadeaux before the Aurastone, when a Qulun key item is missing. Needs MISSIONS and MISSION_TO_RANK6
+    LEVEL_WINDOW         = 10, -- Levels. Balance won't send a bot further than this from the player, and logins prefer it. Invites use PARTY_LEVEL_SPREAD
+
+    -- Operator panel outbox (bot_panel_say): a bot the operator names speaks that queued line. Test server only.
+    PANEL_CHAT = false,
+
+    -- GM command queue (bot_panel_gm). The map runs each queued line as that online character,
+    -- through the normal !command path, so their GM level and the command's permission apply.
+    -- Test server only. false: the table is not read. An account id that is not listed is refused.
+    PANEL_GM = false,
+    PANEL_GM_ACCOUNTS = { }, -- account ids, for example { 2019 }. Empty refuses every row.
+    -- Live state for the second screen (bot_panel_players): where a real player is, their party, camp, gear, and who is nearby. Test server only.
+    PANEL_PLAYERS = false,
 
     -- Chat through any OpenAI-style chat completions endpoint. Personalities are in bot_pool.personality.
     -- Default is the local llama-server (systemctl --user start lsb-chat). For a hosted API, e.g. OpenAI:
     --   LLM_URL = 'https://api.openai.com/v1/chat/completions', LLM_API_KEY = 'sk-...', LLM_MODEL = 'gpt-4o-mini'
     -- An API key here is a secret: keep this file private (chmod 600).
-    CHAT_ENABLED = true,
-    LLM_URL      = 'http://127.0.0.1:8085/v1/chat/completions',
+    CHAT_ENABLED = false, -- off by default (the code default); set true to turn it on.
+    LLM_URL      = 'http://127.0.0.1:8085/v1/chat/completions', -- OpenAI-style chat completions endpoint
     LLM_API_KEY  = '', -- sent as "Authorization: Bearer <key>" when set
     LLM_MODEL    = '', -- required by hosted APIs; llama-server ignores it
     LLM_TIMEOUT  = 30, -- seconds
     LLM_THINK_TOKENS = 0, -- added to each reply's token limit for a reasoning model, whose thinking counts against it; 0 for others
-    LLM_ORDERS   = true, -- the model reads party chat for requests and picks which bot does what; false uses keyword matching
+    LLM_ORDERS   = false, -- the model reads party chat for requests and picks which bot does what; false uses keyword matching (off by default; set true to turn it on)
+
+    -- One named bot asks the chat model what to do next. Off, every bot is unchanged. Test server only.
+    ORB_PILOT              = false, -- Master switch. false leaves every bot as it is
+    ORB_PILOTS             = '', -- Comma-separated bot names, for example Kagkor. Anyone not listed is unchanged
+    ORB_PILOT_SECONDS      = 60, -- How often an idle piloted bot asks, in seconds. 0 means 60. A running lease is not polled. An event asks sooner
+    ORB_PILOT_MODEL        = '', -- Model name on the chat router. '' uses LLM_MODEL
+    ORB_PILOT_MAX_PER_HOUR = 90, -- Pilot requests per bot in an hour. 0 means 90
 
     CHAT_PARTY_MINUTES = 4,  -- About this often a bot in your party starts some small talk (and sometimes after a fight). 0 turns it off
     CHAT_SHOUT_MINUTES = 10, -- About this often a bot without a party shouts for one, when real players are in its zone. 0 turns it off
@@ -58,4 +438,10 @@ xi.settings.bots =
     -- Half the pool wears this linkshell's pearl; send any of them a tell asking for a pearl to join. Letters only; '' turns it off
     LINKSHELL              = 'Wanderers',
     CHAT_LINKSHELL_MINUTES = 6, -- About this often someone in it says something, while a real player wears the pearl. 0 turns it off
+
+    -- Endgame farm parties. Off by default: nothing in the farm path runs until EG_FARM is true.
+    -- One party of six level-75 bots farms Halvung, Mount Zhayolm, then Aydeewa, and sits a Lower Jeuno bazaar.
+    EG_FARM         = false, -- Master switch
+    EG_PARTIES      = 1,     -- How many farm parties to form. 0 forms none. More than 3 is treated as 3
+    EG_FARM_MINUTES = 90,    -- Minutes at a camp before Jeuno. 0 means 90. A bag with fewer than 3 free slots also sends them
 }
