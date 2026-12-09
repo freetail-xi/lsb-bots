@@ -2631,6 +2631,7 @@ struct MissionTrip
     bool              job{};           // a job-unlock quest, not a nation mission
     bool              subjob{};        // The Old Lady or Elder Memories, not a nation mission and not a job unlock
     bool              lb{};            // a limit break, not a nation mission and not a job unlock
+    bool              af{};            // an artifact quest, not a nation mission and not a job unlock
     bool              jobUpdate{};     // send 0x05B update before the event end
     bool              jobUpdated{};    // that update has been sent for the open event
     uint32            jobWin{};        // battlefield win option, when the script reads it
@@ -2873,6 +2874,13 @@ struct Bot
     bool                        subjobStarted{}; // the starts line has been printed
     bool                        subjobNoted{};   // the unlock line has been printed
     timer::time_point           subjobNext{};    // no new subjob check before this
+    timer::time_point           afNext{};        // no new artifact check before this, or the 5/10/20/40 backoff
+    uint8                       afJob{};         // the job whose start line was printed. 0 after the complete line
+    uint8                       afHoldJob{};     // the job afNext is waiting on. A different main job does not wait
+    uint8                       afFails{};       // failed attempts on this artifact step, capped at 4
+    uint8                       afNote{};        // 1 real player, 2 party, 3 inventory full. 0 once the walk resumes
+    uint16                      afStep{ 0xFFFF }; // step already logged
+    uint16                      afFailFact{};    // fact index the fail count belongs to
     uint8                       lbActive{};      // 1-10 while that limit break is the one being walked. 0 when none is
     uint8                       lbJob{};         // main job that break started on. A continued Maat trip uses this, not the job worn now
     uint8                       lbBlockLogged{}; // the break whose blocked line was printed for lbReason
@@ -3890,6 +3898,14 @@ auto errandDeathZone(uint32 charId, xi::ZoneId zone, timer::time_point tick) -> 
 void dropHourglassErrand(Bot& bot); // same, for the vial or the hourglass purchase
 void dropBagErrand(Bot& bot);     // same, for the Gobbiebag walk
 auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+namespace ms
+{
+struct Fact;
+}
+// AF_QUESTS. Messenger from Beyond, Ghosts of the Past, Sin Hunting. False drops a leftover trip.
+auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto afFactIndex(const ms::Fact* fact) -> uint16;
+auto walkMissionFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, const ms::Fact& fact) -> bool;
 // Chocobo's Wounds, once, when a route wanted a rental and this bot is level 20 or more. The quest script grants the licence.
 auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 // Supply run for an outpost a route wanted and this nation owns. The overseer script sets the teleport bit.

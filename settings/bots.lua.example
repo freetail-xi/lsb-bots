@@ -271,6 +271,11 @@ xi.settings.bots =
     -- FRESH_START forces this on. ENABLE_TOAU, ENABLE_WOTG, and ENABLE_SOA are not changed.
     -- A job whose expansion flag is off is blocked, and the walk does not start.
     JOB_UNLOCKS_EX        = false,
+    -- First artifact quest for white mage, monk, and ranger (Messenger from Beyond,
+    -- Ghosts of the Past, Sin Hunting). Off: nothing in that walk runs.
+    -- The main job is already unlocked and at main.AF1_QUEST_LEVEL (default 40).
+    -- FRESH_START does not force this on.
+    AF_QUESTS             = false,
 
     -- Auction house. AH_ENABLED false means no trip and no packets.
     -- When freetail_storehouse_prices has rows, a deposit is paid immediately and a bid is that table's stock price.

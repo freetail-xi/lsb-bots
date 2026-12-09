@@ -331,6 +331,32 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
         }
         return std::chrono::duration_cast<std::chrono::seconds>(slot - tick).count();
     };
+    // An artifact stop waits on afNext only, on the same 5/10/20/40 ladder as a nation step.
+    // missionNext would hold the nation walk, and the short job-quest gap would retry a hard fight too soon.
+    if (bot.mission && bot.mission->af)
+    {
+        const auto fact = bot.mission->fact;
+        if (bot.afFails > 0 && bot.afFailFact == fact)
+        {
+            bot.afFails = std::min<uint8>(static_cast<uint8>(bot.afFails + 1), 4);
+        }
+        else
+        {
+            bot.afFails    = 1;
+            bot.afFailFact = fact;
+        }
+        static constexpr uint8 kWaitMin[] = { 5, 10, 20, 40 };
+        const auto             minutes    = kWaitMin[bot.afFails - 1];
+        const auto             own        = tick + std::chrono::minutes(minutes);
+        extend(bot.afNext, own);
+        if (bot.afNext <= own)
+        {
+            ShowInfoFmt("bots: {} backoff {} minutes before this mission step", bot.name, minutes);
+            return;
+        }
+        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, waited(bot.afNext));
+        return;
+    }
     // A subjob stop waits on subjobNext only. missionNext would also hold the nation walk.
     if (bot.mission && bot.mission->subjob)
     {
@@ -397,7 +423,11 @@ void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why
         bot.lbStop = std::string(why);
     }
     const char* what = "mission";
-    if (bot.mission && bot.mission->lb)
+    if (bot.mission && bot.mission->af)
+    {
+        what = "artifact";
+    }
+    else if (bot.mission && bot.mission->lb)
     {
         what = "limit break";
     }
@@ -421,8 +451,21 @@ void backoff(Bot& bot, const timer::time_point tick)
     {
         bot.lbStop = "player";
     }
+    // An artifact trip waits on its own clock. missionNext would hold the nation walk,
+    // and leaving afNext unset would walk back onto that player on the next tick.
+    if (bot.mission && bot.mission->af)
+    {
+        const auto own = tick + checkGap();
+        if (bot.afNext < own)
+        {
+            bot.afNext = own;
+        }
+    }
+    else
+    {
+        bot.missionNext = tick + checkGap();
+    }
     dropTrip(bot);
-    bot.missionNext = tick + checkGap();
     ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
 }
 
@@ -871,6 +914,10 @@ auto factIndex(const ms::Fact* fact) -> uint16
             return static_cast<uint16>(2000 + i);
         }
     }
+    if (const auto af = afFactIndex(fact); af != 0xFFFF)
+    {
+        return af;
+    }
     return 0xFFFF;
 }
 
@@ -1184,7 +1231,7 @@ void noteMission(Bot& bot, CCharEntity* PChar)
 {
     // A job quest, a subjob quest, or a limit break is not a nation mission. Reading nation 0
     // would log a San d'Oria line and clear the mission fail counter.
-    if (!bot.mission || bot.mission->act == MissionAct::Follow || bot.mission->job || bot.mission->subjob || bot.mission->lb)
+    if (!bot.mission || bot.mission->act == MissionAct::Follow || bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af)
     {
         return;
     }
@@ -1436,7 +1483,8 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
                 // Only the clock for this trip. A nation walk must not hold a job or subjob, or the reverse.
                 if (until != timer::time_point{} && until > tick)
                 {
-                    auto& slot = trip.subjob ? bot.subjobNext : (trip.job ? bot.jobNext : bot.missionNext);
+                    // An artifact hop waits on afNext. missionNext would hold the nation walk for the hop window.
+                    auto& slot = trip.af ? bot.afNext : trip.subjob ? bot.subjobNext : (trip.job ? bot.jobNext : bot.missionNext);
                     if (slot < until)
                     {
                         slot = until;
@@ -2542,7 +2590,7 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     // Chocobo's Wounds finishes its own cutscene. It runs from MOVE_SERVICES while MISSIONS is off.
     // Cancelling that scene sends an option other than 1, and the script records a decline.
     // Any other job trip still cancels while MISSIONS is off, before a battlefield entry can register.
-    if (!missionsOn() && !woundsTrip(bot) && !(bot.mission && bot.mission->subjob))
+    if (!missionsOn() && !woundsTrip(bot) && !(bot.mission && (bot.mission->subjob || bot.mission->af)))
     {
         // A limit break finishes its own cutscenes. MISSIONS does not have to be on for that.
         if (!(bot.mission && bot.mission->lb && limitBreaksOn()))
@@ -3423,7 +3471,7 @@ void armQuestGate(Bot& bot, CCharEntity* PChar, const ms::Fact& fact, const ques
         return;
     }
     const auto& trip = *bot.mission;
-    if (trip.job || trip.subjob || trip.lb || trip.rank)
+    if (trip.job || trip.subjob || trip.lb || trip.rank || trip.af) // Grok AF1: an artifact step is not a nation gate
     {
         return;
     }
@@ -4098,12 +4146,15 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
                 }
                 armQuestGate(bot, PChar, fact, questgroup::GateKind::Fight, intended - questgroup::bossSlack(1, false), tick); // solo need: lv + 2
                 const bool partied = PChar->PParty != nullptr;
+                const bool afTrip  = trip.af; // Grok AF1: read before stopTrip drops the trip
                 stopTrip(bot, tick, size > 1 ? "fight too hard for the party" : "fight too hard solo");
                 if (partied)
                 {
                     // S415 R52c (review 2): a party gets no gate (armQuestGate is for a solo bot); its levels do not move in
                     // 5-40 min, so the step waits kPartyBossWaitMs (never shortening a longer wait).
-                    bot.missionNext = partyready::extendTo(bot.missionNext, tick + std::chrono::milliseconds(questgroup::kPartyBossWaitMs));
+                    // Grok AF1: an artifact step waits on afNext, so the nation walk is not held.
+                    auto& slot = afTrip ? bot.afNext : bot.missionNext;
+                    slot       = partyready::extendTo(slot, tick + std::chrono::milliseconds(questgroup::kPartyBossWaitMs));
                 }
                 return true;
             }
@@ -6854,6 +6905,10 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
+    if (bot.mission && bot.mission->af)
+    {
+        return false;
+    }
     if (bot.mission && !bot.mission->job)
     {
         const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
@@ -6916,6 +6971,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     bot.mission->job       = true;
     bot.mission->subjob    = false;
     bot.mission->lb        = false;
+    bot.mission->af        = false;
     bot.mission->jobWin    = (step->flags & ju::kWin) != 0 ? step->arg : 0;
     bot.mission->jobUpdate = (step->flags & ju::kUpdate) != 0;
 
@@ -7459,6 +7515,7 @@ void armSubjob(Bot& bot, const uint16 index)
     bot.mission->subjob = true;
     bot.mission->job    = false;
     bot.mission->lb     = false;
+    bot.mission->af     = false;
 }
 
 // 1: this tick is the walk. 0: a farm or a fight has the tick. -1: nothing loaded drops it.
@@ -7701,6 +7758,10 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         return false;
     }
 
+    if (bot.mission && bot.mission->af)
+    {
+        return false;
+    }
     if (bot.mission && !bot.mission->subjob)
     {
         const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
@@ -7980,6 +8041,7 @@ void armLimit(Bot& bot)
     bot.mission->lb     = true;
     bot.mission->job    = false;
     bot.mission->subjob = false;
+    bot.mission->af     = false;
     bot.mission->rank   = false;
     // Only the LB10 merit talk sends an update. walkLimit sets it again after this.
     bot.mission->jobUpdate = false;
@@ -9057,7 +9119,7 @@ auto limitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     // A job quest or a subjob quest owns this trip. Retargeting it onto a break clears the talk every tick.
     // A plain nation walk, including a pool errand, is still dropped below when this break starts.
     // onMission does not take the slot back while the trip is a limit break.
-    if (bot.mission && (bot.mission->job || bot.mission->subjob))
+    if (bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->af))
     {
         return false;
     }
@@ -9676,13 +9738,13 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     {
         return;
     }
-    // 0 nation, 1 subjob, 2 job, 3 limit break, 4 Gobbiebag, 5 hourglass
+    // 0 nation, 1 subjob, 2 job, 3 limit break, 4 Gobbiebag, 5 hourglass, 6 artifact quest (Grok AF1: backs off afNext)
     uint8  kind = 0;
     uint16 step = 0;
     if (bot.mission)
     {
         const auto& trip = *bot.mission;
-        kind             = trip.lb ? 3 : trip.job ? 2 : trip.subjob ? 1 : 0;
+        kind             = trip.af ? 6 : trip.lb ? 3 : trip.job ? 2 : trip.subjob ? 1 : 0;
         step             = trip.fact;
     }
     else
@@ -9698,7 +9760,7 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     const int n = questgroup::noteDeath(books[bot.charId], kind, step, ms);
     if (n >= questgroup::kDeathLimit)
     {
-        static constexpr const char* kWords[] = { "mission", "subjob quest", "job quest", "limit break", "Gobbiebag", "hourglass" };
+        static constexpr const char* kWords[] = { "mission", "subjob quest", "job quest", "limit break", "Gobbiebag", "hourglass", "artifact quest" };
         const timer::time_point until = tick + std::chrono::milliseconds(questgroup::kDeathBackoffMs);
         ShowInfoFmt("bots: {} quest death guard: died {} times on its {} step in 1 h: backs off 2 h", bot.name, n, kWords[kind]);
         books.erase(bot.charId);
@@ -9714,7 +9776,8 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
             dropHourglassErrand(bot);
             return;
         }
-        auto& slot = kind == 1 ? bot.subjobNext : kind == 2 ? bot.jobNext : bot.missionNext;
+        // Grok AF1: an artifact trip waits on afNext only; missionNext would hold the nation walk.
+        auto& slot = kind == 6 ? bot.afNext : kind == 1 ? bot.subjobNext : kind == 2 ? bot.jobNext : bot.missionNext;
         slot       = partyready::extendTo(slot, until);
         if (kind == 0)
         {
@@ -9731,6 +9794,12 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     {
         endRoute(bot.charId);
     }
+}
+
+auto walkMissionFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    const std::vector<Peer> peers;
+    return runFact(bot, packets, PChar, tick, fact, peers);
 }
 
 auto missionHoldsEntry(CCharEntity* PChar) -> bool
@@ -10057,7 +10126,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
-    if (bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb))
+    if (bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af))
     {
         return false;
     }
@@ -10455,6 +10524,11 @@ auto activeFactName(const Bot& bot) -> const char*
     {
         return nullptr;
     }
+    // Grok AF1: an artifact trip's rows live in bot_artifact.cpp; the quest log line names the quest instead.
+    if (bot.mission->af)
+    {
+        return nullptr;
+    }
     const auto index = bot.mission->fact;
     const auto pick  = [](const ms::Fact& fact) -> const char* {
         return fact.name != nullptr && fact.name[0] != '\0' ? fact.name : nullptr;
@@ -10630,7 +10704,7 @@ void captureAct(QuestWatch& watch, const Bot& bot)
     watch.hint.job     = bot.mission->job;
     watch.hint.subjob  = bot.mission->subjob;
     watch.hint.lb      = bot.mission->lb;
-    watch.hint.mission = !bot.mission->job && !bot.mission->subjob && !bot.mission->lb;
+    watch.hint.mission = !bot.mission->job && !bot.mission->subjob && !bot.mission->lb && !bot.mission->af;
     watch.hint.nation  = bot.mission->nation;
     if (const auto* name = activeFactName(bot); name != nullptr)
     {
@@ -10666,7 +10740,7 @@ auto readQuestView(CCharEntity* PChar, const Bot& bot) -> qlog::View
             slot.rank = PChar->profile.rank[nation];
         }
     }
-    if (bot.mission && !bot.mission->job && !bot.mission->subjob && !bot.mission->lb && bot.mission->nation < nations &&
+    if (bot.mission && !bot.mission->job && !bot.mission->subjob && !bot.mission->lb && !bot.mission->af && bot.mission->nation < nations &&
         bot.mission->fact < std::size(ms::kFacts))
     {
         const auto& fact = ms::kFacts[bot.mission->fact];

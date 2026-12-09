@@ -1072,9 +1072,9 @@ void pursueGoalJob(Bot& bot)
     {
         return;
     }
-    // A job quest holds the job. So does a nation trip the appetite still wants.
+    // A job quest or an artifact quest holds the job. So does a nation trip the appetite still wants.
     // A nation trip the gate already closed is dropped before this, and must not hold the job.
-    if (bot.mission && (bot.mission->job || bot.goalMission))
+    if (bot.mission && (bot.mission->job || bot.mission->af || bot.goalMission))
     {
         return;
     }

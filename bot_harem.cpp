@@ -1405,7 +1405,7 @@ void haremErrandRecall(Bot& bot, CCharEntity* PChar)
     {
         return;
     }
-    const char* what = bot.mission ? (bot.mission->lb ? "limit break" : bot.mission->job ? "job quest" : bot.mission->subjob ? "subjob quest" : "mission")
+    const char* what = bot.mission ? (bot.mission->af ? "artifact quest" : bot.mission->lb ? "limit break" : bot.mission->job ? "job quest" : bot.mission->subjob ? "subjob quest" : "mission")
                                    : "Gobbiebag";
     if (said.insert(bot.charId).second)
     {

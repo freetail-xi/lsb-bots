@@ -24154,6 +24154,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         return;
     }
+    // Artifact quests. The switch off drops a leftover trip and changes nothing else.
+    // A walk owns the tick. A fight returns false so combat later in think still runs.
+    if (ownMove && onArtifact(bot, packets, PChar, hourglassReal, tick))
+    {
+        return;
+    }
     // Limit breaks use the same runner. The switch off leaves the walk unmade, and a trip
     // left from when it was on is dropped so a nation mission is not stuck behind it.
     // A steered bot only walks the break that is the current goal, and levels the other card job while it is blocked.
@@ -24201,7 +24207,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A steered bot whose appetite gate is closed used to skip onMission entirely, so a nation
     // trip already in bot.mission was never dropped and pursueGoalJob would not change jobs.
     // An in-flight trip is cleared here. The gate still refuses to start a new one.
-    if (!holdMission && ownMove && bot.bagSeek == 0 && !(bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb)))
+    if (!holdMission && ownMove && bot.bagSeek == 0 && !(bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af)))
     {
         if (!goalMissionRuns(bot))
         {
