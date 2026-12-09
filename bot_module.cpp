@@ -1227,6 +1227,7 @@ class BotModule : public CPPModule
     void OnPushPacket(CCharEntity* PChar, const std::unique_ptr<CBasicPacket>& packet) override
     {
         bots::notePanelPush(PChar, packet.get());
+        bots::noteCrafterTrade(PChar, packet.get());
     }
 
     // A real player's party invite pulls the bot out of whatever party it's in, so the invite can land.

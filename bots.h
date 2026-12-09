@@ -1475,7 +1475,8 @@ inline auto crafterBotsOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CRAFTER_BOTS", false); });
 }
 
-// While the crafters are on, materials for a shouted request are granted. false asks the player to trade them.
+// While the crafters are on, materials for a shouted request are granted. false: the player trades them.
+// Default true. FRESH_START does not change it.
 inline auto crafterFree() -> bool
 {
     struct Tag;
@@ -3442,12 +3443,16 @@ auto crafterKeepsTrade(const Bot& bot) -> bool;              // a hand-over is i
 void crafterForget(Bot& bot);                                // logout: tell the waiting players and drop the queue
 void crafterSupply(Bot& bot, sol::state& lua, timer::time_point tick); // kit once, then materials for the active request
 void noteCrafterChat(std::vector<Bot>& online);              // shouts. A handled line leaves bot.heard
+void noteCrafterTrade(CCharEntity* PChar, CBasicPacket* packet); // the other side's trade slots, from the packets pushed to the crafter
 void crafterHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
 
 // Recipes whose result name matches this folded phrase (articles already removed, plural stems allowed).
 auto craftMakesNamed(std::string_view phrase) -> std::vector<CraftMake>;
 // The same synth packet a craft trip sends, for this recipe id, when the materials are in the bag.
 auto crafterBeginSynth(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint32 recipeId) -> bool;
+// Quantity of this item the crafter is holding for players. A synth must not consume it.
+// The active paid job's own materials are not included: that synth is what they were traded for.
+auto crafterOwedQty(CCharEntity* PChar, uint16 itemId) -> uint32;
 
 // 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia. A switch that is off makes that group look like the pool.
 inline auto poolCohort(const uint32 charId) -> uint8

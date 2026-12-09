@@ -1700,8 +1700,31 @@ auto assignSlots(CCharEntity* PChar, const Recipe& recipe, uint8& crystalSlot, u
         return false;
     }
     std::vector<uint32> used(static_cast<size_t>(PBag->GetSize()) + 1, 0);
+    std::vector<uint16> reserved;
     auto                take = [&](const uint16 itemId) -> int
     {
+        // Stacks booked for another player sit on the earliest slots and are not this synth's ingredients.
+        // Applied once per id; later takes of the same id see them already marked used.
+        if (std::ranges::find(reserved, itemId) == reserved.end())
+        {
+            reserved.push_back(itemId);
+            uint32 skip = crafterOwedQty(PChar, itemId);
+            if (skip > 0)
+            {
+                for (uint8 slot = 1; slot <= PBag->GetSize() && skip > 0; ++slot)
+                {
+                    const auto* PItem = PBag->GetItem(slot);
+                    if (PItem == nullptr || PItem->getID() != itemId || PItem->isBusy())
+                    {
+                        continue;
+                    }
+                    const auto avail = PItem->getQuantity() > used[slot] ? PItem->getQuantity() - used[slot] : 0;
+                    const auto hold  = skip < avail ? skip : avail;
+                    used[slot] += hold;
+                    skip -= hold;
+                }
+            }
+        }
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
             const auto* PItem = PBag->GetItem(slot);

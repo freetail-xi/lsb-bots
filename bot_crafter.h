@@ -16,7 +16,8 @@ namespace bots::crafter
 {
 
 inline constexpr int kCrafts = 8;
-inline constexpr int kQueueMax = 3;
+inline constexpr int kQueueMax  = 3; // waiting behind the one being served, when materials are granted
+inline constexpr int kQueuePaid = 5; // waiting behind the one being served, when the player trades the materials
 
 inline constexpr std::array<const char*, kCrafts> kCraftName = {
     "woodworking", "smithing", "goldsmithing", "clothcraft", "leathercraft", "bonecraft", "alchemy", "cooking",
@@ -475,26 +476,266 @@ enum class QueueAct : uint8_t
 {
     Take,  // no job in progress
     Queue, // waiting behind the one in progress
-    Full,  // three already waiting
+    Full,  // cap already waiting
 };
 
 struct QueueOffer
 {
     QueueAct act{ QueueAct::Full };
-    int      place{}; // 1 when taken, 2-4 when queued
+    int      place{}; // 1 when taken, 2..cap+1 when queued
 };
 
-inline auto offerQueue(const bool active, const int queued) -> QueueOffer
+// cap is how many may wait behind the one being served. The free path uses kQueueMax.
+inline auto offerQueue(const bool active, const int queued, const int cap = kQueueMax) -> QueueOffer
 {
     if (!active)
     {
         return QueueOffer{ QueueAct::Take, 1 };
     }
-    if (queued < kQueueMax)
+    if (cap > 0 && queued < cap)
     {
         return QueueOffer{ QueueAct::Queue, queued + 2 };
     }
     return QueueOffer{ QueueAct::Full, 0 };
+}
+
+// True when this player already has the active request or one of the waiting ones.
+inline auto playerHasRequest(const uint32_t playerId, const uint32_t activeId, const std::vector<uint32_t>& waiting) -> bool
+{
+    if (playerId == 0)
+    {
+        return false;
+    }
+    if (playerId == activeId)
+    {
+        return true;
+    }
+    for (const auto id : waiting)
+    {
+        if (id == playerId)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// One stack in a trade window, or one line of a recipe. Repeats of an id are summed.
+struct TradePiece
+{
+    uint16_t id{};
+    uint32_t qty{};
+};
+
+// Exact recipe match, or the shortfall and the surplus. id 0 and qty 0 are ignored.
+// Missing follows the recipe order. Extra is overage in that order, then ids the recipe does not use, in offer order.
+struct TradeCheck
+{
+    bool                    match{};
+    std::vector<TradePiece> missing;
+    std::vector<TradePiece> extra;
+};
+
+inline auto sumPieces(const std::vector<TradePiece>& rows) -> std::vector<TradePiece>
+{
+    std::vector<TradePiece> out;
+    for (const auto& row : rows)
+    {
+        if (row.id == 0 || row.qty == 0)
+        {
+            continue;
+        }
+        bool found = false;
+        for (auto& have : out)
+        {
+            if (have.id == row.id)
+            {
+                have.qty += row.qty;
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+        {
+            out.push_back(row);
+        }
+    }
+    return out;
+}
+
+inline auto checkTrade(const std::vector<TradePiece>& offered, const std::vector<TradePiece>& needed) -> TradeCheck
+{
+    const auto have = sumPieces(offered);
+    const auto want = sumPieces(needed);
+    TradeCheck out;
+    const auto gotOf = [&](const uint16_t id) -> uint32_t
+    {
+        for (const auto& row : have)
+        {
+            if (row.id == id)
+            {
+                return row.qty;
+            }
+        }
+        return 0;
+    };
+    for (const auto& need : want)
+    {
+        const auto got = gotOf(need.id);
+        if (got < need.qty)
+        {
+            out.missing.push_back(TradePiece{ need.id, need.qty - got });
+        }
+        else if (got > need.qty)
+        {
+            out.extra.push_back(TradePiece{ need.id, got - need.qty });
+        }
+    }
+    for (const auto& row : have)
+    {
+        bool known = false;
+        for (const auto& need : want)
+        {
+            if (need.id == row.id)
+            {
+                known = true;
+                break;
+            }
+        }
+        if (!known)
+        {
+            out.extra.push_back(row);
+        }
+    }
+    out.match = out.missing.empty() && out.extra.empty();
+    return out;
+}
+
+enum class PayAct : uint8_t
+{
+    Exact, // the offer is the whole remaining recipe
+    Part,  // a subset, nothing extra: take it and ask for the rest
+    Bad,   // empty, over, or something the recipe does not use
+};
+
+// Distinct stacks a window would need. Quantity of one id shares a stack here; the runtime splits
+// a stack that is larger than the bag allows.
+inline auto tradeSlotCount(const std::vector<TradePiece>& rows) -> std::size_t
+{
+    return sumPieces(rows).size();
+}
+
+// One trade window holds eight item stacks. A short trade is a payment only when what is still
+// owed cannot fit in that window (eight ingredients plus a crystal). A recipe that fits is Exact
+// or it is declined. Empty, gil, an unknown item, or too many of a recipe item is never a payment.
+inline auto offerPays(const std::vector<TradePiece>& offered, const std::vector<TradePiece>& owed) -> PayAct
+{
+    const auto check = checkTrade(offered, owed);
+    if (!check.extra.empty() || sumPieces(offered).empty())
+    {
+        return PayAct::Bad;
+    }
+    if (check.match)
+    {
+        return PayAct::Exact;
+    }
+    if (tradeSlotCount(owed) > 8)
+    {
+        return PayAct::Part;
+    }
+    return PayAct::Bad;
+}
+
+// Stacks a crafter is holding for a player. Same player and item merge. qty 0 drops the row.
+struct OwedRow
+{
+    uint32_t player{};
+    uint16_t item{};
+    uint32_t qty{};
+};
+
+inline void oweAdd(std::vector<OwedRow>& book, const uint32_t player, const uint16_t item, const uint32_t qty)
+{
+    if (player == 0 || item == 0 || qty == 0)
+    {
+        return;
+    }
+    for (auto& row : book)
+    {
+        if (row.player == player && row.item == item)
+        {
+            row.qty += qty;
+            return;
+        }
+    }
+    book.push_back(OwedRow{ player, item, qty });
+}
+
+inline void oweSub(std::vector<OwedRow>& book, const uint32_t player, const uint16_t item, const uint32_t qty)
+{
+    if (qty == 0)
+    {
+        return;
+    }
+    for (auto it = book.begin(); it != book.end(); ++it)
+    {
+        if (it->player != player || it->item != item)
+        {
+            continue;
+        }
+        if (it->qty > qty)
+        {
+            it->qty -= qty;
+        }
+        else
+        {
+            book.erase(it);
+        }
+        return;
+    }
+}
+
+inline auto owedItemQty(const std::vector<OwedRow>& book, const uint16_t item) -> uint32_t
+{
+    uint32_t sum = 0;
+    for (const auto& row : book)
+    {
+        if (row.item == item)
+        {
+            sum += row.qty;
+        }
+    }
+    return sum;
+}
+
+// How many of this player's booked stacks can go out without spending another player's.
+// `have` is the bag count, `bookedAll` is every player booked for this item, `mine` is this player's row.
+inline auto owedOfferQty(const uint32_t have, const uint32_t bookedAll, const uint32_t mine) -> uint32_t
+{
+    if (have == 0 || mine == 0)
+    {
+        return 0;
+    }
+    const auto others = bookedAll > mine ? bookedAll - mine : 0;
+    if (have <= others)
+    {
+        return 0;
+    }
+    const auto room = have - others;
+    return room < mine ? room : mine;
+}
+
+inline auto owedFor(const std::vector<OwedRow>& book, const uint32_t player) -> std::vector<OwedRow>
+{
+    std::vector<OwedRow> out;
+    for (const auto& row : book)
+    {
+        if (row.player == player && row.item != 0 && row.qty != 0)
+        {
+            out.push_back(row);
+        }
+    }
+    return out;
 }
 
 inline auto craftArticle(std::string_view name) -> const char*

@@ -1,4 +1,4 @@
-// Request text -> item phrase, which craft answers, and the queue of 3.
+// Request text -> item phrase, which craft answers, the queue, and whether a trade matches a recipe.
 // g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/crafter_test.cc -o /tmp/grok-crafters-t && /tmp/grok-crafters-t
 
 #include "bot_crafter.h"
@@ -194,6 +194,131 @@ int main()
         if (bots::crafter::splitTrade(9, nine).size() != 8)
         {
             failed(failedN, "eight trade rows at most");
+        }
+    }
+
+    // Paid path: five may wait, and one request per player.
+    if (bots::crafter::offerQueue(true, 4, bots::crafter::kQueuePaid).act != bots::crafter::QueueAct::Queue ||
+        bots::crafter::offerQueue(true, 4, bots::crafter::kQueuePaid).place != 6)
+    {
+        failed(failedN, "fifth waiter is 6");
+    }
+    if (bots::crafter::offerQueue(true, 5, bots::crafter::kQueuePaid).act != bots::crafter::QueueAct::Full)
+    {
+        failed(failedN, "sixth is full on the paid queue");
+    }
+    if (bots::crafter::offerQueue(true, 3).act != bots::crafter::QueueAct::Full)
+    {
+        failed(failedN, "free queue cap stays 3");
+    }
+    if (!bots::crafter::playerHasRequest(7, 7, {}) || !bots::crafter::playerHasRequest(7, 0, { 3, 7 }) ||
+        bots::crafter::playerHasRequest(7, 8, { 1, 2 }) || bots::crafter::playerHasRequest(0, 0, { 0 }))
+    {
+        failed(failedN, "one request per player");
+    }
+
+    // A trade matches only when the stacks sum to the recipe. Short and surplus are named.
+    {
+        using P = bots::crafter::TradePiece;
+        const std::vector<P> recipe = { { 10, 1 }, { 10, 1 }, { 11, 1 } }; // two of 10, one crystal 11
+        const auto           exact  = bots::crafter::checkTrade({ { 10, 1 }, { 11, 1 }, { 10, 1 } }, recipe);
+        if (!exact.match || !exact.missing.empty() || !exact.extra.empty())
+        {
+            failed(failedN, "exact trade matches");
+        }
+        const auto shortOne = bots::crafter::checkTrade({ { 10, 1 } }, recipe);
+        if (shortOne.match || shortOne.missing.size() != 2 || shortOne.missing[0].id != 10 || shortOne.missing[0].qty != 1 ||
+            shortOne.missing[1].id != 11 || shortOne.missing[1].qty != 1)
+        {
+            failed(failedN, "missing qty and crystal");
+        }
+        const auto over = bots::crafter::checkTrade({ { 10, 3 }, { 11, 1 }, { 12, 1 }, { 65535, 50 } }, recipe);
+        if (over.match || !over.missing.empty() || over.extra.size() != 3 || over.extra[0].id != 10 || over.extra[0].qty != 1 ||
+            over.extra[1].id != 12 || over.extra[2].id != 65535 || over.extra[2].qty != 50)
+        {
+            failed(failedN, "extra of the recipe, an unknown item, and gil");
+        }
+        const auto empty = bots::crafter::checkTrade({}, recipe);
+        if (empty.match || empty.missing.size() != 2)
+        {
+            failed(failedN, "empty trade is all missing");
+        }
+        if (bots::crafter::checkTrade({ { 0, 5 }, { 10, 0 } }, { { 0, 1 } }).match != true)
+        {
+            failed(failedN, "zero rows are ignored");
+        }
+        const auto both = bots::crafter::checkTrade({ { 10, 1 }, { 12, 2 } }, recipe);
+        if (both.match || both.missing.size() != 2 || both.missing[0].id != 10 || both.missing[1].id != 11 || both.extra.size() != 1 ||
+            both.extra[0].id != 12 || both.extra[0].qty != 2)
+        {
+            failed(failedN, "missing and extra together");
+        }
+        // A recipe that fits in eight slots is exact or it is declined. A short trade is not a payment.
+        if (bots::crafter::offerPays({ { 10, 1 } }, recipe) != bots::crafter::PayAct::Bad ||
+            bots::crafter::offerPays({ { 10, 2 }, { 11, 1 } }, recipe) != bots::crafter::PayAct::Exact ||
+            bots::crafter::offerPays({}, recipe) != bots::crafter::PayAct::Bad ||
+            bots::crafter::offerPays({ { 10, 3 }, { 11, 1 } }, recipe) != bots::crafter::PayAct::Bad ||
+            bots::crafter::offerPays({ { 10, 2 }, { 11, 1 }, { 65535, 1 } }, recipe) != bots::crafter::PayAct::Bad ||
+            bots::crafter::offerPays({ { 10, 1 }, { 99, 1 } }, recipe) != bots::crafter::PayAct::Bad ||
+            bots::crafter::offerPays({ { 10, 0 }, { 0, 4 } }, recipe) != bots::crafter::PayAct::Bad ||
+            bots::crafter::offerPays({ { 10, 1 } }, {}) != bots::crafter::PayAct::Bad ||
+            bots::crafter::offerPays({}, {}) != bots::crafter::PayAct::Bad)
+        {
+            failed(failedN, "exact, empty, over, gil, extra, zero rows, empty owed");
+        }
+        std::vector<P> nine;
+        for (uint16_t id = 1; id <= 9; ++id)
+        {
+            nine.push_back(P{ id, 1 });
+        }
+        const std::vector<P> eight(nine.begin(), nine.begin() + 8);
+        const std::vector<P> last{ nine.back() };
+        if (bots::crafter::tradeSlotCount(nine) != 9 || bots::crafter::offerPays(eight, nine) != bots::crafter::PayAct::Part ||
+            bots::crafter::offerPays(last, last) != bots::crafter::PayAct::Exact ||
+            bots::crafter::offerPays(eight, last) != bots::crafter::PayAct::Bad)
+        {
+            failed(failedN, "nine stacks pay in two windows");
+        }
+    }
+
+    if (bots::crafter::offerQueue(false, 4, bots::crafter::kQueuePaid).act != bots::crafter::QueueAct::Take ||
+        bots::crafter::offerQueue(false, 4, bots::crafter::kQueuePaid).place != 1 ||
+        bots::crafter::offerQueue(true, 0, bots::crafter::kQueuePaid).act != bots::crafter::QueueAct::Queue ||
+        bots::crafter::offerQueue(true, 0, bots::crafter::kQueuePaid).place != 2 ||
+        bots::crafter::offerQueue(true, 0, 0).act != bots::crafter::QueueAct::Full ||
+        bots::crafter::offerQueue(true, 1, -1).act != bots::crafter::QueueAct::Full)
+    {
+        failed(failedN, "queue idle, first waiter, and a cap of zero");
+    }
+
+    {
+        using R = bots::crafter::OwedRow;
+        std::vector<R> book;
+        bots::crafter::oweAdd(book, 7, 10, 2);
+        bots::crafter::oweAdd(book, 7, 10, 1);
+        bots::crafter::oweAdd(book, 8, 10, 4);
+        bots::crafter::oweAdd(book, 7, 11, 1);
+        bots::crafter::oweAdd(book, 0, 10, 5);
+        bots::crafter::oweAdd(book, 7, 0, 5);
+        if (book.size() != 3 || bots::crafter::owedItemQty(book, 10) != 7 || bots::crafter::owedFor(book, 7).size() != 2)
+        {
+            failed(failedN, "owed stacks merge per player");
+        }
+        bots::crafter::oweSub(book, 7, 10, 1);
+        bots::crafter::oweSub(book, 8, 10, 4);
+        bots::crafter::oweSub(book, 7, 11, 9);
+        const auto left = bots::crafter::owedFor(book, 7);
+        // Bag holds one crystal and two players are booked for one each: neither offer may take it.
+        // Bag holds the kit plus both booked crystals: each player can be offered their own one.
+        if (bots::crafter::owedOfferQty(1, 2, 1) != 0 || bots::crafter::owedOfferQty(14, 2, 1) != 1 ||
+            bots::crafter::owedOfferQty(0, 1, 1) != 0 || bots::crafter::owedOfferQty(3, 2, 2) != 2)
+        {
+            failed(failedN, "owed offer leaves the other player's stacks");
+        }
+        if (bots::crafter::owedItemQty(book, 10) != 2 || !bots::crafter::owedFor(book, 8).empty() || left.size() != 1 || left[0].item != 10 ||
+            left[0].qty != 2)
+        {
+            failed(failedN, "owed stacks shrink and drop at zero");
         }
     }
 
