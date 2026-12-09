@@ -3325,10 +3325,10 @@ void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool r
     if (!mounted && zoneIndex(home.destination) >= 0 && static_cast<uint16>(home.destination) != zone && !(home.p.x == 0.0f && home.p.z == 0.0f) &&
         !blockMount(home.destination) && !blocksPast(home.destination, static_cast<xi::ZoneId>(search.goal), what))
     {
-        SpellID pick = SpellID::Warp;
+        xi::Spell pick = xi::Spell::Warp;
         float   best = std::numeric_limits<float>::infinity();
         uint16  wait = 20;
-        for (const auto id : { SpellID::Warp, SpellID::Warp_II })
+        for (const auto id : { xi::Spell::Warp, xi::Spell::WarpIi })
         {
             auto* spell = spell::GetSpell(id);
             if (spell == nullptr)
@@ -4433,7 +4433,7 @@ void logWarpPaid(CCharEntity* PChar, const WarpLink& link, const uint32 before)
     }
     else if (link.kind == HopKind::Spell)
     {
-        ShowInfoFmt("bots: {} casts {}", PChar->getName(), link.spell == static_cast<uint16>(SpellID::Warp_II) ? "warp II" : "warp");
+        ShowInfoFmt("bots: {} casts {}", PChar->getName(), link.spell == static_cast<uint16>(xi::Spell::WarpIi) ? "warp II" : "warp");
     }
 }
 
@@ -5345,7 +5345,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
         walk.warp.wasZoning = PChar->requestedZoneChange;
         walk.warp.sent      = tick;
         walk.warp.phase     = WarpPhase::Casting;
-        castSpell(*bot, *packets, static_cast<SpellID>(link.spell), PChar);
+        castSpell(*bot, *packets, static_cast<xi::Spell>(link.spell), PChar);
         stand(PChar);
         return RouteMove::Moving;
     }

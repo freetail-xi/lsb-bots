@@ -8,6 +8,7 @@
 
 #include "bots.h"
 #include "bot_party_ready.h"
+#include "bot_spell_base_data.h" // S415 LSBUP
 
 #include "common/logging.h"
 #include "common/utils.h"
@@ -128,7 +129,7 @@ struct Directed
 };
 
 // The effect that shows a spell is still on: the spell table's, or for enfeebles (which it leaves out) what they give.
-auto keptEffect(const SpellID id) -> std::optional<StatusEffect>
+auto keptEffect(const xi::Spell id) -> std::optional<StatusEffect>
 {
     auto* PSpell = spell::GetSpell(id);
     if (PSpell == nullptr)
@@ -171,7 +172,7 @@ auto restrained(const Bot& bot, CSpell* PSpell) -> bool
     const bool lasting = keptEffect(PSpell->getID()).has_value();
     const bool sleep   = isSleep(family);
     return std::ranges::contains(told.avoid, family) || ((told.restraints & kNoSleeps) && sleep) ||
-           ((told.restraints & kNoSongs) && PSpell->getSpellGroup() == SPELLGROUP_SONG) ||
+           ((told.restraints & kNoSongs) && PSpell->getSpellGroup() == xi::SpellGroup::Song) ||
            ((told.restraints & kNoNukes) && hostile && !lasting && PSpell->getSkillType() == xi::SkillType::ElementalMagic) ||
            ((told.restraints & kNoEnfeebles) && hostile && lasting && !sleep) ||
            ((told.restraints & kNoBuffs) && !hostile && PSpell->getSkillType() == xi::SkillType::EnhancingMagic);
@@ -299,22 +300,22 @@ auto debuffFamily(CSpell* PSpell) -> std::optional<uint16>
 
     switch (PSpell->getSpellFamily())
     {
-        case SPELLFAMILY_DIA:
-        case SPELLFAMILY_DIAGA:
-        case SPELLFAMILY_BIO:
+        case xi::SpellFamily::Dia:
+        case xi::SpellFamily::Diaga:
+        case xi::SpellFamily::Bio:
             return kDiaFamily;
-        case SPELLFAMILY_ELE_DOT:
+        case xi::SpellFamily::EleDot:
             return kDotFamily;
-        case SPELLFAMILY_POISON:
-        case SPELLFAMILY_POISONGA:
+        case xi::SpellFamily::Poison:
+        case xi::SpellFamily::Poisonga:
             return static_cast<uint16>(StatusEffect::Poison);
-        case SPELLFAMILY_SLOW:
+        case xi::SpellFamily::Slow:
             return static_cast<uint16>(StatusEffect::Slow);
-        case SPELLFAMILY_PARALYZE:
+        case xi::SpellFamily::Paralyze:
             return static_cast<uint16>(StatusEffect::Paralysis);
-        case SPELLFAMILY_BLIND:
+        case xi::SpellFamily::Blind:
             return static_cast<uint16>(StatusEffect::Blindness);
-        case SPELLFAMILY_GRAVITY:
+        case xi::SpellFamily::Gravity:
             return static_cast<uint16>(StatusEffect::Weight);
         default:
             break;
@@ -331,52 +332,52 @@ auto spellTier(CSpell* PSpell) -> uint16
 {
     switch (PSpell->getID())
     {
-        case SpellID::Dia:
-        case SpellID::Diaga:
+        case xi::Spell::Dia:
+        case xi::Spell::Diaga:
             return 1;
-        case SpellID::Bio:
+        case xi::Spell::Bio:
             return 2;
-        case SpellID::Dia_II:
-        case SpellID::Diaga_II:
+        case xi::Spell::DiaIi:
+        case xi::Spell::DiagaIi:
             return 3;
-        case SpellID::Bio_II:
+        case xi::Spell::BioIi:
             return 4;
-        case SpellID::Dia_III:
-        case SpellID::Diaga_III:
+        case xi::Spell::DiaIii:
+        case xi::Spell::DiagaIii:
             return 5;
-        case SpellID::Bio_III:
+        case xi::Spell::BioIii:
             return 6;
-        case SpellID::Dia_IV:
-        case SpellID::Diaga_IV:
+        case xi::Spell::DiaIv:
+        case xi::Spell::DiagaIv:
             return 7;
-        case SpellID::Bio_IV:
+        case xi::Spell::BioIv:
             return 8;
-        case SpellID::Dia_V:
-        case SpellID::Diaga_V:
+        case xi::Spell::DiaV:
+        case xi::Spell::DiagaV:
             return 9;
-        case SpellID::Bio_V:
+        case xi::Spell::BioV:
             return 10;
-        case SpellID::Slow:
+        case xi::Spell::Slow:
             return 3;
-        case SpellID::Slow_II:
+        case xi::Spell::SlowIi:
             return 7;
-        case SpellID::Slowga:
+        case xi::Spell::Slowga:
             return 8;
-        case SpellID::Paralyze:
+        case xi::Spell::Paralyze:
             return 1;
-        case SpellID::Paralyze_II:
+        case xi::Spell::ParalyzeIi:
             return 3;
-        case SpellID::Paralyga:
+        case xi::Spell::Paralyga:
             return 2;
-        case SpellID::Blind:
+        case xi::Spell::Blind:
             return 1;
-        case SpellID::Blind_II:
+        case xi::Spell::BlindIi:
             return 3;
-        case SpellID::Blindga:
+        case xi::Spell::Blindga:
             return 2;
-        case SpellID::Gravity:
+        case xi::Spell::Gravity:
             return 1;
-        case SpellID::Gravity_II:
+        case xi::Spell::GravityIi:
             return 2;
         default:
             break;
@@ -536,7 +537,7 @@ auto savingCureMp(const Bot& bot) -> bool
 auto isCureSpell(CSpell* PSpell) -> bool
 {
     const auto id = PSpell->getID();
-    return PSpell->isCure() || id == SpellID::Magic_Fruit || id == SpellID::Wild_Carrot || id == SpellID::Healing_Breeze || id == SpellID::Pollen;
+    return PSpell->isCure() || id == xi::Spell::MagicFruit || id == xi::Spell::WildCarrot || id == xi::Spell::HealingBreeze || id == xi::Spell::Pollen;
 }
 
 // The reserve is for cures. A caster under it can still refresh its own MP, reraise itself, or sleep
@@ -547,7 +548,7 @@ auto reserveAllows(CSpell* PSpell, CBattleEntity* PTarget, CCharEntity* PChar) -
     {
         return true;
     }
-    if (PTarget == PChar && (PSpell->getSpellFamily() == SPELLFAMILY_REFRESH || PSpell->getSpellFamily() == SPELLFAMILY_RERAISE))
+    if (PTarget == PChar && (PSpell->getSpellFamily() == xi::SpellFamily::Refresh || PSpell->getSpellFamily() == xi::SpellFamily::Reraise))
     {
         return true;
     }
@@ -581,30 +582,30 @@ auto partyBuffOf(CSpell* PSpell) -> std::optional<StatusEffect>
 {
     switch (PSpell->getSpellFamily())
     {
-        case SPELLFAMILY_PROTECT:
-        case SPELLFAMILY_PROTECTRA:
+        case xi::SpellFamily::Protect:
+        case xi::SpellFamily::Protectra:
             return StatusEffect::Protect;
-        case SPELLFAMILY_SHELL:
-        case SPELLFAMILY_SHELLRA:
+        case xi::SpellFamily::Shell:
+        case xi::SpellFamily::Shellra:
             return StatusEffect::Shell;
-        case SPELLFAMILY_HASTE:
+        case xi::SpellFamily::Haste:
             return StatusEffect::Haste;
-        case SPELLFAMILY_REFRESH:
+        case xi::SpellFamily::Refresh:
             return StatusEffect::Refresh;
-        case SPELLFAMILY_REGEN:
+        case xi::SpellFamily::Regen:
             return StatusEffect::Regen;
         default:
             return std::nullopt;
     }
 }
 
-auto buffLadder(const StatusEffect effect) -> std::span<const SpellID>
+auto buffLadder(const StatusEffect effect) -> std::span<const xi::Spell>
 {
-    static constexpr SpellID protect[] = { SpellID::Protect_V, SpellID::Protect_IV, SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect };
-    static constexpr SpellID shell[]   = { SpellID::Shell_V, SpellID::Shell_IV, SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell };
-    static constexpr SpellID haste[]   = { SpellID::Haste_II, SpellID::Haste };
-    static constexpr SpellID refresh[] = { SpellID::Refresh_III, SpellID::Refresh_II, SpellID::Refresh };
-    static constexpr SpellID regen[]   = { SpellID::Regen_V, SpellID::Regen_IV, SpellID::Regen_III, SpellID::Regen_II, SpellID::Regen };
+    static constexpr xi::Spell protect[] = { xi::Spell::ProtectV, xi::Spell::ProtectIv, xi::Spell::ProtectIii, xi::Spell::ProtectIi, xi::Spell::Protect };
+    static constexpr xi::Spell shell[]   = { xi::Spell::ShellV, xi::Spell::ShellIv, xi::Spell::ShellIii, xi::Spell::ShellIi, xi::Spell::Shell };
+    static constexpr xi::Spell haste[]   = { xi::Spell::HasteIi, xi::Spell::Haste };
+    static constexpr xi::Spell refresh[] = { xi::Spell::RefreshIii, xi::Spell::RefreshIi, xi::Spell::Refresh };
+    static constexpr xi::Spell regen[]   = { xi::Spell::RegenV, xi::Spell::RegenIv, xi::Spell::RegenIii, xi::Spell::RegenIi, xi::Spell::Regen };
     switch (effect)
     {
         case StatusEffect::Protect:
@@ -618,7 +619,7 @@ auto buffLadder(const StatusEffect effect) -> std::span<const SpellID>
         case StatusEffect::Regen:
             return regen;
         default:
-            return std::span<const SpellID>{};
+            return std::span<const xi::Spell>{};
     }
 }
 
@@ -642,7 +643,7 @@ auto spellReady(CBattleEntity* PEntity, CSpell* PSpell) -> bool
 
 auto knowsBuff(CCharEntity* PChar, const StatusEffect effect) -> bool
 {
-    return std::ranges::any_of(buffLadder(effect), [&](const SpellID id)
+    return std::ranges::any_of(buffLadder(effect), [&](const xi::Spell id)
                                {
                                    auto* PSpell = spell::GetSpell(id);
                                    return spellReady(PChar, PSpell);
@@ -664,7 +665,7 @@ auto ownerCanBuff(CBattleEntity* POwner, const StatusEffect effect) -> bool
     {
         return false;
     }
-    return std::ranges::any_of(buffLadder(effect), [&](const SpellID id)
+    return std::ranges::any_of(buffLadder(effect), [&](const xi::Spell id)
                                {
                                    auto* PSpell = spell::GetSpell(id);
                                    return spellReady(POwner, PSpell) && POwner->health.mp >= PSpell->getMPCost();
@@ -867,7 +868,7 @@ auto isPartyBuff(const StatusEffect effect) -> bool
 // MP for the cheapest cure this healer can cast. Empty when it has no cure.
 auto cheapestCureMp(CBattleEntity* PHealer) -> std::optional<uint16>
 {
-    static constexpr std::array<SpellID, 6> cures = { SpellID::Cure, SpellID::Cure_II, SpellID::Cure_III, SpellID::Cure_IV, SpellID::Cure_V, SpellID::Cure_VI };
+    static constexpr std::array<xi::Spell, 6> cures = { xi::Spell::Cure, xi::Spell::CureIi, xi::Spell::CureIii, xi::Spell::CureIv, xi::Spell::CureV, xi::Spell::CureVi };
     std::optional<uint16>       cheapest;
     for (const auto id : cures)
     {
@@ -909,7 +910,7 @@ auto healerUnavailable(CBattleEntity* PHealer) -> bool
     return false;
 }
 
-auto tryCast(Bot& bot, PacketSystem& packets, const SpellID id, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
+auto tryCast(Bot& bot, PacketSystem& packets, const xi::Spell id, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
 {
     auto* PChar  = bot.entity();
     auto* PSpell = spell::GetSpell(id);
@@ -991,22 +992,22 @@ auto tryCast(Bot& bot, PacketSystem& packets, const SpellID id, CBattleEntity* P
 }
 
 // Highest tier first; the first one the bot can cast goes.
-auto castBest(Bot& bot, PacketSystem& packets, const std::initializer_list<SpellID> ladder, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
+auto castBest(Bot& bot, PacketSystem& packets, const std::initializer_list<xi::Spell> ladder, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
 {
     return std::ranges::any_of(ladder,
-                               [&](const SpellID id)
+                               [&](const xi::Spell id)
                                {
                                    return tryCast(bot, packets, id, PTarget, cooldown, tick);
                                });
 }
 
-auto castLadder(Bot& bot, PacketSystem& packets, const std::vector<SpellID>& ladder, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
+auto castLadder(Bot& bot, PacketSystem& packets, const std::vector<xi::Spell>& ladder, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
 {
-    return std::ranges::any_of(ladder, [&](const SpellID id) { return tryCast(bot, packets, id, PTarget, cooldown, tick); });
+    return std::ranges::any_of(ladder, [&](const xi::Spell id) { return tryCast(bot, packets, id, PTarget, cooldown, tick); });
 }
 
 // Cheapest tier first. A standing keep_up still walks the ladder it was given, asked spell first.
-auto castCheapest(Bot& bot, PacketSystem& packets, const std::vector<SpellID>& ladder, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
+auto castCheapest(Bot& bot, PacketSystem& packets, const std::vector<xi::Spell>& ladder, CBattleEntity* PTarget, const timer::duration cooldown, const timer::time_point tick) -> bool
 {
     for (auto it = ladder.rbegin(); it != ladder.rend(); ++it)
     {
@@ -1082,9 +1083,9 @@ auto trySleep(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, const SleepK
 
     const auto cooldown = std::chrono::seconds(3);
     const bool cast     = kind == SleepKind::Area
-                              ? castBest(bot, packets, { SpellID::Horde_Lullaby, SpellID::Sleepga_II, SpellID::Sleepga, SpellID::Foe_Lullaby, SpellID::Sleep_II, SpellID::Sleep },
+                              ? castBest(bot, packets, { xi::Spell::HordeLullaby, xi::Spell::SleepgaIi, xi::Spell::Sleepga, xi::Spell::FoeLullaby, xi::Spell::SleepIi, xi::Spell::Sleep },
                                          PMob, cooldown, tick)
-                              : castBest(bot, packets, { SpellID::Foe_Lullaby, SpellID::Sleep_II, SpellID::Sleep }, PMob, cooldown, tick);
+                              : castBest(bot, packets, { xi::Spell::FoeLullaby, xi::Spell::SleepIi, xi::Spell::Sleep }, PMob, cooldown, tick);
     if (cast)
     {
         ++tries.casts;
@@ -1095,8 +1096,8 @@ auto trySleep(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, const SleepK
 
 auto canSleep(CCharEntity* PChar) -> bool
 {
-    return std::ranges::any_of(std::array{ SpellID::Horde_Lullaby, SpellID::Foe_Lullaby, SpellID::Sleepga, SpellID::Sleep_II, SpellID::Sleep },
-                               [&](const SpellID id) { return spell::CanUseSpell(PChar, id); });
+    return std::ranges::any_of(std::array{ xi::Spell::HordeLullaby, xi::Spell::FoeLullaby, xi::Spell::Sleepga, xi::Spell::SleepIi, xi::Spell::Sleep },
+                               [&](const xi::Spell id) { return spell::CanUseSpell(PChar, id); });
 }
 
 // An awake add on the party worth sleeping: not this bot's target or the tank's, not being pulled, not out of tries.
@@ -1264,8 +1265,13 @@ constexpr float       kBurstHate  = 1.5f; // a magic burst's damage over a plain
 // and the damage is the spell's base plus its multiplier on the INT gap.
 auto nukeEstimate(CCharEntity* PChar, CBattleEntity* PTarget, const CSpell* PSpell) -> int64
 {
-    const auto gap    = std::max(0, static_cast<int>(PChar->INT()) - static_cast<int>(PTarget->INT()));
-    const auto damage = static_cast<float>(PSpell->getBase()) + PSpell->getMultiplier() * static_cast<float>(gap);
+    // S415 LSBUP: CSpell lost getBase/getMultiplier (LSB 0bc531a6fa, spells in YAML); the old SQL values are in kSpellBase.
+    const auto  spellId = static_cast<uint16>(const_cast<CSpell*>(PSpell)->getID());
+    const auto* row     = std::ranges::find(kSpellBase, spellId, &SpellBaseRow::id);
+    const auto  base    = row != std::end(kSpellBase) ? static_cast<float>(row->base) : 0.0f;
+    const auto  mult    = row != std::end(kSpellBase) ? row->multiplier : 1.0f;
+    const auto  gap     = std::max(0, static_cast<int>(PChar->INT()) - static_cast<int>(PTarget->INT()));
+    const auto  damage  = base + mult * static_cast<float>(gap);
     return static_cast<int64>(320.0f * damage / static_cast<float>(battleutils::GetEnmityModDamage(PTarget->GetMLevel())));
 }
 
@@ -1287,7 +1293,7 @@ auto nukeFits(const Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const 
     return (enmityOn(PTarget, PChar) + added) * 100 < enmityOn(PTarget, PHolder) * kHateMargin;
 }
 
-auto castNuke(Bot& bot, PacketSystem& packets, const SpellID id, CBattleEntity* PTarget, const float burst, const timer::time_point tick) -> bool
+auto castNuke(Bot& bot, PacketSystem& packets, const xi::Spell id, CBattleEntity* PTarget, const float burst, const timer::time_point tick) -> bool
 {
     auto*       PChar  = bot.entity();
     const auto* PSpell = spell::GetSpell(id);
@@ -1653,7 +1659,7 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
     }
 
     // The cheapest cure that gets away with it. A non-emergency cast leaves the MP reserve; an emergency may spend it.
-    static constexpr std::array<SpellID, 6> cures  = { SpellID::Cure, SpellID::Cure_II, SpellID::Cure_III, SpellID::Cure_IV, SpellID::Cure_V, SpellID::Cure_VI };
+    static constexpr std::array<xi::Spell, 6> cures  = { xi::Spell::Cure, xi::Spell::CureIi, xi::Spell::CureIii, xi::Spell::CureIv, xi::Spell::CureV, xi::Spell::CureVi };
     static constexpr std::array<int32, 6>   amount = { 40, 100, 220, 450, 700, 1100 }; // rough heal per tier
 
     const bool emergency = PWorst->GetHPP() < kEmergencyHPP;
@@ -1739,7 +1745,7 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
     return false;
 }
 
-auto buff(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& members, const StatusEffect effect, const std::initializer_list<SpellID> ladder, const timer::time_point tick) -> bool
+auto buff(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& members, const StatusEffect effect, const std::initializer_list<xi::Spell> ladder, const timer::time_point tick) -> bool
 {
     if (!ownsBuff(bot, effect, tick))
     {
@@ -1766,7 +1772,7 @@ std::map<uint64, EnfeebleTries> enfeebleTries;
 
 constexpr uint8 kEnfeebleTries = 3;
 
-auto enfeeble(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const StatusEffect effect, const std::vector<SpellID>& ladder, const timer::time_point tick) -> bool
+auto enfeeble(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const StatusEffect effect, const std::vector<xi::Spell>& ladder, const timer::time_point tick) -> bool
 {
     if (enfeebleTries.size() > 512)
     {
@@ -1778,7 +1784,7 @@ auto enfeeble(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const Sta
     {
         // tryCast only blocks a family it knows. Sleep, Distract, and Break are not among them, so they
         // would go out again on the 8s cooldown. A directed keep_up may still raise a weaker tier.
-        const bool upgrading = bot.directed && std::ranges::any_of(ladder, [&](const SpellID id)
+        const bool upgrading = bot.directed && std::ranges::any_of(ladder, [&](const xi::Spell id)
                                                                     {
                                                                         auto* PSpell = spell::GetSpell(id);
                                                                         return PSpell != nullptr && debuffFamily(PSpell) && !debuffBlocked(bot, PSpell, PTarget);
@@ -1833,26 +1839,26 @@ auto debuff(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer
     const auto* PMob   = dynamic_cast<CMobEntity*>(PTarget);
     const bool  caster = PMob != nullptr && PMob->SpellContainer != nullptr && PMob->SpellContainer->HasSpells();
 
-    if (caster && enfeeble(bot, packets, PTarget, StatusEffect::Silence, { SpellID::Silence }, tick))
+    if (caster && enfeeble(bot, packets, PTarget, StatusEffect::Silence, { xi::Spell::Silence }, tick))
     {
         return true;
     }
-    if (buffed(PTarget) && tryCast(bot, packets, SpellID::Dispel, PTarget, std::chrono::seconds(10), tick))
+    if (buffed(PTarget) && tryCast(bot, packets, xi::Spell::Dispel, PTarget, std::chrono::seconds(10), tick))
     {
         return true;
     }
-    if (enfeeble(bot, packets, PTarget, StatusEffect::Dia, { SpellID::Dia_III, SpellID::Dia_II, SpellID::Dia }, tick))
+    if (enfeeble(bot, packets, PTarget, StatusEffect::Dia, { xi::Spell::DiaIii, xi::Spell::DiaIi, xi::Spell::Dia }, tick))
     {
         return true;
     }
-    return enfeeble(bot, packets, PTarget, StatusEffect::Slow, { SpellID::Slow_II, SpellID::Slow }, tick) ||
-           enfeeble(bot, packets, PTarget, StatusEffect::Paralysis, { SpellID::Paralyze_II, SpellID::Paralyze }, tick) ||
-           (!caster && enfeeble(bot, packets, PTarget, StatusEffect::Blindness, { SpellID::Blind_II, SpellID::Blind }, tick));
+    return enfeeble(bot, packets, PTarget, StatusEffect::Slow, { xi::Spell::SlowIi, xi::Spell::Slow }, tick) ||
+           enfeeble(bot, packets, PTarget, StatusEffect::Paralysis, { xi::Spell::ParalyzeIi, xi::Spell::Paralyze }, tick) ||
+           (!caster && enfeeble(bot, packets, PTarget, StatusEffect::Blindness, { xi::Spell::BlindIi, xi::Spell::Blind }, tick));
 }
 
-constexpr SpellID kNukes[] = { SpellID::Thunder_III, SpellID::Blizzard_III, SpellID::Fire_III, SpellID::Aero_III, SpellID::Water_III, SpellID::Stone_III,
-                               SpellID::Thunder_II,  SpellID::Blizzard_II,  SpellID::Fire_II,  SpellID::Aero_II,  SpellID::Water_II,  SpellID::Stone_II,
-                               SpellID::Thunder,     SpellID::Blizzard,     SpellID::Fire,     SpellID::Aero,     SpellID::Water,     SpellID::Stone };
+constexpr xi::Spell kNukes[] = { xi::Spell::ThunderIii, xi::Spell::BlizzardIii, xi::Spell::FireIii, xi::Spell::AeroIii, xi::Spell::WaterIii, xi::Spell::StoneIii,
+                               xi::Spell::ThunderIi,  xi::Spell::BlizzardIi,  xi::Spell::FireIi,  xi::Spell::AeroIi,  xi::Spell::WaterIi,  xi::Spell::StoneIi,
+                               xi::Spell::Thunder,     xi::Spell::Blizzard,     xi::Spell::Fire,     xi::Spell::Aero,     xi::Spell::Water,     xi::Spell::Stone };
 
 // The monster is hitting the tank. A fresh pull, or hate still on the puller, is not a time to nuke.
 auto tankHoldsHate(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
@@ -1925,7 +1931,7 @@ auto nuke(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::
         for (const auto id : kNukes)
         {
             const auto* PSpell = spell::GetSpell(id);
-            if (PSpell != nullptr && std::ranges::find(elements, static_cast<ELEMENT>(PSpell->getElement())) != elements.end() &&
+            if (PSpell != nullptr && std::ranges::find(elements, PSpell->getElement()) != elements.end() && // S415 LSBUP: both are xi::Element now
                 castNuke(bot, packets, id, PTarget, kBurstHate, tick))
             {
                 callout(bot, fmt::format("Magic Burst: {}!", pretty(const_cast<CSpell*>(PSpell)->getName())), true);
@@ -1940,7 +1946,7 @@ auto nuke(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::
         return false;
     }
 
-    return std::ranges::any_of(kNukes, [&](const SpellID id) { return castNuke(bot, packets, id, PTarget, 1.0f, tick); });
+    return std::ranges::any_of(kNukes, [&](const xi::Spell id) { return castNuke(bot, packets, id, PTarget, 1.0f, tick); });
 }
 
 constexpr float  kSongRadius  = 10.0f;                   // a song reaches everyone this close to the bard
@@ -1950,41 +1956,41 @@ constexpr uint32 kSongWalkKey = 0x90000;
 
 struct Song
 {
-    SpellID      id;
+    xi::Spell      id;
     StatusEffect effect;
     uint16       tier; // tiers of one song stack; the same tier from anyone replaces it
 };
 
 // Best first: a member gets the first ones the bard knows, as many as the bard can hold.
 constexpr std::array kMeleeSongs = {
-    Song{ SpellID::Victory_March, StatusEffect::March, 2 },     Song{ SpellID::Valor_Minuet_IV, StatusEffect::Minuet, 4 },
-    Song{ SpellID::Valor_Minuet_III, StatusEffect::Minuet, 3 }, Song{ SpellID::Advancing_March, StatusEffect::March, 1 },
-    Song{ SpellID::Valor_Minuet_II, StatusEffect::Minuet, 2 },  Song{ SpellID::Valor_Minuet, StatusEffect::Minuet, 1 },
-    Song{ SpellID::Armys_Paeon_V, StatusEffect::Paeon, 5 },     Song{ SpellID::Armys_Paeon_IV, StatusEffect::Paeon, 4 },
-    Song{ SpellID::Armys_Paeon_III, StatusEffect::Paeon, 3 },   Song{ SpellID::Armys_Paeon_II, StatusEffect::Paeon, 2 },
-    Song{ SpellID::Armys_Paeon, StatusEffect::Paeon, 1 },
+    Song{ xi::Spell::VictoryMarch, StatusEffect::March, 2 },     Song{ xi::Spell::ValorMinuetIv, StatusEffect::Minuet, 4 },
+    Song{ xi::Spell::ValorMinuetIii, StatusEffect::Minuet, 3 }, Song{ xi::Spell::AdvancingMarch, StatusEffect::March, 1 },
+    Song{ xi::Spell::ValorMinuetIi, StatusEffect::Minuet, 2 },  Song{ xi::Spell::ValorMinuet, StatusEffect::Minuet, 1 },
+    Song{ xi::Spell::ArmysPaeonV, StatusEffect::Paeon, 5 },     Song{ xi::Spell::ArmysPaeonIv, StatusEffect::Paeon, 4 },
+    Song{ xi::Spell::ArmysPaeonIii, StatusEffect::Paeon, 3 },   Song{ xi::Spell::ArmysPaeonIi, StatusEffect::Paeon, 2 },
+    Song{ xi::Spell::ArmysPaeon, StatusEffect::Paeon, 1 },
 };
 constexpr std::array kMageSongs = {
-    Song{ SpellID::Mages_Ballad_II, StatusEffect::Ballad, 2 }, Song{ SpellID::Mages_Ballad, StatusEffect::Ballad, 1 },
-    Song{ SpellID::Armys_Paeon_V, StatusEffect::Paeon, 5 },    Song{ SpellID::Armys_Paeon_IV, StatusEffect::Paeon, 4 },
-    Song{ SpellID::Armys_Paeon_III, StatusEffect::Paeon, 3 },  Song{ SpellID::Armys_Paeon_II, StatusEffect::Paeon, 2 },
-    Song{ SpellID::Armys_Paeon, StatusEffect::Paeon, 1 },
+    Song{ xi::Spell::MagesBalladIi, StatusEffect::Ballad, 2 }, Song{ xi::Spell::MagesBallad, StatusEffect::Ballad, 1 },
+    Song{ xi::Spell::ArmysPaeonV, StatusEffect::Paeon, 5 },    Song{ xi::Spell::ArmysPaeonIv, StatusEffect::Paeon, 4 },
+    Song{ xi::Spell::ArmysPaeonIii, StatusEffect::Paeon, 3 },  Song{ xi::Spell::ArmysPaeonIi, StatusEffect::Paeon, 2 },
+    Song{ xi::Spell::ArmysPaeon, StatusEffect::Paeon, 1 },
 };
 
 // Every party song, so whichever one the party asks for is kept up like the bard's own picks.
 constexpr std::array kAllSongs = {
-    Song{ SpellID::Victory_March, StatusEffect::March, 2 },      Song{ SpellID::Advancing_March, StatusEffect::March, 1 },
-    Song{ SpellID::Valor_Minuet_IV, StatusEffect::Minuet, 4 },   Song{ SpellID::Valor_Minuet_III, StatusEffect::Minuet, 3 },
-    Song{ SpellID::Valor_Minuet_II, StatusEffect::Minuet, 2 },   Song{ SpellID::Valor_Minuet, StatusEffect::Minuet, 1 },
-    Song{ SpellID::Blade_Madrigal, StatusEffect::Madrigal, 2 },  Song{ SpellID::Sword_Madrigal, StatusEffect::Madrigal, 1 },
-    Song{ SpellID::Mages_Ballad_II, StatusEffect::Ballad, 2 },   Song{ SpellID::Mages_Ballad, StatusEffect::Ballad, 1 },
-    Song{ SpellID::Armys_Paeon_V, StatusEffect::Paeon, 5 },      Song{ SpellID::Armys_Paeon_IV, StatusEffect::Paeon, 4 },
-    Song{ SpellID::Armys_Paeon_III, StatusEffect::Paeon, 3 },    Song{ SpellID::Armys_Paeon_II, StatusEffect::Paeon, 2 },
-    Song{ SpellID::Armys_Paeon, StatusEffect::Paeon, 1 },        Song{ SpellID::Knights_Minne_IV, StatusEffect::Minne, 4 },
-    Song{ SpellID::Knights_Minne_III, StatusEffect::Minne, 3 },  Song{ SpellID::Knights_Minne_II, StatusEffect::Minne, 2 },
-    Song{ SpellID::Knights_Minne, StatusEffect::Minne, 1 },      Song{ SpellID::Dragonfoe_Mambo, StatusEffect::Mambo, 2 },
-    Song{ SpellID::Sheepfoe_Mambo, StatusEffect::Mambo, 1 },     Song{ SpellID::Archers_Prelude, StatusEffect::Prelude, 2 },
-    Song{ SpellID::Hunters_Prelude, StatusEffect::Prelude, 1 },
+    Song{ xi::Spell::VictoryMarch, StatusEffect::March, 2 },      Song{ xi::Spell::AdvancingMarch, StatusEffect::March, 1 },
+    Song{ xi::Spell::ValorMinuetIv, StatusEffect::Minuet, 4 },   Song{ xi::Spell::ValorMinuetIii, StatusEffect::Minuet, 3 },
+    Song{ xi::Spell::ValorMinuetIi, StatusEffect::Minuet, 2 },   Song{ xi::Spell::ValorMinuet, StatusEffect::Minuet, 1 },
+    Song{ xi::Spell::BladeMadrigal, StatusEffect::Madrigal, 2 },  Song{ xi::Spell::SwordMadrigal, StatusEffect::Madrigal, 1 },
+    Song{ xi::Spell::MagesBalladIi, StatusEffect::Ballad, 2 },   Song{ xi::Spell::MagesBallad, StatusEffect::Ballad, 1 },
+    Song{ xi::Spell::ArmysPaeonV, StatusEffect::Paeon, 5 },      Song{ xi::Spell::ArmysPaeonIv, StatusEffect::Paeon, 4 },
+    Song{ xi::Spell::ArmysPaeonIii, StatusEffect::Paeon, 3 },    Song{ xi::Spell::ArmysPaeonIi, StatusEffect::Paeon, 2 },
+    Song{ xi::Spell::ArmysPaeon, StatusEffect::Paeon, 1 },        Song{ xi::Spell::KnightsMinneIv, StatusEffect::Minne, 4 },
+    Song{ xi::Spell::KnightsMinneIii, StatusEffect::Minne, 3 },  Song{ xi::Spell::KnightsMinneIi, StatusEffect::Minne, 2 },
+    Song{ xi::Spell::KnightsMinne, StatusEffect::Minne, 1 },      Song{ xi::Spell::DragonfoeMambo, StatusEffect::Mambo, 2 },
+    Song{ xi::Spell::SheepfoeMambo, StatusEffect::Mambo, 1 },     Song{ xi::Spell::ArchersPrelude, StatusEffect::Prelude, 2 },
+    Song{ xi::Spell::HuntersPrelude, StatusEffect::Prelude, 1 },
 };
 
 constexpr std::array<std::pair<StatusEffect, const char*>, 8> kSongDoes = { {
@@ -1993,7 +1999,7 @@ constexpr std::array<std::pair<StatusEffect, const char*>, 8> kSongDoes = { {
     { StatusEffect::Mambo, "evasion" },       { StatusEffect::Prelude, "ranged accuracy" },
 } };
 
-auto songOf(const SpellID id) -> const Song*
+auto songOf(const xi::Spell id) -> const Song*
 {
     const auto it = std::ranges::find(kAllSongs, id, &Song::id);
     return it != kAllSongs.end() ? &*it : nullptr;
@@ -2030,7 +2036,7 @@ auto songsFor(const Bot& bot, const CBattleEntity* PMember, const bool mage, con
 {
     auto*                    PBard = bot.entity();
     std::vector<const Song*> songs;
-    const auto add = [&](const SpellID id)
+    const auto add = [&](const xi::Spell id)
     {
         if (std::ssize(songs) < held && !std::ranges::contains(songs, id, &Song::id))
         {
@@ -2044,7 +2050,7 @@ auto songsFor(const Bot& bot, const CBattleEntity* PMember, const bool mage, con
         {
             continue;
         }
-        const auto known = std::ranges::find_if(keep.ladder, [&](const SpellID id) { return songOf(id) != nullptr && spell::CanUseSpell(PBard, id); });
+        const auto known = std::ranges::find_if(keep.ladder, [&](const xi::Spell id) { return songOf(id) != nullptr && spell::CanUseSpell(PBard, id); });
         if (known != keep.ladder.end())
         {
             add(*known);
@@ -2270,13 +2276,13 @@ auto elegy(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer:
 {
     auto* PChar = bot.entity();
     return PTarget->GetHPP() > 50 && !asleep(PTarget) && !PTarget->StatusEffectContainer->HasStatusEffect(StatusEffect::Elegy) && !holdDamage(PChar, PTarget) &&
-           castBest(bot, packets, { SpellID::Carnage_Elegy, SpellID::Battlefield_Elegy }, PTarget, std::chrono::seconds(20), tick);
+           castBest(bot, packets, { xi::Spell::CarnageElegy, xi::Spell::BattlefieldElegy }, PTarget, std::chrono::seconds(20), tick);
 }
 
 auto isAvatar(const KeepUp& keep) -> bool
 {
     const auto* PSpell = keep.ladder.empty() ? nullptr : spell::GetSpell(keep.ladder.front());
-    return PSpell != nullptr && PSpell->getSpellGroup() == SPELLGROUP_SUMMONING;
+    return PSpell != nullptr && PSpell->getSpellGroup() == xi::SpellGroup::Summoning;
 }
 
 // What the party told this bot to keep up, ahead of anything it would pick itself: buffs on members and enfeebles on the
@@ -2320,17 +2326,17 @@ auto directed(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>
 struct Cleanse
 {
     StatusEffect effect;
-    SpellID      spell;
+    xi::Spell      spell;
 };
 
 // Ailments a healer lifts, worst first. A cure wakes the sleeping.
 constexpr Cleanse kCleanses[] = {
-    { StatusEffect::Doom, SpellID::Cursna },          { StatusEffect::SleepI, SpellID::Cure },     { StatusEffect::SleepIi, SpellID::Cure },
-    { StatusEffect::Lullaby, SpellID::Cure },         { StatusEffect::Petrification, SpellID::Stona }, { StatusEffect::Silence, SpellID::Silena },
-    { StatusEffect::Paralysis, SpellID::Paralyna },   { StatusEffect::CurseI, SpellID::Cursna },   { StatusEffect::CurseIi, SpellID::Cursna },
-    { StatusEffect::Blindness, SpellID::Blindna },    { StatusEffect::Poison, SpellID::Poisona },  { StatusEffect::Disease, SpellID::Viruna },
-    { StatusEffect::Plague, SpellID::Viruna },        { StatusEffect::Slow, SpellID::Erase },      { StatusEffect::Weight, SpellID::Erase },
-    { StatusEffect::Bind, SpellID::Erase },
+    { StatusEffect::Doom, xi::Spell::Cursna },          { StatusEffect::SleepI, xi::Spell::Cure },     { StatusEffect::SleepIi, xi::Spell::Cure },
+    { StatusEffect::Lullaby, xi::Spell::Cure },         { StatusEffect::Petrification, xi::Spell::Stona }, { StatusEffect::Silence, xi::Spell::Silena },
+    { StatusEffect::Paralysis, xi::Spell::Paralyna },   { StatusEffect::CurseI, xi::Spell::Cursna },   { StatusEffect::CurseIi, xi::Spell::Cursna },
+    { StatusEffect::Blindness, xi::Spell::Blindna },    { StatusEffect::Poison, xi::Spell::Poisona },  { StatusEffect::Disease, xi::Spell::Viruna },
+    { StatusEffect::Plague, xi::Spell::Viruna },        { StatusEffect::Slow, xi::Spell::Erase },      { StatusEffect::Weight, xi::Spell::Erase },
+    { StatusEffect::Bind, xi::Spell::Erase },
 };
 
 // White Mages take on every ailment; other healers only wake the sleeping.
@@ -2338,7 +2344,7 @@ auto cleanse(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
 {
     for (const auto& [effect, spell] : kCleanses)
     {
-        if (!everything && spell != SpellID::Cure)
+        if (!everything && spell != xi::Spell::Cure)
         {
             continue;
         }
@@ -2382,7 +2388,7 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
         }
     }
 
-    if (job == Job::RDM && buff(bot, packets, mana, StatusEffect::Refresh, { SpellID::Refresh }, tick))
+    if (job == Job::RDM && buff(bot, packets, mana, StatusEffect::Refresh, { xi::Spell::Refresh }, tick))
     {
         return true;
     }
@@ -2399,7 +2405,7 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
             buffFalling(PRegen, StatusEffect::Regen, tick))
         {
             const BuffChecked checked(bot, StatusEffect::Regen);
-            if (castBest(bot, packets, { SpellID::Regen_II, SpellID::Regen }, PRegen, std::chrono::seconds(20), tick))
+            if (castBest(bot, packets, { xi::Spell::RegenIi, xi::Spell::Regen }, PRegen, std::chrono::seconds(20), tick))
             {
                 return true;
             }
@@ -2427,7 +2433,7 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
                 return true;
             }
             const auto reserve = openingReserve(PChar);
-            for (const auto id : { SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell })
+            for (const auto id : { xi::Spell::ShellIii, xi::Spell::ShellIi, xi::Spell::Shell })
             {
                 auto* spell = spell::GetSpell(id);
                 if (!spellReady(PChar, spell))
@@ -2457,7 +2463,7 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
                 return true;
             }
             const auto reserve = openingReserve(PChar);
-            for (const auto id : { SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect })
+            for (const auto id : { xi::Spell::ProtectIii, xi::Spell::ProtectIi, xi::Spell::Protect })
             {
                 auto* spell = spell::GetSpell(id);
                 if (!spellReady(PChar, spell))
@@ -2474,17 +2480,17 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
         };
         if (lowSolo)
         {
-            if (shellOk() && buff(bot, packets, members, StatusEffect::Shell, { SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell }, tick))
+            if (shellOk() && buff(bot, packets, members, StatusEffect::Shell, { xi::Spell::ShellIii, xi::Spell::ShellIi, xi::Spell::Shell }, tick))
             {
                 return true;
             }
-            if (protectOk() && buff(bot, packets, members, StatusEffect::Protect, { SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect }, tick))
+            if (protectOk() && buff(bot, packets, members, StatusEffect::Protect, { xi::Spell::ProtectIii, xi::Spell::ProtectIi, xi::Spell::Protect }, tick))
             {
                 return true;
             }
         }
-        else if (buff(bot, packets, members, StatusEffect::Protect, { SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect }, tick) ||
-                 buff(bot, packets, members, StatusEffect::Shell, { SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell }, tick))
+        else if (buff(bot, packets, members, StatusEffect::Protect, { xi::Spell::ProtectIii, xi::Spell::ProtectIi, xi::Spell::Protect }, tick) ||
+                 buff(bot, packets, members, StatusEffect::Shell, { xi::Spell::ShellIii, xi::Spell::ShellIi, xi::Spell::Shell }, tick))
         {
             return true;
         }
@@ -2514,7 +2520,7 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
             hasted.push_back(PFront);
         }
     }
-    return buff(bot, packets, hasted, StatusEffect::Haste, { SpellID::Haste }, tick);
+    return buff(bot, packets, hasted, StatusEffect::Haste, { xi::Spell::Haste }, tick);
 }
 
 // A notorious monster, three or more awake on the party, or the tank about to fall with the monster still fresh.
@@ -2594,12 +2600,12 @@ auto upkeep(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& 
         const auto othersWithMP = std::ranges::count_if(members, [&](const CBattleEntity* PMember) { return PMember != PChar && PMember->GetMaxMP() > 0; });
         if (!effect(StatusEffect::ColureActive) &&
             (othersWithMP > 0 ? castBest(bot, packets,
-                                         { SpellID::Indi_Refresh, SpellID::Indi_Fury, SpellID::Indi_Barrier, SpellID::Indi_Regen, SpellID::Indi_Precision,
-                                           SpellID::Indi_Voidance, SpellID::Indi_Poison },
+                                         { xi::Spell::IndiRefresh, xi::Spell::IndiFury, xi::Spell::IndiBarrier, xi::Spell::IndiRegen, xi::Spell::IndiPrecision,
+                                           xi::Spell::IndiVoidance, xi::Spell::IndiPoison },
                                          PChar, std::chrono::seconds(10), tick)
                               : castBest(bot, packets,
-                                         { SpellID::Indi_Fury, SpellID::Indi_Barrier, SpellID::Indi_Regen, SpellID::Indi_Precision, SpellID::Indi_Voidance,
-                                           SpellID::Indi_Poison },
+                                         { xi::Spell::IndiFury, xi::Spell::IndiBarrier, xi::Spell::IndiRegen, xi::Spell::IndiPrecision, xi::Spell::IndiVoidance,
+                                           xi::Spell::IndiPoison },
                                          PChar, std::chrono::seconds(10), tick)))
         {
             return true;
@@ -2613,11 +2619,11 @@ auto upkeep(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& 
         auto* PBy   = PTank != nullptr && std::ranges::find(members, PTank) != members.end() ? PTank : PChar;
         return PChar->PPet == nullptr &&
                (othersWithMP > 0 ? castBest(bot, packets,
-                                            { SpellID::Geo_Refresh, SpellID::Geo_Fury, SpellID::Geo_Barrier, SpellID::Geo_Regen, SpellID::Geo_Precision,
-                                              SpellID::Geo_Voidance },
+                                            { xi::Spell::GeoRefresh, xi::Spell::GeoFury, xi::Spell::GeoBarrier, xi::Spell::GeoRegen, xi::Spell::GeoPrecision,
+                                              xi::Spell::GeoVoidance },
                                             PBy, std::chrono::seconds(10), tick)
                                  : castBest(bot, packets,
-                                            { SpellID::Geo_Fury, SpellID::Geo_Barrier, SpellID::Geo_Regen, SpellID::Geo_Precision, SpellID::Geo_Voidance },
+                                            { xi::Spell::GeoFury, xi::Spell::GeoBarrier, xi::Spell::GeoRegen, xi::Spell::GeoPrecision, xi::Spell::GeoVoidance },
                                             PBy, std::chrono::seconds(10), tick));
     }
 
@@ -2794,7 +2800,7 @@ auto shadows(Bot& bot, PacketSystem& packets, const timer::time_point tick) -> b
     {
         return false;
     }
-    return castBest(bot, packets, { SpellID::Utsusemi_Ni, SpellID::Utsusemi_Ichi }, PChar, std::chrono::seconds(3), tick);
+    return castBest(bot, packets, { xi::Spell::UtsusemiNi, xi::Spell::UtsusemiIchi }, PChar, std::chrono::seconds(3), tick);
 }
 
 // Each avatar's strongest damaging pact first.
@@ -2927,8 +2933,9 @@ auto pets(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::
         }
         // The packet is the pet skill itself (Foot Kick through Pentapeck), aimed at the master. The pet uses its battle target.
         const auto& skills = battleutils::GetMobSkillList(PJug->m_MobSkillList);
-        for (const auto id : skills)
+        for (const auto skillId : skills)
         {
+            const auto id = static_cast<uint16>(skillId); // S415 LSBUP: list entries are xi::MobSkill now
             if (id >= ABILITY_FOOT_KICK && id <= ABILITY_PENTAPECK && knowsAbility(PChar, id))
             {
                 return tryAbility(bot, packets, id, PChar, tick);
@@ -2967,7 +2974,7 @@ auto pets(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::
 
     if (PPet == nullptr)
     {
-        return castBest(bot, packets, { SpellID::Ifrit, SpellID::Garuda, SpellID::Titan, SpellID::Carbuncle }, PChar, std::chrono::seconds(10), tick);
+        return castBest(bot, packets, { xi::Spell::Ifrit, xi::Spell::Garuda, xi::Spell::Titan, xi::Spell::Carbuncle }, PChar, std::chrono::seconds(10), tick);
     }
 
     if (PPet->GetBattleTarget() != PTarget)
@@ -3010,7 +3017,7 @@ auto strayMonster(CCharEntity* PChar) -> CBattleEntity*
 
 auto grab(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, const timer::time_point tick) -> bool
 {
-    if (tryAbility(bot, packets, ABILITY_PROVOKE, PMob, tick) || tryCast(bot, packets, SpellID::Flash, PMob, std::chrono::seconds(5), tick))
+    if (tryAbility(bot, packets, ABILITY_PROVOKE, PMob, tick) || tryCast(bot, packets, xi::Spell::Flash, PMob, std::chrono::seconds(5), tick))
     {
         callout(bot, fmt::format("Provoke >> {}", pretty(PMob->getName())), true);
         return true;
@@ -3060,8 +3067,8 @@ auto tank(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::
             }
             return true;
         }
-        return tryCast(bot, packets, SpellID::Flash, PTarget, std::chrono::seconds(5), tick) ||
-               tryCast(bot, packets, SpellID::Foil, PChar, std::chrono::seconds(10), tick) ||
+        return tryCast(bot, packets, xi::Spell::Flash, PTarget, std::chrono::seconds(5), tick) ||
+               tryCast(bot, packets, xi::Spell::Foil, PChar, std::chrono::seconds(10), tick) ||
                (PChar->GetHPP() < 50 && tryAbility(bot, packets, ABILITY_SENTINEL, PChar, tick)) ||
                tryAbility(bot, packets, ABILITY_WARCRY, PChar, tick) ||
                (PVictim != PChar && tryAbility(bot, packets, ABILITY_SHIELD_BASH, PTarget, tick));
@@ -3083,8 +3090,8 @@ auto tank(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::
         callout(bot, fmt::format("Provoke >> {}", pretty(PTarget->getName())), true);
         return true;
     }
-    return tryCast(bot, packets, SpellID::Flash, PTarget, std::chrono::seconds(5), tick) ||
-           tryCast(bot, packets, SpellID::Foil, PChar, std::chrono::seconds(10), tick) ||
+    return tryCast(bot, packets, xi::Spell::Flash, PTarget, std::chrono::seconds(5), tick) ||
+           tryCast(bot, packets, xi::Spell::Foil, PChar, std::chrono::seconds(10), tick) ||
            tryAbility(bot, packets, ABILITY_SHIELD_BASH, PTarget, tick);
 }
 
@@ -3371,15 +3378,15 @@ auto needsCleanse(const CCharEntity* PChar, const CBattleEntity* PMember) -> boo
 auto healingWanted(CCharEntity* PChar) -> bool
 {
     const auto  job    = PChar->GetMJob();
-    const auto* PCure  = spell::GetSpell(SpellID::Cure);
-    if (PCure == nullptr || !spell::CanUseSpell(PChar, SpellID::Cure) || PChar->health.mp < PCure->getMPCost())
+    const auto* PCure  = spell::GetSpell(xi::Spell::Cure);
+    if (PCure == nullptr || !spell::CanUseSpell(PChar, xi::Spell::Cure) || PChar->health.mp < PCure->getMPCost())
     {
         return false;
     }
 
     const bool  geoHeals  = job == Job::GEO && PChar->GetSJob() == Job::WHM && !partyHas(PChar, Job::WHM) && !partyHas(PChar, Job::RDM) && !partyHas(PChar, Job::SCH);
     const uint8 threshold = job == Job::WHM ? kWhmCureHPP : job == Job::RDM || job == Job::SCH || geoHeals ? 60 : kEmergencyHPP;
-    const bool  raises    = spell::CanUseSpell(PChar, SpellID::Raise) || spell::CanUseSpell(PChar, SpellID::Raise_II);
+    const bool  raises    = spell::CanUseSpell(PChar, xi::Spell::Raise) || spell::CanUseSpell(PChar, xi::Spell::RaiseIi);
     return std::ranges::any_of(partyMembersAll(PChar),
                                [&](CBattleEntity* PMember)
                                {
@@ -3527,8 +3534,8 @@ auto runes(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer:
             (self(ABILITY_VALIANCE) || self(ABILITY_VALLATION) || self(ABILITY_LIEMENT))) ||
            (hit && PChar->GetHPP() < 70 && !PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::Pflug) && self(ABILITY_PFLUG)) ||
            (hit && self(ABILITY_BATTUTA)) || (hit && PChar->GetHPP() < 40 && self(ABILITY_ONE_FOR_ALL)) ||
-           (hit && holdHate && (tryCast(bot, packets, SpellID::Foil, PChar, std::chrono::seconds(10), tick) ||
-                                tryCast(bot, packets, SpellID::Flash, PTarget, std::chrono::seconds(5), tick)));
+           (hit && holdHate && (tryCast(bot, packets, xi::Spell::Foil, PChar, std::chrono::seconds(10), tick) ||
+                                tryCast(bot, packets, xi::Spell::Flash, PTarget, std::chrono::seconds(5), tick)));
 }
 
 // A monster mid-spell is bashed or stunned out of it, by whoever can.
@@ -3545,7 +3552,7 @@ auto interrupt(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const ti
     if ((melee && (tryAbility(bot, packets, ABILITY_SHIELD_BASH, PTarget, tick) ||
                    (PWeapon != nullptr && PWeapon->isTwoHanded() && tryAbility(bot, packets, ABILITY_WEAPON_BASH, PTarget, tick)) ||
                    (PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::FinishingMove1) && tryAbility(bot, packets, ABILITY_VIOLENT_FLOURISH, PTarget, tick)))) ||
-        tryCast(bot, packets, SpellID::Stun, PTarget, std::chrono::seconds(3), tick) || tryCast(bot, packets, SpellID::Head_Butt, PTarget, std::chrono::seconds(3), tick))
+        tryCast(bot, packets, xi::Spell::Stun, PTarget, std::chrono::seconds(3), tick) || tryCast(bot, packets, xi::Spell::HeadButt, PTarget, std::chrono::seconds(3), tick))
     {
         callout(bot, fmt::format("Interrupting {}!", pretty(PTarget->getName())), true);
         return true;
@@ -3657,7 +3664,7 @@ auto strangers(CCharEntity* PChar, const float range) -> std::vector<CCharEntity
 
 auto canRaise(CBattleEntity* PCaster) -> bool
 {
-    return !PCaster->isDead() && (spell::CanUseSpell(PCaster, SpellID::Raise) || spell::CanUseSpell(PCaster, SpellID::Raise_II));
+    return !PCaster->isDead() && (spell::CanUseSpell(PCaster, xi::Spell::Raise) || spell::CanUseSpell(PCaster, xi::Spell::RaiseIi));
 }
 
 // Kindness to people passing by: raise the dead, cure the badly hurt, and now and then a Protect or Shell outside town.
@@ -3671,7 +3678,7 @@ auto helpStrangers(Bot& bot, PacketSystem& packets, const timer::time_point tick
         // Someone who turned a raise down isn't offered another for a while.
         auto& again = bot.attempts[(static_cast<uint64>(POther->id) << 32) | kRaisedKey];
         if (POther->isDead() && !POther->m_hasRaise && tick >= again &&
-            castBest(bot, packets, { SpellID::Raise_II, SpellID::Raise }, POther, std::chrono::seconds(15), tick))
+            castBest(bot, packets, { xi::Spell::RaiseIi, xi::Spell::Raise }, POther, std::chrono::seconds(15), tick))
         {
             again = tick + std::chrono::minutes(2);
             static constexpr std::array<const char*, 4> lines = { "raise incoming", "hang on, raising you", "rr on the way", "got you, raise coming" };
@@ -3704,11 +3711,11 @@ auto helpStrangers(Bot& bot, PacketSystem& packets, const timer::time_point tick
     }
     for (auto* POther : living)
     {
-        for (const auto& [effect, ladder] : { std::pair{ StatusEffect::Protect, std::array{ SpellID::Protect_III, SpellID::Protect_II, SpellID::Protect } },
-                                              std::pair{ StatusEffect::Shell, std::array{ SpellID::Shell_III, SpellID::Shell_II, SpellID::Shell } } })
+        for (const auto& [effect, ladder] : { std::pair{ StatusEffect::Protect, std::array{ xi::Spell::ProtectIii, xi::Spell::ProtectIi, xi::Spell::Protect } },
+                                              std::pair{ StatusEffect::Shell, std::array{ xi::Spell::ShellIii, xi::Spell::ShellIi, xi::Spell::Shell } } })
         {
             if (!POther->StatusEffectContainer->HasStatusEffect(effect) && throttle(bot, kKindKey | static_cast<uint32>(effect), POther->id, std::chrono::minutes(10), tick) &&
-                std::ranges::any_of(ladder, [&](const SpellID id) { return tryCast(bot, packets, id, POther, std::chrono::seconds(30), tick); }))
+                std::ranges::any_of(ladder, [&](const xi::Spell id) { return tryCast(bot, packets, id, POther, std::chrono::seconds(30), tick); }))
             {
                 return true;
             }
@@ -3948,11 +3955,11 @@ constexpr uint32 kRaiseTryKey = 0xA2000; // one Raise per corpse per 2 minutes: 
 
 auto knowsTractor(CBattleEntity* PCaster) -> bool
 {
-    return PCaster->PAI != nullptr && !PCaster->isDead() && spell::CanUseSpell(PCaster, SpellID::Tractor);
+    return PCaster->PAI != nullptr && !PCaster->isDead() && spell::CanUseSpell(PCaster, xi::Spell::Tractor);
 }
 
 // MP for the spell, and not silenced. canRaise is only "this job can learn it".
-auto affordSpell(CBattleEntity* PCaster, const SpellID id) -> bool
+auto affordSpell(CBattleEntity* PCaster, const xi::Spell id) -> bool
 {
     const auto* PSpell = spell::GetSpell(id);
     return PSpell != nullptr && !PCaster->StatusEffectContainer->HasStatusEffect(StatusEffect::Silence) &&
@@ -3961,7 +3968,7 @@ auto affordSpell(CBattleEntity* PCaster, const SpellID id) -> bool
 
 auto affordRaise(CBattleEntity* PCaster) -> bool
 {
-    return PCaster->PAI != nullptr && !PCaster->isDead() && (affordSpell(PCaster, SpellID::Raise) || affordSpell(PCaster, SpellID::Raise_II));
+    return PCaster->PAI != nullptr && !PCaster->isDead() && (affordSpell(PCaster, xi::Spell::Raise) || affordSpell(PCaster, xi::Spell::RaiseIi));
 }
 
 // A dead real player in this party, same zone, with no raise or tractor menu up.
@@ -4060,7 +4067,7 @@ auto raiseErrand(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
     (void)raiserHere;
     const bool tractors    = false;
     const bool paysRaise   = raises && affordRaise(PChar);
-    const bool paysTractor = tractors && affordSpell(PChar, SpellID::Tractor);
+    const bool paysTractor = tractors && affordSpell(PChar, xi::Spell::Tractor);
     if (!raises && !tractors)
     {
         if (!partyCanRecover(PChar, outside))
@@ -4138,7 +4145,7 @@ auto raiseErrand(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
 
     // One Raise per corpse per 2 minutes: a player who declines (to homepoint) is not asked again every recast.
     if (paysRaise && throttle(bot, kRaiseTryKey, PDead->id, std::chrono::minutes(2), tick) &&
-        castBest(bot, packets, { SpellID::Raise_II, SpellID::Raise }, PDead, std::chrono::seconds(8), tick))
+        castBest(bot, packets, { xi::Spell::RaiseIi, xi::Spell::Raise }, PDead, std::chrono::seconds(8), tick))
     {
         ShowInfoFmt("bots: {} Raise >> {}", PChar->getName(), PDead->getName());
         callout(bot, fmt::format("Raise >> {}", PDead->getName()), false);
@@ -4148,7 +4155,7 @@ auto raiseErrand(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
     // Outside camp, and Raise is not the spell this bot can land: pull the body to the caster.
     // The raise menu and the tractor menu block each other, so a bot who can raise does that.
     if (paysTractor && PDead->m_hasRaise == 0 && PDead->m_hasTractor == 0 &&
-        tryCast(bot, packets, SpellID::Tractor, PDead, std::chrono::seconds(8), tick))
+        tryCast(bot, packets, xi::Spell::Tractor, PDead, std::chrono::seconds(8), tick))
     {
         ShowInfoFmt("bots: {} tractors {}", PChar->getName(), PDead->getName());
         return true;
@@ -4161,8 +4168,8 @@ auto raiseErrand(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
 // How far the puller can open from: a ranged attack or Dia from casting range, Provoke a little closer; 0 for melee only.
 auto pullRange(CCharEntity* PChar) -> float
 {
-    if (canShoot(PChar) || spell::CanUseSpell(PChar, SpellID::Dia) || spell::CanUseSpell(PChar, SpellID::Battlefield_Elegy) ||
-        spell::CanUseSpell(PChar, SpellID::Foe_Requiem))
+    if (canShoot(PChar) || spell::CanUseSpell(PChar, xi::Spell::Dia) || spell::CanUseSpell(PChar, xi::Spell::BattlefieldElegy) ||
+        spell::CanUseSpell(PChar, xi::Spell::FoeRequiem))
     {
         return 18.0f;
     }
@@ -4185,11 +4192,11 @@ auto openPull(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, const timer:
         return true;
     };
 
-    return castBest(bot, packets, { SpellID::Carnage_Elegy, SpellID::Battlefield_Elegy, SpellID::Foe_Requiem_III, SpellID::Foe_Requiem_II, SpellID::Foe_Requiem },
+    return castBest(bot, packets, { xi::Spell::CarnageElegy, xi::Spell::BattlefieldElegy, xi::Spell::FoeRequiemIii, xi::Spell::FoeRequiemIi, xi::Spell::FoeRequiem },
                     PMob, std::chrono::seconds(5), tick) ||
            pullShot() || tryAbility(bot, packets, ABILITY_PROVOKE, PMob, tick) ||
-           tryCast(bot, packets, SpellID::Dia, PMob, std::chrono::seconds(5), tick) ||
-           tryCast(bot, packets, SpellID::Dia_II, PMob, std::chrono::seconds(5), tick);
+           tryCast(bot, packets, xi::Spell::Dia, PMob, std::chrono::seconds(5), tick) ||
+           tryCast(bot, packets, xi::Spell::DiaIi, PMob, std::chrono::seconds(5), tick);
 }
 
 // A link on the way back goes to sleep and the puller keeps running; Foe Lullaby when it's next to the pulled one.
@@ -4203,7 +4210,7 @@ auto speedUp(Bot& bot, PacketSystem& packets, const timer::time_point tick) -> b
 {
     auto* PChar = bot.entity();
     return !PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::Mazurka) &&
-           tryCast(bot, packets, SpellID::Chocobo_Mazurka, PChar, std::chrono::seconds(30), tick);
+           tryCast(bot, packets, xi::Spell::ChocoboMazurka, PChar, std::chrono::seconds(30), tick);
 }
 
 // Worth standing up for: an add to sleep and the MP for the cheapest sleep this bot knows.
@@ -4213,8 +4220,8 @@ auto addNeedsSleep(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
     {
         return false;
     }
-    return std::ranges::any_of(std::array{ SpellID::Foe_Lullaby, SpellID::Horde_Lullaby, SpellID::Sleep, SpellID::Sleep_II, SpellID::Sleepga },
-                               [&](const SpellID id)
+    return std::ranges::any_of(std::array{ xi::Spell::FoeLullaby, xi::Spell::HordeLullaby, xi::Spell::Sleep, xi::Spell::SleepIi, xi::Spell::Sleepga },
+                               [&](const xi::Spell id)
                                {
                                    const auto* PSpell = spell::GetSpell(id);
                                    return PSpell != nullptr && spell::CanUseSpell(PChar, id) && PChar->health.mp >= PSpell->getMPCost();
@@ -4230,7 +4237,7 @@ auto conceal(Bot& bot, PacketSystem& packets, const CCharEntity* PGuide, const t
         return false;
     }
 
-    for (const auto& [effect, spell, item] : { std::tuple{ StatusEffect::Sneak, SpellID::Sneak, kSilentOil }, std::tuple{ StatusEffect::Invisible, SpellID::Invisible, kPrismPowder } })
+    for (const auto& [effect, spell, item] : { std::tuple{ StatusEffect::Sneak, xi::Spell::Sneak, kSilentOil }, std::tuple{ StatusEffect::Invisible, xi::Spell::Invisible, kPrismPowder } })
     {
         if (!PGuide->StatusEffectContainer->HasStatusEffect(effect) || PChar->StatusEffectContainer->HasStatusEffect(effect))
         {
@@ -4326,8 +4333,8 @@ auto knowsNoSpells(const CCharEntity* PChar) -> bool
             {
                 continue;
             }
-            auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
-            if (PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST)
+            auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(id));
+            if (PSpell == nullptr || PSpell->getSpellGroup() == xi::SpellGroup::Trust)
             {
                 continue;
             }
@@ -4337,7 +4344,7 @@ auto knowsNoSpells(const CCharEntity* PChar) -> bool
                 none = false;
                 break;
             }
-            if (slv > 0 && (PSpell->getRequirements() & SPELLREQ_MAIN_JOB_ONLY) == 0)
+            if (slv > 0 && (PSpell->getRequirements() & xi::SpellRequirement::MainJobOnly) == xi::SpellRequirement::None) // S415 LSBUP: enum class
             {
                 const auto sub = PSpell->getJob(sjob);
                 if (sub > 0 && sub <= slv)
@@ -4406,8 +4413,8 @@ auto offensiveSpellCount(const CCharEntity* PChar) -> int
             {
                 continue;
             }
-            auto* PSpell = spell::GetSpell(static_cast<SpellID>(id));
-            if (PSpell == nullptr || !PSpell->dealsDamage() || PSpell->getSpellGroup() == SPELLGROUP_TRUST)
+            auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(id));
+            if (PSpell == nullptr || !PSpell->dealsDamage() || PSpell->getSpellGroup() == xi::SpellGroup::Trust)
             {
                 continue;
             }
@@ -4428,7 +4435,7 @@ auto offensiveSpellCount(const CCharEntity* PChar) -> int
 
 auto jobCanCast(const CCharEntity* PChar, CSpell* PSpell) -> bool
 {
-    if (PChar == nullptr || PSpell == nullptr || PSpell->getSpellGroup() == SPELLGROUP_TRUST)
+    if (PChar == nullptr || PSpell == nullptr || PSpell->getSpellGroup() == xi::SpellGroup::Trust)
     {
         return false;
     }
@@ -4458,9 +4465,9 @@ auto openingSpell(const CCharEntity* PChar, CBattleEntity* PTarget) -> CSpell*
     if (PChar->GetMJob() == xi::Job::WHM)
     {
         const bool skipDia = diaAlready(PTarget);
-        for (const auto id : { SpellID::Dia_II, SpellID::Dia, SpellID::Banish_II, SpellID::Banish, SpellID::Banishga })
+        for (const auto id : { xi::Spell::DiaIi, xi::Spell::Dia, xi::Spell::BanishIi, xi::Spell::Banish, xi::Spell::Banishga })
         {
-            if (skipDia && (id == SpellID::Dia || id == SpellID::Dia_II))
+            if (skipDia && (id == xi::Spell::Dia || id == xi::Spell::DiaIi))
             {
                 continue;
             }
@@ -4601,11 +4608,11 @@ auto lowMageCast(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const 
     {
         return false;
     }
-    if ((PSpell->getID() == SpellID::Dia || PSpell->getID() == SpellID::Dia_II) && diaAlready(PTarget))
+    if ((PSpell->getID() == xi::Spell::Dia || PSpell->getID() == xi::Spell::DiaIi) && diaAlready(PTarget))
     {
         return false;
     }
-    return tryCast(bot, packets, static_cast<SpellID>(PSpell->getID()), PTarget, std::chrono::seconds(6), tick);
+    return tryCast(bot, packets, static_cast<xi::Spell>(PSpell->getID()), PTarget, std::chrono::seconds(6), tick);
 }
 
 void noteSoloCast(Bot& bot, CCharEntity* PChar, CSpell* PSpell, CBattleEntity* PTarget)
@@ -4863,9 +4870,9 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             {
                 if (PMember == PChar ? PChar->GetHPP() < 50 : PMember->GetHPP() < kEmergencyHPP)
                 {
-                    const bool cured = PMember == PChar ? castBest(bot, packets, { SpellID::Magic_Fruit, SpellID::Wild_Carrot, SpellID::Healing_Breeze, SpellID::Pollen }, PChar,
+                    const bool cured = PMember == PChar ? castBest(bot, packets, { xi::Spell::MagicFruit, xi::Spell::WildCarrot, xi::Spell::HealingBreeze, xi::Spell::Pollen }, PChar,
                                                                    std::chrono::seconds(4), tick)
-                                                        : castBest(bot, packets, { SpellID::Magic_Fruit, SpellID::Wild_Carrot }, PMember, std::chrono::seconds(4), tick);
+                                                        : castBest(bot, packets, { xi::Spell::MagicFruit, xi::Spell::WildCarrot }, PMember, std::chrono::seconds(4), tick);
                     if (cured)
                     {
                         return true;
@@ -4909,7 +4916,7 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
                     continue;
                 }
             }
-            if (castBest(bot, packets, { SpellID::Raise_II, SpellID::Raise }, PMember, std::chrono::seconds(15), tick))
+            if (castBest(bot, packets, { xi::Spell::RaiseIi, xi::Spell::Raise }, PMember, std::chrono::seconds(15), tick))
             {
                 ShowInfoFmt("bots: {} Raise >> {}", PChar->getName(), PMember->getName());
                 callout(bot, fmt::format("Raise >> {}", PMember->getName()), false);
@@ -5033,7 +5040,7 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
                 {
                     return false;
                 }
-                if (enfeeble(bot, packets, PTarget, StatusEffect::Dia, { SpellID::Dia_II, SpellID::Dia }, tick))
+                if (enfeeble(bot, packets, PTarget, StatusEffect::Dia, { xi::Spell::DiaIi, xi::Spell::Dia }, tick))
                 {
                     return true;
                 }
@@ -5046,8 +5053,8 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             {
                 return false;
             }
-            return enfeeble(bot, packets, PTarget, StatusEffect::Slow, { SpellID::Slow }, tick) ||
-                   enfeeble(bot, packets, PTarget, StatusEffect::Paralysis, { SpellID::Paralyze }, tick);
+            return enfeeble(bot, packets, PTarget, StatusEffect::Slow, { xi::Spell::Slow }, tick) ||
+                   enfeeble(bot, packets, PTarget, StatusEffect::Paralysis, { xi::Spell::Paralyze }, tick);
         case Job::SCH:
             // Nukes wait while someone this scholar would actually cure is still hurt.
             if (cureOwed(PChar, cureLine(PChar, 60), tick))
@@ -5076,8 +5083,8 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
         {
             // Defence when it's being hit, then physical blue magic while hate allows and MP lasts.
             if (PTarget->GetBattleTarget() == PChar &&
-                ((!PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::DefenseBoost) && tryCast(bot, packets, SpellID::Cocoon, PChar, std::chrono::seconds(10), tick)) ||
-                 (!PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::Stoneskin) && tryCast(bot, packets, SpellID::Metallic_Body, PChar, std::chrono::seconds(10), tick))))
+                ((!PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::DefenseBoost) && tryCast(bot, packets, xi::Spell::Cocoon, PChar, std::chrono::seconds(10), tick)) ||
+                 (!PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::Stoneskin) && tryCast(bot, packets, xi::Spell::MetallicBody, PChar, std::chrono::seconds(10), tick))))
             {
                 return true;
             }
@@ -5086,8 +5093,8 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
                 return false;
             }
             return castBest(bot, packets,
-                            { SpellID::Disseverment, SpellID::Hysteric_Barrage, SpellID::Sickle_Slash, SpellID::Jet_Stream, SpellID::Death_Ray, SpellID::Screwdriver,
-                              SpellID::Bludgeon, SpellID::Sound_Blast, SpellID::Power_Attack },
+                            { xi::Spell::Disseverment, xi::Spell::HystericBarrage, xi::Spell::SickleSlash, xi::Spell::JetStream, xi::Spell::DeathRay, xi::Spell::Screwdriver,
+                              xi::Spell::Bludgeon, xi::Spell::SoundBlast, xi::Spell::PowerAttack },
                             PTarget, std::chrono::seconds(8), tick);
         }
         case Job::DRK:
@@ -5098,9 +5105,9 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
                 return false;
             }
             const bool aspir = PChar->GetMPP() < 50 && PTarget->health.mp > 0;
-            return (aspir && tryCast(bot, packets, SpellID::Aspir, PTarget, std::chrono::seconds(10), tick)) ||
+            return (aspir && tryCast(bot, packets, xi::Spell::Aspir, PTarget, std::chrono::seconds(10), tick)) ||
                    (PChar->GetHPP() < 70 && !holdDamage(PChar, PTarget) && tankHoldsHate(PChar, PTarget) &&
-                    tryCast(bot, packets, SpellID::Drain, PTarget, std::chrono::seconds(10), tick));
+                    tryCast(bot, packets, xi::Spell::Drain, PTarget, std::chrono::seconds(10), tick));
         }
         default:
             return shoot(bot, packets, PTarget, tick);
@@ -5164,7 +5171,7 @@ auto followOrder(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
             const auto castAny = [&](CBattleEntity* PTarget)
             {
                 return std::ranges::any_of(order.spells,
-                                           [&](const SpellID id)
+                                           [&](const xi::Spell id)
                                            {
                                                return tryCast(bot, packets, id, PTarget, 0s, tick);
                                            });
@@ -5217,7 +5224,7 @@ auto followOrder(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
             {
                 return true;
             }
-            if (tryAbility(bot, packets, ABILITY_PROVOKE, PMonster, tick) || tryCast(bot, packets, SpellID::Flash, PMonster, 0s, tick))
+            if (tryAbility(bot, packets, ABILITY_PROVOKE, PMonster, tick) || tryCast(bot, packets, xi::Spell::Flash, PMonster, 0s, tick))
             {
                 bot.order.reset();
                 return true;
@@ -5337,13 +5344,13 @@ auto familyName(const std::string& name) -> std::string
     return key;
 }
 
-auto canKeepUp(const SpellID id) -> bool
+auto canKeepUp(const xi::Spell id) -> bool
 {
     const auto* PSpell = spell::GetSpell(id);
-    return songOf(id) != nullptr || keptEffect(id).has_value() || (PSpell != nullptr && PSpell->getSpellGroup() == SPELLGROUP_SUMMONING);
+    return songOf(id) != nullptr || keptEffect(id).has_value() || (PSpell != nullptr && PSpell->getSpellGroup() == xi::SpellGroup::Summoning);
 }
 
-auto songDoes(const SpellID id) -> const char*
+auto songDoes(const xi::Spell id) -> const char*
 {
     const auto* song = songOf(id);
     const auto  it   = song != nullptr ? std::ranges::find(kSongDoes, song->effect, &std::pair<StatusEffect, const char*>::first) : kSongDoes.end();
@@ -5412,7 +5419,7 @@ auto restraintFor(const std::string& word) -> uint16
     return it != words.end() ? it->second : 0;
 }
 
-auto songLadder(const std::string& words) -> std::vector<SpellID>
+auto songLadder(const std::string& words) -> std::vector<xi::Spell>
 {
     // The longest phrase found wins, so "attack speed" is a March and "ranged accuracy" a Prelude.
     static constexpr std::array<std::pair<const char*, StatusEffect>, 20> phrases = { {
@@ -5455,7 +5462,7 @@ auto songLadder(const std::string& words) -> std::vector<SpellID>
         }
     }
 
-    std::vector<SpellID> ladder;
+    std::vector<xi::Spell> ladder;
     for (const auto& song : kAllSongs)
     {
         if (effect && song.effect == *effect)

@@ -1,0 +1,191 @@
+#pragma once
+// S415 LSBUP: spell base damage and INT multiplier, copied from LSB sql/spell_list.sql (freetail aeb5fc5b2b).
+// LSB 0bc531a6fa moved spells to data/spells.yaml and dropped both columns; nukeEstimate still needs them.
+// Generated once; spells not listed had base 0.
+
+#include <cstdint>
+
+struct SpellBaseRow
+{
+    uint16_t id;
+    uint16_t base;
+    float    multiplier;
+};
+
+// clang-format off
+inline constexpr SpellBaseRow kSpellBase[] = {
+    {   21,  125, 1.00f }, // holy
+    {   22,  250, 1.00f }, // holy_ii
+    {   23,    2, 1.00f }, // dia
+    {   24,    6, 1.00f }, // dia_ii
+    {   25,   10, 1.00f }, // dia_iii
+    {   26,   16, 1.00f }, // dia_iv
+    {   27,   23, 1.00f }, // dia_v
+    {   28,   14, 1.00f }, // banish
+    {   29,   85, 1.00f }, // banish_ii
+    {   30,  198, 1.50f }, // banish_iii
+    {   31,  290, 1.00f }, // banish_iv
+    {   32,  360, 1.00f }, // banish_v
+    {   33,    2, 1.00f }, // diaga
+    {   34,    6, 1.00f }, // diaga_ii
+    {   35,   10, 1.00f }, // diaga_iii
+    {   36,   16, 1.00f }, // diaga_iv
+    {   37,   23, 1.00f }, // diaga_v
+    {   38,   50, 1.00f }, // banishga
+    {   39,  180, 1.00f }, // banishga_ii
+    {   40,  180, 1.00f }, // banishga_iii
+    {   41,  180, 1.00f }, // banishga_iv
+    {   42,  180, 1.00f }, // banishga_v
+    {  144,   35, 1.00f }, // fire
+    {  145,  133, 1.00f }, // fire_ii
+    {  146,  295, 1.00f }, // fire_iii
+    {  147,  472, 1.00f }, // fire_iv
+    {  148,  785, 1.00f }, // fire_v
+    {  149,   46, 1.00f }, // blizzard
+    {  150,  155, 1.00f }, // blizzard_ii
+    {  151,  320, 1.50f }, // blizzard_iii
+    {  152,  506, 2.00f }, // blizzard_iv
+    {  153,  829, 2.30f }, // blizzard_v
+    {  154,   25, 1.00f }, // aero
+    {  155,  113, 1.00f }, // aero_ii
+    {  156,  265, 1.50f }, // aero_iii
+    {  157,  440, 2.00f }, // aero_iv
+    {  158,  738, 2.30f }, // aero_v
+    {  159,   10, 1.00f }, // stone
+    {  160,   78, 1.00f }, // stone_ii
+    {  161,  210, 1.50f }, // stone_iii
+    {  162,  381, 2.00f }, // stone_iv
+    {  163,  626, 2.30f }, // stone_v
+    {  164,   60, 1.00f }, // thunder
+    {  165,  178, 1.00f }, // thunder_ii
+    {  166,  345, 1.50f }, // thunder_iii
+    {  167,  541, 2.00f }, // thunder_iv
+    {  168,  874, 2.30f }, // thunder_v
+    {  169,   16, 1.00f }, // water
+    {  170,   95, 1.00f }, // water_ii
+    {  171,  236, 1.50f }, // water_iii
+    {  172,  410, 2.00f }, // water_iv
+    {  173,  680, 2.30f }, // water_v
+    {  174,  120, 1.00f }, // firaga
+    {  175,  312, 1.00f }, // firaga_ii
+    {  176,  589, 1.50f }, // firaga_iii
+    {  177,  886, 2.00f }, // firaga_iv
+    {  178, 1178, 2.30f }, // firaga_v
+    {  179,  145, 1.00f }, // blizzaga
+    {  180,  350, 1.00f }, // blizzaga_ii
+    {  181,  642, 1.50f }, // blizzaga_iii
+    {  182,  934, 2.00f }, // blizzaga_iv
+    {  183, 1146, 2.30f }, // blizzaga_v
+    {  184,   93, 1.00f }, // aeroga
+    {  185,  266, 1.00f }, // aeroga_ii
+    {  186,  527, 1.50f }, // aeroga_iii
+    {  187,  788, 2.00f }, // aeroga_iv
+    {  188, 1054, 2.30f }, // aeroga_v
+    {  189,   56, 1.00f }, // stonega
+    {  190,  201, 1.00f }, // stonega_ii
+    {  191,  434, 1.50f }, // stonega_iii
+    {  192,  667, 2.00f }, // stonega_iv
+    {  193,  868, 2.30f }, // stonega_v
+    {  194,  172, 1.00f }, // thundaga
+    {  195,  392, 1.00f }, // thundaga_ii
+    {  196,  697, 1.50f }, // thundaga_iii
+    {  197, 1002, 2.00f }, // thundaga_iv
+    {  198, 1394, 2.30f }, // thundaga_v
+    {  199,   74, 1.00f }, // waterga
+    {  200,  232, 1.00f }, // waterga_ii
+    {  201,  480, 1.50f }, // waterga_iii
+    {  202,  728, 2.00f }, // waterga_iv
+    {  203,  960, 2.30f }, // waterga_v
+    {  204,  657, 2.00f }, // flare
+    {  205,  710, 2.00f }, // flare_ii
+    {  206,  526, 2.00f }, // freeze
+    {  207,  710, 2.00f }, // freeze_ii
+    {  208,  552, 2.00f }, // tornado
+    {  209,  710, 2.00f }, // tornado_ii
+    {  210,  577, 2.00f }, // quake
+    {  211,  710, 2.00f }, // quake_ii
+    {  212,  603, 2.00f }, // burst
+    {  213,  710, 2.00f }, // burst_ii
+    {  214,  630, 2.00f }, // flood
+    {  215,  710, 2.00f }, // flood_ii
+    {  218,  964, 1.00f }, // meteor
+    {  219,  964, 2.30f }, // comet
+    {  230,   10, 1.00f }, // bio
+    {  231,   50, 1.00f }, // bio_ii
+    {  232,  100, 1.00f }, // bio_iii
+    {  233,  150, 1.00f }, // bio_iv
+    {  234,  200, 1.00f }, // bio_v
+    {  278,   25, 1.00f }, // geohelix
+    {  279,   25, 1.00f }, // hydrohelix
+    {  280,   25, 1.00f }, // anemohelix
+    {  281,   25, 1.00f }, // pyrohelix
+    {  282,   25, 1.00f }, // cryohelix
+    {  283,   25, 1.00f }, // ionohelix
+    {  284,   25, 1.00f }, // noctohelix
+    {  285,   25, 1.00f }, // luminohelix
+    {  318,   10, 1.00f }, // monomi_ichi
+    {  319,   10, 1.00f }, // aisha_ichi
+    {  320,   10, 1.00f }, // katon_ichi
+    {  321,   78, 1.00f }, // katon_ni
+    {  322,  105, 1.00f }, // katon_san
+    {  323,   10, 1.00f }, // hyoton_ichi
+    {  324,   78, 1.00f }, // hyoton_ni
+    {  325,  105, 1.00f }, // hyoton_san
+    {  326,   10, 1.00f }, // huton_ichi
+    {  327,   78, 1.00f }, // huton_ni
+    {  328,  105, 1.00f }, // huton_san
+    {  329,   10, 1.00f }, // doton_ichi
+    {  330,   78, 1.00f }, // doton_ni
+    {  331,  105, 1.00f }, // doton_san
+    {  332,   10, 1.00f }, // raiton_ichi
+    {  333,   78, 1.00f }, // raiton_ni
+    {  334,  105, 1.00f }, // raiton_san
+    {  335,   10, 1.00f }, // suiton_ichi
+    {  336,   78, 1.00f }, // suiton_ni
+    {  337,  105, 1.00f }, // suiton_san
+    {  338,   10, 1.00f }, // utsusemi_ichi
+    {  339,   78, 1.00f }, // utsusemi_ni
+    {  340,  105, 1.00f }, // utsusemi_san
+    {  341,   10, 1.00f }, // jubaku_ichi
+    {  342,   78, 1.00f }, // jubaku_ni
+    {  343,  105, 1.00f }, // jubaku_san
+    {  344,   10, 1.00f }, // hojo_ichi
+    {  345,   78, 1.00f }, // hojo_ni
+    {  346,  105, 1.00f }, // hojo_san
+    {  347,   10, 1.00f }, // kurayami_ichi
+    {  348,   78, 1.00f }, // kurayami_ni
+    {  349,  105, 1.00f }, // kurayami_san
+    {  350,   10, 1.00f }, // dokumori_ichi
+    {  351,   78, 1.00f }, // dokumori_ni
+    {  352,  105, 1.00f }, // dokumori_san
+    {  353,   10, 1.00f }, // tonko_ichi
+    {  354,   78, 1.00f }, // tonko_ni
+    {  478,    1, 1.00f }, // embrava
+    {  496,  902, 2.30f }, // firaja
+    {  497,  953, 2.30f }, // blizzaja
+    {  498,  844, 2.30f }, // aeroja
+    {  499,  719, 2.30f }, // stoneja
+    {  501,  782, 2.30f }, // waterja
+    {  502,    1, 1.00f }, // kaustra
+    {  505,   10, 1.00f }, // gekka_ichi
+    {  506,   10, 1.00f }, // yain_ichi
+    {  507,   10, 1.00f }, // myoshu_ichi
+    {  508,   10, 1.00f }, // yurin_ichi
+    {  509,   10, 1.00f }, // kakka_ichi
+    {  510,   10, 1.00f }, // migawari_ichi
+    {  849,   35, 1.00f }, // fire_vi
+    {  850,   35, 1.00f }, // blizzard_vi
+    {  851,   35, 1.00f }, // aero_vi
+    {  852,   35, 1.00f }, // stone_vi
+    {  853,   35, 1.00f }, // thunder_vi
+    {  854,   35, 1.00f }, // water_vi
+    {  885,   75, 1.00f }, // geohelix_ii
+    {  886,   75, 1.00f }, // hydrohelix_ii
+    {  887,   75, 1.00f }, // anemohelix_ii
+    {  888,   75, 1.00f }, // pyrohelix_ii
+    {  889,   75, 1.00f }, // cryohelix_ii
+    {  890,   75, 1.00f }, // ionohelix_ii
+    {  891,   75, 1.00f }, // noctohelix_ii
+    {  892,   75, 1.00f }, // luminohelix_ii
+};
+// clang-format on
