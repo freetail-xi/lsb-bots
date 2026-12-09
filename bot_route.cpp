@@ -1247,6 +1247,7 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
     }
     walk.planGate    = false;
     walk.meetServed  = false;
+    walk.overSec     = 0.0f; // S415 R52c (review 11): no price carried over from an earlier search
     walk.planSlices  = 0; // S415 R7: a new search starts as a new plan (planSince is kept: the wait goes on)
     walk.serviceOver = false;
     const bool keepCount = dungeonPass && walk.search ? walk.search->countDungeons : false;
@@ -9392,21 +9393,36 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             // This start zone only. A later plan from a closer zone is not refused.
             // UNBLOCK_GRANTS (owner rule, Dec 8): an errand road over the cap travels instead of failing, never into a zone
             // that has killed this bot twice in the last hour.
+            // S415 R52c (review 1): "warped" only once travel() has started the zone change. A refused travel (a zone-loop
+            // hold, a move swap) used to log the line, wait 5 s and plan the whole 90-min search again; now it is a hop
+            // deny and a failed route like any other refusal (the errand's backoff, then a fresh try).
             if (unblockGrantsOn() && questgroup::errandTrip(walk.tripWhat) && spotSet(walk.goalAt) && !errandDeathZone(PChar->id, walk.goal, tick))
             {
-                ShowInfoFmt("bots: {} warped to {} (unblock: {} over the hop cap, {:.0f} min)", PChar->getName(), zoneLabel(walk.goal), walk.tripWhat,
-                            walk.overSec / 60.0f);
                 const auto goalZone = walk.goal;
                 const auto goalSpot = walk.goalAt;
+                const auto overMin  = walk.overSec / 60.0f;
+                const auto from     = PChar->getZone();
+                const std::string what{ walk.tripWhat };
                 dropPaidPlan(walk);
-                return travelHop(walk, PChar, goalZone, goalSpot);
+                if (const auto moved = travelHop(walk, PChar, goalZone, goalSpot); moved == RouteMove::Zoning || moved == RouteMove::Failed)
+                {
+                    if (moved == RouteMove::Zoning)
+                    {
+                        ShowInfoFmt("bots: {} warped to {} (unblock: {} over the hop cap, {:.0f} min)", PChar->getName(), zoneLabel(goalZone), what, overMin);
+                    }
+                    return moved;
+                }
+                noteHopDeny(PChar->id, from, goalZone);
+                return failRoute(PChar->id, PChar->getName(), fmt::format("over the hop cap ({} -> {}, warp refused)", zoneLabel(from), zoneLabel(goalZone)));
             }
             noteHopDeny(PChar->id, PChar->getZone(), walk.goal);
             noteOverPair(PChar, walk);
             // S415 R52: the pair and the price (the evidence had no goal for the refusals). The prefix is unchanged.
             const auto capMin = questgroup::tripCapMinutes(questTripsOn(), walk.tripWhat, moveHopMinutes(), questTripMinutes());
-            return failRoute(PChar->id, PChar->getName(),
-                             fmt::format("over the hop cap ({} -> {}, {:.0f} min > {} min)", zoneLabel(PChar->getZone()), zoneLabel(walk.goal), walk.overSec / 60.0f, capMin));
+            // S415 R52c (review 11): overSec is the goal's price from this search (beginSearch clears it); 0 means the search
+            // ended over the cap without reaching the goal, so the line says "> cap".
+            const auto price = walk.overSec > 0.0f ? fmt::format("{:.0f} min > {} min", walk.overSec / 60.0f, capMin) : fmt::format("over {} min", capMin);
+            return failRoute(PChar->id, PChar->getName(), fmt::format("over the hop cap ({} -> {}, {})", zoneLabel(PChar->getZone()), zoneLabel(walk.goal), price));
         }
         if (result == PlanResult::Same)
         {

@@ -3676,7 +3676,8 @@ class BotModule : public CPPModule
                 auto* PCand = candidate.entity();
                 // A cohort errand waits once two of them share a party. Skipping it here meant Famiglia
                 // never got the invite, so the wait never started. Pool errands still stay out.
-                const bool poolErrand = bots::botCohort(candidate) == 0 && (candidate.mission || candidate.hourglass || candidate.bag);
+                // S415 R52c HAREM_ERRANDS: a Harem bot's errand between hunts stays out too.
+                const bool poolErrand = (bots::botCohort(candidate) == 0 || bots::haremErrandFree(candidate)) && (candidate.mission || candidate.hourglass || candidate.bag);
                 if (PCand == nullptr || candidate.leaving || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || poolErrand ||
                     bots::bstSoloer(PCand) ||
                     bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) || bots::eventSitsOut(candidate) || bots::sageFull(candidate) ||
@@ -4257,7 +4258,7 @@ class BotModule : public CPPModule
             auto* PChar = bot.entity();
             const uint8 side = bots::botCohort(bot);
             // Same as eligible: a Famiglia (or Keystone, or Yamato) bot on an errand can still start the party.
-            const bool poolErrand = side == 0 && (bot.mission || bot.hourglass || bot.bag);
+            const bool poolErrand = (side == 0 || bots::haremErrandFree(bot)) && (bot.mission || bot.hourglass || bot.bag); // S415 R52c HAREM_ERRANDS
             if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || poolErrand || bots::bstSoloer(PChar) || bots::eventSitsOut(bot) || bots::sageFull(bot) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
                 PChar->requestedZoneChange || PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {

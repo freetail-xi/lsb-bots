@@ -12,6 +12,7 @@
 #include "bots.h"
 
 #include "bot_camps_data.h"
+#include "bot_quest_group.h" // S415 R52c: kGateMs
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -994,7 +995,11 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 
     // S415 R52 (3) QUEST_GROUPS: a nation step gated "too hard solo" (bot_mission.cpp armQuestGate) levels the job it
     // is on until the step's level, and from SOLO_BELOW on seeks a party, instead of retrying the step every 5-40 min.
-    if (steer && questGroupsOn() && bot.gateNeed != 0 && !bot.goalLeveling && PChar->PParty == nullptr &&
+    // S415 R52c (review 8): only a live gate (a pool errand bot, inside kGateMs); a stale one is cleared by questGroupTick
+    // on the next mission check, and must not steer the ladder meanwhile.
+    const bool gateLive = bot.gateNeed != 0 && poolErrandBot(bot) && bot.gateSince != timer::time_point{} &&
+                          std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.gateSince).count() < questgroup::kGateMs;
+    if (steer && questGroupsOn() && gateLive && !bot.goalLeveling && PChar->PParty == nullptr &&
         static_cast<int>(PChar->GetMLevel()) < static_cast<int>(bot.gateNeed))
     {
         bot.goalLeveling     = true;
@@ -1007,7 +1012,8 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         const bool want = bot.goalAppetite >= 2 || earlyMissions(PChar);
         if (want)
         {
-            if (endgameBot(bot) || poolErrandBot(bot))
+            // S415 R52c HAREM_ERRANDS: a Harem bot has the runner (it walks it between hunts), so no "goal blocked" line.
+            if (endgameBot(bot) || poolErrandBot(bot) || haremErrandCohort(bot))
             {
                 bot.goalMission = true;
             }
@@ -1017,7 +1023,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
             }
         }
     }
-    if (bot.goalSteer && !endgameBot(bot) && !poolErrandBot(bot))
+    if (bot.goalSteer && !endgameBot(bot) && !poolErrandBot(bot) && !haremErrandCohort(bot)) // S415 R52c HAREM_ERRANDS
     {
         const auto slots = freeSlots(PChar);
         if (slots >= 0 && slots < 5)

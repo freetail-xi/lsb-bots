@@ -1593,6 +1593,16 @@ inline auto poolErrandsOn() -> bool
     return freshStartOn() || settingOr<bool>("bots.POOL_ERRANDS", false);
 }
 
+// S415 R52c HAREM_ERRANDS (default false; FRESH_START forces it on; needs POOL_ERRANDS and HAREM): a Vanadiel's Harem bot
+// (cohort 4) runs the pool errands (nation missions, job unlocks, Gobbiebag, the goal ladder's errands) while it is not
+// on a Harem hunt (haremHuntBusy), and drops the errand when one starts (haremErrandRecall). Off: Harem bots have no
+// errand runner, as before.
+inline auto haremErrandsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return poolErrandsOn() && haremOn() && (freshStartOn() || settingOr<bool>("bots.HAREM_ERRANDS", false)); });
+}
+
 // Six members of a cohort, at the duty's level, before that duty runs.
 constexpr uint8 kEndgameLevel = 75;
 constexpr int   kEndgameNeed  = 6;
@@ -1931,6 +1941,12 @@ inline auto questGroupsOn() -> bool
 inline auto unblockGrantsOn() -> bool
 {
     return freshStartOn() || settingOr<bool>("bots.UNBLOCK_GRANTS", false);
+}
+// S415 R51d GATHER_INTENT (default false): a bot whose gathering tool was queued free or is being bought goes gathering
+// on its next activity pick (bot_unblock.h intentStep) instead of rolling seeking or farm.
+inline auto gatherIntentOn() -> bool
+{
+    return settingOr<bool>("bots.GATHER_INTENT", false);
 }
 
 // How many route searches may start on one think. Sized for about 550 bots, and cut off by the time wall.
@@ -2589,6 +2605,7 @@ struct MissionTrip
     bool              acted{};
     bool              looked{};
     bool              registered{}; // 0x05C has been sent for this entrance menu
+    bool              beadeauxIn{}; // S415 R52c: Bastok 3-1, this try has been in Beadeaux (a stale prevzone does not count)
     bool              bcnmLogged{}; // the win or loss line for this entry has been printed
     bool              farmNoted{};
     bool              rank{};          // crystal donation, not a mission step
@@ -2901,6 +2918,7 @@ struct Bot
     uint32                      wantRecipe{};    // PLAYER_ITEMS: the synth to run once its materials are held
     uint16                      wantTool{};      // PLAYER_ITEMS: a gathering tool to buy instead of granting
     uint16                      freeTool{};      // S415 R51b: a gathering tool restock adds once (gil short or no vendor), then 0. R51c: the 6-h stamp is per charId (gFreeTools, bot_ai.cpp)
+    timer::time_point           gatherIntentUntil{}; // S415 R51d GATHER_INTENT: a tool was queued or is being bought; the next pick gathers
     uint16                      wantNoted[kWantNoted]{}; // items already logged as having no source
     timer::time_point           wantNotedAt[kWantNoted]{};
     uint8                       prevFightJob{};  // main job before the last change, so a bot with no weapon can go back
@@ -3109,10 +3127,29 @@ inline auto poolBot(const Bot& bot) -> bool
     return bot.cohort == 0;
 }
 
+// S415 R52c (bot_harem.cpp): this Harem bot is on a Harem hunt, or due at one: its cohort's scheduled meet or run
+// (EVENT_SCHEDULE) that it attends, or a party led by a Harem bot (hunts, king camps and the meet's party all run there).
+auto haremHuntBusy(const Bot& bot) -> bool;
+
+// S415 R52c HAREM_ERRANDS: a Harem bot that has the pool's errand runners (busy or not). Its goal ladder does not note
+// "goal blocked" for them.
+inline auto haremErrandCohort(const Bot& bot) -> bool
+{
+    return haremErrandsOn() && bot.haremBot && !bot.citizen;
+}
+
+// S415 R52c HAREM_ERRANDS: a Harem bot free for errands now (no hunt on or due for it). formParties treats its errand like
+// a pool bot's (not seeded or invited into a Harem party while on it); a hunt makes it busy and the party takes it.
+inline auto haremErrandFree(const Bot& bot) -> bool
+{
+    return haremErrandCohort(bot) && !haremHuntBusy(bot);
+}
+
 // A pool bot who may walk missions, job unlocks, and Gobbiebag. Citizens stay in town.
+// S415 R52c HAREM_ERRANDS: a Harem bot too, while it is not on a Harem hunt.
 inline auto poolErrandBot(const Bot& bot) -> bool
 {
-    return poolErrandsOn() && poolBot(bot) && !bot.citizen;
+    return poolErrandsOn() && !bot.citizen && (poolBot(bot) || haremErrandFree(bot));
 }
 
 // The first errand this login waits, once. Later checks use the normal gap. False when there is nothing to wait.
@@ -3702,6 +3739,9 @@ auto haremRoomWaitOver(uint32 charId) -> bool;           // that wait has reache
 void haremClearRoom(uint32 charId);
 auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, bool attacked) -> bool;
 auto haremLeading(uint32 charId) -> bool; // this leader still has a field, HNM, or king hunt
+// S415 R52c HAREM_ERRANDS: a Harem bot whose hunt started drops its errand (mission, job, subjob, limit break, Gobbiebag),
+// logged once per hunt. Called each tick before the errand runners; cheap when the switch is off.
+void haremErrandRecall(Bot& bot, CCharEntity* PChar);
 auto haremFocus(uint32 charId) -> uint32;  // the NM this leader's hunt is aimed at, or 0. Does not change the hunt.
 
 // An active Harem HNM or king walk into `zone` that this character is on: their party or alliance
@@ -4028,6 +4068,9 @@ void supplyCensus(timer::time_point tick);                               // the 
 // bot_shop.cpp — buy supplies before a fish or craft, and sell loot when the bag is nearly full.
 void loadShopData();
 auto shopForFishing(Bot& bot, CCharEntity* PChar, uint16 preferRod = 0, uint16 preferBait = 0) -> bool; // true when a buy trip started
+// S415 R51d (UNBLOCK_GRANTS): a usable rod and/or one stack of bait when the bot holds none and could not buy them,
+// once per 6 h per charId. True when the kit landed. Logs "bots: <name> granted <thing> (unblock: <why>)".
+auto grantFishingKit(Bot& bot, CCharEntity* PChar, uint16 preferRod, uint16 preferBait, const char* why) -> bool;
 // spendAtLeast, when not 0 and larger than the share, is the budget for this call (a bait buy may use the floor).
 auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, bool playerWant = false, bool ownGil = false, bool hereOnly = false, bool early = false, uint32 spendAtLeast = 0) -> bool;
 auto shopSells(uint16 itemId) -> bool; // an NPC in the shop table stocks it

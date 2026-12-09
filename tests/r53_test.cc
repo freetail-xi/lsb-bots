@@ -7,6 +7,8 @@
 #include "bot_party_ready.h"
 #include "bot_pull_cap.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -46,7 +48,7 @@ int main()
         std::vector<pullcap::WipeRow> rows;
         const std::int64_t t1217 = 0;
         check(pullcap::noteRepeatWipe(rows, kKaffo, kWSaruS, t1217) == 1 && !pullcap::repeatWipe(1), "R53 guard: the first wipe only marks 30 min");
-        check(pullcap::noteRepeatWipe(rows, kKaffo, kWSaruS, t1217 + 2 * kMin) == 1, "R53 guard: a second mark of the same wipe (2 min) counts once");
+        check(pullcap::noteRepeatWipe(rows, kKaffo, kWSaruS, t1217 + 2 * kMin) == 0, "R53 guard: a second mark of the same wipe (2 min) counts once (R52c: 0)");
         const int at1247 = pullcap::noteRepeatWipe(rows, kKaffo, kWSaruS, t1217 + 30 * kMin);
         check(at1247 == 2 && pullcap::repeatWipe(at1247), "R53 guard: the second wipe within 60 min fires (12:47)");
         check(pullcap::noteRepeatWipe(rows, kOther, kWSaruS, t1217 + 31 * kMin) == 1, "R53 guard: another party's wipe is its own");
@@ -120,5 +122,48 @@ int main()
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
+    // ---- S415 R52c ----
+    {
+        // agy R53 #5: the spread-wipe mark of the 2nd wipe does not fire the guard again.
+        std::vector<pullcap::WipeRow> rows;
+        pullcap::noteRepeatWipe(rows, kKaffo, kWSaruS, 0);
+        check(pullcap::repeatWipe(pullcap::noteRepeatWipe(rows, kKaffo, kWSaruS, 30 * kMin)), "R52c guard: the 2nd wipe fires");
+        check(!pullcap::repeatWipe(pullcap::noteRepeatWipe(rows, kKaffo, kWSaruS, 30 * kMin + 30'000)), "R52c guard: its 2nd mark 30 s later does not");
+        check(pullcap::noteRepeatWipe(rows, kKaffo, kWSaruS, 40 * kMin) == 3, "R52c guard: a real 3rd wipe still counts 3");
+    }
+    {
+        // agy R53 #3: a ramp from the camp (0, y 0) to the target (40, y 20).
+        const float t = partyready::pathT(20.0f, 0.0f, 40.0f, 0.0f, 0.0f, 0.0f);
+        check(t == 0.5f, "R52c path: the middle of the ramp is t 0.5");
+        check(partyready::pathRise(10.0f, t, 20.0f, 0.0f) == 0.0f, "R52c path: a mate on the ramp is 0 above it (was 10 from an end)");
+        check(partyready::linksOnPath(0.0f, 10.0f, partyready::pathRise(10.0f, t, 20.0f, 0.0f)), "R52c path: and links");
+        const float t2 = partyready::pathT(18.0f, 0.0f, 40.0f, 0.0f, 0.0f, 0.0f);
+        check(std::abs(partyready::pathRise(0.0f, t2, 20.0f, 0.0f) + 9.0f) < 1e-4f, "R52c path: a mate 9 under the ramp is 9 below it");
+        check(!partyready::linksOnPath(0.0f, 10.0f, partyready::pathRise(0.0f, t2, 20.0f, 0.0f)), "R52c path: and does not link (was rise 0)");
+        check(partyready::pathT(1.0f, 1.0f, 5.0f, 5.0f, 5.0f, 5.0f) == 0.0f, "R52c path: a zero-length path is t 0");
+    }
+    {
+        // agy R53 #4: the count stops where linkRule's answer is settled; below it the answer is the same.
+        bool same = true;
+        for (const bool none : { false, true })
+        {
+            for (int present = 1; present <= 6; ++present)
+            {
+                const int limit = partyready::linkCountLimit(none, present);
+                for (int n = 0; n <= 8; ++n)
+                {
+                    const int  capped = std::min(n, limit);
+                    const auto verdict = [&](const int k)
+                    { return none && k > 0 ? partyready::LinkRule::Short : partyready::linkRule(present, k, 12, 14); };
+                    const auto highVerdict = [&](const int k)
+                    { return none && k > 0 ? partyready::LinkRule::Short : partyready::linkRule(present, k, 14, 14); };
+                    same = same && verdict(capped) == verdict(n) && highVerdict(capped) == highVerdict(n);
+                }
+            }
+        }
+        check(same, "R52c links: the capped count gives the same verdict for every party size, mob level and count");
+        check(partyready::linkCountLimit(false, 6) == 3 && partyready::linkCountLimit(false, 4) == 1 && partyready::linkCountLimit(true, 6) == 1,
+              "R52c links: limits 3 (full), 1 (short or linksNone)");
+    }
     return gFailed == 0 ? 0 : 1;
 }

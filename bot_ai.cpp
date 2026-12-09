@@ -18,6 +18,7 @@
 #include "bot_prey_window.h"
 #include "bot_camp_reach.h"
 #include "bot_trip_time.h"
+#include "bot_unblock.h"
 #include "map/spawn_slot.h"
 
 #include "common/database.h"
@@ -10202,6 +10203,40 @@ auto soloFarmRiskOf(CCharEntity* PChar, CMobEntity* PMob, const bool nmRow, cons
     return soloFarmRisk(safe, party, nmRow, nmNear, linker, aggro);
 }
 
+// S415 R51d (B, ACTIVITIES): zones whose farm walk failed, per bot (bot_unblock.h). runFarm holds; pickFarmPlace skips.
+unblock::FarmRouteHolds<timer::time_point> gFarmRouteHolds;
+
+// S415 R51d (B): a farm zone this bot cannot walk to. pickFarmPlace ranked zones by zoneRank only (rank 2 is "any other
+// zone", no distance), so a far dropper zone was picked, routeFree failed (over the hop cap, no path) and runFarm stopped
+// "zone unloaded" at once; the next roll picked it again. With MOVE_FREE, a zone past the on-foot cap (or, before this
+// zone's foot table is built, with no zone-line road at all) is not a farm pick. One foot table is built per 5 s at most.
+auto farmZoneBlocked(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_point now) -> bool
+{
+    if (!activitiesOn() || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (gFarmRouteHolds.held(PChar->id, static_cast<uint16>(zone), now))
+    {
+        return true;
+    }
+    const auto here = PChar->getZone();
+    if (!moveFreeOn() || zone == here)
+    {
+        return false;
+    }
+    static timer::time_point warmNext{};
+    if (footReachCached(here) || now >= warmNext)
+    {
+        if (!footReachCached(here))
+        {
+            warmNext = now + std::chrono::seconds(5);
+        }
+        return !onFootWithinCap(here, zone);
+    }
+    return !zoneReach(here, zone).has_value();
+}
+
 auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, const int loGap, const int hiGap) -> std::optional<Place>
 {
     tickprof::Span spot(tickprof::Part::Spot);
@@ -10240,6 +10275,11 @@ auto pickFarmPlace(CCharEntity* PChar, const uint16 itemId, const int level, con
             continue;
         }
         byZone[spawn.zone].push_back(spawn.pos);
+    }
+    // S415 R51d (B): drop the zones this bot cannot walk to, or whose walk just failed.
+    for (auto it = byZone.begin(); it != byZone.end();)
+    {
+        it = farmZoneBlocked(PChar, it->first, now) ? byZone.erase(it) : std::next(it);
     }
     if (byZone.empty())
     {
@@ -12210,7 +12250,13 @@ void runFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     {
         if (!goToSpot(bot, packets, PChar, *bot.activitySpot, tick))
         {
-            stopActivity(bot, tick, "zone unloaded");
+            // S415 R51d (B): a failed road is "no path", not "zone unloaded", and that zone is held for this bot.
+            const bool loaded = zoneutils::GetZone(bot.activitySpot->zone) != nullptr;
+            if (loaded && PChar->getZone() != bot.activitySpot->zone)
+            {
+                gFarmRouteHolds.hold(PChar->id, static_cast<uint16>(bot.activitySpot->zone), tick + unblock::kFarmRouteHold);
+            }
+            stopActivity(bot, tick, unblock::farmWalkStopText(loaded));
         }
         return;
     }
@@ -12701,8 +12747,11 @@ std::string gGatherToolWhy;
 // playerWant buys with SHOPPING off too (shopForSupplies' gate), so SHOPPING needs no case here.
 void buyGatherTool(Bot& bot, CCharEntity* PChar, const uint16 tool, const char* toolName, const timer::time_point tick)
 {
+    // S415 R51d GATHER_INTENT: a pick whose tool is queued or being bought is remembered; the next pick gathers with it.
+    const auto intend = [&] { bot.gatherIntentUntil = gatherIntentOn() ? tick + unblock::kGatherIntentFor : timer::time_point{}; };
     if (bot.freeTool == tool)
     {
+        intend();
         bot.wantTool   = 0;
         gGatherToolWhy = fmt::format("waiting on a free {}", toolName);
         return;
@@ -12732,6 +12781,7 @@ void buyGatherTool(Bot& bot, CCharEntity* PChar, const uint16 tool, const char* 
             // wantItem stays: a planned gather (CRAFT_SUPPLY off, PLAYER_ITEMS) still matches it after the buy.
             // R51c: intent only. The shop trip logs "buys a <tool> before gathering" on the real purchase.
             ShowInfoFmt("bots: {} heads to buy a {} before gathering ({} gil)", bot.name, toolName, price);
+            intend();
             gGatherToolWhy = fmt::format("buying a {} first", toolName);
             return;
         }
@@ -12752,6 +12802,7 @@ void buyGatherTool(Bot& bot, CCharEntity* PChar, const uint16 tool, const char* 
     {
         bot.freeTool   = tool;
         bot.wantTool   = 0;
+        intend();
         gGatherToolWhy = fmt::format("waiting on a free {}", toolName);
         ShowInfoFmt("bots: {} gets a {} (free: {})", bot.name, toolName, miss == triptime::ToolMiss::NoVendor ? "no vendor" : "gil short");
         return;
@@ -12943,6 +12994,24 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
     {
         return;
     }
+    // S415 R51d GATHER_INTENT: a gathering tool was queued free or bought for the last gather pick. 41 of 56 free tools
+    // landed while the same roll went on to seeking, and only 3 bots ever gathered. Wait for the queued tool, then gather.
+    switch (unblock::intentStep(gatherIntentOn(), bot.gatherIntentUntil != timer::time_point{}, tick >= bot.gatherIntentUntil, bot.freeTool != 0))
+    {
+        case unblock::IntentStep::Wait:
+            bot.nextActivity = tick + unblock::kGatherIntentRecheck;
+            wander(bot, packets, PChar, tick);
+            return;
+        case unblock::IntentStep::Gather:
+            bot.gatherIntentUntil = {};
+            if (startGathering(bot, PChar, tick) || bot.shop)
+            {
+                return;
+            }
+            break;
+        case unblock::IntentStep::Expired: bot.gatherIntentUntil = {}; break;
+        case unblock::IntentStep::None: break;
+    }
     auto weights     = adjustedWeights(bot, PChar);
     for (int attempt = 0; attempt < 8; ++attempt)
     {
@@ -12957,6 +13026,13 @@ void runActivity(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std:
         }
         if (bot.shop)
         {
+            return;
+        }
+        // S415 R51d GATHER_INTENT: the gather pick just queued a free tool. Do not roll on to seeking; gather once it lands.
+        if (which == Activity::Gather && gatherIntentOn() && bot.freeTool != 0 && bot.gatherIntentUntil != timer::time_point{})
+        {
+            bot.nextActivity = tick + unblock::kGatherIntentRecheck;
+            wander(bot, packets, PChar, tick);
             return;
         }
         clearWeight(weights, which);
@@ -23980,6 +24056,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     const bool hourglassReal = company.player || (PChar->PParty != nullptr && hasRealPlayer(PChar->PParty, botIds));
+    haremErrandRecall(bot, PChar); // S415 R52c HAREM_ERRANDS: a Harem hunt starting drops the errand (off: returns at once)
     if (ownMove && onHourglass(bot, packets, PChar, hourglassReal, tick))
     {
         return;

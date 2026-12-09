@@ -10,6 +10,7 @@
 #include "bot_craft_guide_data.h"
 #include "bot_route.h"
 #include "bot_trip_time.h"
+#include "bot_unblock.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -28,6 +29,7 @@
 #include "map/items/craft_state.h"
 #include "map/items/item_usable.h"
 #include "map/items/item_weapon.h"
+#include "map/items/transactions/item_claim.h"
 #include "map/packet_system.h"
 #include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x050_equip_set.h"
@@ -2154,6 +2156,51 @@ auto rememberGap(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe
     ShowInfoFmt("bots: {} needs {} ({}) to craft", bot.name, itemName(itemId), itemId);
 }
 
+// S415 R51d (C, UNBLOCK_GRANTS, owner rule Dec 8): planSupply just gave up on a material ("none": no open vendor, no
+// intermediate craft, gather, farm or AH source; 41 of 82 needs on 41.5.33, most after "Amulya is closed"). The bot is
+// given what the recipe uses, the give-up and the recipe skip are dropped, and startCrafting picks again at once.
+// One grant per bot per 30 min (bot_unblock.h). True when the item landed.
+unblock::GrantLedger<timer::time_point> gGrants;
+
+auto grantSupplyGap(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe* recipe, const timer::time_point now) -> bool
+{
+    if (!unblockGrantsOn() || PChar == nullptr || itemId == 0 || bot.supply.item != itemId || bot.supply.source != kSupplyNone ||
+        !gGrants.due(PChar->id, unblock::GrantKind::CraftMaterial, now))
+    {
+        return false;
+    }
+    uint32 uses = 0;
+    if (recipe != nullptr)
+    {
+        uses += recipe->crystal == itemId ? 1 : 0;
+        for (const auto id : recipe->ingredient)
+        {
+            uses += id == itemId ? 1 : 0;
+        }
+    }
+    const auto qty   = unblock::craftGrantQty(uses, held(PChar, itemId));
+    auto       claim = ItemClaimTransaction::start(PChar);
+    if (claim == nullptr || !claim->give(xi::Container::Inventory, itemId, qty, Silence::Yes).has_value() || !claim->commit())
+    {
+        return false;
+    }
+    gGrants.stamp(PChar->id, unblock::GrantKind::CraftMaterial, now);
+    const auto made = recipe != nullptr && recipe->result != 0 ? itemName(recipe->result) : std::string("a recipe");
+    ShowInfoFmt("bots: {} granted {} x{} (unblock: needs it for {}, no source)", bot.name, itemName(itemId), qty, made);
+    if (recipe != nullptr)
+    {
+        for (auto& row : bot.supply.skip)
+        {
+            if (row.id == recipe->id)
+            {
+                row.until = {};
+            }
+        }
+    }
+    clearSupply(bot);
+    return true;
+}
+
 } // namespace
 
 // BST_SOLO: Cooking is this bot's craft. Main job BST, the job it logged in on, or a card
@@ -2955,6 +3002,12 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         {
             return 2;
         }
+        // S415 R51d (D, UNBLOCK_GRANTS): no shop trip, and no rod or none of the guide's bait: the kit is granted.
+        if ((tackleHeld(PChar, best->baitId) == 0 || !rodHeld(PChar)) &&
+            !grantFishingKit(bot, PChar, best->rodId, tackleHeld(PChar, best->baitId) == 0 ? best->baitId : 0, "no rod or bait it can buy (guide)"))
+        {
+            return 0;
+        }
         if (tackleHeld(PChar, best->baitId) == 0 || !rodHeld(PChar))
         {
             return 0;
@@ -3052,6 +3105,11 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick, co
         if (settingOr<bool>("bots.SHOPPING", false) && shopForFishing(bot, PChar))
         {
             return false;
+        }
+        // S415 R51d (D, UNBLOCK_GRANTS): no shop trip: a rod the bot cannot afford, or bait it cannot buy, is granted.
+        if ((!rodHeld(PChar) || baitHeld(PChar) == 0) && !bot.shop)
+        {
+            (void)grantFishingKit(bot, PChar, 0, 0, "no rod or bait it can buy");
         }
         if (!rodHeld(PChar) || baitHeld(PChar) == 0)
         {
@@ -3596,8 +3654,23 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
     }
 
     const auto [main, second] = craftsFor(bot);
-    const auto picked         = pickSynth(PChar, main, second, bot);
+    auto picked               = pickSynth(PChar, main, second, bot);
     ++gCraftHour.picks;
+    // S415 R51d (C, UNBLOCK_GRANTS): a material planSupply finds no source for is granted, and the pick runs once more.
+    if (!picked.ok && picked.missing != 0 && settingOr<bool>("bots.CRAFT_SUPPLY", false) && unblockGrantsOn())
+    {
+        rememberGap(bot, PChar, picked.missing, picked.recipe.id != 0 ? &picked.recipe : nullptr);
+        if (grantSupplyGap(bot, PChar, picked.missing, picked.recipe.id != 0 ? &picked.recipe : nullptr, tick))
+        {
+            picked = pickSynth(PChar, main, second, bot);
+        }
+        else
+        {
+            // No grant (a source was found, or the 30-min grant gap): the gap is remembered, as the branch below does.
+            bot.nextCraft = bot.supply.source == kSupplyCraft ? tick : tick + kTradeRest;
+            return false;
+        }
+    }
     if (!picked.ok)
     {
         if (settingOr<bool>("bots.CRAFT_SUPPLY", false))

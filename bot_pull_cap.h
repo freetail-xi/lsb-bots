@@ -710,16 +710,19 @@ struct WipeRow
 };
 
 // One wipe mark of this party in this zone. Returns this party's wipes in this zone within kRepeatWindowMs, this one
-// included (a mark within kRepeatSameMs of the last noted one is the same wipe: not added, the count returned as is).
+// included. S415 R52c (agy R53 #5, review 13): a mark within kRepeatSameMs of the last noted one is the same wipe: not
+// added, and 0 is returned, so the guard (and its line and char-var writes) fires once per wipe, not again for the
+// spread-wipe mark of the same wipe.
 inline auto noteRepeatWipe(std::vector<WipeRow>& rows, const std::uint32_t party, const std::uint16_t zone, const std::int64_t now) -> int
 {
     std::erase_if(rows, [&](const WipeRow& r) { return now - r.at > kRepeatWindowMs; });
     const auto same = [&](const WipeRow& r) { return r.party == party && r.zone == zone; };
     const bool again = std::ranges::any_of(rows, [&](const WipeRow& r) { return same(r) && now - r.at < kRepeatSameMs; });
-    if (!again)
+    if (again)
     {
-        rows.push_back(WipeRow{ party, zone, now });
+        return 0;
     }
+    rows.push_back(WipeRow{ party, zone, now });
     return static_cast<int>(std::ranges::count_if(rows, same));
 }
 

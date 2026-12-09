@@ -123,12 +123,19 @@ struct GateRow
 // The group for `self` from `rows` (self included): free rows on the same nation and step, lowest ids first, at most
 // `cap` members. Empty when self is not the lowest id among them (only the lowest id invites, so two bots never invite
 // each other in the same tick) or the group can't take the step.
+// S415 R52c (agy R52 #2, review 14): only rows within groupSlack of the need are candidates, before the lowest-id test
+// and the cap. One under-levelled low-id bot no longer blocks every higher id on the step, and a qualifying group is no
+// longer missed because the 3 lowest ids held a low one.
 inline auto pickGroup(const GateRow& self, const std::vector<GateRow>& rows, const GateKind kind, const int need, const std::size_t cap) -> std::vector<std::uint32_t>
 {
+    if (self.level + groupSlack(kind) < need)
+    {
+        return {};
+    }
     std::vector<GateRow> same;
     for (const auto& row : rows)
     {
-        if (row.free && row.nation == self.nation && row.fact == self.fact)
+        if (row.free && row.nation == self.nation && row.fact == self.fact && row.level + groupSlack(kind) >= need)
         {
             same.push_back(row);
         }
@@ -172,6 +179,62 @@ inline auto farmGrantDue(const bool on, const GateKind kind, const std::int64_t 
 }
 // Errand deaths in one zone inside kDeathWindowMs that keep a warp out of it.
 inline constexpr int kDeathZoneLimit = 2;
+// S415 R52c (review 5, agy R52 #4): a farm grant that could not be made (a full inventory, a Rare piece held elsewhere)
+// is tried again after this long, not on every tick.
+inline constexpr std::int64_t kGrantRetryMs = 10LL * 60 * 1000;
+// S415 R52c (agy R52 #10): questGroupTick runs at most this often per gated bot (it calls nextFact).
+inline constexpr std::int64_t kGateTickMs = 5LL * 1000;
+// S415 R52c (review 9): a bot invited for a quest group is not invited again by the same inviter for this long (a refusal,
+// a guard that declined, a join that never came), so it is not re-invited every 2 min for the gate's 4 h.
+inline constexpr std::int64_t kReinviteMs = 30LL * 60 * 1000;
+// S415 R52c (review 2): an NM step refused for a whole party waits this long (a party's levels do not move in 5-40 min).
+inline constexpr std::int64_t kPartyBossWaitMs = 60LL * 60 * 1000;
+// S415 R52c (review 2, agy R52 #6): an NM step's party members still on the way (zoning, another zone) are waited for this
+// long before the fight is judged on the members in the zone.
+inline constexpr std::int64_t kBossGatherMs = 2LL * 60 * 1000;
+
+// S415 R52c (agy R52 #1): a party takes the gated step together only when the members on the same step (gated or not)
+// can take it as a group: battlefield 2+, farm / fight 3+, the lowest of them within groupSlack of the need. A camp
+// party with one same-nation pool bot (or a 3-bot invite with only the first joiner in) does not clear the gate.
+inline auto partyTakes(const GateKind kind, const int onStep, const int minLevel, const int need) -> bool
+{
+    return groupCanTake(kind, onStep, minLevel, need);
+}
+
+// S415 R52c (review 3): the time the step may be tried again once a gate opens. The gate's own wait is dropped, a death
+// guard's 2 h backoff (heldUntilMs) is kept. 0: now.
+inline auto reopenAt(const std::int64_t nowMs, const std::int64_t heldUntilMs) -> std::int64_t
+{
+    return heldUntilMs > nowMs ? heldUntilMs : 0;
+}
+
+// S415 R52c (review 7, agy R52 #3): errand deaths by zone for one bot (any errand: mission, bag, hourglass). Every zone
+// keeps its own deaths: a death in a transit zone no longer wipes the record of the zone that killed the bot twice.
+struct ZoneDeaths
+{
+    struct Row
+    {
+        std::uint16_t zone{};
+        std::int64_t  at{};
+    };
+    std::vector<Row> rows;
+
+    void note(const std::uint16_t zone, const std::int64_t nowMs, const std::int64_t windowMs)
+    {
+        std::erase_if(rows, [&](const Row& r) { return nowMs - r.at > windowMs; });
+        rows.push_back(Row{ zone, nowMs });
+    }
+
+    [[nodiscard]] auto count(const std::uint16_t zone, const std::int64_t nowMs, const std::int64_t windowMs) const -> int
+    {
+        int n = 0;
+        for (const auto& r : rows)
+        {
+            n += r.zone == zone && nowMs - r.at <= windowMs ? 1 : 0;
+        }
+        return n;
+    }
+};
 // A gated bot looks for a group at most this often.
 inline constexpr std::int64_t kGroupLookMs = 2LL * 60 * 1000;
 // Group size cap (the leader included). Three is enough for the early steps and leaves room for a real player.

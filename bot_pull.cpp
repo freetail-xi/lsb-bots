@@ -1548,7 +1548,9 @@ struct ShortSkip
 // every combat tick as it turns), with line of sight to the nearest point of that path. Same exclusions as
 // linkersBeside and CanLink: pets, dead, not roaming, kin that do not link with kin, neutral, hidden worms and antlions,
 // NoLink; a superlink mate always counts.
-auto linkersOnPath(CMobEntity* PMob, const position_t& camp) -> int
+// S415 R52c (agy R53 #4): limit, the count at which the caller's verdict is settled (partyready::linkCountLimit): the
+// scan (and its raycasts) stops there. A cheap box test against the path's extent comes before the segment math.
+auto linkersOnPath(CMobEntity* PMob, const position_t& camp, const int limit) -> int
 {
     if (PMob == nullptr || PMob->loc.zone == nullptr || PMob->PParty == nullptr || PMob->PParty->members.size() < 2 ||
         PMob->getMobMod(xi::MobMod::OneWayLinking) != 0)
@@ -1575,7 +1577,10 @@ auto linkersOnPath(CMobEntity* PMob, const position_t& camp) -> int
         }
         if (super != 0 && other->getMobMod(xi::MobMod::Superlink) == super)
         {
-            ++count;
+            if (++count >= limit)
+            {
+                return count;
+            }
             continue;
         }
         if (other->m_neutral || other->getMobMod(xi::MobMod::NoLink) > 0 ||
@@ -1585,25 +1590,27 @@ auto linkersOnPath(CMobEntity* PMob, const position_t& camp) -> int
             continue;
         }
         const auto& at     = other->loc.p;
-        const float dist2  = partyready::pathDist2(at.x, at.z, from.x, from.z, camp.x, camp.z);
-        const bool  nearer = distanceSquared(at, from) <= distanceSquared(at, camp);
-        const float rise   = at.y - (nearer ? from.y : camp.y);
-        if (!partyready::linksOnPath(dist2, static_cast<float>(other->getMobMod(xi::MobMod::LinkRadius)), rise))
+        const float radius = static_cast<float>(other->getMobMod(xi::MobMod::LinkRadius));
+        if (at.x < std::min(from.x, camp.x) - radius || at.x > std::max(from.x, camp.x) + radius || at.z < std::min(from.z, camp.z) - radius ||
+            at.z > std::max(from.z, camp.z) + radius)
+        {
+            continue; // S415 R52c: outside the path's box grown by the link radius
+        }
+        // S415 R52c (agy R53 #3): the nearest point of the path, once; the height is judged against it, not an end.
+        const float t     = partyready::pathT(at.x, at.z, from.x, from.z, camp.x, camp.z);
+        position_t  near  = from;
+        near.x += t * (camp.x - from.x);
+        near.y += t * (camp.y - from.y);
+        near.z += t * (camp.z - from.z);
+        const float dist2 = (at.x - near.x) * (at.x - near.x) + (at.z - near.z) * (at.z - near.z);
+        if (!partyready::linksOnPath(dist2, radius, partyready::pathRise(at.y, t, from.y, camp.y)))
         {
             continue;
         }
         // Line of sight to the path's nearest point (the cached raycast CanLink uses).
-        const float dx  = camp.x - from.x;
-        const float dz  = camp.z - from.z;
-        const float len = dx * dx + dz * dz;
-        const float t   = len > 0.0f ? std::clamp(((at.x - from.x) * dx + (at.z - from.z) * dz) / len, 0.0f, 1.0f) : 0.0f;
-        position_t  near = from;
-        near.x += t * dx;
-        near.y += t * (camp.y - from.y);
-        near.z += t * dz;
-        if (other->CanSeeTarget(near))
+        if (other->CanSeeTarget(near) && ++count >= limit)
         {
-            ++count;
+            return count;
         }
     }
     return count;
@@ -1825,7 +1832,8 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                         // the mob's party). An asked-for mob is not refused.
                         if (linkRuleOn && !asked(PChar, PMob))
                         {
-                            const int  linkers = wipeGuardOn() ? linkersOnPath(PMob, camp) : linkersBeside(PMob); // S415 R53
+                            const int  linkers = wipeGuardOn() ? linkersOnPath(PMob, camp, partyready::linkCountLimit(lv.linksNone, lv.present))
+                                                                   : linkersBeside(PMob); // S415 R53; R52c: stops at the verdict
                             const auto rule    = lv.linksNone && linkers > 0 ? partyready::LinkRule::Short
                                                                          : partyready::linkRule(lv.present, linkers, static_cast<int>(PMob->GetMLevel()), pullcap::maxPullLevel(lv));
                             if (rule != partyready::LinkRule::Ok)
@@ -3036,7 +3044,10 @@ auto markCampUnsafe(const CCharEntity* PChar, const uint16 zone, const int level
         if (PBot != nullptr && isPoolChar(PBot->id))
         {
             const auto held = PBot->getCharVar(kWipeMarkVar);
-            if (held > 0 && static_cast<uint16>(held >> 8) == zone && (held & 0xFF) >= level && PBot->getCharVar(kWipeUntilVar) > untilUnix)
+            // S415 R52c (agy R53 #1, review 12): only this party's own longer mark is kept; another leader's would not count
+            // for this party (carriedForParty), so it is replaced.
+            if (held > 0 && static_cast<uint16>(held >> 8) == zone && (held & 0xFF) >= level && PBot->getCharVar(kWipeUntilVar) > untilUnix &&
+                PBot->getCharVar(kWipePartyVar) == static_cast<int32>(PLead != nullptr ? PLead->id : PChar->id))
             {
                 ++carried;
                 continue;
@@ -3760,9 +3771,39 @@ auto campUnsafeFor(const CCharEntity* PLeader, const xi::ZoneId zone, const int 
     return left;
 }
 
+// S415 R52c (agy R53 #2, review 6): the camps a wipe mark does not take from a party, for both the wipe return and the
+// survivor's camp: a real player's party, a set_camp order, a mission-trip stop or a player-led camp (the leader's Pull
+// in `zone`), a farm, and a leader on an errand or an EG sit. True: exempt.
+static auto wipeCampExempt(const CCharEntity* PLeader, const xi::ZoneId zone) -> bool
+{
+    if (PLeader == nullptr)
+    {
+        return false;
+    }
+    if (PLeader->PParty != nullptr && partyHasRealPlayer(PLeader->PParty))
+    {
+        return true;
+    }
+    if (const auto it = pulls.find(PLeader->id);
+        it != pulls.end() && it->second.zone == zone && (it->second.ordered || it->second.madeOnTrip || it->second.leadWithPlayer))
+    {
+        return true;
+    }
+    if (const auto* rec = recruitByLeader(PLeader->id); rec != nullptr && rec->farm)
+    {
+        return true;
+    }
+    if (const auto* who = missionBot(PLeader->id); who != nullptr && (who->egFarm || who->egSit || who->mission || who->hourglass || who->bag))
+    {
+        return true;
+    }
+    return false;
+}
+
 // S415 R53 (PARTY_LOCAL_FIRST): the wipe return (bot_ai.cpp startReturn) asks this before walking a homepointed bot back
 // to the camp it died at. Before R53 nothing did: the 30-min mark only kept the head-out's pick off the zone, and
 // every wipe return walked the party straight back (41.5.32 Kaffokiffa: West Sarutabaruta [S] 12:47 and 12:57).
+// S415 R52c: the same exemptions as the survivor's camp (wipeCampExempt), so the dead walk back to a camp its leader keeps.
 auto wipeMarkLeft(const CCharEntity* PChar, const xi::ZoneId zone, const timer::time_point tick) -> std::int64_t
 {
     if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr)
@@ -3770,7 +3811,12 @@ auto wipeMarkLeft(const CCharEntity* PChar, const xi::ZoneId zone, const timer::
         return 0;
     }
     const auto* PLead = dynamic_cast<const CCharEntity*>(leaderOfParty(PChar));
-    return campUnsafeFor(PLead != nullptr ? PLead : PChar, zone, partyAverage(PChar), tick);
+    const auto* PWho  = PLead != nullptr ? PLead : PChar;
+    if (wipeCampExempt(PWho, zone))
+    {
+        return 0;
+    }
+    return campUnsafeFor(PWho, zone, partyAverage(PChar), tick);
 }
 
 // S415 R53 (PARTY_LOCAL_FIRST): the leader's own camp is in a zone marked unsafe for this party (the survivor of a wipe
@@ -3783,16 +3829,7 @@ auto wipeMarkCampLeft(const CCharEntity* PLeader, const timer::time_point tick) 
         return 0;
     }
     const auto it = pulls.find(PLeader->id);
-    if (it == pulls.end() || it->second.zone != PLeader->getZone() || it->second.ordered || it->second.madeOnTrip || it->second.leadWithPlayer ||
-        partyHasRealPlayer(PLeader->PParty))
-    {
-        return 0;
-    }
-    if (const auto* rec = recruitByLeader(PLeader->id); rec != nullptr && rec->farm)
-    {
-        return 0;
-    }
-    if (const auto* who = missionBot(PLeader->id); who != nullptr && (who->egFarm || who->egSit || who->mission || who->hourglass || who->bag))
+    if (it == pulls.end() || it->second.zone != PLeader->getZone() || wipeCampExempt(PLeader, it->second.zone))
     {
         return 0;
     }

@@ -38,7 +38,7 @@ xi.settings.bots =
     -- true forces the player way, whatever those keys say: no creation at the pool level,
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
     -- PLAYER_BAGS, PLAYER_ITEMS, SUBJOB_QUEST, POOL_ERRANDS, LIMIT_BREAKS, JOB_UNLOCKS_EX, SMALL_PURSE, MOVE_MISSIONS,
-    -- MOVE_TOUCH, MOVE_WARPS, MOVE_SHIPS, MOVE_SERVICES, MOVE_FREE, MOVE_PARTY, QUEST_TRIPS, QUEST_GROUPS, UNBLOCK_GRANTS, ENDGAME_WAKE and CROWD treated as on.
+    -- MOVE_TOUCH, MOVE_WARPS, MOVE_SHIPS, MOVE_SERVICES, MOVE_FREE, MOVE_PARTY, QUEST_TRIPS, QUEST_GROUPS, UNBLOCK_GRANTS, HAREM_ERRANDS, ENDGAME_WAKE and CROWD treated as on.
     -- Camp placement is off, so a stored card level cannot put the body in a high-level camp.
     -- NATURAL_MAGIC is forced on. The character wipe is fresh-start-reset.sql, run by hand
     -- with the map stopped. Citizens (the CITIZENS lowest char ids) are not in that wipe.
@@ -198,6 +198,7 @@ xi.settings.bots =
     GATHER_CHANCE        = 15,    -- Percent. Each time a solo bot has nothing to hunt, the chance it gathers instead if a point is within 80 yalms
     FISH_CHANCE          = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a rod and bait the bot can use
     CRAFT_CHANCE         = 10,    -- Percent. Same roll as GATHER_CHANCE. 0 is off. Needs a recipe it can make, then it walks to that guild
+    GATHER_INTENT        = false, -- S415 R51d: a bot whose gathering tool was queued free or is being bought gathers on its next activity pick (it waits up to 30 min for a queued tool) instead of rolling seeking or farm. Needs ACTIVITIES
     CRAFT_GUIDE          = false, -- Follow the bg-wiki craft guide for this bot's skill. false keeps today's recipe pick
     FISH_GUIDE           = false, -- Follow the bg-wiki fishing guide for this bot's fishing skill. false keeps today's spot and bait
     FISH_DEBUG           = false, -- Test: one log line per cast, hook check, and reel ("fishdbg")
@@ -378,6 +379,7 @@ xi.settings.bots =
     DYNA_HOURGLASS_AT_ONCE = 2, -- How many of those errands may run at once, so a Keystone party is not emptied
     DYNA_HOURGLASS_COST    = 50000, -- Gil for the hourglass when main.PRISMATIC_HOURGLASS_COST is not loaded. The bot spends its own gil
     POOL_ERRANDS           = false, -- Pool bots (key_bot 0) do nation missions, the card's job unlocks, and Gobbiebag. Beastmaster runs only for a BST card. FRESH_START forces this on. false leaves those to cohort bots
+    HAREM_ERRANDS          = false, -- S415 R52c: Harem bots (key_bot 4) run the pool errands (missions, job unlocks, Gobbiebag) when not on a Harem hunt (its scheduled meet/run, or a Harem-led party) and drop the errand when one starts. Needs POOL_ERRANDS and HAREM. FRESH_START forces this on
     MISSIONS               = false, -- Cohort bots do their nation's missions 1-1 through 1-3 in game. Needs that cohort's switch. Pool bots need this and POOL_ERRANDS
     MOVE_MISSIONS          = false, -- Key bots walk zone lines on a mission trip, and on the hourglass errand. Needs MISSIONS
     MOVE_TOUCH             = false, -- On that walk, register one Home Point or Survival Guide per hop. Needs MOVE_MISSIONS
@@ -399,7 +401,7 @@ xi.settings.bots =
     QUEST_TRIPS            = false, -- Mission, bag and hourglass walks plan against QUEST_TRIP_MINUTES and their walk clock restarts at each zone line. FRESH_START forces this on. false: MOVE_HOP_MINUTES refuses a longer errand
     QUEST_TRIP_MINUTES     = 90, -- The errand cap for QUEST_TRIPS. At or under MOVE_HOP_MINUTES changes nothing
     QUEST_GROUPS           = false, -- A pool bot's nation step too hard solo waits for the level (the goal ladder levels it) or a small group of bots gated on the same step. FRESH_START forces this on
-    UNBLOCK_GRANTS         = false, -- Owner rule: a stuck errand is warped or granted what unblocks it, one greppable line each ('granted <thing> (unblock: ...)' / 'warped to <zone> (unblock: ...)'). R52: an errand over the cap travels; a farm step gated 2 h gets its item. FRESH_START forces this on
+    UNBLOCK_GRANTS         = false, -- Owner rule: a stuck errand is warped or granted what unblocks it, one greppable line each ('granted <thing> (unblock: ...)' / 'warped to <zone> (unblock: ...)'). R52: an errand over the cap travels; a farm step gated 2 h gets its item. R51d: a craft material with no source (one per bot per 30 min) and a rod or bait the bot cannot buy (once per bot per 6 h). FRESH_START forces this on
     MOVE_PLANS_PER_TICK    = 8,  -- How many route searches may start on one think. 0 is treated as 1
     MOVE_PLAN_MS           = 2,  -- Milliseconds of route search per think. 0 is treated as 1, and it also counts toward PATH_BUDGET_MS when that is set. This is the planner's own ceiling and always applies, reserved slices included
     MOVE_PLAN_MIN_SLICES   = 2,  -- Route search slices per tick (new or continuing, up to 48 zones each) that run even when PATH_BUDGET_MS is spent. MOVE_PLAN_MS and MOVE_PLANS_PER_TICK limit them, and they stop once the tick's path time reaches PATH_BUDGET_MS + MOVE_PLAN_MS, so the worst tick is that total. 0 is the R7 rule in full (also one slice per think). Without them the planner gets only what the bots in a player's zone leave of PATH_BUDGET_MS (about 1 slice per tick at 784 bots and 4 ms). 0: no reserved slices

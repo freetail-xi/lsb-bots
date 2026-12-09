@@ -157,6 +157,55 @@ int main()
         check(qg::kDeathZoneLimit == 2, "no warp into a zone after 2 errand deaths there in the hour");
     }
 
+    // ---- S415 R52c ----
+    {
+        // agy R52 #2: San d'Oria 1-3 (battlefield floor 15, slack 5): lv 8 low id, lv 11/12/13 higher ids.
+        const Row low{ 100, 0, 2, 8, true };
+        const Row r200{ 200, 0, 2, 11, true };
+        const Row r300{ 300, 0, 2, 12, true };
+        const Row r400{ 400, 0, 2, 13, true };
+        const std::vector<Row> rows{ low, r200, r300, r400 };
+        check(qg::pickGroup(low, rows, qg::GateKind::Battlefield, 15, qg::kGroupCap).empty(), "R52c: an under-levelled bot does not lead");
+        const auto ids = qg::pickGroup(r200, rows, qg::GateKind::Battlefield, 15, qg::kGroupCap);
+        check(ids.size() == 2 && ids[0] == 300 && ids[1] == 400, "R52c: the lowest qualifying id leads the qualifying bots");
+        check(qg::pickGroup(r300, rows, qg::GateKind::Battlefield, 15, qg::kGroupCap).empty(), "R52c: still only one inviter");
+        // A low bot in the middle of the ids no longer takes a seat from a qualifying one.
+        const Row mid{ 250, 0, 2, 8, true };
+        const auto ids2 = qg::pickGroup(r200, { r200, mid, r300, r400 }, qg::GateKind::Farm, 14, qg::kGroupCap);
+        check(ids2.size() == 2 && ids2[0] == 300 && ids2[1] == 400, "R52c: a farm group skips the low id and fills from the next ones");
+    }
+    {
+        // agy R52 #1: the party path needs a group that can take the step.
+        check(!qg::partyTakes(qg::GateKind::Farm, 2, 11, 13), "R52c: a farm step with 2 on it waits for the third joiner");
+        check(qg::partyTakes(qg::GateKind::Farm, 3, 10, 13), "R52c: 3 on the farm step within 3 levels: the party takes it");
+        check(qg::partyTakes(qg::GateKind::Battlefield, 2, 10, 15), "R52c: 2 on the battlefield within 5: taken");
+        check(!qg::partyTakes(qg::GateKind::Battlefield, 2, 9, 15), "R52c: 2 on the battlefield, one 6 under: not taken");
+    }
+    {
+        // review 3: a gate opening never lowers a death guard's backoff.
+        check(qg::reopenAt(1000, 0) == 0, "R52c: no death hold: the step runs now");
+        check(qg::reopenAt(1000, 500) == 0, "R52c: an old death hold is over");
+        check(qg::reopenAt(1000, 7'200'000) == 7'200'000, "R52c: a live death hold is kept");
+    }
+    {
+        // agy R52 #3: errand deaths by zone; a transit-zone death keeps the killer zone's record.
+        const std::int64_t min = 60 * 1000;
+        qg::ZoneDeaths deaths;
+        deaths.note(194, 0, qg::kDeathWindowMs);
+        deaths.note(194, 5 * min, qg::kDeathWindowMs);
+        deaths.note(120, 9 * min, qg::kDeathWindowMs);
+        check(deaths.count(194, 10 * min, qg::kDeathWindowMs) == 2, "R52c: two deaths in Outer Horutoto stay after a death elsewhere");
+        check(deaths.count(120, 10 * min, qg::kDeathWindowMs) == 1, "R52c: the transit zone has its own count");
+        check(deaths.count(194, 61 * min, qg::kDeathWindowMs) == 1, "R52c: deaths older than the hour drop out of the count");
+        deaths.note(1, 200 * min, qg::kDeathWindowMs);
+        check(deaths.rows.size() == 1, "R52c: old rows are pruned on the next death");
+        qg::DeathBook bag;
+        qg::noteDeath(bag, 4, 0, 0);
+        qg::noteDeath(bag, 4, 0, min);
+        check(qg::noteDeath(bag, 4, 0, 2 * min) == qg::kDeathLimit, "R52c: three Gobbiebag deaths in the hour: the guard fires");
+    }
+    check(qg::kGrantRetryMs == 10LL * 60 * 1000 && qg::kGateTickMs == 5000 && qg::kReinviteMs == 30LL * 60 * 1000, "R52c: retry, tick and re-invite clocks");
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

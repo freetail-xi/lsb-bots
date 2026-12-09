@@ -406,21 +406,46 @@ inline auto linkRule(const int present, const int linkers, const int mobLevel, c
 // test (sight-only linkers) is re-run each time a roaming mate turns. The pick's linkersBeside asks once, at the
 // target's spawn spot, with the linker's facing at that instant. pickTarget (WIPE_GUARD) counts instead a roaming mate
 // within its link radius of the pull's path (the target to the camp, flat x/z), whatever way it faces.
-// Squared flat distance from (px, pz) to the segment (ax, az)-(bx, bz).
-inline auto pathDist2(const float px, const float pz, const float ax, const float az, const float bx, const float bz) -> float
+// S415 R52c: where along the segment (ax, az)-(bx, bz) the nearest flat point to (px, pz) lies, 0..1 (0 for a zero-length
+// segment). pathDist2 and linkersOnPath's height test share it.
+inline auto pathT(const float px, const float pz, const float ax, const float az, const float bx, const float bz) -> float
 {
     const float dx  = bx - ax;
     const float dz  = bz - az;
     const float len = dx * dx + dz * dz;
-    float       t   = len > 0.0f ? ((px - ax) * dx + (pz - az) * dz) / len : 0.0f;
-    t               = std::clamp(t, 0.0f, 1.0f);
-    const float cx  = ax + t * dx - px;
-    const float cz  = az + t * dz - pz;
+    return len > 0.0f ? std::clamp(((px - ax) * dx + (pz - az) * dz) / len, 0.0f, 1.0f) : 0.0f;
+}
+
+// Squared flat distance from (px, pz) to the segment (ax, az)-(bx, bz).
+inline auto pathDist2(const float px, const float pz, const float ax, const float az, const float bx, const float bz) -> float
+{
+    const float t  = pathT(px, pz, ax, az, bx, bz);
+    const float cx = ax + t * (bx - ax) - px;
+    const float cz = az + t * (bz - az) - pz;
     return cx * cx + cz * cz;
 }
 
+// S415 R52c (agy R53 #3): the mate's height over the path at its nearest point (the path's y interpolated there), not
+// over the nearer end: on a ramp a mate standing on the path is 0 up, and one under the ramp is caught.
+inline auto pathRise(const float py, const float t, const float ay, const float by) -> float
+{
+    return py - (ay + t * (by - ay));
+}
+
+// S415 R52c (agy R53 #4): the linker count at which linkRule's answer can no longer change, so linkersOnPath stops
+// counting (and raycasting) there. A short party, or linksNone: one linker refuses. A full party: the Pack threshold
+// (linkers + 1 > present / 2); below it the count is exact, so High and Ok are judged as before.
+inline auto linkCountLimit(const bool linksNone, const int present) -> int
+{
+    if (linksNone || present < kFullParty)
+    {
+        return 1;
+    }
+    return std::max(1, present / 2);
+}
+
 // The pull's path link test: within linkRadius of the path (pathDist2), and within kLinkPathRise up or down of the
-// nearer end (a mate on a ledge above the path does not reach it).
+// path at that point (pathRise; a mate on a ledge above the path does not reach it).
 inline constexpr float kLinkPathRise = 8.0f;
 
 inline auto linksOnPath(const float dist2, const float linkRadius, const float rise) -> bool

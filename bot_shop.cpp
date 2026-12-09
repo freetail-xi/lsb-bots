@@ -13,6 +13,7 @@
 #include "bot_route.h"
 #include "bot_wage.h"
 #include "bot_trip_time.h"
+#include "bot_unblock.h"
 #include "bot_idle_party.h"
 #include "bot_shops_data.h"
 
@@ -35,6 +36,7 @@
 #include "map/items.h"
 #include "map/items/item.h"
 #include "map/items/item_weapon.h"
+#include "map/items/transactions/item_claim.h"
 #include "map/spell.h"
 #include "map/packet_system.h"
 #include "map/packets/c2s/0x01a_action.h"
@@ -4413,6 +4415,66 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
         noteFishShop(bot, 8, "vendor trip refused (see 'skips shopping')");
         return false;
     }
+    return true;
+}
+
+// S415 R51d (D, UNBLOCK_GRANTS, owner rule Dec 8): 61 "has no usable rod or bait" lines on 41.5.33, 59 of them "rod too
+// dear" (rods 73-1287 gil, bot gil median 122), 0 fish. A bot that holds no usable rod in the bag or the ranged slot,
+// or no bait, and could not buy them, gets a rod (the guide's, else the cheapest sold, else Willow) and/or one stack of
+// bait (the guide's, else the cheapest sold, else Lugworm), at most once per 6 h per charId. True when it landed.
+auto grantFishingKit(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const uint16 preferBait, const char* why) -> bool
+{
+    static unblock::GrantLedger<timer::time_point> grants;
+    const auto                                     now = timer::now();
+    if (!unblockGrantsOn() || PChar == nullptr || PChar->loc.zone == nullptr || !grants.due(PChar->id, unblock::GrantKind::FishingKit, now))
+    {
+        return false;
+    }
+    const auto level = PChar->GetMLevel();
+    const auto need  = unblock::fishingKitNeed(holdingFishing(PChar, true), holdingFishing(PChar, false) ? 1u : 0u);
+    uint16     rod   = 0;
+    uint16     bait  = 0;
+    if (need.rod)
+    {
+        rod = fishingPiece(preferRod, level, true) ? preferRod : cheapestFishing(PChar, true);
+        rod = rod != 0 ? rod : (fishingPiece(kWillowRod, level, true) ? kWillowRod : 0);
+    }
+    if (need.bait)
+    {
+        bait = fishingPiece(preferBait, level, false) ? preferBait : cheapestFishing(PChar, false);
+        bait = bait != 0 ? bait : (fishingPiece(kLugworm, level, false) ? kLugworm : 0);
+    }
+    if ((need.rod && rod == 0) || (need.bait && bait == 0) || (rod == 0 && bait == 0))
+    {
+        return false;
+    }
+    auto* PInv = PChar->getStorage(xi::Container::Inventory);
+    if (PInv == nullptr || PInv->GetFreeSlotsCount() < (rod != 0 ? 1u : 0u) + (bait != 0 ? 1u : 0u))
+    {
+        return false;
+    }
+    // A rod the evidence counted in another container (35 of 51 bots): the check reads the bag and the ranged slot only.
+    const bool elsewhere = rod != 0 && charutils::getItemCount(PChar, rod) > 0;
+    auto       claim     = ItemClaimTransaction::start(PChar);
+    bool       ok        = claim != nullptr;
+    ok = ok && (rod == 0 || claim->give(xi::Container::Inventory, rod, 1, Silence::Yes).has_value());
+    ok = ok && (bait == 0 || claim->give(xi::Container::Inventory, bait, unblock::kKitBait, Silence::Yes).has_value());
+    if (!ok || !claim->commit())
+    {
+        return false;
+    }
+    grants.stamp(PChar->id, unblock::GrantKind::FishingKit, now);
+    std::string what;
+    if (rod != 0)
+    {
+        what = itemLabel(rod);
+    }
+    if (bait != 0)
+    {
+        what += fmt::format("{}{} x{}", what.empty() ? "" : " and ", itemLabel(bait), unblock::kKitBait);
+    }
+    ShowInfoFmt("bots: {} granted {} (unblock: {}{}, gil {})", bot.name, what, why != nullptr ? why : "no rod or bait",
+                elsewhere ? "; holds that rod outside the bag" : "", gilOf(PChar));
     return true;
 }
 
