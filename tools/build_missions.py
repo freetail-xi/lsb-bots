@@ -1,6 +1,6 @@
 """Build bot_mission_data.h from the server's nation-mission Lua.
 
-    python -I tools/build_missions.py [--server /home/cocien/src/server-ref]
+    python -I tools/build_missions.py [--server <path-to-server>]
 
 The header is facts the runner can see without executing Lua: gate-guard cutscenes,
 NPC ids and positions, trade items, key items, and the one Ghelsba battlefield.
@@ -13,12 +13,13 @@ zone_settings.sql. A token that is no longer in the file it was taken from
 fails the script instead of writing a stale id.
 """
 
+import os
 import re
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
-DEFAULT_SERVER = Path("/home/cocien/src/server-ref")
+DEFAULT_SERVER = Path(os.environ.get("LSB_SERVER", ".."))
 
 
 def snake(name: str) -> str:

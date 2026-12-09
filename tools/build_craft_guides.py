@@ -9,6 +9,7 @@ Zones that need a mission or key item are dropped. The script is deterministic a
 standard library only.
 """
 
+import os
 import re
 import sqlite3
 import sys
@@ -16,7 +17,7 @@ import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
-WIKI_DEFAULT = Path(r"C:\Users\ryneb\llm-cluster\lsb-llm\wiki\bgwiki.db")
+WIKI_DEFAULT = Path(os.environ.get("BGWIKI_DB", "bgwiki.db"))
 
 # Craft index matches synth_recipes columns and SkillType Wood..Cook.
 CRAFTS = (

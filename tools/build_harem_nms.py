@@ -7,13 +7,14 @@ endgame HNMs, and the era king pairs are appended. Zone ids come from
 scripts/enum/zone.codegen.lua in the server tree.
 """
 
+import os
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DESIGN = ROOT / "NM_DESIGN.md"
-ZONE = Path("/home/cocien/src/server-grokbuild/scripts/enum/zone.codegen.lua")
+ZONE = Path(os.environ.get("LSB_SERVER", "..")) / "scripts/enum/zone.codegen.lua"
 OUT = ROOT / "bot_harem_data.h"
 
 LONG_MIN = 21 * 60
