@@ -1034,8 +1034,12 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     // on the next mission check, and must not steer the ladder meanwhile.
     const bool gateLive = bot.gateNeed != 0 && poolErrandBot(bot) && bot.gateSince != timer::time_point{} &&
                           std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.gateSince).count() < questgroup::kGateMs;
-    if (steer && questGroupsOn() && gateLive && !bot.goalLeveling && PChar->PParty == nullptr &&
-        static_cast<int>(PChar->GetMLevel()) < static_cast<int>(bot.gateNeed))
+    // An artifact gate levels the same way, on its own clock. It does not occupy the nation gate.
+    const bool afGateLive = bot.afGateNeed != 0 && poolErrandBot(bot) && bot.afGateSince != timer::time_point{} &&
+                            std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.afGateSince).count() < questgroup::kGateMs;
+    const int gateLevel = gateLive ? static_cast<int>(bot.gateNeed) : static_cast<int>(bot.afGateNeed);
+    if (steer && questGroupsOn() && (gateLive || afGateLive) && !bot.goalLeveling && PChar->PParty == nullptr &&
+        static_cast<int>(PChar->GetMLevel()) < gateLevel)
     {
         bot.goalLeveling     = true;
         bot.goalJob          = static_cast<uint8>(PChar->GetMJob());

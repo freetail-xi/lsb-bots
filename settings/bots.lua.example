@@ -271,9 +271,15 @@ xi.settings.bots =
     -- FRESH_START forces this on. ENABLE_TOAU, ENABLE_WOTG, and ENABLE_SOA are not changed.
     -- A job whose expansion flag is off is blocked, and the walk does not start.
     JOB_UNLOCKS_EX        = false,
-    -- First artifact quest for white mage, monk, and ranger (Messenger from Beyond,
-    -- Ghosts of the Past, Sin Hunting). Off: nothing in that walk runs.
+    -- First artifact quests: white mage, monk, ranger, bard (Tros), dark knight (Vaa Huja),
+    -- thief (the Tenshodo stew), and warrior (Gavotvut and Barakbok together).
+    -- Bard also needs Path of the Bard complete.
+    -- Off: nothing in that walk runs.
     -- The main job is already unlocked and at main.AF1_QUEST_LEVEL (default 40).
+    -- A camp party is left alone. A party of pool bots on the same quest can take a group fight
+    -- through QUEST_GROUPS (the invites run even when MISSIONS is off, and the gate does not hold a nation mission).
+    -- After the fight, or two refusals, they split up. The Doorman party stays until each member has the kill.
+    -- A trade the seeker cannot start is granted only with UNBLOCK_GRANTS, one artifact grant per bot per 30 minutes.
     -- FRESH_START does not force this on.
     AF_QUESTS             = false,
 

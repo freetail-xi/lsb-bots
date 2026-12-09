@@ -2617,7 +2617,12 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
         {
             if (const auto* rec = recruitFor(PChar); rec != nullptr && rec->campAvg > 0 && PLeader->getZone() != rec->zone)
             {
-                return;
+                // An artifact leader is walking the quest, not oscillating on the camp. Members follow that trip.
+                const auto* leadBot = missionBot(PLeader->id);
+                if (leadBot == nullptr || !leadBot->mission || !leadBot->mission->af)
+                {
+                    return;
+                }
             }
         }
         if (gEventBot != nullptr && gEventBot->entity() == PChar)

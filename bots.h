@@ -2632,6 +2632,7 @@ struct MissionTrip
     bool              subjob{};        // The Old Lady or Elder Memories, not a nation mission and not a job unlock
     bool              lb{};            // a limit break, not a nation mission and not a job unlock
     bool              af{};            // an artifact quest, not a nation mission and not a job unlock
+    bool              afGather{};      // at a grouped pop: walk there, do not click or trade until the party is close
     bool              jobUpdate{};     // send 0x05B update before the event end
     bool              jobUpdated{};    // that update has been sent for the open event
     uint32            jobWin{};        // battlefield win option, when the script reads it
@@ -2879,6 +2880,15 @@ struct Bot
     uint8                       afHoldJob{};     // the job afNext is waiting on. A different main job does not wait
     uint8                       afParkJob{};     // Grok merge fix round (agy #12): another job's wait, kept while afNext serves this one
     timer::time_point           afParkUntil{};   // that parked wait's end
+    bool                        afLadder{};      // the live clock is a 5/10/20/40 ladder wait. An hour or a death guard is not
+    bool                        afParkLadder{};  // the parked clock is a ladder wait
+    timer::time_point           afDeathUntil{};  // quest death guard for afDeathJob. A gate opening does not clear it
+    uint8                       afDeathJob{};    // the job that guard belongs to. 0: none
+    bool                        afGrouped{};     // this bot took a group artifact step in a quest party. A broken party then leaves
+    uint8                       afGateNeed{};    // artifact QUEST_GROUPS gate. Separate from gateNeed, so a nation walk is not held
+    uint16                      afGateFact{ 0xFFFF };
+    timer::time_point           afGateSince{};
+    timer::time_point           afGateLookAt{};
     uint8                       afFails{};       // failed attempts on this artifact step, capped at 4
     uint8                       afNote{};        // 1 real player, 2 party, 3 inventory full, 4 not free for errands. 0 once the walk resumes
     uint16                      afStep{ 0xFFFF }; // step already logged
@@ -3904,9 +3914,16 @@ namespace ms
 {
 struct Fact;
 }
-// AF_QUESTS. Messenger from Beyond, Ghosts of the Past, Sin Hunting. False drops a leftover trip.
+// AF_QUESTS. Messenger from Beyond, Ghosts of the Past, Sin Hunting, and the AF2 four
+// (Painful Memory, Dark Legacy, The Tenshodo Showdown, The Doorman). False drops a leftover trip.
 auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 auto afFactIndex(const ms::Fact* fact) -> uint16;
+// The other NM of a two-NM artifact fight (Gavotvut / Barakbok). 0 when this mob is not one of those.
+auto afAlly(uint32 npc) -> uint32;
+// QUEST_GROUPS: a solo artifact fight that is too hard arms the artifact gate (afGate*), not the nation gate.
+void noteAfFightGate(Bot& bot, CCharEntity* PChar, uint16 fact, int nmLevel, timer::time_point tick);
+// Invites for an artifact gate. Called from onArtifact, so MISSIONS off still forms the party. It does not hold a nation walk.
+void artifactGroupTick(Bot& bot, CCharEntity* PChar, timer::time_point tick);
 auto walkMissionFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, const ms::Fact& fact) -> bool;
 // Chocobo's Wounds, once, when a route wanted a rental and this bot is level 20 or more. The quest script grants the licence.
 auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;

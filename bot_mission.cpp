@@ -22,6 +22,7 @@
 
 #include "bots.h"
 
+#include "bot_artifact.h"
 #include "bot_qlog.h"
 #include "bot_job_data.h"
 #include "bot_mission_data.h"
@@ -349,6 +350,8 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
         const auto             minutes    = kWaitMin[bot.afFails - 1];
         const auto             own        = tick + std::chrono::minutes(minutes);
         extend(bot.afNext, own);
+        // Only a 5/10/20/40 wait is a ladder. A longer hop window already on afNext stays, and a gate must not clear it.
+        bot.afLadder = bot.afNext <= tick + std::chrono::minutes(40);
         if (bot.afNext <= own)
         {
             ShowInfoFmt("bots: {} backoff {} minutes before this mission step", bot.name, minutes);
@@ -3048,10 +3051,15 @@ auto walkNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     trip.expectCsid = fact.csid;
     trip.option     = fact.option;
-    const auto within = fact.gate == 6 ? 0.8f : kStand;
+    const auto within = fact.stand > 0.f ? fact.stand : (fact.gate == 6 ? 0.8f : kStand);
     const auto* map   = mapFor(zone);
     const auto  step  = map != nullptr ? approachMap(bot, packets, PChar, tick, *map, at) : goTo(bot, packets, PChar, tick, zone, at, within);
     if (step != Step::Arrived)
+    {
+        return true;
+    }
+    // A grouped artifact pop stands on the point until the party is close. onArtifact clears afGather when it may click.
+    if (trip.af && trip.afGather)
     {
         return true;
     }
@@ -3522,6 +3530,13 @@ auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         return false;
     }
     if (!questGroupsOn() || !poolErrandBot(bot) || PChar == nullptr)
+    {
+        clearQuestGate(bot);
+        gateClocks().erase(bot.charId);
+        return false;
+    }
+    // An artifact gate lives on afGate*, not here. A leftover fact in this slot is dropped. The nation walk is not held.
+    if (afq::isAfGate(bot.gateFact))
     {
         clearQuestGate(bot);
         gateClocks().erase(bot.charId);
@@ -4068,6 +4083,12 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     {
         return true;
     }
+    // An artifact group fight waits until enough of the party is near. onArtifact sets afGather
+    // while members are still crossing this zone; walkHunt would otherwise count them as here.
+    if (trip.af && trip.afGather)
+    {
+        return true;
+    }
     if (mob != nullptr)
     {
         // S415 R10 (SAFE_SOLO_PICKS): an unpartied nation-mission bot does not take an Incredibly Tough mission fight
@@ -4147,6 +4168,12 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
                 armQuestGate(bot, PChar, fact, questgroup::GateKind::Fight, intended - questgroup::bossSlack(1, false), tick); // solo need: lv + 2
                 const bool partied = PChar->PParty != nullptr;
                 const bool afTrip  = trip.af; // Grok AF1: read before stopTrip drops the trip
+                const auto afFact  = trip.fact;
+                // Grok AF2: an artifact group fight uses the same gate as a nation fight. armQuestGate skips af trips.
+                if (afTrip && !partied)
+                {
+                    noteAfFightGate(bot, PChar, afFact, intended, tick);
+                }
                 stopTrip(bot, tick, size > 1 ? "fight too hard for the party" : "fight too hard solo");
                 if (partied)
                 {
@@ -4155,6 +4182,10 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
                     // Grok AF1: an artifact step waits on afNext, so the nation walk is not held.
                     auto& slot = afTrip ? bot.afNext : bot.missionNext;
                     slot       = partyready::extendTo(slot, tick + std::chrono::milliseconds(questgroup::kPartyBossWaitMs));
+                    if (afTrip)
+                    {
+                        bot.afLadder = false; // an hour, not the 40-minute ladder a gate may release
+                    }
                 }
                 return true;
             }
@@ -4194,7 +4225,18 @@ auto walkNm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
 {
     return walkHunt(
         bot, packets, PChar, tick, fact,
-        [](CCharEntity* who, const ms::Fact& row) -> CBattleEntity* { return livingMob(who, row.npc); },
+        [](CCharEntity* who, const ms::Fact& row) -> CBattleEntity* {
+            if (auto* mob = livingMob(who, row.npc))
+            {
+                return mob;
+            }
+            // Grok AF2: The Doorman pops Gavotvut and Barakbok together. The row names one; the other is still this fight.
+            if (const auto ally = afAlly(row.npc); ally != 0)
+            {
+                return livingMob(who, ally);
+            }
+            return nullptr;
+        },
         true, false, nullptr);
 }
 
@@ -9777,6 +9819,21 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
             return;
         }
         // Grok AF1: an artifact trip waits on afNext only; missionNext would hold the nation walk.
+        // The death guard is stored on its own clock. releaseAfWait must not treat its last 40 minutes as a ladder.
+        if (kind == 6)
+        {
+            const uint8 deathJob = bot.afHoldJob != 0 ? bot.afHoldJob : bot.afJob;
+            bot.afDeathJob       = deathJob;
+            bot.afDeathUntil     = until;
+            if (bot.afHoldJob == deathJob || bot.afHoldJob == 0)
+            {
+                bot.afLadder = false;
+            }
+            if (bot.afParkJob == deathJob)
+            {
+                bot.afParkLadder = false;
+            }
+        }
         auto& slot = kind == 6 ? bot.afNext : kind == 1 ? bot.subjobNext : kind == 2 ? bot.jobNext : bot.missionNext;
         slot       = partyready::extendTo(slot, until);
         if (kind == 0)

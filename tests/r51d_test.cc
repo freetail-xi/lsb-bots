@@ -82,6 +82,11 @@ int main()
     check(!ledger.due(5, ub::GrantKind::FishingKit, t0 + 5h), "kit waits 6 h");
     check(ledger.due(5, ub::GrantKind::FishingKit, t0 + 6h), "kit due at 6 h");
     check(ledger.due(6, ub::GrantKind::FishingKit, t0), "per charId");
+    check(ledger.due(5, ub::GrantKind::Artifact, t0), "artifact grant is its own kind");
+    ledger.stamp(5, ub::GrantKind::Artifact, t0);
+    check(!ledger.due(5, ub::GrantKind::Artifact, t0 + 29min), "artifact grant waits 30 min");
+    check(ledger.due(5, ub::GrantKind::Artifact, t0 + 30min), "artifact grant due at 30 min");
+    check(ledger.due(5, ub::GrantKind::CraftMaterial, t0 + 30min), "an artifact stamp does not hold the craft grant");
 
     // 4. Quantities.
     check(ub::craftGrantQty(2, 0) == 2, "recipe uses 2, holds 0: 2");
