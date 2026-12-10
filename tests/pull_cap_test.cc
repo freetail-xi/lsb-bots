@@ -721,6 +721,28 @@ auto main() -> int
         check(dryRowLeft(rows, 7, 3, r0 + 6 * kMin) > 0 && dryRowLeft(rows, 7, 4, r0 + 6 * kMin) > 0, "R33 rows: A and B both out: no loop");
         check(dryRowLeft(rows, 7, 3, r0 + kDryRowMs) == 0 && dryRowLeft(rows, 7, 4, r0 + kDryRowMs) > 0, "R33 rows: A expires after 30 min");
         check(dryRowLeft(rows, 7, 4, r0 + 5 * kMin + kDryRowMs) == 0 && rows.empty(), "R33 rows: all expired: pruned");
+
+        DryRows moved;
+        noteDryRow(moved, 7, 3, r0);
+        noteDryRow(moved, 7, 4, r0 + 5 * kMin);
+        noteDryRow(moved, 9, 3, r0 + kMin); // the new leader already had a later mark on A
+        takeDryRows(moved, 7, 9);
+        check(dryRowLeft(moved, 9, 3, r0 + kMin) == kDryRowMs, "lead change: the new leader's later mark stays");
+        check(dryRowLeft(moved, 9, 4, r0 + kMin) > 0, "lead change: B came with the party");
+        check(dryRowLeft(moved, 7, 3, r0 + kMin) == 0 && moved.find(7) == moved.end(), "lead change: the old leader does not keep the camp");
+        check(dryRowLeft(moved, 8, 3, r0 + kMin) == 0, "lead change: another party is not");
+        takeDryRows(moved, 0, 9);
+        takeDryRows(moved, 9, 9);
+        check(dryRowLeft(moved, 9, 4, r0 + kMin) > 0, "lead change: a no-op move leaves the party rows");
+
+        DryRows older;
+        noteDryRow(older, 7, 3, r0 + kMin); // from: later expiry on A
+        noteDryRow(older, 7, 4, r0);
+        noteDryRow(older, 9, 3, r0); // to: earlier expiry on A
+        takeDryRows(older, 7, 9);
+        check(dryRowLeft(older, 9, 3, r0 + kMin) == kDryRowMs, "lead change: the old leader's later mark overwrites");
+        check(dryRowLeft(older, 9, 4, r0 + kMin) > 0, "lead change: the old leader's other row still comes");
+        check(older.find(7) == older.end(), "lead change: the old leader does not keep a later mark");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

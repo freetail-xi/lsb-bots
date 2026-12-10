@@ -2826,7 +2826,10 @@ struct Bot
     std::vector<std::string>    invites;         // people to invite, one per tick: players who asked, or bots it's grouping with
     // S415 R26: /prcmd join requests that came in while this leader held its invites (zoning, or within 3 s of a zone-in):
     // asker char id and when it asked. Replayed one per tick through the join-request handling once the hold ends.
+    // Cleared when the asker stops, when this bot leaves or stops leading, and when the party is gone.
     std::vector<std::pair<uint32, timer::time_point>> heldJoins;
+    uint32 heldJoinParty{}; // party id at the last held-join look; 0 when that look was solo
+    bool   heldJoinLed{};   // leading at that look
     std::vector<std::string>    pearlFor;        // players who asked it for a linkpearl
     uint32                      entranceId{};    // the battlefield entrance the leader last opened, to follow them in by
     uint16                      entranceTargid{};
@@ -3256,6 +3259,7 @@ struct PartyRecruit
     bool              onTrip{}; // S415 R29: begun while the leader bot was on a mission trip (not a camp party's row)
     timer::time_point since{};
     timer::time_point nextInvite{};
+    uint32            dryHolder{}; // leader id the party's bound-dry rows are stored under; 0 until one is noted
 };
 
 // Medicines every bot carries, restocked like ammunition.
@@ -4670,6 +4674,12 @@ void clearPartyMeet(Bot& bot);
 void beginRecruit(CCharEntity* PLeader, timer::time_point now);
 void endRecruit(uint32 leaderId, timer::time_point now); // disband: the leader waits before starting another
 void dropRecruit(uint32 charId);                         // logout, no cooldown
+// The leader is about to leave or log out. Every other member is noted. takeLeadDryStay moves this leader's
+// dry camp rows once that leader is someone else. A member who is between zones is not in a zone list;
+// their accounts_parties.partyid is the new leader after SetLeader. dropIfUnmoved: the party change has
+// already been attempted, so a note that did not move is dropped. A note that could not be read is kept.
+void noteLeaderDryStay(const CCharEntity* PChar);
+void takeLeadDryStay(uint32 leaderId, bool dropIfUnmoved);
 auto leaderCooling(uint32 charId, timer::time_point now) -> bool;
 auto recruitLeaderIds() -> std::vector<uint32>;
 auto recruitByLeader(uint32 leaderId) -> PartyRecruit*;
