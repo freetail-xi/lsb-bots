@@ -196,7 +196,13 @@ return {
         facts.botLevel = 10;
         facts.untilLevel = 10;
         facts.levelCap = 99;
-        check(std::string(sh::checkTool(facts).refuse) == "already that level", "level: not above");
+        check(std::string(sh::checkTool(facts).refuse) == "bad level", "level: not above");
+        facts.botLevel   = 99;
+        facts.untilLevel = 99;
+        facts.levelCap   = 99;
+        check(std::string(sh::checkTool(facts).refuse) == "already that level", "level: at the cap");
+        facts.botLevel   = 10;
+        facts.levelCap   = 99;
         facts.untilLevel = 15;
         check(sh::checkTool(facts).ok, "level: 15 from 10");
         facts.untilLevel = 100;
@@ -211,11 +217,21 @@ return {
 
         facts.tool = sh::RescueTool::Grant;
         facts.grantsOn = false;
+        facts.grantWordOk = true;
+        facts.grantStepOk = true;
         facts.grantAllowed = true;
         check(std::string(sh::checkTool(facts).refuse) == "UNBLOCK_GRANTS is off", "grant: switch off");
         facts.grantsOn = true;
+        facts.grantWordOk = false;
+        facts.grantAllowed = false;
+        check(std::string(sh::checkTool(facts).refuse) == "bad grant", "grant: word");
+        facts.grantWordOk = true;
+        facts.grantStepOk = false;
         facts.grantAllowed = false;
         check(std::string(sh::checkTool(facts).refuse) == "not a grant this step allows", "grant: not one the step allows");
+        facts.grantStepOk = true;
+        facts.grantAllowed = false;
+        check(std::string(sh::checkTool(facts).refuse) == "bad grant", "grant: this item is not the short one");
         facts.grantAllowed = true;
         check(sh::checkTool(facts).ok, "grant: allowed");
 
@@ -360,6 +376,319 @@ return {
         const auto huge = sh::parseChronicle(R"(return { [999999999999] = { ["|1"] = "no" }, [2] = { ["|1"] = "yes" } })");
         const auto yes = sh::chronicleText(huge, 2, 40);
         check(yes.find("yes") != std::string::npos && sh::chronicleText(huge, 999999999, 40).find("yes") == std::string::npos, "overflow index is not the current mission");
+    }
+    {
+        check(sh::deathGuardText("quest death guard: died 3 times on its subjob quest step"), "death guard line");
+        check(!sh::deathGuardText("farm too hard solo"), "a hard farm is not a death guard");
+
+        sh::OfferFacts death;
+        death.deathGuard = true;
+        death.monster    = true;
+        death.players    = 0;
+        death.grantsOn    = true;
+        death.grantStepOk = true;
+        death.freeBot    = true;
+        death.groupOk    = true;
+        death.botLevel   = 10;
+        death.levelCap   = 99;
+        death.gateNeed   = 18;
+        const auto offered = sh::offerTools(death, {});
+        check(!offered.empty() && offered.front() == sh::RescueTool::LevelFirst, "death guard, no player: level_first leads");
+        check(offered.size() >= 2 && offered[1] == sh::RescueTool::GroupBots, "then group_with_bots");
+        check(std::ranges::find(offered, sh::RescueTool::AskPlayer) == offered.end(), "ask is not offered");
+        const auto why = sh::unavailableLine(death);
+        check(why.find("ask_player_help (no player)") != std::string::npos, "state says why ask was dropped");
+        const auto listed = sh::toolsJson(offered);
+        check(listed.find("ask_player_help") == std::string::npos, "tool list without a player omits ask");
+        check(listed.find("level_first") < listed.find("group_with_bots"), "tool list puts level_first before the party");
+        check(listed.front() == '[' && listed.back() == ']', "tool list is one JSON array");
+        const auto suggest = sh::suggestionLine(offered);
+        check(suggest.find("level_first") < suggest.find("group_with_bots"), "suggestion order matches");
+
+        death.players   = 2;
+        death.askable   = 0;
+        death.throttled = 2;
+        check(std::string(sh::playerAskWhy(death)) == "asked lately", "every player throttled");
+        death.throttled = 0;
+        death.declined  = 2;
+        check(std::string(sh::playerAskWhy(death)) == "declined today", "every player declined today");
+        death.throttled = 1;
+        death.declined  = 1;
+        check(std::string(sh::playerAskWhy(death)) == "no player can be asked", "throttled and declined");
+        death.askable = 1;
+        death.players = 1;
+        const auto withPlayer = sh::offerTools(death, {});
+        check(withPlayer.size() >= 3 && withPlayer[0] == sh::RescueTool::AskPlayer && withPlayer[1] == sh::RescueTool::LevelFirst &&
+                  withPlayer[2] == sh::RescueTool::GroupBots,
+              "a player who can be asked leads, then level, then the party");
+
+        death.askable     = 0;
+        death.players     = 0;
+        death.throttled   = 0;
+        death.declined    = 0;
+        death.grantsOn    = false;
+        death.freeBot     = false;
+        death.groupOk     = false;
+        death.questGroups = true;
+        death.hasGate     = true;
+        death.inBand      = true;
+        const auto bare = sh::offerTools(death, {});
+        check(std::ranges::find(bare, sh::RescueTool::Grant) == bare.end(), "grant is dropped when the switch is off");
+        check(std::ranges::find(bare, sh::RescueTool::GroupBots) == bare.end(), "party is dropped when no bot is free");
+        const auto dropped = sh::unavailableLine(death);
+        check(dropped.find("request_grant (UNBLOCK_GRANTS is off)") != std::string::npos, "state says grants are off");
+        check(dropped.find("group_with_bots (no free bot)") != std::string::npos, "state says no free bot");
+
+        sh::ToolFacts level;
+        level.tool       = sh::RescueTool::LevelFirst;
+        level.reasonOk   = true;
+        level.monster    = true;
+        level.hasPlayer  = false;
+        level.botLevel   = 10;
+        level.untilLevel = 15;
+        level.levelCap   = 99;
+        check(sh::checkTool(level).ok, "monster, no player: level_first is not blocked on an ask");
+
+        sh::OfferFacts plain;
+        plain.askable  = 1;
+        plain.players  = 1;
+        plain.groupOk  = true;
+        plain.grantsOn    = true;
+        plain.grantStepOk = true;
+        plain.botLevel = 10;
+        plain.levelCap = 99;
+        const auto quiet = sh::offerTools(plain, {});
+        check(!quiet.empty() && quiet.front() != sh::RescueTool::AskPlayer, "a step that is not a monster does not lead with ask");
+        check(std::ranges::find(quiet, sh::RescueTool::AskPlayer) != quiet.end(), "ask stays on the list when a player can be asked");
+
+        plain.deathGuard = true;
+        plain.monster    = true;
+        plain.botLevel   = 99;
+        plain.levelCap   = 99;
+        const auto capped = sh::offerTools(plain, {});
+        check(std::ranges::find(capped, sh::RescueTool::LevelFirst) == capped.end(), "level_first is dropped at the cap");
+        check(sh::unavailableLine(plain).find("level_first (already that level)") != std::string::npos, "state says the bot cannot level");
+
+        check(!sh::refusalRemoves("ask a player first") && !sh::refusalRemoves("no camp") && !sh::refusalRemoves("bad level") && !sh::refusalRemoves("no reason") &&
+                  !sh::refusalRemoves("bad grant") && !sh::refusalRemoves("group not ready") && !sh::refusalRemoves("asked lately") &&
+                  !sh::refusalRemoves("no player can be asked") && !sh::refusalRemoves("no player") && !sh::refusalRemoves("level range") &&
+                  !sh::refusalRemoves("declined today") && !sh::refusalRemoves("no free bot") && !sh::refusalRemoves("no quest gate"),
+              "a situation that can change, a bad argument, or a missing camp does not remove the tool");
+        check(sh::refusalRemoves("already that level") && sh::refusalRemoves("QUEST_GROUPS is off") && sh::refusalRemoves("UNBLOCK_GRANTS is off") &&
+                  sh::refusalRemoves("not a grant this step allows") && sh::refusalRemoves("not allowed"),
+              "a tool this attach cannot run is removed");
+    }
+    {
+        sh::OfferFacts facts;
+        facts.deathGuard = true;
+        facts.monster    = true;
+        facts.grantsOn    = true;
+        facts.grantStepOk = true;
+        facts.freeBot    = true;
+        facts.groupOk    = true;
+        facts.botLevel   = 10;
+        facts.levelCap   = 99;
+        std::vector<sh::RescueTool> removed;
+        auto offered = sh::offerTools(facts, removed);
+        check(offered.front() == sh::RescueTool::LevelFirst, "loop starts at level_first");
+        removed.push_back(sh::RescueTool::LevelFirst);
+        offered = sh::offerTools(facts, removed);
+        check(offered.front() == sh::RescueTool::GroupBots, "refused tool is removed, the party is next");
+        check(!sh::leaveAfterRefusal(offered, 1), "one refusal stays while tools remain");
+        removed.push_back(sh::RescueTool::GroupBots);
+        offered = sh::offerTools(facts, removed);
+        check(offered.front() == sh::RescueTool::Skip, "the next refusal takes skip");
+        check(!sh::leaveAfterRefusal(offered, 2), "two refusals stay while a tool remains");
+        check(sh::leaveAfterRefusal(offered, 3), "three refusals leave even with tools left");
+        removed.push_back(sh::RescueTool::AskPlayer);
+        removed.push_back(sh::RescueTool::Skip);
+        removed.push_back(sh::RescueTool::Grant);
+        removed.push_back(sh::RescueTool::Done);
+        offered = sh::offerTools(facts, removed);
+        check(offered.empty() && sh::leaveAfterRefusal(offered, 1), "leave when none are left, under the cap");
+    }
+    {
+        const auto refused = sh::toolTried("ask_player_help", "refused", "no player");
+        const auto ran     = sh::toolTried("level_first", "ok", {});
+        const auto fell    = sh::toolTried("skip_step_for_now", "fallback", {});
+        check(refused == "ask_player_help:refused:no player", "refused tool records the reason");
+        check(ran == "level_first:ok" && fell == "skip_step_for_now:fallback", "a run and a fallback record their result");
+        sh::ShardRecord row;
+        row.bot     = "Lamhi";
+        row.reason  = "rescue";
+        row.step    = "errand:subjob quest:3002";
+        row.start   = 10;
+        row.end     = 70;
+        row.calls   = 3;
+        row.tools   = { refused, ran };
+        row.outcome = "refused";
+        row.stuck   = { "quest death guard: died 3 times on its subjob quest step" };
+        const auto line = sh::recordLine(row);
+        check(line.find("\"tools\":[\"ask_player_help:refused:no player\",\"level_first:ok\"]") != std::string::npos, "jsonl tools list the refusal and the run");
+    }
+    {
+        sh::OfferFacts death;
+        death.deathGuard = true;
+        death.monster    = true;
+        death.freeBot    = true;
+        death.groupOk    = true;
+        death.botLevel   = 10;
+        death.levelCap   = 99;
+        death.gateNeed   = 18;
+        check(!sh::blankDue(1) && sh::blankDue(2), "two empty replies, then the fallback");
+        check(sh::pickFallback(death, {}) == sh::RescueTool::LevelFirst, "death guard falls back to level_first");
+        check(sh::fallbackUntil(10, 99, 18) == 18, "fallback levels to the gate");
+        check(sh::fallbackUntil(10, 99, 0) == 15, "fallback levels five up when there is no gate");
+        death.botLevel = 99;
+        check(sh::pickFallback(death, {}) == sh::RescueTool::GroupBots, "death guard falls back to a party when level cannot rise");
+        check(sh::pickFallback(death, { sh::RescueTool::GroupBots }) == sh::RescueTool::Skip, "a removed tool is not the fallback");
+        sh::OfferFacts other;
+        other.deathGuard = false;
+        other.botLevel   = 10;
+        other.levelCap   = 99;
+        other.freeBot    = true;
+        other.groupOk    = true;
+        check(sh::pickFallback(other, {}) == sh::RescueTool::Skip, "otherwise the fallback is skip_step_for_now");
+        other.skipOk   = false;
+        other.freeBot  = false;
+        other.groupOk  = false;
+        other.botLevel = 99;
+        check(sh::pickFallback(other, {}) == sh::RescueTool::None, "no workable tool: no fallback");
+    }
+    {
+        sh::OfferFacts none;
+        none.deathGuard  = true;
+        none.monster     = true;
+        none.players     = 0;
+        none.grantsOn    = true;
+        none.grantStepOk = true;
+        none.freeBot     = true;
+        none.groupOk     = true;
+        none.botLevel    = 10;
+        none.levelCap    = 99;
+        const auto offered = sh::offerTools(none, {});
+        check(std::ranges::find(offered, sh::RescueTool::AskPlayer) == offered.end(), "no player: ask is hidden");
+        check(std::ranges::find(offered, sh::RescueTool::LevelFirst) != offered.end() && std::ranges::find(offered, sh::RescueTool::GroupBots) != offered.end(),
+              "no player: the other tools stay offered");
+        none.players = 1;
+        none.askable = 1;
+        const auto later = sh::offerTools(none, {});
+        check(!later.empty() && later.front() == sh::RescueTool::AskPlayer, "a player who logs in later can be asked");
+
+        sh::ToolFacts level;
+        level.tool       = sh::RescueTool::LevelFirst;
+        level.reasonOk   = true;
+        level.monster    = true;
+        level.hasPlayer  = true;
+        level.ask        = sh::AskVerdict::Ok;
+        level.askOffered = false;
+        level.botLevel   = 10;
+        level.untilLevel = 15;
+        level.levelCap   = 99;
+        check(sh::checkTool(level).ok, "a hidden ask does not block level_first");
+        level.tool = sh::RescueTool::GroupBots;
+        level.roleOk = true;
+        level.questGroups = true;
+        level.hasGate = true;
+        level.partyInBand = true;
+        check(sh::checkTool(level).ok, "a hidden ask does not block the party");
+
+        sh::OfferFacts band;
+        band.questGroups = true;
+        band.hasGate     = true;
+        band.inBand      = false;
+        band.groupOk     = false;
+        band.botLevel    = 10;
+        band.levelCap    = 99;
+        band.grantsOn    = true;
+        band.grantStepOk = true;
+        check(std::string(sh::dropWhy(sh::RescueTool::GroupBots, band)) == "level range", "out of band: level range");
+        band.inBand  = true;
+        band.groupOk = true;
+        band.freeBot = true;
+        check(sh::dropWhy(sh::RescueTool::GroupBots, band) == nullptr, "in band later: the party is listed again");
+    }
+    {
+        sh::OfferFacts death;
+        death.deathGuard  = true;
+        death.freeBot     = true;
+        death.groupOk     = true;
+        death.botLevel    = 10;
+        death.levelCap    = 99;
+        death.grantsOn    = true;
+        death.grantStepOk = true;
+        const auto chain = sh::fallbackChain(death, {});
+        check(chain.size() == 3 && chain[0] == sh::RescueTool::LevelFirst && chain[1] == sh::RescueTool::GroupBots && chain[2] == sh::RescueTool::Skip,
+              "fallback order is level, party, skip");
+        const auto next = sh::fallbackChain(death, { sh::RescueTool::LevelFirst });
+        check(next.size() == 2 && next[0] == sh::RescueTool::GroupBots && next[1] == sh::RescueTool::Skip,
+              "a failed level_first tries the next tool in the same call");
+        check(sh::toolTried("level_first", "fallback-refused", "no camp") == "level_first:fallback-refused:no camp",
+              "a refused fallback is marked as a fallback");
+        death.moveBlock = "not the party leader";
+        const auto held = sh::offerTools(death, {});
+        check(std::ranges::find(held, sh::RescueTool::LevelFirst) == held.end(), "level_first is dropped when the bot cannot leave");
+        check(sh::unavailableLine(death).find("level_first (not the party leader)") != std::string::npos, "state says why level was dropped");
+        const auto around = sh::fallbackChain(death, {});
+        check(!around.empty() && around.front() == sh::RescueTool::GroupBots, "a blocked level_first is not the fallback");
+        death.moveBlock = "stays in town";
+        const auto town = sh::offerTools(death, {});
+        check(std::ranges::find(town, sh::RescueTool::LevelFirst) == town.end(), "stays in town: no level_first");
+    }
+    {
+        sh::OfferFacts step;
+        step.grantsOn  = true;
+        step.botLevel  = 10;
+        step.levelCap  = 99;
+        step.groupOk   = true;
+        step.freeBot   = true;
+        const auto bare = sh::offerTools(step, {});
+        check(std::ranges::find(bare, sh::RescueTool::Grant) == bare.end(), "grant is dropped when the step has nothing to grant");
+        check(sh::unavailableLine(step).find("request_grant (not a grant this step allows)") != std::string::npos, "state says the step has nothing to grant");
+        step.grantStepOk = true;
+        const auto granted = sh::offerTools(step, {});
+        check(std::ranges::find(granted, sh::RescueTool::Grant) != granted.end(), "grant is offered when the step is short a drop");
+
+        sh::ToolFacts grant;
+        grant.tool         = sh::RescueTool::Grant;
+        grant.reasonOk     = true;
+        grant.grantsOn     = true;
+        grant.grantWordOk  = false;
+        grant.grantStepOk  = false;
+        grant.grantAllowed = false;
+        check(std::string(sh::checkTool(grant).refuse) == "not a grant this step allows", "a bad word on an empty step removes the tool");
+        check(sh::refusalRemoves("not a grant this step allows"), "that refusal removes request_grant");
+    }
+    {
+        check(sh::reachableCap(75, 50) == 50, "genkai 50 under a server cap of 75");
+        check(sh::reachableCap(75, 0) == 50, "genkai 0 is 50");
+        check(sh::reachableCap(99, 99) == 99, "genkai at the server cap");
+        check(sh::reachableCap(75, 99) == 75, "server cap below genkai");
+        sh::OfferFacts capped;
+        capped.deathGuard  = true;
+        capped.botLevel    = 50;
+        capped.levelCap    = sh::reachableCap(75, 50);
+        capped.groupOk     = true;
+        capped.freeBot     = true;
+        capped.grantsOn    = true;
+        capped.grantStepOk = true;
+        const auto offered = sh::offerTools(capped, {});
+        check(std::ranges::find(offered, sh::RescueTool::LevelFirst) == offered.end(), "level_first is dropped at genkai");
+        check(sh::pickFallback(capped, {}) == sh::RescueTool::GroupBots, "at genkai the fallback is the party");
+        check(!sh::levelWorkable(50, 50, 0) && sh::fallbackUntil(50, 50, 0) == 50, "genkai is not a level the bot can gain");
+    }
+    {
+        sh::OfferFacts only;
+        only.botLevel = 99;
+        only.levelCap = 99;
+        only.grantsOn = false;
+        only.players  = 0;
+        only.groupOk  = false;
+        const std::vector<sh::RescueTool> removed{ sh::RescueTool::Skip };
+        const auto offered = sh::offerTools(only, removed);
+        check(offered.size() == 1 && offered.front() == sh::RescueTool::Done, "only done remains");
+        check(sh::nothingUseful(offered) && sh::leaveAfterRefusal(offered, 0), "only done: leave without another think");
+        check(!sh::nothingUseful(sh::offerTools(only, {})), "skip still counts as useful");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
