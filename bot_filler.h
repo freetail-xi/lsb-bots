@@ -15,6 +15,7 @@
 #include "bot_party_comp.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -543,6 +544,254 @@ inline auto avgArriveMin(const std::int64_t arriveSec, const int arrivals) -> do
         return 0.0;
     }
     return static_cast<double>(arriveSec) / static_cast<double>(arrivals) / 60.0;
+}
+
+// One post is warped at most twice. A third difference of zone is a give-up, not another warp.
+inline constexpr int kWarpCap = 2;
+
+// Why a posted filler is sent home instead of warped again. None is not a reason.
+enum class GiveUp : std::uint8_t
+{
+    None = 0,
+    InviteNeverSent,
+    InviteRefused,
+    NotAccepted,
+    PartyFull,
+    Disbanded,
+    WrongZone,
+    LevelSync,
+};
+
+inline constexpr std::size_t kGiveUpReasons = 8;
+
+inline auto giveUpText(const GiveUp why) -> const char*
+{
+    switch (why)
+    {
+        case GiveUp::InviteNeverSent: return "invite never sent";
+        case GiveUp::InviteRefused: return "invite refused";
+        case GiveUp::NotAccepted: return "invite not accepted";
+        case GiveUp::PartyFull: return "party full";
+        case GiveUp::Disbanded: return "party disbanded";
+        case GiveUp::WrongZone: return "wrong leader zone";
+        case GiveUp::LevelSync: return "level sync failed";
+        case GiveUp::None: return "";
+    }
+    return "";
+}
+
+// Two warps that did not end in a join. That party is left alone for the recall quiet, not forever.
+inline auto failedTwice(const int warps) -> bool
+{
+    return warps >= kWarpCap;
+}
+
+enum class Travel : std::uint8_t
+{
+    Hold,
+    Warp,
+    GiveUp,
+    Joined,
+};
+
+// What fillerMaintain can see without deciding. zoning holds every give-up: a zone change is not a miss.
+struct TravelFacts
+{
+    bool inParty{};
+    bool sameZone{};
+    bool zoning{};
+    bool leaderClosed{};  // the leader's zone is one a filler is not warped into
+    bool leaderUnknown{}; // zoning, or off the zone list: the zone is not known this tick
+    bool partyGone{};    // the party this post joined is gone
+    bool partyFull{};
+    bool syncOn{};
+    bool healing{}; // the fills line was already said: do not warp this post again
+    bool canWarp{};
+    bool settleDone{};  // in the leader's zone long enough for Level Sync to land
+    bool stalled{};     // the arrival window is over
+    bool acceptMissed{}; // invite was pending, then gone, and the filler never joined
+    int  warps{};
+};
+
+struct TravelChoice
+{
+    Travel step{ Travel::Hold };
+    GiveUp why{ GiveUp::None };
+};
+
+// Reach the party, or give up. A healing filler is never warped again for this post.
+inline auto travelOf(const TravelFacts& facts) -> TravelChoice
+{
+    if (facts.healing && facts.inParty)
+    {
+        return TravelChoice{ Travel::Joined, GiveUp::None };
+    }
+    if (facts.zoning)
+    {
+        return TravelChoice{ Travel::Hold, GiveUp::None };
+    }
+    if (facts.syncOn && facts.inParty && facts.sameZone)
+    {
+        return TravelChoice{ Travel::Joined, GiveUp::None };
+    }
+    if (!facts.inParty && facts.partyGone)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::Disbanded };
+    }
+    // A leader who is zoning has no zone yet. That is not "wrong zone", and it is not a third warp.
+    if (facts.leaderUnknown && !facts.stalled)
+    {
+        return TravelChoice{ Travel::Hold, GiveUp::None };
+    }
+    if (facts.leaderClosed)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::WrongZone };
+    }
+    if (!facts.inParty && facts.partyFull)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::PartyFull };
+    }
+    if (!facts.inParty && facts.warps > 0)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::NotAccepted };
+    }
+    if (!facts.inParty && facts.acceptMissed)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::NotAccepted };
+    }
+    if (facts.stalled)
+    {
+        if (!facts.inParty)
+        {
+            return TravelChoice{ Travel::GiveUp, GiveUp::NotAccepted };
+        }
+        if (!facts.sameZone)
+        {
+            return TravelChoice{ Travel::GiveUp, GiveUp::WrongZone };
+        }
+        return TravelChoice{ Travel::GiveUp, GiveUp::LevelSync };
+    }
+    if (facts.inParty && facts.sameZone && facts.settleDone && !facts.syncOn)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::LevelSync };
+    }
+    if (facts.inParty && !facts.sameZone)
+    {
+        if (facts.warps >= kWarpCap)
+        {
+            return TravelChoice{ Travel::GiveUp, GiveUp::WrongZone };
+        }
+        if (!facts.canWarp)
+        {
+            return TravelChoice{ Travel::Hold, GiveUp::None };
+        }
+        return TravelChoice{ Travel::Warp, GiveUp::None };
+    }
+    return TravelChoice{ Travel::Hold, GiveUp::None };
+}
+
+// The hour's most common give-up. Index 0 is None and is never the reason. A tie keeps the earlier one.
+inline auto topGiveUp(const std::array<int, kGiveUpReasons>& counts) -> GiveUp
+{
+    int  best = 0;
+    auto why  = GiveUp::None;
+    for (std::size_t i = 1; i < counts.size(); ++i)
+    {
+        if (counts[i] > best)
+        {
+            best = counts[i];
+            why  = static_cast<GiveUp>(i);
+        }
+    }
+    return why;
+}
+
+// One filler this hour. busy is in a party. posted is on a post and not in one.
+struct Snap
+{
+    bool inParty{};
+    bool onPost{};
+};
+
+struct SnapTally
+{
+    int busy{};
+    int posted{};
+};
+
+inline auto tallySnaps(const std::vector<Snap>& rows) -> SnapTally
+{
+    SnapTally out;
+    for (const auto& row : rows)
+    {
+        if (row.inParty)
+        {
+            ++out.busy;
+            continue;
+        }
+        if (row.onPost)
+        {
+            ++out.posted;
+        }
+    }
+    return out;
+}
+
+struct CensusNums
+{
+    int         online{};
+    int         busy{};
+    int         posted{};
+    int         requests{};
+    int         refused{};
+    int         warps{};
+    int         joins{};
+    int         gaveUp{};
+    const char* top{}; // empty when gaveUp is 0
+    bool        haveArrive{};
+    double      arriveMin{};
+};
+
+inline auto tenths(const double value) -> std::string
+{
+    const auto scaled = static_cast<int>(value * 10.0 + 0.5);
+    return std::to_string(scaled / 10) + "." + std::to_string(scaled % 10);
+}
+
+// The text after "bots: ". busy is fillers in a party. posted is the ones still on the way.
+inline auto censusLine(const CensusNums& nums) -> std::string
+{
+    auto line = "fillers: online " + std::to_string(nums.online) + ", busy " + std::to_string(nums.busy) + ", posted " + std::to_string(nums.posted) +
+                ", requests " + std::to_string(nums.requests) + ", refused " + std::to_string(nums.refused) + ", warps " + std::to_string(nums.warps) +
+                ", joins " + std::to_string(nums.joins) + ", gave up " + std::to_string(nums.gaveUp);
+    if (nums.gaveUp > 0 && nums.top != nullptr && nums.top[0] != '\0')
+    {
+        line += " (";
+        line += nums.top;
+        line += ")";
+    }
+    if (nums.haveArrive)
+    {
+        line += ", avg arrive ";
+        line += tenths(nums.arriveMin);
+        line += " min";
+    }
+    else
+    {
+        line += ", avg arrive n/a";
+    }
+    return line;
+}
+
+// True only when the stored job level rose on this same job. GetMLevel is not an input: Level Sync and a
+// zone change move it, and neither is a level-up. preparedJob 0 is the first read.
+inline auto diaryReachedLevel(const std::uint8_t jobLevel, const std::uint8_t preparedJob, const bool sameJob) -> bool
+{
+    if (preparedJob == 0 || !sameJob)
+    {
+        return false;
+    }
+    return jobLevel > preparedJob;
 }
 
 } // namespace bots::filler

@@ -24,6 +24,7 @@
 #include "map/zone.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <map>
 #include <set>
@@ -47,6 +48,8 @@ struct Tried
 {
     timer::time_point at{};
     uint32            partyId{};
+    uint32            fillerId{};
+    bool              sent{};
 };
 std::unordered_map<uint32, Tried>                             gInviteTry; // leader id, dropped when the window ends or the party id changes
 std::unordered_map<uint32, timer::time_point>                 gInviteNext;
@@ -56,12 +59,13 @@ std::set<uint32>                                              gMissedSolo; // th
 std::unordered_map<uint32, timer::time_point>                 gQuietUntil; // party id: no new call until this, after a 2-hour leave
 std::set<uint32>                                              gHome;       // walking back to Lower Jeuno
 
-constexpr auto kFillFor   = std::chrono::hours(2);
-constexpr auto kArriveFor = std::chrono::minutes(10);
-constexpr auto kGoneFor   = std::chrono::seconds(30);
-constexpr auto kInviteFor = std::chrono::minutes(2);
-constexpr auto kRetry     = std::chrono::seconds(30);
-constexpr auto kRecallFor = std::chrono::minutes(filler::kRecallQuietMin);
+constexpr auto kFillFor    = std::chrono::hours(2);
+constexpr auto kArriveFor  = std::chrono::minutes(10);
+constexpr auto kGoneFor    = std::chrono::seconds(30);
+constexpr auto kInviteFor  = std::chrono::minutes(2);
+constexpr auto kRetry      = std::chrono::seconds(30);
+constexpr auto kRecallFor  = std::chrono::minutes(filler::kRecallQuietMin);
+constexpr auto kSyncSettle = std::chrono::seconds(60); // two sync tries, then the post gives up instead of warping
 
 struct Post
 {
@@ -74,17 +78,22 @@ struct Post
     timer::time_point partyGone{};
     timer::time_point nextWarp{};
     timer::time_point nextSync{};
+    timer::time_point zoneSince{}; // first tick in the leader's zone this visit; Level Sync has to land before this expires
+    uint8             warps{};     // successful warps for this post. Two that do not join end it.
     bool              syncedByUs{};
     bool              resyncDue{}; // the server dropped a sync we set; the first retry is not held for the 30s backoff
 };
 
 std::unordered_map<uint32, Post> gPost;
 
-int                gRequests = 0;
-int                gRefusedN = 0;
-int                gArrivals = 0;
-std::int64_t       gArriveSec = 0;
-timer::time_point  gHour{};
+int                                     gRequests = 0;
+int                                     gRefusedN = 0;
+int                                     gArrivals = 0;
+int                                     gWarps    = 0;
+int                                     gJoins    = 0;
+std::array<int, filler::kGiveUpReasons> gGiveUpN{};
+std::int64_t                            gArriveSec = 0;
+timer::time_point                       gHour{};
 
 auto zoneName(const xi::ZoneId zone) -> std::string
 {
@@ -442,13 +451,19 @@ void markHome(Bot& bot, CCharEntity* PChar)
     setPartyMeet(bot, Place{ xi::ZoneId::LowerJeuno, *spot });
 }
 
-void warpTo(Bot& bot, CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, const char* why)
+auto warpTo(Bot& bot, CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, const char* why) -> bool
 {
     if (travel(PChar, zone, pos, "filler") != TravelResult::Moved)
     {
-        return;
+        return false;
     }
     ShowInfoFmt("bots: {} warped to {} (unblock: {})", bot.name, zoneName(zone), why);
+    // The reserve warp home is not a post warp. The hour counts the ones that were trying to join.
+    if (why != nullptr && std::strcmp(why, "filler") == 0)
+    {
+        ++gWarps;
+    }
+    return true;
 }
 
 auto leaderBot(std::vector<Bot>& online, const uint32 leaderId) -> Bot*
@@ -525,6 +540,53 @@ void finish(Bot& bot, std::vector<Bot>& online, PacketSystem& packets, const Pos
     }
     dropPost(bot.charId, post);
     markHome(bot, bot.entity());
+}
+
+void noteGiveUp(const filler::GiveUp why)
+{
+    const auto idx = static_cast<std::size_t>(why);
+    if (idx == 0 || idx >= gGiveUpN.size())
+    {
+        return;
+    }
+    ++gGiveUpN[idx];
+}
+
+// A posted filler does not head out, pick a camp, or walk a recruit line. The meet walk (grants off) stays.
+void quietFillerTravel(Bot& bot, CCharEntity* PChar)
+{
+    bot.headingOut = false;
+    bot.returnCamp.reset();
+    bot.returnUntil = {};
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    if (routeNamed(bot.charId, "recruit") || routeNamed(bot.charId, "camp"))
+    {
+        endRoute(bot.charId);
+    }
+    // In a party with grants on, the warp is the trip. A meet set on the join tick would walk a zone line beside it.
+    if (PChar->PParty != nullptr && unblockGrantsOn())
+    {
+        clearPartyMeet(bot);
+    }
+}
+
+void abandon(Bot& bot, std::vector<Bot>& online, PacketSystem& packets, const Post& post, const filler::GiveUp why, const timer::time_point now)
+{
+    ShowInfoFmt("bots: {} gives up {}'s party ({})", bot.name, post.leaderName, filler::giveUpText(why));
+    noteGiveUp(why);
+    // Two warps that missed are quiet for 30 minutes. One miss stays the older one-miss rule.
+    if (filler::failedTwice(post.warps))
+    {
+        noteQuiet(post, now);
+    }
+    else
+    {
+        noteMiss(post);
+    }
+    finish(bot, online, packets, post, filler::Leave::Stay, false, now);
 }
 
 } // namespace
@@ -710,6 +772,12 @@ auto fillerSyncedCall(const uint32 fillerId) -> bool
     return PChar != nullptr && PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelSync);
 }
 
+auto fillerAnnounced(const uint32 fillerId) -> bool
+{
+    const auto it = gPost.find(fillerId);
+    return it != gPost.end() && it->second.announced != timer::time_point{};
+}
+
 auto fillerLoginPlace(const std::vector<Bot>& online) -> std::optional<Place>
 {
     auto spot = reserveSpot();
@@ -867,8 +935,33 @@ auto fillerConsider(Bot& leader, PacketSystem& packets, const timer::time_point 
     const uint32 partyId = PChar->PParty != nullptr ? PChar->PParty->GetPartyID() : 0;
     if (const auto tried = gInviteTry.find(leader.charId); tried != gInviteTry.end())
     {
-        if (tried->second.partyId != partyId || now - tried->second.at >= kInviteFor)
+        const bool timedOut   = now - tried->second.at >= kInviteFor;
+        const bool otherParty = tried->second.partyId != partyId;
+        if (timedOut || otherParty)
         {
+            if (timedOut && !otherParty && tried->second.fillerId != 0)
+            {
+                const auto why = tried->second.sent ? filler::GiveUp::InviteRefused : filler::GiveUp::InviteNeverSent;
+                std::string who = std::to_string(tried->second.fillerId);
+                if (const auto* PWho = zoneutils::GetChar(tried->second.fillerId); PWho != nullptr)
+                {
+                    who = PWho->getName();
+                }
+                ShowInfoFmt("bots: {} gives up {}'s party ({})", who, leader.name, filler::giveUpText(why));
+                noteGiveUp(why);
+                // One missed invite is the old one-miss rule. Returning keeps this call from inviting again.
+                if (partyId != 0)
+                {
+                    gMissed.insert(partyId);
+                }
+                else
+                {
+                    gMissedSolo.insert(leader.charId);
+                }
+                gInviteTry.erase(tried);
+                gInviteNext.erase(leader.charId);
+                return false;
+            }
             gInviteTry.erase(tried);
             gInviteNext.erase(leader.charId);
         }
@@ -1039,6 +1132,11 @@ auto fillerConsider(Bot& leader, PacketSystem& packets, const timer::time_point 
             tried.at      = now;
             tried.partyId = partyId;
         }
+        tried.fillerId = *picked;
+        if (sent)
+        {
+            tried.sent = true;
+        }
         gInviteNext[leader.charId] = now + kRetry;
         return now - tried.at < kInviteFor;
     }
@@ -1115,6 +1213,8 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
         {
             continue;
         }
+        // Idle, on the way, or heading home: no head-out, camp, or recruit walk. Think still follows once they are healing.
+        quietFillerTravel(bot, PChar);
         const auto it = gPost.find(bot.charId);
         if (it == gPost.end())
         {
@@ -1234,74 +1334,135 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
             {
                 continue;
             }
-            if (!announced)
+            // Already healing, and the party dropped. The 30s wait is the old "party ended" line.
+            if (announced)
             {
-                if (post.asked != timer::time_point{} && now - post.asked >= kArriveFor)
+                if (post.partyGone == timer::time_point{})
                 {
-                    ShowInfoFmt("bots: {} did not reach {}'s party", bot.name, post.leaderName);
-                    noteMiss(post);
-                    finish(bot, online, packets, post, filler::Leave::Stay, false, now);
+                    post.partyGone = now;
+                    continue;
+                }
+                if (now - post.partyGone >= kGoneFor)
+                {
+                    finish(bot, online, packets, post, filler::Leave::PartyEnded, true, now);
                 }
                 continue;
             }
-            if (post.partyGone == timer::time_point{})
+        }
+        else
+        {
+            post.partyGone = {};
+            if (filler::gainedRealHealer(healersOf(PChar)))
             {
-                post.partyGone = now;
+                finish(bot, online, packets, post, filler::Leave::RealHealer, announced, now);
                 continue;
             }
-            if (now - post.partyGone >= kGoneFor)
+            if (announced && now - post.announced >= kFillFor)
             {
-                finish(bot, online, packets, post, filler::Leave::PartyEnded, true, now);
+                finish(bot, online, packets, post, filler::Leave::TwoHours, true, now);
+                continue;
             }
-            continue;
-        }
-        post.partyGone = {};
-
-        if (filler::gainedRealHealer(healersOf(PChar)))
-        {
-            finish(bot, online, packets, post, filler::Leave::RealHealer, announced, now);
-            continue;
-        }
-        if (announced && now - post.announced >= kFillFor)
-        {
-            finish(bot, online, packets, post, filler::Leave::TwoHours, true, now);
-            continue;
         }
 
-        auto* PLeader = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
-        if (PLeader == nullptr || PLeader->loc.zone == nullptr || PChar->loc.zone == nullptr)
+        CCharEntity* PLeader = nullptr;
+        if (PChar->PParty != nullptr)
+        {
+            PLeader = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
+        }
+        else
+        {
+            PLeader = zoneutils::GetChar(post.leaderId);
+        }
+        const bool leaderZone = PLeader != nullptr && PLeader->loc.zone != nullptr && PChar->loc.zone != nullptr;
+        const bool sameZone   = leaderZone && PChar->getZone() == PLeader->getZone();
+        if (sameZone && !zoning)
+        {
+            if (post.zoneSince == timer::time_point{})
+            {
+                post.zoneSince = now;
+            }
+        }
+        else
+        {
+            post.zoneSince = {};
+        }
+
+        filler::TravelFacts facts;
+        facts.inParty  = PChar->PParty != nullptr;
+        facts.sameZone = sameZone;
+        facts.zoning   = zoning;
+        facts.healing  = announced;
+        facts.syncOn   = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelSync);
+        facts.warps    = post.warps;
+        // A leader who is zoning has no zone for a tick. That is not a closed zone, and it is not a disband.
+        const bool leaderZoning = PLeader != nullptr && charZoning(PLeader);
+        facts.leaderClosed      = PLeader != nullptr && PLeader->loc.zone != nullptr && !leaderZoning && zoneClosed(PLeader);
+        facts.leaderUnknown     = PLeader == nullptr || leaderZoning;
+        facts.settleDone   = post.zoneSince != timer::time_point{} && now - post.zoneSince >= kSyncSettle;
+        facts.stalled      = !announced && post.asked != timer::time_point{} && now - post.asked >= kArriveFor;
+        facts.acceptMissed = post.warps == 0 && pending == 0 && post.asked != timer::time_point{} && now - post.asked >= kRetry;
+        if (!facts.inParty && !zoning)
+        {
+            if (PLeader == nullptr)
+            {
+                // Off the zone list for a zone load, or logged out. One tick is not a disband.
+                if (post.partyGone == timer::time_point{})
+                {
+                    post.partyGone = now;
+                }
+                else if (now - post.partyGone >= kGoneFor)
+                {
+                    facts.partyGone = true;
+                }
+            }
+            else
+            {
+                post.partyGone = {};
+                if (!leaderZoning && post.partyId != 0 && (PLeader->PParty == nullptr || PLeader->PParty->GetPartyID() != post.partyId))
+                {
+                    facts.partyGone = true;
+                }
+                else if (PLeader->PParty != nullptr && static_cast<int>(PLeader->PParty->members.size()) >= filler::kPartySeats)
+                {
+                    facts.partyFull = true;
+                }
+            }
+        }
+        const bool origin = PLeader != nullptr && PLeader->loc.p.x == 0.0f && PLeader->loc.p.z == 0.0f;
+        facts.canWarp     = unblockGrantsOn() && leaderZone && !leaderZoning && !origin && now >= post.nextWarp &&
+                        !warpBlocked(bot, PChar, PLeader, PLeader->getZone());
+
+        const auto choice = filler::travelOf(facts);
+        if (choice.step == filler::Travel::GiveUp)
+        {
+            abandon(bot, online, packets, post, choice.why, now);
+            continue;
+        }
+        if (choice.step == filler::Travel::Warp)
+        {
+            post.nextWarp = now + kRetry;
+            auto at       = PLeader->loc.p;
+            at.x += 2.0f;
+            if (warpTo(bot, PChar, PLeader->getZone(), at, "filler"))
+            {
+                ++post.warps;
+            }
+            continue;
+        }
+        if (!facts.inParty || PLeader == nullptr || !leaderZone)
         {
             continue;
         }
-        if (PChar->getZone() != PLeader->getZone())
+        if (!sameZone)
         {
-            if (!announced && !zoning && post.asked != timer::time_point{} && now - post.asked >= kArriveFor)
-            {
-                ShowInfoFmt("bots: {} did not reach {}'s party", bot.name, post.leaderName);
-                noteMiss(post);
-                finish(bot, online, packets, post, filler::Leave::Stay, false, now);
-                continue;
-            }
-            if (zoning || (PChar->PAI != nullptr && PChar->isDead()))
-            {
-                continue;
-            }
-            if (!unblockGrantsOn())
+            // Grants off: walk. Grants on and cooling down: stand. A healing filler follows in think, and is not warped again.
+            if (!announced && !unblockGrantsOn() && !zoning && (PChar->PAI == nullptr || !PChar->isDead()))
             {
                 if (!bot.partyMeet.has_value() || bot.partyMeet->zone != PLeader->getZone())
                 {
                     setPartyMeet(bot, Place{ PLeader->getZone(), PLeader->loc.p });
                 }
-                continue;
             }
-            if (now < post.nextWarp || warpBlocked(bot, PChar, PLeader, PLeader->getZone()) || (PLeader->loc.p.x == 0.0f && PLeader->loc.p.z == 0.0f))
-            {
-                continue;
-            }
-            post.nextWarp = now + kRetry;
-            auto at       = PLeader->loc.p;
-            at.x += 2.0f;
-            warpTo(bot, PChar, PLeader->getZone(), at, "filler");
             continue;
         }
 
@@ -1380,14 +1541,8 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
             post.announced = now;
             gArriveSec += std::chrono::duration_cast<std::chrono::seconds>(now - post.asked).count();
             ++gArrivals;
+            ++gJoins;
             ShowInfoFmt("bots: {} fills {} for {}'s party (avg {})", bot.name, filler::roleName(filler::Need::LowHealer), post.leaderName, post.avg);
-        }
-        else if (!announced && !synced && post.asked != timer::time_point{} && now - post.asked >= kArriveFor)
-        {
-            // In the leader's zone and still not Level Synced. Do not invent a level.
-            ShowInfoFmt("bots: {} could not level sync for {}'s party", bot.name, post.leaderName);
-            noteMiss(post);
-            finish(bot, online, packets, post, filler::Leave::Stay, false, now);
         }
     }
 }
@@ -1407,8 +1562,8 @@ void fillerHour(const timer::time_point now, const std::vector<Bot>& online)
     {
         return;
     }
-    int on   = 0;
-    int busy = 0;
+    std::vector<filler::Snap> snaps;
+    int                       on = 0;
     for (const auto& bot : online)
     {
         if (!fillerBot(bot))
@@ -1416,24 +1571,38 @@ void fillerHour(const timer::time_point now, const std::vector<Bot>& online)
             continue;
         }
         ++on;
-        if (gPost.contains(bot.charId))
-        {
-            ++busy;
-        }
+        filler::Snap snap;
+        const auto*  who = bot.entity();
+        snap.inParty     = who != nullptr && who->PParty != nullptr;
+        snap.onPost      = gPost.contains(bot.charId);
+        snaps.push_back(snap);
     }
-    const auto avg = filler::avgArriveMin(gArriveSec, gArrivals);
-    if (gArrivals > 0)
+    const auto tally = filler::tallySnaps(snaps);
+    int        gave  = 0;
+    for (const auto count : gGiveUpN)
     {
-        ShowInfoFmt("bots: fillers: online {}, busy {}, requests {}, refused {}, avg arrive {:.1f} min", on, busy, gRequests, gRefusedN, avg);
+        gave += count;
     }
-    else
-    {
-        ShowInfoFmt("bots: fillers: online {}, busy {}, requests {}, refused {}, avg arrive n/a", on, busy, gRequests, gRefusedN);
-    }
-    gRequests = 0;
-    gRefusedN = 0;
-    gArrivals = 0;
+    filler::CensusNums nums;
+    nums.online     = on;
+    nums.busy       = tally.busy;
+    nums.posted     = tally.posted;
+    nums.requests   = gRequests;
+    nums.refused    = gRefusedN;
+    nums.warps      = gWarps;
+    nums.joins      = gJoins;
+    nums.gaveUp     = gave;
+    nums.top        = filler::giveUpText(filler::topGiveUp(gGiveUpN));
+    nums.haveArrive = gArrivals > 0;
+    nums.arriveMin  = filler::avgArriveMin(gArriveSec, gArrivals);
+    ShowInfoFmt("bots: {}", filler::censusLine(nums));
+    gRequests  = 0;
+    gRefusedN  = 0;
+    gArrivals  = 0;
     gArriveSec = 0;
+    gWarps     = 0;
+    gJoins     = 0;
+    gGiveUpN.fill(0);
     gRefused.clear();
     gHour = now;
 }

@@ -7,6 +7,7 @@
 //
 
 #include "bots.h"
+#include "bot_filler.h"
 #include "bot_trip_time.h"
 
 #include "common/database.h"
@@ -2237,20 +2238,20 @@ auto claimMainWeapon(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> boo
 void prepare(Bot& bot, sol::state& lua)
 {
     auto* PChar = bot.entity();
-    const auto level = PChar->GetMLevel();
-    // The first prepare of a login sets the level; only a later rise is a level-up.
-    if (bot.preparedLevel > 0 && level > bot.preparedLevel)
+    const auto level    = PChar->GetMLevel();
+    const auto job      = static_cast<uint8>(PChar->GetMJob());
+    const auto jobLevel = PChar->jobs.job[job];
+    // jobs.job, not GetMLevel. A level sync and a zone change move GetMLevel and are not a level-up.
+    const bool sameJob = bot.levelSeenSet && job == bot.levelJob;
+    if (filler::diaryReachedLevel(jobLevel, bot.preparedJob, sameJob))
     {
-        noteEvent(bot, fmt::format("reached level {}", level));
+        noteEvent(bot, fmt::format("reached level {}", jobLevel));
         // A new level can open a vendor rank, a craft, or a drop. The old misses are tried again.
         bot.skipIds.clear();
         bot.bareRanged = false;
-        // Same job only. A job change is a new level, and the tick after think is what decides that.
-        if (bot.levelSeenSet && static_cast<uint8>(PChar->GetMJob()) == bot.levelJob)
-        {
-            bot.leveledAt = timer::now();
-        }
+        bot.leveledAt = timer::now();
     }
+    bot.preparedJob   = jobLevel;
     bot.preparedLevel = level;
 
     if (const auto subJob = subJobScript(bot, PChar); !subJob.empty())

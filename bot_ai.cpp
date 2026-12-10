@@ -5101,6 +5101,11 @@ void endHeadOut(Bot& bot, CCharEntity* PChar)
 // A member of a party already walking out copies the leader's camp onto the return path.
 void joinOuting(Bot& bot, CCharEntity* PChar, const std::set<uint32>& /*botIds*/, const timer::time_point tick)
 {
+    // A filler heals with the party. It does not copy the camp walk (that walk is what left the leader's zone and got warped back).
+    if (fillerBot(bot))
+    {
+        return;
+    }
     // A real player in the party still walks out with it: they said so, or the party filled to six.
     if (bot.returnUntil != timer::time_point{} || PChar->PParty == nullptr)
     {
@@ -6690,6 +6695,10 @@ void markDepart(CCharEntity* PChar)
 // Outgrown a table camp: say so, and a bot party walks. A player's party waits for "let's go" or "move".
 void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds, const timer::time_point tick)
 {
+    if (fillerBot(bot))
+    {
+        return;
+    }
     if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
     {
         return;
@@ -7319,6 +7328,10 @@ void keepApartRows(const CCharEntity* PChar, const Away& memberAway)
 
 void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std::set<uint32>& /*botIds*/, const timer::time_point tick)
 {
+    if (fillerBot(bot))
+    {
+        return;
+    }
     if (PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar || bot.returnUntil != timer::time_point{})
     {
         return;
@@ -17039,6 +17052,10 @@ auto partyHoldsPlayer(const CCharEntity* PChar) -> bool
 
 void holdPartyToBand(Bot& bot, CCharEntity* PChar)
 {
+    if (fillerBot(bot))
+    {
+        return;
+    }
     if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
     {
         return;
@@ -23527,7 +23544,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             // still gathering, so the member walks to the leader the same way a bot walks to the meet.
             auto*       PLead = PChar->PParty->GetLeader();
             const auto* rec   = recruitFor(PChar);
-            if (!bot.partyMeet && !bot.withPlayer && !bot.citizen && !bot.egFarm && rec != nullptr && !rec->atCamp && bot.returnUntil == timer::time_point{} &&
+            if (!fillerBot(bot) && !bot.partyMeet && !bot.withPlayer && !bot.citizen && !bot.egFarm && rec != nullptr && !rec->atCamp && bot.returnUntil == timer::time_point{} &&
                 PLead != nullptr && PLead->objtype == TYPE_PC && isPoolChar(PLead->id) && PLead->loc.zone != nullptr && PChar->loc.zone != nullptr &&
                 PLead->getZone() != PChar->getZone() && !partyHasRealPlayer(PChar->PParty))
             {
@@ -25040,7 +25057,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     cohortSteer.finish();
 
     // A Harem party with a real player runs ordinary camps like a pool party (the NM hunt is off above).
-    if (ownMove && !bot.citizen && !company.player && !keyGather && !missionHolds && !haremHunt)
+    if (ownMove && !fillerBot(bot) && !bot.citizen && !company.player && !keyGather && !missionHolds && !haremHunt)
     {
         joinOuting(bot, PChar, botIds, tick);
         // The camp was picked at an average the party has since left behind. Between fights, pick another.
@@ -25084,7 +25101,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // and the walk is the point. Only a walk that hit its cap, or a recruit from elsewhere, is zoned.
     // A Harem party with a real player is not yanked to the NM recruit zone. That zone is the hunt's,
     // and zoning away skips the player's fight. partyFight is a mob the player engaged that has not swung yet.
-    if (const auto* rec = recruitFor(PChar); ownMove && !missionHolds && !company.player && !keyGather && !(bot.haremBot && bot.withPlayer) && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
+    if (const auto* rec = recruitFor(PChar); ownMove && !fillerBot(bot) && !missionHolds && !company.player && !keyGather && !(bot.haremBot && bot.withPlayer) && rec != nullptr && !bot.egSit && bot.returnUntil == timer::time_point{} && PChar->loc.zone != nullptr && PChar->getZone() != rec->zone && !PChar->isDead() && !PChar->isInEvent() &&
                                              !(bot.gather && bot.gather->waiting) && PChar->status == xi::Status::Normal)
     {
         const bool attacked = partyFight(PChar, PTarget);
@@ -25171,7 +25188,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     static std::map<uint32, uint8> leaderAwayFails;
 
     // The leader zoned onto another map process. Follow cannot see them. Wait, then leave; never chase every tick.
-    if (bot.playerFollowParty == 0 && splitMode() && PChar->PParty != nullptr && PChar->PParty->GetLeader() != PChar && PChar->loc.zone != nullptr &&
+    // An unsynced filler is warped to the leader (twice at most). Walking a zone line here is the loop.
+    // Once the fills line is said, the effect drops on every zone-out, and the filler follows on foot.
+    const bool fillerWaits = fillerOnCall(bot.charId) && !fillerSyncedCall(bot.charId) && !fillerAnnounced(bot.charId);
+    if (!fillerWaits && bot.playerFollowParty == 0 && splitMode() && PChar->PParty != nullptr && PChar->PParty->GetLeader() != PChar && PChar->loc.zone != nullptr &&
         bot.returnUntil == timer::time_point{} && !PChar->isDead() && !PChar->isInEvent())
     {
         auto*      PLead      = PChar->PParty->GetLeader();
@@ -25394,7 +25414,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // including ones between town and the camp. A member does not walk a camp route of their own.
     // A Harem party is on a hunt, or waiting in Jeuno to pick one. The old camp must not pull it back.
     // haremHunt is false on the tick PParty is dropped, so the guard is haremCamp.
-    if (ownMove && !haremCamp && !missionHolds && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() != bot.returnCamp->zone)
+    if (ownMove && !fillerBot(bot) && !haremCamp && !missionHolds && bot.returnUntil != timer::time_point{} && bot.returnCamp && PChar->getZone() != bot.returnCamp->zone)
     {
         const bool remoteCamp = splitMode() && !zoneLocal(bot.returnCamp->zone);
         // A camp route stands (Moving, never Failed) once the search finds no crossing for a missing pass.
@@ -25732,7 +25752,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // Something attacking a bot left outside a battlefield still gets fought.
-    if (!bot.citizen && followIn(bot, packets, PChar, PLeader, tick) && PTarget == nullptr)
+    if (!bot.citizen && !fillerWaits && followIn(bot, packets, PChar, PLeader, tick) && PTarget == nullptr)
     {
         return;
     }
