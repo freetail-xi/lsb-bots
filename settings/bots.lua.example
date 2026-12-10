@@ -212,6 +212,12 @@ xi.settings.bots =
 
     -- Buying supplies and selling loot at NPC shops. false leaves fishing, crafting, and the bag purge as they are.
     SHOPPING         = false, -- A bot short a rod, bait, crystal, or a sold ingredient walks to that NPC and buys it
+    -- false on Freetail. On: before a party fight or a hunt pull, a bot with no food effect uses a
+    -- vendor food it already holds for its job and level. A missing food is added to the next ordinary
+    -- supply trip (the shop share, up to 12, or 3 when the food does not stack), not a trip of its own. Nothing is granted unless
+    -- UNBLOCK_GRANTS is on, and only after 2 hours in a party with no food the share can buy, once per 6 hours.
+    -- Off: no food code runs.
+    BOT_FOOD         = false,
     SHOP_GIL_SHARE   = 30,   -- Percent. A buy spends at most this much of the gil the bot is holding
     SHOP_GIL_RESERVE = 1000, -- Gil left untouched. Below this, the bot does not buy
     -- false: the share and the reserve above are unchanged.

@@ -19,6 +19,7 @@
 #include "bot_camp_reach.h"
 #include "bot_trip_time.h"
 #include "bot_unblock.h"
+#include "bot_food.h"
 #include "bot_stall.h"
 #include "map/spawn_slot.h"
 
@@ -20064,6 +20065,307 @@ auto readScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     return false;
 }
 
+namespace
+{
+
+struct FoodCount
+{
+    food::Census      count{};
+    timer::time_point next{};
+};
+
+auto foodCensus() -> FoodCount&
+{
+    static FoodCount census;
+    return census;
+}
+
+void noteFoodFed()
+{
+    ++foodCensus().count.fed;
+}
+
+// A started eat. Fed is counted when the Food effect lands, and dropped if it never does.
+auto foodPending() -> std::unordered_map<uint32, timer::time_point>&
+{
+    static std::unordered_map<uint32, timer::time_point> until;
+    return until;
+}
+
+void armFoodFed(const uint32 charId, const timer::time_point tick)
+{
+    foodPending()[charId] = tick + std::chrono::seconds(10);
+}
+
+} // namespace
+
+constexpr uint32 kFoodKey = 0xF00D01;
+
+auto foodOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.BOT_FOOD", false); });
+}
+
+auto foodRowsOf(CCharEntity* PChar) -> std::span<const food::Food>
+{
+    return food::foodsFor(food::roleOf(static_cast<uint8>(PChar->GetMJob())));
+}
+
+auto foodReserve(CCharEntity* PChar, const uint16 id) -> uint32
+{
+    if (!foodOn() || PChar == nullptr || id == 0)
+    {
+        return 0;
+    }
+    return food::keepCount(foodRowsOf(PChar), static_cast<uint8>(PChar->GetMLevel()), id);
+}
+
+// One stack (or three singles) of the food this job eats and buys. Anything else can be sold.
+auto foodKept(CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (!foodOn() || PChar == nullptr || PItem == nullptr)
+    {
+        return false;
+    }
+    const auto keep = foodReserve(PChar, PItem->getID());
+    if (keep == 0)
+    {
+        return false;
+    }
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    if (bag == nullptr)
+    {
+        return false;
+    }
+    uint32     before = 0;
+    const auto slot   = PItem->getSlotID();
+    for (const auto other : bag->SearchItems(PItem->getID()))
+    {
+        if (other == 0 || other >= slot)
+        {
+            continue;
+        }
+        if (const auto* item = bag->GetItem(other); item != nullptr)
+        {
+            before += item->getQuantity();
+        }
+    }
+    return food::keepSlot(static_cast<uint16>(keep), before, PItem->getQuantity());
+}
+
+namespace
+{
+
+void noteFoodLanded(CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!foodOn() || PChar == nullptr)
+    {
+        return;
+    }
+    auto&      until = foodPending();
+    const auto it    = until.find(PChar->id);
+    if (it == until.end())
+    {
+        return;
+    }
+    const auto hasFood = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Food);
+    if (hasFood && food::eatTry(true, true).fed)
+    {
+        noteFoodFed();
+        until.erase(it);
+        return;
+    }
+    if (tick >= it->second)
+    {
+        until.erase(it);
+    }
+}
+
+auto throttleClosed(const Bot& bot, const uint32 key, const uint32 targetId, const timer::time_point tick) -> bool
+{
+    const auto it = bot.attempts.find((static_cast<uint64>(targetId) << 32) | key);
+    return it != bot.attempts.end() && tick < it->second;
+}
+
+auto mobThreat(const CCharEntity* PChar, const CBattleEntity* PThreat) -> std::pair<bool, bool>
+{
+    if (PChar == nullptr || PThreat == nullptr)
+    {
+        return { false, false };
+    }
+    const auto* target = PThreat->GetBattleTarget();
+    if (target == nullptr)
+    {
+        return { false, false };
+    }
+    if (target == PChar)
+    {
+        return { true, false };
+    }
+    if (PThreat->PAI == nullptr || !PThreat->PAI->IsEngaged() || PChar->PParty == nullptr)
+    {
+        return { false, false };
+    }
+    const auto onParty = std::ranges::any_of(withTrusts(PChar), [&](const CBattleEntity* member) { return member == target; });
+    return { false, onParty };
+}
+
+} // namespace
+
+auto holdsTableFood(CCharEntity* PChar) -> bool
+{
+    if (!foodOn() || PChar == nullptr)
+    {
+        return false;
+    }
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    if (bag == nullptr)
+    {
+        return false;
+    }
+    const auto rows = food::foodsFor(food::roleOf(static_cast<uint8>(PChar->GetMJob())));
+    for (const auto& row : rows)
+    {
+        if (bag->SearchItem(row.id) != ERROR_SLOTID)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void noteFoodBought(const uint16 qty)
+{
+    if (!foodOn() || qty == 0)
+    {
+        return;
+    }
+    foodCensus().count.bought += qty;
+}
+
+void noteFoodSkipped()
+{
+    if (!foodOn())
+    {
+        return;
+    }
+    ++foodCensus().count.skipped;
+}
+
+void noteFoodGrant()
+{
+    if (!foodOn())
+    {
+        return;
+    }
+    ++foodCensus().count.grants;
+}
+
+void noteFoodCensus(const timer::time_point tick)
+{
+    if (!foodOn())
+    {
+        return;
+    }
+    auto& census = foodCensus();
+    if (census.next == timer::time_point{})
+    {
+        census.next = tick + std::chrono::hours(1);
+        return;
+    }
+    if (tick < census.next)
+    {
+        return;
+    }
+    census.next = tick + std::chrono::hours(1);
+    ShowInfoFmt("{}", food::censusLine(census.count));
+    census.count = {};
+}
+
+auto eatBeforeFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool partyFight, const bool huntPull, CBattleEntity* PThreat, const timer::time_point tick) -> bool
+{
+    if (!foodOn() || PChar == nullptr || PChar->PAI == nullptr)
+    {
+        return false;
+    }
+    if (PChar->isDead() || !PChar->PAI->CanChangeState())
+    {
+        return false;
+    }
+    const auto hasFood = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Food);
+    auto       teleporting = PChar->requestedZoneChange;
+    if (PChar->requestedWarp != WarpRequest::None)
+    {
+        teleporting = true;
+    }
+    if (PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Teleport))
+    {
+        teleporting = true;
+    }
+    const auto zoning   = charZoning(PChar);
+    const auto engaged  = PChar->PAI->IsEngaged();
+    const auto cutscene = PChar->isInEvent();
+    const auto healing  = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
+    const auto threat   = mobThreat(PChar, PThreat);
+    food::EatFacts facts;
+    facts.enabled      = true;
+    facts.hasFood      = hasFood;
+    facts.engaged      = engaged;
+    facts.cutscene     = cutscene;
+    facts.zoning       = zoning;
+    facts.teleporting  = teleporting;
+    facts.holdsFood    = true;
+    facts.throttleOpen = !throttleClosed(bot, kFoodKey, PChar->id, tick);
+    facts.canAct       = canAct(PChar);
+    facts.partyFight   = partyFight;
+    facts.huntPull     = huntPull;
+    facts.mobOnSelf    = threat.first;
+    facts.mobOnParty   = threat.second;
+    facts.resting      = bot.fightRest;
+    facts.healing      = healing;
+    // canAct and the throttle are settled before the bag is scanned.
+    if (!food::shouldEat(facts))
+    {
+        return false;
+    }
+    const auto level = static_cast<uint8>(PChar->GetMLevel());
+    const auto rows  = foodRowsOf(PChar);
+    auto*      bag   = PChar->getStorage(xi::Container::Inventory);
+    const auto item  = food::pickEat(rows, level, [&](const uint16 id) -> bool { return bag != nullptr && bag->SearchItem(id) != ERROR_SLOTID; });
+    facts.holdsFood  = item != 0;
+    if (!food::shouldEat(facts))
+    {
+        return false;
+    }
+    if (!throttle(bot, kFoodKey, PChar->id, food::kEatGap, tick))
+    {
+        return false;
+    }
+    // A step still on the path interrupts the item use.
+    if (PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+    const bool started = useItem(bot, packets, item, PChar) && PChar->PAI != nullptr && PChar->PAI->IsCurrentState<CItemState>();
+    const bool landed  = started && PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Food);
+    const auto tried   = food::eatTry(started, landed);
+    if (tried.fed)
+    {
+        noteFoodFed();
+    }
+    // A refusal keeps the stamp. The pull or the engage still runs.
+    if (!tried.blockFight)
+    {
+        return false;
+    }
+    if (!tried.fed)
+    {
+        armFoodFed(PChar->id, tick);
+    }
+    return true;
+}
+
 // Once per five minutes, and only while this bot is idle. One trip at a time, so a missing piece never stalls it.
 auto considerWants(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
@@ -22457,7 +22759,10 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     notePathCensus(tick);
     noteGapCensus(tick);
     noteLoopCensus(tick);
+    noteFoodCensus(tick);
     auto* PChar = bot.entity();
+    noteFoodLanded(PChar, tick);
+    considerFoodGrant(bot, PChar, tick);
     // Above every early return. One time compare per tick; the quest logs are read at most once a minute.
     noteQuestProgress(bot, PChar, tick);
     // A path step last tick can leave a NaN or a huge y. Fix it before a homepoint or a zone-out saves chars.
@@ -25440,6 +25745,19 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     // A real player's party sets playerFollowParty, which clears ownMove, and think then only follows.
     // The bot they named as puller still runs the pull loop. Everyone else keeps following.
+    // Standing at camp while the puller is still waiting. A fight target only appears once a mob is
+    // already on the party, and the eat refuses then, so this is the window before the pull.
+    if (foodOn() && PTarget == nullptr && !bot.citizen && !bot.shop && PChar->PParty != nullptr && !pullerOut(PChar))
+    {
+        if (const auto camp = campSpot(PChar); camp.has_value() && distance(PChar->loc.p, *camp) <= partyready::kKneelSpread)
+        {
+            if (eatBeforeFight(bot, packets, PChar, true, false, nullptr, tick))
+            {
+                return;
+            }
+        }
+    }
+
     const bool orderedPull = PChar->PAI != nullptr && !PChar->isDead() && PChar->PParty != nullptr && pullerOf(PChar) == PChar->id;
     // company.player is an alliance with a real player. That used to skip the pull loop along with ownMove.
     // The named puller still pulls. A bot with no pull order keeps the old gate.
@@ -25599,6 +25917,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         noteSoloFight(bot, PChar, PTarget, tick);
         notePartyFight(bot, PChar, PTarget, tick);
 
+        bool hunt = false;
+        if (PChar->PParty == nullptr && (bot.activity == Activity::Solo || bot.activity == Activity::Farm || bot.focusTarget == PTarget->id))
+        {
+            hunt = true;
+        }
+
         if (fleeOvermatch(bot, packets, PChar, PTarget, tick))
         {
             return;
@@ -25615,6 +25939,12 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             noteStand(bot, PChar, "fight");
             setResting(bot, packets, false);
+        }
+
+        // After the flee and the sit. A mob already on the bot or the party is not "before" the fight.
+        if (eatBeforeFight(bot, packets, PChar, PChar->PParty != nullptr, hunt, PTarget, tick))
+        {
+            return;
         }
 
         // Camped: a monster still on its way in is waited for, not met. The tank opens on it from here.

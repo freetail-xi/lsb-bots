@@ -2776,7 +2776,7 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
             if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isBusy() && PItem->getCharPrice() == 0 &&
-                                                         !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) &&
+                                                         !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) && !foodKept(PChar, PItem) &&
                                                          !keepsGatherTool(PChar, PItem) &&
                                                          !tradeKept(PItem->getID()) && !(bstCook(bot) && ownsCraftMaterial(bot, PItem->getID())) && !keptScroll(PChar, PItem) &&
                                                          !bazaarProtects(bot, PChar, PItem) &&
