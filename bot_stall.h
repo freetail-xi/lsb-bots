@@ -20,6 +20,13 @@ inline auto partyWalkLabel(const std::string_view what) -> bool
     return what == "pfollow" || what == "follow" || what == "recruit" || what == "camp" || what == "party" || what == "starter";
 }
 
+// An instant party hop ends these walks. "follow" is the name a cross-zone follow uses when
+// MOVE_PARTY is off; leaving that walk running keeps the bot on the old route after the hop.
+inline auto dropsPartyRoute(const std::string_view what) -> bool
+{
+    return partyWalkLabel(what);
+}
+
 // MOVE_FALLBACK_SECONDS 0 arms nothing. Every party label arms while it is on: a bot standing on the
 // snapped zone-line stand keeps the clock. (A leftover battle target is cleared, not clocked: pauseStep.)
 inline auto stallArms(const std::string_view label, const std::uint32_t fallbackSeconds) -> bool

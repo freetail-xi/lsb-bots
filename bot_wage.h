@@ -472,4 +472,134 @@ inline auto shopLogChoice(const ShopLogFacts& facts) -> ShopLogChoice
     return out;
 }
 
+// Minutes to wait after a GIL_WAGE sell ends having earned nothing. 0: no wait (not a wage sell,
+// the fund is already met, or something sold). A trip that walked waits 5; one that never started
+// waits 1. Same as a dry early buy. The buy path reads earlyBuyAt, so this clock does not hold a
+// later buy once the purse can pay.
+struct WageSellFail
+{
+    bool          wage{};
+    bool          selling{};
+    bool          started{};
+    std::uint32_t earned{};
+    bool          fundMet{};
+};
+
+inline auto wageFailedSellWaitMin(const WageSellFail& facts) -> std::uint32_t
+{
+    if (!facts.wage || !facts.selling || facts.fundMet || facts.earned != 0)
+    {
+        return 0;
+    }
+    return facts.started ? 5u : 1u;
+}
+
+// A failed GIL_WAGE sell waits on its own clock. shopSellAfter stays the "not worth it" wait
+// and keeps its scan stamp. A not-worth scan and a worth scan do not change the wage hold.
+// shopSellScan is cleared only when shopSellAfter actually moves. Minutes are time left.
+// 0 means unset or already past.
+struct WageHoldClocks
+{
+    std::uint32_t sellAfterMin{};
+    bool          scanSet{};
+    std::uint32_t holdMin{};
+};
+
+// releaseShop arms wageSellHoldUntil from this. It does not move shopSellAfter, so it does
+// not clear the scan stamp. A 30 minute wait can still end when a later scan says worth it.
+struct ReleaseHoldPlan
+{
+    std::uint32_t holdMin{};
+    bool          clearScan{};
+};
+
+inline auto releaseHoldPlan(const WageSellFail& facts) -> ReleaseHoldPlan
+{
+    ReleaseHoldPlan out;
+    out.holdMin   = wageFailedSellWaitMin(facts);
+    out.clearScan = false;
+    return out;
+}
+
+// Every sell path waits while the hold runs. A purchase is not a sell.
+inline auto wageHoldBlocksSell(const bool holdActive, const bool purchase) -> bool
+{
+    return holdActive && !purchase;
+}
+
+// abandonStuck's 3 minutes. True only when that is later than the clock already set.
+// The scan stamp clears only together with that move. The wage hold is not this clock.
+struct AbandonPlan
+{
+    bool moveSellAfter{};
+    bool clearScan{};
+};
+
+inline auto abandonPlan(const bool sellAfterBeforeProposed) -> AbandonPlan
+{
+    AbandonPlan out;
+    out.moveSellAfter = sellAfterBeforeProposed;
+    out.clearScan     = sellAfterBeforeProposed;
+    return out;
+}
+
+enum class WageHoldEvent
+{
+    DryRelease,
+    NotWorth,
+    Worth,
+    Abandon,
+};
+
+struct WageHoldEventFacts
+{
+    WageSellFail  fail{};
+    std::uint32_t proposeMin{};
+};
+
+inline auto applyWageHoldEvent(WageHoldClocks clocks, const WageHoldEvent event, const WageHoldEventFacts& facts) -> WageHoldClocks
+{
+    if (event == WageHoldEvent::DryRelease)
+    {
+        const auto plan = releaseHoldPlan(facts.fail);
+        if (plan.holdMin > clocks.holdMin)
+        {
+            clocks.holdMin = plan.holdMin;
+        }
+        if (plan.clearScan)
+        {
+            clocks.scanSet = false;
+        }
+        return clocks;
+    }
+    if (event == WageHoldEvent::NotWorth)
+    {
+        if (clocks.sellAfterMin < facts.proposeMin)
+        {
+            clocks.sellAfterMin = facts.proposeMin;
+        }
+        clocks.scanSet = true;
+        return clocks;
+    }
+    if (event == WageHoldEvent::Worth)
+    {
+        clocks.sellAfterMin = 0;
+        clocks.scanSet      = false;
+        return clocks;
+    }
+    if (event == WageHoldEvent::Abandon)
+    {
+        const auto plan = abandonPlan(clocks.sellAfterMin < facts.proposeMin);
+        if (plan.moveSellAfter)
+        {
+            clocks.sellAfterMin = facts.proposeMin;
+        }
+        if (plan.clearScan)
+        {
+            clocks.scanSet = false;
+        }
+    }
+    return clocks;
+}
+
 } // namespace bots
