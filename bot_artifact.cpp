@@ -754,7 +754,7 @@ auto afFactIndex(const ms::Fact* fact) -> uint16
     return 0xFFFF;
 }
 
-auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
 {
     if (PChar == nullptr)
     {
@@ -814,6 +814,14 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         }
         return false;
     }
+    // A camp leader holds an artifact trip the same way as a job or a limit break. onMission, later this tick,
+    // drops it and logs the hold. A fight, a cutscene, or a zone change already under way keeps the trip.
+    // afGrouped is not campLeaderHold: that party is on the artifact step together.
+    if (campLeaderHold && PChar->PBattlefield == nullptr && !PChar->isInEvent() && PChar->status != xi::Status::Disappear &&
+        !PChar->requestedZoneChange)
+    {
+        return false;
+    }
     if (PChar->isInEvent())
     {
         return bot.mission && bot.mission->af;
@@ -864,12 +872,15 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     {
         return false;
     }
-    const auto status  = charutils::getQuestStatus(PChar, meta->log, meta->quest);
-    const bool inParty = PChar->PParty != nullptr && PChar->PParty->members.size() >= 2;
-    if (!inParty)
+    const auto status      = charutils::getQuestStatus(PChar, meta->log, meta->quest);
+    const bool listedParty = PChar->PParty != nullptr && PChar->PParty->members.size() >= 2;
+    // PopMember takes a zoning mate off the vector. They are still on this party id, so the group mark stays.
+    const bool mateAway    = !listedParty && partyMateAccounted(PChar, tick);
+    if (!listedParty && !mateAway)
     {
         bot.afGrouped = false;
     }
+    const bool inParty = listedParty;
     // One quest-party read. A camp party (not this quest) pauses. A quest party that broke leaves.
     const bool sameQuest = inParty && questParty(PChar, meta->log, meta->quest);
     if (status == 2)

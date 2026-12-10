@@ -24489,11 +24489,19 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // The subjob quest uses the same runner. It goes first. Job GB's planner calls subjobQuestStep
     // for goal step 2; this is that hook, and it also runs while the switch is on without the planner.
     // A job unlock is next, and a job trip is not a nation mission.
-    if (ownMove && subjobQuestStep(bot, packets, PChar, hourglassReal, tick))
+    // The quest mark is settled before the hold, so a stale mark cannot exempt this tick. The hold is
+    // computed once and passed into every runner.
+    settleQuestGroup(bot, PChar, tick);
+    const auto campHold = leaderHoldView(bot, PChar, hourglassReal, tick);
+    if (!campHold.hold)
+    {
+        clearLeaderDropLog(bot.charId);
+    }
+    if (ownMove && subjobQuestStep(bot, packets, PChar, hourglassReal, tick, campHold.hold))
     {
         return;
     }
-    if (ownMove && moveServicesOn() && onChocoboLicence(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && moveServicesOn() && onChocoboLicence(bot, packets, PChar, hourglassReal, tick, campHold.hold))
     {
         return;
     }
@@ -24501,13 +24509,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         return;
     }
-    if (ownMove && (playerJobsOn() || jobUnlocksExOn()) && goalUnlockRuns(bot) && onJobUnlock(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && (playerJobsOn() || jobUnlocksExOn()) && goalUnlockRuns(bot) && onJobUnlock(bot, packets, PChar, hourglassReal, tick, campHold.hold))
     {
         return;
     }
     // Artifact quests. The switch off drops a leftover trip and changes nothing else.
     // A walk owns the tick. A fight returns false so combat later in think still runs.
-    if (ownMove && onArtifact(bot, packets, PChar, hourglassReal, tick))
+    // A camp hold returns false here so onMission, later this tick, can set the artifact trip aside.
+    if (ownMove && onArtifact(bot, packets, PChar, hourglassReal, tick, campHold.hold))
     {
         return;
     }
@@ -24516,7 +24525,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A steered bot only walks the break that is the current goal, and levels the other card job while it is blocked.
     if (ownMove && limitBreaksOn())
     {
-        if (onLimitBreak(bot, packets, PChar, hourglassReal, tick))
+        if (onLimitBreak(bot, packets, PChar, hourglassReal, tick, campHold.hold))
         {
             return;
         }
@@ -24557,17 +24566,23 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     // A steered bot whose appetite gate is closed used to skip onMission entirely, so a nation
     // trip already in bot.mission was never dropped and pursueGoalJob would not change jobs.
-    // An in-flight trip is cleared here. The gate still refuses to start a new one.
-    if (!holdMission && ownMove && bot.bagSeek == 0 && !(bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af)))
+    // An in-flight trip is cleared here. The gate still refuses to start a new one, and onMission
+    // checks it again before a quest group or a new nation trip.
+    // A job, subjob, limit break, or artifact trip used to skip onMission, so a camp leader never reached the hold
+    // and missionHolds froze the head-out. A camp leader (campHold, computed once above) is sent through onMission,
+    // which sets the trip aside. Anyone else with one of those trips still skips it.
+    const bool nationRuns = goalMissionRuns(bot);
+    const bool typedTrip  = bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af);
+    if (!holdMission && ownMove && bot.bagSeek == 0 && !(typedTrip && !campHold.hold))
     {
-        if (!goalMissionRuns(bot))
+        if (!campHold.hold && !nationRuns)
         {
             if (bot.mission)
             {
                 dropMissionTrip(bot);
             }
         }
-        else if (onMission(bot, packets, PChar, hourglassReal, tick))
+        else if (onMission(bot, packets, PChar, hourglassReal, tick, nationRuns, campHold))
         {
             return;
         }
