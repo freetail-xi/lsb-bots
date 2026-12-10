@@ -35,6 +35,11 @@ int main()
     check(!partyWalkLabel("") && !partyWalkLabel("shop") && !partyWalkLabel("PFOLLOW"), "empty, a shop, and the wrong case do not");
     check(!partyWalkLabel("camp ") && !partyWalkLabel("follow2") && !partyWalkLabel("partyfollow"), "a longer label is not one of these");
 
+    // An instant hop ends the same set, including a "follow" walk started while MOVE_PARTY was off.
+    check(dropsPartyRoute("follow") && dropsPartyRoute("pfollow") && dropsPartyRoute("starter"), "a follow walk is dropped with the other party routes");
+    check(dropsPartyRoute("camp") && dropsPartyRoute("party") && dropsPartyRoute("recruit"), "camp, the meet, and a recruit yank are dropped");
+    check(!dropsPartyRoute("shop") && !dropsPartyRoute("mission") && !dropsPartyRoute(""), "a shop, a mission, and no walk are left in place");
+
     // MOVE_FALLBACK_SECONDS 0 arms nothing. A party label arms while the fallback is on.
     check(!stallArms("camp", 0) && !stallArms("follow", 0), "a fallback of 0 arms nothing");
     check(stallArms("camp", 1) && !stallArms("shop", 60), "a party label arms, a shop label does not");

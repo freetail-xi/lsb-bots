@@ -2400,9 +2400,10 @@ auto partyWalkOk(const CCharEntity* PChar, const xi::ZoneId from, const xi::Zone
 }
 
 // The instant move replaces a party walk. A mission, hourglass, or bag trip is left in place.
+// "follow" is in that set (dropsPartyRoute): MOVE_MISSIONS starts it when MOVE_PARTY is off.
 void dropPartyRoute(const uint32 id)
 {
-    if (routeNamed(id, "pfollow") || routeNamed(id, "camp") || routeNamed(id, "party") || routeNamed(id, "recruit") || routeNamed(id, "starter"))
+    if (routeDropsParty(id))
     {
         endRoute(id);
     }
@@ -2600,7 +2601,8 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
     }
 
     // In the leader's zone the Arrived path never runs, so the finished walk would stay and the next trip would fail.
-    if (routeNamed(PChar->id, "pfollow"))
+    // "follow" is the same walk with MOVE_PARTY off. Leaving it running keeps the old route after the leader returns.
+    if (routeNamed(PChar->id, "pfollow") || routeNamed(PChar->id, "follow"))
     {
         const auto have = routeGoal(PChar->id);
         if (PLeader->getZone() == PChar->getZone() || (have && *have == PChar->getZone()))
@@ -2688,6 +2690,9 @@ void follow(CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point ti
         }
         else
         {
+            // Same continent, no ship pass. The hop does not end a "follow" walk on its own.
+            // The leader is in another zone, so the same-zone end above does not cover this.
+            dropPartyRoute(PChar->id);
             travel(PChar, PLeader->getZone(), PLeader->loc.p, "follow");
             return;
         }
@@ -18648,7 +18653,19 @@ void abandonStuck(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     if (bot.shop)
     {
         releaseShop(bot, "stuck");
-        bot.shopSellAfter = tick + std::chrono::minutes(3);
+        // 3 minutes only when that is later than the clock already set. A 5 minute wage hold
+        // lives on wageSellHoldUntil and is not written here. A longer "not worth it" wait stays,
+        // and its scan stamp stays with it.
+        const auto until = tick + std::chrono::minutes(3);
+        const auto plan  = abandonPlan(bot.shopSellAfter < until);
+        if (plan.moveSellAfter)
+        {
+            bot.shopSellAfter = until;
+        }
+        if (plan.clearScan)
+        {
+            bot.shopSellScan = {};
+        }
     }
     if (bot.preySpot)
     {
@@ -20862,6 +20879,9 @@ void walkTowardReal(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     }
     else
     {
+        // MOVE_PARTY's walk is off, no ship is missing, and missions are off. A "follow" walk
+        // started while missions were on would otherwise keep stepping after this hop.
+        dropPartyRoute(PChar->id);
         if (!usableSpot(at) || travel(PChar, dest, at, "follow") != TravelResult::Moved)
         {
             followMiss();

@@ -3062,6 +3062,7 @@ struct Bot
     timer::time_point           wageUntil{};     // that answer, cached so the shop table is not walked every tick. Cleared when the earmark is
     timer::time_point           wageReadyUntil{}; // a full bag already passed wageSellReady. The vendor walk waits out one stagger
     timer::time_point           wageAttemptAt{};  // when that ready answer asked the wage to start. One window, then one window of the ordinary sell, then it resets
+    timer::time_point           wageSellHoldUntil{}; // a GIL_WAGE sell that earned nothing. Sells wait. A buy does not. A not-worth or worth scan does not clear it
     std::optional<BazaarTrip>   bazaar;          // a Jeuno sit, or a town-life sit; empty when not on one
     bool                        townBazaar{};    // this sit is a town-life mood, not the Jeuno trip
     bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list
@@ -4067,6 +4068,7 @@ auto routeDeckWait(uint32 charId) -> bool; // on a ferry, airship, or pirate dec
 auto routeClosedHeld(uint32 charId, timer::time_point tick) -> bool; // the 60s stand after a failed closed trip is still running
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
 auto routeNamed(uint32 charId, std::string_view what) -> bool; // that walk's caller name, when one is in progress
+auto routeDropsParty(uint32 charId) -> bool;                   // that walk is a party route an instant hop should end (dropsPartyRoute)
 auto routeSearching(uint32 charId) -> bool;                     // a route search is still running for that walk
 auto routeMeetServed(uint32 charId) -> bool;                    // that search has had a plan slot at least once
 // S415 R5: the minute's route-plan share (bot_route.cpp). plannerWaited: route searches refused a plan slot (one per

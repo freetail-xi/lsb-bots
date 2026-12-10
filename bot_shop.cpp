@@ -1637,6 +1637,31 @@ void releaseShop(Bot& bot, const char* why)
     {
         waitEarly(bot, timer::now(), started ? std::chrono::minutes(5) : std::chrono::minutes(1));
     }
+    // A GIL_WAGE sell that earned nothing would start again on the next stagger. The wait is
+    // wageSellHoldUntil. shopSellAfter stays the "not worth it" clock. This does not move it,
+    // so the scan stamp stays and a later worth scan can still clear that wait.
+    if (bot.shop)
+    {
+        WageSellFail fail;
+        fail.wage    = bot.shop->wage;
+        fail.selling = bot.shop->selling;
+        fail.started = started;
+        fail.earned  = bot.shop->earned;
+        fail.fundMet = fundMet;
+        const auto plan = releaseHoldPlan(fail);
+        if (plan.holdMin > 0)
+        {
+            const auto until = timer::now() + std::chrono::minutes(plan.holdMin);
+            if (bot.wageSellHoldUntil < until)
+            {
+                bot.wageSellHoldUntil = until;
+            }
+        }
+        if (plan.clearScan)
+        {
+            bot.shopSellScan = {};
+        }
+    }
     bot.shop = std::nullopt;
     if (fundMet)
     {
@@ -3629,7 +3654,17 @@ auto surplusValue(const Bot& bot, CCharEntity* PChar) -> uint32
 // Sell loot and crystals until the purse can pay `need`, even when the bag is not full.
 auto fundCoreSell(Bot& bot, CCharEntity* PChar, const uint32 need, const uint16 item, const bool here, const timer::time_point tick) -> bool
 {
-    if (PChar == nullptr || need == 0 || sellableSlots(bot, PChar) < 1)
+    if (PChar == nullptr || need == 0)
+    {
+        return false;
+    }
+    // shopSmallPurse sells through here. A purchase does not. The hold blocks the sell only,
+    // and the bag is not scanned while it runs.
+    if (wageHoldBlocksSell(tick < bot.wageSellHoldUntil, false))
+    {
+        return false;
+    }
+    if (sellableSlots(bot, PChar) < 1)
     {
         return false;
     }
@@ -3712,6 +3747,10 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     {
         return false;
     }
+    // A failed wage sell. fundCoreSell also refuses. Skipping the sell here, and not arming
+    // earlyBuyAt for that skip, leaves a purchase free to start on this tick or the next.
+    const bool sellHeld = wageHoldBlocksSell(tick < bot.wageSellHoldUntil, false);
+    bool       skippedSell = false;
     clearStaleCoreFund(bot, PChar, tick);
     // A party stays in the town it is idle in. Walking it to another zone would leave the party.
     const bool here = PChar->PParty != nullptr;
@@ -3782,7 +3821,12 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         }
         // Gil from a crystal or a drop, then the buy. One stack is enough to start when GIL_WAGE is off.
         // On, the pile has to be a share of the price before the walk. The trip stops once it covers the scroll.
-        if (core.price > 0 && fundCoreSell(bot, PChar, core.price, core.item, here, tick))
+        // sellHeld: do not start that sell, and do not treat the skip as a failed buy.
+        if (core.price > 0 && sellHeld)
+        {
+            skippedSell = true;
+        }
+        else if (core.price > 0 && fundCoreSell(bot, PChar, core.price, core.item, here, tick))
         {
             if (PSpell != nullptr)
             {
@@ -3839,14 +3883,20 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     if (bot.coreFundItem != 0)
     {
-        waitEarly(bot, tick, std::chrono::minutes(1));
+        if (!skippedSell)
+        {
+            waitEarly(bot, tick, std::chrono::minutes(1));
+        }
         return false;
     }
 
     // The scroll is still owed. Armour would spend the gil the fund sell is waiting on.
     if (oweCore && holdsMainWeapon(PChar))
     {
-        waitEarly(bot, tick, std::chrono::minutes(1));
+        if (!skippedSell)
+        {
+            waitEarly(bot, tick, std::chrono::minutes(1));
+        }
         return false;
     }
 
@@ -3887,7 +3937,11 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     if (item == 0 && gilWageOn() && poor && !focus && !oweCore)
     {
         const auto gap = unpaidBronze(PChar, here);
-        if (gap.item != 0 && fundCoreSell(bot, PChar, gap.price, gap.item, here, tick))
+        if (gap.item != 0 && sellHeld)
+        {
+            skippedSell = true;
+        }
+        else if (gap.item != 0 && fundCoreSell(bot, PChar, gap.price, gap.item, here, tick))
         {
             stretchForeignTrip(bot, PChar, tick);
             return true;
@@ -3895,7 +3949,10 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     if (item == 0)
     {
-        waitEarly(bot, tick, std::chrono::minutes(1));
+        if (!skippedSell)
+        {
+            waitEarly(bot, tick, std::chrono::minutes(1));
+        }
         return false;
     }
 
@@ -4079,6 +4136,11 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
             waitEarly(bot, tick, std::chrono::minutes(1));
             return false;
         }
+    }
+    else if (wageHoldBlocksSell(tick < bot.wageSellHoldUntil, false))
+    {
+        // The sell waits. Do not arm earlyBuyAt, or the scroll buy waits with it.
+        return false;
     }
     else if (!fundCoreSell(bot, PChar, core.price, core.item, false, tick))
     {
@@ -5222,9 +5284,16 @@ auto shopWageIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
-    // A failed wage trip waits like any other: a failed early buy (earlyBuyAt, releaseShop) or a stuck or
-    // refused sell (shopSellAfter, abandonStuck). Without this the same trip restarts at the next 30 s slot.
-    if (bot.wageAfford ? tick < bot.earlyBuyAt : tick < bot.shopSellAfter)
+    // A failed early buy waits on earlyBuyAt. A refused or "not worth it" sell waits on shopSellAfter.
+    // A dry wage sell waits on wageSellHoldUntil. The buy branch does not read that hold.
+    if (bot.wageAfford)
+    {
+        if (tick < bot.earlyBuyAt)
+        {
+            return false;
+        }
+    }
+    else if (wageHoldBlocksSell(tick < bot.wageSellHoldUntil, false) || tick < bot.shopSellAfter)
     {
         return false;
     }
@@ -5412,6 +5481,12 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
+    // The wage hold is its own clock. Do not scan the bag, and do not fall through to an ordinary
+    // sell. The fingerprint shortcut above still covers an unchanged "not worth it" bag.
+    if (wageHoldBlocksSell(tick < bot.wageSellHoldUntil, false))
+    {
+        return false;
+    }
     const auto freeing = sellableSlots(bot, PChar);
     if (freeing < 0)
     {
@@ -5429,6 +5504,7 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         bot.shopSellScan = tick;
         return false;
     }
+    // The ordinary backoff ends. wageSellHoldUntil is a different clock; a scan does not clear it.
     bot.shopSellAfter = {};
     bot.shopSellScan  = {};
 

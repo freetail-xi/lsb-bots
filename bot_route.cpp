@@ -8844,6 +8844,12 @@ auto routeNamed(const uint32 charId, const std::string_view what) -> bool
     return it != gWalks.end() && it->second.tripWhat == what;
 }
 
+auto routeDropsParty(const uint32 charId) -> bool
+{
+    const auto it = gWalks.find(charId);
+    return it != gWalks.end() && dropsPartyRoute(it->second.tripWhat);
+}
+
 auto partyRouteOn(const CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (PChar == nullptr)
