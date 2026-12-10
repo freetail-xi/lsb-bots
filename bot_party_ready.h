@@ -628,6 +628,162 @@ inline auto partyTripDrops(const TripFacts& f, const bool hasTrip, const bool in
     return hasTrip && !inFight && partyTripHeld(f);
 }
 
+// A leader of a forming or formed camp party holds a personal mission trip the way a member does, and resumes it
+// when the party is over. A cohort, quest-group, or battlefield party that is on that mission together does not.
+// memberJoined: someone has already joined, counting a member still in the party on another map or in transit.
+// The party ending is memberJoined false (nobody else is left). campParty: a non-farm recruit row, a head-out,
+// a walk back, or a camp pull.
+struct LeaderMissionFacts
+{
+    bool leads{};
+    bool memberJoined{};
+    bool campParty{};
+    bool realPlayer{};
+    bool remoteUnseen{};
+    bool cohortMission{};      // an endgame cohort (Keystone, Yamato, Famiglia) on a mission together
+    bool questMission{};       // a quest-group or artifact party on this step together
+    bool battlefieldMission{}; // shared circle, a limit-break party fight, or already on the trip's mob
+};
+
+inline auto leaderHoldsMissionTrip(const LeaderMissionFacts& f) -> bool
+{
+    if (!f.leads || !f.memberJoined || !f.campParty || f.realPlayer || f.remoteUnseen)
+    {
+        return false;
+    }
+    if (f.cohortMission || f.questMission || f.battlefieldMission)
+    {
+        return false;
+    }
+    return true;
+}
+
+// What the caller observed. decideLeaderHold turns it into the hold. A mate on another map or crossing a zone
+// line counts in accounted, not only in listed: PopMember takes them off the member vector while the party row stays.
+struct LeaderHoldWorld
+{
+    bool partyLocal{};
+    bool party{};
+    bool leads{};     // this bot leads right now. A handover is just the next tick's answer.
+    int  listed{};    // PParty->members
+    int  accounted{}; // listed, plus members still in this party on another map or in transit
+    bool realPlayer{};
+    bool remoteUnseen{};
+
+    bool recruit{};       // a non-farm recruit row
+    bool recruitOnTrip{}; // that row was opened while a trip was set
+    bool cohortLeader{};  // the row's leader is an endgame cohort, not Vanadiel's Harem
+    bool cohortParty{};   // that leader's party is its cohort, counting a mate in transit
+    bool walking{};
+    bool heading{};
+    bool campPull{};
+    bool campInZone{}; // the camp pull is in this zone (the log line)
+
+    bool questTogether{};   // afGrouped, or a questGrouped mark that is still this party and this fact
+    bool sharedCircle{};    // the party is walking or standing at this trip's circle together
+    bool limitPartyFight{}; // a limit-break party fight the members follow
+    bool engagedMob{};      // engaged with, or targeting, the trip's mob
+
+    bool leaderHasTrip{};  // member path: the bot leader has a trip
+    bool leaderAtCircle{}; // member path: that leader is at its circle
+};
+
+struct LeaderHoldView
+{
+    bool        hold{};
+    bool        leads{};
+    bool        memberJoined{};
+    bool        campParty{};
+    bool        cohortMission{};
+    bool        questMission{};
+    bool        battlefieldMission{};
+    bool        memberHeld{}; // a member of this camp party holds its own trip
+    const char* reason{};
+};
+
+inline auto decideLeaderHold(const LeaderHoldWorld& w) -> LeaderHoldView
+{
+    LeaderHoldView v;
+    v.leads            = w.partyLocal && w.party && w.leads;
+    v.memberJoined     = w.party && w.accounted >= 2;
+    const bool cohortRow = w.recruit && w.recruitOnTrip && w.cohortLeader && w.cohortParty;
+    const bool forming   = w.recruit && !cohortRow;
+    v.campParty          = forming || w.walking || w.heading || w.campPull;
+    v.cohortMission      = w.cohortLeader && w.cohortParty;
+    v.questMission       = w.questTogether;
+    v.battlefieldMission = w.sharedCircle || w.limitPartyFight || w.engagedMob;
+
+    LeaderMissionFacts facts;
+    facts.leads              = v.leads;
+    facts.memberJoined       = v.memberJoined;
+    facts.campParty          = v.campParty;
+    facts.realPlayer         = w.realPlayer;
+    facts.remoteUnseen       = w.remoteUnseen;
+    facts.cohortMission      = v.cohortMission;
+    facts.questMission       = v.questMission;
+    facts.battlefieldMission = v.battlefieldMission;
+    v.hold                   = leaderHoldsMissionTrip(facts);
+
+    if (!w.leads && w.partyLocal && w.party && v.campParty && !w.realPlayer && !w.remoteUnseen && !w.leaderHasTrip && !w.leaderAtCircle)
+    {
+        v.memberHeld = true;
+    }
+    if (v.hold || v.memberHeld)
+    {
+        v.reason = w.walking ? "walking back to camp"
+                   : w.heading ? "heading out to camp"
+                   : w.campPull ? (w.campInZone ? "party camped" : "party camped elsewhere (walking to it)")
+                   : w.leads    ? "leading a party that is forming"
+                                : "party forming";
+    }
+    return v;
+}
+
+// The quest-group mark is live only while this bot is still in that party on that fact. A mate crossing a zone
+// line does not end the party. Missions or pool errands off, a typed trip, a different party, or the step moving
+// on, does. selfZoning keeps the mark: this bot's own PopMember clears the party pointer for the crossing.
+struct QuestMarkFacts
+{
+    bool   marked{};
+    std::uint32_t markParty{};
+    std::uint32_t partyId{};
+    bool   inParty{};
+    bool   partyTogether{}; // two or more, counting a mate on another map or in transit
+    bool   handoverSame{};  // the party id changed; the id stored on the mark is still in this party
+    bool   selfZoning{};
+    bool   missionsOn{};
+    bool   poolErrands{};
+    bool   questGroups{};
+    bool   typedTrip{};
+    bool   tripSet{};
+    bool   factMatches{};
+};
+
+inline auto questMarkLive(const QuestMarkFacts& m) -> bool
+{
+    if (!m.marked || !m.missionsOn || !m.poolErrands || !m.questGroups || m.typedTrip)
+    {
+        return false;
+    }
+    if (m.selfZoning)
+    {
+        return true;
+    }
+    if (!m.inParty || !m.partyTogether || m.markParty == 0)
+    {
+        return false;
+    }
+    if (m.markParty != m.partyId && !m.handoverSame)
+    {
+        return false;
+    }
+    if (!m.tripSet && !m.factMatches)
+    {
+        return false;
+    }
+    return true;
+}
+
 // S415 R26: leaderAtCircle (bot_mission.cpp). Standing in the circle's zone is not enough (a camp in that zone): the
 // leader is inside a battlefield there, or within kAtCircleRange of the circle's door.
 inline constexpr float kAtCircleRange = 25.0f;

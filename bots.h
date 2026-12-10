@@ -13,6 +13,7 @@
 #include "bot_join_words.h"
 #include "bot_party_local.h"
 #include "bot_party_comp.h"
+#include "bot_party_ready.h"
 
 #include "common/cbasetypes.h"
 #include "common/database.h"
@@ -2898,6 +2899,9 @@ struct Bot
     timer::time_point           afDeathUntil{};  // quest death guard for afDeathJob. A gate opening does not clear it
     uint8                       afDeathJob{};    // the job that guard belongs to. 0: none
     bool                        afGrouped{};     // this bot took a group artifact step in a quest party. A broken party then leaves
+    bool                        questGrouped{};  // this party took a gated nation step together. Stays set across a pause
+    uint16                      questGroupFact{ 0xFFFF }; // that step. Cleared when the party or the fact no longer matches
+    uint32                      questGroupParty{}; // party id the mark was taken in. A lead handover updates it; another party clears it
     uint8                       afGateNeed{};    // artifact QUEST_GROUPS gate. Separate from gateNeed, so a nation walk is not held
     uint16                      afGateFact{ 0xFFFF };
     timer::time_point           afGateSince{};
@@ -3922,20 +3926,33 @@ auto seekPlayerItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint16 
 auto itemHasPlayerSource(CCharEntity* PChar, uint16 itemId) -> bool;
 
 // bot_mission.cpp. True while the trip owns this tick. missionFinish claims a mission cutscene before finishEvent.
-auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+// nationRuns: the appetite gate (goalMissionRuns). A camp hold still drops a personal trip; it does not start one.
+// hold: this tick's leader-hold decision, computed once in think.
+auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool nationRuns,
+               const partyready::LeaderHoldView& hold) -> bool;
+// A leader of a forming or formed camp party holds a personal trip (leaderHoldsMissionTrip). realParty: a real player
+// is in the party. A cohort, quest-group, or shared battlefield party on that mission together does not hold.
+auto leaderCampHolds(const Bot& bot, const CCharEntity* PChar, bool realParty, timer::time_point tick) -> bool;
+auto leaderHoldView(const Bot& bot, CCharEntity* PChar, bool realParty, timer::time_point tick) -> partyready::LeaderHoldView;
+// Drop a questGrouped mark whose party or fact no longer matches, before the hold is computed.
+void settleQuestGroup(Bot& bot, CCharEntity* PChar, timer::time_point tick);
+// Another member is still on this party: listed here, or still on the party id while they zone.
+auto partyMateAccounted(const CCharEntity* PChar, timer::time_point tick) -> bool;
+// The typed-trip drop line is once per bot per hold. Cleared when the hold is off.
+void clearLeaderDropLog(uint32 charId);
 void dropMissionTrip(Bot& bot);   // a real player's party: end the nation or job trip and its walk
 void noteErrandDeath(Bot& bot, CCharEntity* PChar, timer::time_point tick); // S415 R52 (5): homepointing on an errand trip
 auto errandDeathZone(uint32 charId, xi::ZoneId zone, timer::time_point tick) -> bool; // S415 R52: 2+ errand deaths there in the last hour: no warp into it
 void dropHourglassErrand(Bot& bot); // same, for the vial or the hourglass purchase
 void dropBagErrand(Bot& bot);     // same, for the Gobbiebag walk
-auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
 namespace ms
 {
 struct Fact;
 }
 // AF_QUESTS. Messenger from Beyond, Ghosts of the Past, Sin Hunting, and the AF2 four
 // (Painful Memory, Dark Legacy, The Tenshodo Showdown, The Doorman). False drops a leftover trip.
-auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
 auto afFactIndex(const ms::Fact* fact) -> uint16;
 // The other NM of a two-NM artifact fight (Gavotvut / Barakbok). 0 when this mob is not one of those.
 auto afAlly(uint32 npc) -> uint32;
@@ -3945,14 +3962,14 @@ void noteAfFightGate(Bot& bot, CCharEntity* PChar, uint16 fact, int nmLevel, tim
 void artifactGroupTick(Bot& bot, CCharEntity* PChar, timer::time_point tick);
 auto walkMissionFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, const ms::Fact& fact) -> bool;
 // Chocobo's Wounds, once, when a route wanted a rental and this bot is level 20 or more. The quest script grants the licence.
-auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
 // Supply run for an outpost a route wanted and this nation owns. The overseer script sets the teleport bit.
 auto onOutpostSupply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 // The Old Lady or Elder Memories. True while the walk owns this tick. Job GB's planner calls this for goal step 2
 // from the start of think (bot_ai.cpp, the same arguments as onJobUnlock) and returns when this returns true.
 // think already calls it while SUBJOB_QUEST is on, so the quest runs without the planner.
-auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
-auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
+auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
 // Once a minute per bot: log a quest or mission step, a finish, or a rank change. The hourly census is in here too.
 void noteQuestProgress(Bot& bot, CCharEntity* PChar, timer::time_point tick);
 // Grok merge fix round (Claude #9): logout drops the bot's quest snapshot and last goal label; the next login re-baselines.
