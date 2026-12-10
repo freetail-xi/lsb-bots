@@ -2020,6 +2020,9 @@ inline auto questGroupsOn() -> bool
 {
     return freshStartOn() || settingOr<bool>("bots.QUEST_GROUPS", false);
 }
+struct Bot;
+// True when questGroupTick would send at least one invite now. loadFoot false does not load a cold foot cache.
+auto questGroupWouldInvite(const Bot& bot, const CCharEntity* PChar, timer::time_point tick, bool loadFoot) -> bool;
 // Owner rule (Dec 8) UNBLOCK_GRANTS (default false; FRESH_START forces it on): a stuck errand may be warped or granted
 // what unblocks it, logged "bots: <name> warped to <zone> (unblock: <why>)" / "bots: <name> granted <thing> (unblock: <why>)".
 // S415 R52: an errand road over the cap travels; a farm step gated too hard solo for 2 h gets its item.
@@ -5399,6 +5402,8 @@ void reopenMissionAfterGrant(Bot& bot, timer::time_point tick);
 // The existing camp choice, the head-out walk, and a gather trip. A reason is why it was refused.
 // Why think would refuse this accept. Null when the invite may be taken.
 auto pilotInviteBlock(const Bot& bot, CCharEntity* PChar, timer::time_point tick) -> const char*;
+// Why this bot cannot leave for a camp. Null when a hunt can start. The reason is a fixed literal.
+auto pilotMoveBlock(const Bot& bot, const CCharEntity* PChar) -> const char*;
 auto pilotCamp(Bot& bot, CCharEntity* PChar, timer::time_point tick, uint8 asked) -> const char*;
 // Keep a pilot walk or solo activity running until the lease ends.
 void pilotStretch(Bot& bot, CCharEntity* PChar, timer::time_point until);

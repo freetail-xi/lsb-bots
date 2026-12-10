@@ -3521,6 +3521,148 @@ auto gateClocks() -> std::map<uint32, GateClock>&
     return rows;
 }
 
+// A cold cache stays cold when loadFoot is false. The shard offer runs on the map tick and must not load zone lines.
+auto footPair(const xi::ZoneId from, const xi::ZoneId to, const bool loadFoot) -> bool
+{
+    if (from == to)
+    {
+        return true;
+    }
+    if (!loadFoot && !footReachCached(from))
+    {
+        return false;
+    }
+    return onFootWithinCap(from, to);
+}
+
+// Expired rows do not count. The tick erases them; a read from the shard leaves them in the map.
+// A clock from an older gate (since does not match) is not this gate's reinvite list. The tick resets that clock
+// before it searches; the shard can look first, and must not treat the old rows as held.
+auto inviteHeld(const uint32 selfId, const uint32 otherId, const timer::time_point tick, const timer::time_point gateSince) -> bool
+{
+    const auto& clocks = gateClocks();
+    const auto row = clocks.find(selfId);
+    if (row == clocks.end() || row->second.since != gateSince)
+    {
+        return false;
+    }
+    const auto it = row->second.invited.find(otherId);
+    if (it == row->second.invited.end())
+    {
+        return false;
+    }
+    return tick - it->second < std::chrono::milliseconds(questgroup::kReinviteMs);
+}
+
+enum class GateStop : uint8
+{
+    None,
+    Artifact,
+    Expired,
+    Moved,
+};
+
+// The exits questGroupTick and the shard share. readStep false does not read the mission log, so a throttled tick stays cheap.
+auto questGateStop(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick, const bool readStep) -> GateStop
+{
+    if (afq::isAfGate(bot.gateFact))
+    {
+        return GateStop::Artifact;
+    }
+    const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.gateSince).count();
+    if (since >= questgroup::kGateMs)
+    {
+        return GateStop::Expired;
+    }
+    if (!readStep)
+    {
+        return GateStop::None;
+    }
+    if (PChar == nullptr)
+    {
+        return GateStop::Moved;
+    }
+    const auto* step = nextFact(const_cast<CCharEntity*>(PChar), bot.gateNation);
+    if (step == nullptr || factIndex(step) != bot.gateFact)
+    {
+        return GateStop::Moved;
+    }
+    return GateStop::None;
+}
+
+// The same free rows questGroupTick searches. The walk is judged from the higher id's zone to the lower id's, so both
+// bots of a pair agree on whether the other is free.
+auto groupSearchRows(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick, const bool loadFoot) -> std::vector<questgroup::GateRow>
+{
+    std::vector<questgroup::GateRow> rows;
+    auto* online = tickBots();
+    if (online == nullptr || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return rows;
+    }
+    const auto here = PChar->getZone();
+    for (const auto& other : *online)
+    {
+        if (other.gateNeed == 0 || other.gateFact != bot.gateFact || other.gateNation != bot.gateNation || other.haremBot || !poolErrandBot(other))
+        {
+            continue;
+        }
+        auto* ch = other.entity();
+        if (ch == nullptr || ch->loc.zone == nullptr)
+        {
+            continue;
+        }
+        auto walkable = ch->getZone() == here;
+        if (!walkable && other.charId > bot.charId)
+        {
+            walkable = footPair(ch->getZone(), here, loadFoot);
+        }
+        else if (!walkable)
+        {
+            walkable = footPair(here, ch->getZone(), loadFoot);
+        }
+        questgroup::GateRow row;
+        row.id     = other.charId;
+        row.nation = other.gateNation;
+        row.fact   = other.gateFact;
+        row.level  = static_cast<int>(ch->GetMLevel());
+        const auto held = other.charId != bot.charId && inviteHeld(bot.charId, other.charId, tick, bot.gateSince);
+        row.free        = ch->PParty == nullptr && ch->InvitePending.entity.UniqueNo == 0 && !other.withPlayer && !charZoning(ch) && !cohortErrand(other) &&
+                   !other.mission && walkable && !held;
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+auto groupWouldInviteNow(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick, const bool loadFoot) -> bool
+{
+    if (bot.gateNeed == 0 || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (!questGroupsOn() || !poolErrandBot(bot) || bot.haremBot)
+    {
+        return false;
+    }
+    if (questGateStop(bot, PChar, tick, true) != GateStop::None)
+    {
+        return false;
+    }
+    auto* online = tickBots();
+    if (online == nullptr || bot.withPlayer || PChar->InvitePending.entity.UniqueNo != 0 || charZoning(PChar) || cohortErrand(bot) || !bot.invites.empty())
+    {
+        return false;
+    }
+    const int level = static_cast<int>(PChar->GetMLevel());
+    if (!questgroup::gateHolds(PChar->PParty != nullptr, level, static_cast<int>(bot.gateNeed)))
+    {
+        return false;
+    }
+    const auto kind = static_cast<questgroup::GateKind>(bot.gateKind);
+    const questgroup::GateRow self{ bot.charId, bot.gateNation, bot.gateFact, level, true };
+    return !questgroup::pickGroup(self, groupSearchRows(bot, PChar, tick, loadFoot), kind, static_cast<int>(bot.gateNeed), questgroup::kGroupCap).empty();
+}
+
 // True: the gated step is held this check (missionNext set). Runs only for a bot with no trip.
 auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
@@ -3535,8 +3677,9 @@ auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         gateClocks().erase(bot.charId);
         return false;
     }
-    // An artifact gate lives on afGate*, not here. A leftover fact in this slot is dropped. The nation walk is not held.
-    if (afq::isAfGate(bot.gateFact))
+    // An artifact fact is dropped before the throttle. Expiry and a moved step wait for the run, so a throttled tick
+    // does not read the mission log.
+    if (questGateStop(bot, PChar, tick, false) == GateStop::Artifact)
     {
         clearQuestGate(bot);
         gateClocks().erase(bot.charId);
@@ -3554,14 +3697,14 @@ auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         return false;
     }
     clock.nextRun = tick + std::chrono::milliseconds(questgroup::kGateTickMs);
-    const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.gateSince).count();
-    const auto* step = nextFact(PChar, bot.gateNation);
-    if (since >= questgroup::kGateMs || step == nullptr || factIndex(step) != bot.gateFact)
+    if (questGateStop(bot, PChar, tick, true) != GateStop::None)
     {
         clearQuestGate(bot); // the step moved on, or the gate is old: the next try re-arms it if still too hard
         gateClocks().erase(bot.charId);
         return false;
     }
+    const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.gateSince).count();
+    const auto* step = nextFact(PChar, bot.gateNation);
     const int  level = static_cast<int>(PChar->GetMLevel());
     const auto kind  = static_cast<questgroup::GateKind>(bot.gateKind);
     if (PChar->PParty != nullptr)
@@ -3703,32 +3846,7 @@ auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         return true;
     }
     std::erase_if(clock.invited, [&](const auto& row) { return tick - row.second >= std::chrono::milliseconds(questgroup::kReinviteMs); });
-    const auto here = PChar->getZone();
-    std::vector<questgroup::GateRow> rows;
-    for (auto& other : *online)
-    {
-        if (other.gateNeed == 0 || other.gateFact != bot.gateFact || other.gateNation != bot.gateNation || other.haremBot || !poolErrandBot(other))
-        {
-            continue;
-        }
-        auto* ch = other.entity();
-        if (ch == nullptr || ch->loc.zone == nullptr)
-        {
-            continue;
-        }
-        questgroup::GateRow row;
-        row.id     = other.charId;
-        row.nation = other.gateNation;
-        row.fact   = other.gateFact;
-        row.level  = static_cast<int>(ch->GetMLevel());
-        // S415 R52c (review 14): the walk is always judged from the higher id's zone to the lower id's (the invitee walks to
-        // the inviter), so both bots of a pair agree on whether the other is free: no two bots both think they are lowest.
-        const bool walkable = ch->getZone() == here ||
-                              (other.charId > bot.charId ? onFootWithinCap(ch->getZone(), here) : onFootWithinCap(here, ch->getZone()));
-        row.free   = ch->PParty == nullptr && ch->InvitePending.entity.UniqueNo == 0 && !other.withPlayer && !charZoning(ch) && !cohortErrand(other) &&
-                   !other.mission && walkable && (other.charId == bot.charId || !clock.invited.contains(other.charId));
-        rows.push_back(row);
-    }
+    const auto rows = groupSearchRows(bot, PChar, tick, true);
     questgroup::GateRow self{ bot.charId, bot.gateNation, bot.gateFact, level, true };
     const auto ids = questgroup::pickGroup(self, rows, kind, bot.gateNeed, questgroup::kGroupCap);
     if (ids.empty())
@@ -9970,6 +10088,11 @@ auto limitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
 }
 
 } // namespace
+
+auto questGroupWouldInvite(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick, const bool loadFoot) -> bool
+{
+    return groupWouldInviteNow(bot, PChar, tick, loadFoot);
+}
 
 void reopenMissionAfterGrant(Bot& bot, const timer::time_point tick)
 {

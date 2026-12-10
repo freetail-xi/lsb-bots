@@ -1102,7 +1102,10 @@ struct ToolFacts
     int        levelCap{ 99 };
     int        skipMinutes{ -1 };
     bool       grantsOn{};
-    bool       grantAllowed{}; // the existing grant path would give this
+    bool       grantWordOk{};  // what names an item, not a key or a warp
+    bool       grantStepOk{};  // this step is short an item the grant path can give
+    bool       grantAllowed{}; // this what is one of those items
+    bool       askOffered{ true }; // false: ask_player_help was not on this think's list, so it does not block
 };
 
 struct ToolResult
@@ -1121,8 +1124,8 @@ inline auto checkTool(const ToolFacts& facts) -> ToolResult
     {
         return { false, "no reason" };
     }
-    // A monster is asked of a real player before any other plan, when one can still be asked.
-    const bool mustAsk = facts.monster && !facts.alreadyAsked && facts.hasPlayer && facts.ask == AskVerdict::Ok;
+    // A monster is asked of a real player before any other plan, when that tool was on the list.
+    const bool mustAsk = facts.askOffered && facts.monster && !facts.alreadyAsked && facts.hasPlayer && facts.ask == AskVerdict::Ok;
     if (mustAsk && facts.tool != RescueTool::AskPlayer)
     {
         return { false, "ask a player first" };
@@ -1168,6 +1171,11 @@ inline auto checkTool(const ToolFacts& facts) -> ToolResult
             }
             if (facts.untilLevel <= facts.botLevel)
             {
+                // A higher until still works while the bot is under the cap. Only the cap itself is permanent.
+                if (facts.botLevel < facts.levelCap)
+                {
+                    return { false, "bad level" };
+                }
                 return { false, "already that level" };
             }
             return { true, nullptr };
@@ -1182,9 +1190,14 @@ inline auto checkTool(const ToolFacts& facts) -> ToolResult
             {
                 return { false, "UNBLOCK_GRANTS is off" };
             }
-            if (!facts.grantAllowed)
+            // An empty step removes the tool, including a bad word. A wrong word on a real shortfall can be retried.
+            if (!facts.grantStepOk)
             {
                 return { false, "not a grant this step allows" };
+            }
+            if (!facts.grantWordOk || !facts.grantAllowed)
+            {
+                return { false, "bad grant" };
             }
             return { true, nullptr };
         case RescueTool::Done:
@@ -1192,6 +1205,411 @@ inline auto checkTool(const ToolFacts& facts) -> ToolResult
         default:
             return { false, "not allowed" };
     }
+}
+
+// A quest-death-guard line ("died N times"). Other monster blocks ("too hard") are not this.
+inline auto deathGuardText(const std::string_view text) -> bool
+{
+    std::string lower;
+    lower.reserve(text.size());
+    for (const unsigned char c : text)
+    {
+        lower.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return lower.find("death guard") != std::string::npos;
+}
+
+inline auto toolName(const RescueTool tool) -> std::string_view
+{
+    switch (tool)
+    {
+        case RescueTool::AskPlayer:
+            return "ask_player_help";
+        case RescueTool::GroupBots:
+            return "group_with_bots";
+        case RescueTool::LevelFirst:
+            return "level_first";
+        case RescueTool::Skip:
+            return "skip_step_for_now";
+        case RescueTool::Grant:
+            return "request_grant";
+        case RescueTool::Done:
+            return "done";
+        default:
+            return "reply";
+    }
+}
+
+// jsonl tools entry. Ran: "level_first:ok" or "skip_step_for_now:fallback".
+// Refused: "ask_player_help:refused:no player". A fallback that did not start: "level_first:fallback-refused:no camp".
+inline auto toolTried(const std::string_view name, const std::string_view result, const std::string_view detail) -> std::string
+{
+    std::string out;
+    out.reserve(name.size() + result.size() + detail.size() + 2);
+    out.append(name);
+    out.push_back(':');
+    out.append(result);
+    if (!detail.empty())
+    {
+        out.push_back(':');
+        out.append(detail);
+    }
+    return out;
+}
+
+// What this think can see. The model is offered only the tools these facts leave standing.
+struct OfferFacts
+{
+    bool deathGuard{};
+    bool monster{};
+    bool alreadyAsked{};
+    int  players{};  // real players online in the zone or the level band
+    int  askable{};  // of those, not throttled and not declined today
+    int  throttled{};
+    int  declined{};
+    bool grantsOn{};
+    bool grantStepOk{}; // the step is short a farm drop the grant path can give
+    bool questGroups{};
+    bool hasGate{};
+    bool inBand{};  // this bot is within the gate's level slack
+    bool freeBot{}; // pickGroup would invite at least one other bot
+    bool groupOk{}; // switch, gate, slack, and a real invite
+    bool skipOk{ true };
+    int         botLevel{};
+    int         levelCap{ 99 }; // lower of the server cap and genkai (0 counts as 50)
+    int         gateNeed{};
+    const char* moveBlock{}; // pilotMoveBlock; null when the bot can leave for a camp
+};
+
+// Null when ask_player_help can be called. Otherwise the state-message reason.
+inline auto playerAskWhy(const OfferFacts& facts) -> const char*
+{
+    if (facts.askable > 0)
+    {
+        return nullptr;
+    }
+    if (facts.players <= 0)
+    {
+        return "no player";
+    }
+    if (facts.declined > 0 && facts.throttled <= 0)
+    {
+        return "declined today";
+    }
+    if (facts.throttled > 0 && facts.declined <= 0)
+    {
+        return "asked lately";
+    }
+    return "no player can be asked";
+}
+
+inline auto levelWorkable(int botLevel, int levelCap, int gateNeed) -> bool;
+
+// Null when the tool may be listed. A listed tool is one this attach can run.
+inline auto dropWhy(const RescueTool tool, const OfferFacts& facts) -> const char*
+{
+    if (tool == RescueTool::AskPlayer)
+    {
+        return playerAskWhy(facts);
+    }
+    if (tool == RescueTool::Grant)
+    {
+        if (!facts.grantsOn)
+        {
+            return "UNBLOCK_GRANTS is off";
+        }
+        if (!facts.grantStepOk)
+        {
+            return "not a grant this step allows";
+        }
+    }
+    if (tool == RescueTool::LevelFirst)
+    {
+        if (facts.moveBlock != nullptr)
+        {
+            return facts.moveBlock;
+        }
+        if (!levelWorkable(facts.botLevel, facts.levelCap, facts.gateNeed))
+        {
+            return "already that level";
+        }
+    }
+    if (tool == RescueTool::GroupBots && !facts.groupOk)
+    {
+        if (!facts.questGroups)
+        {
+            return "QUEST_GROUPS is off";
+        }
+        if (!facts.hasGate)
+        {
+            return "no quest gate";
+        }
+        if (!facts.inBand)
+        {
+            return "level range";
+        }
+        return "no free bot";
+    }
+    return nullptr;
+}
+
+// Ask leads only when a monster blocks the step and a player can actually be asked.
+inline auto askLeads(const OfferFacts& facts) -> bool
+{
+    return facts.monster && !facts.alreadyAsked && facts.askable > 0;
+}
+
+// Death guard: level_first, then group_with_bots. Otherwise the original tool order.
+inline auto baseOrder(const OfferFacts& facts) -> std::vector<RescueTool>
+{
+    if (facts.deathGuard)
+    {
+        if (askLeads(facts))
+        {
+            return { RescueTool::AskPlayer, RescueTool::LevelFirst, RescueTool::GroupBots, RescueTool::Skip, RescueTool::Grant, RescueTool::Done };
+        }
+        return { RescueTool::LevelFirst, RescueTool::GroupBots, RescueTool::AskPlayer, RescueTool::Skip, RescueTool::Grant, RescueTool::Done };
+    }
+    if (askLeads(facts))
+    {
+        return { RescueTool::AskPlayer, RescueTool::GroupBots, RescueTool::LevelFirst, RescueTool::Skip, RescueTool::Grant, RescueTool::Done };
+    }
+    return { RescueTool::GroupBots, RescueTool::LevelFirst, RescueTool::Skip, RescueTool::Grant, RescueTool::Done, RescueTool::AskPlayer };
+}
+
+inline auto offerTools(const OfferFacts& facts, const std::vector<RescueTool>& removed) -> std::vector<RescueTool>
+{
+    std::vector<RescueTool> offered;
+    for (const auto tool : baseOrder(facts))
+    {
+        if (dropWhy(tool, facts) != nullptr)
+        {
+            continue;
+        }
+        if (std::ranges::find(removed, tool) != removed.end())
+        {
+            continue;
+        }
+        offered.push_back(tool);
+    }
+    return offered;
+}
+
+// done alone does not keep the attach. Empty, or only done, is nothing the shard can still do.
+inline auto nothingUseful(const std::vector<RescueTool>& offered) -> bool
+{
+    for (const auto tool : offered)
+    {
+        if (tool != RescueTool::Done)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Nothing useful left, or the refusal cap. Either one ends the attach.
+inline auto leaveAfterRefusal(const std::vector<RescueTool>& offered, const int refusals) -> bool
+{
+    return nothingUseful(offered) || refusals >= kRefusalCap;
+}
+
+// True when this attach cannot run the tool again. A situation that can change is rechecked next think:
+// no player, declined today, level range, no free bot, no quest gate, a bad argument, an ordering refusal, a missing camp.
+inline auto refusalRemoves(const std::string_view why) -> bool
+{
+    return why == "QUEST_GROUPS is off" || why == "UNBLOCK_GRANTS is off" || why == "not a grant this step allows" ||
+           why == "already that level" || why == "not allowed";
+}
+
+inline auto suggestionLine(const std::vector<RescueTool>& offered) -> std::string
+{
+    std::string out = "Suggest:";
+    for (const auto tool : offered)
+    {
+        out.push_back(' ');
+        out.append(toolName(tool));
+    }
+    out.push_back('.');
+    return out;
+}
+
+inline auto unavailableLine(const OfferFacts& facts) -> std::string
+{
+    std::string out;
+    const RescueTool watched[] = { RescueTool::AskPlayer, RescueTool::GroupBots, RescueTool::LevelFirst, RescueTool::Grant };
+    for (const auto tool : watched)
+    {
+        const char* why = dropWhy(tool, facts);
+        if (why == nullptr)
+        {
+            continue;
+        }
+        if (!out.empty())
+        {
+            out.push_back(' ');
+        }
+        out.append(toolName(tool));
+        out += " (";
+        out.append(why);
+        out += ").";
+    }
+    if (out.empty())
+    {
+        return {};
+    }
+    return std::string("Unavailable: ") + out;
+}
+
+// The level the bot can actually gain. The server stops a level-up at genkai, whatever LIMIT_BREAKS says.
+// A genkai of 0 is 50. Never above the server cap.
+inline auto reachableCap(const int serverCap, const int genkai) -> int
+{
+    auto own = genkai;
+    if (own <= 0)
+    {
+        own = 50;
+    }
+    if (own < serverCap)
+    {
+        return own;
+    }
+    return serverCap;
+}
+
+inline constexpr int kFallbackSkipMinutes = 60;
+inline constexpr int kFallbackLevelSteps  = 5;
+inline constexpr int kBlankCap            = 2; // two unusable replies, then the rule code picks
+
+inline auto blankDue(const int blanks) -> bool
+{
+    return blanks >= kBlankCap;
+}
+
+// until for a rule-code level_first. The gate's need when it is above the bot, else a few levels up, never over the cap.
+inline auto fallbackUntil(const int botLevel, const int levelCap, const int gateNeed) -> int
+{
+    auto until = botLevel + kFallbackLevelSteps;
+    if (gateNeed > botLevel)
+    {
+        until = gateNeed;
+    }
+    if (until > levelCap)
+    {
+        until = levelCap;
+    }
+    if (until < 1)
+    {
+        return 0;
+    }
+    return until;
+}
+
+inline auto levelWorkable(const int botLevel, const int levelCap, const int gateNeed) -> bool
+{
+    const auto until = fallbackUntil(botLevel, levelCap, gateNeed);
+    return until > botLevel && until <= levelCap;
+}
+
+// Death guard tries level_first, then a party, then a skip. Anything else tries the skip first.
+inline auto fallbackOrder(const bool deathGuard) -> std::vector<RescueTool>
+{
+    if (deathGuard)
+    {
+        return { RescueTool::LevelFirst, RescueTool::GroupBots, RescueTool::Skip };
+    }
+    return { RescueTool::Skip, RescueTool::LevelFirst, RescueTool::GroupBots };
+}
+
+inline auto fallbackWorkable(const RescueTool tool, const OfferFacts& facts, const std::vector<RescueTool>& removed) -> bool
+{
+    if (std::ranges::find(removed, tool) != removed.end())
+    {
+        return false;
+    }
+    if (dropWhy(tool, facts) != nullptr)
+    {
+        return false;
+    }
+    if (tool == RescueTool::LevelFirst)
+    {
+        return levelWorkable(facts.botLevel, facts.levelCap, facts.gateNeed);
+    }
+    if (tool == RescueTool::GroupBots)
+    {
+        return facts.groupOk;
+    }
+    if (tool == RescueTool::Skip)
+    {
+        return facts.skipOk;
+    }
+    return false;
+}
+
+// None when nothing the rule code can run is left. removed includes tools already tried and refused this attach.
+inline auto pickFallback(const OfferFacts& facts, const std::vector<RescueTool>& removed) -> RescueTool
+{
+    for (const auto tool : fallbackOrder(facts.deathGuard))
+    {
+        if (fallbackWorkable(tool, facts, removed))
+        {
+            return tool;
+        }
+    }
+    return RescueTool::None;
+}
+
+// Every fallback this call would try, in order. A tool that fails is appended to the skip list and the next one runs.
+inline auto fallbackChain(const OfferFacts& facts, const std::vector<RescueTool>& skip) -> std::vector<RescueTool>
+{
+    std::vector<RescueTool> chain;
+    auto tried = skip;
+    for (const auto tool : fallbackOrder(facts.deathGuard))
+    {
+        if (!fallbackWorkable(tool, facts, tried))
+        {
+            continue;
+        }
+        chain.push_back(tool);
+        tried.push_back(tool);
+    }
+    return chain;
+}
+
+inline auto toolSchema(const RescueTool tool) -> std::string_view
+{
+    switch (tool)
+    {
+        case RescueTool::AskPlayer:
+            return R"({"type":"function","function":{"name":"ask_player_help","description":"Ask one nearby real player for help with this step.","parameters":{"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}}})";
+        case RescueTool::GroupBots:
+            return R"({"type":"function","function":{"name":"group_with_bots","description":"Ask other bots near this level to party for this step, through the quest group.","parameters":{"type":"object","properties":{"role_needed":{"type":"string"},"reason":{"type":"string"}},"required":["role_needed","reason"]}}})";
+        case RescueTool::LevelFirst:
+            return R"({"type":"function","function":{"name":"level_first","description":"Level at a camp until the until level, then retry the step.","parameters":{"type":"object","properties":{"until":{"type":"integer"},"reason":{"type":"string"}},"required":["until","reason"]}}})";
+        case RescueTool::Skip:
+            return R"({"type":"function","function":{"name":"skip_step_for_now","description":"Park this step for minutes and do the next goal on the card.","parameters":{"type":"object","properties":{"minutes":{"type":"integer"},"reason":{"type":"string"}},"required":["minutes","reason"]}}})";
+        case RescueTool::Grant:
+            return R"({"type":"function","function":{"name":"request_grant","description":"Last resort. Grant a farm drop this step is already short.","parameters":{"type":"object","properties":{"what":{"type":"string"},"why":{"type":"string"},"reason":{"type":"string"}},"required":["what","why","reason"]}}})";
+        case RescueTool::Done:
+            return R"({"type":"function","function":{"name":"done","description":"Leave. outcome is one short line.","parameters":{"type":"object","properties":{"outcome":{"type":"string"},"reason":{"type":"string"}},"required":["outcome"]}}})";
+        default:
+            return {};
+    }
+}
+
+inline auto toolsJson(const std::vector<RescueTool>& offered) -> std::string
+{
+    std::string out = "[";
+    for (std::size_t i = 0; i < offered.size(); ++i)
+    {
+        if (i != 0)
+        {
+            out.push_back(',');
+        }
+        out.append(toolSchema(offered[i]));
+    }
+    out.push_back(']');
+    return out;
 }
 
 // ---- outcome record ---------------------------------------------------------------------------------------------
