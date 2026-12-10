@@ -2979,6 +2979,7 @@ struct Bot
     uint8                       bstCharmHold{};  // wearOwned skips this many passes so a charm piece stays on for the attempt
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
     bool                        poolSpread{};    // this login already applied the pool errand start delay
+    bool                        cohortGrace{};   // this login already waited one party pass before a nation trip
     uint8                       poolMission{ 255 }; // last mission id this pool bot logged; 255 has not been logged
     uint8                       poolMissionNation{ 255 }; // nation that id belongs to. 0 San d'Oria, 1 Bastok, 2 Windurst
     uint8                       missionFails{};   // failures of missionFailFact: wait 5, 10, 20, then 40 minutes
@@ -3283,6 +3284,26 @@ inline auto poolStagger(Bot& bot, const timer::time_point tick) -> bool
     return true;
 }
 
+// formParties: one invite, or one new party. A cohort login waits this long before a nation trip.
+inline constexpr auto kGroupingInterval = std::chrono::seconds(4);
+
+// The first nation check this login waits one party pass. formParties runs before think on that
+// pass, so a session recruit row is open before the trip can be armed. Later checks use the normal gap.
+inline auto cohortLoginGrace(Bot& bot, const timer::time_point tick) -> bool
+{
+    if (!endgameBot(bot) || bot.cohortGrace)
+    {
+        return false;
+    }
+    bot.cohortGrace = true;
+    const auto until = tick + kGroupingInterval;
+    if (bot.missionNext < until)
+    {
+        bot.missionNext = until;
+    }
+    return true;
+}
+
 // Who may walk an expansion unlock. Endgame bots, and a pool bot while POOL_ERRANDS is on.
 // FRESH_START forces that switch.
 inline auto exJobGate(const Bot& bot) -> bool
@@ -3312,7 +3333,7 @@ struct PartyRecruit
     bool              atCamp{};
     bool              depart{}; // a player said to leave, or the average has outgrown the camp
     bool              farm{};   // an endgame farm party: formParties does not fill or disband it
-    bool              onTrip{}; // S415 R29: begun while the leader bot was on a mission trip (not a camp party's row)
+    bool              onTrip{}; // opened while a trip was set. The camp hold still applies. clearTripMarks clears it
     timer::time_point since{};
     timer::time_point nextInvite{};
     uint32            dryHolder{}; // leader id the party's bound-dry rows are stored under; 0 until one is noted
@@ -3972,9 +3993,9 @@ auto itemHasPlayerSource(CCharEntity* PChar, uint16 itemId) -> bool;
 // hold: this tick's leader-hold decision, computed once in think.
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool nationRuns,
                const partyready::LeaderHoldView& hold) -> bool;
-// A leader of a forming or formed camp party holds a personal trip (leaderHoldsMissionTrip). realParty: a real player
-// is in the party. A cohort, quest-group, or shared battlefield party on that mission together does not hold.
-auto leaderCampHolds(const Bot& bot, const CCharEntity* PChar, bool realParty, timer::time_point tick) -> bool;
+// A leader of a forming or formed camp party holds a personal trip. realParty: a real player is in the party.
+// A cohort endgame event, a quest group, or a shared battlefield does not hold. A cohort camp does.
+// A pool party keeps the pool rules in a battlefield. This is the only writer of the hold memory, once per tick.
 auto leaderHoldView(const Bot& bot, CCharEntity* PChar, bool realParty, timer::time_point tick) -> partyready::LeaderHoldView;
 // Drop a questGrouped mark whose party or fact no longer matches, before the hold is computed.
 void settleQuestGroup(Bot& bot, CCharEntity* PChar, timer::time_point tick);
@@ -3982,6 +4003,8 @@ void settleQuestGroup(Bot& bot, CCharEntity* PChar, timer::time_point tick);
 auto partyMateAccounted(const CCharEntity* PChar, timer::time_point tick) -> bool;
 // The typed-trip drop line is once per bot per hold. Cleared when the hold is off.
 void clearLeaderDropLog(uint32 charId);
+// A new login. The previous session's hold must not stick when think did not see the logout.
+void forgetLeaderHold(uint32 charId);
 void dropMissionTrip(Bot& bot);   // a real player's party: end the nation or job trip and its walk
 void noteErrandDeath(Bot& bot, CCharEntity* PChar, timer::time_point tick); // S415 R52 (5): homepointing on an errand trip
 auto errandDeathZone(uint32 charId, xi::ZoneId zone, timer::time_point tick) -> bool; // S415 R52: 2+ errand deaths there in the last hour: no warp into it
@@ -4096,7 +4119,7 @@ void disbandParty(Bot& bot, PacketSystem& packets); // leader breaks the party u
 auto partyHasRealPlayer(const CParty* PParty) -> bool;
 // Once per party: "bots: <leader>'s party keeps <player> (<why>)".
 void notePartyKeeps(CParty* PParty, const char* why);
-// A new login. An invite clock or a deferred lead handoff from the previous session does not carry over.
+// A new login. An invite clock, a deferred lead handoff, or a mission-trip hold from the previous session does not carry over.
 void forgetPartyHolds(uint32 charId);
 void sendAllianceInvite(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // 0x06E Kind Alliance, the same solicit as a party invite
 auto inspect(const Bot& bot) -> std::vector<std::string>;
@@ -4593,8 +4616,8 @@ auto pullZoneIs(const CCharEntity* PChar, xi::ZoneId zone) -> bool; // the party
 auto hasPull(const CCharEntity* PChar) -> bool;                // the party has a Pull, whether or not anyone is pulling
 auto pullMadeOnTrip(const CCharEntity* PChar) -> bool;         // S415 R29: that Pull was made by autoCamp while the leader bot was on a mission trip
 void clearPullTripMark(uint32 leaderId);                      // S415 R30: that leader's trip ended (the Pull is a camp now)
-// S415 R30 (5): a bot with no mission trip: its Pull's madeOnTrip and its recruit row's onTrip are cleared (they stood
-// for the trip that made them; kept, a later trip would skip the camp-party hold for a party that really camped).
+// S415 R30 (5): a bot with no mission trip clears its Pull's madeOnTrip and its recruit row's onTrip.
+// A cohort party between steps keeps the marks. onTrip does not change the camp hold.
 void clearTripMarks(uint32 leaderId);
 auto autoCamp(CCharEntity* PLeader, bool withPlayer) -> bool;
 // Split: a party just logged in from a handoff into a camp zone. Logs as members land.

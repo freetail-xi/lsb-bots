@@ -629,10 +629,12 @@ inline auto partyTripDrops(const TripFacts& f, const bool hasTrip, const bool in
 }
 
 // A leader of a forming or formed camp party holds a personal mission trip the way a member does, and resumes it
-// when the party is over. A cohort, quest-group, or battlefield party that is on that mission together does not.
+// when the party is over. A cohort endgame event, a quest group, or a shared battlefield does not: those parties
+// are on that step together. A Keystone, Yamato, or Famiglia camp (a recruit row or a camp, including a row opened
+// while a nation trip was already set) is a camp party.
 // memberJoined: someone has already joined, counting a member still in the party on another map or in transit.
 // The party ending is memberJoined false (nobody else is left). campParty: a non-farm recruit row, a head-out,
-// a walk back, or a camp pull.
+// a walk back, or a camp pull, and not an endgame event.
 struct LeaderMissionFacts
 {
     bool leads{};
@@ -640,7 +642,7 @@ struct LeaderMissionFacts
     bool campParty{};
     bool realPlayer{};
     bool remoteUnseen{};
-    bool cohortMission{};      // an endgame cohort (Keystone, Yamato, Famiglia) on a mission together
+    bool cohortMission{};      // the cohort is on an endgame event together, not a camp
     bool questMission{};       // a quest-group or artifact party on this step together
     bool battlefieldMission{}; // shared circle, a limit-break party fight, or already on the trip's mob
 };
@@ -671,9 +673,10 @@ struct LeaderHoldWorld
     bool remoteUnseen{};
 
     bool recruit{};       // a non-farm recruit row
-    bool recruitOnTrip{}; // that row was opened while a trip was set
+    bool recruitOnTrip{}; // that row was opened while a trip was set (a camp row still; not an event)
     bool cohortLeader{};  // the row's leader is an endgame cohort, not Vanadiel's Harem
     bool cohortParty{};   // that leader's party is its cohort, counting a mate in transit
+    bool cohortEvent{};   // endgame farm, event zone, or battlefield: cohort business, not a camp
     bool walking{};
     bool heading{};
     bool campPull{};
@@ -686,6 +689,10 @@ struct LeaderHoldWorld
 
     bool leaderHasTrip{};  // member path: the bot leader has a trip
     bool leaderAtCircle{}; // member path: that leader is at its circle
+
+    bool wasHeld{};    // this bot's trip was already held
+    bool wasLeader{};  // the last real hold was this bot leading, not only a member
+    int  clearTicks{}; // off ticks already counted. One sticks; the next releases.
 };
 
 struct LeaderHoldView
@@ -698,18 +705,60 @@ struct LeaderHoldView
     bool        questMission{};
     bool        battlefieldMission{};
     bool        memberHeld{}; // a member of this camp party holds its own trip
+    bool        stuck{};      // held only so one empty observation does not resume the trip
     const char* reason{};
 };
+
+// A bot that was never held is not remembered. A real hold sets wasHeld. One off tick
+// sticks. The next off tick, or a real release, clears the row. wasLeader is only a
+// real leader hold, so a one-tick gap can keep that hold and a member tick does not.
+struct LeaderHoldMemory
+{
+    bool wasHeld{};
+    bool wasLeader{};
+    int  clearTicks{};
+};
+
+inline auto noteLeaderHold(LeaderHoldMemory mem, const LeaderHoldView& view) -> LeaderHoldMemory
+{
+    // Never held, the second off tick, or a real release. Counting those used to mark
+    // every bot held and insert a row on one tick and erase it on the next.
+    if (!view.stuck && !view.hold && !view.memberHeld)
+    {
+        return {};
+    }
+    if (view.stuck)
+    {
+        mem.wasHeld = true;
+        mem.clearTicks += 1;
+        return mem;
+    }
+    mem.wasHeld    = true;
+    mem.wasLeader  = view.leads && view.hold;
+    mem.clearTicks = 0;
+    return mem;
+}
+
+// Scheduled Sky, Sea, or Dynamis gathering walks home even while a camp hold is set.
+// onMission has already dropped the nation trip on this tick.
+inline auto eventGatherWalkHome(const bool campHeld) -> bool
+{
+    // The camp hold is not a reason to stay. Both values walk home.
+    (void)campHeld;
+    return true;
+}
 
 inline auto decideLeaderHold(const LeaderHoldWorld& w) -> LeaderHoldView
 {
     LeaderHoldView v;
-    v.leads            = w.partyLocal && w.party && w.leads;
-    v.memberJoined     = w.party && w.accounted >= 2;
-    const bool cohortRow = w.recruit && w.recruitOnTrip && w.cohortLeader && w.cohortParty;
-    const bool forming   = w.recruit && !cohortRow;
-    v.campParty          = forming || w.walking || w.heading || w.campPull;
-    v.cohortMission      = w.cohortLeader && w.cohortParty;
+    v.leads        = w.partyLocal && w.party && w.leads;
+    v.memberJoined = w.party && w.accounted >= 2;
+    // A recruit row opened while a nation trip was set is still a camp. onTrip does not make it cohort business.
+    // A battlefield or an event zone is cohort business only for a cohort leader. A pool party there is still a camp.
+    const bool campSignal     = w.recruit || w.walking || w.heading || w.campPull;
+    const bool cohortBusiness = w.cohortLeader && w.cohortEvent;
+    v.campParty          = campSignal && !cohortBusiness;
+    v.cohortMission      = cohortBusiness && w.cohortParty;
     v.questMission       = w.questTogether;
     v.battlefieldMission = w.sharedCircle || w.limitPartyFight || w.engagedMob;
 
@@ -728,13 +777,62 @@ inline auto decideLeaderHold(const LeaderHoldWorld& w) -> LeaderHoldView
     {
         v.memberHeld = true;
     }
+    // One empty observation does not resume a trip this hold already dropped. An event, a quest, a
+    // battlefield, a real player, or the leader's own trip does: that is the hold ending, not a blip.
+    const bool raw    = v.hold || v.memberHeld;
+    const bool exempt = !w.partyLocal || w.realPlayer || w.remoteUnseen || cohortBusiness || v.questMission ||
+                        v.battlefieldMission || w.leaderHasTrip || w.leaderAtCircle;
+    if (!raw && w.wasHeld && w.clearTicks < 1 && !exempt)
+    {
+        v.stuck = true;
+        // This bot was the leader: keep the leader hold. memberHeld alone lets a typed trip
+        // start, and a tick with no party would log "partied".
+        if (w.leads || w.wasLeader)
+        {
+            v.hold = true;
+            // Still in the party, but not leading this tick. onMission follows memberHeld
+            // unless this bot is GetLeader, so the leader hold alone would not block the trip.
+            if (!w.leads && w.party)
+            {
+                v.memberHeld = true;
+            }
+        }
+        else if (w.party)
+        {
+            v.memberHeld = true;
+        }
+    }
+    else if (v.memberHeld && w.wasLeader && w.clearTicks < 1 && !v.questMission && !v.battlefieldMission && !cohortBusiness)
+    {
+        // The lead moved for one tick. The camp party is still here.
+        v.hold = true;
+    }
     if (v.hold || v.memberHeld)
     {
-        v.reason = w.walking ? "walking back to camp"
-                   : w.heading ? "heading out to camp"
-                   : w.campPull ? (w.campInZone ? "party camped" : "party camped elsewhere (walking to it)")
-                   : w.leads    ? "leading a party that is forming"
-                                : "party forming";
+        if (w.walking)
+        {
+            v.reason = "walking back to camp";
+        }
+        else if (w.heading)
+        {
+            v.reason = "heading out to camp";
+        }
+        else if (w.campPull && w.campInZone)
+        {
+            v.reason = "party camped";
+        }
+        else if (w.campPull)
+        {
+            v.reason = "party camped elsewhere (walking to it)";
+        }
+        else if (w.leads)
+        {
+            v.reason = "leading a party that is forming";
+        }
+        else
+        {
+            v.reason = "party forming";
+        }
     }
     return v;
 }
