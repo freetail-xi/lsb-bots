@@ -1571,6 +1571,7 @@ class BotModule : public CPPModule
                           }
                           bots::crafterForget(bot);
                           bots::forgetQuestLog(bot.charId);
+                          bots::shardOnLogout(bot);
                           return true;
                       });
         onlineAtStale_ = true;
@@ -2746,6 +2747,7 @@ class BotModule : public CPPModule
                           }
                           bots::crafterForget(bot);
                           bots::forgetQuestLog(bot.charId);
+                          bots::shardOnLogout(bot);
                           return true;
                       });
         onlineAtStale_ = true;
@@ -2782,6 +2784,7 @@ class BotModule : public CPPModule
                           }
                           bots::crafterForget(bot);
                           bots::forgetQuestLog(bot.charId);
+                          bots::shardOnLogout(bot);
                           return true;
                       });
         onlineAtStale_ = true;
@@ -5437,6 +5440,8 @@ class BotModule : public CPPModule
         applyRecruit(bot, keep.keep, keep.partyId, true);
 
         bots::noteLastSeen(bot);
+        // The character is still here. A shard on it has to leave before the entity is dropped.
+        bots::shardOnLogout(bot);
         // Destroy first, while the session still names this map, so the destructor's party reload lands here.
         // Then retarget the row. A delete would cascade accounts_parties before the other map can reload it.
         bot.session->PChar.reset();
@@ -5755,6 +5760,7 @@ class BotModule : public CPPModule
         bots::dropOuting(bot.charId);
         bots::clearHopDeny(bot.charId);
         bots::pilotOnLogout(bot.charId);
+        bots::shardOnLogout(bot);
         bots::crafterForget(bot); // Grok merge fix round (Claude #7): a no-op when logout() already did it
         bots::forgetQuestLog(bot.charId); // Grok merge fix round (Claude #9): the next login is a fresh baseline
         if (bot.citizen)

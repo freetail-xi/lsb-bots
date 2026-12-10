@@ -462,7 +462,15 @@ xi.settings.bots =
     ORB_PILOTS             = '', -- Comma-separated bot names, for example Kagkor. Anyone not listed is unchanged
     ORB_PILOT_SECONDS      = 60, -- How often an idle piloted bot asks, in seconds. 0 means 60. A running lease is not polled. An event asks sooner
     ORB_PILOT_MODEL        = '', -- Model name on the chat router. '' uses LLM_MODEL
-    ORB_PILOT_MAX_PER_HOUR = 90, -- Pilot requests per bot in an hour. 0 means 90
+    ORB_PILOT_MAX_PER_HOUR = 90, -- Pilot requests per bot in an hour. 0 means 90. A rescue shard uses this same per-bot cap
+
+    -- A shard is an LLM brain on one bot for a while. The rule code still moves and fights.
+    -- Off: nothing here runs, and ORB_PILOT is unchanged. Test server only. Stays off on Freetail.
+    SHARDS                 = false, -- Master switch
+    RESCUE_SHARDS          = false, -- Needs SHARDS. A stuck quest or mission step may get a rescue shard
+    SHARD_CHRONICLE_DIR    = '', -- Chronicle checkout. Empty: no walkthrough text. Only progress/next/*.lua is read
+    SHARD_MAX_ATTACHED     = 2, -- Shards attached at once, across the server. 0 means 2
+    RESCUE_SHARDS_PER_HOUR = 6, -- Rescue attaches in an hour. 0 means 6. A bot over a limit is logged once an hour
 
     CHAT_PARTY_MINUTES = 4,  -- About this often a bot in your party starts some small talk (and sometimes after a fight). 0 turns it off
     CHAT_SHOUT_MINUTES = 10, -- About this often a bot without a party shouts for one, when real players are in its zone. 0 turns it off

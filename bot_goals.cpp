@@ -12,6 +12,7 @@
 #include "bots.h"
 
 #include "bot_qlog.h"
+#include "bot_shard.h"
 #include "bot_camps_data.h"
 #include "bot_quest_group.h" // S415 R52c: kGateMs
 
@@ -259,6 +260,7 @@ void blockStep(Bot& bot, GoalStep& step, const std::string& reason, const timer:
     {
         ShowInfoFmt("bots: {} goal blocked: {} ({})", bot.name, label, reason);
     }
+    noteRescueStuck(bot, std::string("goal:") + label, reason, shard::goalBlockExcluded(reason));
 }
 
 void noteGap(Bot& bot, bool& noted, const char* what)
@@ -273,6 +275,7 @@ void noteGap(Bot& bot, bool& noted, const char* what)
     {
         ShowInfoFmt("bots: {} goal blocked: {} (not built yet: {})", bot.name, what, what);
     }
+    noteRescueStuck(bot, std::string("goal:") + what, "not built yet", true);
 }
 
 auto craftLife(const std::string& text) -> bool
@@ -944,6 +947,11 @@ void logGoalChange(Bot& bot)
 }
 
 } // namespace
+
+auto goalStepDone(const CCharEntity* PChar, const GoalStep& step) -> bool
+{
+    return PChar != nullptr && stepDone(PChar, step);
+}
 
 void forgetGoalSeen(const uint32 charId)
 {
