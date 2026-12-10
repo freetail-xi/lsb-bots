@@ -45,7 +45,7 @@ namespace bots
 {
 
 // Shared with passLoot. A bazaar lists this. Currency, gear, rare, ex, and the three medicines do not.
-auto canSellItem(const CItem* PItem) -> bool
+auto canSellItem(CCharEntity* PChar, const CItem* PItem) -> bool
 {
     if (PItem == nullptr || PItem->isType(ITEM_CURRENCY) || PItem->isType(ITEM_EQUIPMENT) || PItem->isType(ITEM_WEAPON) || PItem->isType(ITEM_LINKSHELL))
     {
@@ -56,12 +56,16 @@ auto canSellItem(const CItem* PItem) -> bool
         return false;
     }
     const auto id = PItem->getID();
+    if (foodKept(PChar, PItem))
+    {
+        return false;
+    }
     return id != kEchoDrops && id != kSilentOil && id != kPrismPowder;
 }
 
 auto canSellId(const uint16 id) -> bool
 {
-    return id != 0 && canSellItem(luautils::GetItemByID(id));
+    return id != 0 && canSellItem(nullptr, luautils::GetItemByID(id));
 }
 
 namespace
@@ -581,7 +585,7 @@ auto holdingLoot(CCharEntity* PChar) -> bool
     }
     for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
     {
-        if (canSellItem(PBag->GetItem(slot)))
+        if (canSellItem(PChar, PBag->GetItem(slot)))
         {
             return true;
         }

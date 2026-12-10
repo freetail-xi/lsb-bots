@@ -14,6 +14,7 @@
 #include "bot_wage.h"
 #include "bot_trip_time.h"
 #include "bot_unblock.h"
+#include "bot_food.h"
 #include "bot_idle_party.h"
 #include "bot_shops_data.h"
 
@@ -37,6 +38,7 @@
 #include "map/items/item.h"
 #include "map/items/item_weapon.h"
 #include "map/items/transactions/item_claim.h"
+#include "map/status_effect_container.h"
 #include "map/spell.h"
 #include "map/packet_system.h"
 #include "map/packets/c2s/0x01a_action.h"
@@ -58,6 +60,7 @@
 #include "map/zone.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -689,6 +692,10 @@ auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
         return true;
     }
     const auto id = PItem->getID();
+    if (foodKept(PChar, PItem))
+    {
+        return true;
+    }
     if (id == kEchoDrops || id == kSilentOil || id == kPrismPowder || id == 18731 || id == static_cast<uint16>(ITEMID::SHIHEI))
     {
         return true;
@@ -1264,6 +1271,10 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         }
         ShowInfoFmt("bots: {} buys {} {} from {} at {} for {}g", bot.name, qty, itemLabel(line.item), prettyName(trip.npcName),
                     zoneLabel(PChar->getZone()), cost);
+        if (foodReserve(PChar, line.item) != 0)
+        {
+            noteFoodBought(qty);
+        }
         // S415 R51c: the tool buyGatherTool set out for ("heads to buy a <tool>"), now actually bought.
         if (line.item == bot.wantTool && triptime::isGatherTool(line.item))
         {
@@ -1885,6 +1896,206 @@ auto vendorRankSig(const CCharEntity* PChar) -> VendorRankSeen
 }
 } // namespace
 
+namespace
+{
+
+struct FoodPick
+{
+    uint16 id{};
+    bool   unaffordable{};
+};
+
+// One note per bot per five minutes, so a supply pass that tries several shelves counts once.
+void noteFoodUnaffordable(const Bot& bot)
+{
+    static std::unordered_map<uint32, timer::time_point> next;
+    const auto now = timer::now();
+    auto&      at  = next[bot.charId];
+    if (at != timer::time_point{} && now < at)
+    {
+        return;
+    }
+    at = now + std::chrono::minutes(5);
+    noteFoodSkipped();
+}
+
+auto foodForTrip(CCharEntity* PChar, const uint32 share) -> FoodPick
+{
+    FoodPick out;
+    if (!foodOn() || PChar == nullptr || holdsTableFood(PChar))
+    {
+        return out;
+    }
+    const auto role  = food::roleOf(static_cast<uint8>(PChar->GetMJob()));
+    const auto level = static_cast<uint8>(PChar->GetMLevel());
+    std::array<food::Food, 8> sold{};
+    std::size_t               n = 0;
+    for (const auto& row : food::foodsFor(role))
+    {
+        if (!shopSells(row.id) || n >= sold.size())
+        {
+            continue;
+        }
+        sold[n] = row;
+        ++n;
+    }
+    if (n == 0)
+    {
+        return out;
+    }
+    const auto pick = food::pickBuy(std::span<const food::Food>(sold.data(), n), level, share);
+    if (pick.id == 0)
+    {
+        out.unaffordable = true;
+        return out;
+    }
+    out.id = pick.id;
+    return out;
+}
+
+// The best food this counter actually sells, priced the way the buy will charge. 0 when it sells none the share can pay.
+auto foodThisVendor(CCharEntity* PChar, const shops::Vendor& vendor, const uint32 share) -> uint16
+{
+    if (!foodOn() || PChar == nullptr || holdsTableFood(PChar) || !openNow(vendor))
+    {
+        return 0;
+    }
+    const auto role  = food::roleOf(static_cast<uint8>(PChar->GetMJob()));
+    const auto level = static_cast<uint8>(PChar->GetMLevel());
+    std::array<food::Food, 8> here{};
+    std::size_t               n = 0;
+    for (const auto& item : food::foodsFor(role))
+    {
+        const auto* offer = offerOn(vendor, item.id);
+        if (offer == nullptr || !rankOk(PChar, *offer) || offer->price == 0 || n >= here.size())
+        {
+            continue;
+        }
+        auto priced = item;
+        priced.price = nationBuyPrice(PChar, vendor, offer->price);
+        here[n]      = priced;
+        ++n;
+    }
+    if (n == 0)
+    {
+        return 0;
+    }
+    return food::pickBuy(std::span<const food::Food>(here.data(), n), level, share).id;
+}
+
+// A food NPC in another zone must not steal a supply trip. The same counter, or an equal-or-cheaper
+// one in this zone that still sells every line this trip would buy, may. The food is paid from what remains.
+auto foodSameZone(CCharEntity* PChar, const int chosen, const std::vector<ShopBuy>& wants, const uint32 share) -> int
+{
+    if (PChar == nullptr || chosen < 0)
+    {
+        return chosen;
+    }
+    const auto  zone      = static_cast<uint16>(PChar->getZone());
+    const auto& chosenRow = shops::kVendors[static_cast<uint16>(chosen)];
+    if (chosenRow.zone != zone)
+    {
+        return chosen;
+    }
+
+    struct Bought
+    {
+        uint16 item{};
+        uint16 qty{};
+        uint32 pay{};
+    };
+    constexpr auto kTripLines = sizeof(ShopTrip::line) / sizeof(ShopTrip::line[0]);
+    std::array<Bought, kTripLines> bought{};
+    std::size_t                                    nBought = 0;
+    uint32                                         left    = share;
+    for (const auto& want : wants)
+    {
+        if (nBought >= bought.size())
+        {
+            break;
+        }
+        const auto* had = offerOn(chosenRow, want.item);
+        if (had == nullptr || !rankOk(PChar, *had) || had->price == 0)
+        {
+            continue;
+        }
+        const auto pay = nationBuyPrice(PChar, chosenRow, had->price);
+        if (pay == 0 || pay > left)
+        {
+            continue;
+        }
+        auto qty = want.qty;
+        const auto affordable = static_cast<uint16>(left / pay);
+        if (qty > affordable)
+        {
+            qty = affordable;
+        }
+        if (qty == 0)
+        {
+            continue;
+        }
+        bought[nBought] = Bought{ want.item, qty, pay };
+        ++nBought;
+        left -= static_cast<uint32>(static_cast<uint64>(pay) * qty);
+    }
+    if (nBought == 0)
+    {
+        return chosen;
+    }
+
+    int  best    = -1;
+    int  nearest = 0;
+    bool found   = false;
+    for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
+    {
+        const auto& row = shops::kVendors[vendor];
+        if (row.zone != zone || pastShop(row.zone) || vendorUnreached(PChar, row) || !openNow(row))
+        {
+            continue;
+        }
+        std::array<food::ZoneLine, kTripLines> lines{};
+        bool                                                   priced = true;
+        for (std::size_t i = 0; i < nBought; ++i)
+        {
+            const auto* offer = offerOn(row, bought[i].item);
+            uint32      other = 0;
+            if (offer != nullptr && rankOk(PChar, *offer) && offer->price != 0)
+            {
+                other = nationBuyPrice(PChar, row, offer->price);
+            }
+            if (other == 0 || other > bought[i].pay)
+            {
+                priced = false;
+                break;
+            }
+            lines[i] = food::ZoneLine{ bought[i].pay, other, bought[i].qty };
+        }
+        if (!priced)
+        {
+            continue;
+        }
+        const auto remain = food::sameZoneLeft(std::span<const food::ZoneLine>(lines.data(), nBought), share);
+        if (!remain.has_value() || foodThisVendor(PChar, row, *remain) == 0)
+        {
+            continue;
+        }
+        const auto score = vendorScore(PChar, row);
+        if (!found || score < nearest)
+        {
+            found   = true;
+            best    = static_cast<int>(vendor);
+            nearest = score;
+        }
+    }
+    if (!found)
+    {
+        return chosen;
+    }
+    return best;
+}
+
+} // namespace
+
 auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, const bool playerWant, const bool ownGil, const bool hereOnly, const bool early, const uint32 spendAtLeast) -> bool
 {
     unsold = 0;
@@ -1924,9 +2135,19 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     {
         budget = std::min(gilOf(PChar), spendAtLeast);
     }
+    // The share, not a raised bait or tool budget, and not an own-gil or early buy.
+    const bool shareTrip = !ownGil && !early && spendAtLeast == 0;
     if (budget == 0)
     {
         noteNoGil(bot);
+        if (shareTrip)
+        {
+            const auto food = foodForTrip(PChar, budget);
+            if (food.unaffordable)
+            {
+                noteFoodUnaffordable(bot);
+            }
+        }
         return false;
     }
 
@@ -2099,6 +2320,19 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
         }
     }
 
+    if (shareTrip && best >= 0)
+    {
+        const auto food = foodForTrip(PChar, budget);
+        if (food.unaffordable)
+        {
+            noteFoodUnaffordable(bot);
+        }
+        else if (food.id != 0)
+        {
+            best = foodSameZone(PChar, best, wants, budget);
+        }
+    }
+
     if (best < 0)
     {
         if (anyClosed && nobody.empty())
@@ -2210,6 +2444,42 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
         }
         trip.line[trip.count++] = ShopBuy{ want.item, qty };
         left -= static_cast<uint32>(static_cast<uint64>(pay) * qty);
+    }
+    if (shareTrip && trip.count > 0 && trip.count < std::size(trip.line))
+    {
+        const auto foodId = foodThisVendor(PChar, row, left);
+        if (foodId != 0)
+        {
+            bool listed = false;
+            for (uint8 slot = 0; slot < trip.count; ++slot)
+            {
+                if (trip.line[slot].item == foodId)
+                {
+                    listed = true;
+                }
+            }
+            if (!listed)
+            {
+                const auto* offer = offerOn(row, foodId);
+                uint32      pay   = 0;
+                if (offer != nullptr)
+                {
+                    pay = nationBuyPrice(PChar, row, offer->price);
+                }
+                if (offer != nullptr && rankOk(PChar, *offer) && offer->price != 0 && pay != 0 && pay <= left)
+                {
+                    const auto stack = food::stackOf(foodId);
+                    const auto qty   = food::buyQty(pay, left, stack);
+                    const auto room  = static_cast<uint16>(std::size(trip.line) - trip.count);
+                    const auto lines = food::foodLines(stack, qty, room);
+                    for (uint16 i = 0; i < lines.count; ++i)
+                    {
+                        trip.line[trip.count++] = ShopBuy{ foodId, lines.each };
+                    }
+                    left -= static_cast<uint32>(static_cast<uint64>(pay) * lines.each * lines.count);
+                }
+            }
+        }
     }
     if (trip.count == 0)
     {
@@ -4550,6 +4820,113 @@ auto grantFishingKit(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const
     return true;
 }
 
+// UNBLOCK_GRANTS only. A party bot with no table food and no share that buys one, for 2 hours, once per 6 hours.
+void considerFoodGrant(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!foodOn() || !unblockGrantsOn() || PChar == nullptr || PChar->PAI == nullptr)
+    {
+        return;
+    }
+
+    static std::unordered_map<uint32, timer::time_point>                        nextLook;
+    static std::unordered_map<uint32, std::pair<uint32, timer::time_point>>     dry;
+    static food::GrantLedger<timer::time_point>                                 ledger;
+
+    auto& next = nextLook[bot.charId];
+    if (next != timer::time_point{} && tick < next)
+    {
+        return;
+    }
+    next = tick + std::chrono::seconds(10);
+
+    const auto inParty = PChar->PParty != nullptr;
+    const auto hasFood = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Food);
+    if (!inParty || hasFood || PChar->isDead() || holdsTableFood(PChar))
+    {
+        dry.erase(bot.charId);
+        return;
+    }
+    if (charZoning(PChar) || PChar->isInEvent())
+    {
+        return;
+    }
+
+    const auto partyId = static_cast<uint32>(PChar->PParty->GetPartyID());
+    const auto role    = food::roleOf(static_cast<uint8>(PChar->GetMJob()));
+    const auto level   = static_cast<uint8>(PChar->GetMLevel());
+    std::array<food::Food, 8> sold{};
+    std::size_t               n = 0;
+    for (const auto& item : food::foodsFor(role))
+    {
+        if (!shopSells(item.id) || n >= sold.size())
+        {
+            continue;
+        }
+        sold[n] = item;
+        ++n;
+    }
+    if (n == 0)
+    {
+        dry.erase(bot.charId);
+        return;
+    }
+    const auto rows   = std::span<const food::Food>(sold.data(), n);
+    const auto afford = food::pickBuy(rows, level, budgetOf(PChar));
+    // The two hours are time they could not pay, not time they merely held no food.
+    if (afford.id != 0)
+    {
+        dry.erase(bot.charId);
+        return;
+    }
+    auto& row = dry[bot.charId];
+    if (row.second == timer::time_point{} || row.first != partyId)
+    {
+        row.first  = partyId;
+        row.second = tick;
+        return;
+    }
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(tick - row.second).count();
+    food::GrantFacts facts;
+    facts.grantsOn        = unblockGrantsOn();
+    facts.inParty         = true;
+    facts.hasFood         = false;
+    facts.holdsFood       = false;
+    facts.canAfford       = false;
+    facts.drySeconds      = secs;
+    facts.grantedRecently = !ledger.due(bot.charId, tick);
+    if (!food::shouldGrant(facts))
+    {
+        return;
+    }
+    const auto give = food::grantOf(rows, level);
+    if (give.id == 0 || give.qty == 0)
+    {
+        return;
+    }
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    if (bag == nullptr || bag->GetFreeSlotsCount() == 0)
+    {
+        return;
+    }
+    auto claim = ItemClaimTransaction::start(PChar);
+    if (claim == nullptr)
+    {
+        return;
+    }
+    if (!claim->give(xi::Container::Inventory, give.id, give.qty, Silence::Yes).has_value())
+    {
+        return;
+    }
+    if (!claim->commit())
+    {
+        return;
+    }
+    ledger.stamp(bot.charId, tick);
+    dry.erase(bot.charId);
+    noteFoodGrant();
+    ShowInfoFmt("bots: {} granted {} x{} (unblock: food)", bot.name, itemLabel(give.id), give.qty);
+}
+
 // Inside the mart. kShopNear (5.5) is still at the doorway: the door is about 8 yalms from her counter.
 // The walk aims closer than the talk check. walkTo already inside its radius only clears the path,
 // so a stop a fraction past the old 4.0 check (the radius it was given) used to walk again forever.
@@ -5816,6 +6193,10 @@ auto listsItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
         return false;
     }
     const auto id = PItem->getID();
+    if (foodKept(PChar, PItem))
+    {
+        return false;
+    }
     if (id == kEchoDrops || id == kSilentOil || id == kPrismPowder || id == kAutomatonOil || id == static_cast<uint16>(ITEMID::SHIHEI))
     {
         return false;

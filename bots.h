@@ -4284,6 +4284,17 @@ auto grantFishingKit(Bot& bot, CCharEntity* PChar, uint16 preferRod, uint16 pref
 // spendAtLeast, when not 0 and larger than the share, is the budget for this call (a bait buy may use the floor).
 auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, bool playerWant = false, bool ownGil = false, bool hereOnly = false, bool early = false, uint32 spendAtLeast = 0) -> bool;
 auto shopSells(uint16 itemId) -> bool; // an NPC in the shop table stocks it
+// BOT_FOOD, default off. Freetail leaves it off. Each entry returns before any food work while the switch is off.
+auto foodOn() -> bool;
+auto foodKept(CCharEntity* PChar, const CItem* PItem) -> bool; // about one stack of the food this job eats; false while the switch is off
+auto foodReserve(CCharEntity* PChar, uint16 id) -> uint32;      // how many of this id to leave; 0 when it is not that food
+auto holdsTableFood(CCharEntity* PChar) -> bool;
+auto eatBeforeFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool partyFight, bool huntPull, CBattleEntity* PThreat, timer::time_point tick) -> bool;
+void considerFoodGrant(Bot& bot, CCharEntity* PChar, timer::time_point tick);
+void noteFoodCensus(timer::time_point tick);
+void noteFoodBought(uint16 qty);
+void noteFoodSkipped();
+void noteFoodGrant();
 // Best vendor weapon for this job and level. prefer is the job's weapon skills, best first.
 // ownGil on shopForSupplies spends the bot's gil, not the shop reserve, for this urgent buy.
 // cap 0 uses the gil they may spend. A non-zero cap is the ceiling itself, so a caller can ask above the purse.

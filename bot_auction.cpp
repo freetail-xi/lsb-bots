@@ -229,10 +229,15 @@ auto reserveOf(const Bot& bot, const uint16 id) -> uint32
     {
         return UINT32_MAX;
     }
-    uint32 keep = 0;
+    // One stack of the food this job eats. The rest of a cook's dishes can be listed.
+    uint32 keep = foodReserve(bot.entity(), id);
     if (ownsCraftMaterial(bot, id) || id == bot.wantedItem)
     {
-        keep = settingOr<uint32>("bots.AH_KEEP", 3);
+        const auto craft = settingOr<uint32>("bots.AH_KEEP", 3);
+        if (craft > keep)
+        {
+            keep = craft;
+        }
     }
     if (id == bot.farmItem && bot.farmGoal > keep)
     {

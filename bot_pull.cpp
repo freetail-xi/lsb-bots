@@ -4720,6 +4720,25 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 return false;
             }
 
+            // Eat before the trip clock and before Outbound. A mob already coming, or a pull that would abort, does not stop to eat.
+            const bool live = PMob->PAI != nullptr && PMob->isAlive() && PMob->PAI->IsSpawned();
+            const bool coming = live && (PMob->GetBattleTarget() == PChar || (PMob->PAI->IsEngaged() && inPartyOf(PChar, PMob->GetBattleTarget())));
+            const bool partyOwns = PChar->PParty != nullptr && PMob->m_OwnerID.isSet() &&
+                                   std::ranges::any_of(PChar->PParty->members, [&](const CBattleEntity* PMember) { return PMember->id == PMob->m_OwnerID.UniqueNo; });
+            const bool taken    = live && ((PMob->m_OwnerID.isSet() && !partyOwns) || (PMob->PAI->IsEngaged() && !coming));
+            const bool trouble  = !pull->force && danger(PChar);
+            const bool afterCap = pull->readyCapped && !capSoftOnly && (v2 || !pull->capStuck.gaveUp);
+            // healerDryAtCamp reads the flag Outbound is about to store. Put it there for the look, then put the old one back.
+            const auto wasAfter = pull->afterCap;
+            pull->afterCap      = afterCap;
+            const bool dry      = live && !pull->force && !trouble && !afterCap && partyLocalFirstOn() && healerDryAtCamp(PChar, *pull) != nullptr;
+            pull->afterCap      = wasAfter;
+            const bool wandered = live && !pull->force && distance(camp, PMob->loc.p) > spotPullReach(PChar) + 10.0f;
+            if (live && !coming && !taken && !trouble && !dry && !wandered && eatBeforeFight(bot, packets, PChar, true, false, PMob, tick))
+            {
+                return true;
+            }
+
             // S415 R37c: the clock resets when the pull lands (Outbound -> Returning); a pull that fails steps it (finish).
             pull->clockLeftMs = v2 ? std::max<std::int64_t>(1, partyLocalMs(tick)) : 0;
             pull->mob      = EntityId(PMob);
