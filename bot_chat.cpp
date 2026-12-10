@@ -3074,14 +3074,22 @@ auto bandSpan(const CCharEntity* PChar, const std::string& name) -> BandSpan
     {
         lo = 255;
         hi = 0;
+        int counted = 0;
         for (const auto* PMember : PChar->PParty->members)
         {
-            if (PMember == nullptr)
+            const auto level = memberBandLevel(PMember);
+            if (!level.has_value())
             {
                 continue;
             }
-            lo = std::min(lo, static_cast<int>(PMember->GetMLevel()));
-            hi = std::max(hi, static_cast<int>(PMember->GetMLevel()));
+            lo = std::min(lo, *level);
+            hi = std::max(hi, *level);
+            ++counted;
+        }
+        if (counted == 0)
+        {
+            lo = center;
+            hi = center;
         }
     }
     span.inside      = fitsBand(center, lo, hi, span.level);
@@ -4018,7 +4026,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                                : fmt::format("Start a conversation in party chat about {}.", topics[which]));
         }
         // A level-75 Sage is not looking for a party; it answers the Waypoint shell instead.
-        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot) && !crafterBot(bot) && PChar->GetMLevel() >= 10 && bot.helpMob == 0 && !huntHelpActive(bot.charId))
+        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot) && !crafterBot(bot) && !fillerBot(bot) && PChar->GetMLevel() >= 10 && bot.helpMob == 0 && !huntHelpActive(bot.charId))
         {
             bot.nextChatter = tick + jitter(shoutMinutes);
 

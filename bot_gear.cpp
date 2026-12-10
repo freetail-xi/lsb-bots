@@ -748,6 +748,15 @@ auto storedLevel(const CCharEntity* PChar, const uint8 job) -> uint8
 
 } // namespace
 
+void teachSpells(CCharEntity* PChar)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    learnSpells(PChar);
+}
+
 // Goals card and ensurePlan share this pick. The support table stays in this file.
 auto nameHash(const Bot& bot, const uint8 race, const uint8 home) -> uint32
 {
@@ -2923,7 +2932,7 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
     // A level-75 Sage or an endgame shell's leader keeps its job: Bokuza went RNG 75 -> RDM 1 after a help and
     // would have stopped being a Sage at the next start.
     // Under 75 (FRESH_START) both still climb the card's job ladder.
-    if (sageFull(bot) || crafterBot(bot) || (shellLeader(bot.charId) && PChar->GetMLevel() >= 75))
+    if (sageFull(bot) || crafterBot(bot) || fillerBot(bot) || (shellLeader(bot.charId) && PChar->GetMLevel() >= 75))
     {
         return false;
     }
@@ -3125,8 +3134,13 @@ auto jobRollPending(Bot& bot) -> bool
 
 void reviewJob(Bot& bot)
 {
-    if (!settingOr<bool>("bots.JOB_CHANGE", false) || crafterBot(bot))
+    if (!settingOr<bool>("bots.JOB_CHANGE", false))
     {
+        return;
+    }
+    if (crafterBot(bot) || fillerBot(bot))
+    {
+        bot.jobSeenLogin = true;
         return;
     }
     auto* PChar = bot.entity();

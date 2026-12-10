@@ -75,7 +75,8 @@ auto partyComp(const CCharEntity* PChar) -> partycomp::Comp
     {
         for (const auto* PMember : withTrusts(PChar))
         {
-            if (PMember != nullptr)
+            // A filler is not the party's healer. A synced WHM above 12 would hide the low-healer line.
+            if (PMember != nullptr && !(fillerBotsOn() && isFillerChar(PMember->id)))
             {
                 members.push_back({ static_cast<std::uint8_t>(PMember->GetMJob()), static_cast<int>(PMember->GetMLevel()) });
             }
@@ -1177,12 +1178,22 @@ auto partyAverage(const CCharEntity* PChar) -> int
         return static_cast<int>(PChar->GetMLevel());
     }
     int sum = 0;
+    int n   = 0;
     for (const auto* PMember : PChar->PParty->members)
     {
-        sum += static_cast<int>(PMember->GetMLevel());
+        const auto level = memberBandLevel(PMember);
+        if (!level.has_value())
+        {
+            continue;
+        }
+        sum += *level;
+        ++n;
     }
-    const auto count = static_cast<int>(PChar->PParty->members.size());
-    return (sum + count / 2) / count;
+    if (n == 0)
+    {
+        return static_cast<int>(PChar->GetMLevel());
+    }
+    return (sum + n / 2) / n;
 }
 
 // Highest level in the party. With a real player in it, the lowest instead, so a level 1 player is not offered the bots' prey.
@@ -1193,13 +1204,21 @@ auto levelOf(const CCharEntity* PChar) -> int
     bool player  = false;
     for (const auto* PMember : PChar->PParty->members)
     {
-        const int level = PMember->GetMLevel();
-        highest         = std::max<int>(highest, level);
-        lowest          = std::min<int>(lowest, level);
+        const auto level = memberBandLevel(PMember);
+        if (!level.has_value())
+        {
+            continue;
+        }
+        highest = std::max<int>(highest, *level);
+        lowest  = std::min<int>(lowest, *level);
         if (PMember->objtype == TYPE_PC && !isPoolChar(PMember->id))
         {
             player = true;
         }
+    }
+    if (highest == 0)
+    {
+        return static_cast<int>(PChar->GetMLevel());
     }
     return player ? lowest : highest;
 }
@@ -1379,15 +1398,21 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     const int  avgAll  = partyAverage(PChar);
     int        present = 0;
     int        presSum = 0;
+    int        presN   = 0;
     for (const auto* PMember : members)
     {
         if (standsAtCamp(PMember, zone, camp))
         {
             ++present;
-            presSum += static_cast<int>(PMember->GetMLevel());
+            const auto level = memberBandLevel(PMember);
+            if (level.has_value())
+            {
+                presSum += *level;
+                ++presN;
+            }
         }
     }
-    int presentAvg = present > 0 ? (presSum + present / 2) / present : 0;
+    int presentAvg = presN > 0 ? (presSum + presN / 2) / presN : 0;
     if (pull == nullptr)
     {
         const auto over = compCapOver(PChar, zone, camp);
@@ -3177,6 +3202,7 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
     const auto       now = partyLocalMs(timer::now());
     std::set<uint32> atCamp;
     int              sum       = 0;
+    int              counted   = 0;
     bool             stillDead = false;
     for (const auto* PMember : withTrusts(PChar))
     {
@@ -3185,7 +3211,12 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
             continue;
         }
         atCamp.insert(PMember->id);
-        sum += static_cast<int>(PMember->GetMLevel());
+        const auto level = memberBandLevel(PMember);
+        if (level.has_value())
+        {
+            sum += *level;
+            ++counted;
+        }
         stillDead = stillDead || PMember->isDead();
         // S415 R21: each body is recorded once, so one still lying there at the 3-min prune is not a new death.
         pullcap::noteMember(pull.deaths, pull.deadSeen, PMember->id, PMember->isDead(), now);
@@ -3204,7 +3235,7 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
         return;
     }
     // S415 R20: the higher of the whole party's average (what startHeadOut asks with) and the camp zone's average.
-    const int  campAvg = atCamp.empty() ? static_cast<int>(PChar->GetMLevel()) : (sum + static_cast<int>(atCamp.size()) / 2) / static_cast<int>(atCamp.size());
+    const int  campAvg = counted == 0 ? partyAverage(PChar) : (sum + counted / 2) / counted;
     const int  level   = pullcap::wipeMarkLevel(partyAverage(PChar), campAvg);
     const auto zone    = static_cast<uint16>(pull.zone);
     const auto* PLead  = leaderOfParty(PChar);
@@ -3747,17 +3778,22 @@ void notePartyDeath(const CCharEntity* PChar, const CBattleEntity* PKiller, cons
     const bool watchMarked = pull != nullptr && pull->wiped && static_cast<uint16>(pull->zone) == zone;
     if (partydeath::spreadWipeMarks(noted, watchMarked))
     {
-        int sum  = 0;
-        int here = 0;
+        int sum     = 0;
+        int counted = 0;
         for (const auto* PMember : PChar->PParty->members)
         {
             if (PMember != nullptr && PMember->loc.zone != nullptr && PMember->getZone() == PChar->getZone())
             {
-                sum += static_cast<int>(PMember->GetMLevel());
-                ++here;
+                const auto level = memberBandLevel(PMember);
+                if (!level.has_value())
+                {
+                    continue;
+                }
+                sum += *level;
+                ++counted;
             }
         }
-        const int campAvg = here == 0 ? static_cast<int>(PChar->GetMLevel()) : (sum + here / 2) / here;
+        const int campAvg = counted == 0 ? partyAverage(PChar) : (sum + counted / 2) / counted;
         const int level   = pullcap::wipeMarkLevel(partyAverage(PChar), campAvg);
         const int carried = markCampUnsafe(PChar, zone, level, now);
         if (pull != nullptr && static_cast<uint16>(pull->zone) == zone)
