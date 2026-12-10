@@ -555,6 +555,34 @@ inline auto deadLine(const std::uint16_t from, const std::string_view tag, const
     return false;
 }
 
+// WALKS2 C (UNBLOCK_GRANTS, owner rule Dec 8): with grants on, the walk planner keeps the dead line as an edge
+// (deadLineClosed false), the bot walks toward it as far as the mesh goes, and when that hop's no-progress clock fires
+// it is moved to the line's landing (deadLineWarps; bot_route.cpp deadLineCross). 41.5.38: 27 party walks from Konschtat
+// to Selbina planned z302 -> Pashhow instead (the Jeuno ring, 7 lines) and never arrived. Only the planner's own two
+// edge loops ask deadLineClosed: the next-line pick, the reach tables and the recruit road keep deadLine (who is invited
+// from where does not change). Grants off: both are deadLine / false, as before.
+inline auto deadLineClosed(const bool grants, const std::uint16_t from, const std::string_view tag, const std::uint32_t lineId = 0) -> bool
+{
+    return !grants && deadLine(from, tag, lineId);
+}
+
+inline auto deadLineWarps(const bool grants, const std::uint16_t from, const std::string_view tag, const std::uint32_t lineId = 0) -> bool
+{
+    return grants && deadLine(from, tag, lineId);
+}
+
+// Fix round (item 5): the reach tables keep the line closed, so a leader in Konschtat whose camp walk is on the dead hop
+// reads "no foot road" (-1) and loses the last-leg extension and the progress credit. For that leader only (grants on,
+// its current hop is the dead line, the walk's goal is the camp) the hops are 1 + the hops from the line's landing.
+// restHops: from the landing to the camp (0: the landing's zone is the camp; -1: none). Nothing else reads this.
+inline constexpr auto deadLineHops(const bool grants, const bool onDeadHop, const int restHops) -> int
+{
+    return grants && onDeadHop && restHops >= 0 ? restHops + 1 : -1;
+}
+
+// The warp's reason in "bots: <name> warped to <zone> (unblock: <why>)".
+inline constexpr std::string_view kDeadLineWhy = "Konschtat zone line unwalkable";
+
 // A search run from the goal outward (footReach toward a camp) that crosses a line from `from` to `to` stands for a
 // walker going `to` -> `from`: closed when every line that way is dead.
 inline auto deadBack(const std::uint16_t from, const std::uint16_t to) -> bool

@@ -173,6 +173,7 @@ struct Pull
     std::set<uint32>                      readyWaived;    // away members the ready cap ran out on (R26: alive, bots only): not
                                                           // waited on again until they stand at camp alive (watchReady)
     std::string                           readyHoldKey;   // S415 R26: the timed hold's reason and member (a change restarts the clock)
+    std::set<uint32>                      farFreeSaid;    // WALKS2 A (PULL_WITHOUT_FAR): far members already logged as not waited on
     int                                   compCapSaid{ -1 }; // the composition cap's top last logged (-1: none in force)
     pullcap::CompStall                    compStall;      // S415 R26: the composition cap's 4-min step-up and 4 more to the short cap
     bool                                  healerSkipSaid{}; // "skips X: no healer" said since the last pull went out
@@ -230,6 +231,7 @@ void resetStay(Pull& pull)
     pull.readyHoldKey.clear();
     pull.readyKneel = false;
     pull.readyWaived.clear();
+    pull.farFreeSaid.clear();
     pull.shortStall = {};
     pull.compStall  = {};
     pull.linkStall  = {};
@@ -852,6 +854,43 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
     const auto readyNow     = partyLocalMs(tick);
     const bool realInParty  = readyOn && partyHasRealPlayer(PChar->PParty);
     bool       cappedNow    = false;
+    // WALKS2 A (PULL_WITHOUT_FAR): who stands at camp, counted once per look and only when a far member is met.
+    const bool farOn        = readyOn && pullWithoutFarOn();
+    int        farAtCamp    = -1;
+    bool       farHealer    = false;
+    const auto farFree      = [&](const partyready::MemberHold kind, const bool capped) -> bool
+    {
+        if (!farOn || kind != partyready::MemberHold::Away || !capped)
+        {
+            return false;
+        }
+        if (farAtCamp < 0)
+        {
+            farAtCamp = 0;
+            for (const auto* POne : members)
+            {
+                // Fix round: bots at camp only (no trust), and a real healer among them (not a PLD alone).
+                if (!partyready::farCounts(standsAtCamp(POne, pull.zone, pull.camp), POne->objtype == TYPE_PC && isPoolChar(POne->id)))
+                {
+                    continue;
+                }
+                ++farAtCamp;
+                const auto job = POne->GetMJob();
+                farHealer      = farHealer || partyready::farHealerCounts(POne == PHealer, job == xi::Job::WHM || job == xi::Job::RDM || job == xi::Job::SCH,
+                                                                          POne->GetMaxMP() > 0);
+            }
+        }
+        return partyready::farMemberFree(true, kind, capped, farAtCamp, farHealer);
+    };
+    const auto farSay = [&](const CBattleEntity* PFar, const std::string& name, const char* state)
+    {
+        if (pull.farFreeSaid.insert(PFar->id).second)
+        {
+            const auto* PLead = leaderOfParty(PChar);
+            ShowInfoFmt("bots: {}'s party does not wait for {} ({}zone {}, {} at camp): it joins on arrival", PLead != nullptr ? PLead->getName() : PChar->getName(),
+                        name, state, static_cast<uint16>(PFar->getZone()), farAtCamp);
+        }
+    };
     std::vector<Member> party;
     for (auto* PMember : members)
     {
@@ -860,6 +899,16 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
         auto                                kind = partyready::MemberHold::Dead;
         if (PMember->isDead())
         {
+            // Fix round (PULL_WITHOUT_FAR): dead in another zone, a bot of a bot party: not waited on (farDeadFree).
+            if (farOn && PMember->getZone() != PChar->getZone())
+            {
+                const bool realDead = PMember->objtype == TYPE_PC && !isPoolChar(PMember->id);
+                if (farFree(partyready::MemberHold::Away, partyready::memberHoldCapped(partyready::MemberHold::Away, realInParty, realDead)))
+                {
+                    farSay(PMember, name, "down, ");
+                    continue;
+                }
+            }
             hold = { fmt::format("dead:{}", name), fmt::format("Waiting: {} is down.", name) };
         }
         else if (PMember->getZone() != PChar->getZone())
@@ -881,6 +930,11 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
                 pull.readySinceMs = 0;
                 pull.readyHoldKey.clear();
                 return hold;
+            }
+            if (farFree(kind, true))
+            {
+                farSay(PMember, name, "");
+                continue;
             }
             if (pull.readyWaived.contains(PMember->id))
             {
@@ -2234,6 +2288,7 @@ void moveCamp(CBattleEntity* PLeader, const position_t& pos)
         it->second.readySinceMs = 0;
         it->second.linkStall    = {};
         it->second.readyWaived.clear(); // S415 R25
+        it->second.farFreeSaid.clear();
         it->second.compStall = {};      // S415 R26: the composition cap's stall starts over at the new camp
         it->second.capStuck  = {};      // S415 R36d: with readyCapped
     }
@@ -2314,6 +2369,7 @@ void setCamp(CBattleEntity* PLeader)
         pull.readySinceMs = 0;
         pull.linkStall    = {}; // S415 R24: the link rule's stall starts over at the new camp
         pull.readyWaived.clear(); // S415 R25
+        pull.farFreeSaid.clear();
         pull.compStall = {};      // S415 R26
         pull.capStuck  = {};      // S415 R36d: with readyCapped
     }
@@ -3190,6 +3246,7 @@ void watchReady(CCharEntity* PChar, Pull& pull)
                                                                   PMember->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Weakness)))
                           {
                               pull.readyWaived.erase(PMember->id);
+                              pull.farFreeSaid.erase(PMember->id);
                           }
                       });
     // S415 R24: a capped ready hold ends when a member newly becomes away, so its return is waited on again.
@@ -3206,6 +3263,7 @@ void watchReady(CCharEntity* PChar, Pull& pull)
         forEachWithTrusts(PChar, [&](const CBattleEntity* PMember) { if (PMember != nullptr) { ids.insert(PMember->id); } });
         std::erase_if(pull.arrivals, [&](const auto& row) { return !ids.contains(row.first); });
         std::erase_if(pull.readyWaived, [&](const uint32 id) { return !ids.contains(id); }); // S415 R25
+        std::erase_if(pull.farFreeSaid, [&](const uint32 id) { return !ids.contains(id); });
     }
 }
 

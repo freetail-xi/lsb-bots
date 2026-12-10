@@ -1901,6 +1901,15 @@ inline auto wipeGuardOn() -> bool
     return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.WIPE_GUARD", false); });
 }
 
+// WALKS2 A (default false; read only with PARTY_LOCAL_FIRST on). On: a bot member in another zone does not hold a
+// camped party's pull once 4 members stand at camp and one of them can heal (bot_party_ready.h farMemberFree). Off: the
+// 5-minute away hold per member, as before.
+inline auto pullWithoutFarOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.PULL_WITHOUT_FAR", false); });
+}
+
 // S415 R16 PARTY_LOCAL_FIRST: prune startHeadOut's apart tables and the drop holds / invite origins (once a minute).
 void prunePartyLocal(timer::time_point tick);
 // S415 R51e: drop expired farm route holds (R51d B), once a minute.

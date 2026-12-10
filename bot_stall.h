@@ -475,4 +475,99 @@ inline auto lineStallPick(const std::vector<LineOption>& options) -> std::option
     return best;
 }
 
+// WALKS2 B: a long walk's via point (bot_ai.cpp viaFor) is a waypoint to pass, within kViaDone. pathNear asked for the
+// via with the WALK's stop-short distance (within * 0.75), and CPathFind::FollowPath ends a stop-short path at that
+// distance + kPathStopSlack from its destination. A camp walk to a raw camp point stands 30 yalms off (kHeadOutNear:
+// 22.5 to the path), so the leader stopped 22.7 yalms short of its via, the via was never passed, and every later query
+// answered "found" with a path that was already over: the leader stood still until guardWalk's 30 s said "stuck"
+// (41.5.38: Ninizoto 13 and Thogg 11 "can't reach the camp point" lines, every one a walk of 73 yalms or more; the one
+// walk under kViaFrom, 49 yalms, arrived in 16 s). The via is asked for with viaStop: never further than kViaStop.
+// Fix round: kViaStop 2.0 (was 3.5): the done test is 3D and the path's last node is snapped, so 0.3 yalms of margin
+// could be lost on a slope. kViaFrom lives here so the test reads the real number. A via asked kViaAsks times without
+// being passed (a partial path that ends short of it) is dropped and the walk goes to its goal (viaSpent).
+inline constexpr float kViaFrom       = 50.0f; // viaFor: a walk this long or longer goes through a via
+inline constexpr float kViaDone       = 4.0f;
+inline constexpr float kPathStopSlack = 0.2f;
+inline constexpr float kViaStop       = 2.0f;
+inline constexpr int   kViaAsks       = 3;
+
+inline constexpr auto viaSpent(const int asks) -> bool
+{
+    return asks >= kViaAsks;
+}
+
+inline constexpr auto viaStop(const float within) -> float
+{
+    return within < kViaStop ? within : kViaStop;
+}
+
+// The bot ends a path asked with this stop-short distance inside the via's done range.
+inline constexpr auto viaPassedAt(const float stop) -> bool
+{
+    return stop + kPathStopSlack < kViaDone;
+}
+
+// WALKS2 fix round (C): the dead line's crossing (bot_route.cpp deadLineCross) is only for a bot that walked to the end
+// of what the mesh allows toward the line. A stall anywhere else in the zone (a fight at the landing, a far search still
+// waiting on the budget, a snag by the entrance) is handled as before the round. Evidence, any one of:
+// - nearLine: the bot is within the stand's judging range of the line itself (kMeshResnapFar);
+// - standReached: the line has a snapped stand and the bot is at it or stepping on from it;
+// - the far planner is finished on this hop with a Partial that is not a chain link (a link that gained nothing: the
+//   true dead end, JOB_FINDINGS' "partial final ... at -6.0,-25.7,-206.0") and the bot stands within kDeadEndNear of
+//   that plan's end;
+// - guardStuck: guardWalk gave up on a stand snapped from far (no far plan exists on that path), after the bot gained
+//   kDeadEndGain or more toward the line on this hop.
+// No fixed point is tested: a bot in from Pashhow starts nearer the line than one from North Gustaberg.
+struct DeadEndFacts
+{
+    bool  nearLine{};
+    bool  standReached{};
+    bool  farFinal{};
+    float toFarEnd{ -1.0f }; // flat, to the final plan's last point (-1: no such plan)
+    bool  guardStuck{};
+    float gained{};          // flat yalms nearer the line than where this hop began
+};
+
+inline constexpr float kDeadEndNear = 40.0f;
+inline constexpr float kDeadEndGain = 50.0f;
+
+inline constexpr auto deadEndReached(const DeadEndFacts& f) -> bool
+{
+    if (f.nearLine || f.standReached)
+    {
+        return true;
+    }
+    if (f.farFinal && f.toFarEnd >= 0.0f && f.toFarEnd <= kDeadEndNear)
+    {
+        return true;
+    }
+    return f.guardStuck && f.gained >= kDeadEndGain;
+}
+
+// The crossing's travel() was refused (a zone-loop hold, a priced bazaar): the walk waits and tries again on the next
+// stall tick, for kDeadRefusedMs from the first refusal; then the stall is handled as before the round (Old), and a
+// later refusal starts a new wait. A wait not looked at for kDeadRefusedStaleMs past its end starts over.
+inline constexpr std::int64_t kDeadRefusedMs      = 2 * 60 * 1000;
+inline constexpr std::int64_t kDeadRefusedStaleMs = 60 * 1000;
+
+enum class DeadRefused : std::uint8_t
+{
+    Wait,
+    Old,
+};
+
+inline constexpr auto deadRefusedStep(std::int64_t& sinceMs, const std::int64_t nowMs) -> DeadRefused
+{
+    if (sinceMs == 0 || nowMs < sinceMs || nowMs - sinceMs > kDeadRefusedMs + kDeadRefusedStaleMs)
+    {
+        sinceMs = nowMs != 0 ? nowMs : 1;
+    }
+    if (nowMs - sinceMs < kDeadRefusedMs)
+    {
+        return DeadRefused::Wait;
+    }
+    sinceMs = 0;
+    return DeadRefused::Old;
+}
+
 } // namespace bots

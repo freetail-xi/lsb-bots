@@ -112,6 +112,9 @@ void warmFootReachFrom(xi::ZoneId from);
 // A different start zone is not held. A wall-clock cap mid-trip does not set this.
 // endRoute does not clear it. clearHopDeny does, on logout.
 auto routeHopHeld(uint32 charId, xi::ZoneId from, xi::ZoneId zone, timer::time_point tick) -> bool;
+// WALKS2 fix round: recruitFootHops(camp, the bot's zone), with the dead line as one hop for a bot whose walk to `camp`
+// stands on that hop with UNBLOCK_GRANTS on. For a leader's own camp walk only (last leg, progress).
+auto campWalkFootHops(const CCharEntity* PChar, xi::ZoneId camp) -> int;
 auto routeHopUntil(uint32 charId, xi::ZoneId from, xi::ZoneId zone) -> timer::time_point;
 void clearHopDeny(uint32 charId);
 
