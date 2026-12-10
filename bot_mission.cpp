@@ -3791,6 +3791,7 @@ auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             floorSaid[bot.charId] = static_cast<uint16>(circle->bcnmId + 1);
             ShowInfoFmt("bots: {} mission battlefield too hard solo: {} (lv {} < {}, needs a party)", bot.name, circle->name, static_cast<int>(PChar->GetMLevel()), floor);
         }
+        noteRescueStuck(bot, rescueStepKey(bot), "mission battlefield too hard solo", false);
         armQuestGate(bot, PChar, fact, questgroup::GateKind::Battlefield, floor, tick); // S415 R52 (3)
         stopTrip(bot, tick, "battlefield too hard solo");
         return true;
@@ -3947,6 +3948,7 @@ auto walkFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
             {
                 ShowInfoFmt("bots: {} mission farm too hard solo: {}", bot.name, look.tooHard);
             }
+            noteRescueStuck(bot, rescueStepKey(bot), "mission farm too hard solo", false);
             trip.mobId = 0;
             armQuestGate(bot, PChar, fact, questgroup::GateKind::Farm, look.hardLevel, tick); // S415 R52 (3)
             stopTrip(bot, tick, "farm too hard solo");
@@ -4165,6 +4167,7 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
                     ShowInfoFmt("bots: {} mission fight too hard {}: {} (lv {}; {} in zone, lowest lv {}{})", bot.name, size > 1 ? "for the party" : "solo",
                                 prettyName(mob->getName()), intended, size, minLevel, healer ? ", healer" : "");
                 }
+                noteRescueStuck(bot, rescueStepKey(bot), size > 1 ? "mission fight too hard for the party" : "mission fight too hard solo", false);
                 armQuestGate(bot, PChar, fact, questgroup::GateKind::Fight, intended - questgroup::bossSlack(1, false), tick); // solo need: lv + 2
                 const bool partied = PChar->PParty != nullptr;
                 const bool afTrip  = trip.af; // Grok AF1: read before stopTrip drops the trip
@@ -4201,6 +4204,7 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
                 ShowInfoFmt("bots: {} mission fight too hard solo: {} (lv {}, Incredibly Tough, needs a party)", bot.name, prettyName(mob->getName()),
                             static_cast<int>(mob->GetMLevel()));
             }
+            noteRescueStuck(bot, rescueStepKey(bot), "mission fight too hard solo", false);
             armQuestGate(bot, PChar, fact, questgroup::GateKind::Fight, static_cast<int>(mob->GetMLevel()), tick); // S415 R52 (3)
             stopTrip(bot, tick, "fight too hard solo");
             return true;
@@ -7656,6 +7660,7 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
             questgroup::runnerFarmRefused(safeSoloPicksOn(), PChar->PParty != nullptr, con))
         {
             ShowInfoFmt("bots: {} subjob quest farm too hard solo: {} (lv {})", bot.name, prettyName(mob->getName()), static_cast<int>(mob->GetMLevel()));
+            noteRescueStuck(bot, rescueStepKey(bot), "subjob quest farm too hard solo", false);
             trip.mobId = 0;
             stopTrip(bot, tick, "farm too hard solo");
             bot.subjobNext = partyready::extendTo<timer::time_point>(bot.subjobNext, tick + std::chrono::minutes(30));
@@ -9734,6 +9739,11 @@ auto limitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
 
 } // namespace
 
+void reopenMissionAfterGrant(Bot& bot, const timer::time_point tick)
+{
+    reopenStep(bot, tick);
+}
+
 auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
 {
     if (!limitBreaksOn())
@@ -9805,6 +9815,22 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         static constexpr const char* kWords[] = { "mission", "subjob quest", "job quest", "limit break", "Gobbiebag", "hourglass", "artifact quest" };
         const timer::time_point until = tick + std::chrono::milliseconds(questgroup::kDeathBackoffMs);
         ShowInfoFmt("bots: {} quest death guard: died {} times on its {} step in 1 h: backs off 2 h", bot.name, n, kWords[kind]);
+        {
+            std::string key;
+            if (bot.mission)
+            {
+                key = rescueStepKey(bot);
+            }
+            else if (kind == 4)
+            {
+                key = "errand:Gobbiebag:0";
+            }
+            else
+            {
+                key = kind == 5 ? "errand:hourglass:0" : fmt::format("errand:{}:{}", kWords[kind], step);
+            }
+            noteRescueStuck(bot, std::move(key), fmt::format("quest death guard: died {} times on its {} step", n, kWords[kind]), false);
+        }
         books.erase(bot.charId);
         if (kind == 4)
         {

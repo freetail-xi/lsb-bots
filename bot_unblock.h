@@ -126,6 +126,7 @@ enum class GrantKind : std::uint8_t
     CraftMaterial, // a recipe material with no source (planSupply "none")
     FishingKit,    // a rod the bot cannot afford, or bait it cannot buy
     Artifact,      // an artifact trade the seeker cannot start (bot_artifact.cpp)
+    Shard,         // a rescue-shard farm drop (bot_shard.cpp). Same 30 min gap as a craft material.
 };
 
 // One craft material or artifact trade per bot per 30 min; one fishing kit per bot per 6 h (the free-tool gap).

@@ -486,6 +486,31 @@ If a table named `freetail_storehouse_prices` has rows, a deposit is paid immedi
 | `AH_FEE_RESERVE` | 1000 | | Player book: do not list if gil after the fee would sit under this. Not used for a storehouse deposit. | They can still pay the fee and have gil left. | `AH_SELL`. |
 | `AH_CENSUS_MINUTES` | 10 | | How often the auction census line is written. | Nothing in the world. A log line on that timer. | `AH_ENABLED` if you want a meaningful count. With it off, the line stays zeros aside from players online. |
 
+## Shards
+
+A shard is an LLM brain that inhabits one bot for a while. The rule code still moves and fights. The shard only picks a goal for that stay. `SHARDS` is the master switch, default false: nothing in this section runs, and `ORB_PILOT` is unchanged. Test server only. It stays off on Freetail.
+
+`RESCUE_SHARDS` (needs `SHARDS`) is the first reason. A rescue attaches to a bot that is stuck on one quest or mission step, tries to get it past that step, then leaves. It does not attach to a bot in a party with a real player, a Sage, a crafter, or a step a switch leaves unbuilt ("not built yet").
+
+The stuck record is fed by the lines that already exist: `quest death guard`, `too hard solo` (mission battlefield, farm, and fight, the subjob farm, and an artifact pop), and `goal blocked`. The same step attaches a rescue after **3** failures or **30** minutes with no progress. At most `SHARD_MAX_ATTACHED` shards are attached at once (default 2) and at most `RESCUE_SHARDS_PER_HOUR` rescues attach in an hour (default 6). Over a limit, one line per bot per hour: `bots: <name> shard refused (rescue: attached cap)` or `hourly cap`. A bot's model calls use `ORB_PILOT_MAX_PER_HOUR`.
+
+Model calls use `ORB_PILOT_MODEL`, or `LLM_MODEL` when that is empty, through the same worker as the orb pilot. HTTP stays off the tick thread. The rule code checks every plan before it runs. A refused plan is one line, and the tool is named back to the model once: `bots: <name> shard refused (<tool>: <why>)`.
+
+`bots: <name> shard attaches (rescue: <why>)` and `bots: <name> shard leaves (rescue: <outcome>)` are the only attach and leave lines. A think is one line: `bots: <name> shard thinks (<trigger>: <tool>: <reason>)`. The shard leaves when the step completes (`step done`), when it calls `done`, after 60 minutes (`timeout`), when the bot logs out (`logout`), when a real player joins the party (`with a player`), or when `SHARDS` or `RESCUE_SHARDS` is turned off (`switch off`). Turning them off stops a hunt that shard started. A model call that does not answer within 2 minutes is `bots: <name> shard: no decision (timed out)`, and that reply is not applied.
+
+Rescue tools, checked before they run:
+
+- `ask_player_help`: one tell to an online real player in the same zone or the level band. One ask per player per 30 minutes. A decline, or no answer in 5 minutes, is remembered for the rest of the UTC day. A monster is asked of a player before any other tool, when a player can still be asked.
+- `group_with_bots`: the existing quest-group party (`QUEST_GROUPS`), for a bot that already has a quest gate and is in that gate's level band.
+- `level_first`: a hunt camp until the given level, the same camp the orb pilot uses.
+- `skip_step_for_now`: park the step and do the next goal on the card.
+- `request_grant`: last resort, only when `UNBLOCK_GRANTS` is on, and only for a farm drop that step is already short. That is the grant the quest gate already makes. A key item or a warp is refused. Logged `bots: <name> granted <thing> (unblock: shard: <why>)`.
+- `done`: leave.
+
+`SHARD_CHRONICLE_DIR` is a Chronicle checkout (empty by default). Only `progress/next/*.lua` is read, as text, never run, and the read happens on the pilot's worker, not on the map tick. A nation mission step (`mission:<nation>:<mission>:<fact>`, nations 0–2) gets that file's walkthrough. Other steps use the card and the stuck lines. Empty means the shard still works from the card and the stuck lines. Nothing from Chronicle is stored in this repository.
+
+Every leave appends one JSON object to `log/bots-shards.jsonl` under the server's log folder. The fields stay in this order: `bot`, `reason`, `step`, `start`, `end`, `calls`, `tools`, `outcome`, `stuck`. `start` and `end` are unix seconds. `tools` and `stuck` are arrays of strings. `reason` is `rescue` for this shard. That file is what a later learning pass reads.
+
 ## Debug
 
 Leave these off in ordinary play. Turn `TICK_PROFILE` on for a few minutes when the tick line looks high, then turn it off.

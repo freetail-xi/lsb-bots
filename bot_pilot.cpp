@@ -213,6 +213,7 @@ struct Decision
     int         status{};
     int         tokens{};
     uint32      epoch{}; // the login this ask belonged to
+    uint8       kind{};  // 0 pilot, 1 shard
 };
 
 // A lasting decision. think carries it out until a stop, and the model is not asked.
@@ -332,6 +333,8 @@ struct Job
     uint32      charId{};
     uint32      epoch{};
     std::string body;
+    uint8       kind{}; // 0 pilot, 1 shard. The same worker, a different tool list.
+    std::string walk;   // shard: chronicle file and mission number, read on this thread. Empty for a pilot.
 };
 
 struct Shared
@@ -356,7 +359,7 @@ void dropPilot(const uint32 charId)
     std::lock_guard lock(shared.mutex);
     for (auto it = shared.jobs.begin(); it != shared.jobs.end();)
     {
-        if (it->charId == charId)
+        if (it->charId == charId && it->kind == 0)
         {
             it = shared.jobs.erase(it);
         }
@@ -367,7 +370,7 @@ void dropPilot(const uint32 charId)
     }
     for (std::size_t i = 0; i < shared.resultIds.size();)
     {
-        if (shared.resultIds[i] != charId)
+        if (shared.resultIds[i] != charId || shared.results[i].kind != 0)
         {
             ++i;
             continue;
@@ -400,8 +403,13 @@ void worker()
         }
 
         Decision result;
+        result.kind = job.kind;
         try
         {
+            if (job.kind == 1 && !job.walk.empty())
+            {
+                shardSpliceWalk(job.body, job.walk);
+            }
             const auto timeout = std::max(5, static_cast<int>(settingOr<int32>("bots.LLM_TIMEOUT", 30)));
             const auto reply   = httpPost(llmUrl(), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), job.body, timeout);
             result.status      = reply.status;
@@ -431,10 +439,15 @@ void worker()
             }
             else
             {
-                result.ok     = true;
-                result.tool   = function->get("name")->str();
-                result.reason = message->get("reasoning_content") != nullptr ? oneLine(message->get("reasoning_content")->str()) : std::string{};
-                if (!knownTool(result.tool))
+                result.ok   = true;
+                result.tool = function->get("name")->str();
+                // A shard tell is a fixed line. A missing reason must not fall back to reasoning_content.
+                if (job.kind == 0 && message->get("reasoning_content") != nullptr)
+                {
+                    result.reason = oneLine(message->get("reasoning_content")->str());
+                }
+                // A shard job keeps the pilot's parser and names its own tools. The shard checks the name.
+                if (job.kind == 0 && !knownTool(result.tool))
                 {
                     result.illegal = true;
                 }
@@ -1926,7 +1939,7 @@ void takeResult(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilo
         const auto      epoch = pilotEpoch(bot.charId);
         for (std::size_t i = 0; i < shared.resultIds.size();)
         {
-            if (shared.resultIds[i] != bot.charId)
+            if (shared.resultIds[i] != bot.charId || shared.results[i].kind != 0)
             {
                 ++i;
                 continue;
@@ -2138,6 +2151,71 @@ auto pilotHoldsStay(const Bot& bot) -> bool
     return isPilot(bot.name) && bot.stay;
 }
 
+void enqueueShardJob(const uint32 charId, const uint32 epoch, std::string body, std::string walk)
+{
+    ensureWorker();
+    {
+        std::lock_guard lock(shared.mutex);
+        shared.jobs.push_back(Job{ charId, epoch, std::move(body), 1, std::move(walk) });
+    }
+    shared.wake.notify_one();
+}
+
+auto takeShardReply(const uint32 charId, const uint32 epoch) -> std::optional<ShardReply>
+{
+    std::lock_guard lock(shared.mutex);
+    for (std::size_t i = 0; i < shared.resultIds.size();)
+    {
+        if (shared.resultIds[i] != charId || shared.results[i].kind != 1)
+        {
+            ++i;
+            continue;
+        }
+        auto got = std::move(shared.results[i]);
+        shared.resultIds.erase(shared.resultIds.begin() + static_cast<std::ptrdiff_t>(i));
+        shared.results.erase(shared.results.begin() + static_cast<std::ptrdiff_t>(i));
+        if (got.epoch != epoch)
+        {
+            continue;
+        }
+        ShardReply reply;
+        reply.ok     = got.ok;
+        reply.tool   = std::move(got.tool);
+        reply.args   = std::move(got.args);
+        reply.reason = std::move(got.reason);
+        reply.status = got.status;
+        reply.epoch  = got.epoch;
+        return reply;
+    }
+    return std::nullopt;
+}
+
+void dropShardJobs(const uint32 charId)
+{
+    std::lock_guard lock(shared.mutex);
+    for (auto it = shared.jobs.begin(); it != shared.jobs.end();)
+    {
+        if (it->charId == charId && it->kind == 1)
+        {
+            it = shared.jobs.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    for (std::size_t i = 0; i < shared.resultIds.size();)
+    {
+        if (shared.resultIds[i] != charId || shared.results[i].kind != 1)
+        {
+            ++i;
+            continue;
+        }
+        shared.resultIds.erase(shared.resultIds.begin() + static_cast<std::ptrdiff_t>(i));
+        shared.results.erase(shared.results.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+}
+
 void pilotOnLogout(const uint32 charId)
 {
     dropPilot(charId);
@@ -2252,7 +2330,7 @@ void pilotThink(Bot& bot, PacketSystem& packets, const timer::time_point tick)
         const auto      epoch = pilotEpoch(bot.charId);
         for (std::size_t i = 0; i < shared.resultIds.size();)
         {
-            if (shared.resultIds[i] != bot.charId)
+            if (shared.resultIds[i] != bot.charId || shared.results[i].kind != 0)
             {
                 ++i;
                 continue;

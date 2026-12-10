@@ -22427,6 +22427,8 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     // Applies a finished decision and may queue the next ask. HTTP stays off this thread.
     pilotThink(bot, packets, tick);
+    // Rescue shard. SHARDS off: returns before any state or any model call.
+    shardThink(bot, packets, tick);
     // Idle starts here, after the once-per-tick upkeep, so that work is not booked as idle.
     // A bot who keeps going still counts it in the gap, which starts at the top of think.
     const auto idleBegan   = tickprof::clock();
@@ -22497,6 +22499,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
             bot.heard.push_back(Heard{ kind, fromName, std::move(message) });
             pilotOnChat(bot, bot.heard.back());
+            shardOnChat(bot, bot.heard.back());
         }
         else if (packet->getType() == static_cast<uint16>(PacketS2C::GP_SERV_COMMAND_MOTIONMES))
         {

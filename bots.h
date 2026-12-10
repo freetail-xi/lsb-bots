@@ -1375,10 +1375,52 @@ inline auto orbPilotModel() -> std::string
 }
 
 // Pilot requests per bot in an hour. 0 means the default, 90.
+// A rescue shard uses this same per-bot cap for its own model calls.
 inline auto orbPilotMaxPerHour() -> uint32
 {
     const auto cap = settingOr<uint32>("bots.ORB_PILOT_MAX_PER_HOUR", 90);
     return cap == 0 ? 90 : cap;
+}
+
+// SHARDS (default false). Off: no shard attaches, and the orb pilot is unchanged.
+inline auto shardsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SHARDS", false); });
+}
+
+// RESCUE_SHARDS (default false). Needs SHARDS. A stuck quest or mission step may get a rescue shard.
+inline auto rescueShardsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return shardsOn() && settingOr<bool>("bots.RESCUE_SHARDS", false); });
+}
+
+// Directory of a Chronicle checkout. Empty: the rescue shard has no walkthrough text.
+// Only progress/next/*.lua is read, and it is parsed as data, never run.
+inline auto shardChronicleDir() -> std::string
+{
+    return settingOr<std::string>("bots.SHARD_CHRONICLE_DIR", std::string{});
+}
+
+// How many shards may be attached on the server at once. 0 means 2.
+inline auto shardMaxAttached() -> int
+{
+    struct Tag;
+    return tickMemo<Tag, int>([] {
+        const auto n = settingOr<uint32>("bots.SHARD_MAX_ATTACHED", 2);
+        return static_cast<int>(n == 0 ? 2 : n);
+    });
+}
+
+// Rescue attaches in an hour, across the server. 0 means 6.
+inline auto rescueShardsPerHour() -> int
+{
+    struct Tag;
+    return tickMemo<Tag, int>([] {
+        const auto n = settingOr<uint32>("bots.RESCUE_SHARDS_PER_HOUR", 6);
+        return static_cast<int>(n == 0 ? 6 : n);
+    });
 }
 
 // JP bots' chat model on the router. Empty uses LLM_MODEL, and the request is unchanged.
@@ -5245,6 +5287,36 @@ auto pilotTakeInvite(Bot& bot, PacketSystem& packets, timer::time_point tick) ->
 auto pilotHoldsStay(const Bot& bot) -> bool;
 // Drop this bot's pilot state and any queued result. A later login starts clean.
 void pilotOnLogout(uint32 charId);
+
+// The pilot's worker also runs shard asks. kind 1 on that queue. A pilot result is never this.
+struct ShardReply
+{
+    bool        ok{};
+    std::string tool;
+    std::string args;
+    std::string reason;
+    int         status{};
+    uint32      epoch{};
+};
+
+void enqueueShardJob(uint32 charId, uint32 epoch, std::string body, std::string walk);
+// The worker reads the chronicle file named in walk and splices it into the ask. The tick does not.
+void shardSpliceWalk(std::string& body, const std::string& walk);
+auto takeShardReply(uint32 charId, uint32 epoch) -> std::optional<ShardReply>;
+void dropShardJobs(uint32 charId);
+
+// The step key the stuck hooks share, from the trip still on the bot. "step" when there is no trip.
+auto rescueStepKey(const Bot& bot) -> std::string;
+// SHARDS and RESCUE_SHARDS off: returns without recording. excluded: the step's switch leaves it unbuilt.
+void noteRescueStuck(Bot& bot, std::string step, std::string line, bool excluded);
+void shardThink(Bot& bot, PacketSystem& packets, timer::time_point tick);
+void shardOnChat(const Bot& bot, const Heard& heard);
+void shardOnLogout(Bot& bot);
+
+// The goal card's own done check (level reached, subjob bit, job open, genkai). False when PChar is null.
+auto goalStepDone(const CCharEntity* PChar, const GoalStep& step) -> bool;
+// A farm grant finished the step. missionNext reopens unless a quest death guard still holds it.
+void reopenMissionAfterGrant(Bot& bot, timer::time_point tick);
 
 // The existing camp choice, the head-out walk, and a gather trip. A reason is why it was refused.
 // Why think would refuse this accept. Null when the invite may be taken.

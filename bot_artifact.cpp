@@ -1094,6 +1094,7 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
             const auto minutes = afq::ladderMinutes(bot.afFails);
             ShowInfoFmt("bots: {} artifact stopped: pop too hard solo ({} lv {}, needs lv {})", bot.name, step.name, nmLevel,
                         nmLevel - questgroup::bossSlack(1, false));
+            noteRescueStuck(bot, fmt::format("errand:artifact quest:{}", fact), "artifact pop too hard solo", false);
             ShowInfoFmt("bots: {} backoff {} minutes before this mission step", bot.name, minutes);
             waitFor(bot, tick, job, std::chrono::minutes(minutes));
             return false;
