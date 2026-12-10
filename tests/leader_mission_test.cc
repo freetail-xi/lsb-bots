@@ -4,6 +4,7 @@
 
 #include "bot_party_ready.h"
 
+#include <cstring>
 #include <iostream>
 
 namespace
@@ -66,7 +67,19 @@ auto main() -> int
     cohort.cohortLeader  = true;
     cohort.cohortParty   = true;
     cohort.recruitOnTrip = true;
-    check(!decideLeaderHold(cohort).hold, "leader in a cohort mission party does not hold");
+    const auto cohortCamp = decideLeaderHold(cohort);
+    check(cohortCamp.hold && cohortCamp.campParty && !cohortCamp.cohortMission, "cohort camp party is held");
+    check(std::strcmp(cohortCamp.reason, "leading a party that is forming") == 0, "cohort camp hold logs leading a party that is forming");
+
+    auto cohortEvent = cohort;
+    cohortEvent.cohortEvent = true;
+    const auto eventParty = decideLeaderHold(cohortEvent);
+    check(!eventParty.hold && eventParty.cohortMission && !eventParty.campParty, "cohort endgame event: the leader keeps the trip");
+
+    auto cohortPull = cohort;
+    cohortPull.recruit = false;
+    cohortPull.campPull = true;
+    check(decideLeaderHold(cohortPull).hold, "cohort party at a camp pull is held");
 
     auto quest = campWorld();
     quest.questTogether = true;
@@ -102,7 +115,8 @@ auto main() -> int
     intoCohort.cohortLeader  = true;
     intoCohort.cohortParty   = true;
     intoCohort.recruitOnTrip = true;
-    check(!decideLeaderHold(intoCohort).hold, "lead handed over into a cohort mission: the new leader does not hold");
+    intoCohort.cohortEvent   = true;
+    check(!decideLeaderHold(intoCohort).hold, "lead handed over into a cohort endgame event: the new leader does not hold");
 
     auto over = campWorld();
     over.listed    = 1;
@@ -134,9 +148,20 @@ auto main() -> int
     poolMate.cohortLeader  = true;
     poolMate.cohortParty   = true;
     poolMate.recruitOnTrip = true;
+    poolMate.cohortEvent   = true;
     poolMate.leaderHasTrip = false;
     const auto mate = decideLeaderHold(poolMate);
-    check(!mate.hold && !mate.memberHeld && !mate.campParty, "a pool member of a cohort-led party on its mission keeps its trip");
+    check(!mate.hold && !mate.memberHeld && !mate.campParty, "a pool member of a cohort event party keeps its trip");
+
+    auto campMate = campWorld();
+    campMate.leads         = false;
+    campMate.cohortLeader  = true;
+    campMate.cohortParty   = true;
+    campMate.recruitOnTrip = true;
+    campMate.leaderHasTrip = false;
+    const auto campMember = decideLeaderHold(campMate);
+    check(campMember.memberHeld && !campMember.hold, "a member of a cohort camp party holds its trip");
+    check(std::strcmp(campMember.reason, "party forming") == 0, "member hold logs party forming");
 
     auto staleWorld = campWorld();
     staleWorld.questTogether = false;
@@ -174,6 +199,168 @@ auto main() -> int
     moved.tripSet     = false;
     moved.factMatches = false;
     check(!questMarkLive(moved), "quest mark clears when the fact moves on");
+
+    // Yatah: one tick she is not the leader ("partied", "party forming"), the party is still the
+    // forming cohort camp, then one tick the member list looks empty. The trip stays held.
+    auto yatah = campWorld();
+    yatah.leads          = false;
+    yatah.cohortLeader   = true;
+    yatah.cohortParty    = true;
+    yatah.recruitOnTrip  = true;
+    yatah.leaderHasTrip  = false;
+    const auto yatahDrop = decideLeaderHold(yatah);
+    check(yatahDrop.memberHeld && std::strcmp(yatahDrop.reason, "party forming") == 0, "Yatah drop: member of the forming cohort party");
+    auto yatahMem = noteLeaderHold({}, yatahDrop);
+
+    auto yatahLeads = campWorld();
+    yatahLeads.cohortLeader  = true;
+    yatahLeads.cohortParty   = true;
+    yatahLeads.recruitOnTrip = true;
+    yatahLeads.wasHeld       = yatahMem.wasHeld;
+    yatahLeads.clearTicks    = yatahMem.clearTicks;
+    const auto yatahStill = decideLeaderHold(yatahLeads);
+    check(yatahStill.hold && !yatahStill.stuck, "Yatah leads the same forming party: the trip stays held");
+    yatahMem = noteLeaderHold(yatahMem, yatahStill);
+
+    auto yatahDip = yatahLeads;
+    yatahDip.listed     = 1;
+    yatahDip.accounted  = 1;
+    yatahDip.wasHeld    = yatahMem.wasHeld;
+    yatahDip.clearTicks = yatahMem.clearTicks;
+    const auto yatahBlip = decideLeaderHold(yatahDip);
+    check(yatahBlip.hold && yatahBlip.stuck, "one tick with nobody else listed: still held");
+    yatahMem = noteLeaderHold(yatahMem, yatahBlip);
+
+    auto yatahBack = yatahLeads;
+    yatahBack.wasHeld    = yatahMem.wasHeld;
+    yatahBack.clearTicks = yatahMem.clearTicks;
+    check(decideLeaderHold(yatahBack).hold, "the forming party is back: the trip does not resume");
+
+    auto endedOnce = campWorld();
+    endedOnce.listed     = 1;
+    endedOnce.accounted  = 1;
+    endedOnce.recruit    = false;
+    endedOnce.wasHeld    = true;
+    endedOnce.clearTicks = 0;
+    const auto oneTick = decideLeaderHold(endedOnce);
+    check(oneTick.stuck && oneTick.hold, "party looks over for one tick: the trip stays held");
+    auto endedTwice = endedOnce;
+    endedTwice.clearTicks = 1;
+    const auto twoTicks = decideLeaderHold(endedTwice);
+    check(!twoTicks.hold && !twoTicks.memberHeld && !twoTicks.stuck, "party still over on the next tick: the trip resumes");
+
+    // The member hold ends because the leader is on a trip or at the circle. That is not an empty
+    // observation, so it must not stick for a tick and drop the member's trip.
+    auto leaderTrip = campMate;
+    leaderTrip.wasHeld       = true;
+    leaderTrip.clearTicks    = 0;
+    leaderTrip.leaderHasTrip = true;
+    const auto released = decideLeaderHold(leaderTrip);
+    check(!released.hold && !released.memberHeld && !released.stuck, "the leader's trip ends the member hold this tick");
+    auto atCircle = campMate;
+    atCircle.wasHeld        = true;
+    atCircle.clearTicks     = 0;
+    atCircle.leaderAtCircle = true;
+    const auto circled = decideLeaderHold(atCircle);
+    check(!circled.hold && !circled.memberHeld && !circled.stuck, "the leader at the circle ends the member hold this tick");
+
+    LeaderHoldWorld loggedIn;
+    loggedIn.partyLocal = true;
+    check(!decideLeaderHold(loggedIn).hold, "login before a session party: the trip is not held");
+    auto session = campWorld();
+    session.cohortLeader  = true;
+    session.cohortParty   = true;
+    session.recruitOnTrip = true;
+    check(decideLeaderHold(session).hold, "session camp already has a member: the trip is held before it can start");
+
+    check(eventGatherWalkHome(true), "event gathering walks home while a camp hold is set");
+    check(eventGatherWalkHome(false), "event gathering walks home with no camp hold");
+
+    const auto untouched = noteLeaderHold({}, {});
+    check(!untouched.wasHeld && !untouched.wasLeader && untouched.clearTicks == 0, "a never-held bot leaves the hold memory empty");
+    const auto stillUntouched = noteLeaderHold(untouched, {});
+    check(!stillUntouched.wasHeld && stillUntouched.clearTicks == 0, "a second unheld tick still leaves the hold memory empty");
+
+    LeaderHoldMemory heldMem;
+    heldMem.wasHeld   = true;
+    heldMem.wasLeader = true;
+    const auto releasedMem = noteLeaderHold(heldMem, {});
+    check(!releasedMem.wasHeld && !releasedMem.wasLeader && releasedMem.clearTicks == 0, "a real release clears the hold memory on that tick");
+
+    LeaderHoldView offTick;
+    offTick.stuck = true;
+    offTick.hold  = true;
+    offTick.leads = true;
+    const auto stuckOnce = noteLeaderHold(heldMem, offTick);
+    check(stuckOnce.wasHeld && stuckOnce.wasLeader && stuckOnce.clearTicks == 1, "one off tick counts as one tick");
+    const auto stuckTwice = noteLeaderHold(stuckOnce, {});
+    check(!stuckTwice.wasHeld && stuckTwice.clearTicks == 0, "the next off tick clears the memory");
+
+    auto gap = campWorld();
+    gap.party      = false;
+    gap.leads      = false;
+    gap.listed     = 0;
+    gap.accounted  = 0;
+    gap.wasHeld    = true;
+    gap.wasLeader  = true;
+    gap.clearTicks = 0;
+    const auto noParty = decideLeaderHold(gap);
+    check(noParty.hold && noParty.stuck && !noParty.memberHeld, "a one-tick party gap keeps the leader hold");
+
+    auto memberGap = campWorld();
+    memberGap.party      = false;
+    memberGap.leads      = false;
+    memberGap.listed     = 0;
+    memberGap.accounted  = 0;
+    memberGap.wasHeld    = true;
+    memberGap.wasLeader  = false;
+    memberGap.clearTicks = 0;
+    const auto memberGone = decideLeaderHold(memberGap);
+    check(memberGone.stuck && !memberGone.hold && !memberGone.memberHeld, "a no-party stuck tick does not take the member hold");
+
+    auto lostLead = campWorld();
+    lostLead.leads      = false;
+    lostLead.wasHeld    = true;
+    lostLead.wasLeader  = true;
+    lostLead.clearTicks = 0;
+    const auto leadLoss = decideLeaderHold(lostLead);
+    check(leadLoss.hold && leadLoss.memberHeld && !leadLoss.stuck, "a one-tick lead loss keeps the leader hold");
+
+    auto signalGap = campWorld();
+    signalGap.leads      = false;
+    signalGap.recruit    = false;
+    signalGap.wasHeld    = true;
+    signalGap.wasLeader  = true;
+    signalGap.clearTicks = 0;
+    const auto lostSignal = decideLeaderHold(signalGap);
+    check(lostSignal.stuck && lostSignal.hold && lostSignal.memberHeld, "a one-tick camp-signal gap keeps the leader and member holds");
+    auto lossMem = noteLeaderHold(heldMem, leadLoss);
+    check(lossMem.wasHeld && !lossMem.wasLeader, "the lead-loss tick does not keep the leader mark");
+    auto stayed = campWorld();
+    stayed.leads      = false;
+    stayed.wasHeld    = lossMem.wasHeld;
+    stayed.wasLeader  = lossMem.wasLeader;
+    stayed.clearTicks = lossMem.clearTicks;
+    const auto memberNow = decideLeaderHold(stayed);
+    check(!memberNow.hold && memberNow.memberHeld, "a lead that stays moved is only a member hold");
+
+    auto poolField = campWorld();
+    poolField.cohortLeader = false;
+    poolField.cohortEvent  = true;
+    poolField.campPull     = true;
+    const auto poolBattle = decideLeaderHold(poolField);
+    check(poolBattle.hold && poolBattle.campParty && !poolBattle.cohortMission, "a pool camp stays a camp when its leader is in a battlefield");
+    auto poolMemberField = poolField;
+    poolMemberField.leads = false;
+    const auto poolMemberHeld = decideLeaderHold(poolMemberField);
+    check(poolMemberHeld.memberHeld && !poolMemberHeld.hold, "a pool camp member stays held in a battlefield");
+
+    auto cohortOff = cohort;
+    cohortOff.cohortEvent = true;
+    cohortOff.wasHeld     = true;
+    cohortOff.wasLeader   = true;
+    const auto cohortReleased = decideLeaderHold(cohortOff);
+    check(!cohortReleased.hold && !cohortReleased.stuck, "a cohort endgame event ends the hold on that tick");
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;

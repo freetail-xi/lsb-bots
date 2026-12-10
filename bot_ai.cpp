@@ -642,11 +642,6 @@ auto eventZoneOn(const xi::ZoneId zone) -> bool
     return (skyOn() && skyZone(zone)) || (seaOn() && seaZone(zone)) || (dynamisOn() && dynamisZone(zone));
 }
 
-auto eventZone(const xi::ZoneId zone) -> bool
-{
-    return skyZone(zone) || seaZone(zone) || dynamisZone(zone);
-}
-
 // Absolute Virtue, and the Jailer of Love it spawns from. Self-defence must not start either fight.
 auto virtueMob(const CBattleEntity* PMob) -> bool
 {
@@ -939,6 +934,12 @@ auto joinGuardStep(Bot& bot, PacketSystem& packets) -> JoinGuard
 // cleared with the server's own "cannot be processed" message, and the bot invites again later.
 // Outside the anonymous namespace: bot_module.cpp calls it (bots.h).
 } // namespace
+
+// leaderHoldView calls this. Sky, Sea, and classic Dynamis; a field camp is none of these.
+auto eventZone(const xi::ZoneId zone) -> bool
+{
+    return skyZone(zone) || seaZone(zone) || dynamisZone(zone);
+}
 
 auto holdPlayerAccept(CCharEntity* PPlayer) -> bool
 {
@@ -17278,8 +17279,8 @@ void beginRecruit(CCharEntity* PLeader, const timer::time_point now)
     rec.spot       = PLeader->loc.p;
     rec.since      = now;
     rec.nextInvite = now;
-    // S415 R29 (6): a row begun while the leader bot is on a mission trip (a cohort or battlefield party forming) is not a
-    // camp party's: onMission does not drop the leader's trip for it.
+    // Opened while a trip was set. The camp hold still applies; onTrip is not an exemption.
+    // clearTripMarks clears it when the trip ends, except a cohort party between steps.
     if (const auto* who = missionBot(PLeader->id); who != nullptr && who->mission)
     {
         rec.onTrip = true;
@@ -21651,6 +21652,9 @@ void forgetPartyHolds(const uint32 charId)
     inviteHolds.erase(charId);
     allianceDeclineTold.erase(charId);
     dropLeadHandoff(charId);
+    // A queued logout skips think, so a hold would otherwise stick on the next session's first tick.
+    forgetLeaderHold(charId);
+    clearLeaderDropLog(charId);
 }
 
 namespace
@@ -25948,7 +25952,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
 
     // The half hour before a slot: the leader walks home and holds there. Members follow. A real player's party stays put.
-    if (eventScheduleOn() && !company.player && eventGathering(botCohort(bot)) && !eventSitsOut(bot) && !bot.hourglass && !bot.mission && !bot.bag)
+    // onMission already ran this tick. eventGatherWalkHome is the camp-hold decision: a hold must not block the walk.
+    if (eventScheduleOn() && !company.player && eventGathering(botCohort(bot)) && !eventSitsOut(bot) && !bot.hourglass && !bot.mission && !bot.bag &&
+        partyready::eventGatherWalkHome(campHold.hold))
     {
         const auto cohort = botCohort(bot);
         const bool leads  = PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar;

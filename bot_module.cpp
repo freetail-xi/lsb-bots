@@ -181,7 +181,7 @@ constexpr auto kPresenceInterval = std::chrono::seconds(5);
 constexpr auto kHandoffInterval  = std::chrono::seconds(3); // arrivals and expired handoffs, not every tick
 constexpr auto kHandoffBusyRetry = std::chrono::seconds(3); // zone pass may still hold them; try the row again after this
 constexpr auto kBalanceInterval  = std::chrono::seconds(30);
-constexpr auto kGroupingInterval = std::chrono::seconds(4); // one recruit step: an invite, or a new party
+constexpr auto kGroupingInterval = bots::kGroupingInterval; // one recruit step: an invite, or a new party
 constexpr auto kSlowStep         = std::chrono::milliseconds(200);
 constexpr auto kCrowdWait        = std::chrono::minutes(3); // over the nation cap: wait, then log in anyway
 
