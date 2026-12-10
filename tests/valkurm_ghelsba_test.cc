@@ -147,16 +147,19 @@ auto search(const Start& s, const std::uint16_t goal, const float speed, const b
     { return kDungeon[l.to] && l.to != goal && !bots::partylocal::dungeonFree(realId(l.to), realId(goal)); };
     const auto exitOpen = [&](const Line& l) -> bool
     {
-        if (counted(l) && !dungeonPass)
+        const bool oldton = bots::partylocal::oldtonThrough(realId(l.to), realId(goal), realId(l.from));
+        const bool dead   = bots::partylocal::deadLine(realId(l.from), l.tag, 0);
+        switch (bots::partylocal::roadLineReject(oldton || dead, counted(l), dungeonPass))
         {
-            skipped = true;
-            return false;
+            case bots::partylocal::RoadLine::Shared:
+                return false;
+            case bots::partylocal::RoadLine::Dungeon:
+                skipped = true;
+                return false;
+            case bots::partylocal::RoadLine::Open:
+                return true;
         }
-        if (bots::partylocal::oldtonThrough(realId(l.to), realId(goal), realId(l.from)))
-        {
-            return false;
-        }
-        return !bots::partylocal::deadLine(realId(l.from), l.tag, 0);
+        return false;
     };
     int bestGoal = -1;
     while (true)

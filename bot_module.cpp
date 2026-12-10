@@ -703,6 +703,9 @@ auto recruitKeep(const CCharEntity* PChar, const uint32 charId) -> RecruitKeep
 // Logout leaves a 0 id untouched.
 void applyRecruit(const bots::Bot& bot, const bool keep, const uint32 partyId, const bool writeZero)
 {
+    // Logout noted the stay member while this bot still led. Shutdown has since passed the lead (or repairZonedLogout
+    // has). The rows move here, before the next think, including when the recruit row is kept.
+    bots::takeLeadDryStay(bot.charId, true);
     if (keep)
     {
         if (auto* rec = bots::recruitByLeader(bot.charId); rec != nullptr && rec->partyId == 0 && (partyId != 0 || writeZero))
@@ -5791,6 +5794,8 @@ class BotModule : public CPPModule
     void repairZonedLogout(bots::Bot& bot, CCharEntity* PChar, const HeldLogout& held)
     {
         releaseParty(PChar);
+        // RemoveMember has passed the lead. The note was taken in logout() before PParty changed.
+        bots::takeLeadDryStay(bot.charId, true);
         if (PChar->playerConfig.RecruitFlg)
         {
             PChar->playerConfig.RecruitFlg = false;
@@ -5885,6 +5890,9 @@ class BotModule : public CPPModule
         bots::crafterForget(bot);
 
         // Before Shutdown. removeCharFromZone's shutdown branch clears PParty, so a later read cannot see the party.
+        // The dry camps are still keyed by this leader. A member who stays lets takeLeadDryStay name the new leader
+        // once SetLeader has run (finishLogout / repairZonedLogout).
+        bots::noteLeaderDryStay(PChar);
         const auto recruit = recruitKeep(PChar, bot.charId);
 
         if (PChar != nullptr && PChar->loc.zone != nullptr)

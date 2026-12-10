@@ -1154,6 +1154,16 @@ void endApartRows(uint32 leaderId, uint32 memberId);
 void leaveOrBreakUp(Bot& bot, PacketSystem& packets, const bool breakUp)
 {
     auto* PChar = bot.entity();
+    // Read before the packet. A leave or break-up in an event is refused, and the bot is still leading.
+    const bool wasInParty = PChar != nullptr && PChar->PParty != nullptr;
+    const bool wasLeading = wasInParty && PChar->PParty->GetLeader() == PChar;
+    // A leader who only leaves passes the lead. The dry camps move with it; this bot keeps none. A break-up
+    // ends the party, so the rows stay with this bot. Noted before the packet: SetLeader runs inside the send.
+    const bool passLead = !breakUp && wasLeading;
+    if (passLead)
+    {
+        noteLeaderDryStay(PChar);
+    }
     // S415 R17: the invite origins this membership wrote end with it (a leader leaving or breaking up ends its own
     // rows too). Kept either way: only written with PARTY_LOCAL_FIRST on.
     partylocal::forgetOriginsOfMember(PChar->id);
@@ -1184,6 +1194,20 @@ void leaveOrBreakUp(Bot& bot, PacketSystem& packets, const bool breakUp)
         auto packet                                    = makePacket<GP_CLI_COMMAND_GROUP_LEAVE>();
         packet->as<GP_CLI_COMMAND_GROUP_LEAVE>()->Kind = PartyKind::Party;
         send(bot, packets, *packet);
+    }
+    // The leave packet is handled before send returns (SetLeader has run). A refused leave leaves the note unused.
+    if (passLead)
+    {
+        takeLeadDryStay(PChar->id, true);
+    }
+    // The joins were for this party. Clear them only once the bot has actually left or stopped leading.
+    // A refused packet leaves the bot where it was, and those requests are still answered.
+    const bool inParty = PChar != nullptr && PChar->PParty != nullptr;
+    const bool leading = inParty && PChar->PParty->GetLeader() == PChar;
+    if (!bot.heldJoins.empty() && ((wasInParty && !inParty) || (wasLeading && !leading)))
+    {
+        ShowInfoFmt("bots: {} drops {} held join request(s): left the party", bot.name, bot.heldJoins.size());
+        bot.heldJoins.clear();
     }
 }
 
@@ -3204,6 +3228,9 @@ auto linkersBeside(CMobEntity* PMob) -> int
     return count;
 }
 
+void rememberDryLeader(const CCharEntity* PChar);
+void moveDryOnLead(const CCharEntity* PLeader, uint32 recruitKey, uint32 alsoFrom = 0);
+
 namespace
 {
 
@@ -4551,8 +4578,14 @@ constexpr int    kRemoteHopWeight = 40; // zone-line hops, added to the level-fi
 // (recruitRoadBlocked: only penalised lines; S415 R29: North Gustaberg judged on the leader's level, as the planner splits
 // it). A head-out that finds
 // nothing with reach on asks again with it off (the failure memory stays).
-// S415 R33 (PARTY_LOCAL_FIRST): camp rows each party leader left bound-dry (pullcap::DryRows, 30 min).
+// S415 R33 (PARTY_LOCAL_FIRST): camp rows a party left bound-dry (pullcap::DryRows, 30 min). The key is the
+// current leader; takeDryRows moves them when the lead changes.
 pullcap::DryRows boundDryRows;
+// Camp key -> the leader id those rows are stored under. SetLeader renumbers the party id; the camp key does not,
+// so a second lead change still finds the rows the first change moved (the recruit key can lag behind).
+std::unordered_map<uint32, uint32> dryRowLeader;
+// Leader about to leave -> the other members, so the new leader can be read after SetLeader.
+std::unordered_map<uint32, std::vector<uint32>> dryLeaveStay;
 // S415 R48 item 4 (a): leaders whose head-out ran out with progress; the next pick asks that camp again (one-shot).
 campreach::ChainBook campChains;
 // S415 R49 item 3b: each leader's last-leg extension (one per head-out). 3c: camp points its in-zone walk gave up on.
@@ -4800,6 +4833,7 @@ void eraseCampRecords(const uint32 key)
     tableStays.erase(key);
     campWalks.erase(key);
     releaseCampClaim(key);
+    dryRowLeader.erase(key);
 }
 
 // Drop the stay, the claim, and the party walk for this key, and every party id that pointed at it.
@@ -6682,6 +6716,7 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
             else if (gaveUp && !busy && partyRested(PChar))
             {
                 pullcap::noteDryRow(boundDryRows, PChar->id, stay->index, tickMs(tick));
+                rememberDryLeader(PChar);
                 dropPartyCamp(bot, PChar, PChar->getZone(),
                               pullClockV2On() ? "camp clock: nothing pulled and no other camp for 5 min after the move was due"
                                               : "no prey inside its window and no other camp for 5 min",
@@ -6784,6 +6819,7 @@ void watchCampLevel(Bot& bot, CCharEntity* PChar, const std::set<uint32>& botIds
                 // S415 R33: this row is left out of this party's camp picks for 30 min (CampAvoid::avoidsRow), so the next
                 // camp's own dry mark does not send it back here.
                 pullcap::noteDryRow(boundDryRows, PChar->id, stay->index, tickMs(tick));
+                rememberDryLeader(PChar);
             }
             if (!stay->outgrown)
             {
@@ -17233,6 +17269,214 @@ void endRecruit(const uint32 leaderId, const timer::time_point now)
     leadCooldown[leaderId] = now + std::chrono::minutes(minutes == 0 ? 1 : minutes);
 }
 
+void rememberDryLeader(const CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return;
+    }
+    const auto key = campKeyForChar(PChar);
+    if (key != 0)
+    {
+        dryRowLeader[key] = PChar->id;
+    }
+    if (auto* rec = recruitByLeader(PChar->id); rec != nullptr)
+    {
+        rec->dryHolder = PChar->id;
+    }
+}
+
+// from's dry camps move onto to. Every camp key that still names from follows.
+void passLeadDryRows(const uint32 from, const uint32 to)
+{
+    if (from == 0 || to == 0 || from == to)
+    {
+        return;
+    }
+    pullcap::takeDryRows(boundDryRows, from, to);
+    for (auto& row : dryRowLeader)
+    {
+        if (row.second == from)
+        {
+            row.second = to;
+        }
+    }
+    for (auto& row : recruits)
+    {
+        if (row.second.dryHolder == from)
+        {
+            row.second.dryHolder = to;
+        }
+    }
+}
+
+// The recruit key can still be an earlier leader after a double lead change. Move the camp key's leader, the
+// recruit row's dryHolder (it survives a dropped camp), and the recruit key. A member's own rows stay put:
+// a break-up leaves them on that bot, and the next party must not inherit them.
+void moveDryOnLead(const CCharEntity* PLeader, const uint32 recruitKey, const uint32 alsoFrom)
+{
+    if (PLeader == nullptr || PLeader->PParty == nullptr)
+    {
+        return;
+    }
+    const auto to = PLeader->id;
+    if (to == 0)
+    {
+        return;
+    }
+    auto key = campKeyForParty(PLeader->PParty->GetPartyID());
+    if (key == 0)
+    {
+        key = campKeyOnParty(PLeader);
+    }
+    uint32 tracked = 0;
+    if (key != 0)
+    {
+        if (const auto it = dryRowLeader.find(key); it != dryRowLeader.end())
+        {
+            tracked = it->second;
+        }
+    }
+    pullcap::takeDryRows(boundDryRows, tracked, to);
+    pullcap::takeDryRows(boundDryRows, alsoFrom, to);
+    pullcap::takeDryRows(boundDryRows, recruitKey, to);
+    if (key != 0)
+    {
+        dryRowLeader[key] = to;
+    }
+}
+
+void noteLeaderDryStay(const CCharEntity* PChar)
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
+    {
+        return;
+    }
+    std::vector<uint32> stays;
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member != nullptr && member != PChar && member->objtype == TYPE_PC && member->id != 0)
+        {
+            stays.push_back(member->id);
+        }
+    }
+    if (stays.empty())
+    {
+        dryLeaveStay.erase(PChar->id);
+        return;
+    }
+    dryLeaveStay[PChar->id] = std::move(stays);
+}
+
+// partyid is the leader's char id. No row: that character is not in a party. A failed read is distinct from that.
+namespace
+{
+enum class PartyIdRead : uint8
+{
+    None,
+    Unknown,
+    Found,
+};
+
+struct PartyIdOf
+{
+    PartyIdRead kind{ PartyIdRead::Unknown };
+    uint32      id{};
+};
+
+auto partyIdOf(const uint32 charId) -> PartyIdOf
+{
+    const auto row = ([&]
+    {
+        bots::BotDbTimer t;
+        return db::preparedStmt("SELECT partyid FROM accounts_parties WHERE charid = ? LIMIT 1", charId);
+    }());
+    if (!row)
+    {
+        return {};
+    }
+    if (row->rowsCount() == 0 || !row->next())
+    {
+        return { PartyIdRead::None, 0 };
+    }
+    return { PartyIdRead::Found, row->get<uint32>("partyid") };
+}
+} // namespace
+
+void takeLeadDryStay(const uint32 from, const bool dropIfUnmoved)
+{
+    const auto it = dryLeaveStay.find(from);
+    if (it == dryLeaveStay.end())
+    {
+        return;
+    }
+    const auto stays    = it->second;
+    uint32     agreed  = 0;
+    bool       unmoved = false;
+    bool       unknown = false;
+    bool       clash   = false;
+    for (const auto stayId : stays)
+    {
+        uint32 to = 0;
+        if (const auto* stay = zoneutils::GetChar(stayId); stay != nullptr)
+        {
+            if (stay->PParty == nullptr)
+            {
+                continue;
+            }
+            // SetLeader writes the new leader's char id into the party id even when that leader is on another map.
+            const auto* neu = stay->PParty->GetLeader();
+            to              = neu != nullptr ? neu->id : stay->PParty->GetPartyID();
+        }
+        else
+        {
+            // Zone-out drops the character from the zone list while the party row remains.
+            const auto read = partyIdOf(stayId);
+            if (read.kind == PartyIdRead::Unknown)
+            {
+                unknown = true;
+                continue;
+            }
+            if (read.kind != PartyIdRead::Found)
+            {
+                continue;
+            }
+            to = read.id;
+        }
+        if (to == 0 || to == from)
+        {
+            unmoved = true;
+            continue;
+        }
+        if (agreed == 0)
+        {
+            agreed = to;
+        }
+        else if (agreed != to)
+        {
+            clash = true;
+        }
+    }
+    // One new leader, and nobody still naming this one. A member who has joined a different party does not
+    // get these rows. A refused leave or a party that ended leaves them here.
+    if (agreed != 0 && !unmoved && !clash)
+    {
+        dryLeaveStay.erase(from);
+        passLeadDryRows(from, agreed);
+        return;
+    }
+    // A witness that could not be read keeps the note so the next take can still move them.
+    if (unknown && !unmoved && !clash)
+    {
+        return;
+    }
+    if (unmoved && !dropIfUnmoved)
+    {
+        return;
+    }
+    dryLeaveStay.erase(from);
+}
+
 void dropRecruit(const uint32 charId)
 {
     // A member has no recruit row. Handoff still calls this, and that member is still in the party.
@@ -17414,6 +17658,12 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
     if (pick == recruits.end())
     {
         bindCampFromParty(PChar);
+        // The old leader already left the member list, so the rekey below never runs. The camp key (if one remains)
+        // still names whoever last held the rows, and those move onto this leader.
+        if (PLeader != nullptr && PChar->id == PLeader->id)
+        {
+            moveDryOnLead(PChar, 0);
+        }
         return nullptr;
     }
     auto it = pick;
@@ -17435,10 +17685,16 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
         }
         if (!inserted.inserted)
         {
-            // That leader already has a row. Put this party back on its old key.
+            // That leader already has a row. Put this party back on its old key. The dry camps still follow the
+            // leader avoidsRow will ask (takeDryRows); the recruit key is not that leader.
             inserted.node.key() = oldId;
             auto restored       = recruits.insert(std::move(inserted.node));
-            return restored.inserted ? &restored.position->second : &inserted.position->second;
+            auto* kept          = restored.inserted ? &restored.position->second : &inserted.position->second;
+            // alsoFrom is whoever last held the rows. The recruit key stays on the earlier leader.
+            const auto also = kept->dryHolder;
+            moveDryOnLead(PChar, oldId, also);
+            kept->dryHolder = PLeader->id;
+            return kept;
         }
         if (const auto tried = departRefused.find(oldId); tried != departRefused.end())
         {
@@ -17457,6 +17713,11 @@ auto recruitFor(const CCharEntity* PChar) -> PartyRecruit*
             }
             noteOutingZones();
         }
+        // The dry camps follow the previous leader of this party, not only the recruit key. A second lead change
+        // before this rekey leaves the recruit key on an earlier leader and strands the one in between.
+        const auto also = inserted.position->second.dryHolder;
+        moveDryOnLead(PChar, oldId, also);
+        inserted.position->second.dryHolder = PLeader->id;
         return &inserted.position->second;
     }
     adoptPartyId(it->second, partyId, PChar);
@@ -22296,9 +22557,42 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         {
             using Data             = GP_SERV_COMMAND_PARTYREQ::PacketData;
             constexpr auto payload = sizeof(GP_SERV_HEADER);
-            if (packet->ref<uint8>(payload + offsetof(Data, Status)) == static_cast<uint8>(GP_SERV_COMMAND_PARTYREQ_STATUS::Requesting))
+            static_assert(kPartyReqStopped == static_cast<uint8>(GP_SERV_COMMAND_PARTYREQ_STATUS::Stopped));
+            const auto status = packet->ref<uint8>(payload + offsetof(Data, Status));
+            const auto id     = packet->ref<uint32>(payload + offsetof(Data, UniqueNo));
+            if (status == static_cast<uint8>(GP_SERV_COMMAND_PARTYREQ_STATUS::Requesting))
             {
-                joinRequest = { packet->ref<uint32>(payload + offsetof(Data, UniqueNo)), packet->ref<uint16>(payload + offsetof(Data, ActIndex)) };
+                const auto act = packet->ref<uint16>(payload + offsetof(Data, ActIndex));
+                // One slot per tick. A second asker is kept (the five-minute expiry still drops it) instead of
+                // overwriting the first.
+                const bool same = joinRequest.has_value() && joinRequest->first == id;
+                if (holdExtraJoin(joinRequest.has_value(), same))
+                {
+                    if (std::ranges::none_of(bot.heldJoins, [&](const auto& row) { return row.first == id; }))
+                    {
+                        bot.heldJoins.emplace_back(id, tick);
+                    }
+                }
+                else
+                {
+                    joinRequest = { id, act };
+                }
+            }
+            else if (partyReqStopped(status))
+            {
+                // Cancelled, or the request timed out. A held row would otherwise be invited later and sit on the
+                // one outgoing invite, so the next person waits.
+                const bool held    = eraseHeldJoin(bot.heldJoins, id);
+                const bool pending = joinRequest.has_value() && joinRequest->first == id;
+                if (pending)
+                {
+                    joinRequest.reset();
+                }
+                if (held || pending)
+                {
+                    const auto* who = zoneutils::GetChar(id);
+                    ShowInfoFmt("bots: {} drops {}'s join request: stopped", bot.name, who != nullptr ? who->getName() : std::to_string(id));
+                }
             }
         }
         else if (packet->getType() == static_cast<uint16>(PacketS2C::GP_SERV_COMMAND_BATTLE_MESSAGE))
@@ -22360,34 +22654,6 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         }
     }
     pktSpan.finish();
-
-    // S415 R26: a /prcmd join request that came in while this leader held its invites (zoning, or within 3 s of a
-    // zone-in) is answered once the hold ends, one per tick, through the same handling as a fresh one (the room kick,
-    // the harem mark). The row leaves heldJoins only when that handling runs (joinReplayed), so a tick that takes
-    // another branch keeps it. Five minutes at most.
-    bool joinReplayed = false;
-    if (!bot.heldJoins.empty())
-    {
-        std::erase_if(bot.heldJoins,
-                      [&](const auto& row)
-                      {
-                          if (tick - row.second < std::chrono::minutes(5))
-                          {
-                              return false;
-                          }
-                          const auto* PAsk = zoneutils::GetChar(row.first);
-                          ShowInfoFmt("bots: {} drops a held join request from {} (5 min)", bot.name, PAsk != nullptr ? PAsk->getName() : std::to_string(row.first));
-                          return true;
-                      });
-        if (!joinRequest && !bot.heldJoins.empty() && !invitesHeldByZoning(bot, PChar))
-        {
-            const auto  id   = bot.heldJoins.front().first;
-            const auto* PAsk = zoneutils::GetChar(id);
-            const bool  same = PAsk != nullptr && PAsk->loc.zone != nullptr && PChar->loc.zone != nullptr && PAsk->getZone() == PChar->getZone();
-            joinRequest      = { id, same ? PAsk->targid : uint16{ 0 } };
-            joinReplayed     = true;
-        }
-    }
 
     // A trade request is answered before a zone-out, so the player's window does not sit on a character that just left.
     if (PChar->loc.zone != nullptr && !crafterKeepsTrade(bot))
@@ -23070,6 +23336,51 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         declineInvite(bot, packets);
     }
 
+    // S415 R26: a /prcmd join that arrived while invites were held is answered once the hold ends, one per tick,
+    // through the same branch as a fresh one. This sits after watchTooFew and the leaves: a break-up earlier in
+    // this think has already cleared the list, so that replay is not invited on the way out.
+    // Five minutes at most. Stopped, leaving, and no longer leading drop the rows. A second Requesting packet
+    // this tick is already on the list (holdExtraJoin); the expiry below is the one it keeps.
+    {
+        const bool inParty = PChar->PParty != nullptr;
+        const bool leading = inParty && PChar->PParty->GetLeader() == PChar;
+        if (heldJoinsDropped(bot.heldJoinParty != 0, bot.heldJoinLed, inParty, leading))
+        {
+            if (!bot.heldJoins.empty())
+            {
+                ShowInfoFmt("bots: {} drops {} held join request(s): {}", bot.name, bot.heldJoins.size(),
+                            inParty ? "not leading" : "left the party");
+                bot.heldJoins.clear();
+            }
+            // The in-tick request was for the party that just ended. A solo bot who was already solo does not
+            // come through heldJoinsDropped, so a fresh request there is still answered.
+            joinRequest.reset();
+        }
+        bot.heldJoinParty = inParty ? PChar->PParty->GetPartyID() : 0;
+        bot.heldJoinLed   = leading;
+    }
+    if (!bot.heldJoins.empty())
+    {
+        std::erase_if(bot.heldJoins,
+                      [&](const auto& row)
+                      {
+                          if (tick - row.second < std::chrono::minutes(5))
+                          {
+                              return false;
+                          }
+                          const auto* PAsk = zoneutils::GetChar(row.first);
+                          ShowInfoFmt("bots: {} drops a held join request from {} (5 min)", bot.name, PAsk != nullptr ? PAsk->getName() : std::to_string(row.first));
+                          return true;
+                      });
+        if (!bot.heldJoins.empty() && replayHeldJoin(joinRequest.has_value(), invitesHeldByZoning(bot, PChar)))
+        {
+            const auto  id   = bot.heldJoins.front().first;
+            const auto* PAsk = zoneutils::GetChar(id);
+            const bool  same = PAsk != nullptr && PAsk->loc.zone != nullptr && PChar->loc.zone != nullptr && PAsk->getZone() == PChar->getZone();
+            joinRequest      = { id, same ? PAsk->targid : uint16{ 0 } };
+        }
+    }
+
     // A party idle in a town. SMALL_PURSE buys one early piece from a vendor already in that town, armed or not.
     // An empty main hand with PLAYER_ITEMS also buys a weapon here. An invite is answered before either walk starts.
     if (PChar->PParty != nullptr)
@@ -23341,11 +23652,9 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     }
     else if (joinRequest && (PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar))
     {
-        // S415 R26: a held request being answered now leaves the held list (held again below if the hold is back).
-        if (joinReplayed && !bot.heldJoins.empty() && bot.heldJoins.front().first == joinRequest->first)
-        {
-            bot.heldJoins.erase(bot.heldJoins.begin());
-        }
+        // A held row for this asker is answered now, replayed or a fresh packet over the same id. The zoning
+        // hold below may put it back. Erasing only the replay left a fresh packet's row to be invited again.
+        eraseHeldJoin(bot.heldJoins, joinRequest->first);
         // A player who asked in with /prcmd. Same band as every other invite. Unknown level: let it through.
         const auto span   = partySpan(PChar);
         const int  lo     = span.lo;

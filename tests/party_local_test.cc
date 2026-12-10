@@ -419,6 +419,34 @@ auto main() -> int
         check(taken.drops == 1 && taken.any() && !localStats().any(), "take returns and clears");
     }
 
+    // A shared reject is not reported as a dungeon skip, so pass 2 is not asked to walk a line it will refuse.
+    check(roadLineReject(true, true, false) == RoadLine::Shared, "a sealed or dead dungeon line is not a dungeon skip");
+    check(roadLineReject(false, true, false) == RoadLine::Dungeon, "pass 1 leaves a counted dungeon out");
+    check(roadLineReject(false, true, true) == RoadLine::Open, "pass 2 may walk that dungeon");
+    check(roadLineReject(false, false, false) == RoadLine::Open, "an ordinary line is not a skip");
+    check(roadLineReject(true, false, true) == RoadLine::Shared, "pass 2 still refuses a shared reject");
+
+    // A shared reject does not set the search's skipped flag, so pass 2 is not asked to walk the line again.
+    const auto marksSkipped = [](const bool shared, const bool counted) -> bool
+    {
+        switch (roadLineReject(shared, counted, false))
+        {
+            case RoadLine::Dungeon:
+                return true;
+            case RoadLine::Shared:
+            case RoadLine::Open:
+                return false;
+        }
+        return false;
+    };
+    const bool sealed = oldtonThrough(kOldtonMovalpolos, kSelbina, kNorthGustaberg);
+    const bool dead   = deadLine(kKonschtatHighlands, "z304");
+    const bool offNg  = ngLineOffLevel(kNorthGustaberg, "z2y8", true);
+    check(sealed && !marksSkipped(sealed, true), "a sealed Oldton edge leaves skipped false");
+    check(dead && !marksSkipped(dead, true), "a dead edge leaves skipped false");
+    check(offNg && !marksSkipped(offNg, true), "an off-level North Gustaberg line leaves skipped false");
+    check(marksSkipped(false, true), "a counted dungeon on pass 1 still sets skipped");
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

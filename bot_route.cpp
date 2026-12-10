@@ -2102,26 +2102,23 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             }
             // S415 R34c: any other walk counts the dungeons it crosses (not the goal, nor what the goal lies behind): none
             // on the first pass, up to kMaxRoadDungeons on the dungeon pass (lineTarget moves up a tier, or refuses).
-            const bool counted = countDungeons && dungeonZone(out.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal));
-            if (counted && !search.dungeonPass)
+            // The Oldton seal, a dead line, a zone with no index, and a North Gustaberg line off the walker's level
+            // are shared rejects. They are not a dungeon skip: pass 2 would refuse them too, and skippedDungeon
+            // would send the search around again for nothing. Which lines are accepted does not change.
+            const bool counted  = countDungeons && dungeonZone(out.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal));
+            const bool oldton   = partylocal::oldtonThrough(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal), static_cast<uint16>(out.from));
+            const bool dead     = partylocal::deadLine(static_cast<uint16>(out.from), out.tag, out.lineId);
+            const auto dest     = zoneIndex(out.to);
+            const bool offLevel = partylocal::ngLineOffLevel(search.nodes.zone(u), out.tag, search.nodes.isTerrace(u));
+            switch (partylocal::roadLineReject(oldton || dead || dest < 0 || offLevel, counted, search.dungeonPass))
             {
-                search.skippedDungeon = true;
-                return false;
-            }
-            // S415 R31: Oldton Movalpolos is a road only to itself (partylocal::oldtonThrough).
-            if (partylocal::oldtonThrough(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal), static_cast<uint16>(out.from)))
-            {
-                return false;
-            }
-            // S415 R34: a line known unwalkable this way (Konschtat z304 -> Valkurm) is not a walk edge.
-            if (partylocal::deadLine(static_cast<uint16>(out.from), out.tag, out.lineId))
-            {
-                return false;
-            }
-            const auto dest = zoneIndex(out.to);
-            if (dest < 0)
-            {
-                return false;
+                case partylocal::RoadLine::Shared:
+                    return false;
+                case partylocal::RoadLine::Dungeon:
+                    search.skippedDungeon = true;
+                    return false;
+                case partylocal::RoadLine::Open:
+                    break;
             }
             // S415 R29: a North Gustaberg line leaves only from its own level (lowland / plateau or terrace).
             const auto target = search.nodes.lineTarget(u, out.tag, static_cast<uint16>(dest), out.destination.y, counted);
@@ -2168,31 +2165,29 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 continue;
             }
-            const bool counted = countDungeons && dungeonZone(edge.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal));
-            if (counted && !search.dungeonPass)
+            const bool counted  = countDungeons && dungeonZone(edge.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal));
+            const bool oldton   = partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), static_cast<uint16>(edge.from));
+            const bool dead     = partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId);
+            const auto dest     = zoneIndex(edge.to);
+            const bool offLevel = partylocal::ngLineOffLevel(search.nodes.zone(u), edge.tag, search.nodes.isTerrace(u));
+            // Shared rejects first (exitOpen uses the same order). A dead, sealed, or off-level line is not a dungeon skip.
+            switch (partylocal::roadLineReject(oldton || dead || dest < 0 || offLevel, counted, search.dungeonPass))
             {
-                search.skippedDungeon = true;
-                continue;
-            }
-            if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), static_cast<uint16>(edge.from)))
-            {
-                continue;
-            }
-            if (partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId))
-            {
-                // Log only. z304 is dropped here, before the landing-door check, so refusedDoorTo cannot name Valkurm.
-                // The walk line says so when this search started on that line (u == start: standing in Konschtat).
-                if (partyLocalFirstOn() && u == search.start &&
-                    partylocal::valkurmDeadSkip(static_cast<uint16>(edge.from), static_cast<uint16>(edge.to)))
-                {
-                    search.valkurmLineDead = true;
-                }
-                continue;
-            }
-            const auto  dest = zoneIndex(edge.to);
-            if (dest < 0)
-            {
-                continue;
+                case partylocal::RoadLine::Shared:
+                    // Log only. z304 is dropped here, before the landing-door check, so refusedDoorTo cannot name Valkurm.
+                    // The walk line says so when this search started on that line (u == start: standing in Konschtat).
+                    // An Oldton seal on the same edge continues without the log, as the seal check used to come first.
+                    if (dead && !oldton && partyLocalFirstOn() && u == search.start &&
+                        partylocal::valkurmDeadSkip(static_cast<uint16>(edge.from), static_cast<uint16>(edge.to)))
+                    {
+                        search.valkurmLineDead = true;
+                    }
+                    continue;
+                case partylocal::RoadLine::Dungeon:
+                    search.skippedDungeon = true;
+                    continue;
+                case partylocal::RoadLine::Open:
+                    break;
             }
             // S415 R29: North Gustaberg is two nodes (R28's blanket terrace-line skip is gone). A line leaves only from its
             // own level, and one into the zone lands on the node its landing y picks: lowland -> z2y2 -> South Gustaberg

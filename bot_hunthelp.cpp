@@ -7,6 +7,7 @@
 #include "bots.h"
 
 #include "bot_harem_data.h"
+#include "bot_hunt_scan.h"
 #include "bot_order_help.h"
 #include "bot_route.h"
 
@@ -1572,6 +1573,11 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     {
         for (const auto& [id, other] : gHelp)
         {
+            // Two slots. A third invite used to overwrite brought[1], and that helper was asked again.
+            if (huntBringFull(help.brought[0], help.brought[1]))
+            {
+                break;
+            }
             if (id == bot.charId || other.playerId != help.playerId || partyWith(PChar, id))
             {
                 continue;
@@ -1586,15 +1592,16 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
                 continue;
             }
             // S415 R26: marked as brought only when the invite went out (the zoning hold retries it on a later tick).
-            if (!inviteChar(bot, packets, who->id, who->getZone() == PChar->getZone() ? who->targid : 0))
+            // A miss is this helper. Later helpers are still asked (a break here left them out).
+            if (huntBringStep(inviteChar(bot, packets, who->id, who->getZone() == PChar->getZone() ? who->targid : 0)) != HuntBringStep::Take)
             {
-                break;
+                continue;
             }
             if (help.brought[0] == 0)
             {
                 help.brought[0] = id;
             }
-            else
+            else if (help.brought[1] == 0)
             {
                 help.brought[1] = id;
             }

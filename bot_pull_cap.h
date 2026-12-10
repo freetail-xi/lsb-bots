@@ -536,14 +536,41 @@ inline auto boundGiveUpStep(BoundDry& s, const std::int64_t now) -> bool
 
 // ---- S415 R33 (PARTY_LOCAL_FIRST): camp rows a party left bound-dry ----
 // A new TableStay starts leftDry empty, so A (dry) -> B (dry) -> A looped. The rows a party left as bound-dry are kept
-// per party leader for kDryRowMs (as campUnsafeFor keeps a wipe); CampAvoid / pickTableCamp leave them out.
+// for kDryRowMs (as campUnsafeFor keeps a wipe); CampAvoid / pickTableCamp leave them out.
+// The map key is whoever leads right now. SetLeader rewrites the party id to the new leader's char id, so a key of
+// "party id" would move with them and drop the rows. takeDryRows carries the rows across that change (recruitFor).
 inline constexpr std::int64_t kDryRowMs = 30 * 60 * 1000;
 
-using DryRows = std::map<std::uint32_t, std::map<std::uint16_t, std::int64_t>>; // leader -> camp row -> until (ms)
+using DryRows = std::map<std::uint32_t, std::map<std::uint16_t, std::int64_t>>; // current leader -> camp row -> until (ms)
 
 inline void noteDryRow(DryRows& rows, const std::uint32_t leader, const std::uint16_t row, const std::int64_t now)
 {
     rows[leader][row] = now + kDryRowMs;
+}
+
+// The lead changed. The party's dry camps move to the new leader. A row both keys have keeps the later expiry.
+// from or to 0, or the same id: nothing moves.
+inline void takeDryRows(DryRows& rows, const std::uint32_t from, const std::uint32_t to)
+{
+    if (from == 0 || to == 0 || from == to)
+    {
+        return;
+    }
+    const auto it = rows.find(from);
+    if (it == rows.end())
+    {
+        return;
+    }
+    auto& dest = rows[to];
+    for (const auto& [camp, until] : it->second)
+    {
+        const auto have = dest.find(camp);
+        if (have == dest.end() || until > have->second)
+        {
+            dest[camp] = until;
+        }
+    }
+    rows.erase(it);
 }
 
 // ms left on the row's mark for this leader (0: none). Expired marks are dropped.

@@ -326,6 +326,28 @@ inline auto oldtonThrough(const std::uint16_t to, const std::uint16_t goal, cons
 // dungeons still let Bastok reach Western Altepa (Zeruhn + Korroloka) and Jeuno reach Rabao (Gustav + Kuftal).
 inline constexpr std::uint8_t kMaxRoadDungeons = 2;
 
+// Why a zone line is left out of a road search. Shared rejects (Oldton seal, a dead line, a zone with no index) are
+// not a dungeon skip: pass 2 would refuse them too. A counted dungeon on pass 1 is the only skip that asks for pass 2.
+enum class RoadLine : std::uint8_t
+{
+    Open,    // offer the line
+    Shared,  // refused for a reason both passes share
+    Dungeon, // pass 1 left a counted dungeon out
+};
+
+inline auto roadLineReject(const bool sharedReject, const bool counted, const bool dungeonPass) -> RoadLine
+{
+    if (sharedReject)
+    {
+        return RoadLine::Shared;
+    }
+    if (counted && !dungeonPass)
+    {
+        return RoadLine::Dungeon;
+    }
+    return RoadLine::Open;
+}
+
 // Entering dungeon `into` on a walk to `goal` does not count: it is the goal, or the goal lies behind it.
 inline auto dungeonFree(const std::uint16_t into, const std::uint16_t goal) -> bool
 {
