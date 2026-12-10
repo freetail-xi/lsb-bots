@@ -131,6 +131,12 @@ xi.settings.bots =
     -- way they face, not only beside the target at that moment. false keeps the 30-minute mark, the 60% floor and the
     -- old link check.
     WIPE_GUARD            = false,
+    -- WALKS2. Needs PARTY_LOCAL_FIRST. A bot member who is still in another zone (a recruit who joined from across the
+    -- map), alive or dead on the road, does not hold a camped party's pulls once 4 bot members stand at camp and one
+    -- of them is a real healer (the party's healer, or a WHM, RDM or SCH; a PLD alone and trusts do not count). The party pulls
+    -- at the size of who is at camp; the far member keeps walking and is waited on as any arrival once it is in the
+    -- camp zone. A party with a real player waits as before. false keeps the 5-minute wait per far member.
+    PULL_WITHOUT_FAR      = false,
     -- A full bot-led party (the leader is a bot) makes one bot leave so a real player in the XP band can join.
     -- The player asks in a tell, or in /say or /party within 30 yalms, or stands within 40 with Seek Party on.
     -- false leaves a full party as it is. The test server turns this on.

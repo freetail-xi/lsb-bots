@@ -308,6 +308,40 @@ inline auto memberHoldCapped(const MemberHold h, const bool realPlayerParty, con
     return h == MemberHold::Away && !realPlayerParty && !realPlayer;
 }
 
+// WALKS2 A (PULL_WITHOUT_FAR, default false): an away member the cap could run out on (memberHoldCapped: alive, a bot,
+// no real player in the party) does not hold the pull at all once kFarFreeAtCamp members stand at camp and one of those
+// can heal. 41.5.38: Yajhi's party, 5 at camp, stopped for 300 s (and its camp clock with it) the second Torgar joined
+// from Southern San d'Oria; each later far joiner is a new hold key and a new 5 minutes. The pull is already sized by
+// who stands at camp (pullLevels' present), and the member is waited on like any arrival once it is in the camp zone
+// (the ready check's NotAtCamp / Settling). Off, or fewer at camp, or no healer there: the R25/R26 hold as before.
+inline constexpr int kFarFreeAtCamp = 4;
+
+inline constexpr auto farMemberFree(const bool on, const MemberHold h, const bool holdCapped, const int atCamp, const bool healerAtCamp) -> bool
+{
+    return on && h == MemberHold::Away && holdCapped && atCamp >= kFarFreeAtCamp && healerAtCamp;
+}
+
+// Fix round. Who counts toward kFarFreeAtCamp: a bot member standing at camp (a trust does not). Which of those is the
+// healer at camp: the party's chosen healer, or a WHM, RDM or SCH with MP. A PLD alone is not one (castsCure counts it;
+// the module never takes a PLD as the party's healer).
+inline constexpr auto farCounts(const bool atCamp, const bool bot) -> bool
+{
+    return atCamp && bot;
+}
+
+inline constexpr auto farHealerCounts(const bool chosenHealer, const bool whmRdmSch, const bool hasMP) -> bool
+{
+    return hasMP && (chosenHealer || whmRdmSch);
+}
+
+// Fix round: a far member that DIED on the road. Its "dead:" hold is untimed, and nobody at camp can raise it in another
+// zone. In another zone it is treated as the away member it was (farMemberFree with the Away hold's cap test); a dead
+// member in the camp zone, a real player's party and the switch-off path keep the untimed hold.
+inline constexpr auto farDeadFree(const bool on, const bool otherZone, const bool awayHoldCapped, const int atCamp, const bool healerAtCamp) -> bool
+{
+    return otherZone && farMemberFree(on, MemberHold::Away, awayHoldCapped, atCamp, healerAtCamp);
+}
+
 // S415 R25: a member the ready cap waived (R26: alive and away at the cap) is waited on again once it stands at camp
 // alive, in the zone and without weakness.
 inline auto waiverEnds(const bool gone, const bool atCamp, const bool weak) -> bool

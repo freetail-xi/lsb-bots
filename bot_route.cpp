@@ -474,6 +474,8 @@ struct Walk
     bool                    pastOut{};      // already asked to leave a [S] zone on this walk
     timer::time_point       holdFallback{};
     xi::ZoneId              holdZone{};
+    float                   hopFromFlat{ -1.0f }; // WALKS2 fix: flat distance to this hop's line when the hop was announced
+    std::int64_t            deadRefusedMs{};      // WALKS2 fix: the dead line's crossing was first refused then (0: not waiting)
     uint16                  deckZone{}; // voyage zone this walk is waiting out; 0 when not aboard without a ride hop
     timer::time_point       deckSince{}; // when deckZone was first set
     bool                    deckGaveUp{}; // the voyage cap elapsed; the old fallback may run
@@ -1817,6 +1819,13 @@ auto pairedArrival(const CCharEntity* PChar, const Edge& out) -> bool
 // time, budget, a file read or a refused slot), so the same think may run another one (resume).
 bool gSliceFull = false;
 
+// WALKS2 C: the planner's dead-line test. The setting is read only for a dead line (one edge in the graph), never per edge.
+auto planLineDead(const Edge& edge) -> bool
+{
+    const auto from = static_cast<uint16>(edge.from);
+    return partylocal::deadLine(from, edge.tag, edge.lineId) && partylocal::deadLineClosed(unblockGrantsOn(), from, edge.tag, edge.lineId);
+}
+
 auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, const bool extra = false) -> PlanResult
 {
     gSliceFull = false;
@@ -2107,7 +2116,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             // would send the search around again for nothing. Which lines are accepted does not change.
             const bool counted  = countDungeons && dungeonZone(out.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal));
             const bool oldton   = partylocal::oldtonThrough(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal), static_cast<uint16>(out.from));
-            const bool dead     = partylocal::deadLine(static_cast<uint16>(out.from), out.tag, out.lineId);
+            const bool dead     = planLineDead(out); // WALKS2 C: open with UNBLOCK_GRANTS (deadLineCross crosses the stall)
             const auto dest     = zoneIndex(out.to);
             const bool offLevel = partylocal::ngLineOffLevel(search.nodes.zone(u), out.tag, search.nodes.isTerrace(u));
             switch (partylocal::roadLineReject(oldton || dead || dest < 0 || offLevel, counted, search.dungeonPass))
@@ -2167,7 +2176,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             }
             const bool counted  = countDungeons && dungeonZone(edge.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal));
             const bool oldton   = partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), static_cast<uint16>(edge.from));
-            const bool dead     = partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId);
+            const bool dead     = planLineDead(edge); // WALKS2 C
             const auto dest     = zoneIndex(edge.to);
             const bool offLevel = partylocal::ngLineOffLevel(search.nodes.zone(u), edge.tag, search.nodes.isTerrace(u));
             // Shared rejects first (exitOpen uses the same order). A dead, sealed, or off-level line is not a dungeon skip.
@@ -7275,6 +7284,55 @@ void logPartyStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const std::s
     }
 }
 
+// WALKS2 C (UNBLOCK_GRANTS): the walk to a dead line gave up (Konschtat z304 -> Valkurm: the mesh ends 1100 yalms short
+// of it, most of the time). Called at every give-up exit of the line walk: the two no-progress stalls, guardWalk's Stop
+// and the "no path" exit. A bot that walked to the end of what the mesh allows (bot_stall.h deadEndReached) is moved to
+// the line's landing by travel(), and the next call plans on from Valkurm.
+// - Zoning: crossed (TravelResult::Moved, a queued handoff to another map process included), logged.
+// - Moving: travel() refused (a zone-loop hold, a priced bazaar): the 5 s fallback hold runs and the next give-up tick
+//   tries again, for kDeadRefusedMs. No line penalty and no fallback meanwhile.
+// - nullopt: not that line, grants off, the bot has not walked there, or the refusals ran out: handled as before.
+// The plan is dropped only after travel() has moved the bot (doFallback and the R52 warp drop theirs before travelHop):
+// a refused crossing must leave the hop as it is for the retry.
+auto deadLineCross(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex, const timer::time_point tick, const bool standReached,
+                   const bool guardStuck) -> std::optional<RouteMove>
+{
+    if (PChar == nullptr || !partylocal::deadLineWarps(unblockGrantsOn(), static_cast<uint16>(hop.from), hop.tag, hop.lineId) || !spotSet(hop.destination))
+    {
+        return std::nullopt;
+    }
+    const float  flat = distance(PChar->loc.p, hop.origin, true);
+    DeadEndFacts facts;
+    facts.nearLine     = flat <= kMeshResnapFar;
+    facts.standReached = standReached;
+    facts.farFinal     = walk.farLine == lineIndex && walk.farHop == walk.at && walk.farPlanAt != timer::time_point{} && walk.farKind == FarRoute::Partial &&
+                         !walk.farChainOn && !walk.farRoute.empty();
+    facts.toFarEnd     = facts.farFinal ? distance(PChar->loc.p, walk.farRoute.back(), true) : -1.0f;
+    facts.guardStuck   = guardStuck;
+    facts.gained       = walk.hopFromFlat >= 0.0f ? walk.hopFromFlat - flat : 0.0f;
+    if (!deadEndReached(facts))
+    {
+        return std::nullopt;
+    }
+    const auto to   = hop.to;
+    const auto land = hop.destination;
+    if (travel(PChar, to, land, tripLiteral(walk.tripWhat)) == TravelResult::Moved)
+    {
+        gCityStuck.erase(PChar->id);
+        walk.deadRefusedMs = 0;
+        dropPaidPlan(walk);
+        ShowInfoFmt("bots: {} warped to {} (unblock: {})", PChar->getName(), zoneLabel(to), partylocal::kDeadLineWhy);
+        return RouteMove::Zoning;
+    }
+    if (deadRefusedStep(walk.deadRefusedMs, std::max<std::int64_t>(1, tickMs(tick))) == DeadRefused::Wait)
+    {
+        walk.holdFallback = tick + std::chrono::seconds(5);
+        walk.holdZone     = PChar->getZone();
+        return RouteMove::Moving;
+    }
+    return std::nullopt;
+}
+
 // S415 R12: one stall (the 60 s clock on a line hop, any trip) toward the line's learned planner penalty
 // (bot_stall.h LineStall). Counted once per stall window, like the "stalled at" line.
 // Line: "bots: zone line <tag> <id> <from>-><to> penalised (<k> stalls, +<s>s; <n> counted, last <bot> (<trip>))".
@@ -8037,6 +8095,38 @@ auto routeHopUntil(const uint32 charId, const xi::ZoneId from, const xi::ZoneId 
         return {};
     }
     return it->second;
+}
+
+// WALKS2 fix round (item 5): recruitFootHops for a leader's own camp walk. Where the reach table says "no foot road" and
+// this bot's walk to `camp` stands on the dead line's hop with UNBLOCK_GRANTS on, the line counts as one hop
+// (partylocal::deadLineHops). Read by the head-out's last leg and progress test only; the reach tables are untouched.
+auto campWalkFootHops(const CCharEntity* PChar, const xi::ZoneId camp) -> int
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return -1;
+    }
+    const int hops = recruitFootHops(camp, PChar->getZone(), ngStandY(PChar));
+    if (hops >= 0)
+    {
+        return hops;
+    }
+    const auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end() || it->second.goal != camp || it->second.at >= it->second.hops.size())
+    {
+        return hops;
+    }
+    const auto& planned = it->second.hops[it->second.at];
+    if (planned.kind != HopKind::Line || planned.line >= gEdges.size())
+    {
+        return hops;
+    }
+    const auto& edge = gEdges[planned.line];
+    if (edge.from != PChar->getZone() || !partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId))
+    {
+        return hops;
+    }
+    return partylocal::deadLineHops(unblockGrantsOn(), true, edge.to == camp ? 0 : recruitFootHops(camp, edge.to));
 }
 
 auto routeHopHeld(const uint32 charId, const xi::ZoneId from, const xi::ZoneId zone, const timer::time_point tick) -> bool
@@ -9703,7 +9793,8 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                     std::erase_if(said, [&](const auto& row) { return tick - row.second >= std::chrono::minutes(5); });
                 }
             }
-            walk.announced = true;
+            walk.announced   = true;
+            walk.hopFromFlat = distance(PChar->loc.p, hop.origin, true); // WALKS2 fix: deadLineCross' "gained"
             if (walk.started == timer::time_point{})
             {
                 walk.started = tick;
@@ -9937,6 +10028,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             {
                 if (progressStalled(walk, PChar, hop.origin, tick))
                 {
+                    if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, false, false)) // WALKS2 C
+                    {
+                        return *crossed;
+                    }
                     noteLineStall(walk, PChar, hop, lineIndex, tick);
                     if (anotherExit())
                     {
@@ -9957,6 +10052,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 }
                 moveToward(PChar, hop.origin, kLineRange, tick);
                 return RouteMove::Moving;
+            }
+            // WALKS2 fix: no stand, judged from beside the line: the dead line is crossed here too.
+            if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, false, false))
+            {
+                return *crossed;
             }
             if (takeNextLine(walk, PChar, hop, lineIndex))
             {
@@ -9993,6 +10093,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         const bool stepOnLine = walk.stepOn && walk.stepOnLine == lineIndex && walk.stepOnHop == walk.at;
         if (progressStalled(walk, PChar, stepOnLine ? hop.origin : walk.meshAt, tick, true))
         {
+            if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, atStand || stepOnLine, false)) // WALKS2 C
+            {
+                return *crossed;
+            }
             noteLineStall(walk, PChar, hop, lineIndex, tick);
             if (anotherExit())
             {
@@ -10013,6 +10117,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         const auto goal = guardWalk(PChar, walk.meshAt, kLineStand, tick, label);
         if (goal.take == WalkTake::Stop)
         {
+            // WALKS2 fix: guardWalk gives up at ~30 s, before the 60 s clock above: the dead line is crossed here too.
+            if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, atStand, true))
+            {
+                return *crossed;
+            }
             if (anotherExit())
             {
                 continue;

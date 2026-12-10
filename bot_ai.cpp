@@ -19,6 +19,7 @@
 #include "bot_camp_reach.h"
 #include "bot_trip_time.h"
 #include "bot_unblock.h"
+#include "bot_stall.h"
 #include "map/spawn_slot.h"
 
 #include "common/database.h"
@@ -1610,9 +1611,9 @@ struct Via
     position_t goal{};
     position_t at{};
     bool       done{};
+    int        asks{}; // WALKS2 fix: paths asked to this via that were found (bot_stall.h viaSpent)
 };
 std::unordered_map<uint32, Via> gVia;
-constexpr float kViaFrom = 50.0f;
 
 auto viaFor(CCharEntity* PChar, const position_t& goal) -> std::optional<position_t>
 {
@@ -1665,7 +1666,7 @@ auto viaFor(CCharEntity* PChar, const position_t& goal) -> std::optional<positio
     {
         return std::nullopt;
     }
-    if (distance(here, via.at) < 4.0f)
+    if (distance(here, via.at) < kViaDone)
     {
         via.done = true;
         return std::nullopt;
@@ -1685,7 +1686,7 @@ auto viaHeading(const uint32 charId, const position_t& destination) -> bool
 auto pathNear(CCharEntity* PChar, const position_t& pos, const float within) -> PathTry
 {
     auto&      path  = *PChar->PAI->PathFind;
-    const auto start = [&](const position_t& to) -> PathTry
+    const auto startAt = [&](const position_t& to, const float stop) -> PathTry
     {
         if (!pathbudget::allow())
         {
@@ -1693,17 +1694,29 @@ auto pathNear(CCharEntity* PChar, const position_t& pos, const float within) -> 
         }
         pathbudget::Charge charge;
         tickprof::Span     span(tickprof::Part::Path);
-        const bool         found = within > 0.0f ? path.PathAround(to, within, PATHFLAG_RUN) : path.PathTo(to, PATHFLAG_RUN);
+        const bool         found = stop > 0.0f ? path.PathAround(to, stop, PATHFLAG_RUN) : path.PathTo(to, PATHFLAG_RUN);
         return found ? PathTry::Found : PathTry::Miss;
     };
+    const auto start = [&](const position_t& to) -> PathTry { return startAt(to, within); };
     if (const auto via = viaFor(PChar, pos))
     {
-        const auto tried = start(*via);
-        if (tried != PathTry::Miss)
+        // WALKS2 B: the via is passed, not stood off from: the walk's own stop-short distance (22.5 yalms on a camp walk)
+        // ended the path outside viaFor's done range and the bot stood there (bot_stall.h viaStop).
+        // Fix round: a via asked kViaAsks times and still not passed (a partial path that ends short of it) is dropped.
+        auto& own = gVia[PChar->id];
+        if (!viaSpent(own.asks))
         {
-            return tried;
+            const auto tried = startAt(*via, viaStop(within));
+            if (tried == PathTry::Found)
+            {
+                ++own.asks;
+            }
+            if (tried != PathTry::Miss)
+            {
+                return tried;
+            }
         }
-        gVia[PChar->id].done = true;
+        own.done = true;
     }
     if (const auto tried = start(pos); tried != PathTry::Miss)
     {
@@ -24148,7 +24161,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 if (tick >= bot.returnUntil)
                 {
                     const auto campZone = bot.returnCamp->zone;
-                    const int  hops     = PChar->getZone() == campZone ? 0 : recruitFootHops(campZone, PChar->getZone(), ngStandY(PChar));
+                    const int  hops     = PChar->getZone() == campZone ? 0 : campWalkFootHops(PChar, campZone); // WALKS2 fix: the dead line
                     const auto wasMs    = partyLocalMs(bot.returnUntil);
                     if (campreach::lastLegExtends(lastLegs[PChar->id], wasMs, hops))
                     {
@@ -24284,7 +24297,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     // head-out started, or a zone not seen before when the hops can't be judged).
                     auto&      prog    = campProgress()[PChar->id];
                     const auto campNo  = static_cast<uint16>(bot.returnCamp->zone);
-                    const int  hopsNow = recruitFootHops(bot.returnCamp->zone, PChar->getZone(), ngStandY(PChar));
+                    const int  hopsNow = campWalkFootHops(PChar, bot.returnCamp->zone); // WALKS2 fix: the dead line
                     const int  hopsWas = prog.fromHops;
                     if (partyLocalFirstOn() &&
                         campreach::progressMade(prog, campNo, partyLocalMs(bot.returnUntil), static_cast<uint16>(PChar->getZone()), hopsNow,
