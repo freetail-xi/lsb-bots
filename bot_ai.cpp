@@ -837,6 +837,19 @@ auto joinGuardStep(Bot& bot, PacketSystem& packets) -> JoinGuard
         declineInvite(bot, packets);
         return JoinGuard::Skip;
     }
+    // A filler joins the party that called it, and a real player's invite. Any other party invite is declined.
+    if (fillerBot(bot))
+    {
+        const auto fromId = PChar->InvitePending.entity.UniqueNo;
+        const bool called = fillerInviteFrom(bot.charId, fromId);
+        const bool real   = fromId != 0 && !isPoolChar(fromId);
+        if (!called && !real)
+        {
+            joinHolds().erase(bot.charId);
+            declineInvite(bot, packets);
+            return JoinGuard::Skip;
+        }
+    }
     const auto fromId = PChar->InvitePending.entity.UniqueNo;
     CCharEntity* PFrom = nullptr;
     if (auto* inviter = missionBot(fromId); inviter != nullptr)
@@ -5153,12 +5166,22 @@ auto averageLevel(const CCharEntity* PChar) -> int
         return static_cast<int>(PChar->GetMLevel());
     }
     int sum = 0;
+    int n   = 0;
     for (const auto* PMember : PChar->PParty->members)
     {
-        sum += static_cast<int>(PMember->GetMLevel());
+        const auto level = memberBandLevel(PMember);
+        if (!level.has_value())
+        {
+            continue;
+        }
+        sum += *level;
+        ++n;
     }
-    const auto count = static_cast<int>(PChar->PParty->members.size());
-    return (sum + count / 2) / count;
+    if (n == 0)
+    {
+        return static_cast<int>(PChar->GetMLevel());
+    }
+    return (sum + n / 2) / n;
 }
 
 auto partyBusy(const CCharEntity* PChar) -> bool
@@ -7332,7 +7355,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
     // Someone is still zoning to the party. Leaving now would pick the camp without them.
     const bool apart = std::ranges::any_of(PChar->PParty->members, [&](const CBattleEntity* PMember)
                                            {
-                                               if (PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+                                               if (PMember->objtype != TYPE_PC || !isPoolChar(PMember->id) || fillerUnsynced(PMember))
                                                {
                                                    return false;
                                                }
@@ -7427,7 +7450,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
             int here = 0;
             for (auto* PMember : PChar->PParty->members)
             {
-                if (PMember == PChar || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+                if (PMember == PChar || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id) || fillerUnsynced(PMember))
                 {
                     continue;
                 }
@@ -7450,7 +7473,7 @@ void startHeadOut(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const std
         }
         for (auto* PMember : PChar->PParty->members)
         {
-            if (PMember == PChar || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+            if (PMember == PChar || PMember->objtype != TYPE_PC || !isPoolChar(PMember->id) || fillerUnsynced(PMember))
             {
                 continue;
             }
@@ -16867,11 +16890,12 @@ auto partyBandCenter(const CCharEntity* PChar) -> int
         int n   = 0;
         for (const auto* member : PChar->PParty->members)
         {
-            if (member == nullptr || member->objtype != TYPE_PC)
+            const auto level = memberBandLevel(member);
+            if (!level.has_value() || member->objtype != TYPE_PC)
             {
                 continue;
             }
-            sum += static_cast<int>(member->GetMLevel());
+            sum += *level;
             ++n;
         }
         if (n > 0)
@@ -17114,14 +17138,15 @@ auto tripOwnsBot(const Bot& bot) -> bool
 void setPartyMeet(Bot& bot, const Place& spot)
 {
     // S415 R1: a pinned ZONE_PRESENCE fill with no party is not walked to a band town.
-    if (auto* PSelf = bot.entity(); PSelf != nullptr && PSelf->PParty == nullptr && presencePinned(bot, timer::now()) != 0)
+    if (auto* PSelf = bot.entity(); PSelf != nullptr && PSelf->PParty == nullptr && presencePinned(bot, timer::now()) != 0 &&
+                                    !fillerOnCall(bot.charId) && !fillerHeadingHome(bot.charId))
     {
         return;
     }
     // A level-75 Sage stays where it helps from; it does not walk to a party meet.
     // A city-group bot parties in its own city: a meet outside it (Whitegate for 65-75) and the cohort walk home
     // ping-ponged Cyrha between Whitegate and Lower Jeuno all day.
-    if (static_cast<uint16>(spot.zone) == 0 || sageFull(bot) || crafterBot(bot) || (botCohort(bot) != 0 && !cohortGathered(botCohort(bot), spot.zone)))
+    if (static_cast<uint16>(spot.zone) == 0 || sageFull(bot) || crafterBot(bot) || (fillerBot(bot) && !fillerOnCall(bot.charId) && !fillerHeadingHome(bot.charId)) || (botCohort(bot) != 0 && !cohortGathered(botCohort(bot), spot.zone)))
     {
         return;
     }
@@ -17156,6 +17181,10 @@ void setPartyMeet(Bot& bot, const Place& spot)
 
 void retargetPartyMeet(Bot& bot)
 {
+    if (fillerOnCall(bot.charId) || fillerHeadingHome(bot.charId))
+    {
+        return;
+    }
     // A presence fill owns the walk. Retargeting the meet would send them back to the band town.
     // S415 R1: so does a fill that arrived and is still inside its stay.
     if (zonePresenceOn() && (bot.presenceZone != 0 || presencePinned(bot, timer::now()) != 0))
@@ -21246,7 +21275,7 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
         bot.partyMeet.reset();
         return false;
     }
-    if (bot.citizen || bot.egFarm || bot.withPlayer || sageFull(bot) || crafterBot(bot))
+    if (bot.citizen || bot.egFarm || bot.withPlayer || sageFull(bot) || crafterBot(bot) || (fillerBot(bot) && !fillerOnCall(bot.charId) && !fillerHeadingHome(bot.charId)))
     {
         clearPartyMeet(bot);
         return false;
@@ -21257,7 +21286,8 @@ auto onPartyMeet(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     }
     // The fill already cleared this, or a meet was set on the same tick. Drop the meet without
     // endRoute: that would cancel the walk presence just started.
-    if (zonePresenceOn() && (bot.presenceZone != 0 || (PChar->PParty == nullptr && presencePinned(bot, tick) != 0)))
+    if (zonePresenceOn() && !fillerOnCall(bot.charId) && !fillerHeadingHome(bot.charId) &&
+        (bot.presenceZone != 0 || (PChar->PParty == nullptr && presencePinned(bot, tick) != 0)))
     {
         bot.partyMeet.reset();
         return false;
@@ -21646,10 +21676,22 @@ auto partySpan(const CCharEntity* PChar) -> PartySpan
     {
         span.lo = 255;
         span.hi = 0;
+        int counted = 0;
         for (const auto* PMember : PChar->PParty->members)
         {
-            span.lo = std::min(span.lo, static_cast<int>(PMember->GetMLevel()));
-            span.hi = std::max(span.hi, static_cast<int>(PMember->GetMLevel()));
+            const auto level = memberBandLevel(PMember);
+            if (!level.has_value())
+            {
+                continue;
+            }
+            span.lo = std::min(span.lo, *level);
+            span.hi = std::max(span.hi, *level);
+            ++counted;
+        }
+        if (counted == 0)
+        {
+            span.lo = span.center;
+            span.hi = span.center;
         }
     }
     return span;
@@ -23206,7 +23248,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             int n   = 0;
             for (const auto* PMember : PChar->PParty->members)
             {
-                if (PMember->objtype != TYPE_PC || !isPoolChar(PMember->id))
+                if (PMember->objtype != TYPE_PC || !isPoolChar(PMember->id) || fillerUnsynced(PMember))
                 {
                     continue;
                 }
@@ -23225,7 +23267,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 bool       found    = false;
                 for (const auto* PMember : PChar->PParty->members)
                 {
-                    if (PMember->objtype != TYPE_PC || !isPoolChar(PMember->id) || static_cast<int>(PMember->GetMLevel()) != extreme)
+                    if (PMember->objtype != TYPE_PC || !isPoolChar(PMember->id) || fillerUnsynced(PMember) || static_cast<int>(PMember->GetMLevel()) != extreme)
                     {
                         continue;
                     }
@@ -23508,6 +23550,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         declineInvite(bot, packets);
     }
     else if (!pilotHolds && anyCohortOn() && PChar->InvitePending.entity.UniqueNo != 0 && PChar->InvitePending.kind == PartyKind::Party && PChar->PParty == nullptr &&
+             !(fillerBot(bot) && fillerInviteFrom(bot.charId, PChar->InvitePending.entity.UniqueNo)) &&
              [&]()
              {
                  auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
@@ -23643,7 +23686,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                     return;
                 }
                 if (auto* PFrom = zoneutils::GetChar(PChar->InvitePending.entity.UniqueNo);
-                    PFrom != nullptr && zoneLoopAvoids(bot, PFrom->id, xi::ZoneId{}, tick))
+                    !fillerBot(bot) && PFrom != nullptr && zoneLoopAvoids(bot, PFrom->id, xi::ZoneId{}, tick))
                 {
                     declineInvite(bot, packets);
                     return;
@@ -23659,7 +23702,15 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
                 // A real player's party invite waits two minutes, and a different inviter starts that wait over.
                 // A bot's invite is declined when the buy does not start, so it does not sit forever.
                 // A cast and a weapon wait do not leave think(); the rest of the tick still runs.
-                if (inviteWeapon(bot, packets, PChar, tick, allianceInvite, true) == InviteWeapon::Accept)
+                // A real player's invite waits until fillerMaintain has dropped the old call. Accepting first would
+                // clear InvitePending and then Level Sync the player's party under the old assignment.
+                const bool holdReal = fillerBot(bot) && fillerOnCall(bot.charId) && PChar->InvitePending.entity.UniqueNo != 0 &&
+                                      !isPoolChar(PChar->InvitePending.entity.UniqueNo);
+                if (holdReal && fillerSyncedCall(bot.charId))
+                {
+                    declineInvite(bot, packets);
+                }
+                else if (!holdReal && (fillerBot(bot) || inviteWeapon(bot, packets, PChar, tick, allianceInvite, true) == InviteWeapon::Accept))
                 {
                     acceptInvite(bot, packets);
                 }
@@ -23929,8 +23980,14 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     abandonStuck(bot, packets, tick);
 
-    considerHelp(bot, packets, PChar, botIds, company.player || keyGather, tick);
-    huntHelpSteer(bot, packets, PChar, tick);
+    if (!fillerBot(bot))
+    {
+        considerHelp(bot, packets, PChar, botIds, company.player || keyGather, tick);
+    }
+    if (!fillerBot(bot))
+    {
+        huntHelpSteer(bot, packets, PChar, tick);
+    }
     // A help fight, a hunt-help camp, or a walk to a real leader, owns the tick. The loot window only passes that kill's drops.
     const bool ownMove = bot.playerFollowParty == 0 && bot.helpMob == 0 && !huntHelpActive(bot.charId);
 
@@ -23944,7 +24001,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     passHuntLoot(bot, packets, PChar);
     passHelpLoot(bot, packets, PChar, tick);
     passLoot(bot, packets, PChar);
-    if (ownMove && egAct(bot, packets, PChar, tick))
+    if (ownMove && !fillerBot(bot) && egAct(bot, packets, PChar, tick))
     {
         return;
     }
@@ -23958,6 +24015,16 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
         !PChar->PAI->IsEngaged() && !PChar->isDead() && !PChar->isInEvent() && PChar->status == xi::Status::Normal && !charZoning(PChar))
     {
         sageHold(bot, packets, PChar, tick);
+        return;
+    }
+    if (ownMove && fillerBot(bot) && PChar->PParty == nullptr && !bot.withPlayer && !underAttack(PChar) && PChar->PAI != nullptr &&
+        !PChar->PAI->IsEngaged() && !PChar->isDead() && !PChar->isInEvent() && PChar->status == xi::Status::Normal && !charZoning(PChar))
+    {
+        if ((fillerOnCall(bot.charId) || fillerHeadingHome(bot.charId)) && bot.partyMeet.has_value() && onPartyMeet(bot, packets, PChar, tick))
+        {
+            return;
+        }
+        fillerHold(bot, packets, PChar, tick);
         return;
     }
 
@@ -24473,18 +24540,18 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
 
     const bool hourglassReal = company.player || (PChar->PParty != nullptr && hasRealPlayer(PChar->PParty, botIds));
     haremErrandRecall(bot, PChar); // S415 R52c HAREM_ERRANDS: a Harem hunt starting drops the errand (off: returns at once)
-    if (ownMove && onHourglass(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && !fillerBot(bot) && onHourglass(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
     // A walk already underway keeps the tick. Starting one waits until the mission runner has nothing to do.
-    if (ownMove && bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && !fillerBot(bot) && bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
     // The list and the current goal, before the unlock and mission runners and before the activity roll.
     // GOALS false does not call it. Those runners then behave as they did.
-    if (goalsOn())
+    if (goalsOn() && !fillerBot(bot))
     {
         prepareGoals(bot, PChar, tick);
     }
@@ -24500,40 +24567,40 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     {
         clearLeaderDropLog(bot.charId);
     }
-    if (ownMove && subjobQuestStep(bot, packets, PChar, hourglassReal, tick, campHold.hold))
+    if (ownMove && !fillerBot(bot) && subjobQuestStep(bot, packets, PChar, hourglassReal, tick, campHold.hold))
     {
         return;
     }
-    if (ownMove && moveServicesOn() && onChocoboLicence(bot, packets, PChar, hourglassReal, tick, campHold.hold))
+    if (ownMove && !fillerBot(bot) && moveServicesOn() && onChocoboLicence(bot, packets, PChar, hourglassReal, tick, campHold.hold))
     {
         return;
     }
-    if (ownMove && moveServicesOn() && onOutpostSupply(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && !fillerBot(bot) && moveServicesOn() && onOutpostSupply(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
-    if (ownMove && (playerJobsOn() || jobUnlocksExOn()) && goalUnlockRuns(bot) && onJobUnlock(bot, packets, PChar, hourglassReal, tick, campHold.hold))
+    if (ownMove && !fillerBot(bot) && (playerJobsOn() || jobUnlocksExOn()) && goalUnlockRuns(bot) && onJobUnlock(bot, packets, PChar, hourglassReal, tick, campHold.hold))
     {
         return;
     }
     // Artifact quests. The switch off drops a leftover trip and changes nothing else.
     // A walk owns the tick. A fight returns false so combat later in think still runs.
     // A camp hold returns false here so onMission, later this tick, can set the artifact trip aside.
-    if (ownMove && onArtifact(bot, packets, PChar, hourglassReal, tick, campHold.hold))
+    if (ownMove && !fillerBot(bot) && onArtifact(bot, packets, PChar, hourglassReal, tick, campHold.hold))
     {
         return;
     }
     // Limit breaks use the same runner. The switch off leaves the walk unmade, and a trip
     // left from when it was on is dropped so a nation mission is not stuck behind it.
     // A steered bot only walks the break that is the current goal, and levels the other card job while it is blocked.
-    if (ownMove && limitBreaksOn())
+    if (ownMove && !fillerBot(bot) && limitBreaksOn())
     {
         if (onLimitBreak(bot, packets, PChar, hourglassReal, tick, campHold.hold))
         {
             return;
         }
     }
-    else if (ownMove && bot.mission && bot.mission->lb)
+    else if (ownMove && !fillerBot(bot) && bot.mission && bot.mission->lb)
     {
         dropMissionTrip(bot);
     }
@@ -24542,7 +24609,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // A kneel finishes first. A weapon trip already set is left for the walker further down: dropping
     // it here rebuilt the same trip every tick, because rest() returns before that walker.
     bool holdMission = false;
-    if (ownMove && PChar->PParty == nullptr && !bot.citizen && knowsNoSpells(PChar) && coreSpellMissing(bot, PChar, tick))
+    if (ownMove && !fillerBot(bot) && PChar->PParty == nullptr && !bot.citizen && knowsNoSpells(PChar) && coreSpellMissing(bot, PChar, tick))
     {
         const bool kneeling = PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Healing);
         const bool resting  = kneeling || wantsRest(PChar);
@@ -24576,7 +24643,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // which sets the trip aside. Anyone else with one of those trips still skips it.
     const bool nationRuns = goalMissionRuns(bot);
     const bool typedTrip  = bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af);
-    if (!holdMission && ownMove && bot.bagSeek == 0 && !(typedTrip && !campHold.hold))
+    if (!holdMission && ownMove && !fillerBot(bot) && bot.bagSeek == 0 && !(typedTrip && !campHold.hold))
     {
         if (!campHold.hold && !nationRuns)
         {
@@ -24590,7 +24657,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
             return;
         }
     }
-    if (ownMove && !bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
+    if (ownMove && !fillerBot(bot) && !bot.bag && onBags(bot, packets, PChar, hourglassReal, tick))
     {
         return;
     }
@@ -25750,7 +25817,7 @@ void think(Bot& bot, PacketSystem& packets, const std::set<uint32>& botIds, cons
     // fight still pauses, so the trip does not start mid-pull.
     // The fight scan stays behind the same early checks as before, so a solo never pays for it.
     const bool wageParty = gilWageOn() && settingOr<bool>("bots.SHOPPING", false) && PChar->PParty != nullptr && !partyHasRealPlayer(PChar->PParty) && !bot.withPlayer &&
-                           bot.playerFollowParty == 0 && !playerHelpRole(bot) && !bot.headingOut && bot.returnUntil == timer::time_point{};
+                           bot.playerFollowParty == 0 && !playerHelpRole(bot) && !fillerBot(bot) && !bot.headingOut && bot.returnUntil == timer::time_point{};
     bool wagePaused = false;
     if (wageParty)
     {
@@ -26626,7 +26693,8 @@ auto pilotInviteBlock(const Bot& bot, CCharEntity* PChar, const timer::time_poin
     {
         return "not a key bot";
     }
-    if (anyCohortOn() && !alliance && PChar->PParty == nullptr && isPoolChar(fromId) && poolCohort(fromId) != botCohort(bot))
+    if (anyCohortOn() && !alliance && PChar->PParty == nullptr && isPoolChar(fromId) && poolCohort(fromId) != botCohort(bot) &&
+        !(fillerBot(bot) && fillerInviteFrom(bot.charId, fromId)))
     {
         return "different cohort";
     }
@@ -26704,6 +26772,18 @@ auto takeInvite(Bot& bot, PacketSystem& packets, const timer::time_point tick) -
         return PChar->InvitePending.entity.UniqueNo == 0;
     }
     // No weapon: the same wait the chain uses. An alliance invite is already a party, so it is not held.
+    // A filler accepts the party that called it, or a real player, without waiting on a weapon buy.
+    // A real player's invite while a call is open waits one tick so the old call is dropped first.
+    if (fillerBot(bot))
+    {
+        const bool holdReal = fillerOnCall(bot.charId) && PChar->InvitePending.entity.UniqueNo != 0 && !isPoolChar(PChar->InvitePending.entity.UniqueNo);
+        if (holdReal)
+        {
+            return false;
+        }
+        acceptInvite(bot, packets);
+        return true;
+    }
     switch (inviteWeapon(bot, packets, PChar, tick, alliance, false))
     {
         case InviteWeapon::Hold:
@@ -26941,7 +27021,7 @@ auto presenceFact(const Bot& bot, CCharEntity* PChar, const std::set<xi::ZoneId>
     const bool trip    = fact.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.gather || fact.mission || fact.errand ||
                       bot.headingOut || bot.returnUntil != timer::time_point{} || bot.order.has_value() || bot.playerFollowParty != 0 ||
                       dead || PChar->status != xi::Status::Normal || PChar->requestedZoneChange || PChar->isInEvent() ||
-                      bstSoloer(PChar) || sageFull(bot) || crafterBot(bot) || recruitByLeader(bot.charId) != nullptr;
+                      bstSoloer(PChar) || sageFull(bot) || crafterBot(bot) || fillerBot(bot) || recruitByLeader(bot.charId) != nullptr;
     bots::presence::PostIn post;
     post.busy = trip || engaged || bot.activity == Activity::Farm || bot.activity == Activity::Gather || bot.activity == Activity::Fish ||
                 bot.activity == Activity::Craft || bot.activity == Activity::Bazaar || bot.activity == Activity::Auction || bot.activity == Activity::Solo;

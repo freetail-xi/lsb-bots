@@ -13,6 +13,7 @@
 #include "bot_join_words.h"
 #include "bot_party_local.h"
 #include "bot_party_comp.h"
+#include "bot_filler.h"
 #include "bot_party_ready.h"
 
 #include "common/cbasetypes.h"
@@ -1526,6 +1527,20 @@ inline auto crafterFree() -> bool
     return tickMemo<Tag, bool>([] { return crafterBotsOn() && settingOr<bool>("bots.CRAFTER_FREE", true); });
 }
 
+// FILLER_BOTS: a few WHM reserves in Lower Jeuno who fill a party that is short a healer.
+// false: no row is flagged and no party is offered one. FRESH_START does not force this on. Freetail leaves it off.
+inline auto fillerBotsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FILLER_BOTS", false); });
+}
+
+// How many fillers stay online. 1 to 8, default 4. They do not count toward MAX_ONLINE or MAP_CAP.
+inline auto fillerBotsOnline() -> uint32
+{
+    return filler::onlineWant(settingOr<uint32>("bots.FILLER_BOTS_ONLINE", 4));
+}
+
 // The placeholder linkshell every real player is given (server module player_linkshell.lua). Letters only.
 inline auto playerLsName() -> std::string
 {
@@ -2268,6 +2283,7 @@ struct PoolEntry
     uint8       nation{ 255 }; // chars.nation. 0 San d'Oria, 1 Bastok, 2 Windurst. 255 unknown
     bool        sage{};        // bot_pool.sage, read by flagSages only while SAGE_BOTS is on
     uint8       crafter{};     // bot_pool.crafter, 1..8 woodworking..cooking. 0 is not a crafter. Read only while CRAFTER_BOTS is on
+    bool        filler{};      // bot_pool.filler, read by flagFillers only while FILLER_BOTS is on
 };
 
 // One true thing that happened to a bot. Newest last in the diary, at most 8.
@@ -3246,12 +3262,13 @@ inline auto haremErrandFree(const Bot& bot) -> bool
 }
 
 auto crafterBot(const Bot& bot) -> bool; // CRAFTER_BOTS on and this bot is a crafter. Declared here so errands can see it.
+auto fillerBot(const Bot& bot) -> bool;   // FILLER_BOTS on and this bot is a filler. Declared here so errands can see it.
 
 // A pool bot who may walk missions, job unlocks, and Gobbiebag. Citizens and crafters stay in town.
 // S415 R52c HAREM_ERRANDS: a Harem bot too, while it is not on a Harem hunt.
 inline auto poolErrandBot(const Bot& bot) -> bool
 {
-    return poolErrandsOn() && !bot.citizen && !crafterBot(bot) && (poolBot(bot) || haremErrandFree(bot));
+    return poolErrandsOn() && !bot.citizen && !crafterBot(bot) && !fillerBot(bot) && (poolBot(bot) || haremErrandFree(bot));
 }
 
 // The first errand this login waits, once. Later checks use the normal gap. False when there is nothing to wait.
@@ -3505,6 +3522,26 @@ void crafterSupply(Bot& bot, sol::state& lua, timer::time_point tick); // kit on
 void noteCrafterChat(std::vector<Bot>& online);              // shouts. A handled line leaves bot.heard
 void noteCrafterTrade(CCharEntity* PChar, CBasicPacket* packet); // the other side's trade slots, from the packets pushed to the crafter
 void crafterHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
+
+// bot_filler.cpp (FILLER_BOTS). Pool rows (key_bot 0) with bot_pool.filler = 1. WHM at the level cap, Lower Jeuno.
+void flagFillers(std::vector<PoolEntry>& pool);
+auto isFillerChar(uint32 charId) -> bool;
+auto fillerLoginPlace(const std::vector<Bot>& online) -> std::optional<Place>;
+auto fillerInviteFrom(uint32 fillerId, uint32 fromId) -> bool; // the pending invite is the party this filler was called for
+auto fillerOnCall(uint32 fillerId) -> bool;                     // a party has already taken this filler
+auto fillerServing(uint32 leaderId) -> bool;                   // this leader's current party has a filler (not a mark left on an old leader)
+auto fillerUnsynced(const CBattleEntity* member) -> bool;     // a filler with no Level Sync effect: left out of level math
+auto memberBandLevel(const CBattleEntity* member) -> std::optional<int>; // nullopt for an unsynced filler
+auto fillerHeadingHome(uint32 charId) -> bool;                 // walking back to Lower Jeuno after a call
+auto fillerSyncedCall(uint32 fillerId) -> bool;                // on a call and Level Sync is on
+void fillerRelease(std::vector<Bot>& online, Bot& bot, PacketSystem& packets, timer::time_point now); // end the call before a hand-off, while the party is still here
+// true when a filler is assigned, or one was just taken. false: none, or this party cannot take one.
+auto fillerConsider(Bot& leader, PacketSystem& packets, timer::time_point now, bool lowHealer, bool disbandingShort) -> bool;
+void fillerSupply(Bot& bot, sol::state& lua, timer::time_point tick); // WHM and level cap, once
+void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time_point now);
+void fillerHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
+void fillerForget(uint32 charId);
+void fillerHour(timer::time_point now, const std::vector<Bot>& online);
 
 // Recipes whose result name matches this folded phrase (articles already removed, plural stems allowed).
 auto craftMakesNamed(std::string_view phrase) -> std::vector<CraftMake>;
@@ -5173,6 +5210,7 @@ auto pickSupport(uint32 hash, uint8 home, uint8 race) -> uint8;
 auto nextGearBuy(CCharEntity* PChar) -> uint16; // first planned piece it does not hold; the ammo slot is a separate bid
 void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out); // 16 slots. PLAYER_ITEMS applies skips and a no-ammo ranged weapon
 void prepare(Bot& bot, sol::state& lua);
+void teachSpells(CCharEntity* PChar);
 void equipLearnedBlue(Bot& bot, CCharEntity* PChar); // learned blue spells only, within set points and level
 void notePrepareRun(bool fromRegear, bool fromLevel, const char* why); // one prepare that just started
 void reportPrepareRuns();                                              // minute line, then the counters clear
