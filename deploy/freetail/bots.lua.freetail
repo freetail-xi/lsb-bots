@@ -21,6 +21,21 @@ xi.settings.bots =
     ZONE_PRESENCE          = true, -- sync41.5 test (Melaede, Dec 4)
     PARTY_LOCAL_FIRST      = true, -- sync41.5.11 test (Melaede, Dec 5)
     PULL_CLOCK_V2          = true, -- sync41.5.21 test (Melaede, Dec 6)
+    -- sync41.5.43 (Dec 11): new since the last Freetail PR, on as the test server runs them
+    WIPE_GUARD             = true,
+    PULL_WITHOUT_FAR       = true,
+    GATHER_INTENT          = true,
+    BOT_FOOD               = true,
+    AF_QUESTS              = true,
+    CRAFTER_BOTS           = true,
+    CRAFTER_FREE           = true,
+    FILLER_BOTS            = true,
+    FILLER_BOTS_ONLINE     = 8,
+    SHARDS                 = true,  -- needs a chat model that takes tool calls (LLM_URL)
+    RESCUE_SHARDS          = true,
+    SHARD_MAX_ATTACHED     = 2,
+    RESCUE_SHARDS_PER_HOUR = 6,
+    -- Off on the test server too: HAREM_ERRANDS, QUEST_TRIPS, QUEST_GROUPS, UNBLOCK_GRANTS
     PANEL_CHAT = true,
     PANEL_GM = true, -- owner OK Dec 3: run bot_panel_gm rows
     PANEL_GM_ACCOUNTS = <Freetail's own value>,
