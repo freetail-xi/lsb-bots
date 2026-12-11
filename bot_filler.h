@@ -15,6 +15,7 @@
 #include "bot_party_comp.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -252,6 +253,7 @@ enum class Leave : std::uint8_t
     TwoHours,
     RealParty, // a real player joined, was invited, or took the lead
     LeftMap,   // the party left the map process that holds the call
+    TookLead,  // this filler was made leader and nobody else could take it
 };
 
 // A real player's invite wins over every other reason.
@@ -286,6 +288,7 @@ inline auto leaveText(const Leave why) -> const char*
         case Leave::TwoHours: return "2 hours";
         case Leave::RealParty: return "a real player";
         case Leave::LeftMap: return "left the map";
+        case Leave::TookLead: return "became the leader";
         case Leave::Stay: return "";
     }
     return "";
@@ -543,6 +546,395 @@ inline auto avgArriveMin(const std::int64_t arriveSec, const int arrivals) -> do
         return 0.0;
     }
     return static_cast<double>(arriveSec) / static_cast<double>(arrivals) / 60.0;
+}
+
+// One post is warped at most twice. A third difference of zone is a give-up, not another warp.
+inline constexpr int kWarpCap = 2;
+
+// Why a posted filler is sent home instead of warped again. None is not a reason.
+enum class GiveUp : std::uint8_t
+{
+    None = 0,
+    InviteNeverSent,
+    InviteRefused,
+    NotAccepted,
+    LeftParty, // in the party, warped, then out of it: not the invite that never landed
+    PartyFull,
+    Disbanded,
+    WrongZone,
+    LevelSync,
+};
+
+inline constexpr std::size_t kGiveUpReasons = 9;
+
+inline auto giveUpText(const GiveUp why) -> const char*
+{
+    switch (why)
+    {
+        case GiveUp::InviteNeverSent: return "invite never sent";
+        case GiveUp::InviteRefused: return "invite refused";
+        case GiveUp::NotAccepted: return "invite not accepted";
+        case GiveUp::LeftParty: return "left the party";
+        case GiveUp::PartyFull: return "party full";
+        case GiveUp::Disbanded: return "party disbanded";
+        case GiveUp::WrongZone: return "wrong leader zone";
+        case GiveUp::LevelSync: return "level sync failed";
+        case GiveUp::None: return "";
+    }
+    return "";
+}
+
+// Two warps that did not end in a join. That party is left alone for the recall quiet, not forever.
+inline auto failedTwice(const int warps) -> bool
+{
+    return warps >= kWarpCap;
+}
+
+enum class Travel : std::uint8_t
+{
+    Hold,
+    Warp,
+    GiveUp,
+    Joined,
+};
+
+// What fillerMaintain can see without deciding. zoning holds every give-up: a zone change is not a miss.
+struct TravelFacts
+{
+    bool inParty{};
+    bool sameZone{};
+    bool zoning{};
+    bool leaderClosed{};  // the leader's zone is one a filler is not warped into
+    bool leaderUnknown{}; // zoning, or off the zone list: the zone is not known this tick
+    bool partyGone{};    // the party this post joined is gone
+    bool partyFull{};
+    bool syncOn{};
+    bool healing{}; // the fills line was already said: do not warp this post again
+    bool canWarp{};
+    bool settleDone{};  // in the leader's zone long enough for Level Sync to land
+    bool stalled{};     // the arrival window is over
+    bool acceptMissed{}; // invite was pending, then gone, and the filler never joined
+    int  warps{};
+};
+
+struct TravelChoice
+{
+    Travel step{ Travel::Hold };
+    GiveUp why{ GiveUp::None };
+};
+
+// Reach the party, or give up. A healing filler is never warped again for this post.
+inline auto travelOf(const TravelFacts& facts) -> TravelChoice
+{
+    if (facts.healing && facts.inParty)
+    {
+        return TravelChoice{ Travel::Joined, GiveUp::None };
+    }
+    if (facts.zoning)
+    {
+        return TravelChoice{ Travel::Hold, GiveUp::None };
+    }
+    if (facts.syncOn && facts.inParty && facts.sameZone)
+    {
+        return TravelChoice{ Travel::Joined, GiveUp::None };
+    }
+    if (!facts.inParty && facts.partyGone)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::Disbanded };
+    }
+    // A leader who is zoning has no zone yet. That is not "wrong zone", and it is not a third warp.
+    if (facts.leaderUnknown && !facts.stalled)
+    {
+        return TravelChoice{ Travel::Hold, GiveUp::None };
+    }
+    // A Mog House or a battlefield is a wait. The arrival window is the time limit, not a permanent miss.
+    if (facts.leaderClosed && !facts.stalled)
+    {
+        return TravelChoice{ Travel::Hold, GiveUp::None };
+    }
+    if (!facts.inParty && facts.partyFull)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::PartyFull };
+    }
+    // Warped means the invite was accepted. Out of the party after that is a drop, not a missed invite.
+    if (!facts.inParty && facts.warps > 0)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::LeftParty };
+    }
+    if (!facts.inParty && facts.acceptMissed)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::NotAccepted };
+    }
+    if (facts.stalled)
+    {
+        if (facts.leaderClosed || facts.leaderUnknown)
+        {
+            return TravelChoice{ Travel::GiveUp, GiveUp::WrongZone };
+        }
+        if (!facts.inParty)
+        {
+            return TravelChoice{ Travel::GiveUp, GiveUp::NotAccepted };
+        }
+        if (!facts.sameZone)
+        {
+            return TravelChoice{ Travel::GiveUp, GiveUp::WrongZone };
+        }
+        return TravelChoice{ Travel::GiveUp, GiveUp::LevelSync };
+    }
+    if (facts.inParty && facts.sameZone && facts.settleDone && !facts.syncOn && !facts.leaderClosed)
+    {
+        return TravelChoice{ Travel::GiveUp, GiveUp::LevelSync };
+    }
+    if (facts.inParty && !facts.sameZone)
+    {
+        if (facts.warps >= kWarpCap)
+        {
+            return TravelChoice{ Travel::GiveUp, GiveUp::WrongZone };
+        }
+        if (!facts.canWarp)
+        {
+            return TravelChoice{ Travel::Hold, GiveUp::None };
+        }
+        return TravelChoice{ Travel::Warp, GiveUp::None };
+    }
+    return TravelChoice{ Travel::Hold, GiveUp::None };
+}
+
+// The hour's most common give-up. Index 0 is None and is never the reason. A tie keeps the earlier one.
+inline auto topGiveUp(const std::array<int, kGiveUpReasons>& counts) -> GiveUp
+{
+    int  best = 0;
+    auto why  = GiveUp::None;
+    for (std::size_t i = 1; i < counts.size(); ++i)
+    {
+        if (counts[i] > best)
+        {
+            best = counts[i];
+            why  = static_cast<GiveUp>(i);
+        }
+    }
+    return why;
+}
+
+// One filler this hour. busy has said the fills line and is still in the party, or is in a party with no post.
+// posted is on a post and has not said the line yet, including one who already accepted and is still on the way.
+struct Snap
+{
+    bool inParty{};
+    bool onPost{};
+    bool announced{};
+};
+
+struct SnapTally
+{
+    int busy{};
+    int posted{};
+};
+
+inline auto tallySnaps(const std::vector<Snap>& rows) -> SnapTally
+{
+    SnapTally out;
+    for (const auto& row : rows)
+    {
+        if (row.onPost && !row.announced)
+        {
+            ++out.posted;
+            continue;
+        }
+        if (row.announced && row.inParty)
+        {
+            ++out.busy;
+            continue;
+        }
+        if (row.inParty && !row.onPost)
+        {
+            ++out.busy;
+        }
+    }
+    return out;
+}
+
+struct CensusNums
+{
+    int         online{};
+    int         busy{};
+    int         posted{};
+    int         requests{};
+    int         refused{};
+    int         warps{};
+    int         joins{};
+    int         gaveUp{};
+    const char* top{}; // empty when gaveUp is 0
+    bool        haveArrive{};
+    double      arriveMin{};
+};
+
+inline auto tenths(const double value) -> std::string
+{
+    const auto scaled = static_cast<int>(value * 10.0 + 0.5);
+    return std::to_string(scaled / 10) + "." + std::to_string(scaled % 10);
+}
+
+// The text after "bots: ". busy has said the fills line and is still in the party. posted has not.
+inline auto censusLine(const CensusNums& nums) -> std::string
+{
+    auto line = "fillers: online " + std::to_string(nums.online) + ", busy " + std::to_string(nums.busy) + ", posted " + std::to_string(nums.posted) +
+                ", requests " + std::to_string(nums.requests) + ", refused " + std::to_string(nums.refused) + ", warps " + std::to_string(nums.warps) +
+                ", joins " + std::to_string(nums.joins) + ", gave up " + std::to_string(nums.gaveUp);
+    if (nums.gaveUp > 0 && nums.top != nullptr && nums.top[0] != '\0')
+    {
+        line += " (";
+        line += nums.top;
+        line += ")";
+    }
+    if (nums.haveArrive)
+    {
+        line += ", avg arrive ";
+        line += tenths(nums.arriveMin);
+        line += " min";
+    }
+    else
+    {
+        line += ", avg arrive n/a";
+    }
+    return line;
+}
+
+// True only when this job's stored level rose. GetMLevel is not an input: Level Sync and a zone change
+// move it, and neither is a level-up. preparedJob 0 is the first read. A different job id is not a level-up.
+inline auto diaryReachedLevel(const std::uint8_t jobLevel, const std::uint8_t preparedJob, const std::uint8_t job, const std::uint8_t preparedJobId) -> bool
+{
+    if (preparedJob == 0 || job == 0 || job != preparedJobId)
+    {
+        return false;
+    }
+    return jobLevel > preparedJob;
+}
+
+// What SetSyncTarget will do with this party. The server refuses a designee under 10, a designee outside
+// the leader's zone, and any member holding level restriction, level sync, subjob restriction,
+// confrontation, or battlefield. A party that already has a target does not add the effect to someone
+// who was in another zone when it was set, and it will not set the target again while those effects remain.
+enum class SyncBlock : std::uint8_t
+{
+    None = 0,
+    LevelRestriction,
+    LevelSync,
+    SjRestriction,
+    Confrontation,
+    Battlefield,
+};
+
+enum class SyncStep : std::uint8_t
+{
+    Hold,
+    Apply,
+    Resync,
+    Done,
+    GiveUp,
+};
+
+enum class SyncFail : std::uint8_t
+{
+    None = 0,
+    Disabled,
+    NoDesignee,
+    BelowMin,
+    OtherArea,
+    Blocking,
+};
+
+struct SyncFacts
+{
+    bool      enabled{ true };
+    bool      leaderPresent{};
+    bool      fillerInZone{};
+    bool      fillerZoning{};
+    bool      fillerDisappear{};
+    bool      fillerHasEffect{};
+    bool      partySynced{};
+    int       designeeLevel{};
+    bool      designeeOtherArea{};
+    SyncBlock block{ SyncBlock::None };
+    bool      wearOff{};
+};
+
+struct SyncChoice
+{
+    SyncStep  step{ SyncStep::Hold };
+    SyncFail  why{ SyncFail::None };
+    SyncBlock block{ SyncBlock::None };
+};
+
+inline auto syncBlockText(const SyncBlock block) -> const char*
+{
+    switch (block)
+    {
+        case SyncBlock::LevelRestriction: return "level restriction";
+        case SyncBlock::LevelSync: return "level sync";
+        case SyncBlock::SjRestriction: return "subjob restriction";
+        case SyncBlock::Confrontation: return "confrontation";
+        case SyncBlock::Battlefield: return "battlefield";
+        case SyncBlock::None: return "";
+    }
+    return "";
+}
+
+inline auto syncFailText(const SyncFail why, const SyncBlock block) -> const char*
+{
+    switch (why)
+    {
+        case SyncFail::Disabled: return "level sync is off";
+        case SyncFail::NoDesignee: return "no one at level 10 in the leader's zone";
+        case SyncFail::BelowMin: return "designee below level 10";
+        case SyncFail::OtherArea: return "designee in another area";
+        case SyncFail::Blocking: return syncBlockText(block);
+        case SyncFail::None: return "";
+    }
+    return "";
+}
+
+inline auto syncOf(const SyncFacts& facts) -> SyncChoice
+{
+    if (!facts.enabled)
+    {
+        return SyncChoice{ SyncStep::GiveUp, SyncFail::Disabled, SyncBlock::None };
+    }
+    if (!facts.leaderPresent || facts.fillerZoning || facts.fillerDisappear || !facts.fillerInZone)
+    {
+        return SyncChoice{ SyncStep::Hold, SyncFail::None, SyncBlock::None };
+    }
+    if (facts.fillerHasEffect)
+    {
+        return SyncChoice{ SyncStep::Done, SyncFail::None, SyncBlock::None };
+    }
+    const bool hard = facts.block == SyncBlock::LevelRestriction || facts.block == SyncBlock::SjRestriction || facts.block == SyncBlock::Confrontation ||
+                      facts.block == SyncBlock::Battlefield;
+    if (hard)
+    {
+        return SyncChoice{ SyncStep::GiveUp, SyncFail::Blocking, facts.block };
+    }
+    if (facts.wearOff)
+    {
+        return SyncChoice{ SyncStep::Hold, SyncFail::None, SyncBlock::None };
+    }
+    if (facts.designeeOtherArea)
+    {
+        return SyncChoice{ SyncStep::GiveUp, SyncFail::OtherArea, SyncBlock::None };
+    }
+    if (facts.designeeLevel < kSyncMinLevel)
+    {
+        if (facts.designeeLevel > 0)
+        {
+            return SyncChoice{ SyncStep::GiveUp, SyncFail::BelowMin, SyncBlock::None };
+        }
+        return SyncChoice{ SyncStep::GiveUp, SyncFail::NoDesignee, SyncBlock::None };
+    }
+    if (facts.partySynced)
+    {
+        return SyncChoice{ SyncStep::Resync, SyncFail::None, facts.block };
+    }
+    return SyncChoice{ SyncStep::Apply, SyncFail::None, facts.block };
 }
 
 } // namespace bots::filler

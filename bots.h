@@ -2836,7 +2836,9 @@ struct Bot
     uint32                      playerFollowDrop{};  // mob it was already fighting at that join; dropped once, then fights again
     timer::time_point           followStallAt{};     // cross-zone follow with no zone-line hop yet; the 60s walk fallback
     bool                        followFellBack{};    // that fallback already logged once for this join
-    uint8                       preparedLevel{}; // level its spells and gear were set for
+    uint8                       preparedLevel{}; // level its spells and gear were set for. GetMLevel, so a level sync moves it
+    uint8                       preparedJob{};   // last jobs.job[main] prepare saw. 0 until then. A level sync does not move it
+    uint8                       preparedJobId{}; // the main job preparedJob belongs to. A job change is not a level-up
     bool                        levelSeenSet{};  // the main job's level has been read on a tick; that first read is not a level-up
     uint8                       levelSeen{};     // last jobs.job level for levelJob, read on a tick
     uint8                       levelJob{};      // main job levelSeen belongs to
@@ -3557,7 +3559,8 @@ auto fillerServing(uint32 leaderId) -> bool;                   // this leader's 
 auto fillerUnsynced(const CBattleEntity* member) -> bool;     // a filler with no Level Sync effect: left out of level math
 auto memberBandLevel(const CBattleEntity* member) -> std::optional<int>; // nullopt for an unsynced filler
 auto fillerHeadingHome(uint32 charId) -> bool;                 // walking back to Lower Jeuno after a call
-auto fillerSyncedCall(uint32 fillerId) -> bool;                // on a call and Level Sync is on
+auto fillerSyncedCall(const Bot& bot) -> bool;                 // on a call and Level Sync is on. Uses the bot's entity, not a zone scan
+auto fillerAnnounced(uint32 fillerId) -> bool;                 // the fills line was said: follow the leader, do not warp again
 void fillerRelease(std::vector<Bot>& online, Bot& bot, PacketSystem& packets, timer::time_point now); // end the call before a hand-off, while the party is still here
 // true when a filler is assigned, or one was just taken. false: none, or this party cannot take one.
 auto fillerConsider(Bot& leader, PacketSystem& packets, timer::time_point now, bool lowHealer, bool disbandingShort) -> bool;
