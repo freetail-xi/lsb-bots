@@ -9,6 +9,7 @@
 //
 
 #include "bots.h"
+#include "bot_chat_guard.h"
 #include "bot_route.h"
 
 #include "common/logging.h"
@@ -1475,9 +1476,13 @@ void logDecision(const std::string& name, const std::string& tool, const std::st
     showLine(fmt::format("bots: pilot {}: {}({}) — {}", name, tool, args, why));
 }
 
-void logRefused(const std::string& name, const std::string& tool, const char* why)
+void logRefused(const std::string& name, const std::string& tool, const std::string_view why)
 {
-    const auto reason = why != nullptr ? why : "can't";
+    auto reason = why;
+    if (reason.empty())
+    {
+        reason = "can't";
+    }
     showLine(fmt::format("bots: pilot {}: {} refused ({})", name, tool, reason));
 }
 
@@ -1499,6 +1504,7 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
     const auto  tool   = decision.tool;
     const auto  textOf = [&](const char* key) { return clip(oneLine(argText(args, key)), kSayCap); };
     const char* refused = nullptr;
+    std::string chatWhy;
     std::string shown;
 
     const auto minutesOf = [&]() { return readMinutes(args); };
@@ -1874,21 +1880,43 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
     }
     else if (tool == "say" || tool == "tell" || tool == "party_chat" || tool == "linkshell_chat")
     {
-        const auto text = textOf("text");
-        const auto name = argText(args, "name");
-        shown           = tool == "tell" ? fmt::format("{}, {}", name, text) : text;
-        if (text.empty())
+        auto       text  = textOf("text");
+        const auto name  = argText(args, "name");
+        const auto blank = text.empty();
+        auto       guarded = guardReply(chatguard::normalizePunct(text));
+        // A JP bot's line stays UTF-8 (say() turns it into Shift-JIS). Everyone else is ASCII,
+        // and a line that only passed because of kana or latin is rejected once those letters go.
+        if (!(jpBotsOn() && bot.jpBot) && guarded.problem.empty() && !guarded.text.empty())
+        {
+            auto ascii      = asciiWire(std::move(guarded.text));
+            guarded.text    = std::move(ascii.text);
+            guarded.problem = std::move(ascii.problem);
+        }
+        text = std::move(guarded.text);
+        if (tool == "tell")
+        {
+            shown = fmt::format("{}, {}", name, text);
+        }
+        else
+        {
+            shown = text;
+        }
+        if (blank)
         {
             refused = "empty";
         }
-        else if (tool == "say")
+        else if (!guarded.problem.empty())
+        {
+            chatWhy = std::move(guarded.problem);
+        }
+        if (refused == nullptr && chatWhy.empty() && tool == "say")
         {
             if (!sayCanned(bot, text))
             {
                 refused = "can't say";
             }
         }
-        else if (tool == "tell")
+        else if (refused == nullptr && chatWhy.empty() && tool == "tell")
         {
             if (name.empty())
             {
@@ -1899,7 +1927,7 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
                 tell(bot, name, text);
             }
         }
-        else if (tool == "party_chat")
+        else if (refused == nullptr && chatWhy.empty() && tool == "party_chat")
         {
             if (PChar->PParty == nullptr)
             {
@@ -1910,7 +1938,7 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
                 partySay(bot, text);
             }
         }
-        else if (!linkshellSay(bot, text))
+        else if (refused == nullptr && chatWhy.empty() && tool == "linkshell_chat" && !linkshellSay(bot, text))
         {
             refused = "no linkshell";
         }
@@ -1921,6 +1949,23 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
         return;
     }
 
+    if (!chatWhy.empty())
+    {
+        pilot.refused = fmt::format("{} ({})", tool, chatWhy);
+        static std::map<std::string, chatguard::RejectLog> logs;
+        const auto nowMs    = std::chrono::duration_cast<std::chrono::milliseconds>(timer::now().time_since_epoch()).count();
+        const auto decision = chatguard::noteRejectLog(logs[bot.name], nowMs);
+        if (decision.emit)
+        {
+            auto why = chatWhy;
+            if (decision.more > 0)
+            {
+                why += fmt::format(", {} more since last", decision.more);
+            }
+            logRefused(bot.name, tool, why);
+        }
+        return;
+    }
     if (refused != nullptr)
     {
         pilot.refused = fmt::format("{} ({})", tool, refused);
