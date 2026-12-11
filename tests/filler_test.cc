@@ -424,9 +424,29 @@ int main()
     facts.leaderClosed = true;
     facts.inParty = true;
     facts.canWarp = true;
-    if (bots::filler::travelOf(facts).why != GiveUp::WrongZone)
+    if (bots::filler::travelOf(facts).step != Travel::Hold)
     {
-        failed(failedN, "a closed leader zone is not warped to");
+        failed(failedN, "a closed leader zone waits");
+    }
+    facts.stalled = true;
+    const auto closed = bots::filler::travelOf(facts);
+    if (closed.step != Travel::GiveUp || closed.why != GiveUp::WrongZone)
+    {
+        failed(failedN, "a closed leader zone gives up when the window ends");
+    }
+    facts = TravelFacts{};
+    facts.warps = 1;
+    facts.zoning = true;
+    const auto gap = bots::filler::travelOf(facts);
+    if (gap.step != Travel::Hold)
+    {
+        failed(failedN, "a zone-in party gap is not a missed invite");
+    }
+    facts.zoning = false;
+    const auto dropped = bots::filler::travelOf(facts);
+    if (dropped.step != Travel::GiveUp || dropped.why != GiveUp::LeftParty || std::string(bots::filler::giveUpText(GiveUp::LeftParty)) != "left the party")
+    {
+        failed(failedN, "out of the party after a warp is left the party");
     }
     facts = TravelFacts{};
     facts.inParty = true;
@@ -437,15 +457,15 @@ int main()
     }
 
     const std::vector<bots::filler::Snap> hour = {
-        { true, true },
-        { false, true },
-        { false, true },
-        { false, true },
+        { true, true, true },
+        { true, true, false },
+        { false, true, false },
+        { true, false, false },
     };
     const auto tally = bots::filler::tallySnaps(hour);
-    if (tally.busy != 1 || tally.posted != 3)
+    if (tally.busy != 2 || tally.posted != 2)
     {
-        failed(failedN, "busy is in a party, posted is still on the way");
+        failed(failedN, "busy has said the line, posted is still on the way");
     }
     std::array<int, bots::filler::kGiveUpReasons> reasons{};
     reasons[static_cast<std::size_t>(GiveUp::LevelSync)] = 4;
@@ -465,7 +485,7 @@ int main()
     nums.gaveUp = 6;
     nums.top = bots::filler::giveUpText(GiveUp::LevelSync);
     const auto line = bots::filler::censusLine(nums);
-    if (line != "fillers: online 4, busy 1, posted 3, requests 4, refused 10, warps 18, joins 1, gave up 6 (level sync failed), avg arrive n/a")
+    if (line != "fillers: online 4, busy 2, posted 2, requests 4, refused 10, warps 18, joins 1, gave up 6 (level sync failed), avg arrive n/a")
     {
         failed(failedN, "census line");
     }
@@ -473,18 +493,99 @@ int main()
     nums.top = "";
     nums.haveArrive = true;
     nums.arriveMin = 1.5;
-    if (bots::filler::censusLine(nums) != "fillers: online 4, busy 1, posted 3, requests 4, refused 10, warps 18, joins 1, gave up 0, avg arrive 1.5 min")
+    if (bots::filler::censusLine(nums) != "fillers: online 4, busy 2, posted 2, requests 4, refused 10, warps 18, joins 1, gave up 0, avg arrive 1.5 min")
     {
         failed(failedN, "census line with an arrival and no give-up");
     }
 
-    if (bots::filler::diaryReachedLevel(75, 75, true) || bots::filler::diaryReachedLevel(75, 15, false) || bots::filler::diaryReachedLevel(75, 0, true))
+    if (bots::filler::diaryReachedLevel(75, 75, 1, 1) || bots::filler::diaryReachedLevel(75, 37, 8, 12) || bots::filler::diaryReachedLevel(75, 0, 3, 0))
     {
-        failed(failedN, "a warp or a level sync is not a level-up");
+        failed(failedN, "a warp, a level sync, or a job change is not a level-up");
     }
-    if (!bots::filler::diaryReachedLevel(16, 15, true))
+    if (!bots::filler::diaryReachedLevel(16, 15, 1, 1))
     {
         failed(failedN, "a real job level rise is a level-up");
+    }
+
+    using bots::filler::SyncBlock;
+    using bots::filler::SyncFacts;
+    using bots::filler::SyncFail;
+    using bots::filler::SyncStep;
+    SyncFacts sync;
+    sync.enabled = true;
+    sync.leaderPresent = true;
+    sync.fillerInZone = true;
+    sync.designeeLevel = 15;
+    const auto apply = bots::filler::syncOf(sync);
+    if (apply.step != SyncStep::Apply)
+    {
+        failed(failedN, "a filler in the leader's zone is synced");
+    }
+    sync.partySynced = true;
+    sync.block = SyncBlock::LevelSync;
+    const auto again = bots::filler::syncOf(sync);
+    if (again.step != SyncStep::Resync)
+    {
+        failed(failedN, "a party already synced re-syncs to include the filler");
+    }
+    sync.fillerHasEffect = true;
+    if (bots::filler::syncOf(sync).step != SyncStep::Done)
+    {
+        failed(failedN, "an effect already on the filler is done");
+    }
+    sync.fillerHasEffect = false;
+    sync.partySynced = false;
+    sync.block = SyncBlock::None;
+    sync.designeeLevel = 0;
+    const auto nobody = bots::filler::syncOf(sync);
+    if (nobody.step != SyncStep::GiveUp || nobody.why != SyncFail::NoDesignee)
+    {
+        failed(failedN, "no designee at level 10 gives up");
+    }
+    sync.designeeLevel = 9;
+    const auto low = bots::filler::syncOf(sync);
+    if (low.step != SyncStep::GiveUp || low.why != SyncFail::BelowMin)
+    {
+        failed(failedN, "a designee under 10 gives up");
+    }
+    sync.designeeLevel = 15;
+    sync.block = SyncBlock::LevelRestriction;
+    const auto capped = bots::filler::syncOf(sync);
+    if (capped.step != SyncStep::GiveUp || capped.why != SyncFail::Blocking || std::string(bots::filler::syncFailText(capped.why, capped.block)) != "level restriction")
+    {
+        failed(failedN, "level restriction blocks sync");
+    }
+    sync.block = SyncBlock::Battlefield;
+    if (bots::filler::syncOf(sync).why != SyncFail::Blocking || std::string(bots::filler::syncBlockText(SyncBlock::Battlefield)) != "battlefield")
+    {
+        failed(failedN, "a battlefield blocks sync");
+    }
+    sync.block = SyncBlock::None;
+    sync.wearOff = true;
+    if (bots::filler::syncOf(sync).step != SyncStep::Hold)
+    {
+        failed(failedN, "a wear-off waits");
+    }
+    sync.wearOff = false;
+    sync.fillerDisappear = true;
+    if (bots::filler::syncOf(sync).step != SyncStep::Hold)
+    {
+        failed(failedN, "a filler still zoning is not given up");
+    }
+    sync.fillerDisappear = false;
+    sync.designeeOtherArea = true;
+    sync.designeeLevel = 0;
+    const auto otherArea = bots::filler::syncOf(sync);
+    if (otherArea.step != SyncStep::GiveUp || otherArea.why != SyncFail::OtherArea)
+    {
+        failed(failedN, "a designee in another area gives up");
+    }
+    sync.designeeOtherArea = false;
+    sync.enabled = false;
+    sync.designeeLevel = 15;
+    if (bots::filler::syncOf(sync).why != SyncFail::Disabled)
+    {
+        failed(failedN, "level sync off gives up");
     }
 
     if (failedN != 0)

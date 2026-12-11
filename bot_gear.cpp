@@ -2242,8 +2242,8 @@ void prepare(Bot& bot, sol::state& lua)
     const auto job      = static_cast<uint8>(PChar->GetMJob());
     const auto jobLevel = PChar->jobs.job[job];
     // jobs.job, not GetMLevel. A level sync and a zone change move GetMLevel and are not a level-up.
-    const bool sameJob = bot.levelSeenSet && job == bot.levelJob;
-    if (filler::diaryReachedLevel(jobLevel, bot.preparedJob, sameJob))
+    // The job id is stored with the level. levelJob is updated on another cadence and would call a job change a ding.
+    if (filler::diaryReachedLevel(jobLevel, bot.preparedJob, job, bot.preparedJobId))
     {
         noteEvent(bot, fmt::format("reached level {}", jobLevel));
         // A new level can open a vendor rank, a craft, or a drop. The old misses are tried again.
@@ -2252,6 +2252,7 @@ void prepare(Bot& bot, sol::state& lua)
         bot.leveledAt = timer::now();
     }
     bot.preparedJob   = jobLevel;
+    bot.preparedJobId = job;
     bot.preparedLevel = level;
 
     if (const auto subJob = subJobScript(bot, PChar); !subJob.empty())

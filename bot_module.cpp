@@ -1355,7 +1355,7 @@ class BotModule : public CPPModule
         if (it->entity()->PParty != nullptr && it->entity()->PParty != PChar->PParty)
         {
             // Synced on a call: stay. The server refuses the invite while the party and Level Sync are still there.
-            if (bots::fillerSyncedCall(it->charId))
+            if (bots::fillerSyncedCall(*it))
             {
                 return false;
             }

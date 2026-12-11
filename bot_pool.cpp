@@ -2340,9 +2340,10 @@ auto catchUp(Bot& bot) -> uint8
         const auto id   = static_cast<std::size_t>(PChar->GetMJob());
         const auto abbr = id < kJobAbbrev.size() && kJobAbbrev[id][0] != '\0' ? kJobAbbrev[id] : "?";
         noteEvent(bot, fmt::format("gained {} level{} while away, now {} {}", gained, gained == 1 ? "" : "s", abbr, after));
-        // prepare diaries only when jobs.job rises. Stamp both so this catch-up is not also "reached level".
+        // prepare diaries only when jobs.job rises on the same job. Stamp the job id too, so this is not also "reached level".
         bot.preparedLevel = after;
         bot.preparedJob   = PChar->jobs.job[static_cast<uint8>(PChar->GetMJob())];
+        bot.preparedJobId = static_cast<uint8>(PChar->GetMJob());
     }
     return gained;
 }

@@ -54,9 +54,8 @@ struct Tried
 std::unordered_map<uint32, Tried>                             gInviteTry; // leader id, dropped when the window ends or the party id changes
 std::unordered_map<uint32, timer::time_point>                 gInviteNext;
 std::set<uint32>                                              gRefused;
-std::set<uint32>                                              gMissed;     // one refused call, keyed by party id
-std::set<uint32>                                              gMissedSolo; // the call never got a party id
-std::unordered_map<uint32, timer::time_point>                 gQuietUntil; // party id: no new call until this, after a 2-hour leave
+std::set<uint32>                                              gMissed;     // kept so a party-id change still moves an old entry. New give-ups use gQuietUntil
+std::unordered_map<uint32, timer::time_point>                 gQuietUntil; // party id or leader id: no new call until this
 std::set<uint32>                                              gHome;       // walking back to Lower Jeuno
 
 constexpr auto kFillFor    = std::chrono::hours(2);
@@ -66,6 +65,7 @@ constexpr auto kInviteFor  = std::chrono::minutes(2);
 constexpr auto kRetry      = std::chrono::seconds(30);
 constexpr auto kRecallFor  = std::chrono::minutes(filler::kRecallQuietMin);
 constexpr auto kSyncSettle = std::chrono::seconds(60); // two sync tries, then the post gives up instead of warping
+constexpr auto kLeaderLook = std::chrono::seconds(5);  // GetChar walks every zone. A posted filler does that on this cadence, not every tick
 
 struct Post
 {
@@ -82,6 +82,8 @@ struct Post
     uint8             warps{};     // successful warps for this post. Two that do not join end it.
     bool              syncedByUs{};
     bool              resyncDue{}; // the server dropped a sync we set; the first retry is not held for the 30s backoff
+    timer::time_point leaderLook{}; // last GetChar of a leader who is not in the online list
+    const char*       syncDetail{}; // why the last sync try did not land. A literal. Empty until one fails
 };
 
 std::unordered_map<uint32, Post> gPost;
@@ -289,6 +291,195 @@ auto syncTarget(CCharEntity* PLeader) -> CCharEntity*
     return best;
 }
 
+// The party is already synced to someone in this zone when they still qualify. Otherwise the highest
+// non-filler here at level 10 or above. SetSyncTarget refuses a designee in another zone.
+auto pickDesignee(CCharEntity* PLeader) -> CCharEntity*
+{
+    if (PLeader == nullptr || PLeader->PParty == nullptr || PLeader->loc.zone == nullptr)
+    {
+        return nullptr;
+    }
+    auto* target = dynamic_cast<CCharEntity*>(PLeader->PParty->GetSyncTarget());
+    if (target != nullptr && target->loc.zone != nullptr && target->getZone() == PLeader->getZone() && !isFillerChar(target->id) &&
+        static_cast<int>(target->GetMLevel()) >= filler::kSyncMinLevel)
+    {
+        return target;
+    }
+    return syncTarget(PLeader);
+}
+
+auto memberBlock(CCharEntity* who, bool& wearOff) -> filler::SyncBlock
+{
+    if (who == nullptr || who->StatusEffectContainer == nullptr)
+    {
+        return filler::SyncBlock::None;
+    }
+    if (who->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield))
+    {
+        return filler::SyncBlock::Battlefield;
+    }
+    if (who->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Confrontation))
+    {
+        return filler::SyncBlock::Confrontation;
+    }
+    if (who->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelRestriction))
+    {
+        return filler::SyncBlock::LevelRestriction;
+    }
+    if (who->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::SjRestriction))
+    {
+        return filler::SyncBlock::SjRestriction;
+    }
+    auto* sync = who->StatusEffectContainer->GetStatusEffect(xi::StatusEffect::LevelSync);
+    if (sync == nullptr)
+    {
+        return filler::SyncBlock::None;
+    }
+    if (sync->GetDuration() > std::chrono::seconds::zero())
+    {
+        wearOff = true;
+    }
+    return filler::SyncBlock::LevelSync;
+}
+
+auto partyBlock(CParty* party, bool& wearOff) -> filler::SyncBlock
+{
+    auto block = filler::SyncBlock::None;
+    wearOff    = false;
+    if (party == nullptr)
+    {
+        return block;
+    }
+    for (auto* member : party->members)
+    {
+        bool       wearing = false;
+        const auto one     = memberBlock(dynamic_cast<CCharEntity*>(member), wearing);
+        if (wearing)
+        {
+            wearOff = true;
+        }
+        if (one == filler::SyncBlock::None || one == filler::SyncBlock::LevelSync)
+        {
+            if (block == filler::SyncBlock::None)
+            {
+                block = one;
+            }
+            continue;
+        }
+        return one;
+    }
+    return block;
+}
+
+// What AddMember does for someone who walks into an already-synced party. Tearing the sync down
+// calls onEffectLose, and that starts a 30s wear-off when the member is still the sync target.
+void includeInSync(CCharEntity* PChar, const CCharEntity* target)
+{
+    if (PChar == nullptr || target == nullptr || PChar->PAI == nullptr || PChar->StatusEffectContainer == nullptr || PChar->loc.zone == nullptr || target->loc.zone == nullptr)
+    {
+        return;
+    }
+    if (PChar->status == xi::Status::Disappear || PChar->getZone() != target->getZone())
+    {
+        return;
+    }
+    if (PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelSync))
+    {
+        return;
+    }
+    PChar->StatusEffectContainer->DelStatusEffectsByFlag(xi::StatusEffectFlag::Dispelable | xi::StatusEffectFlag::OnZone);
+    PChar->health.tp = 0;
+    PChar->updatemask |= UPDATE_HP;
+    PChar->StatusEffectContainer->AddStatusEffectSilent(xi::StatusEffect::LevelSync, static_cast<uint16>(xi::StatusEffect::LevelSync), target->GetMLevel(),
+                                                        std::chrono::seconds::zero(), std::chrono::seconds::zero());
+}
+
+// Zero-duration Level Sync is what SetSyncTarget refuses. A wear-off (duration still running) is left alone.
+void clearZeroSync(CParty* party)
+{
+    if (party == nullptr)
+    {
+        return;
+    }
+    for (auto* member : party->members)
+    {
+        auto* who = dynamic_cast<CCharEntity*>(member);
+        if (who == nullptr || who->PAI == nullptr || who->StatusEffectContainer == nullptr)
+        {
+            continue;
+        }
+        auto* sync = who->StatusEffectContainer->GetStatusEffect(xi::StatusEffect::LevelSync);
+        if (sync != nullptr && sync->GetDuration() == std::chrono::seconds::zero())
+        {
+            who->StatusEffectContainer->DelStatusEffectSilent(xi::StatusEffect::LevelSync);
+        }
+    }
+}
+
+void sendPartyLead(Bot& leader, PacketSystem& packets, const std::string& name)
+{
+    auto  packet = makePacket<GP_CLI_COMMAND_GROUP_CHANGE2>();
+    auto* change = packet->as<GP_CLI_COMMAND_GROUP_CHANGE2>();
+    std::memset(change->sName, 0, sizeof(change->sName));
+    if (!name.empty())
+    {
+        const auto bytes = std::min(name.size(), sizeof(change->sName) - 1);
+        std::memcpy(change->sName, name.data(), bytes);
+    }
+    change->Kind       = static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_CHANGE2_KIND::Party);
+    change->ChangeKind = static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_CHANGE2_CHANGEKIND::SetPartyLeader);
+    send(leader, packets, *packet);
+}
+
+// False when this filler is the only one left and the caller should leave. A member who is still
+// zoning is not Normal yet; breaking the party on that tick is not a hand-off.
+auto handFillerLead(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->GetLeader() != PChar)
+    {
+        return true;
+    }
+    CCharEntity* pick = nullptr;
+    int          rank = 0;
+    for (auto* member : PChar->PParty->members)
+    {
+        auto* who = dynamic_cast<CCharEntity*>(member);
+        if (who == nullptr || who == PChar || isFillerChar(who->id) || who->status != xi::Status::Normal)
+        {
+            continue;
+        }
+        int score = 1;
+        if (isPoolChar(who->id))
+        {
+            score = 2;
+        }
+        if (who->loc.zone != nullptr && PChar->loc.zone != nullptr && who->getZone() == PChar->getZone())
+        {
+            score += 2;
+        }
+        if (score > rank)
+        {
+            rank = score;
+            pick = who;
+        }
+    }
+    if (pick == nullptr)
+    {
+        for (auto* member : PChar->PParty->members)
+        {
+            auto* who = dynamic_cast<CCharEntity*>(member);
+            if (who != nullptr && who != PChar && !isFillerChar(who->id))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    ShowInfoFmt("bots: {} hands the lead to {}", bot.name, pick->getName());
+    sendPartyLead(bot, packets, pick->getName());
+    return PChar->PParty != nullptr && PChar->PParty->GetLeader() != PChar;
+}
+
 void dropPost(const uint32 fillerId, const Post& post)
 {
     const auto partyId  = post.partyId;
@@ -358,24 +549,21 @@ void clearLeftParty(const Post& post, const CParty* current)
     PLeader->PParty->SetSyncTarget("", MsgStd::LevelSyncRemoveLeftParty);
 }
 
-void noteMiss(const Post& post)
+void noteQuietKey(const uint32 key, const timer::time_point now)
 {
-    if (post.partyId != 0)
+    if (key == 0)
     {
-        gMissed.insert(post.partyId);
+        return;
     }
-    else if (post.leaderId != 0)
-    {
-        gMissedSolo.insert(post.leaderId);
-    }
+    gQuietUntil[key] = now + kRecallFor;
 }
 
+// One miss and two misses are the same 30 minutes. The leader id is stored as well as the party id:
+// a pair that dissolves has no party id on the next ask, and the party id was this leader's character id.
 void noteQuiet(const Post& post, const timer::time_point now)
 {
-    if (post.partyId != 0)
-    {
-        gQuietUntil[post.partyId] = now + kRecallFor;
-    }
+    noteQuietKey(post.partyId, now);
+    noteQuietKey(post.leaderId, now);
 }
 
 auto zoneClosed(const CCharEntity* PLeader) -> bool
@@ -524,9 +712,16 @@ void clearSync(std::vector<Bot>& online, PacketSystem& packets, CCharEntity* PFi
 
 void finish(Bot& bot, std::vector<Bot>& online, PacketSystem& packets, const Post& post, const filler::Leave why, const bool announced, const timer::time_point now)
 {
-    if (announced && why != filler::Leave::Stay)
+    if (why != filler::Leave::Stay)
     {
-        ShowInfoFmt("bots: {} leaves {}'s party ({})", bot.name, post.leaderName, filler::leaveText(why));
+        if (announced)
+        {
+            ShowInfoFmt("bots: {} leaves {}'s party ({})", bot.name, post.leaderName, filler::leaveText(why));
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} drops {}'s call ({})", bot.name, post.leaderName, filler::leaveText(why));
+        }
     }
     if (why == filler::Leave::TwoHours)
     {
@@ -562,7 +757,10 @@ void quietFillerTravel(Bot& bot, CCharEntity* PChar)
     {
         return;
     }
-    if (routeNamed(bot.charId, "recruit") || routeNamed(bot.charId, "camp"))
+    const bool waiting = fillerOnCall(bot.charId) && !fillerAnnounced(bot.charId);
+    const bool recruit = routeNamed(bot.charId, "recruit") || routeNamed(bot.charId, "camp");
+    const bool follow  = waiting && (routeNamed(bot.charId, "pfollow") || routeNamed(bot.charId, "follow"));
+    if (recruit || follow)
     {
         endRoute(bot.charId);
     }
@@ -573,19 +771,20 @@ void quietFillerTravel(Bot& bot, CCharEntity* PChar)
     }
 }
 
-void abandon(Bot& bot, std::vector<Bot>& online, PacketSystem& packets, const Post& post, const filler::GiveUp why, const timer::time_point now)
+void abandon(Bot& bot, std::vector<Bot>& online, PacketSystem& packets, const Post& post, const filler::GiveUp why, const timer::time_point now, const char* detail)
 {
-    ShowInfoFmt("bots: {} gives up {}'s party ({})", bot.name, post.leaderName, filler::giveUpText(why));
-    noteGiveUp(why);
-    // Two warps that missed are quiet for 30 minutes. One miss stays the older one-miss rule.
-    if (filler::failedTwice(post.warps))
+    if (why == filler::GiveUp::LevelSync && detail != nullptr && detail[0] != '\0')
     {
-        noteQuiet(post, now);
+        ShowInfoFmt("bots: {} gives up {}'s party (level sync failed: {})", bot.name, post.leaderName, detail);
     }
     else
     {
-        noteMiss(post);
+        ShowInfoFmt("bots: {} gives up {}'s party ({})", bot.name, post.leaderName, filler::giveUpText(why));
     }
+    noteGiveUp(why);
+    // Every give-up is 30 minutes, including one warp and an invite that never landed. A forever miss
+    // outlived the two-warp quiet, and a dissolved pair forgot the party id it was stored under.
+    noteQuiet(post, now);
     finish(bot, online, packets, post, filler::Leave::Stay, false, now);
 }
 
@@ -761,14 +960,14 @@ auto fillerHeadingHome(const uint32 charId) -> bool
     return gHome.contains(charId);
 }
 
-auto fillerSyncedCall(const uint32 fillerId) -> bool
+auto fillerSyncedCall(const Bot& bot) -> bool
 {
-    const auto it = gPost.find(fillerId);
+    const auto it = gPost.find(bot.charId);
     if (it == gPost.end() || !it->second.syncedByUs)
     {
         return false;
     }
-    const auto* PChar = zoneutils::GetChar(fillerId);
+    const auto* PChar = bot.entity();
     return PChar != nullptr && PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelSync);
 }
 
@@ -949,15 +1148,9 @@ auto fillerConsider(Bot& leader, PacketSystem& packets, const timer::time_point 
                 }
                 ShowInfoFmt("bots: {} gives up {}'s party ({})", who, leader.name, filler::giveUpText(why));
                 noteGiveUp(why);
-                // One missed invite is the old one-miss rule. Returning keeps this call from inviting again.
-                if (partyId != 0)
-                {
-                    gMissed.insert(partyId);
-                }
-                else
-                {
-                    gMissedSolo.insert(leader.charId);
-                }
+                // Same 30 minutes as a warp that missed. Returning keeps this call from inviting again.
+                noteQuietKey(partyId, now);
+                noteQuietKey(leader.charId, now);
                 gInviteTry.erase(tried);
                 gInviteNext.erase(leader.charId);
                 return false;
@@ -1043,23 +1236,33 @@ auto fillerConsider(Bot& leader, PacketSystem& packets, const timer::time_point 
         return false;
     }
 
-    const auto need    = filler::fillerNeed(lowHealer, disbandingShort);
-    const bool missed  = (partyId != 0 && gMissed.contains(partyId)) || (partyId == 0 && gMissedSolo.contains(leader.charId));
-    if (filler::missBlocksRequest(need, missed))
+    const auto need = filler::fillerNeed(lowHealer, disbandingShort);
+    if (need == filler::Need::None)
     {
         return false;
     }
-    if (partyId != 0)
+    // A dissolved pair has party id 0, and the quiet was stored on the leader. Check both.
+    const auto quietBlocks = [&](const uint32 key) -> bool
     {
-        const auto quiet = gQuietUntil.find(partyId);
-        if (quiet != gQuietUntil.end())
+        if (key == 0)
         {
-            if (now < quiet->second)
-            {
-                return false;
-            }
-            gQuietUntil.erase(quiet);
+            return false;
         }
+        const auto quiet = gQuietUntil.find(key);
+        if (quiet == gQuietUntil.end())
+        {
+            return false;
+        }
+        if (now < quiet->second)
+        {
+            return true;
+        }
+        gQuietUntil.erase(quiet);
+        return false;
+    };
+    if (quietBlocks(partyId) || quietBlocks(leader.charId))
+    {
+        return false;
     }
 
     const int  members = PChar->PParty != nullptr ? static_cast<int>(PChar->PParty->members.size()) : 1;
@@ -1275,7 +1478,7 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
         const bool realInvite = pending != 0 && !isPoolChar(pending);
         if (realInvite)
         {
-            if (fillerSyncedCall(bot.charId))
+            if (fillerSyncedCall(bot))
             {
                 declineInvite(bot, packets);
                 continue;
@@ -1286,12 +1489,21 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
         }
 
         const bool announced = post.announced != timer::time_point{};
-        const bool zoning    = charZoning(PChar);
+        // The zone-in party gap is Status::Normal with PParty still null. That is not "out of the party".
+        const bool zoning = charZoning(PChar) || partyGapOpen(PChar->id);
+        if (PChar->PParty != nullptr && !zoning && PChar->PParty->GetLeader() == PChar)
+        {
+            if (!handFillerLead(bot, packets, PChar))
+            {
+                finish(bot, online, packets, post, filler::Leave::TookLead, announced, now);
+                continue;
+            }
+        }
         if (PChar->PParty != nullptr)
         {
-            const auto partyId = PChar->PParty->GetPartyID();
-            auto*      PLead   = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
-            const bool realLead = PLead == nullptr || !isPoolChar(PLead->id);
+            const auto partyId  = PChar->PParty->GetPartyID();
+            auto*      PLead    = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
+            const bool realLead = PLead != nullptr && !isPoolChar(PLead->id);
             const bool realMember = partyHasRealPlayer(PChar->PParty);
             if (post.partyId == 0)
             {
@@ -1369,9 +1581,14 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
         {
             PLeader = dynamic_cast<CCharEntity*>(PChar->PParty->GetLeader());
         }
-        else
+        else if (auto* known = leaderBot(online, post.leaderId); known != nullptr)
         {
-            PLeader = zoneutils::GetChar(post.leaderId);
+            PLeader = known->entity();
+        }
+        else if (post.leaderLook == timer::time_point{} || now - post.leaderLook >= kLeaderLook)
+        {
+            post.leaderLook = now;
+            PLeader         = zoneutils::GetChar(post.leaderId);
         }
         const bool leaderZone = PLeader != nullptr && PLeader->loc.zone != nullptr && PChar->loc.zone != nullptr;
         const bool sameZone   = leaderZone && PChar->getZone() == PLeader->getZone();
@@ -1394,8 +1611,8 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
         facts.healing  = announced;
         facts.syncOn   = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelSync);
         facts.warps    = post.warps;
-        // A leader who is zoning has no zone for a tick. That is not a closed zone, and it is not a disband.
-        const bool leaderZoning = PLeader != nullptr && charZoning(PLeader);
+        // Zoning, or the zone-in gap: PParty is null and that is not a disband. A null leader is the same hold.
+        const bool leaderZoning = PLeader != nullptr && (charZoning(PLeader) || partyGapOpen(PLeader->id));
         facts.leaderClosed      = PLeader != nullptr && PLeader->loc.zone != nullptr && !leaderZoning && zoneClosed(PLeader);
         facts.leaderUnknown     = PLeader == nullptr || leaderZoning;
         facts.settleDone   = post.zoneSince != timer::time_point{} && now - post.zoneSince >= kSyncSettle;
@@ -1435,7 +1652,16 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
         const auto choice = filler::travelOf(facts);
         if (choice.step == filler::Travel::GiveUp)
         {
-            abandon(bot, online, packets, post, choice.why, now);
+            const char* detail = nullptr;
+            if (choice.why == filler::GiveUp::LevelSync)
+            {
+                detail = post.syncDetail;
+                if (detail == nullptr || detail[0] == '\0')
+                {
+                    detail = "did not land";
+                }
+            }
+            abandon(bot, online, packets, post, choice.why, now, detail);
             continue;
         }
         if (choice.step == filler::Travel::Warp)
@@ -1466,73 +1692,87 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
             continue;
         }
 
-        const bool haveSync = PLeader->PParty != nullptr && PLeader->PParty->GetSyncTarget() != nullptr;
-        const bool effectOn = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelSync);
-        // Wear-off still has the effect and the synced level. Retry once the level would jump back, then every 30s.
-        if (post.syncedByUs && !haveSync && !effectOn && !post.resyncDue)
+        // A closed zone is a hold. Syncing into a battlefield or a Mog House is what the server refuses.
+        if (!facts.leaderClosed && PLeader->PParty != nullptr)
         {
-            post.nextSync  = now;
-            post.resyncDue = true;
-        }
-        if (!haveSync && !effectOn && now >= post.nextSync)
-        {
-            if (auto* target = syncTarget(PLeader); target != nullptr)
+            filler::SyncFacts seen;
+            seen.enabled          = settings::get<bool>("map.LEVEL_SYNC_ENABLE");
+            seen.leaderPresent    = PLeader->PParty->GetLeader() == PLeader;
+            seen.fillerInZone     = true;
+            seen.fillerZoning     = zoning;
+            seen.fillerDisappear  = PChar->status == xi::Status::Disappear;
+            seen.fillerHasEffect  = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelSync);
+            seen.partySynced      = PLeader->PParty->GetSyncTarget() != nullptr;
+            bool wearOff          = false;
+            seen.block            = partyBlock(PLeader->PParty, wearOff);
+            seen.wearOff          = wearOff;
+            auto* designee        = pickDesignee(PLeader);
+            if (designee != nullptr)
             {
-                // A member zoning calls DisableSync, which drops the target and leaves everyone else's
-                // Level Sync in place with no duration. SetSyncTarget will not turn it back on while those
-                // remain. A wear-off (duration still running) is left alone: the level is still the synced one.
-                bool wearOff = false;
-                for (auto* member : PLeader->PParty->members)
+                seen.designeeLevel = static_cast<int>(designee->GetMLevel());
+                if (designee->loc.zone == nullptr || designee->getZone() != PLeader->getZone())
                 {
-                    auto* who = dynamic_cast<CCharEntity*>(member);
-                    if (who == nullptr || who->StatusEffectContainer == nullptr)
-                    {
-                        continue;
-                    }
-                    auto* sync = who->StatusEffectContainer->GetStatusEffect(xi::StatusEffect::LevelSync);
-                    if (sync == nullptr)
-                    {
-                        continue;
-                    }
-                    if (sync->GetDuration() > std::chrono::seconds::zero())
-                    {
-                        wearOff = true;
-                        break;
-                    }
+                    seen.designeeOtherArea = true;
                 }
-                if (!wearOff && isPoolChar(PLeader->id) && !partyHasRealPlayer(PLeader->PParty))
+            }
+            else if (seen.partySynced)
+            {
+                auto* target = dynamic_cast<CCharEntity*>(PLeader->PParty->GetSyncTarget());
+                if (target != nullptr && (target->loc.zone == nullptr || target->getZone() != PLeader->getZone()))
                 {
-                    for (auto* member : PLeader->PParty->members)
-                    {
-                        auto* who = dynamic_cast<CCharEntity*>(member);
-                        if (who == nullptr || who->StatusEffectContainer == nullptr)
-                        {
-                            continue;
-                        }
-                        auto* sync = who->StatusEffectContainer->GetStatusEffect(xi::StatusEffect::LevelSync);
-                        if (sync != nullptr && sync->GetDuration() == std::chrono::seconds::zero())
-                        {
-                            who->StatusEffectContainer->DelStatusEffectSilent(xi::StatusEffect::LevelSync);
-                        }
-                    }
+                    seen.designeeOtherArea = true;
                 }
-                if (!wearOff)
+            }
+            // Zone-out drops a sync we set. The first retry is not held for the 30s backoff.
+            if (post.syncedByUs && !seen.partySynced && !seen.fillerHasEffect && !post.resyncDue)
+            {
+                post.nextSync  = now;
+                post.resyncDue = true;
+            }
+            const auto decided = filler::syncOf(seen);
+            if (decided.step == filler::SyncStep::GiveUp)
+            {
+                post.syncDetail = filler::syncFailText(decided.why, decided.block);
+                // Already healing: a later block (a battlefield, a cap zone) is a retry, not a drop.
+                if (!announced)
                 {
-                    applySync(leaderBot(online, PLeader->id), PLeader, packets, target->getName(), true);
+                    abandon(bot, online, packets, post, filler::GiveUp::LevelSync, now, post.syncDetail);
+                    continue;
                 }
+            }
+            if (decided.step == filler::SyncStep::Hold && seen.wearOff)
+            {
+                post.syncDetail = "wearing off";
+            }
+            if ((decided.step == filler::SyncStep::Apply || decided.step == filler::SyncStep::Resync) && designee != nullptr && now >= post.nextSync)
+            {
+                const bool sameTarget = seen.partySynced && PLeader->PParty->GetSyncTarget() == designee;
+                if (sameTarget)
+                {
+                    includeInSync(PChar, designee);
+                }
+                else if (isPoolChar(PLeader->id) && !partyHasRealPlayer(PLeader->PParty))
+                {
+                    // Drop the target before deleting effects. onEffectLose on the designee would
+                    // start a wear-off, and SetSyncTarget will not turn sync back on during that.
+                    if (seen.partySynced)
+                    {
+                        PLeader->PParty->DisableSync();
+                    }
+                    clearZeroSync(PLeader->PParty);
+                    applySync(leaderBot(online, PLeader->id), PLeader, packets, designee->getName(), true);
+                }
+                const bool landed = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelSync);
                 if (PLeader->PParty != nullptr && PLeader->PParty->GetSyncTarget() != nullptr)
                 {
                     post.syncedByUs = true;
                     post.resyncDue  = false;
                 }
-                else
+                if (!landed)
                 {
-                    post.nextSync = now + kRetry;
+                    post.syncDetail = "the server refused";
+                    post.nextSync   = now + kRetry;
                 }
-            }
-            else
-            {
-                post.nextSync = now + kRetry;
             }
         }
         const bool synced = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelSync);
@@ -1573,8 +1813,10 @@ void fillerHour(const timer::time_point now, const std::vector<Bot>& online)
         ++on;
         filler::Snap snap;
         const auto*  who = bot.entity();
-        snap.inParty     = who != nullptr && who->PParty != nullptr;
-        snap.onPost      = gPost.contains(bot.charId);
+        snap.inParty = who != nullptr && who->PParty != nullptr;
+        const auto posted = gPost.find(bot.charId);
+        snap.onPost       = posted != gPost.end();
+        snap.announced    = posted != gPost.end() && posted->second.announced != timer::time_point{};
         snaps.push_back(snap);
     }
     const auto tally = filler::tallySnaps(snaps);
