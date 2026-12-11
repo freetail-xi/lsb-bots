@@ -16,6 +16,7 @@
 //
 
 #include "bots.h"
+#include "bot_chat_guard.h"
 #include "bot_route.h"
 
 #include "common/database.h"
@@ -773,19 +774,32 @@ void worker()
 
         try
         {
-            const int tries = request.japanese ? 2 : 1;
+            // English retries the same body once. Japanese still adds the natural-Japanese turn.
+            const int tries = 2;
             std::optional<std::string> text;
             std::string                problem;
             bool                       suspicious = false;
             for (int attempt = 0; attempt < tries; ++attempt)
             {
-                const auto posted  = attempt == 0 ? request.body : withNaturalJapanese(request.body);
+                const auto posted = [&]() -> std::string
+                {
+                    if (request.japanese && attempt > 0)
+                    {
+                        return withNaturalJapanese(request.body);
+                    }
+                    return request.body;
+                }();
                 const auto result  = httpPost(llmUrl(), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), posted,
                                               std::max(5, settingOr<int32>("bots.LLM_TIMEOUT", 30)));
                 const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), request.japanese) : std::nullopt;
                 if (!content)
                 {
-                    suspicious = false;
+                    // A Japanese miss does not become the fallback line. An English line that already
+                    // failed the check still counts as rejected when the retry itself returns nothing.
+                    if (request.japanese || problem.empty())
+                    {
+                        suspicious = false;
+                    }
                     if (timer::now() - lastWarning > std::chrono::minutes(1))
                     {
                         lastWarning = timer::now();
@@ -796,16 +810,26 @@ void worker()
                 }
 
                 // The stay-quiet answer, however it's spaced or punctuated: "PASS", "pass.", or the older "(none)".
-                std::string letters;
-                std::ranges::copy_if(lower(*content), std::back_inserter(letters), [](const unsigned char c) { return std::isalpha(c); });
+                // Letters come from the stripped line, so "PASS d???" is still PASS and stays quiet.
                 auto cleaned = tidy(*content, request.name, request.japanese);
-                if (cleaned.empty() || letters == "pass" || letters == "none")
+                const bool modelBlank = cleaned.empty();
+                cleaned = stripJunkTail(std::move(cleaned));
+                std::string letters;
+                std::ranges::copy_if(lower(cleaned), std::back_inserter(letters), [](const unsigned char c) { return std::isalpha(c); });
+                if (modelBlank || letters == "pass" || letters == "none")
                 {
                     // A join ask has to say an invite is coming, or that the party is full. Quiet is not that.
                     if (request.japanese && request.jpSituation != 0)
                     {
                         suspicious = true;
-                        problem    = cleaned.empty() ? "empty" : "stayed quiet";
+                        if (modelBlank)
+                        {
+                            problem = "empty";
+                        }
+                        else
+                        {
+                            problem = "stayed quiet";
+                        }
                         if (attempt + 1 < tries)
                         {
                             continue;
@@ -815,20 +839,25 @@ void worker()
                     suspicious = false;
                     break;
                 }
-                // Too short, not really Japanese, a repeated syllable, or none of the usual chat words.
-                // Retry once with a plain instruction. Still bad: a fixed line for this situation.
+                // Japanese keeps its own check, then the same garbage check as English.
+                // Still bad: a fixed Japanese line, or silence in English.
+                problem.clear();
                 if (request.japanese)
                 {
                     problem = jpLineProblem(cleaned);
-                    if (!problem.empty())
+                }
+                if (problem.empty())
+                {
+                    problem = replyProblem(cleaned);
+                }
+                if (!problem.empty())
+                {
+                    suspicious = true;
+                    if (attempt + 1 < tries)
                     {
-                        suspicious = true;
-                        if (attempt + 1 < tries)
-                        {
-                            continue;
-                        }
-                        break;
+                        continue;
                     }
+                    break;
                 }
                 text       = std::move(cleaned);
                 suspicious = false;
@@ -836,8 +865,15 @@ void worker()
             }
             if (!text && suspicious)
             {
-                text = jpFallback(request.jpSituation);
-                ShowInfoFmt("bots: jp reply fallback ({}): {}", request.name, problem);
+                if (request.japanese)
+                {
+                    text = jpFallback(request.jpSituation);
+                    ShowInfoFmt("bots: jp reply fallback ({}): {}", request.name, problem);
+                }
+                else
+                {
+                    ShowInfoFmt("bots: chat reply rejected ({}, {})", request.name, problem);
+                }
             }
             if (!text)
             {
