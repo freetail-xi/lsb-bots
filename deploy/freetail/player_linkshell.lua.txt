@@ -1,0 +1,110 @@
+-----------------------------------
+-- The players' linkshell (Freetail job SG, test server only for now)
+--
+-- Every real player wears one placeholder linkshell, where the Sage bots answer
+-- questions and take help requests. A new character gets the pearl on its
+-- first login (character creation); an existing real player gets one at the
+-- next login if they hold none of that shell.
+--
+-- Off unless PLAYER_LS is true: the setting below, or bots.PLAYER_LS in
+-- settings/bots.lua. The shell name is bots.PLAYER_LS_NAME (default 'Waypoint',
+-- letters only), the same setting the bot module reads. The shell itself is made
+-- once by freetail/db-fixes/2026-11-29_player_linkshell.sql.
+--
+-- Pool bots never get it here: the bot module registers BotsIsPoolChar(charId).
+-- The Sages wear it through the bot module instead.
+--
+-- LSB API used: CLuaBaseEntity:addLinkpearl(lsname, equip) (makes a linkpearl, or
+-- a pearlsack for a GM, from linkshells.name and puts it in the inventory;
+-- equip binds it to the second linkshell slot), findItems(itemId) over every
+-- container, CLuaItem:getSignature() (the pearl's shell name), getEquippedItem.
+-----------------------------------
+require('modules/module_utils')
+require('scripts/globals/player')
+-----------------------------------
+local m = Module:new('player_linkshell')
+
+local settings =
+{
+    PLAYER_LS      = false,      -- this module's switch; bots.PLAYER_LS = true also turns it on
+    PLAYER_LS_NAME = 'Waypoint', -- used when bots.PLAYER_LS_NAME is not set
+}
+
+local shellItems = { 513, 514, 515 } -- linkshell, pearlsack, linkpearl
+
+local function botSettings()
+    return xi.settings and xi.settings.bots or nil
+end
+
+local function enabled()
+    local bots = botSettings()
+    return settings.PLAYER_LS == true or (bots ~= nil and bots.PLAYER_LS == true)
+end
+
+local function shellName()
+    local bots = botSettings()
+    local name = bots ~= nil and bots.PLAYER_LS_NAME or nil
+    if type(name) ~= 'string' or name == '' then
+        name = settings.PLAYER_LS_NAME
+    end
+
+    return name
+end
+
+local function isPoolBot(player)
+    return BotsIsPoolChar ~= nil and BotsIsPoolChar(player:getID()) == true
+end
+
+local function holdsShell(player, name)
+    local wanted = string.lower(name)
+    for _, itemId in ipairs(shellItems) do
+        for _, item in ipairs(player:findItems(itemId)) do
+            if string.lower(item:getSignature()) == wanted then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+local function givePearl(player)
+    local name = shellName()
+    if not string.match(name, '^%a+$') then
+        print(string.format('[player_linkshell] PLAYER_LS_NAME %s is not letters only; no pearl', name))
+        return
+    end
+
+    if isPoolBot(player) or holdsShell(player, name) then
+        return
+    end
+
+    if player:getFreeSlotsCount() == 0 then
+        print(string.format('[player_linkshell] %s has a full inventory; %s pearl next login', player:getName(), name))
+        return
+    end
+
+    -- Never equip here. LSB's addLinkpearl(name, true) binds the slot it noted before the claim
+    -- committed (a nearly full bag put the pearl elsewhere and bound an ordinary stack to LINK2), then
+    -- reloads the inventory under live equip pointers: the map crashed (SIGSEGV) on the next status
+    -- packet. With false it only places the pearl; the player equips it from the Linkshell menu.
+    if player:addLinkpearl(name, false) then
+        print(string.format('[player_linkshell] %s gets a %s pearl (in the inventory)', player:getName(), name))
+    else
+        print(string.format('[player_linkshell] no %s pearl for %s (is the linkshell made?)', name, player:getName()))
+    end
+end
+
+m:addOverride('xi.player.onGameIn', function(player, firstLogin, zoning)
+    super(player, firstLogin, zoning)
+
+    -- A login only, new character (firstLogin) or not. Not on a zone change.
+    if zoning or not enabled() then
+        return
+    end
+
+    -- loc.zone may not be set yet at onGameIn; the item and the equip wait a moment, like announce_player_login.
+    player:timer(3000, function(playerArg)
+        givePearl(playerArg)
+    end)
+end)

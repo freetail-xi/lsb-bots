@@ -1,0 +1,196 @@
+-- Read-only dry run for 2026-11-27_bots_fresh_start_reset.sql. No game table is created or changed.
+-- The procedure is created, called, and dropped. Session variables only.
+-- Safe for dbtool to import.
+--
+-- Optional, before SOURCE, so the citizen count matches settings/bots.lua:
+--   SET @fs_citizens := 0;
+--
+-- Citizens are the @fs_citizens lowest enabled char ids that have a chars row and
+-- a char_stats row, the same set loadPool() hands to citizenIds(). They are
+-- listed and then left out of the reset plan. A pool row with no character is
+-- not a citizen.
+--
+-- A first fill stores card_job from job, card_level as LEAST(level, 75),
+-- card_subjob from subjob, and card_sublevel NULL. A card_job that is already
+-- set is kept. start_job 0 would be filled. A start_job that is already set
+-- is kept.
+--
+-- Before the card columns exist, every non-citizen is shown as a first fill.
+
+SET @fs_citizens = IFNULL(@fs_citizens, 0);
+
+DROP PROCEDURE IF EXISTS bot_fs_check;
+
+DELIMITER $$
+
+CREATE PROCEDURE bot_fs_check()
+BEGIN
+    DECLARE has_card INT DEFAULT 0;
+
+    SELECT COUNT(*) INTO has_card
+    FROM information_schema.columns
+    WHERE table_schema = DATABASE()
+      AND table_name = 'bot_pool'
+      AND column_name IN ('card_job', 'card_level', 'card_subjob', 'card_sublevel', 'start_job', 'start_zone');
+
+    SELECT 'check-fresh-start: read only' AS fresh_start,
+           @fs_citizens AS citizens_to_keep,
+           IF(has_card = 6, 'present', 'absent') AS card_columns,
+           (SELECT COUNT(*) FROM information_schema.tables
+             WHERE table_schema = DATABASE() AND table_name REGEXP '^bot_fs_backup_') AS backup_tables;
+
+    -- Who would be kept. Empty when @fs_citizens is 0.
+    SELECT b.name, b.charid, b.job, b.level, b.subjob, b.zone, s.mjob, s.mlvl
+    FROM bot_pool b
+    JOIN chars c ON c.charid = b.charid
+    JOIN char_stats s ON s.charid = b.charid
+    WHERE b.enabled = 1 AND b.charid <> 0
+      AND (
+          SELECT COUNT(*)
+          FROM bot_pool q
+          JOIN chars cq ON cq.charid = q.charid
+          JOIN char_stats qs ON qs.charid = q.charid
+          WHERE q.enabled = 1 AND q.charid <> 0 AND q.charid < b.charid
+      ) < @fs_citizens
+    ORDER BY b.charid;
+
+    IF has_card = 6 THEN
+        -- One row per bot that is not a citizen. A charid of 0 has no character to wipe.
+        -- The reset would still fill an empty card and start_job. Citizens are absent.
+        SELECT b.name,
+               b.charid,
+               b.key_bot,
+               b.enabled,
+               b.race,
+               b.job AS pool_job,
+               b.level AS pool_level,
+               b.subjob AS pool_subjob,
+               IF(b.card_job = 0, b.job, b.card_job) AS card_job_after,
+               IF(b.card_job = 0, LEAST(b.level, 75), b.card_level) AS card_level_after,
+               IF(b.card_job = 0, b.subjob, b.card_subjob) AS card_subjob_after,
+               IF(b.card_job = 0, NULL, b.card_sublevel) AS card_sublevel_after,
+               IF(b.card_job = 0, 'fill', 'keep') AS card_action,
+               IF(b.start_job = 0,
+                  CASE
+                      WHEN b.job BETWEEN 1 AND 6 THEN b.job
+                      WHEN b.job IN (7, 13, 22) THEN 1
+                      WHEN b.job IN (8, 9, 12, 14, 16, 18) THEN IF(b.race = 8, 2, 1)
+                      WHEN b.job IN (10, 17, 20, 21) THEN 5
+                      WHEN b.job IN (11, 19) THEN 6
+                      WHEN b.job = 15 THEN 4
+                      ELSE 1
+                  END,
+                  b.start_job) AS start_job_after,
+               IF(b.start_job = 0, 'fill', 'keep') AS start_job_action,
+               IF(b.start_job = 0,
+                  CASE COALESCE(c.nation, b.nation) WHEN 1 THEN 235 WHEN 2 THEN 241 ELSE 230 END,
+                  b.start_zone) AS start_zone_after,
+               b.zone AS pool_zone,
+               s.mjob AS live_mjob,
+               s.mlvl AS live_mlvl,
+               j.genkai AS live_genkai,
+               st.inventory AS live_inventory,
+               g.quantity AS live_gil,
+               c.playtime AS live_playtime,
+               IF(c.titles IS NULL, 1, 0) AS titles_already_null
+        FROM bot_pool b
+        LEFT JOIN chars c ON c.charid = b.charid
+        LEFT JOIN char_stats s ON s.charid = b.charid
+        LEFT JOIN char_jobs j ON j.charid = b.charid
+        LEFT JOIN char_storage st ON st.charid = b.charid
+        LEFT JOIN char_inventory g ON g.charid = b.charid AND g.location = 0 AND g.slot = 0
+        WHERE NOT (b.enabled = 1 AND b.charid <> 0 AND c.charid IS NOT NULL AND s.charid IS NOT NULL AND (
+                  SELECT COUNT(*)
+                  FROM bot_pool q
+                  JOIN chars cq ON cq.charid = q.charid
+                  JOIN char_stats qs ON qs.charid = q.charid
+                  WHERE q.enabled = 1 AND q.charid <> 0 AND q.charid < b.charid
+              ) < @fs_citizens)
+        ORDER BY b.charid, b.name;
+    ELSE
+        SELECT b.name,
+               b.charid,
+               b.key_bot,
+               b.enabled,
+               b.race,
+               b.job AS pool_job,
+               b.level AS pool_level,
+               b.subjob AS pool_subjob,
+               b.job AS card_job_after,
+               LEAST(b.level, 75) AS card_level_after,
+               b.subjob AS card_subjob_after,
+               NULL AS card_sublevel_after,
+               'fill' AS card_action,
+               CASE
+                   WHEN b.job BETWEEN 1 AND 6 THEN b.job
+                   WHEN b.job IN (7, 13, 22) THEN 1
+                   WHEN b.job IN (8, 9, 12, 14, 16, 18) THEN IF(b.race = 8, 2, 1)
+                   WHEN b.job IN (10, 17, 20, 21) THEN 5
+                   WHEN b.job IN (11, 19) THEN 6
+                   WHEN b.job = 15 THEN 4
+                   ELSE 1
+               END AS start_job_after,
+               'fill' AS start_job_action,
+               CASE COALESCE(c.nation, b.nation) WHEN 1 THEN 235 WHEN 2 THEN 241 ELSE 230 END AS start_zone_after,
+               b.zone AS pool_zone,
+               s.mjob AS live_mjob,
+               s.mlvl AS live_mlvl,
+               j.genkai AS live_genkai,
+               st.inventory AS live_inventory,
+               g.quantity AS live_gil,
+               c.playtime AS live_playtime,
+               IF(c.titles IS NULL, 1, 0) AS titles_already_null
+        FROM bot_pool b
+        LEFT JOIN chars c ON c.charid = b.charid
+        LEFT JOIN char_stats s ON s.charid = b.charid
+        LEFT JOIN char_jobs j ON j.charid = b.charid
+        LEFT JOIN char_storage st ON st.charid = b.charid
+        LEFT JOIN char_inventory g ON g.charid = b.charid AND g.location = 0 AND g.slot = 0
+        WHERE NOT (b.enabled = 1 AND b.charid <> 0 AND c.charid IS NOT NULL AND s.charid IS NOT NULL AND (
+                  SELECT COUNT(*)
+                  FROM bot_pool q
+                  JOIN chars cq ON cq.charid = q.charid
+                  JOIN char_stats qs ON qs.charid = q.charid
+                  WHERE q.enabled = 1 AND q.charid <> 0 AND q.charid < b.charid
+              ) < @fs_citizens)
+        ORDER BY b.charid, b.name;
+    END IF;
+
+    SELECT COUNT(*) AS pool_rows,
+           SUM(b.charid <> 0) AS with_character,
+           SUM(b.enabled = 1 AND b.charid <> 0
+               AND EXISTS (
+                   SELECT 1 FROM chars c
+                   JOIN char_stats cs ON cs.charid = c.charid
+                   WHERE c.charid = b.charid
+               )
+               AND (
+                   SELECT COUNT(*) FROM bot_pool q
+                   JOIN chars cq ON cq.charid = q.charid
+                   JOIN char_stats qs ON qs.charid = q.charid
+                   WHERE q.enabled = 1 AND q.charid <> 0 AND q.charid < b.charid
+               ) < @fs_citizens) AS citizens_kept,
+           SUM(b.charid <> 0 AND NOT (b.enabled = 1
+               AND EXISTS (
+                   SELECT 1 FROM chars c
+                   JOIN char_stats cs ON cs.charid = c.charid
+                   WHERE c.charid = b.charid
+               )
+               AND (
+                   SELECT COUNT(*) FROM bot_pool q
+                   JOIN chars cq ON cq.charid = q.charid
+                   JOIN char_stats qs ON qs.charid = q.charid
+                   WHERE q.enabled = 1 AND q.charid <> 0 AND q.charid < b.charid
+               ) < @fs_citizens)) AS characters_to_reset
+    FROM bot_pool b;
+
+    SELECT table_name AS backup_table, table_rows
+    FROM information_schema.tables
+    WHERE table_schema = DATABASE() AND table_name REGEXP '^bot_fs_backup_'
+    ORDER BY table_name;
+END$$
+
+DELIMITER ;
+
+CALL bot_fs_check();
+DROP PROCEDURE IF EXISTS bot_fs_check;

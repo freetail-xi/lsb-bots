@@ -1,0 +1,10 @@
+-- Test server only (job SG). Creates the players' placeholder linkshell once. Safe to re-run:
+-- nothing is inserted when a live (unbroken) shell of that name already exists.
+-- The name must match bots.PLAYER_LS_NAME (default 'Waypoint', letters only). Change both together.
+-- color 61688 (0xF0F8) is the same color the bot module uses if it has to make the shell itself.
+-- postrights 1: pearlsack holders may set the shell message (what RegisterNewLinkshell uses).
+-- Nobody holds the linkshell item itself; pearls come from player_linkshell.lua (players) and
+-- the bot module (the Sages), both through LSB's addLinkpearl.
+INSERT INTO linkshells (name, color, postrights)
+SELECT 'Waypoint', 61688, 1 FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM linkshells WHERE name = 'Waypoint' AND broken = 0);

@@ -2,8 +2,9 @@
 # Drops come from scripts/globals/hobbies/helm/data.lua. Item ids are item_basic.name.
 # Zone ids are zone_settings. The aggro floor is the same rule as tools/build_craft_guides.py.
 #
-#   python -I tools/build_helm_supply.py C:\Users\ryneb\src\freetail-server
+#   python -I tools/build_helm_supply.py <path-to-server>
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -201,7 +202,7 @@ def recipes_for(server: Path, item_id: int) -> list[str]:
 
 
 def main() -> None:
-    server = Path(sys.argv[1] if len(sys.argv) > 1 else r"C:\Users\ryneb\src\freetail-server")
+    server = Path(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LSB_SERVER", ".."))
     out = Path(__file__).resolve().parent.parent / "bot_helm_data.h"
     items = load_items(server)
     zones = load_zones(server)

@@ -8,7 +8,7 @@ xi.settings = xi.settings or {}
 
 xi.settings.bots =
 {
-    ENABLED        = true, -- false: the module stays off and no bot logs in
+    ENABLED        = false, -- false: the module stays off and no bot logs in (off by default; set true to turn it on)
     MAX_ONLINE     = 36,  -- Bots online at once while real players are connected; those in a zone with no real player stand idle
     -- This process's pool ceiling, citizens included. 0 keeps today's rule: MAX_ONLINE on one
     -- map, or that number shared by how many zones this process serves. Cohort bots stay outside
@@ -33,7 +33,7 @@ xi.settings.bots =
     ROTATE_MINUTES = 20,  -- Every this many minutes one bot outside a party swaps for another. 0 turns it off
     SESSION_MIN    = 20,  -- Minutes. Each login rolls a session at least this long
     SESSION_MAX    = 120, -- Minutes. And at most this long. At the end the bot logs out once it is free. 0 turns sessions off
-    CATCH_UP       = true, -- Exp for time offline, granted once on the next login after at least an hour away. false turns it off
+    CATCH_UP       = false, -- Exp for time offline, granted once on the next login after at least an hour away. false turns it off (off by default; set true to turn it on)
     -- Bots begin as new players. false: nothing in this switch runs, and the keys below win.
     -- true forces the player way, whatever those keys say: no creation at the pool level,
     -- CATCH_UP off, no capAllSkills, no granted spells or Corsair rolls, and PLAYER_JOBS,
@@ -90,8 +90,8 @@ xi.settings.bots =
 
     BOTS_PER_PLAYER_ZONE = 10, -- Bots outside a party kept in every zone a real player is in. 0 turns it off
     CAMP_CHANCE          = 70, -- Percent of logins that start at a camp for the bot's level instead of the pool home
-    HUNT                 = true, -- Bots without a party hunt monsters near their level, in zones with real players
-    BOT_PARTIES          = true, -- Unpartied bots in a zone with real players start a party and recruit up to six, then head to a camp
+    HUNT                 = false, -- Bots without a party hunt monsters near their level, in zones with real players (off by default; set true to turn it on)
+    BOT_PARTIES          = false, -- Unpartied bots in a zone with real players start a party and recruit up to six, then head to a camp (off by default; set true to turn it on)
     CAMP_TABLE           = true, -- Parties camp from the level table and move on as they level. false keeps the old camp pick
     CAMP_MOVE_CHECK_SECONDS = 60, -- Seconds between move-on checks, besides the one right after a kill
     -- GM marks from !botcamp, and !botcamp off on a built spot. false: bots keep the built camp spots
@@ -143,7 +143,7 @@ xi.settings.bots =
     PARTY_MAKE_ROOM      = false,
     HEALER_MP_RESERVE_PCT = 20, -- Percent. WHM, RDM, SCH, and GEO with a WHM or RDM sub keep this much MP for an emergency cure. Other spells wait
     SOLO_BELOW           = 10, -- Bots below this level solo in a starting area and are not put in bot-only parties. 0 turns this off
-    SOLO_ACTIVE          = true, -- Those soloing bots hunt even when no real player is in their zone. false keeps them idle until one is, as before
+    SOLO_ACTIVE          = false, -- Those soloing bots hunt even when no real player is in their zone. false keeps them idle until one is, as before (off by default; set true to turn it on)
     -- On: under the solo band (SOLO_BELOW, at least 10), skip supply runs, sells, and
     -- farm, gather, fish, craft, bazaar, and auction so the bot stays on the starter hunt.
     -- A missing weapon is still bought. false leaves those trips as they are. The Gobbiebag
@@ -193,7 +193,7 @@ xi.settings.bots =
     REST_FIGHT_STAND_PCT = 50, -- MP percent. In a fight, it stands once MP reaches this
 
     -- Job changes. false leaves every bot on its pool job, with today's subjob (the level copied from the main).
-    JOB_CHANGE             = true, -- Bots change jobs and level other jobs. false is today's behaviour
+    JOB_CHANGE             = false, -- Bots change jobs and level other jobs. false is today's behaviour (off by default; set true to turn it on)
     JOB_CHANGE_MINUTES     = 120,  -- Minutes of play between changes. 0 does not wait
     JOB_LEVEL_SUB_CHANCE   = 30,   -- Percent. On a login or a town stop, chance to level the support job when it is under half the home job
     JOB_LEVEL_EXTRA_CHANCE = 15,   -- Percent. On a login or a town stop, chance to play an extra job
@@ -235,7 +235,7 @@ xi.settings.bots =
     GIL_WAGE         = false,
 
     -- What a bot does with no party. false keeps today's hunt, seek, and in-view gather.
-    ACTIVITIES           = true,
+    ACTIVITIES           = false, -- off by default (the code default); set true to turn it on.
     FARM_MINUTES         = 30, -- A material farm ends after this many minutes
     -- Optional. A missing key keeps the built-in weight. Seeking is about a third so parties can still fill.
     ACTIVITY_WEIGHTS     =
@@ -324,7 +324,7 @@ xi.settings.bots =
     AH_FEE_RESERVE        = 1000, -- Player book: do not list if gil after the fee would sit under this. Not used for a storehouse deposit
     AH_CENSUS_MINUTES     = 10, -- Minutes between auction-house census reads
 
-    INVITE_SEEKERS       = true, -- A bot party at a camp, or in a fight, tells one seeking player it has room for, then invites. A tell of "no invites" stops that until restart
+    INVITE_SEEKERS       = false, -- A bot party at a camp, or in a fight, tells one seeking player it has room for, then invites. A tell of "no invites" stops that until restart (off by default; set true to turn it on)
 
     -- Townsfolk. The CITIZENS pool rows with the lowest char ids stay in one city: they walk, sit, and talk,
     -- and they never party or hunt. 0 turns the feature off, and then nothing else changes.
@@ -457,13 +457,13 @@ xi.settings.bots =
     -- Default is the local llama-server (systemctl --user start lsb-chat). For a hosted API, e.g. OpenAI:
     --   LLM_URL = 'https://api.openai.com/v1/chat/completions', LLM_API_KEY = 'sk-...', LLM_MODEL = 'gpt-4o-mini'
     -- An API key here is a secret: keep this file private (chmod 600).
-    CHAT_ENABLED = true,
+    CHAT_ENABLED = false, -- off by default (the code default); set true to turn it on.
     LLM_URL      = 'http://127.0.0.1:8085/v1/chat/completions', -- OpenAI-style chat completions endpoint
     LLM_API_KEY  = '', -- sent as "Authorization: Bearer <key>" when set
     LLM_MODEL    = '', -- required by hosted APIs; llama-server ignores it
     LLM_TIMEOUT  = 30, -- seconds
     LLM_THINK_TOKENS = 0, -- added to each reply's token limit for a reasoning model, whose thinking counts against it; 0 for others
-    LLM_ORDERS   = true, -- the model reads party chat for requests and picks which bot does what; false uses keyword matching
+    LLM_ORDERS   = false, -- the model reads party chat for requests and picks which bot does what; false uses keyword matching (off by default; set true to turn it on)
 
     -- One named bot asks the chat model what to do next. Off, every bot is unchanged. Test server only.
     ORB_PILOT              = false, -- Master switch. false leaves every bot as it is
