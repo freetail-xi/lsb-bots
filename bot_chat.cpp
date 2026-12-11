@@ -370,7 +370,8 @@ auto hexNibble(const char c) -> int
 }
 
 // The string value after "key": in a JSON body, unescaped.
-// keepUtf8 is for a JP bot: the model writes UTF-8 (or \u escapes). Otherwise non-ASCII is dropped.
+// keepUtf8 leaves UTF-8 and \u escapes in place. Chat replies always keep them so the
+// guard can see U+FFFD and garbage; hunt names still drop non-ASCII.
 auto jsonString(const std::string& body, const std::string& key, const std::size_t from = 0, const bool keepUtf8 = false) -> std::optional<std::string>
 {
     const auto keyAt = body.find("\"" + key + "\"", from);
@@ -430,40 +431,6 @@ auto jsonString(const std::string& body, const std::string& key, const std::size
                 at += 4; // the for-loop steps past the last hex digit
                 break;
             default: out += body[at]; break;
-        }
-    }
-    return out;
-}
-
-// One line of FFXI chat: no quotes or line breaks, nothing a chat command could act on, short enough to send.
-// The FFXI client only shows ASCII: curly quotes and dashes become plain ones, emoji and the rest go.
-auto toAscii(const std::string& text) -> std::string
-{
-    std::string out;
-    for (std::size_t i = 0; i < text.size(); ++i)
-    {
-        const auto c = static_cast<unsigned char>(text[i]);
-        if (c < 0x80)
-        {
-            out += static_cast<char>(c);
-            continue;
-        }
-        if (c == 0xE2 && i + 2 < text.size() && static_cast<unsigned char>(text[i + 1]) == 0x80)
-        {
-            switch (static_cast<unsigned char>(text[i + 2]))
-            {
-                case 0x98:
-                case 0x99: out += '\''; break;
-                case 0x93:
-                case 0x94: out += '-'; break;
-                case 0xA6: out += "..."; break;
-                default: break;
-            }
-        }
-        // Skip the rest of a multi-byte character.
-        while (i + 1 < text.size() && (static_cast<unsigned char>(text[i + 1]) & 0xC0) == 0x80)
-        {
-            ++i;
         }
     }
     return out;
@@ -552,7 +519,7 @@ auto tidy(std::string text, const std::string& name, const bool keep = false) ->
 {
     if (!keep)
     {
-        text = toAscii(text);
+        text = chatguard::toAscii(text);
     }
     std::ranges::replace(text, '\n', ' ');
     std::erase(text, '"');
@@ -635,14 +602,20 @@ auto nextCodepoint(const std::string& text, std::size_t& i) -> std::optional<uin
 }
 
 // The kana/kanji run is one syllable, or a pair of them, said again and again.
+// A unit counts only when it is repeated at least twice, so a 2-character reply is not
+// treated as a period that never got a chance to repeat.
 auto repeatedSyllables(const std::vector<uint32>& cps) -> bool
 {
-    if (cps.size() < 4)
+    if (cps.size() < 2)
     {
         return false;
     }
     for (std::size_t unit = 1; unit <= 2; ++unit)
     {
+        if (cps.size() < unit * 2)
+        {
+            continue;
+        }
         bool same = true;
         for (std::size_t i = unit; i < cps.size(); ++i)
         {
@@ -684,7 +657,7 @@ auto jpLineProblem(const std::string& text) -> std::string
             syllables.push_back(*cp);
         }
     }
-    if (nonspace < 4)
+    if (nonspace < 2)
     {
         return "too short";
     }
@@ -735,6 +708,12 @@ auto withNaturalJapanese(std::string body) -> std::string
 void worker()
 {
     timer::time_point lastWarning{};
+    chatguard::RejectBreaker breaker;
+    std::map<std::string, chatguard::RejectLog> rejectLogs;
+    const auto nowMs = []() -> std::int64_t
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(timer::now().time_since_epoch()).count();
+    };
 
     while (true)
     {
@@ -791,7 +770,8 @@ void worker()
                 }();
                 const auto result  = httpPost(llmUrl(), settingOr<std::string>("bots.LLM_API_KEY", std::string{}), posted,
                                               std::max(5, settingOr<int32>("bots.LLM_TIMEOUT", 30)));
-                const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), request.japanese) : std::nullopt;
+                // Keep UTF-8 so a mid-line U+FFFD is a rejection, not a character that vanished.
+                const auto content = result.status == 200 ? jsonString(result.body, "content", result.body.find("\"message\""), true) : std::nullopt;
                 if (!content)
                 {
                     // A Japanese miss does not become the fallback line. An English line that already
@@ -809,14 +789,17 @@ void worker()
                     break;
                 }
 
+                // Check the reply as received. ASCII conversion happens only after it passes,
+                // so curly quotes are normalised and garbage is not silently deleted.
+                auto cleaned = tidy(chatguard::normalizePunct(*content), request.name, true);
+                const bool modelBlank = cleaned.empty();
+                auto guarded = guardReply(std::move(cleaned));
+                std::string letters;
+                std::ranges::copy_if(lower(guarded.text), std::back_inserter(letters), [](const unsigned char c) { return std::isalpha(c); });
                 // The stay-quiet answer, however it's spaced or punctuated: "PASS", "pass.", or the older "(none)".
                 // Letters come from the stripped line, so "PASS d???" is still PASS and stays quiet.
-                auto cleaned = tidy(*content, request.name, request.japanese);
-                const bool modelBlank = cleaned.empty();
-                cleaned = stripJunkTail(std::move(cleaned));
-                std::string letters;
-                std::ranges::copy_if(lower(cleaned), std::back_inserter(letters), [](const unsigned char c) { return std::isalpha(c); });
-                if (modelBlank || letters == "pass" || letters == "none")
+                // A problem (all U+FFFD, a mid-line replacement) is not quiet: it is rejected.
+                if (guarded.problem.empty() && (modelBlank || letters == "pass" || letters == "none"))
                 {
                     // A join ask has to say an invite is coming, or that the party is full. Quiet is not that.
                     if (request.japanese && request.jpSituation != 0)
@@ -830,47 +813,63 @@ void worker()
                         {
                             problem = "stayed quiet";
                         }
-                        if (attempt + 1 < tries)
+                        if (attempt == 0 && chatguard::noteBadReply(breaker, nowMs()))
                         {
                             continue;
                         }
                         break;
                     }
                     suspicious = false;
+                    chatguard::noteGoodReply(breaker);
                     break;
                 }
-                // Japanese keeps its own check, then the same garbage check as English.
-                // Still bad: a fixed Japanese line, or silence in English.
-                problem.clear();
-                if (request.japanese)
+                // Japanese keeps its own check. English becomes ASCII only once the line is good.
+                if (guarded.problem.empty() && !guarded.text.empty() && request.japanese)
                 {
-                    problem = jpLineProblem(cleaned);
+                    guarded.problem = jpLineProblem(guarded.text);
                 }
-                if (problem.empty())
+                if (guarded.problem.empty() && !guarded.text.empty() && !request.japanese)
                 {
-                    problem = replyProblem(cleaned);
+                    auto ascii      = asciiWire(std::move(guarded.text));
+                    guarded.text    = std::move(ascii.text);
+                    guarded.problem = std::move(ascii.problem);
                 }
-                if (!problem.empty())
+                if (!guarded.problem.empty())
                 {
+                    problem    = guarded.problem;
                     suspicious = true;
-                    if (attempt + 1 < tries)
+                    // Five bad replies in two minutes: stop doubling every request for five minutes.
+                    if (attempt == 0 && chatguard::noteBadReply(breaker, nowMs()))
                     {
                         continue;
                     }
                     break;
                 }
-                text       = std::move(cleaned);
+                chatguard::noteGoodReply(breaker);
+                text       = std::move(guarded.text);
                 suspicious = false;
                 break;
             }
             if (!text && suspicious)
             {
+                const auto decision = chatguard::noteRejectLog(rejectLogs[request.name], nowMs());
                 if (request.japanese)
                 {
                     text = jpFallback(request.jpSituation);
-                    ShowInfoFmt("bots: jp reply fallback ({}): {}", request.name, problem);
+                    if (decision.emit && decision.more > 0)
+                    {
+                        ShowInfoFmt("bots: jp reply fallback ({}): {} ({} more since last)", request.name, problem, decision.more);
+                    }
+                    else if (decision.emit)
+                    {
+                        ShowInfoFmt("bots: jp reply fallback ({}): {}", request.name, problem);
+                    }
                 }
-                else
+                else if (decision.emit && decision.more > 0)
+                {
+                    ShowInfoFmt("bots: chat reply rejected ({}, {}), {} more since last", request.name, problem, decision.more);
+                }
+                else if (decision.emit)
                 {
                     ShowInfoFmt("bots: chat reply rejected ({}, {})", request.name, problem);
                 }

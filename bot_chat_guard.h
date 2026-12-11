@@ -1,27 +1,29 @@
 // Model chat, after tidy (the reply loop) or oneLine (an orb say/tell). No server types.
 // tests/chat_guard_test.cc compiles this header on its own.
 //
-// stripJunkTail drops a junk suffix: '?', U+FFFD, controls, invalid UTF-8, and non-ASCII
-// that is not kana, kanji, or normal punctuation. Trailing spaces do not hide that suffix.
-// A single '?' drops only itself, so "you up?" stays "you up" and "ok?" stays "ok".
-// Two or more '?', or any other junk, also drop a 1-2 letter token glued on, unless
-// that token is a short real reply (shortReply). "...low aggro! d???" becomes "...low aggro!".
+// stripJunkTail drops a junk suffix only. One trailing '?' after a word, number, or
+// bracket stays, and so do "??" and "?!". The suffix that drops is U+FFFD, a control,
+// invalid UTF-8, or other non-ASCII garbage, plus the "d???" shape: sentence
+// punctuation, a space, a 1-2 letter fragment, and 2+ '?' ("...low aggro! d???"
+// becomes "...low aggro!"). It never cuts inside a word. "PASS d???" drops too, so
+// the stay-quiet word still matches. Trailing spaces do not hide that suffix.
 //
-// replyProblem returns a reason, or empty when the stripped line may be posted.
-// Checked in this order: invalid UTF-8, a control, U+FFFD, six of the same character,
-// a digit run longer than 6, fewer than 3 letters, letters under half the non-space
-// characters. Letters are ASCII A-Z plus kana and kanji (the same ranges as jpLineProblem).
-// "lol" has 3 letters, so it passes. A 1-2 letter line passes only when those letters are
-// a short real reply the old path already sent: k ok no hi yo ya gg ty np kk wp gl hf gj wb.
-// A price is 1 to 8 digits with a non-zero digit, and that token is exempt from both run
-// checks, so "selling for 15000" and "selling for 10000000" pass and a string of zeros
-// does not. A time passes because ':' splits the digits ("back at 18:00").
+// replyProblem returns a reason, or empty when the line may be posted. When in doubt
+// the line passes. Digits in a price, time, or level, and runs of '.' '!' '?', do not
+// count against the letter ratio. A letter run fails at 10 of the same letter; a digit
+// or symbol run fails at 6. A price is 1-8 digits, no leading zero, with a non-zero
+// digit. A 1-2 letter short reply has to be one contiguous token. Two kana or kanji
+// are enough. The same word five times in a row fails.
+//
+// guardReply strips, then checks. A blank stays blank. A line that was only garbage
+// is a rejection (the reason comes from the text before the strip).
 
 #pragma once
 
 #include <array>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,12 +34,36 @@ namespace bots
 namespace chatguard
 {
 
+inline constexpr std::int64_t kRejectWindowMs = 2 * 60 * 1000;
+inline constexpr std::int64_t kSkipRetryMs    = 5 * 60 * 1000;
+inline constexpr int          kRejectsToTrip  = 5;
+inline constexpr std::int64_t kRejectLogMs    = 60 * 1000;
+
 struct Unit
 {
     std::size_t begin{};
     std::size_t end{};
     char32_t    cp{};
     bool        invalid{};
+};
+
+struct RejectBreaker
+{
+    int          consecutive{0};
+    std::int64_t windowStartMs{-1};
+    std::int64_t skipUntilMs{0};
+};
+
+struct RejectLog
+{
+    std::int64_t lastMs{-1};
+    int          held{0};
+};
+
+struct RejectNote
+{
+    bool emit{false};
+    int  more{0};
 };
 
 inline auto isAsciiLetter(const char32_t cp) -> bool
@@ -50,18 +76,27 @@ inline auto isDigit(const char32_t cp) -> bool
     return cp >= '0' && cp <= '9';
 }
 
-// Kana and kanji, matching jpLineProblem's letter ranges.
+inline auto isLatinLetter(const char32_t cp) -> bool
+{
+    if (cp < 0x00C0 || cp > 0x024F)
+    {
+        return false;
+    }
+    return cp != 0x00D7 && cp != 0x00F7;
+}
+
+// Kana and kanji, matching jpLineProblem's letter ranges, plus the iteration mark 々.
 inline auto isJpLetter(const char32_t cp) -> bool
 {
     const bool kana = (cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) ||
                       (cp >= 0xFF66 && cp <= 0xFF9D);
-    const bool cjk = (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF);
+    const bool cjk = (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || cp == 0x3005;
     return kana || cjk;
 }
 
 inline auto isLetter(const char32_t cp) -> bool
 {
-    return isAsciiLetter(cp) || isJpLetter(cp);
+    return isAsciiLetter(cp) || isJpLetter(cp) || isLatinLetter(cp);
 }
 
 inline auto isKeptPunct(const char32_t cp) -> bool
@@ -71,13 +106,46 @@ inline auto isKeptPunct(const char32_t cp) -> bool
         return cp == '.' || cp == '!' || cp == ',' || cp == ';' || cp == ':' || cp == '\'' || cp == '"' || cp == '-' || cp == '(' || cp == ')' ||
                cp == '[' || cp == ']';
     }
-    return cp == 0x3001 || cp == 0x3002 || cp == 0x300C || cp == 0x300D || cp == 0x300E || cp == 0x300F || cp == 0xFF01 || cp == 0xFF1F ||
-           cp == 0x2026;
+    return cp == 0x3001 || cp == 0x3002 || cp == 0x300C || cp == 0x300D || cp == 0x300E || cp == 0x300F || cp == 0xFF01 || cp == 0xFF0E ||
+           cp == 0xFF1F || cp == 0x2026 || cp == 0x3010 || cp == 0x3011 || cp == 0x00AB || cp == 0x00BB || cp == 0xFF08 || cp == 0xFF09 ||
+           cp == 0x301C || cp == 0xFF5E || cp == 0x2018 || cp == 0x2019 || cp == 0x201C || cp == 0x201D;
+}
+
+inline auto isLightPunct(const char32_t cp) -> bool
+{
+    if (cp < 0x80)
+    {
+        return std::string_view(".!?,;:'\"-()[]/\\^<>").find(static_cast<char>(cp)) != std::string_view::npos;
+    }
+    return isKeptPunct(cp);
+}
+
+inline auto isIgnoredRun(const char32_t cp) -> bool
+{
+    return cp == '.' || cp == '!' || cp == '?' || cp == 0x2026 || cp == 0xFF01 || cp == 0xFF0E || cp == 0xFF1F || cp == 0x3002;
 }
 
 inline auto isSpace(const char32_t cp) -> bool
 {
     return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x3000 || cp == 0x00A0;
+}
+
+inline auto isInvisible(const char32_t cp) -> bool
+{
+    if (cp >= 0x200B && cp <= 0x200F)
+    {
+        return true;
+    }
+    if (cp >= 0x2028 && cp <= 0x202E)
+    {
+        return true;
+    }
+    return cp >= 0x2066 && cp <= 0x2069;
+}
+
+inline auto isControl(const char32_t cp) -> bool
+{
+    return cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F);
 }
 
 inline auto shortReply(const std::string_view word) -> bool
@@ -101,10 +169,10 @@ inline auto decode(const std::string_view text) -> std::vector<Unit>
     std::size_t       i = 0;
     while (i < text.size())
     {
-        const auto      lead  = static_cast<unsigned char>(text[i]);
-        const auto      start = i;
-        auto            need  = 0;
-        char32_t        cp    = 0;
+        const auto lead  = static_cast<unsigned char>(text[i]);
+        const auto start = i;
+        auto       need  = 0;
+        char32_t   cp    = 0;
         if (lead < 0x80)
         {
             units.push_back(Unit{ start, i + 1, lead, false });
@@ -155,7 +223,7 @@ inline auto decode(const std::string_view text) -> std::vector<Unit>
             ++i;
             continue;
         }
-        const auto b1 = static_cast<unsigned char>(text[i + 1]);
+        const auto b1       = static_cast<unsigned char>(text[i + 1]);
         auto       overlong = false;
         if (need == 3 && ((lead == 0xE0 && b1 < 0xA0) || (lead == 0xED && b1 >= 0xA0)))
         {
@@ -177,9 +245,125 @@ inline auto decode(const std::string_view text) -> std::vector<Unit>
     return units;
 }
 
-inline auto isJunk(const Unit& unit) -> bool
+inline auto appendCp(std::string& out, const char32_t cp) -> void
 {
-    if (unit.invalid || unit.cp == '?' || unit.cp == 0xFFFD || unit.cp < 0x20 || unit.cp == 0x7F)
+    auto ch = cp;
+    if (cp < 0x80)
+    {
+        ch = static_cast<char32_t>(std::tolower(static_cast<unsigned char>(cp)));
+    }
+    if (ch < 0x80)
+    {
+        out.push_back(static_cast<char>(ch));
+        return;
+    }
+    if (ch < 0x800)
+    {
+        out.push_back(static_cast<char>(0xC0 | (ch >> 6)));
+        out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        return;
+    }
+    if (ch < 0x10000)
+    {
+        out.push_back(static_cast<char>(0xE0 | (ch >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        return;
+    }
+    out.push_back(static_cast<char>(0xF0 | (ch >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((ch >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+}
+
+// Curly quotes, dashes, and the ellipsis become their ASCII spellings. Everything else,
+// including U+FFFD and broken UTF-8, is left so the check can still see it.
+inline auto normalizePunct(const std::string_view text) -> std::string
+{
+    const auto  units = decode(text);
+    std::string out;
+    out.reserve(text.size());
+    for (const auto& unit : units)
+    {
+        if (unit.invalid)
+        {
+            out.append(text.data() + unit.begin, unit.end - unit.begin);
+            continue;
+        }
+        if (unit.cp == 0x2018 || unit.cp == 0x2019)
+        {
+            out.push_back('\'');
+            continue;
+        }
+        if (unit.cp == 0x201C || unit.cp == 0x201D)
+        {
+            out.push_back('"');
+            continue;
+        }
+        if (unit.cp == 0x2013 || unit.cp == 0x2014)
+        {
+            out.push_back('-');
+            continue;
+        }
+        if (unit.cp == 0x2026)
+        {
+            out += "...";
+            continue;
+        }
+        out.append(text.data() + unit.begin, unit.end - unit.begin);
+    }
+    return out;
+}
+
+// FFXI shows ASCII. Curly quotes, dashes, and an ellipsis become plain ones.
+// Kana, kanji, latin letters, and anything else are dropped.
+inline auto toAscii(const std::string_view text) -> std::string
+{
+    const auto  units = decode(text);
+    std::string out;
+    out.reserve(text.size());
+    for (const auto& unit : units)
+    {
+        if (unit.invalid)
+        {
+            continue;
+        }
+        if (unit.cp < 0x80)
+        {
+            out.push_back(static_cast<char>(unit.cp));
+            continue;
+        }
+        if (unit.cp == 0x2018 || unit.cp == 0x2019)
+        {
+            out.push_back('\'');
+            continue;
+        }
+        if (unit.cp == 0x201C || unit.cp == 0x201D)
+        {
+            out.push_back('"');
+            continue;
+        }
+        if (unit.cp == 0x2013 || unit.cp == 0x2014)
+        {
+            out.push_back('-');
+            continue;
+        }
+        if (unit.cp == 0x2026)
+        {
+            out += "...";
+        }
+    }
+    return out;
+}
+
+inline auto isSentencePunct(const char32_t cp) -> bool
+{
+    return cp == '.' || cp == '!' || cp == '?' || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF0E || cp == 0xFF1F;
+}
+
+inline auto isTailGarbage(const Unit& unit) -> bool
+{
+    if (unit.invalid || unit.cp == 0xFFFD || isControl(unit.cp) || isInvisible(unit.cp))
     {
         return true;
     }
@@ -188,6 +372,104 @@ inline auto isJunk(const Unit& unit) -> bool
         return false;
     }
     return !isLetter(unit.cp) && !isKeptPunct(unit.cp);
+}
+
+struct Fragment
+{
+    bool        shaped{};
+    bool        afterPunct{};
+    std::size_t lettersBegin{};
+    std::size_t cut{};
+};
+
+// A space, then 1-2 ASCII letters, sitting at `end` (exclusive). Cut drops that space.
+inline auto junkFragment(const std::vector<Unit>& units, const std::size_t end) -> Fragment
+{
+    Fragment out;
+    auto     lettersBegin = end;
+    while (lettersBegin > 0 && isAsciiLetter(units[lettersBegin - 1].cp))
+    {
+        --lettersBegin;
+    }
+    const auto letters = end - lettersBegin;
+    if (letters < 1 || letters > 2 || lettersBegin == 0 || units[lettersBegin - 1].cp != ' ')
+    {
+        return out;
+    }
+    out.shaped       = true;
+    out.lettersBegin = lettersBegin;
+    out.cut          = lettersBegin - 1;
+    if (lettersBegin >= 2)
+    {
+        out.afterPunct = isSentencePunct(units[lettersBegin - 2].cp);
+    }
+    return out;
+}
+
+inline auto quietLetters(const std::vector<Unit>& units, const std::size_t stop) -> bool
+{
+    std::string word;
+    for (std::size_t i = 0; i < stop; ++i)
+    {
+        if (!units[i].invalid && isAsciiLetter(units[i].cp))
+        {
+            word.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(units[i].cp))));
+        }
+    }
+    return word == "pass" || word == "none";
+}
+
+inline auto isEmote(const std::string_view text) -> bool
+{
+    std::string folded;
+    folded.reserve(text.size());
+    for (const unsigned char c : text)
+    {
+        if (c == ' ' && folded.empty())
+        {
+            continue;
+        }
+        folded.push_back(static_cast<char>(std::tolower(c)));
+    }
+    while (!folded.empty() && folded.back() == ' ')
+    {
+        folded.pop_back();
+    }
+    static constexpr std::array<std::string_view, 11> emotes = {
+        "o/", "\\o/", ":)", ":(", "^^", ":d", "xd", "<3", "-,-", ":-)", ":-(",
+    };
+    for (const auto one : emotes)
+    {
+        if (one == folded)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline auto hasClock(const std::vector<char32_t>& cps) -> bool
+{
+    std::size_t i = 0;
+    while (i < cps.size())
+    {
+        if (!isDigit(cps[i]))
+        {
+            ++i;
+            continue;
+        }
+        const auto start = i;
+        while (i < cps.size() && isDigit(cps[i]))
+        {
+            ++i;
+        }
+        const auto digits = i - start;
+        if (digits >= 1 && digits <= 2 && i + 2 < cps.size() && cps[i] == ':' && isDigit(cps[i + 1]) && isDigit(cps[i + 2]))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 struct Span
@@ -211,11 +493,15 @@ inline auto digitSpan(const std::vector<char32_t>& cps, const std::size_t at) ->
     return Span{ begin, end };
 }
 
-// 1 to 8 digits with a non-zero digit. A run of zeros is not a price.
+// 1 to 8 digits, a non-zero digit, and no leading zero. A run of zeros is not a price.
 inline auto plausiblePrice(const std::vector<char32_t>& cps, const Span span) -> bool
 {
     const auto n = span.end - span.begin;
     if (n < 1 || n > 8)
+    {
+        return false;
+    }
+    if (n > 1 && cps[span.begin] == '0')
     {
         return false;
     }
@@ -229,14 +515,91 @@ inline auto plausiblePrice(const std::vector<char32_t>& cps, const Span span) ->
     return false;
 }
 
-inline auto foldedToken(const std::vector<Unit>& units, const std::size_t begin, const std::size_t end) -> std::string
+inline auto hasRepeatedWord(const std::vector<char32_t>& cps) -> bool
 {
-    std::string word;
-    for (auto i = begin; i < end; ++i)
+    std::string previous;
+    std::string token;
+    auto        run  = 0;
+    const auto  take = [&]() -> bool
     {
-        word.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(units[i].cp))));
+        if (token.empty())
+        {
+            return false;
+        }
+        if (token == previous)
+        {
+            ++run;
+        }
+        else
+        {
+            previous = token;
+            run      = 1;
+        }
+        token.clear();
+        return run >= 5;
+    };
+    for (const auto cp : cps)
+    {
+        if (isSpace(cp))
+        {
+            if (take())
+            {
+                return true;
+            }
+            continue;
+        }
+        appendCp(token, cp);
     }
-    return word;
+    return take();
+}
+
+// True when this first failure should be sent once more. Five failures inside two
+// minutes, across whoever is chatting, skip the retry for five minutes.
+inline auto noteBadReply(RejectBreaker& breaker, const std::int64_t nowMs) -> bool
+{
+    if (breaker.skipUntilMs > nowMs)
+    {
+        return false;
+    }
+    if (breaker.windowStartMs < 0 || nowMs < breaker.windowStartMs || nowMs - breaker.windowStartMs > kRejectWindowMs)
+    {
+        breaker.consecutive   = 1;
+        breaker.windowStartMs = nowMs;
+    }
+    else
+    {
+        ++breaker.consecutive;
+    }
+    if (breaker.consecutive >= kRejectsToTrip)
+    {
+        breaker.skipUntilMs   = nowMs + kSkipRetryMs;
+        breaker.consecutive   = 0;
+        breaker.windowStartMs = -1;
+        return false;
+    }
+    return true;
+}
+
+inline auto noteGoodReply(RejectBreaker& breaker) -> void
+{
+    // A good line ends the streak. It does not open the retry skip early: that
+    // runs until its five minutes are up, or a broken worker keeps doubling.
+    breaker.consecutive   = 0;
+    breaker.windowStartMs = -1;
+}
+
+// One log line per bot per minute. `more` is how many were held back since the last one.
+inline auto noteRejectLog(RejectLog& log, const std::int64_t nowMs) -> RejectNote
+{
+    if (log.lastMs >= 0 && nowMs >= log.lastMs && nowMs - log.lastMs < kRejectLogMs)
+    {
+        ++log.held;
+        return {};
+    }
+    const auto more = log.held;
+    log.held        = 0;
+    log.lastMs      = nowMs;
+    return RejectNote{ true, more };
 }
 
 } // namespace chatguard
@@ -244,55 +607,56 @@ inline auto foldedToken(const std::vector<Unit>& units, const std::size_t begin,
 inline auto stripJunkTail(std::string text) -> std::string
 {
     const auto units = chatguard::decode(text);
-    auto       end   = units.size();
-    while (end > 0 && units[end - 1].cp == ' ')
-    {
-        --end;
-    }
-    const auto afterSpaces   = end;
-    auto       questionMarks = 0;
-    auto       otherJunk     = false;
-    while (end > 0 && chatguard::isJunk(units[end - 1]))
-    {
-        if (!units[end - 1].invalid && units[end - 1].cp == '?')
-        {
-            ++questionMarks;
-        }
-        else
-        {
-            otherJunk = true;
-        }
-        --end;
-    }
-    if (end == afterSpaces)
+    if (units.empty())
     {
         return text;
     }
-    // A single question mark is not the "d???" tail. Keep the word in front of it.
-    if (otherJunk || questionMarks >= 2)
+    auto end = units.size();
+    while (end > 0 && !units[end - 1].invalid && chatguard::isSpace(units[end - 1].cp))
     {
-        auto letterBegin = end;
-        while (letterBegin > 0 && chatguard::isAsciiLetter(units[letterBegin - 1].cp))
+        --end;
+    }
+    const auto contentEnd      = end;
+    auto       strippedGarbage = false;
+    while (end > 0 && chatguard::isTailGarbage(units[end - 1]))
+    {
+        strippedGarbage = true;
+        --end;
+    }
+    if (strippedGarbage)
+    {
+        const auto frag = chatguard::junkFragment(units, end);
+        if (frag.shaped && (frag.afterPunct || chatguard::quietLetters(units, frag.lettersBegin)))
         {
-            --letterBegin;
-        }
-        const auto letters = end - letterBegin;
-        if (letters >= 1 && letters <= 2 && letterBegin > 0 && !chatguard::shortReply(chatguard::foldedToken(units, letterBegin, end)))
-        {
-            end = letterBegin;
-            if (end > 0 && units[end - 1].cp == ' ')
-            {
-                --end;
-            }
+            end = frag.cut;
         }
     }
-    while (end > 0 && units[end - 1].cp == ' ')
+    auto q  = end;
+    auto qm = 0;
+    while (q > 0 && !units[q - 1].invalid && units[q - 1].cp == '?')
+    {
+        ++qm;
+        --q;
+    }
+    if (qm >= 2)
+    {
+        const auto frag = chatguard::junkFragment(units, q);
+        if (frag.shaped && (frag.afterPunct || chatguard::quietLetters(units, frag.lettersBegin)))
+        {
+            end = frag.cut;
+        }
+    }
+    while (end > 0 && !units[end - 1].invalid && chatguard::isSpace(units[end - 1].cp))
     {
         --end;
     }
     if (end == 0)
     {
         return {};
+    }
+    if (end == contentEnd && !strippedGarbage)
+    {
+        return text;
     }
     return text.substr(0, units[end - 1].end);
 }
@@ -308,9 +672,13 @@ inline auto replyProblem(const std::string_view text) -> std::string
         {
             return "invalid utf-8";
         }
-        if (unit.cp < 0x20 || unit.cp == 0x7F)
+        if (chatguard::isControl(unit.cp))
         {
             return "control character";
+        }
+        if (chatguard::isInvisible(unit.cp))
+        {
+            return "invisible character";
         }
         if (unit.cp == 0xFFFD)
         {
@@ -327,17 +695,19 @@ inline auto replyProblem(const std::string_view text) -> std::string
         {
             ++j;
         }
-        if (j - i >= 6)
+        const auto run = j - i;
+        const auto cp  = cps[i];
+        if (chatguard::isDigit(cp) && run >= 6 && !chatguard::plausiblePrice(cps, chatguard::digitSpan(cps, i)))
         {
-            auto allowed = false;
-            if (chatguard::isDigit(cps[i]))
-            {
-                allowed = chatguard::plausiblePrice(cps, chatguard::digitSpan(cps, i));
-            }
-            if (!allowed)
-            {
-                return "repeated character";
-            }
+            return "repeated character";
+        }
+        if (chatguard::isLetter(cp) && run >= 10)
+        {
+            return "repeated character";
+        }
+        if (!chatguard::isDigit(cp) && !chatguard::isLetter(cp) && !chatguard::isIgnoredRun(cp) && run >= 6)
+        {
+            return "repeated character";
         }
         i = j;
     }
@@ -358,45 +728,162 @@ inline auto replyProblem(const std::string_view text) -> std::string
         i = span.end;
     }
 
-    auto        letters   = 0;
-    auto        nonspace  = 0;
-    auto        jpLetters = 0;
-    std::string word;
+    auto        letters     = 0;
+    auto        jpLetters   = 0;
+    auto        counted     = 0;
+    auto        asciiTokens = 0;
+    auto        digits      = false;
+    std::string token;
+    std::string only;
+    const auto  flush = [&]()
+    {
+        if (token.empty())
+        {
+            return;
+        }
+        ++asciiTokens;
+        if (asciiTokens == 1)
+        {
+            only = token;
+        }
+        else
+        {
+            only.clear();
+        }
+        token.clear();
+    };
     for (const auto cp : cps)
     {
         if (chatguard::isSpace(cp))
         {
+            flush();
             continue;
         }
-        ++nonspace;
         if (chatguard::isAsciiLetter(cp))
         {
+            token.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(cp))));
             ++letters;
-            word.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(cp))));
+            ++counted;
+            continue;
         }
-        else if (chatguard::isJpLetter(cp))
+        flush();
+        if (chatguard::isDigit(cp))
+        {
+            digits = true;
+            continue;
+        }
+        if (chatguard::isJpLetter(cp) || chatguard::isLatinLetter(cp))
         {
             ++letters;
-            ++jpLetters;
+            ++counted;
+            if (chatguard::isJpLetter(cp))
+            {
+                ++jpLetters;
+            }
+            continue;
+        }
+        if (!chatguard::isLightPunct(cp))
+        {
+            ++counted;
         }
     }
+    flush();
+
+    auto shortOk = false;
     if (letters < 3)
     {
-        auto allowed = false;
-        if (jpLetters == 0)
+        if (jpLetters >= 2)
         {
-            allowed = chatguard::shortReply(word);
+            shortOk = true;
         }
-        if (!allowed)
+        else if (chatguard::isEmote(text))
+        {
+            shortOk = true;
+        }
+        else if (asciiTokens == 1 && only == "lv" && digits)
+        {
+            shortOk = true;
+        }
+        else if (asciiTokens == 1 && chatguard::shortReply(only))
+        {
+            shortOk = true;
+        }
+        else if (asciiTokens == 0 && chatguard::hasClock(cps) && counted == 0)
+        {
+            shortOk = true;
+        }
+        else if (asciiTokens == 1 && only.size() >= 2 && chatguard::hasClock(cps))
+        {
+            shortOk = true;
+        }
+        if (!shortOk)
         {
             return "fewer than 3 letters";
         }
     }
-    if (letters * 2 < nonspace)
+    if (letters * 2 < counted)
     {
         return "letters under half";
     }
+    if (chatguard::hasRepeatedWord(cps))
+    {
+        return "repeated word";
+    }
     return {};
+}
+
+struct Guarded
+{
+    std::string text;
+    std::string problem;
+};
+
+// Strip the junk tail, then decide. Empty in, empty out, no problem: the model said nothing.
+// Empty after the strip: the line was garbage, and the reason is from the unstripped text.
+inline auto guardReply(std::string text) -> Guarded
+{
+    const auto before = text;
+    text               = stripJunkTail(std::move(text));
+    if (text.empty())
+    {
+        if (before.empty())
+        {
+            return {};
+        }
+        auto problem = replyProblem(before);
+        if (problem.empty())
+        {
+            problem = "empty";
+        }
+        return Guarded{ {}, std::move(problem) };
+    }
+    auto problem = replyProblem(text);
+    if (!problem.empty())
+    {
+        return Guarded{ {}, std::move(problem) };
+    }
+    return Guarded{ std::move(text), {} };
+}
+
+// English wire, after guardReply. Kana and latin that carried the letter count are gone
+// here, so a line that collapses to "!" or "..." is rejected instead of posted.
+inline auto asciiWire(std::string text) -> Guarded
+{
+    text = chatguard::toAscii(text);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+    {
+        text.pop_back();
+    }
+    if (text.empty())
+    {
+        return Guarded{ {}, "empty" };
+    }
+    auto problem = replyProblem(text);
+    if (!problem.empty())
+    {
+        return Guarded{ {}, std::move(problem) };
+    }
+    return Guarded{ std::move(text), {} };
 }
 
 } // namespace bots

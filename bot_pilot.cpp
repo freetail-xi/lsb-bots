@@ -1883,7 +1883,16 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
         auto       text  = textOf("text");
         const auto name  = argText(args, "name");
         const auto blank = text.empty();
-        text             = stripJunkTail(std::move(text));
+        auto       guarded = guardReply(chatguard::normalizePunct(text));
+        // A JP bot's line stays UTF-8 (say() turns it into Shift-JIS). Everyone else is ASCII,
+        // and a line that only passed because of kana or latin is rejected once those letters go.
+        if (!(jpBotsOn() && bot.jpBot) && guarded.problem.empty() && !guarded.text.empty())
+        {
+            auto ascii      = asciiWire(std::move(guarded.text));
+            guarded.text    = std::move(ascii.text);
+            guarded.problem = std::move(ascii.problem);
+        }
+        text = std::move(guarded.text);
         if (tool == "tell")
         {
             shown = fmt::format("{}, {}", name, text);
@@ -1896,9 +1905,9 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
         {
             refused = "empty";
         }
-        else
+        else if (!guarded.problem.empty())
         {
-            chatWhy = replyProblem(text);
+            chatWhy = std::move(guarded.problem);
         }
         if (refused == nullptr && chatWhy.empty() && tool == "say")
         {
@@ -1942,9 +1951,19 @@ auto apply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, Pilot& pilot, co
 
     if (!chatWhy.empty())
     {
-        ShowInfoFmt("bots: chat reply rejected ({}, {})", bot.name, chatWhy);
         pilot.refused = fmt::format("{} ({})", tool, chatWhy);
-        logRefused(bot.name, tool, chatWhy);
+        static std::map<std::string, chatguard::RejectLog> logs;
+        const auto nowMs    = std::chrono::duration_cast<std::chrono::milliseconds>(timer::now().time_since_epoch()).count();
+        const auto decision = chatguard::noteRejectLog(logs[bot.name], nowMs);
+        if (decision.emit)
+        {
+            auto why = chatWhy;
+            if (decision.more > 0)
+            {
+                why += fmt::format(", {} more since last", decision.more);
+            }
+            logRefused(bot.name, tool, why);
+        }
         return;
     }
     if (refused != nullptr)
